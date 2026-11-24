@@ -619,6 +619,35 @@ class UserAddonRefundProposalView(APIView):
         return Response({'code': 0, 'data': _data(proposal, account=request.account), 'msg': '确认已记录，退款尚未执行'})
 
 
+class StaffAddonRefundExecutionReceiptView(APIView):
+    """Read a stored refund without entering the scope for a new refund."""
+
+    permission_classes = [IsConsoleUser]
+
+    def get(self, request, order_id, payment_id, proposal_id):
+        if {'order:view', 'order:refund'}.isdisjoint(get_account_permissions(request.account)):
+            return Response({'code': 403, 'msg': '无权查看加购退款凭证'}, status=403)
+        proposal = None
+        if all(0 < value <= 9223372036854775807 for value in (order_id, payment_id, proposal_id)):
+            proposal = OrderAddonRefundProposal.objects.select_related(
+                'case', 'payment__intent__order', 'payment__buyer_transaction',
+                'refund__buyer_transaction__wallet',
+            ).filter(pk=proposal_id, payment_id=payment_id, payment__intent__order_id=order_id).first()
+        if proposal is None:
+            return Response({'code': 404, 'msg': '加购退款方案不存在'}, status=404)
+
+        refund = getattr(proposal, 'refund', None)
+        return Response({'code': 0, 'data': {
+            'order_id': order_id,
+            'payment_id': payment_id,
+            'proposal_id': proposal.pk,
+            'case_id': proposal.case_id,
+            'case_request_id': proposal.case_request_id,
+            'refund_executed': refund is not None,
+            'execution_receipt': _execution_receipt(proposal, refund),
+        }})
+
+
 class StaffAddonRefundExecuteView(APIView):
     permission_classes = [IsConsoleUser]
 

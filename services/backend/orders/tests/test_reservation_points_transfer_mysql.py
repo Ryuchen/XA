@@ -2845,6 +2845,17 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                                                       other_payment=other_payment)
             return
         settled = self.settle_consultation_addon_refund(staff, transfer, refund)
+        receipt_path = f'/api/admin{path}{proposal["id"]}/execution-receipt/'
+        with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+              connections['default'].execute_wrapper(self.reject_detail_writes)):
+            receipt = self.ok(staff.get(receipt_path))
+            self.assertEqual(self.ok(staff.get(receipt_path)), receipt)
+        self.assertEqual((receipt['order_id'], receipt['payment_id'], receipt['proposal_id'],
+                          receipt['case_id'], receipt['case_request_id'], receipt['refund_executed']),
+                         (order.pk, payment.pk, proposal['id'], case['id'], proposal['case_request_id'], True))
+        self.assertEqual(receipt['execution_receipt'], posted['execution_receipt'])
+        wrong_host = 'xa.esports.club' if self.store.slug == 'shenglang' else 'sl.esports.club'
+        self.assertEqual(staff.get(receipt_path, HTTP_HOST=wrong_host).status_code, 401)
         print(f'{self.store.slug} order={order.pk} addon_net_income_transaction={settled.income_transaction_id}:'
               f'{settled.amount} refund_replay={refund.pk}', flush=True)
 

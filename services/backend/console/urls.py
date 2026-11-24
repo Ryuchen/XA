@@ -63,7 +63,11 @@ from .game_commission import GameCommissionCatalogView, GameCommissionConfigView
 from .addon_configuration import ServiceAddonConfigurationView, ServiceAddonPriceOptionsView
 from orders.room_objections import RoomObjectionQueueView, RoomObjectionResolveView
 from orders.addon_intents import StaffOrderAddonIntentView, StaffOrderAddonPaymentView
-from orders.addon_refund import StaffAddonRefundProposalView, StaffAddonRefundExecuteView
+from orders.addon_refund import (
+    StaffAddonRefundExecuteView,
+    StaffAddonRefundExecutionReceiptView,
+    StaffAddonRefundProposalView,
+)
 from orders.addon_handover import StaffAddonHandoverView
 from orders.addon_completion import StaffAddonCompletionView
 from orders.legacy_room_completion import LegacyRoomCompletionView
@@ -212,6 +216,8 @@ urlpatterns = [
     path('orders/<int:order_id>/addons/payments/<int:payment_id>/handovers/', StaffAddonHandoverView.as_view()),
     path('orders/<int:order_id>/addons/payments/<int:payment_id>/completion/', StaffAddonCompletionView.as_view()),
     path('orders/<int:order_id>/addons/payments/<int:payment_id>/refund-proposals/<int:proposal_id>/execute/', StaffAddonRefundExecuteView.as_view()),
+    path('orders/<int:order_id>/addons/payments/<int:payment_id>/refund-proposals/<int:proposal_id>/execution-receipt/',
+         StaffAddonRefundExecutionReceiptView.as_view()),
     path('dictionaries/', DictionaryCatalogView.as_view()),
     path('dictionaries/setup-confirmation/<str:key>/', SetupEvidenceConfirmationView.as_view()),
     path('dictionary-options/', DictionaryOptionsView.as_view()),
