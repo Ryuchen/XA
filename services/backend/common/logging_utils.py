@@ -9,7 +9,7 @@
 ------------------------------------------------
 ``ts`` / ``level`` / ``logger`` / ``module`` / ``message`` 为通用字段；
 ``account_id`` / ``order_no`` / ``tx_type`` / ``amount`` /
-``balance_before`` / ``balance_after`` / ``trace_id`` 为资金事件字段，
+``balance_before`` / ``balance_after`` / ``coin_units_per_coin`` / ``trace_id`` 为资金事件字段，
 仅在调用方通过 ``extra`` 传入时才出现，不会污染普通日志。
 """
 
@@ -34,6 +34,7 @@ BUSINESS_FIELDS = (
     'request_id',
     'tx_type',
     'amount',
+    'coin_units_per_coin',
     'balance_before',
     'balance_after',
     'trace_id',

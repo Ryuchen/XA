@@ -6,6 +6,7 @@ from django.utils import timezone
 from orders.models import Order
 from orders.notifier import notify_order_update
 from wallet.models import ProviderReport
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .models import ConsumptionConfirmation
 
 
@@ -513,8 +514,9 @@ def _process_order(order_id, *, lifecycle=None):
         if reviewable and snapshot.vip_enabled and operation.vip_enabled:
             from .default_funding_refunds import verified_sources
             sources = verified_sources(order, snapshot)
-            reviewable = bool(sources) and sum(item.amount for item in sources) == order.amount and all(
-                item.kind == 'PREPAID' and not item.refunded_amount for item in sources)
+            reviewable = (bool(sources) and sum(item.amount for item in sources) == convert_coin_units(
+                order.amount, LEGACY_COIN_UNITS, snapshot.coin_units_per_coin)
+                and all(item.kind == 'PREPAID' and not item.refunded_amount for item in sources))
         if reviewable and snapshot.vip_enabled and operation.vip_enabled:
             from .default_principal_evidence import verify_locked
             from .license_refund_vip_review import record_locked
@@ -595,7 +597,8 @@ def _process_order(order_id, *, lifecycle=None):
                         item.refunded_amount for item in sources if item.kind == 'PREPAID')
                     snapshot.save(update_fields=['awarded_refunded_principal'])
                     record_deferred_points(order, decision, principal=deferred_principal,
-                                           terms=deferred_terms, points_enabled=operation.points_enabled)
+                        terms=deferred_terms, points_enabled=operation.points_enabled,
+                        coin_units_per_coin=snapshot.coin_units_per_coin)
             notify_changed_order()
             return False
         award_order_points(order, service_confirmed=True, operation=operation)

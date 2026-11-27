@@ -1199,12 +1199,13 @@ def completed_consumption(account):
         ordinary = default_ordinary or formal_ordinary
         if default_ordinary:
             from .models import DefaultPaymentSource
-            source = DefaultPaymentSource.objects.filter(snapshot=order.default_points_snapshot).aggregate(
+            snapshot = order.default_points_snapshot
+            source = DefaultPaymentSource.objects.filter(snapshot=snapshot).aggregate(
                 paid=Sum('amount'), refunded=Sum('refunded_amount'))
-            if (source['paid'] != decision.paid_units
-                    or (source['refunded'] or 0) != sum(row.amount for row in refunds)
-                    or DefaultPaymentSource.objects.filter(snapshot=order.default_points_snapshot)
-                       .exclude(kind='PREPAID').exists()):
+            if (source['paid'] != convert_coin_units(decision.paid_units, LEGACY_COIN_UNITS, snapshot.coin_units_per_coin)
+                    or (source['refunded'] or 0) != convert_coin_units(sum(row.amount for row in refunds),
+                        LEGACY_COIN_UNITS, snapshot.coin_units_per_coin)
+                    or DefaultPaymentSource.objects.filter(snapshot=snapshot).exclude(kind='PREPAID').exists()):
                 raise ValidationError('人工核对的普通服务退款来源不一致')
         elif formal_ordinary:
             from .models import OrderFundingAllocation

@@ -291,6 +291,41 @@ class WalletBalancePartsTest(TransactionTestCase):
         self.assertEqual((receipt.amount, receipt.customer_transaction.amount, receipt.customer_transaction.coin_units_per_coin), (10, 100, 100))
         self.assertEqual((lot.remaining, lot.coin_units_per_coin), (999, 100))
 
+    def test_default_principal_points_evidence_uses_payment_unit_after_license_outage(self):
+        from unittest.mock import patch
+        from django.utils import timezone
+        from engagement.default_principal_evidence import verify_locked
+        from engagement.license_points_review import _principal
+        from engagement.license_refund_vip_review import record_deferred_points, record_locked
+        from engagement.models import ClubOperationConfig, LicenseConsumptionPointsDecision
+        from orders.models import Order
+        from stores.db import transaction
+
+        self.recharge(amount=100, gift=0)
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1000, total_recharge=1000)
+        ClubOperationConfig.objects.update_or_create(pk=1, defaults={
+            'vip_enabled': True, 'points_enabled': True, 'base_points_rate': 100,
+        })
+        order_id = self.pay(10)
+        with transaction.atomic(), patch('stores.license_benefits.check_new_benefits',
+                                         return_value=('UNKNOWN', {'status': 'CONTROL_UNAVAILABLE'})):
+            order = Order.objects.select_for_update().get(pk=order_id)
+            proof = verify_locked(order)
+            self.assertEqual((proof.principal, proof.coin_units_per_coin), (100, 100))
+            now = timezone.now()
+            order.funding_benefits_resolved_at = now
+            order.save(update_fields=['funding_benefits_resolved_at'])
+            snapshot = order.default_points_snapshot
+            snapshot.awarded_refunded_principal = 0
+            snapshot.save(update_fields=['awarded_refunded_principal'])
+            decision = record_locked(order, paid_units=order.amount, refunded_units=0, payment_vip=True,
+                                     confirmation_vip=True, decided_at=now)
+            record_deferred_points(order, decision, principal=proof.principal, terms=proof.membership_terms,
+                                   points_enabled=True, coin_units_per_coin=proof.coin_units_per_coin)
+            points = LicenseConsumptionPointsDecision.objects.get(order=order)
+            self.assertEqual((points.outcome, points.points_amount), ('UNKNOWN', 10))
+            self.assertEqual(_principal(order, points), (10, 0, 100))
+
     @skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
     def test_concurrent_hundredths_adjustment_recovers_one_posting(self):
         from concurrent.futures import ThreadPoolExecutor

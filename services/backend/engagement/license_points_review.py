@@ -3,8 +3,16 @@ from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .models import (LicenseConsumptionPointsDecision, LicenseConsumptionPointsReview,
                      OrderFundingAllocation, PointLedger)
+
+
+def _order_units(amount, units):
+    try:
+        return convert_coin_units(amount, units, LEGACY_COIN_UNITS)
+    except ValueError as exc:
+        raise ValidationError('原积分本金无法与订单金额核对') from exc
 
 
 def _verify_review(review):
@@ -37,12 +45,11 @@ def _principal(order, decision):
         if not snapshot or not snapshot.vip_enabled or not snapshot.points_enabled or not order.funding_benefits_resolved_at:
             raise ValidationError('原订单实销或付款快照不完整')
         sources = [row for row in verified_sources(order, snapshot) if row.kind == 'PREPAID']
-        paid = sum(row.amount for row in sources)
-        refunded = sum(row.refunded_amount for row in sources)
-        baseline = snapshot.awarded_refunded_principal
+        units = snapshot.coin_units_per_coin
+        paid = _order_units(sum(row.amount for row in sources), units)
+        refunded = _order_units(sum(row.refunded_amount for row in sources), units)
+        baseline = _order_units(snapshot.awarded_refunded_principal, units)
         terms = {'points_rate': snapshot.points_rate, 'birthday_multiplier': snapshot.birthday_multiplier}
-        if baseline is None:
-            raise ValidationError('原订单积分本金快照不完整')
     elif order.is_gift_snapshot and isinstance(order.gift_points_snapshot, dict):
         from orders.refunds import refunded_amount
         terms = order.gift_points_snapshot
@@ -67,10 +74,12 @@ def _verify_award_sources(order):
     payments = list(Transaction.objects.select_for_update().filter(order=order, tx_type=tx_type,
         status=Transaction.Status.SUCCESS, amount__lt=0).select_related('wallet').order_by('pk')[:2])
     if (len(payments) != 1 or payments[0].wallet.account_id != order.customer_account_id
-            or payments[0].amount != -order.amount or payments[0].reversal_of_id
+            or _order_units(payments[0].amount, payments[0].coin_units_per_coin) != -order.amount
+            or payments[0].reversal_of_id
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount
             or payments[0].reversals.exists()):
         raise ValidationError('订单原付款钱包流水待核对')
+    source_units = LEGACY_COIN_UNITS
     if order.funding_terms is not None:
         from .funding_wallet import validate_order_funding_sources
         sources = list(OrderFundingAllocation.objects.select_for_update().filter(order=order).select_related('lot'))
@@ -89,21 +98,24 @@ def _verify_award_sources(order):
         snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order).first()
         if not snapshot:
             raise ValidationError('订单付款来源快照缺失')
+        source_units = snapshot.coin_units_per_coin
         sources = verified_sources(order, snapshot)
+    if payments[0].coin_units_per_coin != source_units:
+        raise ValidationError('订单付款钱包和原分配单位不一致')
     refunds = order.refund_records.aggregate(value=Sum('amount'))['value'] or 0
     return_rows = list(Transaction.objects.select_for_update().filter(order=order,
         wallet__account_id=order.customer_account_id, tx_type=Transaction.TxType.REFUND,
         status=Transaction.Status.SUCCESS, amount__gt=0))
     if any(row.balance_after != row.balance_before + row.amount for row in return_rows):
         raise ValidationError('订单退款钱包流水待核对')
-    returned = sum(row.amount for row in return_rows)
+    returned = sum(_order_units(row.amount, row.coin_units_per_coin) for row in return_rows)
     if order.is_gift_snapshot:
         from collections import Counter
         refund_rows = order.refund_records.filter(amount__gt=0).values_list('amount', 'operator_id', 'operator_account_id')
         if Counter(refund_rows) != Counter((row.amount, row.operator_id, row.operator_account_id) for row in return_rows):
             raise ValidationError('礼物逐笔退款与钱包流水不一致')
-    if (not sources or sum(row.amount for row in sources) != order.amount
-            or sum(row.refunded_amount for row in sources) != refunds or returned != refunds
+    if (not sources or _order_units(sum(row.amount for row in sources), source_units) != order.amount
+            or _order_units(sum(row.refunded_amount for row in sources), source_units) != refunds or returned != refunds
             or not 0 <= refunds <= order.amount):
         raise ValidationError('订单付款来源或退款流水不一致，请先核对')
 
@@ -123,10 +135,7 @@ def _original_decision_baseline(order, decision):
             or decision.decided_at < order.completed_at):
         raise ValidationError('原订单付款或实销时点待核对')
     tx_type = Transaction.TxType.GIFT if order.is_gift_snapshot else Transaction.TxType.PAY
-    if not Transaction.objects.filter(order=order, wallet__account_id=decision.account_id,
-            tx_type=tx_type, status=Transaction.Status.SUCCESS, amount=-order.amount,
-            created_at__lte=decision.decided_at).exists():
-        raise ValidationError('原订单付款流水待核对')
+    payment_units = LEGACY_COIN_UNITS
     if order.is_gift_snapshot:
         if not isinstance(order.gift_points_snapshot, dict):
             raise ValidationError('礼物付款积分快照待核对')
@@ -140,7 +149,13 @@ def _original_decision_baseline(order, decision):
         snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order).first()
         if not snapshot or not order.funding_benefits_resolved_at or decision.decided_at < order.funding_benefits_resolved_at:
             raise ValidationError('原订单付款或实销快照待核对')
-        baseline = snapshot.awarded_refunded_principal
+        payment_units = snapshot.coin_units_per_coin
+        baseline = _order_units(snapshot.awarded_refunded_principal, payment_units)
+    if not Transaction.objects.filter(order=order, wallet__account_id=decision.account_id,
+            tx_type=tx_type, status=Transaction.Status.SUCCESS, coin_units_per_coin=payment_units,
+            amount=-convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment_units),
+            created_at__lte=decision.decided_at).exists():
+        raise ValidationError('原订单付款流水待核对')
     if type(baseline) is not int or not 0 <= baseline <= order.amount:
         raise ValidationError('原积分决定的退款基线待核对')
     return baseline

@@ -1,6 +1,7 @@
 """Immutable License growth decisions for already-settled refunded services."""
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import LicenseRefundVipDecision, LicenseRefundVipReview
 
@@ -30,12 +31,12 @@ def verify_decision(order, *, paid_units, refunded_units, payment_vip, confirmat
     return decision
 
 
-def record_deferred_points(order, decision, *, principal, terms, points_enabled):
+def record_deferred_points(order, decision, *, principal, terms, points_enabled, coin_units_per_coin=LEGACY_COIN_UNITS):
     """Preserve a separate points decision when the VIP decision is unknown."""
     if (decision.outcome != 'UNKNOWN' or not decision.payment_vip_enabled
             or not decision.confirmation_vip_enabled or not terms['points_enabled'] or not points_enabled):
         return
-    points = principal * terms['points_rate'] * terms['birthday_multiplier'] // 100
+    points = principal * terms['points_rate'] * terms['birthday_multiplier'] // (10 * coin_units_per_coin)
     if not points:
         return
     from stores.license_benefits import check_new_benefits
@@ -116,10 +117,7 @@ def _verify_original_denial(order, decision):
               .aggregate(value=Sum('amount'))['value'] or 0)
     if before != decision.refunded_units:
         raise ValidationError('实销时退款基线与原记录不一致')
-    if not Transaction.objects.filter(order=order, wallet__account_id=decision.account_id,
-            tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
-            amount=-decision.paid_units, created_at__lte=decision.decided_at).exists():
-        raise ValidationError('原主单付款流水待核对')
+    payment_units = LEGACY_COIN_UNITS
     if order.funding_terms is not None:
         if (not isinstance(order.funding_terms, dict)
                 or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
@@ -128,6 +126,12 @@ def _verify_original_denial(order, decision):
         snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order).first()
         if not snapshot or snapshot.vip_enabled != decision.payment_vip_enabled:
             raise ValidationError('原付款会员开关快照待核对')
+        payment_units = snapshot.coin_units_per_coin
+    if not Transaction.objects.filter(order=order, wallet__account_id=decision.account_id,
+            tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS, coin_units_per_coin=payment_units,
+            amount=-convert_coin_units(decision.paid_units, LEGACY_COIN_UNITS, payment_units),
+            created_at__lte=decision.decided_at).exists():
+        raise ValidationError('原主单付款流水待核对')
     ordinary = RefundedPointsConsumptionEvidence.objects.filter(
         settlement__posting__points_refund__redemption__order=order).first()
     transferred = TransferRefundPointsConsumptionEvidence.objects.filter(manifest__order=order).first()
@@ -288,7 +292,8 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 or (not transferred and order.status_logs.filter(action='TRANSFER').exists())
                 or order.funding_benefits_resolved_at != decision.decided_at
                 or snapshot.vip_enabled != decision.payment_vip_enabled
-                or snapshot.awarded_refunded_principal != decision.refunded_units
+                or snapshot.awarded_refunded_principal != convert_coin_units(
+                    decision.refunded_units, LEGACY_COIN_UNITS, snapshot.coin_units_per_coin)
                 or decision.paid_units != order.amount):
             raise ValidationError('普通服务会员授权凭证待核对')
         if transferred:
@@ -303,7 +308,8 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 raise ValidationError('主单退款金额小于实销时快照，请先核对')
         else:
             sources = verified_sources(order, snapshot)
-            if sum(row.amount for row in sources) != order.amount or any(
+            if sum(row.amount for row in sources) != convert_coin_units(order.amount, LEGACY_COIN_UNITS,
+                                                                       snapshot.coin_units_per_coin) or any(
                     row.kind != 'PREPAID' or row.refunded_amount for row in sources):
                 raise ValidationError('普通服务本金付款凭证待核对')
     if existing:
