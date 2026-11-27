@@ -396,6 +396,7 @@ class Order(models.Model):
     roulette_result = models.JSONField(default=dict, blank=True)
     service_name_snapshot = models.CharField(max_length=100, blank=True, default='')
     unit_price_snapshot = models.PositiveIntegerField(default=0)
+    price_unit_snapshot = models.CharField(max_length=20, blank=True, default='', editable=False)
     # 浪花计价明细（下单时以内部账务单位落库）
     original_amount = models.PositiveIntegerField(default=0)  # 原价：单价×局数
     boss_discount = models.PositiveIntegerField(default=0)  # 老板VIP折扣额
@@ -558,6 +559,7 @@ class Order(models.Model):
             from .gameplay import make_order_snapshot
             from wallet.club_rules import order_hold_hours
             self.business_cycle = self.customer_account.business_cycle if self.customer_account_id else 1
+            self.price_unit_snapshot = self.service.price_unit
             self.experience_kind = self.service.experience_kind
             self.is_gift_snapshot = bool(self.service.service_category_id and self.service.service_category.is_gift)
             self.gift_category_id_snapshot = self.service.service_category_id if self.is_gift_snapshot else None
@@ -1784,3 +1786,4 @@ from .points_followup_paid_handover_models import (PointsPaidHandoverEvidence,
     PointsPaidHandoverSettlementRevision, PointsPaidCompletionSettlementRevision)  # noqa: E402,F401
 from .points_refund_round_models import PointsRefundRoundEvidence  # noqa: E402,F401
 from .ordinary_addon_paid_models import OrdinaryAddonPaidRefundEvidence, OrdinaryRefundedAddonPaidRevision  # noqa: E402,F401
+from .early_completion_models import EarlyCompletionRoundsConfirmation  # noqa: E402,F401
