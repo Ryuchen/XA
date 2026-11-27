@@ -13,6 +13,7 @@ if _path.parent != _test_dir or not _path.name.startswith('asgi-reservation-') o
     raise RuntimeError('ASGI network database must use .tools/asgi-reservation-*.sqlite3')
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': _database,
                          'TEST': {'NAME': _database}}}
+STORE_HOST_BINDINGS = {**STORE_HOST_BINDINGS, 'sl.xa.localhost': 'shenglang'}  # noqa: F405
 _media_root = os.environ.get('XA_ASGI_NETWORK_TEST_MEDIA_ROOT')
 if _media_root:
     _media_path = Path(_media_root).resolve()

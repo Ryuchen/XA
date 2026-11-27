@@ -5,7 +5,7 @@ const { chromium } = require('playwright')
 const x = JSON.parse(fs.readFileSync(0, 'utf8'))
 const frontend = new URL(process.env.XA_AUDITION_FRONTEND_ORIGIN || 'http://sl.esports.club')
 assert.equal(frontend.protocol, 'http:')
-assert.equal(frontend.hostname, 'sl.esports.club')
+assert.ok(['sl.esports.club', 'sl.xa.localhost'].includes(frontend.hostname))
 
 async function open(browser, role, identity) {
   const context = await browser.newContext({viewport:{width:390,height:844}, isMobile:true, hasTouch:true})
@@ -38,8 +38,15 @@ async function open(browser, role, identity) {
 }
 
 ;(async () => {
-  const browser = await chromium.launch({headless:true, channel:process.env.XA_AUDITION_BROWSER_CHANNEL,
-    args:['--no-proxy-server', `--host-resolver-rules=MAP ${frontend.hostname} 127.0.0.1`]})
+  const remote = process.env.XA_AUDITION_BROWSER_WS
+  if (remote) {
+    const endpoint = new URL(remote)
+    assert.equal(endpoint.protocol, 'ws:')
+    assert.equal(endpoint.hostname, '127.0.0.1')
+  }
+  const browser = remote ? await chromium.connect(remote) :
+    await chromium.launch({headless:true, channel:process.env.XA_AUDITION_BROWSER_CHANNEL,
+      args:['--no-proxy-server', `--host-resolver-rules=MAP ${frontend.hostname} 127.0.0.1`]})
   try {
     const provider = await open(browser, 'provider', x.provider)
     await provider.page.goto(`${frontend.origin}/player/#/orders?order=${x.order}`)
