@@ -20,6 +20,7 @@ from stores.context import current_store
 from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration, RecruitmentAdmission
 from users.provider_registration import decrypt_identity, recruitment_summary
 from wallet.models import CashDepositTopup, Wallet, Transaction, get_platform_wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
 from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
 from .recruitment_admission import admission_response, prepare_admission, record_admission
@@ -207,18 +208,21 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         # it is never a provider wallet recharge.
                         amount = data['deposit_paid']
                         platform = get_platform_wallet(for_update=True)
-                        from wallet.money import LEGACY_COIN_UNITS
-                        if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
-                            transaction.set_rollback(True)
-                            return Response({'code': 409, 'msg': '现金入驻押金的门店记账单位待核对'}, status=409)
+                        units = platform.coin_units_per_coin
+                        platform_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
                         before = platform.balance
-                        if before + amount > 2147483647:
+                        if before + platform_amount > coin_amount_limit(units):
                             transaction.set_rollback(True)
                             return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
-                        platform.balance += amount
+                        if units == COIN_HUNDREDTHS:
+                            wallet.coin_units_per_coin = units
+                            wallet.save(update_fields=['coin_units_per_coin'])
+                        platform.balance += platform_amount
                         platform.save(update_fields=['balance'])
                         platform_tx = Transaction.objects.create(
-                            wallet=platform, amount=amount, tx_type='DEPOSIT_INCOME',
+                            wallet=platform, amount=platform_amount, coin_units_per_coin=units, tx_type='DEPOSIT_INCOME',
+                            deposit_owner=account if units == COIN_HUNDREDTHS else None,
+                            deposit_business_cycle=account.business_cycle if units == COIN_HUNDREDTHS else None,
                             balance_before=before, balance_after=platform.balance, operator_account=request.account,
                             remark=f'注册现金押金收款 #{row.pk}',
                         )

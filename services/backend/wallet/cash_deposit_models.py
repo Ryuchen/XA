@@ -24,6 +24,8 @@ class CashDepositTopup(models.Model):
     amount = models.PositiveIntegerField()
     paid_before = models.PositiveIntegerField()
     paid_after = models.PositiveIntegerField()
+    # A receipt is in RMB fen. Posting it preserves any existing fraction of a fen.
+    paid_tail_hundredths = models.PositiveSmallIntegerField(default=0, editable=False)
     target_snapshot = models.PositiveIntegerField()
     reason = models.CharField(max_length=255)
     reference = models.CharField(max_length=100, blank=True, default='')
@@ -38,6 +40,8 @@ class CashDepositTopup(models.Model):
         ordering = ['-id']
         constraints = [
             models.CheckConstraint(condition=models.Q(amount__gt=0), name='cash_deposit_amount_positive'),
+            models.CheckConstraint(condition=models.Q(paid_tail_hundredths__lt=10),
+                                   name='cash_deposit_tail_lt_fen'),
             models.UniqueConstraint(fields=['profile', 'reference_key'], name='unique_cash_deposit_profile_ref'),
             models.UniqueConstraint(fields=['operator', 'client_request_id'], name='unique_cash_deposit_operator_req'),
         ]

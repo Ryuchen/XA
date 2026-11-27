@@ -240,6 +240,110 @@ class CashDepositClearanceApiTest(APITestCase):
         client.credentials(HTTP_AUTHORIZATION='Bearer '+issue_account_tokens(account)[0])
         return client
 
+    def test_verified_cash_in_hundredths_keeps_original_fen_and_seven_day_clock(self):
+        from io import StringIO
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from django.core.management import call_command
+        from django.db import connection
+        from rest_framework.test import APIClient
+        from site_messages.models import DepositEventNotice
+        from wallet.models import CashDepositTopup, DepositPaymentSnapshot, get_platform_wallet
+
+        self.profile.deposit_paid = 0
+        self.profile.save(update_fields=['deposit_paid'])
+        provider = APIClient()
+        provider.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+        legacy_body = {'amount': 1234, 'client_request_id': 'prior-wallet-cash-deposit'}
+        original = provider.post('/api/wallet/deposit/', legacy_body, format='json')
+        self.assertEqual(original.data['code'], 0, original.data)
+        proof = DepositPaymentSnapshot.objects.get(profile=self.profile)
+        store_wallet = get_platform_wallet()
+        for wallet in (self.wallet, store_wallet):
+            wallet.refresh_from_db()
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        replay_legacy = provider.post('/api/wallet/deposit/', legacy_body, format='json').data
+        self.assertEqual(replay_legacy['errorCode'], 'FUND_ALREADY_PROCESSED')
+        self.assertEqual(replay_legacy['fundResult']['data'], original.data['data'])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            posted = self.topup(amount=38766)
+            self.assertEqual(posted.data['code'], 0, posted.data)
+        row = CashDepositTopup.objects.get(profile=self.profile)
+        notice = DepositEventNotice.objects.get(topup=row)
+        self.assertEqual(notice.status, 'SENT', notice.note)
+        self.assertEqual((row.amount, row.paid_before, row.paid_after, row.target_snapshot), (38766, 1234, 40000, 40000))
+        self.assertEqual((row.platform_transaction.amount, row.platform_transaction.coin_units_per_coin), (387660, 100))
+        proof.refresh_from_db()
+        self.assertEqual((proof.amount, proof.provider_transaction.amount, proof.provider_transaction.coin_units_per_coin),
+                         (1234, -1234, 10))
+        replay = self.topup(amount=38766)
+        self.assertEqual(replay.data['data'], posted.data['data'])
+        self.assertEqual(self.topup(amount=38765).status_code, 409)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 0)
+        self.assertEqual(get_platform_wallet().balance, 400000)
+
+        client = self.refund_client()
+        url = f'/api/admin/escorts/{self.profile.pk}/deposit-refund/'
+        first = {'amount': 11, 'reason': '核验原押金退还', 'coin_units_per_coin': 100,
+                 'client_request_id': 'precise-cash-first-return'}
+        self.assertEqual(client.get(url).data['data']['wait_status'], 'WAITING')
+        self.assertEqual(client.post(url, first, format='json').data['code'], 409)
+        due = row.created_at + timedelta(days=7, seconds=1)
+        clock = mysql_settlement_time(due) if connection.vendor == 'mysql' else patch(
+            'django.utils.timezone.now', return_value=due)
+        with clock:
+            # A corrupt original unit must not consume the refundable balance.
+            Transaction.objects.filter(pk=row.platform_transaction_id).update(coin_units_per_coin=10)
+            self.assertEqual(client.post(url, first, format='json').data['code'], 409)
+            Transaction.objects.filter(pk=row.platform_transaction_id).update(coin_units_per_coin=100)
+            result = client.post(url, first, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            repeated = client.post(url, first, format='json').data
+            self.assertEqual(repeated['errorCode'], 'FUND_ALREADY_PROCESSED')
+            self.assertEqual(repeated['fundResult']['data'], result.data['data'])
+            self.assertEqual(client.get(url).data['data']['cleared_at'], row.created_at)
+            report = StringIO()
+            call_command('backfill_deposit_platform_income', stdout=report)
+            self.assertIn('单位为店币百分位', report.getvalue())
+            self.assertIn('EscortProfile.deposit_paid 合计：399989', report.getvalue())
+            self.assertIn('待回补金额 [1]+[1a]-[4]：0', report.getvalue())
+            small_receipt = {'reference': 'BANK-2026-2', 'client_request_id': 'precise-cash-one-fen'}
+            self.assertEqual(self.topup(amount=2, **small_receipt).data['code'], 400)
+            topup = self.topup(amount=1, **small_receipt)
+            self.assertEqual(topup.data['code'], 0, topup.data)
+            small = CashDepositTopup.objects.get(pk=topup.data['data']['id'])
+            self.assertEqual((small.amount, small.paid_before, small.paid_after, small.paid_tail_hundredths),
+                             (1, 39998, 39999, 9))
+            current = client.get(url).data['data']
+            self.assertEqual((current['wait_status'], current['cleared_at']), ('READY', row.created_at))
+            application = provider.post('/api/wallet/deposit-applications/', {
+                'amount': 399999, 'coin_units_per_coin': 100, 'request_id': 'precise-cash-final-return',
+            }, format='json')
+            self.assertEqual(application.data['code'], 0, application.data)
+            application_id = application.data['data']['id']
+            path = f'/api/admin/deposit-applications/{application_id}/process/'
+            approval = {'request_id': 'precise-cash-final-approval', 'reason': '核验最后一笔押金'}
+            rest = client.post(path, approval, format='json')
+            self.assertEqual(rest.data['code'], 0, rest.data)
+            self.assertEqual(client.post(path, approval, format='json').data['data'], rest.data['data'])
+            refund_id = rest.data['data']['refund_transaction_id']
+            pair = Transaction.objects.filter(deposit_pair_id=refund_id).get()
+            both = Transaction.objects.filter(pk__in=[refund_id, pair.pk])
+            both.update(coin_units_per_coin=10)
+            self.assertEqual(client.post(path, approval, format='json').data['code'], 409)
+            both.update(coin_units_per_coin=100)
+        self.profile.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((self.profile.deposit_paid_hundredths, self.wallet.balance, get_platform_wallet().balance),
+                         (0, 400010, 0))
+        self.assertEqual(CashDepositTopup.objects.filter(profile=self.profile).count(), 2)
+        self.assertEqual(list(self.wallet.transactions.filter(tx_type='DEPOSIT', amount__gt=0).order_by('pk')
+            .values_list('amount', 'coin_units_per_coin')), [(11, 100), (399999, 100)])
+
     def test_cash_topup_starts_seven_days_and_partial_refunds_keep_original_start(self):
         from wallet.models import CashDepositTopup
         self.assertEqual(self.topup().data['code'], 0)

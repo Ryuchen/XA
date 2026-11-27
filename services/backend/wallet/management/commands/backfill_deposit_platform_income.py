@@ -36,11 +36,15 @@ from django.db.models import Count, Sum
 
 from users.models import EscortProfile
 from wallet.models import CashDepositTopup, Transaction, Wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
-def _yuan(amount):
-    """内部账务单位 -> 浪花展示值（1 浪花 = 10 单位）。"""
-    return f'{amount / 10:g}'
+def _coin_text(amount, units):
+    whole, fraction = divmod(abs(amount), units)
+    sign = '-' if amount < 0 else ''
+    if not fraction:
+        return f'{sign}{whole}'
+    return f'{sign}{whole}.{fraction:0{len(str(units)) - 1}d}'.rstrip('0')
 
 
 def _display_width(text):
@@ -117,29 +121,37 @@ class Command(BaseCommand):
                 by_user[user_id] = wallet_id
         return by_account, by_user
 
-    def _deposit_by_wallet(self):
-        """按钱包聚合陪玩侧押金流水：``{wallet_id: (笔数, 金额合计)}``。
-
-        口径严格锁死 ``tx_type='DEPOSIT'``，**不含** ``DEPOSIT_INCOME``。
-        新枚举是平台侧的配对入账，混进来会让「已缴押金」的标尺被自己补的数
-        污染——那正是当初否决"复用 DEPOSIT 靠正负区分"的理由。
-        """
+    def _deposit_totals(self):
+        """Read each unit separately and reconcile both sides in hundredths."""
         rows = (
             Transaction.objects
-            .filter(tx_type=Transaction.TxType.DEPOSIT)
-            .values('wallet_id')
+            .filter(tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
+            .values('tx_type', 'wallet_id', 'coin_units_per_coin')
             .annotate(n=Count('id'), total=Sum('amount'))
         )
-        return {r['wallet_id']: (r['n'], r['total'] or 0) for r in rows}
+        by_wallet = {}
+        platform_count = platform_total = 0
+        units = LEGACY_COIN_UNITS
+        for row in rows:
+            units = max(units, row['coin_units_per_coin'])
+            amount = convert_coin_units(row['total'] or 0, row['coin_units_per_coin'], COIN_HUNDREDTHS)
+            if row['tx_type'] == Transaction.TxType.DEPOSIT_INCOME:
+                platform_count += row['n']
+                platform_total += amount
+            else:
+                count, total = by_wallet.get(row['wallet_id'], (0, 0))
+                by_wallet[row['wallet_id']] = (count + row['n'], total + amount)
+        return by_wallet, platform_count, platform_total, units
 
     # -- 报告 -------------------------------------------------------------
 
     def _report(self, top):
         """打印盘点报告，返回汇总 dict（供测试断言）。"""
         by_account, by_user = self._wallet_index()
-        deposit_by_wallet = self._deposit_by_wallet()
-        cash_by_profile = {row['profile_id']: (row['n'], row['total'] or 0) for row in
-            CashDepositTopup.objects.values('profile_id').annotate(n=Count('id'), total=Sum('amount'))}
+        deposit_by_wallet, platform_count, platform_total, units = self._deposit_totals()
+        cash_rows = CashDepositTopup.objects.values('profile_id').annotate(n=Count('id'), total=Sum('amount'))
+        cash_by_profile = {row['profile_id']: (row['n'], convert_coin_units(row['total'] or 0, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
+                           for row in cash_rows}
         cash_count = sum(n for n, _ in cash_by_profile.values())
         cash_total = sum(total for _, total in cash_by_profile.values())
 
@@ -153,9 +165,12 @@ class Command(BaseCommand):
         matched_wallets = set()
 
         profiles = EscortProfile.objects.values_list(
-            'id', 'display_name', 'account_id', 'user_id', 'deposit_paid',
+            'id', 'display_name', 'account_id', 'user_id', 'deposit_paid', 'deposit_paid_tail_hundredths',
         )
-        for pid, name, account_id, user_id, deposit_paid in profiles.iterator():
+        for pid, name, account_id, user_id, fen, tail in profiles.iterator():
+            deposit_paid = convert_coin_units(fen, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) + tail
+            if tail:
+                units = COIN_HUNDREDTHS
             paid_total += deposit_paid
             if deposit_paid:
                 paid_nonzero += 1
@@ -188,14 +203,16 @@ class Command(BaseCommand):
             deposit_by_wallet[wid][1] for wid in orphan_wallets
         )
 
-        platform_rows = Transaction.objects.filter(
-            tx_type=Transaction.TxType.DEPOSIT_INCOME,
-        ).aggregate(n=Count('id'), total=Sum('amount'))
-        platform_count = platform_rows['n'] or 0
-        platform_total = platform_rows['total'] or 0
+        factor = COIN_HUNDREDTHS // units
+        tx_outflow //= factor
+        cash_total //= factor
+        paid_total //= factor
+        platform_total //= factor
+        orphan_flow //= factor
 
         summary = {
             'tx_count': tx_count,
+            'units': units,
             'tx_outflow': tx_outflow,
             'paid_total': paid_total,
             'paid_nonzero': paid_nonzero,
@@ -212,14 +229,16 @@ class Command(BaseCommand):
 
         w = self.stdout.write
         w('=== 押金账务盘点（只读，未写入任何数据）===')
+        if units == COIN_HUNDREDTHS:
+            w('金额单位为店币百分位，人民币收据和历史流水已按原单位换算。')
         w('')
         w(f'[1] 陪玩侧 DEPOSIT 流水：{tx_count} 笔，'
-          f'出账合计 {tx_outflow}（{_yuan(tx_outflow)} 浪花）')
-        w(f'[1a] 线下现金押金登记：{cash_count} 笔，合计 {cash_total}（{_yuan(cash_total)} 浪花）')
+          f'出账合计 {tx_outflow}（{_coin_text(tx_outflow, units)} 浪花）')
+        w(f'[1a] 线下现金押金登记：{cash_count} 笔，合计 {cash_total}（{_coin_text(cash_total, units)} 浪花）')
         w(f'[2] EscortProfile.deposit_paid 合计：{paid_total}'
-          f'（{_yuan(paid_total)} 浪花），其中非零 {paid_nonzero} 名陪玩')
+          f'（{_coin_text(paid_total, units)} 浪花），其中非零 {paid_nonzero} 名陪玩')
         w(f'[3] 差额 [1]+[1a]-[2]：{summary["diff"]}'
-          f'（{_yuan(summary["diff"])} 浪花）')
+          f'（{_coin_text(summary["diff"], units)} 浪花）')
         if summary['diff'] == 0:
             w(self.style.SUCCESS(
                 '    -> 对得上：陪玩侧押金流水与线下补差合计匹配已缴押金，'
@@ -235,9 +254,9 @@ class Command(BaseCommand):
             ))
         w('')
         w(f'[4] 平台侧 DEPOSIT_INCOME 流水：{platform_count} 笔，'
-          f'入账合计 {platform_total}（{_yuan(platform_total)} 浪花）')
+          f'入账合计 {platform_total}（{_coin_text(platform_total, units)} 浪花）')
         w(f'[5] 待回补金额 [1]+[1a]-[4]：{summary["pending_backfill"]}'
-          f'（{_yuan(summary["pending_backfill"])} 浪花）')
+          f'（{_coin_text(summary["pending_backfill"], units)} 浪花）')
         w('    说明：[4] 含修复上线后新产生的正常入账与线下补差，回补只需补 [5] 这部分；'
           '重复执行时 [5] 会收敛到 0，这就是幂等的判据。')
 
@@ -245,7 +264,7 @@ class Command(BaseCommand):
             w('')
             w(self.style.WARNING(
                 f'[!] {len(orphan_wallets)} 个钱包有 DEPOSIT 流水但挂不到陪玩档案，'
-                f'涉及 {orphan_flow}（{_yuan(orphan_flow)} 浪花）。'
+                f'涉及 {orphan_flow}（{_coin_text(orphan_flow, units)} 浪花）。'
             ))
             w(self.style.WARNING(
                 f'    wallet_id: {sorted(orphan_wallets)[:20]}'
@@ -270,9 +289,9 @@ class Command(BaseCommand):
                 for r in mismatched[:top]:
                     w(f'{_pad(r["profile_id"], 8, ">")}  '
                       f'{_pad(_clip(r["display_name"], 20), 20)}'
-                      f'{_pad(r["tx_count"], 6, ">")}{_pad(r["flow"], 14, ">")}'
-                      f'{_pad(r["deposit_paid"], 14, ">")}'
-                      f'{_pad(r["diff"], 14, ">")}')
+                      f'{_pad(r["tx_count"], 6, ">")}{_pad(r["flow"] // factor, 14, ">")}'
+                      f'{_pad(r["deposit_paid"] // factor, 14, ">")}'
+                      f'{_pad(r["diff"] // factor, 14, ">")}')
 
         return summary
 
@@ -295,5 +314,5 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f'盘点完成（只读）：{summary["mismatched_count"]} 名陪玩账实不符，'
             f'待回补 {summary["pending_backfill"]}'
-            f'（{_yuan(summary["pending_backfill"])} 浪花）。'
+            f'（{_coin_text(summary["pending_backfill"], summary["units"])} 浪花）。'
         ))

@@ -11,9 +11,9 @@ _POSTING_RELATIONS = (
 )
 
 
-def _valid_transaction(tx, kind):
+def _valid_transaction(tx, kind, units=COIN_HUNDREDTHS):
     return (tx.tx_type == kind and tx.status == Transaction.Status.SUCCESS
-            and tx.coin_units_per_coin == COIN_HUNDREDTHS and not tx.reversal_of_id
+            and tx.coin_units_per_coin == units and not tx.reversal_of_id
             and tx.balance_before + tx.amount == tx.balance_after and not tx.reversals.exists())
 
 
@@ -55,16 +55,16 @@ def verify_order_deposits(order, *, income_ids):
         raise ValueError('订单存在未核对的押金流水')
 
 
-def verify_deposit_refund_pair(refund, credit, *, account_id, cycle):
+def verify_deposit_refund_pair(refund, credit, *, account_id, cycle, units=COIN_HUNDREDTHS):
     if (refund.amount <= 0 or refund.order_id or not refund.operator_account_id
             or refund.wallet.account_id != account_id or refund.deposit_owner_id != account_id
             or refund.deposit_business_cycle != cycle
-            or not _valid_transaction(refund, Transaction.TxType.DEPOSIT)
+            or not _valid_transaction(refund, Transaction.TxType.DEPOSIT, units)
             or not credit or credit.deposit_pair_id != refund.pk or credit.amount != -refund.amount
             or credit.order_id or credit.deposit_owner_id != account_id or credit.deposit_business_cycle != cycle
             or credit.operator_account_id != refund.operator_account_id or credit.wallet.account_id
             or not credit.wallet.user or credit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-            or not _valid_transaction(credit, Transaction.TxType.DEPOSIT_INCOME)):
+            or not _valid_transaction(credit, Transaction.TxType.DEPOSIT_INCOME, units)):
         raise ValueError('陪玩退押金缺少可核对的门店配对凭证')
     return refund.amount
 

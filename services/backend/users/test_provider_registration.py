@@ -342,6 +342,30 @@ class ProviderRegistrationTests(APITestCase):
             self.assertTrue(response.data['data']['requiresSms'])
             self.assertNotIn('token',response.data['data'])
 
+    def test_cash_approval_posts_original_receipt_in_store_wallet_unit(self):
+        from console.deposit_clearance import refund_wait_state
+        from site_messages.models import DepositEventNotice
+
+        row = self.submit()
+        actor = self.authenticate_admin()
+        store_wallet = get_platform_wallet()
+        store_wallet.coin_units_per_coin = 100
+        store_wallet.save(update_fields=['coin_units_per_coin'])
+        with self.captureOnCommitCallbacks(execute=True):
+            approved = self.approve(row, deposit_paid=40001)
+            self.assertEqual(approved.data['code'], 0, approved.data)
+        self.assertEqual(self.approve(row, deposit_paid=40001).data, approved.data)
+        receipt = CashDepositTopup.objects.get(source_registration=row)
+        wallet = Wallet.objects.get(account_id=receipt.account_id)
+        self.assertEqual((row.deposit_required, receipt.amount, receipt.operator_id), (40000, 40001, actor.pk))
+        self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (0, 100))
+        self.assertEqual(receipt.profile.deposit_paid_hundredths, 400010)
+        self.assertEqual((receipt.platform_transaction.amount, receipt.platform_transaction.coin_units_per_coin), (400010, 100))
+        self.assertEqual(get_platform_wallet().balance, 400010)
+        self.assertEqual(DepositEventNotice.objects.get(topup=receipt).status, 'SENT')
+        wait = refund_wait_state(receipt.profile, wallet)
+        self.assertEqual((wait['status'], wait['cleared_at']), ('WAITING', receipt.created_at))
+
     def test_audit_requires_read_and_audit_permissions(self):
         row=self.submit()
         for permissions in (['registration:view'],['registration:audit'],['escort:edit']):

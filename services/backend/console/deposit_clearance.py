@@ -639,10 +639,21 @@ def _deposit_paid_at(profile, wallet, *, now):
     """Use a verified complete deposit; ambiguous older data needs review."""
     from django.conf import settings
     from wallet.deposit_payment import snapshot_storage_available
-    from wallet.models import CashDepositTopup, DepositPaymentSnapshot, Transaction
+    from wallet.models import CashDepositTopup, DepositPaymentSnapshot, Transaction, Wallet
+    from wallet.money import COIN_HUNDREDTHS
 
     if profile.deposit_mode != 'CASH':
         return None
+    if wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS:
+        from wallet.cash_deposits import verify_cash_deposit_balance
+        store_wallet = Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME,
+            account_id__isnull=True, coin_units_per_coin=COIN_HUNDREDTHS).first()
+        if not store_wallet:
+            return None
+        try:
+            return verify_cash_deposit_balance(profile, wallet, store_wallet, now=now)
+        except ValueError:
+            return None
     cash = CashDepositTopup.objects.filter(profile=profile).select_related(
         'platform_transaction__wallet__user').order_by('-created_at', '-pk').first()
     snapshot_available = snapshot_storage_available()

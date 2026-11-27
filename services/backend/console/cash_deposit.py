@@ -11,9 +11,10 @@ from stores.db import transaction
 from common.media import build_media_url
 from users.models import EscortProfile
 from users.provider_registration import validate_picture
+from wallet.cash_deposits import valid_cash_topup, verify_cash_deposit_balance
 from wallet.models import CashDepositTopup, Transaction, Wallet, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS
-from wallet.services import claim_fund_write, normalize_request_id
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.services import WalletAddressingError, claim_fund_write, get_wallet, normalize_request_id
 
 
 class CashGapReconciliationError(ValueError):
@@ -94,6 +95,12 @@ def register_topup(request, profile_id):
             previous = CashDepositTopup.objects.select_for_update().filter(operator=request.account,
                 client_request_id=request_id).first()
             if previous:
+                if (previous.platform_transaction.coin_units_per_coin == COIN_HUNDREDTHS
+                        and previous.profile_id == profile.pk and previous.account_id == profile.account_id
+                        and previous.account_business_cycle == profile.account.business_cycle
+                        and previous.amount == amount and previous.reference_key == reference_key
+                        and previous.proof_key == proof_key and previous.reason == reason and valid_cash_topup(previous)):
+                    return Response({'code': 0, 'msg': '现金押金补差已登记', 'data': row_data(previous, request)})
                 return Response({'code': 409, 'msg': '该操作已登记，请核对补差记录'}, status=409)
             if reference_key and CashDepositTopup.objects.filter(profile=profile, reference_key=reference_key).exists():
                 return Response({'code': 409, 'msg': '该陪玩已登记此收款凭据，请核对历史记录'}, status=409)
@@ -102,7 +109,8 @@ def register_topup(request, profile_id):
                 if (not reference_key and same_proof.exists()) or (reference_key and same_proof.filter(reference_key__isnull=True).exists()):
                     return Response({'code': 409, 'msg': '该陪玩已登记此凭证图片，请核对历史记录'}, status=409)
             target = profile.effective_deposit_required
-            if amount > max(target - profile.deposit_paid, 0):
+            received = convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            if received > convert_coin_units(target, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) - profile.deposit_paid_hundredths:
                 return Response({'code': 400, 'msg': '补差金额超过当前未缴押金，请刷新后核对'}, status=400)
             from wallet.deposit_cycle import deposit_cycle
             try:
@@ -110,36 +118,51 @@ def register_topup(request, profile_id):
             except ValueError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             platform = get_platform_wallet(for_update=True)
-            if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
-                return Response({'code': 409, 'msg': '线下现金押金的门店记账单位待核对'}, status=409)
-            if platform.balance + amount > 2147483647:
+            units = platform.coin_units_per_coin
+            platform_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+            if platform.balance + platform_amount > coin_amount_limit(units):
                 return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
+            from wallet.models import RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositRecoveryPermit
+            if units == COIN_HUNDREDTHS:
+                if (RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0).exists()
+                        or RefundDepositRecoveryPermit.objects.filter(profile=profile, closed_at__isnull=True).exists()):
+                    return Response({'code': 409, 'msg': '退款押金缺口的原资金单位待核对'}, status=409)
+                try:
+                    owner_wallet = get_wallet(account=profile.account, user_id=profile.user_id,
+                                              create=False, bind_missing=False)
+                    if not owner_wallet or owner_wallet.coin_units_per_coin != units:
+                        raise ValueError('陪玩和门店钱包单位待核对')
+                    verify_cash_deposit_balance(profile, owner_wallet, platform)
+                except (WalletAddressingError, ValueError) as exc:
+                    return Response({'code': 409, 'msg': str(exc)}, status=409)
             allowed, reason_code = claim_fund_write(account=request.account, request_id=request_id,
                 scope='deposit.cash_topup', fingerprint=f'{profile.pk}:{amount}:{reference_key}:{reason}')
             if not allowed:
                 return Response({'code': 409, 'msg': reason_code}, status=409)
             before, paid_before = platform.balance, profile.deposit_paid
-            platform.balance += amount
+            platform.balance += platform_amount
             platform.save(update_fields=['balance'])
             profile.deposit_paid += amount
             profile.save(update_fields=['deposit_paid', 'deposit_business_cycle'])
-            platform_tx = Transaction.objects.create(wallet=platform, amount=amount,
+            platform_tx = Transaction.objects.create(wallet=platform, amount=platform_amount, coin_units_per_coin=units,
+                deposit_owner_id=profile.account_id if units == COIN_HUNDREDTHS else None,
+                deposit_business_cycle=cycle if units == COIN_HUNDREDTHS else None,
                 tx_type=Transaction.TxType.DEPOSIT_INCOME, balance_before=before, balance_after=platform.balance,
                 operator=request.legacy_user, operator_account=request.account,
                 remark=f'线下现金押金补差：陪玩档案 {profile.pk}；{reason}'[:255])
             saved = CashDepositTopup(profile=profile, account=profile.account, operator=request.account,
                 account_business_cycle=cycle,
                 amount=amount, paid_before=paid_before, paid_after=profile.deposit_paid, target_snapshot=target,
+                paid_tail_hundredths=profile.deposit_paid_tail_hundredths,
                 reason=reason, reference=reference, reference_key=reference_key, proof_image=proof or '', proof_key=proof_key,
                 client_request_id=request_id, platform_transaction=platform_tx)
             saved.save()
             # A refund deficit is a separate liability from the deposit
             # balance. Reconcile the same audited receipt before committing.
-            from wallet.models import RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositRecoveryPermit
             from wallet.refund_deposit import apply_cash_topup_locked, protection_enabled
             connection = transaction.get_connection()
             tables = set(connection.introspection.table_names())
-            if RefundDepositDeficit._meta.db_table in tables:
+            if units == LEGACY_COIN_UNITS and RefundDepositDeficit._meta.db_table in tables:
                 if (RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0).exists()
                         and not {RefundDepositCashRepayment._meta.db_table,
                                  RefundDepositRecoveryPermit._meta.db_table}.issubset(tables)):
@@ -148,7 +171,7 @@ def register_topup(request, profile_id):
                     apply_cash_topup_locked(topup=saved, profile=profile, platform=platform)
                 except ValueError as exc:
                     raise CashGapReconciliationError(str(exc)) from exc
-            elif protection_enabled():
+            elif units == LEGACY_COIN_UNITS and protection_enabled():
                 raise CashGapReconciliationError('退款押金缺口数据尚未就绪，请先核对')
             from site_messages.deposit_event_notice import record_topup
             record_topup(saved)

@@ -41,6 +41,7 @@ def record_refund(refund):
 
 def deliver(notice_id):
     from club_accounts.models import ClubAccount
+    from wallet.cash_deposits import valid_cash_topup
     from wallet.models import CashDepositTopup, Transaction
     from .models import DepositEventNotice, Message
     from .notifier import notify_messages_after_commit
@@ -56,15 +57,8 @@ def deliver(notice_id):
         valid = type(cycle) is int and cycle > 0
         if valid and notice.kind == 'TOPUP':
             topup = CashDepositTopup.objects.select_related('profile', 'platform_transaction__wallet__user').filter(pk=notice.topup_id).first()
-            tx = topup.platform_transaction if topup else None
             valid = bool(topup and topup.account_id == notice.account_id and topup.profile.account_id == notice.account_id
-                and topup.account_business_cycle == cycle and topup.amount > 0
-                and topup.paid_after == topup.paid_before + topup.amount and tx
-                and tx.tx_type == 'DEPOSIT_INCOME' and tx.status == 'SUCCESS' and tx.amount == topup.amount
-                and tx.coin_units_per_coin == LEGACY_COIN_UNITS
-                and tx.operator_account_id == topup.operator_id and tx.balance_after == tx.balance_before + tx.amount
-                and tx.wallet.user and tx.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
-                and not tx.reversal_of_id and not tx.reversals.exists())
+                and topup.account_business_cycle == cycle and valid_cash_topup(topup))
         elif valid and notice.kind == 'REFUND':
             tx = Transaction.objects.select_related('wallet').filter(pk=notice.refund_id).first()
             pair = Transaction.objects.select_related('wallet__user').filter(deposit_pair_id=notice.refund_id).first()

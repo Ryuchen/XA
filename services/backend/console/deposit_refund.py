@@ -317,11 +317,13 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         if platform_wallet.coin_units_per_coin != units:
             return 409, '陪玩和门店钱包单位待核对', None
         if units == COIN_HUNDREDTHS:
+            from wallet.cash_deposits import verify_cash_deposit_balance
             from wallet.precise_earnings_deposit import verify_earnings_deposit_balance
-            if profile.deposit_mode != 'EARNINGS':
-                return 409, '现金押金的百分位退还凭证待核对', None
             try:
-                verify_earnings_deposit_balance(profile, escort_wallet, platform_wallet)
+                if profile.deposit_mode == 'CASH':
+                    verify_cash_deposit_balance(profile, escort_wallet, platform_wallet)
+                else:
+                    verify_earnings_deposit_balance(profile, escort_wallet, platform_wallet)
             except ValueError as exc:
                 return 409, str(exc), None
 
