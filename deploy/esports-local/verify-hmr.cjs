@@ -56,6 +56,7 @@ async function until(condition, timeout = 20000) {
       const response = await page.goto(`http://${host}${base}`, { waitUntil: 'domcontentloaded' });
       assert.equal(response.status(), 200);
       await until(() => frames.some(event => event.type === 'connected'));
+      if (inDocker && product === 'admin') await page.getByLabel('管理员账号').waitFor();
       const source = path.join(repo, 'fronted', product, 'src', 'index.css');
       const before = hash(source), stat = fs.statSync(source);
       const start = frames.length;

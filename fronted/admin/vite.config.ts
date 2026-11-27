@@ -12,6 +12,7 @@ const proxyTarget = {
 export default defineConfig({
   base: process.env.XA_BASE_PATH || '/',
   plugins: [react(), tailwindcss()],
+  optimizeDeps: { include: ['react/jsx-dev-runtime'] },
   resolve: { alias: { '@': resolve(import.meta.dirname, 'src') }, dedupe: ['react', 'react-dom'] },
   server: {
     host: process.env.XA_DEV_HOST || '127.0.0.1', port: Number(process.env.XA_DEV_PORT || 13103), strictPort: true,
