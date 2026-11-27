@@ -113,7 +113,8 @@ class AdminUserSerializer(EntityNumberModelSerializer):
     date_joined = serializers.DateTimeField(source='created_at', read_only=True)
     inviter_name = serializers.SerializerMethodField()
     boss_type_name = serializers.CharField(source='boss_type.name', read_only=True)
-    wallet_balance = serializers.SerializerMethodField()
+    wallet_balance = serializers.IntegerField(source='wallet.balance', read_only=True, default=None)
+    coin_units_per_coin = serializers.IntegerField(source='wallet.coin_units_per_coin', read_only=True, default=None)
 
     class Meta:
         model = ClubAccount
@@ -122,7 +123,7 @@ class AdminUserSerializer(EntityNumberModelSerializer):
             'phone', 'avatar_url', 'openid', 'is_phone_verified', 'is_openid_bound',
             'is_active', 'inviter', 'inviter_name', 'inviter_commission_rate',
             'boss_type', 'boss_type_name', 'boss_no', 'can_login', 'can_view',
-            'wallet_balance',
+            'wallet_balance', 'coin_units_per_coin',
             'last_active_at', 'date_joined', 'created_at',
         ]
         read_only_fields = ['username', 'openid', 'date_joined', 'created_at']
@@ -131,10 +132,6 @@ class AdminUserSerializer(EntityNumberModelSerializer):
         if not obj.inviter_id:
             return ''
         return obj.inviter.nickname or obj.inviter.username
-
-    def get_wallet_balance(self, obj):
-        wallet = getattr(obj, 'wallet', None)
-        return wallet.balance if wallet else None
 
     # 封禁流程真正翻转的开关，与 console.ban_utils.BAN_LOCKED_FIELDS 同源。
     # 两处必须一致：一边锁 A 一边拦 B，报错文案就会开始说谎。

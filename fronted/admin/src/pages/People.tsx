@@ -194,7 +194,9 @@ export function UsersPage() {
                 key: "wallet_balance",
                 label: "钱包余额",
                 render: (row) => (
-                  <DataValue known={row.wallet_balance != null}>{amountToXaCoin(row.wallet_balance)} {coinUnit()}</DataValue>
+                  <DataValue known={row.wallet_balance != null}>
+                    {amountToXaCoin(row.wallet_balance, row.coin_units_per_coin)} {coinUnit()}
+                  </DataValue>
                 ),
               },
               {

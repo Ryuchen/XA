@@ -105,10 +105,14 @@ class FormOptionsView(APIView):
         pagination = ConsolePagination()
         page = pagination.paginate_queryset(qs, request, view=self)
         if resource == 'users':
-            data = [{
-                'id': account.pk, 'username': account.username, 'nickname': account.nickname,
-                'boss_no': account.account_no, 'wallet_balance': getattr(getattr(account, 'wallet', None), 'balance', 0),
-            } for account in page]
+            data = []
+            for account in page:
+                wallet = getattr(account, 'wallet', None)
+                data.append({
+                    'id': account.pk, 'username': account.username, 'nickname': account.nickname,
+                    'boss_no': account.account_no, 'wallet_balance': wallet.balance if wallet else None,
+                    'coin_units_per_coin': wallet.coin_units_per_coin if wallet else None,
+                })
         elif resource in ('audition-bosses', 'audition-providers'):
             data = [{'id': account.pk, 'username': account.username, 'nickname': account.nickname,
                      'account_no': account.account_no} for account in page]

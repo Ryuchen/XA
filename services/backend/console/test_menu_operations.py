@@ -41,6 +41,28 @@ class MenuOperationsTest(APITestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         return response.data.get('data')
 
+    def test_boss_wallet_balance_reads_use_each_wallet_unit_and_preserve_unknown(self):
+        from wallet.services import get_wallet
+        wallet = get_wallet(account=self.boss_account, user=self.boss)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=1395)
+        url = f'/api/admin/users/{self.boss_account.pk}/'
+        lookup = '/api/admin/options/users/'
+        query = {'keyword': self.boss_account.account_no}
+        detail = self.ok(self.client.get(url))
+        options = self.ok(self.client.get(lookup, query))
+        self.assertEqual(len(options['list']), 1)
+        for result in (detail, options['list'][0]):
+            self.assertEqual((result['wallet_balance'], result['coin_units_per_coin']), (1395, 100))
+
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=10, balance=139)
+        detail = self.ok(self.client.get(url))
+        self.assertEqual((detail['wallet_balance'], detail['coin_units_per_coin']), (139, 10))
+        Wallet.objects.filter(pk=wallet.pk).update(account=None)
+        for result in (self.ok(self.client.get(url)), self.ok(self.client.get(lookup, query))['list'][0]):
+            self.assertEqual((result['wallet_balance'], result['coin_units_per_coin']), (None, None))
+        wallet.refresh_from_db()
+        self.assertIsNone(wallet.account_id)
+
     def test_configuration_forms_create_edit_read_and_delete(self):
         future = (timezone.now() + timedelta(days=30)).isoformat()
         past = (timezone.now() - timedelta(hours=1)).isoformat()
