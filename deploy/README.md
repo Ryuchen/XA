@@ -52,6 +52,8 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 | --- | --- |
 | 启动、查看状态、打开入口 | `./deploy/dev.sh Up` · `./deploy/dev.sh Status` · `./deploy/dev.sh Open` |
 | 重启后端与 Celery、重载网关 | `./deploy/dev.sh RestartBackend` · `./deploy/dev.sh Reload` |
+| 日常快速回归 | `./deploy/dev.sh Test` |
+| 本机联调，先确认五入口，再跑双店和三端回归 | `./deploy/dev.sh Test integration` |
 | 五入口、控制库和两店库、Worker | `./deploy/dev.sh Verify` |
 | 五入口 Playwright 与 Vite HMR | `./deploy/dev.sh Verify --hmr` |
 | Django 和迁移一致性 | `./deploy/dev.sh Manage check` · `./deploy/dev.sh Manage makemigrations --check --dry-run` |
@@ -65,6 +67,8 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 开发用的控制库、声浪店库和兴安店库分别由 `control-db`、`store-a-db` 和 `store-b-db` 承载。MySQL 回归另用 `db`，测试账号只授予所需测试 schema 权限。Django 生成的 `test_xa_test_…` 由测试运行器管理。同类 MySQL 回归串行复用专用库。单库入口默认执行预约数据库时钟，双店入口默认执行预约转单行锁专项。部分历史测试要求自己的独立数据库注册方式，应按对应专题的命令执行。测试进程使用独立的缓存、消息通道和媒体目录。
 
 独立数据库容器可用于已登记的控制库或单店故障演练。当前 `Verify` 仅验证容器、域名和基础服务可用性。首版单列公众号微信 H5、短信及线下收付款的真实验收。KOOK 与企业微信集成在后续付费模块中单独排期。
+
+日常回归、本机联调和发布验收按[项目测试清单](../docs/development/10-测试发布与回滚.md)执行。同一轮测试可把多个 Django 模块作为一个命令的参数，复用数据库初始化。测试之间需要不同设置或不同实际渠道时，分别留证。
 
 [Windows/WSL 入口](esports-local/README.md)为历史环境记录。正式发布编排见 [compose](compose/README.md)，发布审批见[总体规划 M8](../docs/development/26-企业级总体规划.md#m8-生产就绪与灰度上线)。
 

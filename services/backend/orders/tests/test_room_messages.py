@@ -99,7 +99,9 @@ class RoomMessagesTests(APITestCase):
 
 
 @skipUnless('store_b' in settings.DATABASES, 'requires isolated two-store databases')
-@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], ORIGINAL_ATTRIBUTION_ENABLED=False)
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], ORIGINAL_ATTRIBUTION_ENABLED=False,
+                   CHANNEL_LAYERS={'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}},
+                   STORE_CHANNEL_LAYER={'BACKEND': 'channels.layers.InMemoryChannelLayer'})
 class RoomMessagesStoresTest(APITestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
 
@@ -117,6 +119,7 @@ class RoomMessagesStoresTest(APITestCase):
                 client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer '+issue_account_tokens(owner)[0])
                 rows.append((store, client, order.pk, owner.pk))
         self.assertEqual(rows[0][2], rows[1][2])
+        self.assertEqual(rows[0][3], rows[1][3])
         url = f'/api/orders/orders/{rows[0][2]}/room/messages/'
         layer = get_channel_layer()
         channels = []

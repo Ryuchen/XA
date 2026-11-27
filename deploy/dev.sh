@@ -84,6 +84,71 @@ verify() {
   fi
 }
 
+test_frontend() {
+  compose run --rm dependencies sh -c \
+    'sh /opt/esports-local/install-deps.sh && npm run typecheck && npm test && npm run build'
+}
+
+test_backend() {
+  local profile="$1" test_settings
+  local -a run_options=()
+  shift
+  case "$profile" in
+    TestSQLite) test_settings=config.test_settings ;;
+    TestMigrations) test_settings=config.migration_test_settings ;;
+    TestMySQL|TestMulti)
+      compose --profile test up -d --wait db
+      test_settings=config.container_test_settings
+      if [[ "$profile" == TestMulti ]]; then
+        test_settings=config.multitenant_mysql_test_settings
+        if [[ $# -eq 0 ]]; then
+          set -- orders.tests.test_reservation_transfer_schedule_mysql
+        fi
+      elif [[ $# -eq 0 ]]; then
+        set -- orders.tests.test_reservation_clock_mysql
+      fi
+      # Docker's unique container name serializes runs that share a fixed test schema.
+      run_options=(--name "xa-docker-local-$profile")
+      set -- --keepdb "$@"
+      ;;
+  esac
+  compose --profile test run --rm --build ${run_options[@]+"${run_options[@]}"} backend-test python manage.py test \
+    --noinput --settings="$test_settings" "$@"
+}
+
+test_suite() {
+  if [[ $# -gt 1 ]]; then
+    echo '用法为 deploy/dev.sh Test [quick|integration]' >&2
+    return 2
+  fi
+  case "${1:-quick}" in
+    quick)
+      test_backend TestSQLite \
+        stores.test_license_policy.LicensePolicyTests \
+        stores.tests_runtime.StoreRuntimeDatabaseTest.test_jwt_cannot_resolve_overlapping_account_in_another_store \
+        orders.tests.test_release_flow.ReleaseFlowTest.test_manual_receipt_to_order_to_report_to_wallet \
+        orders.tests.test_release_flow.ReleaseFlowTest.test_receipt_and_request_replay_cannot_credit_again \
+        engagement.test_funding_wallet.FundingWalletTest.test_mixed_recharge_and_partial_refund_restore_exact_sources \
+        orders.tests.test_audition_recording.AuditionRecordingTests.test_single_application_requires_owned_recording_and_boss_can_listen \
+        wallet.tests.WithdrawApplyTest.test_apply_success_freezes_balance \
+        chat.test_account_workflow.AccountSupportChatTest.test_new_boss_can_chat_and_staff_can_find_current_identity
+      ;;
+    integration)
+      verify
+      test_backend TestMulti \
+        console.test_order_export_multistore_mysql \
+        orders.tests.test_staff_audition_mysql \
+        orders.tests.test_audition_lifecycle_mysql \
+        orders.tests.test_reservation_transfer_schedule_mysql
+      test_frontend
+      ;;
+    *)
+      echo '用法为 deploy/dev.sh Test [quick|integration]' >&2
+      return 2
+      ;;
+  esac
+}
+
 case "$action" in
   Up)
     compose build provision
@@ -108,36 +173,11 @@ case "$action" in
     [[ "${1:-}" =~ ^[0-9]{11}$ ]] || { echo '用法为 deploy/dev.sh Sms <本机测试手机号>' >&2; exit 2; }
     compose exec -T sms-outbox redis-cli GET "xa:sms:$1"
     ;;
-  TestFrontend)
-    compose run --rm dependencies sh -c \
-      'sh /opt/esports-local/install-deps.sh && npm run typecheck && npm test && npm run build'
-    ;;
-  TestSQLite|TestMigrations|TestMySQL|TestMulti)
-    run_options=()
-    case "$action" in
-      TestSQLite) test_settings=config.test_settings ;;
-      TestMigrations) test_settings=config.migration_test_settings ;;
-      TestMySQL|TestMulti)
-        compose --profile test up -d --wait db
-        test_settings=config.container_test_settings
-        if [[ "$action" == TestMulti ]]; then
-          test_settings=config.multitenant_mysql_test_settings
-          if [[ $# -eq 0 ]]; then
-            set -- orders.tests.test_reservation_transfer_schedule_mysql
-          fi
-        elif [[ $# -eq 0 ]]; then
-          set -- orders.tests.test_reservation_clock_mysql
-        fi
-        # Docker's unique container name serializes runs that share a fixed test schema.
-        run_options=(--name "xa-docker-local-$action")
-        set -- --keepdb "$@"
-        ;;
-    esac
-    compose --profile test run --rm --build ${run_options[@]+"${run_options[@]}"} backend-test python manage.py test \
-      --noinput --settings="$test_settings" "$@"
-    ;;
+  Test) test_suite "$@" ;;
+  TestFrontend) test_frontend ;;
+  TestSQLite|TestMigrations|TestMySQL|TestMulti) test_backend "$action" "$@" ;;
   *)
-    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|TestFrontend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
+    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|Test [quick|integration]|TestFrontend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
     exit 2
     ;;
 esac
