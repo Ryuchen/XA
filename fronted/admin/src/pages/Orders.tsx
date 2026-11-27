@@ -832,7 +832,8 @@ function OrderDetail({
                             <dt>累计追回收益</dt>
                             <dd>
                               {amountToXaCoin(
-                                row.refund_summary.recovered_amount
+                                row.refund_summary.recovered_amount,
+                                row.refund_summary.recovered_coin_units_per_coin
                               )}{" "}
                               {coinUnit()}
                             </dd>
@@ -857,7 +858,7 @@ function OrderDetail({
                               {refund.recovered_amount != null && (
                                 <p>
                                   已追回{" "}
-                                  {amountToXaCoin(refund.recovered_amount)}{" "}
+                                  {amountToXaCoin(refund.recovered_amount, refund.recovered_coin_units_per_coin)}{" "}
                                   {coinUnit()}
                                 </p>
                               )}

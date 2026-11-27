@@ -14,6 +14,7 @@ from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
+from .precise_negotiation import terms_unit
 from .refunds import authorized_refund
 
 
@@ -135,6 +136,7 @@ def prepare_locked(case_id, proposal_id, *, operator):
             from .ordinary_addon_prior_refund import verify_locked
             verify_locked(order)
     plans = []
+    burden_units = terms_unit(proposal.precise_basis)
     for term in proposal.provider_terms:
         account_id = term['account_id']
         assignment, profile = assignments[account_id], profiles.get(account_id)
@@ -160,16 +162,26 @@ def prepare_locked(case_id, proposal_id, *, operator):
             wallet = None
         pending = min(term['burden_units'], term['original_income_units'])
         remaining = term['burden_units'] - pending
-        if remaining and wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+        deposit_available = profile.deposit_paid
+        if burden_units == COIN_HUNDREDTHS:
+            from wallet.deposit_amounts import precise_cash_deposit_ready
+            if (not wallet or (wallet.account_id, wallet.user_id) != (account_id, assignment.provider_id)
+                    or assignment.provider_business_cycle != assignment.provider_account.business_cycle
+                    or not precise_cash_deposit_ready(profile)):
+                raise ValidationError('陪玩百分位钱包、押金或业务周期待核对')
+            deposit_available = 0
+        if remaining and wallet and wallet.coin_units_per_coin != burden_units:
             raise ValidationError('陪玩钱包的百分位退款承担待核对')
         available = min(remaining, wallet.balance if wallet else 0)
         remaining -= available
-        deposit = min(remaining, profile.deposit_paid)
+        deposit = min(remaining, deposit_available)
         shortfall = remaining - deposit
         plans.append({'account_id': account_id, 'assignment': assignment, 'profile': profile, 'wallet': wallet,
                       'pending_units': pending, 'wallet_units': available, 'deposit_units': deposit,
                       'shortfall_units': shortfall})
     if any(item['shortfall_units'] for item in plans):
+        if burden_units == COIN_HUNDREDTHS:
+            raise ValidationError('陪玩可用钱包余额不足，本次不能退款')
         raise ValidationError('陪玩待结算收益、可用余额及押金不足，本次不能退款')
     return {'order': order, 'case': case, 'proposal': proposal, 'calculation': calculation, 'providers': plans}
 
@@ -276,14 +288,18 @@ def verify_execution(execution):
     from .addon_main_deduction import deductions_at
     prior_addon_deductions = deductions_at(case.order, before=execution.created_at)
     terms = {item['account_id']: item for item in proposal.provider_terms}
+    burden_units = terms_unit(proposal.precise_basis)
     if [row.account_id for row in rows] != sorted(terms):
         raise ValidationError('协商退款陪玩承担记录不完整')
     for row in rows:
         term = terms[row.account_id]
-        if (row.assignment.order_id != case.order_id or row.assignment.provider_account_id != row.account_id
+        if (row.coin_units_per_coin != burden_units or row.assignment.order_id != case.order_id
+                or row.assignment.provider_account_id != row.account_id
                 or row.original_income != term['original_income_units']
-                or (not transfer_evidence and row.original_income != row.assignment.provider_income
+                or (burden_units == LEGACY_COIN_UNITS and not transfer_evidence and row.original_income != row.assignment.provider_income
                     - prior_addon_deductions.get(row.account_id, 0))
+                or (burden_units == COIN_HUNDREDTHS and (row.deposit_deduction or row.retained_income
+                    or row.original_income != proposal.precise_basis['commissioned_full_refund']['provider_income']))
                 or row.burden != term['burden_units']
                 or row.retained_income != term['retained_units']
                 or row.original_income != row.pending_deduction + row.retained_income
@@ -293,6 +309,7 @@ def verify_execution(execution):
         if row.wallet_deduction:
             if (not wallet_tx or wallet_tx.order_id != case.order_id or wallet_tx.tx_type != 'REFUND'
                     or wallet_tx.amount != -row.wallet_deduction or wallet_tx.status != 'SUCCESS'
+                    or wallet_tx.coin_units_per_coin != burden_units
                     or wallet_tx.wallet.account_id != row.account_id or wallet_tx.wallet.user_id != row.assignment.provider_id
                     or wallet_tx.operator_account_id != execution.operator_id or wallet_tx.operator_id != refund.operator_id
                     or wallet_tx.balance_after != wallet_tx.balance_before + wallet_tx.amount
@@ -327,6 +344,8 @@ def verify_execution(execution):
             'share_id':assignment.pk, 'entitlement':term['original_income_units'],
             'amount':term['burden_units'] if term else 0,
             'retained':term['retained_units'] if term else assignment.provider_income}
+        if burden_units != LEGACY_COIN_UNITS:
+            expected['coin_units_per_coin'] = burden_units
         if not isinstance(item, dict) or type(item.get('settled')) is not bool or {k:v for k,v in item.items() if k != 'settled'} != expected:
             raise ValidationError('协商退款分摊记录已变化')
         if assignment.pk in matched:
@@ -334,7 +353,10 @@ def verify_execution(execution):
         matched.add(assignment.pk)
     if matched != set(by_assignment):
         raise ValidationError('协商退款分摊记录不完整')
-    if (sum(row.burden for row in rows) - refund.amount != execution.rounding_to_store_units
+    burden_base = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, burden_units)
+    rounding = convert_coin_units(execution.rounding_to_store_units, LEGACY_COIN_UNITS, burden_units)
+    if (sum(row.burden for row in rows) - burden_base != rounding
+            or refund.recovered_coin_units_per_coin != burden_units
             or refund.recovered_amount != sum(row.wallet_deduction + row.deposit_deduction for row in rows)):
         raise ValidationError('协商退款分摊或追回合计异常')
     return rows
@@ -402,6 +424,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
+    burden_units = terms_unit(proposal.precise_basis)
     if order.funding_terms is None and order.point_allocations.exists() and not precise:
         raise ValidationError('历史付款来源须先核对，暂不能自动退款')
     payment = order.transactions.select_for_update().select_related('wallet').get(
@@ -428,7 +451,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             'account_id':assignment.provider_account_id, 'user_id':assignment.provider_id,
             'share_id':assignment.pk, 'entitlement':term['original_income_units'] if term else income, 'amount':amount,
             'retained':term['retained_units'] if term else income,
-            'settled':bool(assignment.settled_at)})
+            'settled':bool(assignment.settled_at),
+            **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,
@@ -478,6 +502,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         if item['wallet_units']:
             before = wallet.balance; wallet.balance -= item['wallet_units']; wallet.save(update_fields=['balance'])
             wallet_tx = Transaction.objects.create(wallet=wallet, order=order, tx_type='REFUND', amount=-item['wallet_units'],
+                coin_units_per_coin=burden_units,
                 balance_before=before, balance_after=wallet.balance, operator=legacy_operator, operator_account=operator,
                 remark=f'协商退款承担：{order.order_no}')
         if item['deposit_units']:
@@ -489,9 +514,11 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             account_id=item['account_id'], original_income=term['original_income_units'], burden=term['burden_units'],
             pending_deduction=item['pending_units'], wallet_deduction=item['wallet_units'],
             deposit_deduction=item['deposit_units'], retained_income=term['retained_units'],
+            coin_units_per_coin=burden_units,
             wallet_transaction=wallet_tx, deposit_deficit=deficit)
     refund.recovered_amount = sum(item['wallet_units'] + item['deposit_units'] for item in plan['providers'])
-    refund.save(update_fields=['recovered_amount', 'benefit_effects', 'customer_transaction'])
+    refund.recovered_coin_units_per_coin = burden_units
+    refund.save(update_fields=['recovered_amount', 'recovered_coin_units_per_coin', 'benefit_effects', 'customer_transaction'])
     from django.utils import timezone
     order.payment_status = order.PaymentStatus.REFUNDED if proposal.refund_units == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = timezone.now()

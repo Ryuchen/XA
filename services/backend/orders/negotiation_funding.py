@@ -8,11 +8,11 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from users.models import EscortProfile
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from wallet.models import Wallet
 
 
-def funding_preview(order, terms):
+def funding_preview(order, terms, *, units=LEGACY_COIN_UNITS):
     rows = {row.provider_account_id: row for row in order.providers.all()}
     results = []
     for term in terms:
@@ -28,14 +28,21 @@ def funding_preview(order, terms):
                 or profile.deposit_paid < 0):
             raise ValidationError('陪玩钱包或押金记录待核对')
         available = wallets[0].balance if wallets else 0
+        deposit_available = profile.deposit_paid
+        if units == COIN_HUNDREDTHS:
+            from wallet.deposit_amounts import precise_cash_deposit_ready
+            if (not precise_cash_deposit_ready(profile) or not wallets
+                    or (wallets[0].account_id, wallets[0].user_id) != (account_id, share.provider_id)):
+                raise ValidationError('陪玩百分位钱包或现金押金待核对')
+            deposit_available = 0
         remaining = term['burden_units']
         pending = min(remaining, term['original_income_units'])
         remaining -= pending
-        if remaining and wallets and wallets[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+        if remaining and wallets and wallets[0].coin_units_per_coin != units:
             raise ValidationError('陪玩钱包的百分位退款承担待核对')
         wallet_part = min(remaining, available)
         remaining -= wallet_part
-        deposit_part = min(remaining, profile.deposit_paid)
+        deposit_part = min(remaining, deposit_available)
         remaining -= deposit_part
         results.append({'account_id':account_id, 'pending_income_units':pending,
                         'wallet_units':wallet_part, 'deposit_units':deposit_part,

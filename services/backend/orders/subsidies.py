@@ -8,9 +8,9 @@ from django.db.models import BigIntegerField, Case, CharField, Exists, F, OuterR
 from .financial_lock import lock_order_money
 from .models import Order, OrderPlatformSubsidyShare
 from .subsidy_wallet import (
-    precise_subsidy_deposit_ready, requires_native_subsidy, subsidy_amount_hundredths,
-    subsidy_postings, verified_subsidy_wallet_pair,
+    requires_native_subsidy, subsidy_amount_hundredths, subsidy_postings, verified_subsidy_wallet_pair,
 )
+from wallet.deposit_amounts import precise_cash_deposit_ready
 from wallet.income import hold_provider_income
 from wallet.models import Transaction, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit
@@ -365,7 +365,7 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
         amount = None if requires_native_subsidy(order, share) else share.amount
     if amount is None:
         raise ClockConflict('安全箱补贴的原份额和门店钱包单位待核对')
-    if units == COIN_HUNDREDTHS and not precise_subsidy_deposit_ready(profile):
+    if units == COIN_HUNDREDTHS and not precise_cash_deposit_ready(profile):
         raise ClockConflict('安全箱补贴的陪玩押金或退款补差待核对')
     if units == COIN_HUNDREDTHS and subsidy_postings(order).exists():
         raise ClockConflict('安全箱未支付份额已有补贴流水，需人工核对')

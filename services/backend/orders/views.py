@@ -956,8 +956,8 @@ class CreateOrderView(APIView):
                 if expected_amount is None or submitted_units != units:
                     return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                      'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
-                from .subsidy_wallet import precise_subsidy_deposit_ready
-                if not precise_subsidy_deposit_ready(native_subsidy_profile):
+                from wallet.deposit_amounts import precise_cash_deposit_ready
+                if not precise_cash_deposit_ready(native_subsidy_profile):
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                      'msg': '安全箱补贴的陪玩押金或退款补差待核对'}, status=409)
                 from wallet.models import Wallet

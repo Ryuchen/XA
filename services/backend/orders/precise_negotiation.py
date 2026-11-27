@@ -6,7 +6,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import Transaction
 
 from .precise_settlement_models import OrderPreciseSettlement
-from .settlement import SettlementError
+from .settlement import SettlementError, compute_provider_income
 
 
 def applies(order):
@@ -23,6 +23,11 @@ def request_amount(order, amount, units):
     return convert_coin_units(amount, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
 
 
+def terms_unit(basis):
+    return (COIN_HUNDREDTHS if isinstance(basis, dict) and basis.get('commissioned_full_refund') is not None
+            else LEGACY_COIN_UNITS)
+
+
 def project_amounts(result, basis, *, amount_fields=(), row_field=None, row_amount_fields=()):
     if basis is None:
         return result
@@ -32,12 +37,12 @@ def project_amounts(result, basis, *, amount_fields=(), row_field=None, row_amou
         if name in result:
             result[name] = convert_coin_units(result[name], LEGACY_COIN_UNITS, units)
     if row_field is not None and row_field in result:
-        result[row_field] = [{**row, **{name: convert_coin_units(row[name], LEGACY_COIN_UNITS, units)
+        result[row_field] = [{**row, **{name: convert_coin_units(row[name], terms_unit(basis), units)
                                          for name in row_amount_fields if name in row}} for row in result[row_field]]
     return result
 
 
-def basis_for(order, *, lock, refund=None):
+def basis_for(order, *, lock, refund=None, shop_transaction_id=None):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_settlement import verify_plan
@@ -48,16 +53,19 @@ def basis_for(order, *, lock, refund=None):
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
             or not order.in_service_at or not refund and (order.consumption_confirmed_at or order.settled_at)
-            or order.provider_income != order.amount or order.shop_income or order.inviter_commission
+            or order.inviter_commission
             or order.addon_intents.filter(payment__isnull=False).exists()
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()):
         raise ValidationError('当前百分位订单的协商资金待核对')
     assignment = assignments[0]
-    if (assignment.provider_income != order.amount or assignment.settlement_base != order.amount
-            or assignment.commission_type != 'PERCENT' or assignment.commission_rate != 0
-            or not assignment.provider_business_cycle):
+    rate = assignment.commission_rate
+    if (assignment.settlement_base != order.amount or assignment.commission_type != 'PERCENT'
+            or not 0 <= rate < 100 or not assignment.provider_business_cycle
+            or assignment.provider_income != compute_provider_income(order.amount, 'PERCENT', rate)
+            or order.provider_income != assignment.provider_income or order.shop_income != order.amount - order.provider_income
+            or (rate and (order.original_amount != order.amount or order.inviter_account_id or order.inviter_id))):
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
     if not refund:
         try:
@@ -65,11 +73,13 @@ def basis_for(order, *, lock, refund=None):
         except SettlementError as exc:
             raise ValidationError('百分位原分账待核对') from exc
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    provider_amount = compute_provider_income(paid, 'PERCENT', rate)
     share = plan.shares.filter(assignment=assignment).first()
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
-            or plan.shop_income or plan.shop_transaction_id or plan.finalized_at or plan.paid_amount != paid
+            or plan.shop_income != paid - provider_amount or plan.shop_transaction_id or plan.finalized_at
+            or plan.paid_amount != paid
             or share.posted_at or share.income_transaction_id or share.settlement_base != paid
-            or share.commission_rate != 0 or share.provider_income != paid
+            or share.commission_rate != rate or share.provider_income != provider_amount
             or (share.provider_id, share.provider_account_id, share.provider_business_cycle) != (
                 assignment.provider_id, assignment.provider_account_id, assignment.provider_business_cycle)
             or (order.provider_id, order.provider_account_id) != (share.provider_id, share.provider_account_id)):
@@ -80,14 +90,19 @@ def basis_for(order, *, lock, refund=None):
     if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS or payment.wallet.coin_units_per_coin != COIN_HUNDREDTHS
             or payment.wallet.user_id != order.customer_id or payment.amount != -paid
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
-            or order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME', 'GIFT'), status='SUCCESS').exists()
+            or order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME', 'GIFT'), status='SUCCESS')
+                .exclude(pk=shop_transaction_id).exists()
             or not sources or any(source.kind != 'PREPAID' or source.refunded_amount != (source.amount if refund else 0)
                                   for source in sources)):
         raise ValidationError('百分位协商付款或原本金流水待核对')
-    return {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': share.pk,
+    result = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': share.pk,
             'scope': share.provider_account_id, 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
             'snapshot_id': snapshot.pk, 'started_at': order.in_service_at.isoformat(),
             'sources': [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]}
+    if rate:
+        result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
+                                               'shop_income': plan.shop_income}
+    return result
 
 
 def preview(order, scope, amount, *, lock):
@@ -96,24 +111,85 @@ def preview(order, scope, amount, *, lock):
     basis = basis_for(order, lock=lock)
     if scope != [basis['scope']]:
         raise ValidationError('受影响的陪玩与原分账不一致')
+    term_units = terms_unit(basis)
+    commissioned = basis.get('commissioned_full_refund')
+    burden = convert_coin_units(amount, LEGACY_COIN_UNITS, term_units)
+    original_income = commissioned['provider_income'] if commissioned else amount
     return {'refund_units': amount, 'rounding_to_store_units': 0, 'precise_basis': basis,
-            'provider_terms': [{'account_id': scope[0], 'retained_units': 0, 'additional_units': 0,
-                                'original_income_units': amount, 'burden_units': amount}]}
+            'provider_terms': [{'account_id': scope[0], 'retained_units': 0, 'additional_units': burden - original_income,
+                                'original_income_units': original_income, 'burden_units': burden}]}
+
+
+def verify_commissioned_report(order, assignment, report, clock):
+    from club_accounts.models import LegacyAccountMap
+    from .service_settlement import _verify_legacy_report_review
+    if (not report or report.order_id != order.pk
+            or (report.provider_id, report.provider_account_id) != (assignment.provider_id, assignment.provider_account_id)
+            or (report.amount, report.payout_amount, report.commission_rate)
+                != (assignment.settlement_base, assignment.provider_income, assignment.commission_rate)
+            or not report.auditor_id or not report.auditor_account_id
+            or not LegacyAccountMap.objects.filter(
+                legacy_user_id=report.auditor_id, account_id=report.auditor_account_id).exists()):
+        raise SettlementError('百分位协商的报单或审核归属待核对')
+    _verify_legacy_report_review(order, report, clock)
 
 
 def verify_refund(execution):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
-    basis = basis_for(order, lock=True, refund=refund)
+    basis = basis_for(order, lock=True, refund=refund, shop_transaction_id=execution.shop_transaction_id)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    commissioned = basis.get('commissioned_full_refund')
+    recovery = paid - commissioned['provider_income'] if commissioned else 0
+    expected_refund_ids = {tx.pk}
+    if commissioned:
+        from django.conf import settings
+        shares = list(execution.shares.select_related('wallet_transaction', 'assignment', 'settled_report')[:2])
+        if len(shares) != 1 or not shares[0].wallet_transaction_id:
+            raise ValidationError('陪玩百分位退款承担流水待核对')
+        share = shares[0]
+        debit = share.wallet_transaction
+        if (tx.pk >= debit.pk or not execution.accepted_at <= refund.created_at <= tx.created_at
+                <= execution.created_at <= debit.created_at):
+            raise ValidationError('陪玩百分位退款承担流水时间待核对')
+        expected_refund_ids.add(debit.pk)
+        shop = execution.shop_transaction
+        from wallet.settlement_clocks import receipt, require_clock, verify
+        if execution.finalized_at:
+            report = share.settled_report
+            if (not share.settled_at or share.assignment.settled_at != share.settled_at
+                    or not debit.created_at <= share.settled_at <= execution.finalized_at
+                    or not report or not report.audited_at or not report.submitted_at
+                    or not report.submitted_at <= report.audited_at <= share.settled_at):
+                raise ValidationError('百分位协商逐席成熟时间待核对')
+            if (not shop or shop.order_id != order.pk or shop.tx_type != Transaction.TxType.SHOP_INCOME
+                    or shop.status != Transaction.Status.SUCCESS or shop.coin_units_per_coin != COIN_HUNDREDTHS
+                    or not debit.pk < shop.pk or not execution.finalized_at <= shop.created_at
+                    or shop.amount != recovery or shop.balance_after != shop.balance_before + recovery
+                    or shop.wallet.account_id or not shop.wallet.user_id
+                    or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
+                    or shop.reversal_of_id or shop.reversals.exists()):
+                raise ValidationError('百分位协商门店收入待核对')
+            try:
+                clock = require_clock()
+                verify_commissioned_report(order, share.assignment, report, clock)
+                verify(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE', execution.finalized_at, clock)
+            except SettlementError as exc:
+                raise ValidationError('百分位协商门店结算时钟待核对') from exc
+        elif shop is not None or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
+            raise ValidationError('百分位协商未成熟时出现门店流水')
     if (proposal.precise_basis != basis or refund.amount != order.amount or refund.customer_transaction_id != tx.pk
-            or order.payment_status != order.PaymentStatus.REFUNDED or refund.recovered_amount
+            or order.payment_status != order.PaymentStatus.REFUNDED or refund.recovered_amount != recovery
+            or refund.recovered_coin_units_per_coin != terms_unit(basis)
+            or execution.rounding_to_store_units or execution.rounding_transaction_id or execution.inviter_transaction_id
+            or not commissioned and execution.shop_transaction_id
             or execution.finalized_at != order.settled_at
             or (order.consumption_confirmed_at and not execution.finalized_at)
             or tx.coin_units_per_coin != COIN_HUNDREDTHS or tx.amount != paid
             or tx.wallet_id != basis['wallet_id'] or tx.created_at < execution.accepted_at
             or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
-            or list(order.transactions.filter(tx_type='REFUND', status='SUCCESS').values_list('pk', flat=True)) != [tx.pk]):
+            or set(order.transactions.filter(tx_type='REFUND', status='SUCCESS').values_list('pk', flat=True))
+                != expected_refund_ids):
         raise ValidationError('百分位协商退款凭证待核对')
     return tx
 

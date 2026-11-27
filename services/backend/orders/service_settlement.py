@@ -11,7 +11,7 @@ from django.db.models import F
 from club_accounts.models import LegacyAccountMap
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import get_wallet
 from wallet.settlement_clocks import (
     ClockConflict, receipt as clock_receipt, record as record_clock, require_clock, validate_receipt,
@@ -36,8 +36,14 @@ def legacy_report_clock_chain_enabled(order):
     """Only the ordinary versioned service path uses legacy report receipts."""
     from engagement.selected_funding_precision import uses_precise_funding
     if (not supports_partial_service_settlement(order) or (order.funding_terms is not None and not uses_precise_funding(order))
-            or order.source_order_id or order.refund_records.exists()):
+            or order.source_order_id):
         return False
+    if order.refund_records.exists():
+        from .models import NegotiationExecution
+        if not NegotiationExecution.objects.filter(refund__order=order,
+                refund__recovered_coin_units_per_coin=COIN_HUNDREDTHS,
+                proposal__precise_basis__commissioned_full_refund__isnull=False).exists():
+            return False
     from .models import OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentSettlementManifest
     if (OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()

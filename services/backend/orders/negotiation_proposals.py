@@ -288,6 +288,10 @@ def serialize(proposal, *, actor, staff=False):
             points_values = verified_asset_terms(proposal)
     from .points_negotiation_preview import provider_burden_base
     burden_base = provider_burden_base(proposal.refund_units, points_values)
+    from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+    from .precise_negotiation import project_amounts, terms_unit
+    rounding = (0 if subsidy else convert_coin_units(sum(item['burden_units'] for item in proposal.provider_terms),
+                terms_unit(proposal.precise_basis), LEGACY_COIN_UNITS) - burden_base)
     from .points_negotiation_termination import available_for_order as points_termination_available
     points_execution_available = points_termination_available(proposal.case.order)
     if points_values is not None and points_values.get('prior_refund_id'):
@@ -341,14 +345,13 @@ def serialize(proposal, *, actor, staff=False):
             **({'refund_coin_sources': {'prepaid_units': points_values['prepaid_units'], 'gift_units': points_values['gift_units'],
                                          'compensation_units': points_values['compensation_units']}}
                if points_values is not None and (staff or mine.role == 'BOSS') else {}),
-            **({'rounding_to_store_units': 0 if subsidy else sum(item['burden_units'] for item in proposal.provider_terms) - burden_base}
+            **({'rounding_to_store_units': rounding}
                if staff or mine.role == 'BOSS' else {}),
             'created_at':proposal.created_at, 'accepted_at':proposal.accepted_at,
             'my_decision':None if staff else mine.accepted,
             **({'request_id':proposal.request_id, 'created_by_id':proposal.created_by_id} if staff else {}),
             'decisions':[{'account_id':row.account_id, 'role':row.role, 'accepted':row.accepted,
                           'decided_at':row.decided_at} for row in visible_decisions]}
-    from .precise_negotiation import project_amounts
     return project_amounts(result, proposal.precise_basis, amount_fields=('refund_units', 'rounding_to_store_units'),
                            row_field='provider_terms', row_amount_fields=(
                                'retained_units', 'original_income_units', 'burden_units', 'additional_units'))

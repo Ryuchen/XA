@@ -918,8 +918,24 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         from club_accounts.models import LegacyAccountMap
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
+    precise_recovery = False
     for row in rows:
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
+        allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
+        commissioned = row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
+            isinstance(allocation, dict) and allocation.get('coin_units_per_coin') == COIN_HUNDREDTHS
+            for allocation in allocations)
+        exact = None
+        if commissioned:
+            precise_recovery = True
+            from wallet.settlement_display import _precise_refunded_share
+            exact = _precise_refunded_share(order)
+            if exact and (exact.execution.refund_id != row.pk or exact.coin_units_per_coin != COIN_HUNDREDTHS):
+                exact = None
+            if detailed or customer_owner:
+                tx = exact.execution.customer_transaction if exact else None
+                item['wallet_credit'] = ({'amount': tx.amount, 'coin_units_per_coin': tx.coin_units_per_coin,
+                                          'transaction_id': tx.pk} if tx else None)
         if (detailed or customer_owner) and requires_proof(row, order):
             try:
                 credit = mixed_return_posted(row)
@@ -953,15 +969,23 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 recovery_lines = recovery_lines.select_related('wallet', 'reversal_transaction', 'original_transaction')
             lines = list(recovery_lines)
         if detailed:
-            item.update(recovered_amount=row.recovered_amount,benefit_effects=row.benefit_effects,
-                negotiated_allocation=row.negotiated_allocation,
+            item.update(recovered_amount=(exact.wallet_deduction if exact else None) if commissioned else row.recovered_amount,
+                benefit_effects=row.benefit_effects, negotiated_allocation=row.negotiated_allocation,
                 recovery_lines=[{'original_transaction_id':r.original_transaction_id,'reversal_transaction_id':r.reversal_transaction_id,
                 'wallet_id':r.wallet_id,'account_id':owner_account_id(r.wallet),'tx_type':r.reversal_transaction.tx_type,'amount':r.amount,
                 'coin_units_per_coin':r.reversal_transaction.coin_units_per_coin,'source':r.source} for r in lines])
+            if commissioned:
+                item['recovered_coin_units_per_coin'] = COIN_HUNDREDTHS
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'allocation_id': funding.pk,
                 'receipt_id': funding.receipt_id} if funding else None)
             all_lines.extend(item['recovery_lines'])
+        elif provider and commissioned:
+            mine = exact if exact and exact.account_id == account.pk else None
+            item.update(recovered_amount=mine.wallet_deduction if mine else None,
+                referral_recovered_amount=0 if mine else None,
+                negotiated_provider_burden=mine.burden if mine else None,
+                negotiated_provider_retained=mine.retained_income if mine else None)
         elif provider:
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
@@ -980,7 +1004,22 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             'remaining_amount':None if hidden_scoped_refunds else max(0,order.amount-total),
             'refund_count':len(rows),'created_at':rows[0].created_at,'reason':rows[0].reason,'records':records}
     if detailed:
-        data.update(recovered_amount=sum(r.recovered_amount for r in rows),recovery_lines=all_lines,benefit_effects=rows[0].benefit_effects)
+        units = COIN_HUNDREDTHS if precise_recovery else LEGACY_COIN_UNITS
+        recovered = (sum(convert_coin_units(item['recovered_amount'],
+                         item.get('recovered_coin_units_per_coin', LEGACY_COIN_UNITS), units)
+                         for item in records) if all(item['recovered_amount'] is not None for item in records) else None)
+        data.update(recovered_amount=recovered,recovery_lines=all_lines,benefit_effects=rows[0].benefit_effects)
+        if precise_recovery:
+            data['recovered_coin_units_per_coin'] = units
+    elif provider and precise_recovery:
+        if len(records) != 1 or records[0]['recovered_amount'] is None:
+            data['income_breakdown_unavailable'] = True
+            return data
+        receipt = records[0]
+        data.update(income_coin_units_per_coin=COIN_HUNDREDTHS, recovered_amount=receipt['recovered_amount'],
+            negotiated_provider_burden=receipt['negotiated_provider_burden'],
+            negotiated_provider_retained=receipt['negotiated_provider_retained'], net_income=-receipt['recovered_amount'],
+            referral_recovered_amount=0, referral_net_income=0, remaining_frozen_amount=0)
     elif provider:
         wallets = evidence['wallets'] if evidence is not None else [r for r in Wallet.objects.filter(pk__in=order.transactions.values('wallet_id')) if owner_account_id(r) == account.pk]
         owned = [r.pk for r in wallets]

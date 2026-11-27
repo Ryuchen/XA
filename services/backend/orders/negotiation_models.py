@@ -202,12 +202,13 @@ class NegotiationExecutionShare(models.Model):
     execution = models.ForeignKey(NegotiationExecution, on_delete=models.PROTECT, related_name='shares')
     assignment = models.ForeignKey('orders.OrderProvider', on_delete=models.PROTECT, related_name='+')
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
-    original_income = models.PositiveIntegerField()
-    burden = models.PositiveIntegerField()
-    pending_deduction = models.PositiveIntegerField()
-    wallet_deduction = models.PositiveIntegerField()
-    deposit_deduction = models.PositiveIntegerField()
-    retained_income = models.PositiveIntegerField()
+    original_income = models.PositiveBigIntegerField()
+    burden = models.PositiveBigIntegerField()
+    pending_deduction = models.PositiveBigIntegerField()
+    wallet_deduction = models.PositiveBigIntegerField()
+    deposit_deduction = models.PositiveBigIntegerField()
+    retained_income = models.PositiveBigIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=10, editable=False)
     wallet_transaction = models.OneToOneField('wallet.Transaction', null=True, blank=True,
                                                on_delete=models.PROTECT, related_name='+')
     deposit_deficit = models.OneToOneField('wallet.RefundDepositDeficit', null=True, blank=True,
@@ -222,6 +223,9 @@ class NegotiationExecutionShare(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['execution', 'account'], name='neg_exec_share_account_uniq'),
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin=10)
+                                   | models.Q(coin_units_per_coin=100, deposit_deduction=0),
+                                   name='neg_exec_share_coin_units_valid'),
             models.CheckConstraint(condition=models.Q(burden=models.F('pending_deduction') + models.F('wallet_deduction') + models.F('deposit_deduction')),
                                    name='neg_exec_burden_balanced'),
             models.CheckConstraint(condition=models.Q(original_income=models.F('pending_deduction') + models.F('retained_income')),

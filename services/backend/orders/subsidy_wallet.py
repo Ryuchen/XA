@@ -128,19 +128,6 @@ def precise_subsidy_income(order, share):
     return {**unknown, 'expected_income': 0, 'posted_income': 0, 'posted_at': share.paid_at}
 
 
-def precise_subsidy_deposit_ready(profile):
-    """Confirm this cash-deposit recipient has no recovery to apply."""
-    from django.db.models import Q
-    from wallet.models import RefundDepositDeficit, RefundDepositRecoveryPermit
-    if (not profile or not profile.account_id or profile.deposit_mode != 'CASH'
-            or profile.deposit_paid_hundredths < convert_coin_units(
-                profile.effective_deposit_required, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
-        return False
-    owner = Q(profile_id=profile.pk) | Q(account_id=profile.account_id)
-    return (not RefundDepositDeficit.objects.filter(owner, remaining__gt=0).exists()
-            and not RefundDepositRecoveryPermit.objects.filter(owner, closed_at__isnull=True).exists())
-
-
 def _valid_precise_clock_history(order, share):
     from .settlement import SettlementError
     from .subsidies import _share_ready, _verify_direct_clock_history

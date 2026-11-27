@@ -489,10 +489,8 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
         return assignment_expected_income(obj)
 
     def get_precise_income(self, obj):
-        if obj.order.amount:
-            return None
         from wallet.settlement_display import precise_provider_income
-        return precise_provider_income(obj.order, obj.provider_account_id, obj.provider_id)
+        return precise_provider_income(obj.order, obj.provider_account_id, obj.provider_id, include_addons=False)
 
     def get_transferable_income(self, obj):
         if getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):

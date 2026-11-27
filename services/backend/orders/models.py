@@ -1705,7 +1705,8 @@ class OrderRefund(models.Model):
     customer_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
         null=True, blank=True, related_name='ordinary_customer_refund')
     amount = models.PositiveIntegerField()
-    recovered_amount = models.PositiveIntegerField(default=0)
+    recovered_amount = models.PositiveBigIntegerField(default=0)
+    recovered_coin_units_per_coin = models.PositiveSmallIntegerField(default=10, editable=False)
     reason = models.CharField(max_length=1000)
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name='+')
     operator_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, null=True, related_name='+')
@@ -1717,7 +1718,11 @@ class OrderRefund(models.Model):
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=['order','client_request_id'],name='unique_order_refund_request')]
+        constraints = [
+            models.UniqueConstraint(fields=['order','client_request_id'],name='unique_order_refund_request'),
+            models.CheckConstraint(condition=models.Q(recovered_coin_units_per_coin__in=[10, 100]),
+                                   name='order_refund_recovery_unit_valid'),
+        ]
 
 
 class OrderFinancialLock(models.Model):

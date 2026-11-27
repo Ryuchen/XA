@@ -233,8 +233,11 @@ def precise_order_income(order):
         income = precise_subsidy_income(order, funded)['expected_income']
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': income,
                 'shop_income': 0 if income is not None else None}
-    if _precise_refunded_share(order):
-        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': 0, 'shop_income': 0}
+    refunded = _precise_refunded_share(order)
+    if refunded:
+        commissioned = refunded.execution.proposal.precise_basis.get('commissioned_full_refund')
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': 0,
+                'shop_income': commissioned['shop_income'] if commissioned else 0}
     projection = _precise_projection(order)
     if projection is None:
         return None

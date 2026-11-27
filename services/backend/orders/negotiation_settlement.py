@@ -9,11 +9,13 @@ from stores.db import transaction
 from club_accounts.models import LegacyAccountMap
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction, get_platform_wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .financial_lock import lock_existing_order_money, lock_order_money
 from .models import NegotiationExecution, OrderOriginalShareTransfer
 from .negotiation_execution import verify_execution
+from .precise_negotiation import terms_unit
 from .settlement import SettlementError, assert_order_conserved
 
 
@@ -250,7 +252,8 @@ def _report_income(report, *, display_only=False):
             return True, None
 
 
-def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INCOME', platform=False):
+def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INCOME', platform=False,
+                  units=LEGACY_COIN_UNITS):
     if not amount:
         if tx is not None:
             raise SettlementError('零收益却存在结算流水')
@@ -258,7 +261,8 @@ def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INC
     wallet = get_platform_wallet(for_update=True) if platform else get_wallet(
         user_id=user_id, account_id=account_id, for_update=True)
     if (not tx or tx.order_id != order.pk or tx.wallet_id != wallet.pk or tx.tx_type != kind
-            or tx.status != 'SUCCESS' or tx.amount != amount or tx.reversal_of_id or tx.reversals.exists()
+            or tx.status != 'SUCCESS' or tx.amount != amount or tx.coin_units_per_coin != units
+            or tx.reversal_of_id or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount):
         raise SettlementError('协商收益结算流水待核对')
     if kind == 'INCOME' and not platform and tx.remark == f'订单收入：{order.order_no}':
@@ -277,16 +281,18 @@ def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INC
                 raise SettlementError('收益缺少退款押金补差记录')
 
 
-def _credit(order, *, amount, kind, remark, event, trace_id, account_id=None, user_id=None, platform=False):
+def _credit(order, *, amount, kind, remark, event, trace_id, account_id=None, user_id=None, platform=False,
+            units=LEGACY_COIN_UNITS):
     if not amount:
         return None
     wallet = get_platform_wallet(for_update=True) if platform else get_wallet(
         user_id=user_id, account_id=account_id, for_update=True)
-    if not wallet.is_active or wallet.balance + amount > 2147483647:
+    if not wallet.is_active or wallet.balance + amount > coin_amount_limit(units):
         raise SettlementError('收益钱包不可用或余额超过系统范围')
     from .services import _credit_wallet
     return _credit_wallet(order=order, amount=amount, tx_type=kind, remark=remark, event=event,
-                          trace_id=trace_id, user_id=user_id, account_id=account_id, platform=platform)
+                          trace_id=trace_id, user_id=user_id, account_id=account_id, platform=platform,
+                          coin_units_per_coin=units, log_after_commit=units == COIN_HUNDREDTHS)
 
 
 def negotiated_aftersale_start(order, execution, assignment, share):
@@ -498,6 +504,9 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         raise SettlementError('主单推荐佣金快照待核对')
     net_inviter_commission = (order.amount - refund_amount) * referral_rate // 100
     net_store_income = order.shop_income + order.inviter_commission - net_inviter_commission
+    burden_units = terms_unit(execution.proposal.precise_basis)
+    if burden_units == COIN_HUNDREDTHS:
+        net_store_income = execution.proposal.precise_basis['commissioned_full_refund']['shop_income']
     expected_status = (order.PaymentStatus.PAID if is_zero else order.PaymentStatus.REFUNDED
                        if refund_amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED)
     if (order.payment_status != expected_status or (not is_zero and not order.refunded_at)
@@ -533,15 +542,21 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     unaffected_keys = {str(row.pk) for row in rows if row.provider_account_id not in by_account}
     if set(execution.unaffected_report_evidence) - unaffected_keys:
         raise SettlementError('未受影响陪玩的报单凭证异常')
-    if sum(row.retained_income for row in affected) + sum(row.provider_income for row in rows
-            if row.provider_account_id not in by_account) + order.inviter_commission + order.shop_income + execution.rounding_to_store_units != (
-            order.amount - refund_amount + recovered_amount):
+    unaffected_income = sum(row.provider_income for row in rows if row.provider_account_id not in by_account)
+    if (sum(row.retained_income for row in affected) + net_store_income + convert_coin_units(
+            unaffected_income + net_inviter_commission + execution.rounding_to_store_units,
+            LEGACY_COIN_UNITS, burden_units) != convert_coin_units(
+                order.amount - refund_amount, LEGACY_COIN_UNITS, burden_units) + recovered_amount):
         raise SettlementError('协商退款后的收益不守恒')
     from .aftersale_scope import applies_to
     open_cases = list(order.aftersales.filter(status='OPEN'))
     reports = {row.provider_account_id: row for row in order.provider_reports.select_for_update().filter(
         provider_account_id__in=[row.provider_account_id for row in rows])}
-    now = now or timezone.now()
+    clock = None
+    if burden_units == COIN_HUNDREDTHS:
+        from wallet.settlement_clocks import require_clock
+        clock = require_clock()
+    now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:
         return []
     from .services import missing_report_evidence, refresh_escort_status
@@ -571,6 +586,9 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         if (report.provider_id != user_id or report.payout_amount != assignment.provider_income
                 or missing_report_evidence(report)):
             raise SettlementError('陪玩报单或原收益凭证待核对')
+        if clock:
+            from .precise_negotiation import verify_commissioned_report
+            verify_commissioned_report(order, assignment, report, clock)
         if order.transactions.filter(tx_type='INCOME', status='SUCCESS', wallet__account_id=account_id,
                                      remark=f'订单收入：{order.order_no}').exists():
             raise SettlementError('陪玩已有未关联的收益流水')
@@ -606,7 +624,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             if execution.finalized_at != order.settled_at:
                 raise SettlementError('协商订单最终结算状态不一致')
             _check_credit(execution.shop_transaction, order=order, amount=net_store_income,
-                          kind='SHOP_INCOME', platform=True)
+                          kind='SHOP_INCOME', platform=True, units=burden_units)
             _check_credit(execution.rounding_transaction, order=order, amount=execution.rounding_to_store_units,
                           kind='SHOP_INCOME', platform=True)
             _check_credit(execution.inviter_transaction, order=order, amount=net_inviter_commission,
@@ -630,13 +648,22 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                         remaining=net_inviter_commission)
             execution.shop_transaction = _credit(order, amount=net_store_income,
                 kind='SHOP_INCOME', remark=f'平台收入：{order.order_no}', event='order.settle.platform',
-                trace_id=trace_id, platform=True)
+                trace_id=trace_id, platform=True, units=burden_units)
             execution.rounding_transaction = _credit(order, amount=execution.rounding_to_store_units,
                 kind='SHOP_INCOME', remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding',
                 trace_id=trace_id, platform=True)
             execution.finalized_at = now
             execution.save(update_fields=['inviter_transaction', 'shop_transaction', 'rounding_transaction', 'finalized_at'])
             order.settled_at = now; order.save(update_fields=['settled_at'])
+            if clock:
+                from wallet.settlement_clocks import record
+                from .precise_negotiation import verify_refund
+                record(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE', clock)
+                execution.refund.order = order
+                try:
+                    verify_refund(execution)
+                except ValidationError as exc:
+                    raise SettlementError('百分位协商结算凭证待核对') from exc
     return settled_users
 
 

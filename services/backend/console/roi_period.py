@@ -294,6 +294,7 @@ def ordinary_negotiation_cost(order, start, end):
     if execution and execution.proposal.precise_basis is not None:
         from orders.financial_lock import lock_order_money
         from orders.negotiation_termination import verify_termination_evidence
+        from orders.precise_negotiation import terms_unit
         try:
             with transaction.atomic():
                 from django.conf import settings
@@ -307,9 +308,13 @@ def ordinary_negotiation_cost(order, start, end):
                 verify_termination_evidence(execution)
                 payment = order.precise_settlement.payment
                 refund_at = ordinary_refund_event_time(execution.refund)
-                return {'provider': (order.provider_income if start <= payment.created_at < end else 0)
+                units = terms_unit(execution.proposal.precise_basis)
+                original_income = (order.precise_settlement.shares.get().provider_income
+                                   if units == COIN_HUNDREDTHS else order.provider_income)
+                return {'provider': (original_income if start <= payment.created_at < end else 0)
                                     - (sum(share.burden for share in shares) if start <= refund_at < end else 0),
-                        'referral': 0, 'gift_compensation': 0}
+                        'referral': 0, 'gift_compensation': 0,
+                        **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}
         except (ValidationError, DjangoValidationError):
             return None
     payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', amount__lt=0))
