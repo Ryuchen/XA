@@ -15,7 +15,9 @@ from rest_framework import serializers
 
 from orders.models import AfterSale, Order, OrderPlatformSubsidyShare, OrderStatusLog
 from orders.refunds import PAID_STATES, with_net_amount
-from orders.subsidy_wallet import verified_subsidy_wallet_pair
+from orders.subsidy_wallet import (
+    precise_subsidy_income, requires_native_subsidy, subsidy_amount_hundredths, verified_subsidy_wallet_pair,
+)
 from wallet.models import RechargeRecord, Transaction
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.recharge_receipts import recharges_with_posted_principal
@@ -627,26 +629,33 @@ def refunded_referral_cost(order):
 
 
 def subsidy_liability(share):
+    """Return the original unpaid or actual paid subsidy in coin hundredths."""
     assignment = share.assignment
     if assignment.order_id != share.subsidy.order_id:
         return None
     if not share.paid_at:
         if share.expense_transaction_id or share.income_transaction_id or assignment.settled_at:
             return None
-        return share.amount
+        order = share.subsidy.order
+        if requires_native_subsidy(order, share):
+            return subsidy_amount_hundredths(order, share)
+        return convert_coin_units(share.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     if share.amount == 0 and not share.expense_transaction_id and not share.income_transaction_id:
+        order = share.subsidy.order
+        if requires_native_subsidy(order, share):
+            return precise_subsidy_income(order, share)['posted_income']
         return 0 if assignment.settled_at else None
     pair = verified_subsidy_wallet_pair(share, allow_legacy_expense_reversal=True)
     if not pair:
         return None
     _, expense = pair
     if expense.coin_units_per_coin == COIN_HUNDREDTHS:
-        return share.amount
+        return -expense.amount
     reversals = list(Transaction.objects.filter(reversal_of=expense, status='SUCCESS'))
     if any(row.wallet_id != expense.wallet_id or row.amount < 0 for row in reversals):
         return None
     amount = -(expense.amount + sum(row.amount for row in reversals))
-    return amount if amount >= 0 else None
+    return convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if amount >= 0 else None
 
 
 def operating_roi(first, last):
@@ -737,7 +746,7 @@ def operating_roi(first, last):
     provider_cost = sum(convert_coin_units(row['provider'], row.get('coin_units_per_coin', LEGACY_COIN_UNITS), COIN_HUNDREDTHS)
                         for row in event_costs.values())
     referral_cost = sum(row['referral'] for row in event_costs.values())
-    subsidy_cost = 0
+    subsidy_cost_hundredths = 0
     unknown, unknown_referral, unknown_subsidy = [], [], []
     for order in rows:
         referral = refunded_referral_cost(order) if order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED') else order.inviter_commission
@@ -812,13 +821,16 @@ def operating_roi(first, last):
                 continue
             value = agreement_period_cost(order, execution, start, end)
             agreement_costs[order.pk] = value
+            if value is not None:
+                value = convert_coin_units(value, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         else:
             value = subsidy_liability(share)
         if value is None:
             unknown_subsidy.append(share.subsidy.order_id)
         else:
-            subsidy_cost += raw_to_fen(value)
+            subsidy_cost_hundredths += value
     unknown_subsidy.extend(agreement_order_ids - seen_subsidy_orders)
+    subsidy_cost = raw_to_fen(subsidy_cost_hundredths, COIN_HUNDREDTHS)
     costs = list(OperatingCost.objects.filter(is_void=False, day__gte=first, day__lte=last).select_related('category', 'channel'))
     daily = defaultdict(lambda: {'ad_spend_fen': 0, 'other_cost_fen': 0})
     ad_spend = other_cost = 0

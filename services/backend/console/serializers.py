@@ -477,6 +477,7 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
     provider_name = serializers.SerializerMethodField()
     expected_income = serializers.SerializerMethodField()
     transferable_income = serializers.SerializerMethodField()
+    precise_income = serializers.SerializerMethodField()
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
@@ -489,6 +490,12 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
     def get_expected_income(self, obj):
         from wallet.reporting import assignment_expected_income
         return assignment_expected_income(obj)
+
+    def get_precise_income(self, obj):
+        if obj.order.amount:
+            return None
+        from wallet.settlement_display import precise_provider_income
+        return precise_provider_income(obj.order, obj.provider_account_id, obj.provider_id)
 
     def get_transferable_income(self, obj):
         if getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
@@ -509,7 +516,8 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
             'id', 'provider', 'provider_name', 'provider_name_snapshot',
             'commission_type', 'commission_type_display',
             'commission_rate', 'commission_fixed',
-            'settlement_base', 'provider_income', 'expected_income', 'transferable_income', 'settled_at', 'released_at', 'created_at',
+            'settlement_base', 'provider_income', 'expected_income', 'precise_income', 'transferable_income',
+            'settled_at', 'released_at', 'created_at',
         ]
 
     def get_provider_name(self, obj):
@@ -556,8 +564,13 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
 
     def get_prestart_handoff_available(self, obj):
         from django.conf import settings
-        return bool(getattr(settings, 'PRESTART_HANDOFF_ENABLED', False) and obj.status == Order.Status.GRABBED
-                    and obj.payment_status == Order.PaymentStatus.PAID and not obj.in_service_at and not obj.is_gift_snapshot)
+        if (not getattr(settings, 'PRESTART_HANDOFF_ENABLED', False) or obj.status != Order.Status.GRABBED
+                or obj.payment_status != Order.PaymentStatus.PAID or obj.in_service_at or obj.is_gift_snapshot):
+            return False
+        if obj.amount == 0 and getattr(obj, 'platform_subsidy', None):
+            from orders.subsidy_wallet import requires_native_subsidy
+            return not requires_native_subsidy(obj)
+        return True
 
     def get_prestart_legacy_minimum(self, obj):
         if (not self.get_prestart_handoff_available(obj) or

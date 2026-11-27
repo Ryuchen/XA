@@ -405,8 +405,12 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 if count_capacity_orders(account_id=account_id, exclude_order_ids=[order.pk]) >= current_capacity_limit():
                     raise IllegalTransitionError('接替陪玩接单名额已满')
         subsidy = OrderPlatformSubsidy.objects.select_for_update().filter(order=order).first()
-        if subsidy and required_team_size(order) != 1:
-            raise IllegalTransitionError('多人补贴订单的分摊基数需先核对')
+        if subsidy:
+            from .subsidy_wallet import requires_native_subsidy
+            if requires_native_subsidy(order):
+                raise IllegalTransitionError('百分位安全箱的改派补贴须先核对')
+            if required_team_size(order) != 1:
+                raise IllegalTransitionError('多人补贴订单的分摊基数需先核对')
         from .transfer_limit import record_locked
         seat_events = record_locked(order, commands)
         from wallet.refund_recovery_order import sample_unstarted_clock

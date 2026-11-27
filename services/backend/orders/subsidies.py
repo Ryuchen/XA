@@ -3,14 +3,17 @@
 This module is enabled only for the staged VIP safety-box settlement path.
 """
 from stores.db import transaction
-from django.db.models import Exists, OuterRef, Q, Sum
+from django.db.models import BigIntegerField, Case, CharField, Exists, F, OuterRef, Q, Value, When
 
 from .financial_lock import lock_order_money
 from .models import Order, OrderPlatformSubsidyShare
-from .subsidy_wallet import precise_legacy_subsidy_supported, subsidy_postings, verified_subsidy_wallet_pair
+from .subsidy_wallet import (
+    precise_subsidy_deposit_ready, requires_native_subsidy, subsidy_amount_hundredths,
+    subsidy_postings, verified_subsidy_wallet_pair,
+)
 from wallet.income import hold_provider_income
 from wallet.models import Transaction, get_platform_wallet
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit
 from wallet.services import get_wallet
 from wallet.settlement_clocks import (
     ClockConflict, clock_scope, receipt as clock_receipt, record as record_clock,
@@ -211,6 +214,72 @@ def pending_subsidy_shares():
             subsidy__order__settled_at__isnull=True, _negotiated=True)))
 
 
+def with_subsidy_obligation(shares):
+    """Group pending obligations while rejecting mismatched precise receipts."""
+    from coupons.models import UserCoupon
+    from django.db.models.functions import Cast, Concat, Greatest
+    from django.db.models.lookups import LessThan, LessThanOrEqual
+
+    scale = COIN_HUNDREDTHS // LEGACY_COIN_UNITS
+    order_entries = Transaction.objects.filter(order_id=OuterRef('subsidy__order_id'))
+    native_payment = order_entries.filter(tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS)
+    extra_entries = order_entries.exclude(pk=OuterRef('precise_entitlement__payment_id'))
+    reversals = Transaction.objects.filter(reversal_of_id=OuterRef('precise_entitlement__payment_id'))
+    voucher = UserCoupon.objects.filter(
+        pk=OuterRef('subsidy__coupon_id_snapshot'), order_id=OuterRef('subsidy__order_id'),
+        account_id=OuterRef('subsidy__order__customer_account_id'),
+        business_cycle=OuterRef('subsidy__order__business_cycle'),
+        status=UserCoupon.Status.USED, used_at__isnull=False,
+        coupon__scope='SAFE_BOX', coupon__discount_type='RATE', coupon__discount_rate=0,
+        coupon__grant_key__startswith=Concat(
+            Value('vip-safe:'), Cast(OuterRef('subsidy__order__customer_account_id'), CharField()), Value(':'),
+            Cast(OuterRef('subsidy__order__business_cycle'), CharField()), Value(':')),
+    )
+    basis = Cast('subsidy__basis', BigIntegerField()) * scale
+    amount = F('precise_entitlement__amount_hundredths')
+    cut = basis - Cast(amount, BigIntegerField())
+    percent_numerator = basis * F('precise_entitlement__entry__commission_rate')
+    # Compare the exact integer quotient bounds without SQL floating point.
+    percent = (Q(precise_entitlement__entry__commission_type='PERCENT')
+               & Q(LessThanOrEqual(cut * 100, percent_numerator), LessThan(percent_numerator, (cut + 1) * 100)))
+    fixed = Q(precise_entitlement__entry__commission_type='FIXED',
+              precise_entitlement__amount_hundredths=Greatest(
+                  Value(0), basis - Cast('precise_entitlement__entry__commission_fixed', BigIntegerField()) * scale,
+                  output_field=BigIntegerField()))
+    matched = Q(Exists(voucher), ~Exists(extra_entries), ~Exists(reversals),
+        precise_entitlement__payment__order_id=F('subsidy__order_id'),
+        precise_entitlement__payment__tx_type=Transaction.TxType.PAY,
+        precise_entitlement__payment__status=Transaction.Status.SUCCESS,
+        precise_entitlement__payment__coin_units_per_coin=COIN_HUNDREDTHS,
+        precise_entitlement__payment__amount=0,
+        precise_entitlement__payment__reversal_of__isnull=True,
+        precise_entitlement__payment__balance_before=F('precise_entitlement__payment__balance_after'),
+        precise_entitlement__payment__wallet__user_id=F('subsidy__order__customer_id'),
+        precise_entitlement__payment__wallet__account_id=F('subsidy__order__customer_account_id'),
+        precise_entitlement__entry__segment__attribution__order_id=F('subsidy__order_id'),
+        precise_entitlement__entry__segment__attribution__status='ACTIVE',
+        precise_entitlement__entry__segment__attribution__financial_coverage__status='ACTIVE',
+        precise_entitlement__entry__segment__attribution__financial_coverage__source='PLATFORM_SUBSIDY',
+        precise_entitlement__entry__segment__attribution__financial_coverage__deal_amount=F('subsidy__basis'),
+        precise_entitlement__entry__segment__provider_account_id=F('assignment__provider_account_id'),
+        precise_entitlement__entry__segment__released_at__isnull=True,
+        precise_entitlement__entry__incoming_basis=F('subsidy__basis'),
+        precise_entitlement__entry__income_at_entry=F('amount'),
+        assignment__order_id=F('subsidy__order_id'),
+        assignment__released_at__isnull=True,
+        assignment__provider_account_id=F('subsidy__order__provider_account_id'),
+        assignment__provider_id=F('subsidy__order__provider_id'),
+        subsidy__order__required_provider_count=1,
+        subsidy__order__original_amount=F('subsidy__basis'),
+        retained_amount=0,
+    )
+    return shares.annotate(obligation_hundredths=Case(
+        When(matched & (percent | fixed), then=amount),
+        When(Q(precise_entitlement__isnull=False) | Q(Exists(native_payment)), then=Value(None)),
+        default=F('amount') * scale, output_field=BigIntegerField(),
+    ))
+
+
 def schedule_safety_box_replenishment(order):
     """Re-evaluate the buyer's current VIP benefit only after commit."""
     account_id = order.customer_account_id
@@ -282,17 +351,25 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     if not assignment.provider_id and not assignment.provider_account_id:
         raise ValueError('补贴份额缺少陪玩')
     plan = _verify_direct_clock_history(order, share.subsidy, shares, clock)
+    from users.models import EscortProfile
+    profile = EscortProfile.objects.select_for_update().filter(user_id=assignment.provider_id).first()
     provider = None
     if share.amount:
         provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id,
                               for_update=True, create=False, bind_missing=False)
     platform = get_platform_wallet(for_update=True)
     units = platform.coin_units_per_coin
-    if units == COIN_HUNDREDTHS and not precise_legacy_subsidy_supported(order, share):
+    if units == COIN_HUNDREDTHS:
+        amount = subsidy_amount_hundredths(order, share)
+    else:
+        amount = None if requires_native_subsidy(order, share) else share.amount
+    if amount is None:
         raise ClockConflict('安全箱补贴的原份额和门店钱包单位待核对')
+    if units == COIN_HUNDREDTHS and not precise_subsidy_deposit_ready(profile):
+        raise ClockConflict('安全箱补贴的陪玩押金或退款补差待核对')
     if units == COIN_HUNDREDTHS and subsidy_postings(order).exists():
         raise ClockConflict('安全箱未支付份额已有补贴流水，需人工核对')
-    if not share.amount:
+    if not amount:
         if plan is None:
             record_clock(order, 'MANIFEST', _direct_subject_id(share.subsidy.pk), 'PLAN', clock)
         share.paid_at = now
@@ -301,24 +378,17 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
         assignment.save(update_fields=['settled_at'])
         record_clock(order, 'PERSON', _direct_subject_id(share.pk), 'PERSON', clock)
         return True
-    from users.models import EscortProfile
-    profile = EscortProfile.objects.select_for_update().filter(user_id=assignment.provider_id).first()
-    unpaid = OrderPlatformSubsidyShare.objects.filter(subsidy=share.subsidy, paid_at__isnull=True).aggregate(
-        total=Sum('amount'))['total'] or 0
-    if subsidy_funds(platform)['available'] < convert_coin_units(unpaid, LEGACY_COIN_UNITS, units):
+    unpaid = amount if units == COIN_HUNDREDTHS else sum(row.amount for row in shares if not row.paid_at)
+    if subsidy_funds(platform)['available'] < unpaid:
         return False
     if units == LEGACY_COIN_UNITS:
         provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id, for_update=True)
     if not provider or provider.coin_units_per_coin != units:
         raise ClockConflict('安全箱补贴的陪玩钱包单位待核对')
-    amount = convert_coin_units(share.amount, LEGACY_COIN_UNITS, units)
     if units == COIN_HUNDREDTHS and (
             not platform.is_active or platform.account_id or not provider.is_active
             or (provider.user_id, provider.account_id) != (assignment.provider_id, assignment.provider_account_id)
-            or not profile or profile.deposit_mode != 'CASH'
             or assignment.provider_business_cycle != assignment.provider_account.business_cycle
-            or profile.deposit_paid_hundredths < convert_coin_units(
-                profile.effective_deposit_required, LEGACY_COIN_UNITS, units)
             or provider.balance + amount > coin_amount_limit(units)):
         raise ClockConflict('安全箱补贴的陪玩押金或钱包余额待核对')
     if plan is None:
@@ -335,9 +405,14 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     income = Transaction.objects.create(wallet=provider, order=order, amount=amount, coin_units_per_coin=units,
         tx_type=Transaction.TxType.INCOME, balance_before=provider_before,
         balance_after=provider.balance, remark=f'订单收入：{order.order_no}（会员安全箱补贴）')
-    # Both waits have already elapsed; do not create a second frozen period.
-    hold_provider_income(income, profile=profile, hold_hours=0,
-                         deposit_percent=order.service_deposit_percent, apply_without_hold=True)
+    from wallet.notifier import notify_wallet_update
+    # Precise cash recipients passed the locked check before either wallet
+    # changed. Their matured income has no deposit deduction or permit to close.
+    if units == COIN_HUNDREDTHS:
+        transaction.on_commit(lambda: notify_wallet_update(provider))
+    else:
+        hold_provider_income(income, profile=profile, hold_hours=0,
+                             deposit_percent=order.service_deposit_percent, apply_without_hold=True)
     share.expense_transaction = expense
     share.income_transaction = income
     share.paid_at = now
@@ -349,7 +424,6 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     record_clock(order, 'PERSON', _direct_subject_id(share.pk), 'PERSON', clock)
     if units == COIN_HUNDREDTHS and not verified_subsidy_wallet_pair(share, order=order):
         raise ClockConflict('安全箱已支付补贴流水待核对')
-    from wallet.notifier import notify_wallet_update
     transaction.on_commit(lambda: notify_wallet_update(platform))
     return True
 
@@ -387,11 +461,12 @@ def settle_due_subsidy_order(order):
                                for_update=True, create=False, bind_missing=False)
             platform = get_platform_wallet(for_update=True)
             units = platform.coin_units_per_coin
-            if units == COIN_HUNDREDTHS and (
-                    len(shares) != 1 or not precise_legacy_subsidy_supported(order, shares[0])):
-                return []
-            outstanding = sum(row.amount for row in unpaid)
-            if subsidy_funds(platform)['available'] < convert_coin_units(outstanding, LEGACY_COIN_UNITS, units):
+            if units == COIN_HUNDREDTHS:
+                outstanding = subsidy_amount_hundredths(order, shares[0]) if len(shares) == 1 else None
+            else:
+                outstanding = (None if requires_native_subsidy(order, shares[0])
+                               else sum(row.amount for row in unpaid))
+            if outstanding is None or subsidy_funds(platform)['available'] < outstanding:
                 return []
         paid=[]
         for share in shares:

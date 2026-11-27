@@ -323,6 +323,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from .refunds import authorized_refund
             from .subsidy_agreement import applies as is_subsidy, enabled as subsidy_enabled
             if is_subsidy(case.order):
+                from .subsidy_wallet import requires_native_subsidy
+                if requires_native_subsidy(case.order):
+                    return Response({'code': 0, 'data': {'version': version, 'proposal': None,
+                        'execution_available': False}})
                 from .subsidy_execution import table_available
                 from .models import OrderOriginalShareTransfer
                 transferred = OrderOriginalShareTransfer.objects.filter(

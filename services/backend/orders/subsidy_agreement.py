@@ -35,6 +35,9 @@ def calculate(order, case, scope, refund_units, requested_terms):
     """Prove the original subsidy and bind each proposed retained amount."""
     if not enabled():
         raise ValidationError('安全箱补贴协商尚未开放')
+    from .subsidy_wallet import requires_native_subsidy
+    if requires_native_subsidy(order):
+        raise ValidationError('百分位安全箱须按原入席应付核对协商')
     from .subsidy_execution import table_available
     if not table_available():
         raise ValidationError('安全箱协商记录尚未就绪')

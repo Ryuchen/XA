@@ -147,6 +147,19 @@ def period_revenue(start, end):
     invalid = set()
     from orders.legacy_funding_refunds import requires_proof, verify_posted as verify_mixed_return
     from orders.refunds import RefundError
+    from orders.subsidy_prestart_cancel import verify_native_cancellation
+    from orders.subsidy_wallet import requires_native_subsidy
+    zero_cancellation_ids = set()
+    for row in refunds:
+        if row.amount or row.order.amount or not getattr(row.order, 'platform_subsidy', None):
+            continue
+        if requires_native_subsidy(row.order):
+            try:
+                verify_native_cancellation(row)
+            except RefundError:
+                invalid.add(row.order_id)
+            else:
+                zero_cancellation_ids.add(row.pk)
     originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
         'order', 'customer_transaction__wallet')
     for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
@@ -237,7 +250,8 @@ def period_revenue(start, end):
     return {'paid_units': None if invalid else paid, 'refunded_units': None if invalid else refunded,
             'net_units': None if invalid else paid - refunded, 'order_ids': ids,
             'payment_order_ids': {row.order_id for row in payments},
-            'refund_order_ids': {row.order_id for row in refunds} | {row.refund.order_id for row in points_refunds},
+            'refund_order_ids': {row.order_id for row in refunds if row.pk not in zero_cancellation_ids}
+                | {row.refund.order_id for row in points_refunds},
             'addon_order_ids': {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds},
             'invalid_order_ids': sorted(invalid),
             'refunded_points_hundredths': None if invalid_points else sum(row.points_hundredths for row in points_refunds),

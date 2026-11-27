@@ -1111,6 +1111,15 @@ class OrderPlatformSubsidyShare(models.Model):
         ]
 
 
+class OrderPreciseSubsidyEntitlement(models.Model):
+    """Original exact entitlement for a safety box bought at wallet precision."""
+    share = models.OneToOneField(OrderPlatformSubsidyShare, on_delete=models.PROTECT, related_name='precise_entitlement')
+    payment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='precise_subsidy_entitlement')
+    entry = models.OneToOneField(OrderSegmentFinancialSnapshot, on_delete=models.PROTECT, related_name='precise_subsidy_entitlement')
+    amount_hundredths = models.PositiveBigIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class OrderStatusLog(models.Model):
     """订单状态变更审计日志"""
 

@@ -10,6 +10,9 @@ def transfer_amounts(order, *, allow_recorded=False):
     """Recompute the still-unpaid entitlement of every participating account."""
     from .subsidy_segment_capture import transfer_testing_enabled
     from .segment_settlement_plan import build_segment_settlement_plan
+    from .subsidy_wallet import requires_native_subsidy
+    if requires_native_subsidy(order):
+        raise SettlementError('百分位安全箱的转单补贴须先核对')
     if not transfer_testing_enabled():
         raise SettlementError('安全箱分段转单尚未开放')
     plan = build_segment_settlement_plan(order, allow_recorded=allow_recorded,

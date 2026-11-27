@@ -22,7 +22,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated, resolve_club_a
 from console.permissions import HasConsolePerm, get_account_permissions
 from users.models import EscortProfile, EscortSchedule
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.receipts import fingerprint_for, fund_success, recover_fund_result
 from wallet.services import (
     WalletAddressingError,
@@ -806,6 +806,8 @@ class CreateOrderView(APIView):
 
         from .paid_service_scope import capture as capture_paid_scope, verify as verify_paid_scope, record as record_paid_scope
         paid_scope = capture_paid_scope(service)
+        native_subsidy_checkout = bool(safe_box_subsidy_basis and provider_account
+                                       and data.get('coin_units_per_coin') == COIN_HUNDREDTHS)
         ensure_provider_dispatch_locks(account.pk for account in provider_accounts)
         with transaction.atomic():
             referral_lifecycle = getattr(request, '_ordinary_referral_lifecycle', None)
@@ -820,6 +822,9 @@ class CreateOrderView(APIView):
                     return Response({'code': 503, 'msg': '陪玩状态暂不可核验，请稍后重试'}, status=503)
                 if not eligible:
                     return Response({'code': 409, 'msg': '陪玩门店身份已变化，请重新选择'}, status=409)
+            if native_subsidy_checkout:
+                from .financial_lock import lock_order_money
+                lock_order_money()
             # Serialize a service's game mapping and the versioned store
             # dictionary with the final validation, before any funds move.
             locked_service = ServiceItem.objects.select_for_update().get(pk=service.pk)
@@ -917,6 +922,9 @@ class CreateOrderView(APIView):
                     validate(referral_lifecycle, buyer_locked, request.legacy_user, provider_accounts)
                 except ValueError as exc:
                     return Response({'code': 409, 'msg': str(exc)}, status=409)
+            native_subsidy_profile = None
+            if native_subsidy_checkout:
+                native_subsidy_profile = EscortProfile.objects.select_for_update().filter(account=provider_account).first()
             wallet = get_wallet(
                 account=request.account, user=request.legacy_user, for_update=True,
             )
@@ -939,6 +947,28 @@ class CreateOrderView(APIView):
             if expected_quote is not None and any(
                     convert_coin_units(data[key], LEGACY_COIN_UNITS, units) != value for key, value in expected_quote.items()):
                 return Response({'code': 400, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
+            native_subsidy = units != LEGACY_COIN_UNITS and bool(safe_box_subsidy_basis)
+            if native_subsidy:
+                from .segment_financial_capture import subsidy_capture_enabled
+                if not subsidy_capture_enabled() or not provider or len(providers) != 1:
+                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                     'msg': '当前钱包的免费安全箱须指定一名陪玩'}, status=409)
+                if expected_amount is None or submitted_units != units:
+                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                     'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
+                from .subsidy_wallet import precise_subsidy_deposit_ready
+                if not precise_subsidy_deposit_ready(native_subsidy_profile):
+                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                     'msg': '安全箱补贴的陪玩押金或退款补差待核对'}, status=409)
+                from wallet.models import Wallet
+                recipient = get_wallet(user=provider, account=provider_account, for_update=True,
+                                       create=False, bind_missing=False)
+                if (not recipient or not recipient.is_active or recipient.coin_units_per_coin != units
+                        or (recipient.user_id, recipient.account_id) != (provider.pk, provider_account.pk)
+                        or not Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME,
+                            account__isnull=True, is_active=True, coin_units_per_coin=units).exists()):
+                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                     'msg': '安全箱补贴的收款钱包待核对'}, status=409)
             precise_provider = None
             if units != LEGACY_COIN_UNITS and funding_allocated and not points_quote:
                 from engagement.selected_funding_precision import provider_entitlement
@@ -1207,7 +1237,13 @@ class CreateOrderView(APIView):
                 else:
                     schedule_immediate(order)
 
-            if units != LEGACY_COIN_UNITS:
+            if native_subsidy:
+                from .subsidy_wallet import record_native_subsidy_entitlement
+                try:
+                    record_native_subsidy_entitlement(order, payment)
+                except SettlementError as exc:
+                    raise rest_serializers.ValidationError(str(exc)) from exc
+            elif units != LEGACY_COIN_UNITS:
                 from .precise_settlement import capture_selected_service
                 plan = capture_selected_service(order, payment)
                 if precise_provider is not None and plan is None:

@@ -251,10 +251,20 @@ class DashboardView(APIView):
         )
         pending_withdrawals = None
         pending_subsidies = None
+        subsidy_units = None
         if 'wallet:view' in permissions and getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
-            from orders.subsidies import pending_subsidy_shares
-            pending_subsidies = pending_subsidy_shares().aggregate(
-                total=Count('subsidy__order_id', distinct=True), amount=Sum('amount'))
+            from orders.subsidies import pending_subsidy_shares, with_subsidy_obligation
+            from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+            subsidy_units = (Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME)
+                             .values_list('coin_units_per_coin', flat=True).first() or LEGACY_COIN_UNITS)
+            pending_subsidies = with_subsidy_obligation(pending_subsidy_shares()).aggregate(
+                total=Count('subsidy__order_id', distinct=True), amount=Sum('obligation_hundredths'),
+                unknown=Count('id', filter=Q(obligation_hundredths__isnull=True)))
+            try:
+                pending_subsidies['amount'] = (None if pending_subsidies['unknown'] else
+                    convert_coin_units(pending_subsidies['amount'] or 0, COIN_HUNDREDTHS, subsidy_units))
+            except ValueError:
+                pending_subsidies['amount'] = None
         if 'withdraw:view' in permissions:
             pending_withdrawals = WithdrawRequest.objects.filter(status=WithdrawRequest.Status.PENDING, workflow_version=2).aggregate(
                 total=Count('id'), unclaimed=Count('id', filter=Q(claimed_by_account__isnull=True)),
@@ -289,7 +299,7 @@ class DashboardView(APIView):
             ).order_by().values('coin_units_per_coin').annotate(
                 paid=Sum('amount', filter=Q(amount__lt=0)), recovered=Sum('amount', filter=Q(amount__gt=0)),
             ))
-            units = max((row['coin_units_per_coin'] for row in subsidy_rows), default=LEGACY_COIN_UNITS)
+            units = max(subsidy_units, *(row['coin_units_per_coin'] for row in subsidy_rows)) if subsidy_rows else subsidy_units
             today_subsidy = {
                 'coin_units_per_coin': units,
                 **{field: sum(convert_coin_units(row[field] or 0, row['coin_units_per_coin'], units)
@@ -349,7 +359,8 @@ class DashboardView(APIView):
                 'pending_unpaid_total': orders.filter(status=Order.Status.PENDING, payment_status=Order.PaymentStatus.UNPAID).count(),
                 'pending_report_total': operational_reports.filter(status=ProviderReport.Status.PENDING).count() if 'report:view' in permissions else None,
                 'pending_subsidy_total': pending_subsidies['total'] if pending_subsidies is not None else None,
-                'pending_subsidy_amount': (pending_subsidies['amount'] or 0) if pending_subsidies is not None else None,
+                'pending_subsidy_amount': pending_subsidies['amount'] if pending_subsidies is not None else None,
+                'pending_subsidy_coin_units_per_coin': subsidy_units,
                 'pending_report_order_blocked_total': operational_reports.filter(pending_report_order_block_q(operational_reports)).count() if 'report:view' in permissions else None,
                 'unreplied_evaluation_total': Evaluation.objects.filter(reply_content='', voided_at__isnull=True, order__direct_payment__isnull=True).count() if 'evaluation:view' in permissions else None,
                 'pending_withdraw_total': pending_withdrawals['total'] if pending_withdrawals is not None else None,
@@ -3634,34 +3645,38 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def platform_funds(self, request):
         if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             return Response({'code': 0, 'data': {'enabled': False}})
-        from orders.subsidies import pending_subsidy_shares, subsidy_funds
-        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
-        unpaid = pending_subsidy_shares()
-        totals = unpaid.aggregate(orders=Count('subsidy__order_id', distinct=True), amount=Sum('amount'))
+        from orders.subsidies import pending_subsidy_shares, subsidy_funds, with_subsidy_obligation
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        unpaid = with_subsidy_obligation(pending_subsidy_shares())
+        totals = unpaid.aggregate(orders=Count('subsidy__order_id', distinct=True), amount=Sum('obligation_hundredths'),
+                                  unknown=Count('id', filter=Q(obligation_hundredths__isnull=True)))
         raw_page = request.query_params.get('pending_page', '1')
         if not raw_page.isascii() or not raw_page.isdigit() or len(raw_page) > 9 or int(raw_page) < 1:
             return Response({'code': 400, 'msg': '待结算页码无效'}, status=400)
         pages = max(1, (totals['orders'] + 9) // 10)
         page = min(int(raw_page), pages)
-        pending = {'order_count': totals['orders'], 'amount': totals['amount'] or 0, 'orders': [],
+        pending = {'order_count': totals['orders'], 'amount': None if totals['unknown'] else totals['amount'] or 0, 'orders': [],
                    'page': page, 'pages': pages}
         if 'order:view' in get_account_permissions(request.account):
             rows = (unpaid.values('subsidy__order_id', 'subsidy__order__order_no',
                                   'subsidy__order__service_name_snapshot', 'subsidy__order__status')
-                    .annotate(amount=Sum('amount')).order_by('subsidy__order_id')[(page - 1) * 10:page * 10])
+                    .annotate(amount=Sum('obligation_hundredths'), unknown=Count('id', filter=Q(obligation_hundredths__isnull=True)))
+                    .order_by('subsidy__order_id')[(page - 1) * 10:page * 10])
             pending['orders'] = [{'id': row['subsidy__order_id'], 'order_no': row['subsidy__order__order_no'],
                 'service_name': row['subsidy__order__service_name_snapshot'], 'status': row['subsidy__order__status'],
-                'amount': row['amount']} for row in rows]
+                'amount': None if row['unknown'] else row['amount']} for row in rows]
         wallet = Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
         if not wallet:
             return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': None,
                 'funds_status': 'NOT_INITIALIZED', 'balance': None, 'deposits': None,
-                'available': None, 'pending': pending}})
+                'available': None, 'pending': pending, 'coin_units_per_coin': COIN_HUNDREDTHS}})
         units = wallet.coin_units_per_coin
-        if units != LEGACY_COIN_UNITS:
-            pending['amount'] = convert_coin_units(pending['amount'], LEGACY_COIN_UNITS, units)
-            for row in pending['orders']:
-                row['amount'] = convert_coin_units(row['amount'], LEGACY_COIN_UNITS, units)
+        for row in [pending, *pending['orders']]:
+            try:
+                row['amount'] = (None if row['amount'] is None else
+                                 convert_coin_units(row['amount'], COIN_HUNDREDTHS, units))
+            except ValueError:
+                row['amount'] = None
         return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': wallet.pk,
             'funds_status': 'AVAILABLE', **subsidy_funds(wallet), 'pending': pending,
             **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}})

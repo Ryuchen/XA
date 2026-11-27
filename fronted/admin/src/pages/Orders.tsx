@@ -979,17 +979,22 @@ function OrderDetail({
                         align: "right",
                         key: "provider_income",
                         label: "分账收益",
-                        render: (person) =>
-                          person.provider_income == null
-                            ? "待核对" : `${amountToXaCoin(person.provider_income)} ${coinUnit()}`,
+                        render: (person) => {
+                          const precise = person.precise_income
+                          const amount = precise ? precise.posted_income : person.provider_income
+                          if (amount == null) return precise?.expected_income != null ? "待入账" : "待核对"
+                          return `${amountToXaCoin(amount, precise?.coin_units_per_coin)} ${coinUnit()}`
+                        },
                       },
                       {
                         align: "right",
                         key: "expected_income",
                         label: "预计收益",
-                        render: (person) =>
-                          person.expected_income == null
-                            ? "待核对" : `${amountToXaCoin(person.expected_income)} ${coinUnit()}`,
+                        render: (person) => {
+                          const precise = person.precise_income
+                          const amount = precise ? precise.expected_income : person.expected_income
+                          return amount == null ? "待核对" : `${amountToXaCoin(amount, precise?.coin_units_per_coin)} ${coinUnit()}`
+                        },
                       },
                     ]}
                   />

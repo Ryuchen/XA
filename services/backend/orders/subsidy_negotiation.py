@@ -23,6 +23,9 @@ def options(order):
     subsidy = OrderPlatformSubsidy.objects.filter(order=order).first()
     if not subsidy:
         raise RefundError('当前订单没有安全箱平台补贴', code='SUBSIDY_NEGOTIATION_UNAVAILABLE')
+    from .subsidy_wallet import requires_native_subsidy
+    if requires_native_subsidy(order):
+        raise RefundError('百分位安全箱须按原入席应付核对协商', code='SUBSIDY_NEGOTIATION_UNAVAILABLE')
     if order.status == Order.Status.COMPLETED and not order.aftersales.filter(status='OPEN').exists():
         from .refunds import can_request_aftersale
         if not can_request_aftersale(order):

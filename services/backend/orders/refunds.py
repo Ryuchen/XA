@@ -687,6 +687,11 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         refund_amount = None
     replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account)
     if replayed:
+        if zero_subsidy:
+            from .subsidy_wallet import requires_native_subsidy
+            if requires_native_subsidy(order):
+                from .subsidy_prestart_cancel import verify_native_cancellation
+                verify_native_cancellation(replayed)
         from django.core.exceptions import ValidationError as DjangoValidationError
         from .referral_refund_funding import verify_replay
         try:

@@ -284,11 +284,13 @@ def report_platform_funding_insufficient(report, context):
         return None
     from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
     units, available = funds
+    from orders.subsidy_wallet import requires_native_subsidy, subsidy_amount_hundredths
+    funded = pending.filter(assignment=share).select_related('assignment', 'subsidy', 'precise_entitlement').first()
     if units == COIN_HUNDREDTHS:
-        from orders.subsidy_wallet import precise_legacy_subsidy_supported
-        funded = pending.filter(assignment=share).select_related('assignment', 'subsidy').first()
-        if not funded or not precise_legacy_subsidy_supported(order, funded):
-            return None
+        precise = subsidy_amount_hundredths(order, funded) if funded else None
+        return None if precise is None else available < precise
+    if funded and requires_native_subsidy(order, funded):
+        return None
     return available < convert_coin_units(needed, LEGACY_COIN_UNITS, units)
 
 

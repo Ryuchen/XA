@@ -56,9 +56,16 @@ def capture_locked(order):
     if (active.assignment.provider_account_id != order.provider_account_id
             or active.assignment.provider_id != order.provider_id):
         raise RefundError('安全箱当前陪玩身份待核对')
+    from .subsidy_wallet import requires_native_subsidy, subsidy_amount_hundredths, subsidy_postings
+    precise = {}
+    if requires_native_subsidy(order, active):
+        amount = subsidy_amount_hundredths(order, active)
+        if amount is None or subsidy_postings(order).exists():
+            raise RefundError('安全箱精确应付或取消流水待核对')
+        precise = {'precise_entitlement_id': active.precise_entitlement.pk, 'amount_hundredths': amount}
     return {'subsidy_id': subsidy.pk, 'coupon_id': owned.pk, 'payment_id': payments[0].pk,
             'provider_cycle': active.assignment.provider_business_cycle,
-            'shares': [{'id': s.pk, 'amount': s.amount} for s in shares]}
+            'shares': [{'id': s.pk, 'amount': s.amount} for s in shares], **precise}
 
 
 def finish_locked(order, refund, facts):
@@ -78,3 +85,47 @@ def finish_locked(order, refund, facts):
     refund.benefit_effects = {**refund.benefit_effects,
         'safety_box_prestart_cancel': {**facts, 'coupon_returned': True}}
     refund.save(update_fields=['benefit_effects'])
+
+
+def verify_native_cancellation(refund):
+    """Verify the original cancellation even after the returned coupon is reused."""
+    from coupons.models import UserCoupon
+    from wallet.money import COIN_HUNDREDTHS
+    from .models import OrderPreciseSubsidyEntitlement
+    from .subsidy_wallet import _computed_precise_amount, subsidy_postings
+
+    order = refund.order
+    effects = refund.benefit_effects
+    facts = effects.get('safety_box_prestart_cancel') if isinstance(effects, dict) else None
+    coupons = effects.get('order_coupon_results') if isinstance(effects, dict) else None
+    if (not isinstance(facts, dict) or facts.get('coupon_returned') is not True or refund.amount != 0
+            or not isinstance(coupons, list) or not any(isinstance(item, dict) and item.get('outcome') == 'RETURNED'
+                                                       for item in coupons)
+            or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
+            or subsidy_postings(order).exists()):
+        raise RefundError('安全箱原取消凭证待核对', code='REFUND_LEDGER_INCOMPLETE')
+    row = OrderPreciseSubsidyEntitlement.objects.filter(share__subsidy__order=order).select_related(
+        'share__subsidy', 'share__assignment', 'payment__wallet', 'entry__segment__attribution').first()
+    if not row:
+        raise RefundError('安全箱原精确应付待核对', code='REFUND_LEDGER_INCOMPLETE')
+    share, payment, entry = row.share, row.payment, row.entry
+    if (facts.get('precise_entitlement_id') != row.pk or facts.get('subsidy_id') != share.subsidy_id
+            or facts.get('coupon_id') != share.subsidy.coupon_id_snapshot
+            or facts.get('shares') != [{'id': share.pk, 'amount': entry.income_at_entry}]
+            or facts.get('provider_cycle') != share.assignment.provider_business_cycle
+            or facts.get('payment_id') != payment.pk or facts.get('amount_hundredths') != row.amount_hundredths
+            or row.amount_hundredths != _computed_precise_amount(entry)
+            or entry.incoming_basis != share.subsidy.basis or share.subsidy.basis != order.original_amount
+            or entry.segment.attribution.order_id != order.pk or entry.segment.started_at
+            or entry.segment.provider_account_id != share.assignment.provider_account_id
+            or share.amount or share.retained_amount or share.paid_at or share.assignment.settled_at
+            or not payment.created_at <= row.created_at <= refund.created_at
+            or payment.order_id != order.pk or payment.tx_type != 'PAY' or payment.status != 'SUCCESS'
+            or payment.amount or payment.balance_before != payment.balance_after
+            or payment.coin_units_per_coin != COIN_HUNDREDTHS
+            or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
+            or payment.reversal_of_id or payment.reversals.exists()
+            or order.transactions.filter(tx_type='PAY').count() != 1
+            or not UserCoupon.objects.filter(pk=share.subsidy.coupon_id_snapshot,
+                account_id=order.customer_account_id, business_cycle=order.business_cycle).exists()):
+        raise RefundError('安全箱原取消凭证待核对', code='REFUND_LEDGER_INCOMPLETE')
