@@ -78,10 +78,10 @@ def capture_grab_winner(order, round_):
                                       or payments[0].amount != -order.amount)):
             raise ValueError('原抢单付款金额或单位待核对')
         return
-    if (not _ordinary_service(order) or order.required_provider_count != 1
+    if (not _ordinary_service(order)
             or order.dispatch_route != order.DispatchRoute.PUBLIC or order.requires_boss_selection
             or order.commission_source == OVERRIDE_SOURCE or order.commission_allocation_pending or needs_integrated_processing(order)
-            or round_.pool.order_id != order.pk
+            or round_.pool.order_id != order.pk or round_.pool.required_provider_count != order.required_provider_count
             or len(payments) != 1 or payments[0].coin_units_per_coin != COIN_HUNDREDTHS
             or OrderPreciseSettlement.objects.filter(order=order).exists()):
         raise ValueError('原百分位抢单付款或派单条件待核对')

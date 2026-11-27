@@ -331,7 +331,6 @@ def _assign(order, state, team):
         current.provider, current.provider_account = people[0].user, people[0].account
         current.provider_name_snapshot = people[0].display_name or people[0].account.nickname
         current.escort_mode = Order.EscortMode.DOUBLE
-        current.requires_boss_selection = True
         current.commission_rate, current.provider_income = split.commission_rate, split.provider_income
         current.inviter_commission, current.shop_income = split.inviter_commission, split.shop_income
         if personal_evidence is not None:
@@ -345,6 +344,9 @@ def _assign(order, state, team):
                 commission_fixed=share.commission_fixed, provider_income=share.provider_income,
                 game_commission_snapshot=(personal_evidence[index] if personal_evidence is not None
                                           else current.game_commission_snapshot))
+        from .precise_settlement import capture_grab_winner
+        capture_grab_winner(current, state.round)
+        current.requires_boss_selection = True
         from wallet.refund_recovery_order import enabled as recovery_enabled, reserve_many
         if recovery_enabled():
             reserve_many(people, current)

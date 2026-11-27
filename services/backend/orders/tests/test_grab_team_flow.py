@@ -5,7 +5,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.db import connection
-from django.test import override_settings
+from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
@@ -777,7 +777,7 @@ class GrabTeamFlowTest(APITransactionTestCase):
         self.order.refresh_from_db()
         self.assertEqual((self.order.status, self.order.payment_status), ('PENDING', 'PAID'))
 
-    def prepare(self, *, partner_delay=0, with_game=False):
+    def prepare(self, *, partner_delay=0, with_game=False, checkout=True):
         self.enterContext(patch('orders.grab_team_flow.enqueue'))
         if not with_game:
             self.service.game_category = None
@@ -798,6 +798,8 @@ class GrabTeamFlowTest(APITransactionTestCase):
             profile.pass_tier = 'BLACK' if index == 0 else 'SILVER'
             profile.pass_expires_at = timezone.now() + timedelta(hours=1)
             profile.save(update_fields=['wechat_avatar_verified_at', 'pass_tier', 'pass_expires_at'])
+        if not checkout:
+            return
         self.auth(self.boss_account)
         response = self.create(dispatch_mode='AUTO_GRAB')
         self.assertEqual(response.status_code, 200, response.data)
@@ -810,6 +812,108 @@ class GrabTeamFlowTest(APITransactionTestCase):
             {'partner_id': self.accounts[1].pk, 'client_request_id': 'captain-invite'}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
         return result.data['data']['team_id']
+
+    def prepare_precise_public_team(self):
+        from wallet.models import Wallet, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.prepare(checkout=False)
+        self.service.price, self.service.commission_policy, self.service.commission_rate = 150, 'LEGACY', 7
+        self.service.save(update_fields=['price', 'commission_policy', 'commission_rate'])
+        SystemConfig.objects.create(key=CONFIG_KEY, value='{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}')
+        payout_ids = [get_platform_wallet().pk]
+        for account, provider in zip(self.accounts, self.providers):
+            profile = provider.escort_profile
+            profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+            profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+            payout_ids.append(get_wallet(account=account, user=provider).pk)
+        Wallet.objects.filter(pk__in=payout_ids).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1000000)
+        self.auth(self.boss_account)
+        created = self.create(dispatch_mode='AUTO_GRAB', client_request_id='precise-public-team-order')
+        self.assertEqual(created.data['code'], 0, created.data)
+        self.order = Order.objects.get(pk=created.data['data']['id'])
+        return self.order
+
+    def confirm_precise_public_team(self):
+        team_id = self.invite()
+        self.auth(self.accounts[1])
+        result = self.client.post(f'/api/orders/grab-team/invitations/{team_id}/confirm/',
+                                  {'client_request_id': 'partner-precise-confirm'}, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        return team_id
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_paid_public_team_settles_only_the_two_winning_seats(self):
+        from engagement.tasks import confirm_due_consumption
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.test_release_flow import screenshot
+        from wallet.models import ProviderReport
+
+        order = self.prepare_precise_public_team()
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-3000, 100))
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
+
+        team_id = self.confirm_precise_public_team()
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        self.assertEqual(OrderGrabTeamRoundState.objects.get(round__pool__order=order).winner_id, team_id)
+        plan = OrderPreciseSettlement.objects.get(order=order)
+        self.assertEqual((plan.payment_id, plan.shop_income), (payment.pk, 210))
+        self.assertEqual(dict(plan.shares.values_list('provider_account_id', 'provider_income')),
+                         {account.pk: 1395 for account in self.accounts})
+
+        self.service.commission_rate = 19
+        self.service.save(update_fields=['commission_rate'])
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            for account in self.accounts:
+                self.auth(account)
+                response = self.client.post(f'/api/orders/orders/{order.pk}/{action}/',
+                                            {field: screenshot()}, format='multipart')
+                self.assertEqual(response.data['code'], 0, response.data)
+        staff = make_console_user(['order:view', 'report:view', 'report:audit'])
+        staff_account = self.link(staff)
+        staff.admin_membership.account = staff_account
+        staff.admin_membership.save(update_fields=['account'])
+        for index, account in enumerate(self.accounts):
+            self.auth(account)
+            report = ProviderReport.objects.get(order=order, provider_account=account)
+            report_url = f'/api/wallet/reports/{report.pk}/'
+            evidence = self.client.post(report_url + 'images/',
+                {'kind': 'RESULT', 'image': screenshot()}, format='multipart')
+            self.assertEqual(evidence.data['code'], 0, evidence.data)
+            submitted = self.client.post(report_url + 'submit/', {}, format='json')
+            self.assertEqual(submitted.data['code'], 0, submitted.data)
+            self.auth(staff_account)
+            approved = self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+            self.assertEqual(approved.data['code'], 0, approved.data)
+            confirm_due_consumption()
+            self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), index + 1)
+            self.assertEqual(order.transactions.filter(tx_type='SHOP_INCOME').count(), index)
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -3000, 100), ('INCOME', 1395, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 210, 100)])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_public_team_validates_original_sources_before_assigning_either_seat(self):
+        from engagement.models import DefaultPaymentSource
+        from orders.precise_settlement_models import OrderPreciseSettlement
+
+        order = self.prepare_precise_public_team()
+        self.confirm_precise_public_team()
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=1)
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'REVIEW')
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status, order.provider_account_id), ('PENDING', 'PAID', None))
+        state = OrderGrabTeamRoundState.objects.get(round__pool__order=order)
+        self.assertEqual((state.status, state.winner_id), ('REVIEW', None))
+        self.assertFalse(order.providers.exists())
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
+        self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单池窗口决议/绑定排名/团队抢单/分组派单/入场快照属正式契约深水区（18-盘点 抢单池/陪玩生命周期待联调）；最终联调启用')
