@@ -134,11 +134,8 @@ def verify_person_locked(order, posting, share, assignment, person, *, earliest)
         application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=income).first()
         if not application and hold and hold.released_at and hold.release_transaction_id:
             source = hold.release_transaction
-            if (source.wallet_id != income.wallet_id or source.order_id != income.order_id
-                    or source.tx_type != 'EARNINGS_RELEASE' or source.status != 'SUCCESS'
-                    or source.amount != hold.amount - hold.recovered_amount
-                    or source.balance_after != source.balance_before + source.amount
-                    or source.reversal_of_id or source.reversals.exists()):
+            from wallet.income import valid_release_transaction
+            if hold.wallet_id != income.wallet_id or not valid_release_transaction(hold):
                 raise ValidationError('后续退款收益解冻流水异常')
             application = RefundDepositIncomeApplication.objects.select_related('profile').filter(
                 source_transaction=source).first()

@@ -1,15 +1,17 @@
 """IncomeHold release must require trusted store-DB clock evidence."""
 from datetime import timedelta
+from unittest import skipUnless
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from orders.tests.factories import make_provider, make_wallet
 from stores.db import transaction
-from wallet.income import hold_provider_income, release_due_income
-from wallet.models import IncomeHold, SettlementClockEvidence, Transaction
-from wallet.settlement_clocks import ClockUnavailable, trusted_test_clock
+from wallet.income import hold_gift_income, hold_provider_income, release_due_income, valid_release_transaction
+from wallet.models import IncomeHold, SettlementClockEvidence, Transaction, Wallet
+from wallet.settlement_clocks import ClockUnavailable, sample, trusted_test_clock
 
 
 @override_settings(SETTLEMENT_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True)
@@ -45,6 +47,38 @@ class IncomeHoldClockEvidenceTest(TestCase):
             release_due_income(now=timezone.now())
         self.assert_still_frozen()
 
+
+@skipUnless(connection.vendor == 'mysql', 'Requires MySQL clock evidence')
+class PreciseIncomeMySQLClockTest(TestCase):
+    def test_old_and_new_holds_release_in_current_wallet_units(self):
+        from common.mysql_test_support import require_disposable_mysql
+
+        require_disposable_mysql(connection)
+        provider = make_provider(deposit_mode='CASH')
+        wallet = make_wallet(provider, balance=100)
+        with transaction.atomic():
+            clock = sample(fresh=True)
+            paid_at = clock.at - timedelta(hours=3)
+            old_income = Transaction.objects.create(wallet=wallet, tx_type='GIFT', amount=100,
+                balance_before=0, balance_after=100, remark='隔离旧单位礼物收益')
+            old_hold = hold_gift_income(old_income, paid_at=paid_at, aftersale_hours=1, freeze_hours=2, now=clock)
+            Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=1395, frozen_amount=1000)
+            new_income = Transaction.objects.create(wallet=wallet, tx_type='GIFT', amount=1395, coin_units_per_coin=100,
+                balance_before=0, balance_after=1395, remark='隔离百分位礼物收益')
+            new_hold = hold_gift_income(new_income, paid_at=paid_at, aftersale_hours=1, freeze_hours=2, now=clock)
+
+        self.assertEqual(release_due_income(), 2)
+        self.assertEqual(release_due_income(), 0)
+        wallet.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.frozen_amount), (2395, 0))
+        for hold, original, units, released in ((old_hold, 100, 10, 1000), (new_hold, 1395, 100, 1395)):
+            hold.refresh_from_db()
+            self.assertEqual((hold.amount, hold.freeze_transaction.amount, hold.freeze_transaction.coin_units_per_coin),
+                             (original, -original, units))
+            self.assertEqual((hold.release_transaction.amount, hold.release_transaction.coin_units_per_coin), (released, 100))
+            self.assertTrue(valid_release_transaction(hold))
+            evidence = SettlementClockEvidence.objects.get(subject_type='HOLD', subject_id=hold.pk, operation='RELEASE')
+            self.assertGreaterEqual(evidence.observed_at, hold.release_at)
 
 @override_settings(SETTLEMENT_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True)
 class ProviderIncomeHoldClockTest(TestCase):
@@ -97,6 +131,44 @@ class ProviderIncomeHoldClockTest(TestCase):
         self.assertEqual(release_receipt.deadline_at, self.deadline)
         self.assertEqual(self.release(self.deadline + timedelta(seconds=1)), 0)
         self.assertEqual(Transaction.objects.filter(tx_type='EARNINGS_RELEASE').count(), 1)
+
+    def test_legacy_hold_releases_entire_amount_to_hundredths_wallet(self):
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, frozen_amount=1000)
+        self.assertEqual(self.release(self.deadline - timedelta(microseconds=1)), 0)
+        self.assertEqual(self.release(self.deadline), 1)
+        self.assertEqual(self.release(self.deadline), 0)
+        self.hold.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount, self.wallet.coin_units_per_coin), (1000, 0, 100))
+        original = self.hold.freeze_transaction
+        release = self.hold.release_transaction
+        self.assertEqual((self.hold.amount, original.amount, original.coin_units_per_coin), (100, -100, 10))
+        self.assertEqual((release.amount, release.coin_units_per_coin, release.balance_before, release.balance_after),
+                         (1000, 100, 0, 1000))
+        self.assertTrue(valid_release_transaction(self.hold))
+        release.coin_units_per_coin = 10
+        self.assertFalse(valid_release_transaction(self.hold))
+
+    def test_hundredths_provider_income_freezes_and_releases_exact_tail(self):
+        with transaction.atomic():
+            Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1395, frozen_amount=1000)
+            income = Transaction.objects.create(wallet=self.wallet, tx_type='INCOME', coin_units_per_coin=100,
+                amount=1395, balance_before=0, balance_after=1395, remark='隔离百分位现金押金收益')
+            precise = hold_provider_income(income, profile=self.provider.escort_profile, hold_hours=1,
+                                          deposit_percent=0, now=self.clock)
+        self.wallet.refresh_from_db()
+        self.assertEqual((precise.amount, precise.freeze_transaction.amount, precise.freeze_transaction.coin_units_per_coin),
+                         (1395, -1395, 100))
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (0, 2395))
+        when_due = self.frozen_at + timedelta(hours=1)
+        self.assertEqual(self.release(when_due), 1)
+        self.assertEqual(self.release(when_due), 0)
+        self.wallet.refresh_from_db()
+        precise.refresh_from_db()
+        self.hold.refresh_from_db()
+        self.assertIsNone(self.hold.released_at)
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (1395, 1000))
+        self.assertEqual((precise.release_transaction.amount, precise.release_transaction.coin_units_per_coin), (1395, 100))
 
     def test_tampered_deadline_never_authorizes_early_release(self):
         IncomeHold.objects.filter(pk=self.hold.pk).update(release_at=self.deadline - timedelta(hours=1))

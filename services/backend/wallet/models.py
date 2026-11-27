@@ -221,7 +221,7 @@ class IncomeHold(models.Model):
     freeze_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, null=True, blank=True,
                                               related_name='created_income_hold')
     account_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()  # 原收益流水单位
     deposit_amount = models.PositiveIntegerField(default=0)
     release_at = models.DateTimeField(db_index=True)
     released_at = models.DateTimeField(null=True, blank=True, db_index=True)
@@ -229,7 +229,7 @@ class IncomeHold(models.Model):
                                                related_name='released_income_hold')
     cancelled_at = models.DateTimeField(null=True, blank=True, db_index=True)
     cancelled_by_refund = models.ForeignKey('orders.OrderRefund', on_delete=models.PROTECT, null=True, blank=True, related_name='cancelled_holds')
-    recovered_amount = models.PositiveIntegerField(default=0)
+    recovered_amount = models.PositiveBigIntegerField(default=0)
     deferred_deposit_percent = models.PositiveSmallIntegerField(null=True, blank=True)
     deferred_deposit_debit = models.OneToOneField(Transaction, on_delete=models.PROTECT, null=True, blank=True,
                                                   related_name='deferred_deposit_hold')

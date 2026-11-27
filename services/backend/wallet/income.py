@@ -8,6 +8,7 @@ from stores.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 
 from .models import IncomeHold, SettlementClockEvidence, Transaction, Wallet, get_platform_wallet
+from .money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope, receipt, record,
                                 require_clock, sample, validate_receipt)
 
@@ -20,10 +21,11 @@ def valid_freeze_transaction(hold):
     valid = bool(freeze and source and source.wallet_id == hold.wallet_id
         and freeze.wallet_id == hold.wallet_id and freeze.order_id == source.order_id
         and source.status == Transaction.Status.SUCCESS and source.tx_type in (Transaction.TxType.INCOME, Transaction.TxType.GIFT)
-        and source.amount >= hold.amount > 0 and not source.reversal_of_id
+        and source.amount >= hold.amount > 0 and 0 <= hold.recovered_amount <= hold.amount and not source.reversal_of_id
         and source.balance_after == source.balance_before + source.amount
         and freeze.tx_type == Transaction.TxType.EARNINGS_FREEZE
-        and freeze.status == Transaction.Status.SUCCESS and freeze.amount == -hold.amount
+        and freeze.status == Transaction.Status.SUCCESS and freeze.coin_units_per_coin == source.coin_units_per_coin
+        and freeze.amount == -hold.amount
         and freeze.pk > source.pk and not freeze.reversal_of_id
         and freeze.balance_after == freeze.balance_before + freeze.amount)
     if not valid:
@@ -35,8 +37,24 @@ def valid_freeze_transaction(hold):
                 or item.tx_type != Transaction.TxType.EARNINGS_FREEZE or item.amount <= 0
                 or item.balance_after != item.balance_before + item.amount):
             return False
-        returned += item.amount
+        try:
+            returned += convert_coin_units(item.amount, item.coin_units_per_coin, source.coin_units_per_coin)
+        except ValueError:
+            return False
     return returned == hold.recovered_amount
+
+
+def valid_release_transaction(hold):
+    release = hold.release_transaction
+    source = hold.income_transaction
+    if (not release or release.wallet_id != hold.wallet_id or release.order_id != source.order_id
+            or release.tx_type != Transaction.TxType.EARNINGS_RELEASE or release.status != Transaction.Status.SUCCESS
+            or release.coin_units_per_coin < source.coin_units_per_coin
+            or not 0 <= hold.recovered_amount <= hold.amount or release.reversal_of_id or release.reversals.exists()
+            or release.balance_after != release.balance_before + release.amount):
+        return False
+    return release.amount == convert_coin_units(hold.amount - hold.recovered_amount,
+                                                source.coin_units_per_coin, release.coin_units_per_coin)
 
 
 def _provider_business_cycle(wallet):
@@ -91,6 +109,8 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
             if outstanding and (not deficit_enabled() or not profile):
                 raise ValueError('礼物收益对应的退款押金缺口待处理')
             if deficit_enabled() and profile and profile.account_id:
+                if income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
+                    raise ValueError('礼物收益补押金的记账单位待核对')
                 wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
                 if outstanding:
                     from .refund_priority import require_current_priority_read
@@ -104,7 +124,9 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
             return None
     wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
     clock = require_clock(clock or now)
-    if wallet.balance < income_tx.amount or wallet.frozen_amount + income_tx.amount > 2147483647:
+    units = wallet.coin_units_per_coin
+    if (units != income_tx.coin_units_per_coin or wallet.balance < income_tx.amount
+            or wallet.frozen_amount + income_tx.amount > coin_amount_limit(units)):
         raise ValueError('礼物收益冻结金额异常')
     before = wallet.balance
     wallet.balance -= income_tx.amount
@@ -114,6 +136,7 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
         account_business_cycle=_provider_business_cycle(wallet),
         release_at=paid_at + timedelta(hours=max(aftersale_hours, freeze_hours)))
     freeze = Transaction.objects.create(wallet=wallet, order=income_tx.order, amount=-income_tx.amount,
+        coin_units_per_coin=units,
         tx_type=Transaction.TxType.EARNINGS_FREEZE, balance_before=before, balance_after=wallet.balance,
         remark=PRIORITY_GIFT_FREEZE_REMARK if priority_wait else '礼物收益等待售后及冻结期')
     hold.freeze_transaction = freeze
@@ -149,6 +172,8 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                      and income_tx.remark.startswith('订单收入：')
                      and income_tx.order.status in (income_tx.order.Status.IN_SERVICE,
                          income_tx.order.Status.COMPLETED, income_tx.order.Status.CANCELLED))
+        if income_tx.coin_units_per_coin != LEGACY_COIN_UNITS and (has_deficit or (deficit_enabled() and supported)):
+            raise ValueError('收益补押金的记账单位待核对')
         if has_deficit and (not deficit_enabled() or not supported):
             raise ValueError('退款押金缺口须待该收益可直接释放后补足')
         if deficit_enabled() and hold_hours <= 0 and supported:
@@ -169,6 +194,9 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
     if hold_hours <= 0 and not apply_without_hold and not priority_wait:
         return None
     wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
+    units = wallet.coin_units_per_coin
+    if units != income_tx.coin_units_per_coin:
+        raise ValueError('收益来源和钱包记账单位不一致')
     if hold_hours > 0 or priority_wait:
         clock = require_clock(clock or now)
     from .club_rules import deposit_income_percent
@@ -179,6 +207,8 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
     initial_debit = initial_credit = None
     if profile and profile.deposit_mode == 'EARNINGS' and not (has_deficit and (priority_wait or hold_hours > 0)):
         remaining = max(profile.effective_deposit_required - profile.deposit_paid, 0)
+        if remaining and percent and units != LEGACY_COIN_UNITS:
+            raise ValueError('收益抵扣押金的记账单位待核对')
         deposit = min((income_tx.amount - deficit_repayment) * percent // 100, remaining)
     if deposit:
         from .deposit_cycle import deposit_cycle
@@ -210,6 +240,8 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
     if held <= 0:
         wallet.save(update_fields=['balance'])
         return None
+    if units != LEGACY_COIN_UNITS and (wallet.balance < held or wallet.frozen_amount + held > coin_amount_limit(units)):
+        raise ValueError('订单收益冻结金额异常')
     before = wallet.balance
     wallet.balance -= held
     wallet.frozen_amount += held
@@ -221,6 +253,7 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                                     deferred_deposit_percent=(percent if has_deficit and (priority_wait or hold_hours > 0) else None),
                                     release_at=clock.at + timedelta(hours=hold_hours))
     freeze = Transaction.objects.create(wallet=wallet, order=income_tx.order, amount=-held,
+                               coin_units_per_coin=units,
                                tx_type=Transaction.TxType.EARNINGS_FREEZE,
                                balance_before=before, balance_after=wallet.balance,
                                remark=f'订单收益冻结{hold_hours}小时')
@@ -498,9 +531,18 @@ def release_due_income(*, now=None, limit=500):
                 from orders.aftersale_scope import applies_to
                 if any(applies_to(case, wallet.account_id) for case in order.aftersales.filter(status='OPEN')):
                     continue
-            remaining = hold.amount-hold.recovered_amount
-            if remaining < 0 or wallet.frozen_amount < remaining:
+            units = wallet.coin_units_per_coin
+            original_units = hold.income_transaction.coin_units_per_coin
+            if original_units > units:
+                logging.getLogger(__name__).warning('冻结收益原单位高于当前钱包 hold_id=%s', hold.pk)
+                continue
+            remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
+            if wallet.frozen_amount < remaining:
                 raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
+            if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
+                    or deferred_deposit or (deficit_enabled() and profile and profile.account_id and order_id)):
+                logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
+                continue
             if deficit_protected() or deferred_deposit:
                 outstanding = RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exists() if wallet.account_id else False
                 # The unlocked candidate list can race with order changes. A
@@ -541,7 +583,7 @@ def release_due_income(*, now=None, limit=500):
             wallet.frozen_amount -= remaining
             wallet.save(update_fields=['balance', 'frozen_amount'])
             released_tx = Transaction.objects.create(wallet=wallet, order=hold.income_transaction.order,
-                                       amount=remaining, tx_type=Transaction.TxType.EARNINGS_RELEASE,
+                                       amount=remaining, coin_units_per_coin=units, tx_type=Transaction.TxType.EARNINGS_RELEASE,
                                        balance_before=before, balance_after=wallet.balance,
                                        remark='订单收益冻结到期解冻')
             deficit_repayment = 0

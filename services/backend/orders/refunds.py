@@ -321,6 +321,9 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
         for pk in sorted(platform_ids):
             wallets[pk] = Wallet.objects.select_for_update().get(pk=pk)
         wallets[customer.pk] = customer
+    if settled and (any(wallet.coin_units_per_coin != LEGACY_COIN_UNITS for wallet in wallets.values())
+                    or any(row.coin_units_per_coin != LEGACY_COIN_UNITS for row in originals + reversals)):
+        raise RefundError('已结算订单的原分账或钱包单位待核对', code='REFUND_LEDGER_INCOMPLETE')
     holds_qs = IncomeHold.objects.filter(income_transaction_id__in=weights).order_by('wallet_id','pk')
     holds = list(holds_qs.select_for_update() if lock else holds_qs)
     by_wallet = defaultdict(lambda:{'income':0,'held':0,'deposit':0,'debit':0,'ids':[],'safe':True})

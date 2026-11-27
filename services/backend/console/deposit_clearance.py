@@ -362,13 +362,13 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
                                 tx_type=Transaction.TxType.EARNINGS_FREEZE, status=Transaction.Status.SUCCESS))
                             releases = list(Transaction.objects.filter(wallet=wallet, order=order,
                                 tx_type=Transaction.TxType.EARNINGS_RELEASE, status=Transaction.Status.SUCCESS))
-                            from wallet.income import PRIORITY_GIFT_FREEZE_REMARK
-                            if (len(freezes) != 1 or len(releases) != 1 or hold.recovered_amount > hold.amount
-                                    or freezes[0].amount != -hold.amount
+                            from wallet.income import (PRIORITY_GIFT_FREEZE_REMARK, valid_freeze_transaction,
+                                                        valid_release_transaction)
+                            if (len(freezes) != 1 or len(releases) != 1
+                                    or hold.freeze_transaction_id != freezes[0].pk
+                                    or hold.release_transaction_id != releases[0].pk
                                     or (not hours and freezes[0].remark != PRIORITY_GIFT_FREEZE_REMARK)
-                                    or releases[0].amount != hold.amount - hold.recovered_amount
-                                    or any(tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id
-                                           or tx.reversals.exists() for tx in freezes + releases)):
+                                    or not valid_freeze_transaction(hold) or not valid_release_transaction(hold)):
                                 invalid = True
                             else:
                                 record(freezes[0].created_at, no_earlier_than=gift_income.created_at)
@@ -539,14 +539,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
                     invalid = True
                 if hold.released_at:
                     release = hold.release_transaction
-                    if (not release or release.wallet_id != wallet.pk
-                            or release.order_id != hold.income_transaction.order_id
-                            or release.tx_type != Transaction.TxType.EARNINGS_RELEASE
-                            or release.status != Transaction.Status.SUCCESS
-                            or hold.recovered_amount > hold.amount
-                            or release.amount != hold.amount - hold.recovered_amount
-                            or release.balance_after != release.balance_before + release.amount
-                            or release.reversal_of_id or release.reversals.exists()):
+                    from wallet.income import valid_release_transaction
+                    if not valid_release_transaction(hold):
                         invalid = True
                     else:
                         # The worker's released_at is sampled before it locks

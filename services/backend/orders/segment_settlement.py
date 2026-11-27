@@ -642,12 +642,9 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
                         cancelled_at__isnull=True).first()
                     if hold and hold.release_transaction_id:
                         release = hold.release_transaction
-                        if (hold.wallet_id != row.income_transaction.wallet_id or release.wallet_id != hold.wallet_id
-                                or release.order_id != order.pk or release.tx_type != Transaction.TxType.EARNINGS_RELEASE
-                                or release.status != Transaction.Status.SUCCESS
-                                or release.amount != hold.amount - hold.recovered_amount
-                                or release.balance_after != release.balance_before + release.amount
-                                or release.reversal_of_id or release.reversals.exists()):
+                        from wallet.income import valid_release_transaction
+                        if (hold.wallet_id != row.income_transaction.wallet_id or release.order_id != order.pk
+                                or not valid_release_transaction(hold)):
                             raise SettlementError('收益冻结释放流水异常')
                         application_source = release
                         application = RefundDepositIncomeApplication.objects.filter(

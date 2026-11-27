@@ -17,7 +17,7 @@ from rest_framework.views import APIView
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.context import current_store
-from wallet.income import valid_freeze_transaction
+from wallet.income import valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction
 
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
@@ -67,6 +67,7 @@ def _transaction_ref(tx, scope):
         'transaction_no': tx.tx_no,
         'tx_type': tx.tx_type,
         'amount_raw': tx.amount,
+        'coin_units_per_coin': tx.coin_units_per_coin,
         'status': tx.status,
         'created_at': _iso(tx.created_at),
         'scope': scope,
@@ -116,18 +117,7 @@ def _hold_facts(tx, *, order, account_id):
         return 0, refs, []
     if hold.released_at:
         release = hold.release_transaction
-        valid = bool(
-            release
-            and release.wallet_id == hold.wallet_id
-            and release.order_id == order.pk
-            and release.tx_type == Transaction.TxType.EARNINGS_RELEASE
-            and release.status == Transaction.Status.SUCCESS
-            and release.amount == hold.amount - hold.recovered_amount
-            and release.balance_after == release.balance_before + release.amount
-            and release.reversal_of_id is None
-            and not release.reversals.exists()
-        )
-        if not valid:
+        if not valid_release_transaction(hold):
             return None, refs, [_unknown('INCOME_RELEASE_INVALID', '收益解冻流水待核对')]
         refs.append(_transaction_ref(release, 'RELEASE'))
         return 0, refs, []
