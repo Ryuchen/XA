@@ -1090,16 +1090,25 @@ class OrderPlatformSubsidyShare(models.Model):
     amount = models.PositiveIntegerField()
     retained_amount = models.PositiveIntegerField(default=0)
     paid_at = models.DateTimeField(null=True, blank=True)
+    payout_coin_units_per_coin = models.PositiveSmallIntegerField(null=True, blank=True, editable=False)
     expense_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, null=True, blank=True, related_name='funded_subsidy_share')
     income_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, null=True, blank=True, related_name='received_subsidy_share')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.CheckConstraint(
-            condition=(models.Q(expense_transaction__isnull=True, income_transaction__isnull=True)
-                       | models.Q(expense_transaction__isnull=False, income_transaction__isnull=False)),
-            name='order_subsidy_share_tx_pair',
-        )]
+        constraints = [
+            models.CheckConstraint(
+                condition=(models.Q(expense_transaction__isnull=True, income_transaction__isnull=True)
+                           | models.Q(expense_transaction__isnull=False, income_transaction__isnull=False)),
+                name='order_subsidy_share_tx_pair',
+            ),
+            models.CheckConstraint(
+                condition=(models.Q(payout_coin_units_per_coin__isnull=True)
+                           | models.Q(payout_coin_units_per_coin=100, paid_at__isnull=False,
+                                      expense_transaction__isnull=False, income_transaction__isnull=False)),
+                name='order_subsidy_share_precise_payout_valid',
+            ),
+        ]
 
 
 class OrderStatusLog(models.Model):

@@ -433,6 +433,9 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             continue
         if share.settled_at:
             record(share.settled_at, no_earlier_than=share.created_at)
+            if getattr(share, 'platform_subsidy_share', None) and not share.provider_income:
+                # The funded share has its own paired ledger proof below.
+                continue
             amount = share.provider_income
             units = LEGACY_COIN_UNITS
             if share.order_id in precise_order_ids:
@@ -471,21 +474,12 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             subsidy__order_id__in=order_ids, amount__gt=0).select_related(
                 'subsidy', 'income_transaction__wallet', 'expense_transaction__wallet__user', 'assignment').iterator():
         record(subsidy.paid_at)
-        income, expense = subsidy.income_transaction, subsidy.expense_transaction
-        from django.conf import settings
-        if (not subsidy.assignment.settled_at or not income or not expense
-                or not wallet or income.wallet_id != wallet.pk
-                or income.order_id != subsidy.subsidy.order_id or expense.order_id != subsidy.subsidy.order_id
-                or income.tx_type != 'INCOME' or income.status != 'SUCCESS' or income.amount != subsidy.amount
-                or expense.tx_type != 'SUBSIDY_EXPENSE' or expense.status != 'SUCCESS'
-                or expense.amount != -subsidy.amount or not expense.wallet.user
-                or expense.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                or income.balance_after != income.balance_before + income.amount
-                or expense.balance_after != expense.balance_before + expense.amount
-                or income.reversal_of_id or expense.reversal_of_id
-                or income.reversals.exists() or expense.reversals.exists()):
+        from orders.subsidy_wallet import verified_subsidy_wallet_pair
+        pair = verified_subsidy_wallet_pair(subsidy)
+        if not pair or not wallet or pair[0].wallet_id != wallet.pk:
             invalid = True
         else:
+            income, expense = pair
             record(income.created_at, no_earlier_than=subsidy.assignment.created_at)
             record(expense.created_at, no_earlier_than=subsidy.assignment.created_at)
         if subsidy.assignment.settled_at:

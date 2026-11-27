@@ -198,6 +198,7 @@ def require_order_funding_access(order):
 def ordinary_settlement_order(order):
     from engagement.selected_funding_precision import uses_precise_funding
     return bool(ordinary_settlement_enabled() and order and not order.is_gift_snapshot and not order.source_order_id
+                and not (order.amount == 0 and getattr(order, 'platform_subsidy', None))
                 and not uses_precise_funding(order))
 
 

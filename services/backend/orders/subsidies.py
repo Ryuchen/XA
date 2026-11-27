@@ -7,9 +7,10 @@ from django.db.models import Exists, OuterRef, Q, Sum
 
 from .financial_lock import lock_order_money
 from .models import Order, OrderPlatformSubsidyShare
+from .subsidy_wallet import precise_legacy_subsidy_supported, subsidy_postings, verified_subsidy_wallet_pair
 from wallet.income import hold_provider_income
 from wallet.models import Transaction, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from wallet.settlement_clocks import (
     ClockConflict, clock_scope, receipt as clock_receipt, record as record_clock,
@@ -67,7 +68,6 @@ def _share_ready(order, assignment, *, now):
 def _locked_subsidy_shares(order):
     """Verify identities and any already-paid subsidy before another credit."""
     from club_accounts.models import LegacyAccountMap
-    from django.conf import settings
     from users.models import EscortProfile
     from .settlement import SettlementError
     shares = list(OrderPlatformSubsidyShare.objects.select_for_update().filter(
@@ -105,16 +105,7 @@ def _locked_subsidy_shares(order):
             if income or expense:
                 raise SettlementError('安全箱零收益份额的流水待核对')
             continue
-        if (not income or not expense or income.order_id != order.pk or expense.order_id != order.pk
-                or income.tx_type != 'INCOME' or income.status != 'SUCCESS' or income.amount != row.amount
-                or expense.tx_type != 'SUBSIDY_EXPENSE' or expense.status != 'SUCCESS' or expense.amount != -row.amount
-                or income.wallet.user_id != row.assignment.provider_id
-                or income.wallet.account_id != row.assignment.provider_account_id
-                or not expense.wallet.user or expense.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                or income.balance_after != income.balance_before + income.amount
-                or expense.balance_after != expense.balance_before + expense.amount
-                or income.reversal_of_id or expense.reversal_of_id
-                or income.reversals.exists() or expense.reversals.exists()):
+        if not verified_subsidy_wallet_pair(row, order=order):
             raise SettlementError('安全箱已支付补贴流水待核对')
     from .subsidy_execution import table_available, verify_execution
     execution = None
@@ -193,6 +184,8 @@ def _verify_direct_clock_history(order, subsidy, shares, clock):
     if (order.settled_at is None) != (final is None):
         raise ClockConflict('安全箱直接份额整单完成凭证状态不一致')
     if final is not None:
+        if any(row.paid_at > order.settled_at for row in paid):
+            raise ClockConflict('安全箱整单完成早于个人入账，需人工核对')
         verify_clock(order, 'MANIFEST', plan_id, 'FINALIZE', order.settled_at, clock)
     return plan
 
@@ -289,6 +282,16 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     if not assignment.provider_id and not assignment.provider_account_id:
         raise ValueError('补贴份额缺少陪玩')
     plan = _verify_direct_clock_history(order, share.subsidy, shares, clock)
+    provider = None
+    if share.amount:
+        provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id,
+                              for_update=True, create=False, bind_missing=False)
+    platform = get_platform_wallet(for_update=True)
+    units = platform.coin_units_per_coin
+    if units == COIN_HUNDREDTHS and not precise_legacy_subsidy_supported(order, share):
+        raise ClockConflict('安全箱补贴的原份额和门店钱包单位待核对')
+    if units == COIN_HUNDREDTHS and subsidy_postings(order).exists():
+        raise ClockConflict('安全箱未支付份额已有补贴流水，需人工核对')
     if not share.amount:
         if plan is None:
             record_clock(order, 'MANIFEST', _direct_subject_id(share.subsidy.pk), 'PLAN', clock)
@@ -300,28 +303,36 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
         return True
     from users.models import EscortProfile
     profile = EscortProfile.objects.select_for_update().filter(user_id=assignment.provider_id).first()
-    platform = get_platform_wallet(for_update=True)
-    if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
-        raise ClockConflict('安全箱补贴的门店钱包单位待核对')
     unpaid = OrderPlatformSubsidyShare.objects.filter(subsidy=share.subsidy, paid_at__isnull=True).aggregate(
         total=Sum('amount'))['total'] or 0
-    if subsidy_funds(platform)['available'] < unpaid:
+    if subsidy_funds(platform)['available'] < convert_coin_units(unpaid, LEGACY_COIN_UNITS, units):
         return False
-    provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id, for_update=True)
-    if provider.coin_units_per_coin != LEGACY_COIN_UNITS:
+    if units == LEGACY_COIN_UNITS:
+        provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id, for_update=True)
+    if not provider or provider.coin_units_per_coin != units:
         raise ClockConflict('安全箱补贴的陪玩钱包单位待核对')
+    amount = convert_coin_units(share.amount, LEGACY_COIN_UNITS, units)
+    if units == COIN_HUNDREDTHS and (
+            not platform.is_active or platform.account_id or not provider.is_active
+            or (provider.user_id, provider.account_id) != (assignment.provider_id, assignment.provider_account_id)
+            or not profile or profile.deposit_mode != 'CASH'
+            or assignment.provider_business_cycle != assignment.provider_account.business_cycle
+            or profile.deposit_paid_hundredths < convert_coin_units(
+                profile.effective_deposit_required, LEGACY_COIN_UNITS, units)
+            or provider.balance + amount > coin_amount_limit(units)):
+        raise ClockConflict('安全箱补贴的陪玩押金或钱包余额待核对')
     if plan is None:
         record_clock(order, 'MANIFEST', _direct_subject_id(share.subsidy.pk), 'PLAN', clock)
     platform_before = platform.balance
-    platform.balance -= share.amount
+    platform.balance -= amount
     platform.save(update_fields=['balance'])
-    expense = Transaction.objects.create(wallet=platform, order=order, amount=-share.amount,
+    expense = Transaction.objects.create(wallet=platform, order=order, amount=-amount, coin_units_per_coin=units,
         tx_type=Transaction.TxType.SUBSIDY_EXPENSE, balance_before=platform_before,
         balance_after=platform.balance, remark=f'六级会员安全箱补贴：{order.order_no}')
     provider_before = provider.balance
-    provider.balance += share.amount
+    provider.balance += amount
     provider.save(update_fields=['balance'])
-    income = Transaction.objects.create(wallet=provider, order=order, amount=share.amount,
+    income = Transaction.objects.create(wallet=provider, order=order, amount=amount, coin_units_per_coin=units,
         tx_type=Transaction.TxType.INCOME, balance_before=provider_before,
         balance_after=provider.balance, remark=f'订单收入：{order.order_no}（会员安全箱补贴）')
     # Both waits have already elapsed; do not create a second frozen period.
@@ -330,10 +341,14 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     share.expense_transaction = expense
     share.income_transaction = income
     share.paid_at = now
-    share.save(update_fields=['expense_transaction', 'income_transaction', 'paid_at'])
+    if units == COIN_HUNDREDTHS:
+        share.payout_coin_units_per_coin = units
+    share.save(update_fields=['expense_transaction', 'income_transaction', 'paid_at', 'payout_coin_units_per_coin'])
     assignment.settled_at = now
     assignment.save(update_fields=['settled_at'])
     record_clock(order, 'PERSON', _direct_subject_id(share.pk), 'PERSON', clock)
+    if units == COIN_HUNDREDTHS and not verified_subsidy_wallet_pair(share, order=order):
+        raise ClockConflict('安全箱已支付补贴流水待核对')
     from wallet.notifier import notify_wallet_update
     transaction.on_commit(lambda: notify_wallet_update(platform))
     return True
@@ -362,10 +377,21 @@ def settle_due_subsidy_order(order):
     subsidy = shares[0].subsidy
     with clock_scope(clock):
         _verify_direct_clock_history(order, subsidy, shares, clock)
-        outstanding=sum(row.amount for row in shares if not row.paid_at)
-        if outstanding:
+        unpaid = [row for row in shares if not row.paid_at]
+        if unpaid:
+            # Deposit refunds use the same wallet order. Hold every recipient
+            # wallet before the platform balance used to fund this batch.
+            for row in sorted(unpaid, key=lambda row: row.assignment.provider_account_id):
+                if row.amount:
+                    get_wallet(user_id=row.assignment.provider_id, account_id=row.assignment.provider_account_id,
+                               for_update=True, create=False, bind_missing=False)
             platform = get_platform_wallet(for_update=True)
-            if platform.coin_units_per_coin != LEGACY_COIN_UNITS or subsidy_funds(platform)['available'] < outstanding:
+            units = platform.coin_units_per_coin
+            if units == COIN_HUNDREDTHS and (
+                    len(shares) != 1 or not precise_legacy_subsidy_supported(order, shares[0])):
+                return []
+            outstanding = sum(row.amount for row in unpaid)
+            if subsidy_funds(platform)['available'] < convert_coin_units(outstanding, LEGACY_COIN_UNITS, units):
                 return []
         paid=[]
         for share in shares:

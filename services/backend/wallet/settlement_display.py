@@ -201,6 +201,22 @@ def _precise_refunded_share(order):
     return order._display_precise_refunded_share
 
 
+def _precise_paid_subsidy(order):
+    """Use the actual paid unit attached to the funded share."""
+    if order.amount or order.is_gift_snapshot:
+        return None
+    if hasattr(order, '_display_subsidies'):
+        rows = order._display_subsidies.values()
+    else:
+        from orders.models import OrderPlatformSubsidyShare
+        rows = OrderPlatformSubsidyShare.objects.filter(subsidy__order=order).select_related(
+            'assignment', 'subsidy', 'income_transaction__wallet', 'expense_transaction__wallet__user',
+        )
+    return next((row for row in rows if row.payout_coin_units_per_coin == COIN_HUNDREDTHS
+                 or any(tx and tx.coin_units_per_coin == COIN_HUNDREDTHS
+                        for tx in (row.income_transaction, row.expense_transaction))), None)
+
+
 def precise_order_income(order):
     if order.is_gift_snapshot:
         from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
@@ -209,6 +225,12 @@ def precise_order_income(order):
             return {'coin_units_per_coin': COIN_HUNDREDTHS,
                     'provider_income': proof.income.amount if proof else None,
                     'shop_income': (proof.shop.amount if proof.shop else 0) if proof else None}
+    funded = _precise_paid_subsidy(order)
+    if funded:
+        from orders.subsidy_wallet import verified_subsidy_wallet_pair
+        pair = verified_subsidy_wallet_pair(funded, order=order)
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': pair[0].amount if pair else None,
+                'shop_income': 0 if pair else None}
     if _precise_refunded_share(order):
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': 0, 'shop_income': 0}
     projection = _precise_projection(order)
@@ -232,6 +254,15 @@ def precise_report_income(report):
 
 
 def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):
+    funded = _precise_paid_subsidy(order)
+    if funded and (funded.assignment.provider_account_id, funded.assignment.provider_id) == (account_id, user_id):
+        from .reporting import report_has_valid_order_share
+        from orders.subsidy_wallet import verified_subsidy_wallet_pair
+        pair = verified_subsidy_wallet_pair(funded, order=order)
+        known = pair and (report is None or
+                          (report.status == report.Status.APPROVED and report_has_valid_order_share(report)))
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': pair[0].amount if known else None,
+                'posted_income': pair[0].amount if known else None, 'posted_at': funded.paid_at if known else None}
     refunded = _precise_refunded_share(order)
     if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': 0,
@@ -318,6 +349,7 @@ def _order_settlement_status(order):
     if order.required_provider_count not in (1, 2) or (rows and len(active) != order.required_provider_count):
         return REVIEW
     rows = [row for row in rows if not row.released_at or row.settled_at]
+    precise_subsidy = False
     if rows:
         if sum(row.settlement_base for row in rows) != order.amount:
             return REVIEW
@@ -332,15 +364,11 @@ def _order_settlement_status(order):
                     return REVIEW
                 extra = funded.amount
                 if extra:
-                    expense, income = funded.expense_transaction, funded.income_transaction
-                    if (not expense or not income or expense.order_id != order.pk or income.order_id != order.pk
-                            or expense.tx_type != 'SUBSIDY_EXPENSE' or expense.amount != -extra
-                            or income.tx_type != 'INCOME' or income.amount != extra
-                            or expense.status != 'SUCCESS' or income.status != 'SUCCESS'
-                            or not expense.wallet.user or expense.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                            or expense.balance_after != expense.balance_before - extra
-                            or income.balance_after != income.balance_before + extra):
+                    from orders.subsidy_wallet import verified_subsidy_wallet_pair
+                    pair = verified_subsidy_wallet_pair(funded, order=order)
+                    if not pair:
                         return REVIEW
+                    precise_subsidy |= pair[0].coin_units_per_coin == COIN_HUNDREDTHS
             shares.append((row.provider_id, row.provider_account_id, row.provider_income + extra))
         if len(shares) != len(rows):
             return REVIEW
@@ -363,7 +391,11 @@ def _order_settlement_status(order):
               or (account_id and account_id != (credits[0]['wallet__account_id']
                                                 or order._display_legacy_accounts.get(user_id)))):
             return REVIEW
-    if any(entry['coin_units_per_coin'] == COIN_HUNDREDTHS and entry['tx_type'] in ('INCOME', 'SHOP_INCOME')
+    if precise_subsidy:
+        if (order.shop_income or order.provider_income or order.inviter_commission
+                or any(entry['tx_type'] == 'SHOP_INCOME' for entry in order._display_entries)):
+            return REVIEW
+    elif any(entry['coin_units_per_coin'] == COIN_HUNDREDTHS and entry['tx_type'] in ('INCOME', 'SHOP_INCOME')
            for entry in order._display_entries):
         from orders.precise_settlement import legacy_wallet_conversion_supported
         if not legacy_wallet_conversion_supported(order, active):

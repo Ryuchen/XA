@@ -280,13 +280,21 @@ class DashboardView(APIView):
         today_subsidy = None
         if 'wallet:view' in permissions and getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             from wallet.models import Transaction
-            today_subsidy = Transaction.objects.filter(
+            from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+            subsidy_rows = list(Transaction.objects.filter(
                 Q(order__isnull=True) | Q(order__direct_payment__isnull=True),
                 wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME,
                 tx_type=Transaction.TxType.SUBSIDY_EXPENSE, status=Transaction.Status.SUCCESS,
                 created_at__gte=today_start, created_at__lte=snapshot_at,
-            ).aggregate(paid=Sum('amount', filter=Q(amount__lt=0)),
-                        recovered=Sum('amount', filter=Q(amount__gt=0)))
+            ).order_by().values('coin_units_per_coin').annotate(
+                paid=Sum('amount', filter=Q(amount__lt=0)), recovered=Sum('amount', filter=Q(amount__gt=0)),
+            ))
+            units = max((row['coin_units_per_coin'] for row in subsidy_rows), default=LEGACY_COIN_UNITS)
+            today_subsidy = {
+                'coin_units_per_coin': units,
+                **{field: sum(convert_coin_units(row[field] or 0, row['coin_units_per_coin'], units)
+                             for row in subsidy_rows) for field in ('paid', 'recovered')},
+            }
         from orders.models import OrderRefund
         today_refunds = OrderRefund.objects.filter(
             order__direct_payment__isnull=True, created_at__gte=today_start,
@@ -332,6 +340,7 @@ class DashboardView(APIView):
                 'today_refund_orders': today_refunds['orders'],
                 'today_subsidy_paid': -(today_subsidy['paid'] or 0) if today_subsidy is not None else None,
                 'today_subsidy_recovered': (today_subsidy['recovered'] or 0) if today_subsidy is not None else None,
+                'today_subsidy_coin_units_per_coin': today_subsidy['coin_units_per_coin'] if today_subsidy else None,
                 'snapshot_at': snapshot_at.isoformat(),
                 'timezone': str(zone),
                 'pending_paid_total': pending_paid['total'],

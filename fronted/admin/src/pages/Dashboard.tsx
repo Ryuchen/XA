@@ -183,7 +183,7 @@ export default function DashboardPage() {
     finance: [
       { label: "待审核提现", icon: Wallet, value: numberText(data.pending_withdraw_total), unit: "笔", note: `未领取 ${numberText(data.pending_withdraw_unclaimed)} · 我已领取 ${numberText(data.pending_withdraw_mine)}`, path: "/withdrawals?status=PENDING", permission: "withdraw:view" },
       { label: "今日订单退款", icon: RotateCcw, value: money(data.today_refund_amount), unit: coinUnit(), note: `${numberText(data.today_refund_orders)} 单 / ${numberText(data.today_refund_operations)} 次 · 退回老板余额`, path: today ? `/orders?refund_day=${today}&exclude_direct_test=1` : "", permission: "order:view" },
-      { label: "平台补贴净支出", icon: HandCoins, value: Number.isFinite(data.today_subsidy_paid) && Number.isFinite(data.today_subsidy_recovered) ? amountToXaCoin(data.today_subsidy_paid - data.today_subsidy_recovered) : "—", unit: coinUnit(), note: "已支付减已追回 · 非平台利润", path: "/wallets", permission: "wallet:view" },
+      { label: "平台补贴净支出", icon: HandCoins, value: Number.isFinite(data.today_subsidy_paid) && Number.isFinite(data.today_subsidy_recovered) ? amountToXaCoin(data.today_subsidy_paid - data.today_subsidy_recovered, data.today_subsidy_coin_units_per_coin) : "—", unit: coinUnit(), note: "已支付减已追回 · 非平台利润", path: "/wallets", permission: "wallet:view" },
       { label: "待结算平台补贴", icon: Hourglass, value: numberText(data.pending_subsidy_total), unit: "单", note: `${money(data.pending_subsidy_amount)} ${coinUnit()} · 等待审核或售后期`, path: "/wallets", permission: "wallet:view" },
     ],
   }

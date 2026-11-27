@@ -322,6 +322,172 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
     client_for = staticmethod(_flow.client_for)
     ok = _flow.ok
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       VIP_SAFE_BOX_SEGMENT_CAPTURE_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_legacy_zero_payment_subsidy_uses_precise_available_pool_and_preserves_deposits(self):
+        from coupons.benefits import grant_periodic
+        from coupons.models import UserCoupon
+        from engagement.models import VipTier
+        from engagement.tasks import retry_completion_subsidies
+        from orders.tests.factories import make_boss_type
+        from wallet.models import SystemConfig, Wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        service = make_service(name='指定安全箱', price=10000, benefit_kind='SAFEBOX_33', platform='PC', commission_rate=20)
+        tier = make_boss_type(name='安全箱会员', discount_rate=90)
+        VipTier.objects.create(boss_type=tier, level=6, recharge_threshold=0, season_discount=0,
+                               safe_box_service_ids=[service.pk])
+        self.account.boss_type = tier
+        self.account.save(update_fields=['boss_type'])
+        grant_periodic(self.account)
+        voucher = UserCoupon.objects.get(account=self.account, coupon__scope='SAFE_BOX')
+        staff = make_console_user([
+            'dashboard:view', 'order:view', 'order:dispatch', 'report:view', 'report:audit',
+            'wallet:view', 'wallet:adjust', 'roi:view',
+        ])
+        staff_account = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = staff_account
+        staff.admin_membership.save(update_fields=['account'])
+        operator = self.client_for(staff_account)
+        player = make_provider(deposit_mode='CASH', deposit_paid=40000, wechat_avatar_verified_at=timezone.now())
+        account = get_or_create_account_for_legacy_user(player)
+        account.openid, account.is_openid_bound = 'precise-safebox-provider', True
+        account.save(update_fields=['openid', 'is_openid_bound'])
+        player.escort_profile.account = account
+        player.escort_profile.save(update_fields=['account'])
+        player.escort_profile.service_items.add(service)
+        provider = self.client_for(account)
+        created = self.ok(self.boss.post('/api/orders/create/', {'service_id': service.pk, 'user_coupon_id': voucher.pk,
+            'provider_id': account.pk, 'client_request_id': 'precise-safebox-zero-payment'}, format='json'))
+        order = Order.objects.get(pk=created['id'])
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((order.amount, payment.amount, payment.coin_units_per_coin), (0, 0, 10))
+        self.assertEqual(order.platform_subsidy.shares.get().amount, 8000)
+        platform = get_platform_wallet()
+        recipient = get_wallet(account=account, user=player)
+        Transaction.objects.create(wallet=platform, amount=20, tx_type='DEPOSIT_INCOME', balance_before=0, balance_after=20)
+        Wallet.objects.filter(pk=platform.pk).update(coin_units_per_coin=100, balance=212)
+        Wallet.objects.filter(pk=recipient.pk).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=payment.wallet_id).update(coin_units_per_coin=100, balance=500000)
+        Transaction.objects.create(wallet=platform, amount=3, coin_units_per_coin=100, tx_type='DEPOSIT_INCOME',
+                                   balance_before=200, balance_after=203)
+        topup = '/api/admin/wallets/platform-topup/'
+        self.ok(operator.post(topup, {'reference': 'safebox-cash-initial', 'client_request_id': 'safebox-cash-initial',
+                                    'amount': 79990, 'coin_units_per_coin': 100}, format='json'))
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            self.ok(provider.post(f'/api/orders/orders/{order.pk}/{action}/', {field: screenshot()}, format='multipart'))
+        report = ProviderReport.objects.get(order=order, provider=player)
+        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/images/',
+                              {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        self.ok(operator.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        self.assertEqual(retry_completion_subsidies.run(), 0)
+        self.assertFalse(order.transactions.filter(tx_type='SUBSIDY_EXPENSE').exists())
+        def provider_report():
+            return next(row for row in self.ok(provider.get('/api/wallet/reports/')) if row['id'] == report.pk)
+
+        pending = provider_report()
+        self.assertEqual((pending['settlement_status'], pending['platform_funding_insufficient']), ('WAITING', True))
+        funds = self.ok(operator.get('/api/admin/wallets/platform-funds/'))
+        self.assertEqual((funds['balance'], funds['deposits'], funds['available']), (80202, 203, 79999))
+        self.ok(operator.post(topup, {'reference': 'safebox-cash-remaining', 'client_request_id': 'safebox-cash-remaining',
+                                    'amount': 10, 'coin_units_per_coin': 100}, format='json'))
+        self.assertIs(provider_report()['platform_funding_insufficient'], False)
+        share = order.platform_subsidy.shares.get()
+        with transaction.atomic():
+            Transaction.objects.create(wallet=recipient, order=order, amount=80000, coin_units_per_coin=100,
+                tx_type='INCOME', balance_before=0, balance_after=80000)
+            with self.assertRaisesMessage(SettlementError, '已有补贴流水'):
+                settle_platform_subsidy_share(share.pk)
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.create(wallet=payment.wallet, order=order, amount=100, coin_units_per_coin=100,
+                tx_type='REFUND', balance_before=500000, balance_after=500100)
+            with self.assertRaisesMessage(SettlementError, '已有补贴流水'):
+                settle_platform_subsidy_share(share.pk)
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            OrderPlatformSubsidyShare.objects.filter(pk=share.pk).update(amount=0)
+            with self.assertRaisesMessage(SettlementError, '预期补贴与接单抽成不一致'):
+                settle_platform_subsidy_share(share.pk)
+            transaction.set_rollback(True)
+        from django.db import connection
+        if connection.features.has_select_for_update:
+            from stores.context import resolve_store, store_context
+            store = resolve_store()
+            gate = Barrier(2)
+
+            def settle_in_worker():
+                close_old_connections()
+                try:
+                    with store_context(store):
+                        gate.wait(timeout=10)
+                        return retry_completion_subsidies.run()
+                finally:
+                    close_old_connections()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(settle_in_worker) for _ in range(2)]
+                self.assertEqual(sorted(future.result(timeout=15) for future in futures), [0, 1])
+        else:
+            self.assertEqual(retry_completion_subsidies.run(), 1)
+        self.assertEqual(retry_completion_subsidies.run(), 0)
+        recipient.refresh_from_db()
+        self.assertEqual((recipient.balance, order.platform_subsidy.shares.get().amount), (80000, 8000))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
+        funds = self.ok(operator.get('/api/admin/wallets/platform-funds/'))
+        self.assertEqual((funds['balance'], funds['deposits'], funds['available']), (212, 203, 9))
+        data = provider_report()
+        self.assertEqual((data['settlement_status'], data['precise_income']['posted_income'],
+                          data['precise_income']['coin_units_per_coin']), ('SETTLED', 80000, 100))
+        for owner, amount in ((self.boss, 500000), (provider, 80000)):
+            overview = self.ok(owner.get('/api/wallet/info/'))
+            self.assertEqual((overview['balance'], overview['coin_units_per_coin']), (amount, 100))
+        details = self.ok(operator.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual(details['settlement_status'], 'SETTLED')
+        self.assertEqual(details['precise_income'],
+                         {'coin_units_per_coin': 100, 'provider_income': 80000, 'shop_income': 0})
+        provider_details = self.ok(provider.get(f'/api/orders/orders/{order.pk}/'))
+        boss_details = self.ok(self.boss.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual(provider_details['precise_income']['posted_income'], 80000)
+        self.assertIsNone(boss_details['precise_income'])
+        day = timezone.localdate().isoformat()
+        roi = '/api/admin/operating-roi/'
+        period = {'start_date': day, 'end_date': day}
+        self.assertEqual(self.ok(operator.get(roi, period))['operating']['subsidy_cost_fen'], 8000)
+
+        with transaction.atomic():
+            Transaction.objects.create(wallet=platform, amount=-20, tx_type='SUBSIDY_EXPENSE',
+                                       balance_before=30, balance_after=10)
+            dashboard = self.ok(operator.get('/api/admin/dashboard/stats'))
+            self.assertEqual((dashboard['today_subsidy_paid'], dashboard['today_subsidy_recovered'],
+                              dashboard['today_subsidy_coin_units_per_coin']), (80200, 0, 100))
+            transaction.set_rollback(True)
+
+        from wallet.models import SettlementClockEvidence
+        with transaction.atomic():
+            SettlementClockEvidence.objects.filter(order=order, operation='PERSON').update(clock_evidence={})
+            self.assertEqual(provider_report()['settlement_status'], 'REVIEW')
+            self.assertIsNone(self.ok(operator.get(roi, period))['operating']['subsidy_cost_fen'])
+            transaction.set_rollback(True)
+        share.refresh_from_db()
+        Transaction.objects.filter(pk__in=[share.expense_transaction_id, share.income_transaction_id]).update(
+            coin_units_per_coin=10)
+        data = provider_report()
+        self.assertEqual((data['settlement_status'], data['payout_amount'], data['settled_at']), ('REVIEW', None, None))
+        self.assertEqual(self.ok(operator.get(f'/api/admin/orders/{order.pk}/'))['settlement_status'], 'REVIEW')
+        self.assertIsNone(self.ok(operator.get(f'/api/admin/orders/{order.pk}/'))['precise_income']['provider_income'])
+        self.assertIsNone(self.ok(operator.get(roi, period))['operating']['subsidy_cost_fen'])
+        with self.assertRaises(SettlementError):
+            settle_platform_subsidy_share(share.pk)
+        self.assertEqual(order.transactions.count(), 3)
+
     def test_vip_coupon_to_report_and_delayed_subsidy_settlement(self):
         from coupons.benefits import grant_periodic
         from coupons.models import UserCoupon

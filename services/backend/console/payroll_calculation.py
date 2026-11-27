@@ -15,6 +15,7 @@ from rest_framework import serializers
 
 from orders.models import AfterSale, Order, OrderPlatformSubsidyShare, OrderStatusLog
 from orders.refunds import PAID_STATES, with_net_amount
+from orders.subsidy_wallet import verified_subsidy_wallet_pair
 from wallet.models import RechargeRecord, Transaction
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.recharge_receipts import recharges_with_posted_principal
@@ -635,21 +636,12 @@ def subsidy_liability(share):
         return share.amount
     if share.amount == 0 and not share.expense_transaction_id and not share.income_transaction_id:
         return 0 if assignment.settled_at else None
-    expense, income = share.expense_transaction, share.income_transaction
-    if (not expense or not income or not assignment.settled_at
-            or (expense.status, income.status) != ('SUCCESS', 'SUCCESS')):
+    pair = verified_subsidy_wallet_pair(share, allow_legacy_expense_reversal=True)
+    if not pair:
         return None
-    if (expense.tx_type != 'SUBSIDY_EXPENSE' or expense.amount != -share.amount
-            or income.amount != share.amount
-            or income.tx_type != 'INCOME' or expense.order_id != share.subsidy.order_id
-            or income.order_id != share.subsidy.order_id
-            or not expense.wallet.user or expense.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-            or income.wallet.account_id != assignment.provider_account_id
-            or income.wallet.user_id != assignment.provider_id
-            or expense.balance_after != expense.balance_before + expense.amount
-            or income.balance_after != income.balance_before + income.amount
-            or expense.reversal_of_id or income.reversal_of_id or income.reversals.exists()):
-        return None
+    _, expense = pair
+    if expense.coin_units_per_coin == COIN_HUNDREDTHS:
+        return share.amount
     reversals = list(Transaction.objects.filter(reversal_of=expense, status='SUCCESS'))
     if any(row.wallet_id != expense.wallet_id or row.amount < 0 for row in reversals):
         return None

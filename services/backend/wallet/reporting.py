@@ -157,6 +157,9 @@ def _assignment_subsidy(share, *, order=None):
         cached = getattr(order or share.order, '_display_subsidies', None)
         funded = cached.get(share.pk) if cached is not None else OrderPlatformSubsidyShare.objects.filter(assignment=share).first()
         if funded:
+            from orders.subsidy_wallet import verified_subsidy_wallet_pair
+            if funded.paid_at and funded.amount and not verified_subsidy_wallet_pair(funded, order=order):
+                return True, None
             return True, funded.amount if subsidy_agreement_evidence_valid(order or share.order) else None
     return False, None
 
@@ -189,14 +192,9 @@ def report_subsidy_snapshot(report):
         return True, None, None
     if not funded.amount:
         return (True, 0, funded.paid_at) if not income and not expense else (True, None, None)
-    if (not income or not expense or income.order_id != report.order_id or expense.order_id != report.order_id
-            or income.tx_type != 'INCOME' or income.status != 'SUCCESS' or income.amount != funded.amount
-            or expense.tx_type != 'SUBSIDY_EXPENSE' or expense.status != 'SUCCESS' or expense.amount != -funded.amount
-            or income.wallet.user_id != report.provider_id or income.wallet.account_id != report.provider_account_id
-            or not expense.wallet.user or expense.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-            or income.balance_after != income.balance_before + income.amount
-            or expense.balance_after != expense.balance_before + expense.amount
-            or income.reversal_of_id or expense.reversal_of_id or income.reversals.exists() or expense.reversals.exists()):
+    from orders.subsidy_wallet import verified_subsidy_wallet_pair
+    if ((share.provider_id, share.provider_account_id) != (report.provider_id, report.provider_account_id)
+            or not verified_subsidy_wallet_pair(funded, order=report.order)):
         return True, None, None
     return True, funded.amount, funded.paid_at
 
@@ -271,18 +269,27 @@ def report_platform_funding_insufficient(report, context):
         return False
     from orders.models import OrderPlatformSubsidyShare
     from django.db.models import Sum
-    needed = OrderPlatformSubsidyShare.objects.filter(subsidy__order=order, paid_at__isnull=True).aggregate(total=Sum('amount'))['total'] or 0
+    pending = OrderPlatformSubsidyShare.objects.filter(subsidy__order=order, paid_at__isnull=True)
+    needed = pending.aggregate(total=Sum('amount'))['total'] or 0
     if not needed:
         return False
     if '_subsidy_available' not in context:
         from .models import Wallet
-        from .money import LEGACY_COIN_UNITS
         from orders.subsidies import subsidy_funds
         platform = Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
-        context['_subsidy_available'] = (subsidy_funds(platform)['available']
-            if platform and platform.coin_units_per_coin == LEGACY_COIN_UNITS else None)
-    available = context['_subsidy_available']
-    return None if available is None else available < needed
+        context['_subsidy_available'] = ((platform.coin_units_per_coin, subsidy_funds(platform)['available'])
+                                         if platform else None)
+    funds = context['_subsidy_available']
+    if funds is None:
+        return None
+    from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+    units, available = funds
+    if units == COIN_HUNDREDTHS:
+        from orders.subsidy_wallet import precise_legacy_subsidy_supported
+        funded = pending.filter(assignment=share).select_related('assignment', 'subsidy').first()
+        if not funded or not precise_legacy_subsidy_supported(order, funded):
+            return None
+    return available < convert_coin_units(needed, LEGACY_COIN_UNITS, units)
 
 
 def report_order_share(report):
