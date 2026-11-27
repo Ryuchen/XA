@@ -106,6 +106,11 @@ class RechargePricingTest(APITestCase):
         detail = f'/api/admin/recharge-records/{new_record.pk}/'
         admin_read = self.manager.get(detail)
         self.assertEqual(admin_read.data['data']['paid_fen'], 105)
+        Transaction.objects.filter(pk=new_record.recharge_tx_id).update(coin_units_per_coin=10)
+        self.assertIsNone(self.manager.get(detail).data['data']['paid_fen'])
+        self.assertIsNone(member_data(self.boss)['recharge_amount'])
+        self.assertEqual(post(payload).status_code, 409)
+        Transaction.objects.filter(pk=new_record.recharge_tx_id).update(coin_units_per_coin=100)
         Transaction.objects.filter(pk=new_record.recharge_tx_id).update(balance_after=0)
         self.assertIsNone(self.manager.get(detail).data['data']['paid_fen'])
         self.assertIsNone(member_data(self.boss)['recharge_amount'])

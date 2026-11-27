@@ -59,14 +59,17 @@ def receipt_key(trade_no):
 def recharges_with_posted_principal():
     """Recharge rows with a unique, unreversed principal posting in the owner's wallet."""
     duplicates = RechargeRecord.objects.filter(recharge_tx_id=OuterRef('recharge_tx_id')).exclude(pk=OuterRef('pk'))
+    legacy_snapshot = (Q(bonus_snapshot__isnull=True) | Q(bonus_snapshot__coin_units_per_coin__isnull=True)
+                       | Q(bonus_snapshot__coin_units_per_coin=LEGACY_COIN_UNITS))
     return RechargeRecord.objects.alias(duplicate_topup=Exists(duplicates),
         cash_tail=Mod(F('amount'), COIN_HUNDREDTHS_PER_FEN)).filter(
         duplicate_topup=False, amount__gt=0, recharge_tx__status='SUCCESS', recharge_tx__tx_type='TOPUP',
         recharge_tx__amount=F('amount'), recharge_tx__order__isnull=True, recharge_tx__reversal_of__isnull=True,
         recharge_tx__reversals__isnull=True,
         recharge_tx__balance_after=F('recharge_tx__balance_before') + F('recharge_tx__amount')).filter(
-        Q(recharge_tx__coin_units_per_coin=LEGACY_COIN_UNITS)
-        | Q(recharge_tx__coin_units_per_coin=COIN_HUNDREDTHS, cash_tail=0)).filter(
+        Q(recharge_tx__coin_units_per_coin=LEGACY_COIN_UNITS) & legacy_snapshot
+        | Q(recharge_tx__coin_units_per_coin=COIN_HUNDREDTHS, bonus_snapshot__coin_units_per_coin=COIN_HUNDREDTHS,
+            cash_tail=0)).filter(
         Q(account__isnull=False, recharge_tx__wallet__account_id=F('account_id'))
         | Q(recharge_tx__wallet__account__isnull=True, account__isnull=True, user__isnull=False,
             recharge_tx__wallet__user_id=F('user_id')))
