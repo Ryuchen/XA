@@ -1,3 +1,4 @@
+from datetime import timedelta
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -5,6 +6,7 @@ from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APITestCase
 
@@ -130,6 +132,66 @@ class ProviderRegistrationTests(APITestCase):
         self.assertFalse(CashDepositTopup.objects.filter(source_registration=row).exists())
         row.refresh_from_db()
         self.assertEqual(row.status, ProviderRegistration.Status.PENDING)
+
+    def test_recruitment_results_preserve_training_and_assessment_evidence(self):
+        operator = self.authenticate_admin()
+        self.client.credentials()
+        position = RecruitmentPosition.objects.create(code='coach')
+        rule = RecruitmentPositionRule.objects.create(position=position, version=1, title='游戏教练',
+            training_standard='训练规则', assessment_standard='考核规则', validity_days=30,
+            accepting=True, operator=operator)
+        row = self.submit(position_code=position.code, expected_position_version=1, client_request_id='results-intake')
+        earned_at = timezone.now()
+        url = f'/api/admin/recruitment/applications/{row.pk}/results/'
+        training = {'stage': 'TRAINING', 'passed': True, 'source_reference': 'training-record/314',
+                    'revision': row.revision, 'occurred_at': earned_at.isoformat(), 'client_request_id': 'training-314'}
+        assessment = {**training, 'stage': 'ASSESSMENT', 'source_reference': 'exam-record/890',
+                      'client_request_id': 'exam-890'}
+
+        self.authenticate_admin(['recruitment:view', 'registration:view'])
+        self.assertEqual(self.client.post(url, training, format='json').status_code, 403)
+        grader = self.authenticate_admin(['recruitment:view', 'registration:view', 'recruitment:assess'])
+        self.assertEqual(self.client.post(url, assessment, format='json').status_code, 409)
+        self.assertEqual(self.client.post(url, {**training, 'revision': 2}, format='json').status_code, 409)
+        self.assertEqual(self.client.post(url, {
+            **training, 'occurred_at': (earned_at + timedelta(days=1)).isoformat(),
+        }, format='json').status_code, 400)
+
+        first = self.client.post(url, training, format='json')
+        self.assertEqual(first.status_code, 201, first.data)
+        replay = self.client.post(url, training, format='json')
+        self.assertEqual(replay.json(), first.json())
+        self.assertEqual(self.client.post(url, {**training, 'passed': False}, format='json').status_code, 409)
+        tested = self.client.post(url, assessment, format='json')
+        self.assertEqual(tested.status_code, 201, tested.data)
+        self.assertEqual(tested.data['data']['training_result_id'], first.data['data']['id'])
+        self.assertEqual(tested.data['data']['position_rule_id'], rule.pk)
+        self.assertEqual(tested.data['data']['recorded_by_id'], grader.pk)
+        self.assertEqual(tested.data['data']['valid_until'], (earned_at + timedelta(days=30)).isoformat())
+        results = self.client.get(url).data['data']['list']
+        self.assertEqual({item['source_reference'] for item in results}, {'training-record/314', 'exam-record/890'})
+        self.assertFalse(ClubAccount.objects.filter(username=row.username).exists())
+        from console.models import AdminAuditLog
+        self.assertEqual(AdminAuditLog.objects.filter(path=url, status_code=201).count(), 2)
+
+        self.client.credentials()
+        progress = self.client.post(self.url+'status/', {'username': row.username, 'password': 'test-password-only'})
+        self.assertEqual(progress.data['data']['recruitment_progress']['training'], {'passed': True})
+        self.assertTrue(progress.data['data']['recruitment_progress']['assessment']['passed'])
+        self.assertNotIn('exam-record/890', str(progress.data))
+
+        self.authenticate_admin()
+        rejected = self.client.post(f'/api/admin/provider-registrations/{row.pk}/reject/', {
+            'revision': row.revision, 'review_note': '请重新核对身份材料',
+        }, format='json')
+        self.assertEqual(rejected.status_code, 200, rejected.data)
+        self.client.credentials()
+        resubmitted = self.client.post(self.url+'resubmit/', self.payload(id_number=self.identity('002')),
+                                       format='multipart')
+        self.assertEqual(resubmitted.status_code, 200, resubmitted.data)
+        progress = self.client.post(self.url+'status/', {'username': row.username, 'password': 'test-password-only'})
+        self.assertEqual(progress.data['data']['recruitment_progress'], {'training': None, 'assessment': None})
+        self.assertEqual(row.recruitment_results.count(), 2)
 
     def test_missing_corrupt_and_oversize_photos_and_invalid_identity_are_rejected(self):
         bad_identity = self.payload(id_number=self.identity()[:-1]+'A')

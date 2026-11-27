@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from datetime import date
+from datetime import UTC, date
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -27,7 +27,7 @@ from engagement.db_conflict import api_lock_conflict
 from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, ProviderRegistration
-from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule
+from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule, RecruitmentResult
 from wallet.club_rules import deposit_target, deposit_rules
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
@@ -159,6 +159,18 @@ def public_summary(row):
     if row.recruitment_rule_id is not None:
         summary['recruitment'] = recruitment_summary(row)
     return summary
+
+
+def public_recruitment_progress(row):
+    results = RecruitmentResult.for_current_application(row)
+    training = results.filter(stage=RecruitmentResult.Stage.TRAINING).first()
+    assessment = results.filter(stage=RecruitmentResult.Stage.ASSESSMENT).first()
+    valid_until = (assessment.valid_until.astimezone(UTC).isoformat()
+                   if assessment and assessment.valid_until else None)
+    return {
+        'training': {'passed': training.passed} if training else None,
+        'assessment': {'passed': assessment.passed, 'valid_until': valid_until} if assessment else None,
+    }
 
 
 def _error(message, status=400, fields=None):
@@ -328,7 +340,10 @@ class RegistrationStatusView(PublicRegistrationView):
         encoded = row.password_hash if row else make_password('nonexistent-registration')
         if not check_password(data['password'], encoded) or row is None:
             return _error('账号或密码不正确', 400)
-        return Response({'code': 0, 'data': public_summary(row)}, headers={'Cache-Control': 'no-store'})
+        summary = public_summary(row)
+        if row.recruitment_rule_id is not None:
+            summary['recruitment_progress'] = public_recruitment_progress(row)
+        return Response({'code': 0, 'data': summary}, headers={'Cache-Control': 'no-store'})
 
 
 class RegistrationResubmitView(PublicRegistrationView):

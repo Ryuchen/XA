@@ -1002,7 +1002,7 @@ class WechatPhoneLock(models.Model):
 
 
 from .registration_models import ProviderRegistration  # noqa: E402,F401
-from .recruitment_models import RecruitmentPosition, RecruitmentPositionRule  # noqa: E402,F401
+from .recruitment_models import RecruitmentPosition, RecruitmentPositionRule, RecruitmentResult  # noqa: E402,F401
 from .boss_registration_models import BossRegistrationChallenge  # noqa: E402,F401
 from .web_login_models import WebLoginSession, PasswordLoginChallenge  # noqa: E402,F401
 from .voice_models import VoiceRecording  # noqa: E402,F401
