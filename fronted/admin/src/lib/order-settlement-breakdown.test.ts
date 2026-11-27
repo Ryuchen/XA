@@ -143,6 +143,17 @@ test("内部单位只在展示边界换算，不把未知或畸形金额变成�
   assert.ok(view.unknownItems.some(item => item.message.includes("冻结收益待核对")))
 })
 
+test("冻结和解冻流水分别按原单位向下显示", () => {
+  const source = payload()
+  source.transaction_refs = [
+    { id: 90, tx_type: "EARNINGS_FREEZE", amount_raw: -139 },
+    { id: 91, tx_type: "EARNINGS_RELEASE", amount_raw: 1395, coin_units_per_coin: 100 },
+    { id: 92, tx_type: "EARNINGS_RELEASE", amount_raw: 1000, coin_units_per_coin: null },
+  ]
+  const rows = normalizeSettlementBreakdown(source, 3).transactionRefs
+  assert.deepEqual(rows.map(row => settlementMoney(row.amountRaw, row.coinUnitsPerCoin ?? undefined)), ["-14", "13", "—"])
+})
+
 test("明确空清单与不支持响应分开，空清单只保留服务端合计", () => {
   const changed = payload()
   changed.main_segments = []

@@ -62,7 +62,7 @@ function ProviderBreakdown({ provider }: { provider: SettlementBreakdownView }) 
         <Amount label="已入账" value={line.posted} />
       </div>
       {line.transactions.length > 0 && <ul className="space-y-1 text-xs text-muted-foreground">
-        {line.transactions.map(tx => <li key={tx.key}>流水 {tx.transactionNo || tx.key} · {tx.txType || "类型待核对"} · {settlementMoney(tx.amountRaw)} {coinUnit()}</li>)}
+        {line.transactions.map(tx => <li key={tx.key}>流水 {tx.transactionNo || tx.key} · {tx.txType || "类型待核对"} · {settlementMoney(tx.amountRaw, tx.coinUnitsPerCoin ?? undefined)} {tx.amountRaw === null ? "" : coinUnit()}</li>)}
       </ul>}
       <Unknowns items={line.unknownItems} />
     </div>)}

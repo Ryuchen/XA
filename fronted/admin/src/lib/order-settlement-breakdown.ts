@@ -1,4 +1,4 @@
-import { formatXaCoin } from "@xa/money"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin, type CoinUnitsPerCoin } from "@xa/money"
 
 type Data = Record<string, unknown>
 
@@ -25,6 +25,7 @@ export type SettlementTransaction = {
   txType: string | null
   status: string | null
   amountRaw: number | null
+  coinUnitsPerCoin: CoinUnitsPerCoin | null
   createdAt: string | null
   scope: string | null
 }
@@ -183,12 +184,17 @@ const transaction = (value: unknown): SettlementTransaction | null => {
   const id = positiveId(item.id)
   const transactionNo = text(item.transaction_no)
   if (!id && !transactionNo) return null
+  const unit = item.coin_units_per_coin === undefined ? COIN_UNIT : item.coin_units_per_coin
+  const coinUnitsPerCoin = unit === COIN_UNIT || unit === HUNDREDTH_COIN_UNIT ? unit : null
+  const amount = typeof item.amount_raw === "number" && Number.isSafeInteger(item.amount_raw)
+    ? item.amount_raw : settlementAmount(item.amount_raw)
   return {
     key: transactionNo || `#${id}`,
     transactionNo,
     txType: text(item.tx_type),
     status: text(item.status),
-    amountRaw: settlementAmount(item.amount_raw),
+    amountRaw: coinUnitsPerCoin === null ? null : amount,
+    coinUnitsPerCoin,
     createdAt: text(item.created_at),
     scope: text(item.scope),
   }
@@ -436,6 +442,6 @@ export function normalizeStaffSettlementBreakdown(payload: unknown, expectedOrde
   }
 }
 
-export function settlementMoney(value: number | null): string {
-  return value === null ? "—" : formatXaCoin(value)
+export function settlementMoney(value: number | null, units?: CoinUnitsPerCoin): string {
+  return value === null ? "—" : formatXaCoin(value, units)
 }
