@@ -1,0 +1,154 @@
+"""Calculate and verify the payment-time split for ordinary precise services."""
+from datetime import timedelta
+
+from django.conf import settings
+from django.db.models import Q
+
+from wallet.models import ProviderReport, RefundDepositDeficit, Transaction, get_platform_wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.services import get_wallet
+from wallet.settlement_clocks import require_clock, verify as verify_clock
+
+from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettlementShare
+from .settlement import SettlementError, compute_provider_income
+
+
+def capture_selected_team(order, payment):
+    """The order, owner payment and selected assignments share one transaction."""
+    if (payment.coin_units_per_coin != COIN_HUNDREDTHS or order.amount <= 0 or order.amount != order.original_amount
+            or order.required_provider_count != 2 or order.is_gift_snapshot or order.inviter_id or order.inviter_account_id
+            or order.inviter_commission or order.source_order_id or order.funding_terms is not None):
+        return
+    assignments = list(order.providers.select_related('provider_account').order_by('pk'))
+    if (len(assignments) != 2 or any(not row.provider_id or not row.provider_account_id or row.released_at
+            or row.commission_type != 'PERCENT' or row.settlement_base * 2 != order.amount
+            or row.provider_business_cycle != row.provider_account.business_cycle for row in assignments)):
+        return
+    units = payment.coin_units_per_coin
+    shares = []
+    for row in assignments:
+        base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
+        income = compute_provider_income(base, commission_rate=row.commission_rate)
+        shares.append(OrderPreciseSettlementShare(assignment=row, provider_id=row.provider_id,
+            provider_account_id=row.provider_account_id, provider_business_cycle=row.provider_business_cycle,
+            settlement_base=base, commission_rate=row.commission_rate, provider_income=income))
+    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    plan = OrderPreciseSettlement.objects.create(order=order, payment=payment, paid_amount=paid,
+        shop_income=paid - sum(row.provider_income for row in shares), coin_units_per_coin=units)
+    for share in shares:
+        share.settlement = plan
+    OrderPreciseSettlementShare.objects.bulk_create(shares)
+
+
+def _valid_credit(tx, *, order_id, amount, kind, units):
+    return bool(tx and tx.order_id == order_id and tx.amount == amount and tx.coin_units_per_coin == units
+        and tx.tx_type == kind and tx.status == Transaction.Status.SUCCESS and not tx.reversal_of_id
+        and tx.balance_before + tx.amount == tx.balance_after and not tx.reversals.exists())
+
+
+def verify_plan(order, plan, assignments, *, clock=None):
+    """Verify ownership, original terms and every issued credit before paying another seat."""
+    units = plan.coin_units_per_coin
+    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    payment = plan.payment
+    if (plan.order_id != order.pk or plan.paid_amount != paid or order.amount != order.original_amount
+            or units != COIN_HUNDREDTHS or order.is_gift_snapshot or order.required_provider_count != 2
+            or order.source_order_id or order.inviter_id or order.inviter_account_id
+            or order.inviter_commission or order.funding_terms is not None or order.refund_records.exists()
+            or order.payment_status != order.PaymentStatus.PAID
+            or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
+            or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
+            or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id):
+        raise SettlementError('百分位分账的原订单或付款流水待核对')
+    if order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+            Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
+        raise SettlementError('百分位分账存在未核对退款或冲正')
+    shares = {row.assignment_id: row for row in plan.shares.select_related(
+        'income_transaction__wallet', 'provider_account').order_by('assignment_id')}
+    if len(shares) != 2 or len(assignments) != 2 or set(shares) != {row.pk for row in assignments}:
+        raise SettlementError('百分位分账的原陪玩席位待核对')
+    posted = [share for share in shares.values() if share.posted_at]
+    if clock or posted:
+        clock = require_clock(clock)
+        from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
+        if not legacy_report_clock_chain_enabled(order):
+            raise SettlementError('百分位分账的原报单结算时钟待核对')
+        verify_legacy_service_reports(order, clock, require_approved=False)
+    if posted:
+        from engagement.confirmation import aftersale_deadline
+        deadline = aftersale_deadline(order)
+        if not deadline or order.service_freeze_hours is None:
+            raise SettlementError('百分位分账的原收益时限待核对')
+        reports = {report.provider_id: report for report in order.provider_reports.filter(
+            status=ProviderReport.Status.APPROVED, provider_id__in=[share.provider_id for share in posted])}
+    credits = set()
+    for row in assignments:
+        share = shares[row.pk]
+        base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
+        if (row.released_at or row.commission_type != 'PERCENT' or row.settlement_base * 2 != order.amount
+                or (row.provider_id, row.provider_account_id, row.provider_business_cycle, row.commission_rate, base)
+                != (share.provider_id, share.provider_account_id, share.provider_business_cycle, share.commission_rate,
+                    share.settlement_base)
+                or share.provider_income != compute_provider_income(base, commission_rate=share.commission_rate)
+                or row.settled_at != share.posted_at):
+            raise SettlementError('百分位分账与原陪玩席位或抽成不一致')
+        tx = share.income_transaction
+        if share.posted_at:
+            report = reports.get(share.provider_id)
+            if (not report or not report.submitted_at or not report.audited_at
+                    or share.posted_at < max(deadline, report.submitted_at + timedelta(hours=order.service_freeze_hours),
+                                             report.audited_at, payment.created_at)):
+                raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
+            verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
+        if share.posted_at and share.provider_income:
+            if (not _valid_credit(tx, order_id=order.pk, amount=share.provider_income,
+                    kind=Transaction.TxType.INCOME, units=units)
+                    or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
+                raise SettlementError('已入账陪玩收益流水待核对')
+            credits.add(tx.pk)
+        elif tx:
+            raise SettlementError('未入账或零额席位不应关联收益流水')
+    if sum(share.provider_income for share in shares.values()) + plan.shop_income != paid:
+        raise SettlementError('百分位陪玩及门店分账与原付款不一致')
+    tx = plan.shop_transaction
+    if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
+        raise SettlementError('百分位分账终态待核对')
+    if plan.finalized_at:
+        if plan.finalized_at < max(row.posted_at for row in posted):
+            raise SettlementError('百分位整单分账时间早于逐席入账')
+        verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
+    if plan.finalized_at and plan.shop_income:
+        if (not _valid_credit(tx, order_id=order.pk, amount=plan.shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
+                or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
+            raise SettlementError('已入账门店收益流水待核对')
+        credits.add(tx.pk)
+    elif tx:
+        raise SettlementError('未入账或零额门店收益不应关联流水')
+    observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
+        tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME]).values_list('pk', flat=True))
+    if observed != credits:
+        raise SettlementError('百分位分账存在未核对收益流水')
+    return shares
+
+
+def lock_recipients(plan, shares, profiles):
+    from wallet.refund_deposit import enabled as deficit_repayment_enabled
+    pending = sorted((share for share in shares.values() if not share.posted_at), key=lambda row: row.provider_account_id)
+    if pending and deficit_repayment_enabled():
+        raise SettlementError('百分位收益自动补押金待核对')
+    limit = coin_amount_limit(plan.coin_units_per_coin)
+    for share in pending:
+        account = share.provider_account
+        profile = profiles.get(share.provider_id)
+        if (not account.is_active or not account.license_membership_active or account.business_cycle != share.provider_business_cycle
+                or not profile or profile.account_id != share.provider_account_id or profile.deposit_mode != 'CASH'
+                or profile.deposit_paid < profile.effective_deposit_required
+                or RefundDepositDeficit.objects.filter(account_id=account.pk, remaining__gt=0).exists()):
+            raise SettlementError('陪玩钱包、押金或业务周期待核对')
+        wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
+        if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
+                or wallet.balance + share.provider_income > limit):
+            raise SettlementError('陪玩钱包单位或余额范围待核对')
+    shop = get_platform_wallet(for_update=True)
+    if not shop.is_active or shop.coin_units_per_coin != plan.coin_units_per_coin or shop.balance + plan.shop_income > limit:
+        raise SettlementError('门店钱包单位或余额范围待核对')

@@ -447,6 +447,7 @@ def _credit_wallet(
     account_id=None,
     platform=False,
     log_after_commit=False,
+    coin_units_per_coin=None,
 ):
     """给某个主体的钱包入账并落流水 + 结构化日志。
 
@@ -460,6 +461,7 @@ def _credit_wallet(
         user_id / account_id: 收款主体；``platform=True`` 时忽略。
         platform: 为 True 时收款方是平台系统钱包。
         log_after_commit: 事务提交后才写入资金日志，回滚时不记录成功入账。
+        coin_units_per_coin: 结算凭证的单位。历史调用默认十分位。
 
     Returns:
         Transaction | None: 金额为 0 时不落流水，返回 None。
@@ -473,6 +475,11 @@ def _credit_wallet(
     else:
         wallet = get_wallet(user_id=user_id, account_id=account_id, for_update=True)
 
+    from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
+    units = coin_units_per_coin if coin_units_per_coin is not None else LEGACY_COIN_UNITS
+    if wallet.coin_units_per_coin != units or (units != LEGACY_COIN_UNITS
+            and wallet.balance + amount > coin_amount_limit(units)):
+        raise SettlementError('收益金额单位与收款钱包不一致或超过余额范围')
     balance_before = wallet.balance
     wallet.balance += amount
     wallet.save(update_fields=['balance'])
@@ -480,6 +487,7 @@ def _credit_wallet(
         wallet=wallet,
         order=order,
         amount=amount,
+        coin_units_per_coin=units,
         tx_type=tx_type,
         balance_before=balance_before,
         balance_after=wallet.balance,
@@ -492,6 +500,7 @@ def _credit_wallet(
         order_id=order.pk,
         tx_type=tx_type,
         amount=amount,
+        coin_units_per_coin=units,
         balance_before=balance_before,
         balance_after=wallet.balance,
         trace_id=trace_id,
@@ -1272,7 +1281,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     from .financial_lock import lock_order_money
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
                           refunded_amount, parse_refund_amount, replay_refund, request_fingerprint, RefundError,
-                          reject_zero_negotiation_refund, reject_additional_negotiation_refund)
+                          reject_zero_negotiation_refund, reject_additional_negotiation_refund,
+                          reject_precise_settlement_refund)
     from .models import OrderRefund
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):
@@ -1320,6 +1330,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if amount <= 0 and not zero_payment:
         raise RefundError('订单已无可退余款',code='REFUND_INVALID_AMOUNT')
     settled = posted_settlement(order)
+    reject_precise_settlement_refund(order)
     if zero_payment and settled:
         raise SettlementError('已结算的零支付订单请联系客服核对')
     full = prior+amount == order.amount

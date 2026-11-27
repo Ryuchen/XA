@@ -513,10 +513,15 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
     refund_day_count = serializers.IntegerField(source='_refund_day_count', read_only=True, default=None, allow_null=True)
     refund_day_latest = serializers.DateTimeField(source='_refund_day_latest', read_only=True, default=None, allow_null=True)
     settlement_status = serializers.SerializerMethodField()
+    precise_income = serializers.SerializerMethodField()
     team_progress = serializers.SerializerMethodField()
     application_progress = serializers.SerializerMethodField()
     settlement_store_funding = serializers.SerializerMethodField()
     settlement_addon_contribution = serializers.SerializerMethodField()
+
+    def get_precise_income(self, obj):
+        from wallet.settlement_display import precise_order_income
+        return precise_order_income(obj)
 
     def get_settlement_store_funding(self, obj):
         return obj.settlement_store_funding if obj.settled_at else None
@@ -760,7 +765,7 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
             'provider', 'provider_name', 'commission_type', 'commission_fixed', 'commission_override', 'commission_source', 'commission_rate', 'commission_allocation_pending', 'provider_income',
             'providers', 'team_progress', 'application_progress', 'prestart_handoff_available', 'prestart_handoffs', 'prestart_legacy_minimum', 'original_attribution',
             'inviter', 'inviter_name', 'inviter_commission', 'shop_income',
-            'settlement_store_funding', 'settlement_addon_contribution',
+            'settlement_store_funding', 'settlement_addon_contribution', 'precise_income',
             'original_amount', 'boss_discount', 'promo_discount', 'coupon_discount',
             'promotion', 'promotion_title',
             'remark', 'cancel_reason', 'reject_count', 'auto_cancel_at', 'pending_timeout_minutes', 'pending_deadline_expired', 'staff_dispatch_actionable', 'dispatch_assignment_allowed', 'dispatch_message_allowed', 'dispatch_message_unavailable_reason',
@@ -1249,6 +1254,7 @@ class AdminProviderReportSerializer(PointsReportReadMixin, EntityNumberModelSeri
     payout_amount = serializers.SerializerMethodField()
     order_approval_block_reason = serializers.SerializerMethodField()
     settlement_review_reason = serializers.SerializerMethodField()
+    precise_income = serializers.SerializerMethodField()
     aftersale_status = serializers.SerializerMethodField()
     negotiated_settlement = serializers.SerializerMethodField()
 
@@ -1276,6 +1282,10 @@ class AdminProviderReportSerializer(PointsReportReadMixin, EntityNumberModelSeri
     def get_settlement_review_reason(self, obj):
         from wallet.settlement_display import legacy_customer_settlement_reason
         return legacy_customer_settlement_reason(obj.order) if obj.order_id else ''
+
+    def get_precise_income(self, obj):
+        from wallet.settlement_display import precise_report_income
+        return precise_report_income(obj)
 
     def get_order_approval_block_reason(self, obj):
         return report_order_approval_block_reason(obj, formal_fields=self._formal_points_fields)
@@ -1327,6 +1337,9 @@ class AdminProviderReportSerializer(PointsReportReadMixin, EntityNumberModelSeri
     def get_settled_at(self, obj):
         if not obj.order_id:
             return None
+        precise = self.get_precise_income(obj)
+        if precise is not None:
+            return precise['posted_at']
         from orders.points_service_payment import display_has_points
         from orders.points_checkout_test import ordinary_settlement_order
         if display_has_points(obj.order) or ordinary_settlement_order(obj.order):
@@ -1353,7 +1366,7 @@ class AdminProviderReportSerializer(PointsReportReadMixin, EntityNumberModelSeri
             'suggested_commission_rate', 'commission_source_label', 'commission_type', 'commission_fixed', 'payout_amount',
             'remark', 'audit_remark', 'auditor', 'auditor_name', 'transaction',
             'created_at', 'submitted_at', 'audited_at',
-            'settled_at', 'settlement_status', 'negotiated_settlement', 'settlement_review_reason', 'settlement_mode', 'expected_income', 'platform_subsidy_income', 'platform_funding_insufficient', 'order_approval_block_reason', 'aftersale_status',
+            'settled_at', 'settlement_status', 'precise_income', 'negotiated_settlement', 'settlement_review_reason', 'settlement_mode', 'expected_income', 'platform_subsidy_income', 'platform_funding_insufficient', 'order_approval_block_reason', 'aftersale_status',
         ]
 
     def get_provider_name(self, obj):

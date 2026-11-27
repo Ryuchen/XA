@@ -25,6 +25,7 @@ def verify_default_principal_posting(order, wallet):
             or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
             or payment.balance_after != payment.balance_before + payment.amount or payment.reversals.exists()):
         raise ValidationError('订单原付款流水待核对')
+    return snapshot
 
 
 def verified_sources(order, snapshot):

@@ -11,9 +11,10 @@ from django.db.models import F
 from club_accounts.models import LegacyAccountMap
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import get_wallet
 from wallet.settlement_clocks import (
-    ClockConflict, receipt as clock_receipt, require_clock, validate_receipt,
+    ClockConflict, receipt as clock_receipt, record as record_clock, require_clock, validate_receipt,
 )
 from .settlement import SettlementError, assert_order_conserved
 
@@ -181,7 +182,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     customer_wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
                                                reversal_of__isnull=True).order_by('pk'))
-    if (len(payments) != 1 or payments[0].wallet_id != customer_wallet.pk or payments[0].amount != -order.amount
+    if (len(payments) != 1 or payments[0].wallet_id != customer_wallet.pk
+            or payments[0].amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount):
         raise SettlementError('订单付款流水不完整，请先核对')
     if order.refund_records.exists():
@@ -198,6 +200,25 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     else:
         raise SettlementError('订单陪玩份额待核对')
 
+    from .precise_settlement_models import OrderPreciseSettlement
+    precision = OrderPreciseSettlement.objects.select_for_update().filter(order=order).first()
+    units = payments[0].coin_units_per_coin
+    precise_shares = {}
+    if precision or units != LEGACY_COIN_UNITS:
+        if not precision or precision.payment_id != payments[0].pk or precision.coin_units_per_coin != units:
+            raise SettlementError('订单缺少原百分位分账凭证，请先核对')
+        from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+        from rest_framework.exceptions import ValidationError
+        from .precise_settlement import verify_plan
+        try:
+            snapshot = verify_default_principal_posting(order, customer_wallet)
+            sources = verified_sources(order, snapshot)
+        except ValidationError as exc:
+            raise SettlementError('百分位分账的原付款资金来源待核对') from exc
+        if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+            raise SettlementError('百分位分账缺少完整原本金来源')
+        precise_shares = verify_plan(order, precision, rows, clock=clock)
+
     planned = [item[3] for item in participants]
     if sum(planned) != order.provider_income or (rows and sum(item[0].settlement_base for item in participants) != order.amount):
         raise SettlementError('订单陪玩份额与订单快照不一致，请先核对')
@@ -207,7 +228,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         raise SettlementError('订单分账与实付不一致，请先核对')
     reports = {report.provider_id: report for report in order.provider_reports.filter(
         provider_id__in=[item[1] for item in participants])}
-    verify_legacy_service_reports(order, clock, require_approved=False)
+    if precision is None:
+        verify_legacy_service_reports(order, clock, require_approved=False)
     from .aftersale_scope import applies_to
     open_cases = list(order.aftersales.filter(status='OPEN'))
     now = clock.at
@@ -225,7 +247,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 if mapped != account_id:
                     raise SettlementError('已结算陪玩账号归属待核对')
                 credits = credits.filter(wallet__account_id=account_id)
-            if (amount > 0 and (credits.count() != 1 or not credits.filter(amount=amount).exists())) or (amount == 0 and credits.exists()):
+            posted_amount = precise_shares[row.pk].provider_income if precision else amount
+            if (posted_amount > 0 and (credits.count() != 1 or not credits.filter(
+                    amount=posted_amount, coin_units_per_coin=units).exists())) or (posted_amount == 0 and credits.exists()):
                 raise SettlementError('已结算陪玩收益流水待核对')
             for credit in credits:
                 if credit.balance_after != credit.balance_before + credit.amount or credit.reversals.exists():
@@ -246,19 +270,29 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         eligible.append((row, user_id, account_id, amount))
 
     trace_id = trace_id or new_trace_id()
-    ids = sorted({item[1] for item in eligible})
+    ids = sorted({item[1] for item in (participants if precision and eligible else eligible)})
     profiles = {profile.user_id: profile for profile in EscortProfile.objects.select_for_update().filter(user_id__in=ids).order_by('user_id')}
+    if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
+        from .precise_settlement import lock_recipients
+        lock_recipients(precision, precise_shares, profiles)
     settled_users, settled_accounts = [], []
     for row, user_id, account_id, amount in eligible:
-        income = _credit_wallet(order=order, amount=amount, tx_type=Transaction.TxType.INCOME,
+        share = precise_shares.get(row.pk) if row else None
+        posted_amount = share.provider_income if share else amount
+        income = _credit_wallet(order=order, amount=posted_amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id=trace_id,
-            user_id=user_id, account_id=account_id)
+            user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision))
         hold_provider_income(income, profile=profiles.get(user_id), hold_hours=0,
             deposit_percent=order.service_deposit_percent, apply_without_hold=True)
+        if share:
+            record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
+            share.income_transaction = income
+            share.posted_at = now
+            share.save(update_fields=['income_transaction', 'posted_at'])
         if row:
             row.settled_at = now
             row.save(update_fields=['settled_at'])
-            if not amount:
+            if not posted_amount:
                 from wallet.refund_recovery_order import close_for_zero_service
                 close_for_zero_service(profiles.get(user_id), row, now=clock)
         settled_users.append(user_id)
@@ -286,16 +320,28 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 from .referral_evidence import record_referral_principal
                 record_referral_principal(inviter)
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
-        _credit_wallet(order=order, amount=order.shop_income, tx_type=Transaction.TxType.SHOP_INCOME,
-            remark=f'平台收入：{order.order_no}', event='order.settle.platform', trace_id=trace_id, platform=True)
+        shop = _credit_wallet(order=order, amount=precision.shop_income if precision else order.shop_income,
+            tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
+            event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
+            log_after_commit=bool(precision))
+        if precision:
+            record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
+            precision.shop_transaction = shop
+            precision.finalized_at = now
+            precision.save(update_fields=['shop_transaction', 'finalized_at'])
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock)
         order.settled_at = now
         order.save(update_fields=['settled_at'])
         from engagement.services import award_order_points
         award_order_points(order)
-        log_money_event('order.settle', account_id=getattr(operator_account, 'pk', None),
+        log_values = dict(account_id=getattr(operator_account, 'pk', None),
             user_id=getattr(operator, 'pk', None), order_no=order.order_no, order_id=order.pk,
-            amount=order.amount, trace_id=trace_id, operator_id=getattr(operator, 'pk', None),
+            amount=precision.paid_amount if precision else order.amount, coin_units_per_coin=units,
+            trace_id=trace_id, operator_id=getattr(operator, 'pk', None),
             reason=f'providers={settled_users}')
+        if precision:
+            transaction.on_commit(lambda: log_money_event('order.settle', **log_values), robust=True)
+        else:
+            log_money_event('order.settle', **log_values)
     return settled_users

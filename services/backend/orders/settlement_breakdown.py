@@ -19,6 +19,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.context import current_store
 from wallet.income import valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction
+from wallet.money import LEGACY_COIN_UNITS
 
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
 from .addon_payment_models import OrderAddonPayment
@@ -505,6 +506,8 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     if len(assignments) != 1:
         unknowns.append(_unknown('ORDINARY_ASSIGNMENT_INVALID', '本人普通订单履约记录缺失或重复'))
     assignment = assignments[0] if len(assignments) == 1 else None
+    from wallet.settlement_display import precise_provider_income
+    precise = precise_provider_income(order, account.pk, assignment.provider_id if assignment else None)
     paid_addons = OrderAddonPayment.objects.filter(intent__order=order, intent__provider=account,
         paid_at__isnull=False).exists()
     unsupported = bool(order.refund_records.exists() or paid_addons or order.is_gift_snapshot
@@ -512,7 +515,11 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     if unsupported:
         unknowns.append(_unknown('ORDINARY_BREAKDOWN_UNSUPPORTED',
             '普通订单含退款、加购、补贴或多段履约，逐段净收益待核对'))
-    amount = _integer(assignment.provider_income) if assignment else None
+    amount = precise['expected_income'] if precise is not None else _integer(assignment.provider_income) if assignment else None
+    if precise is not None and amount is None:
+        unsupported = True
+        unknowns.append(_unknown('ORDINARY_INCOME_TRANSACTION_INVALID',
+            '百分位分账的原付款或本人收益凭证待核对'))
     tx = None
     posted = None
     if assignment and assignment.settled_at and not unsupported:
@@ -528,6 +535,8 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
         else:
             unknowns.append(_unknown('ORDINARY_INCOME_TRANSACTION_INVALID',
                 '普通订单本人收益流水缺失、重复或金额不一致'))
+    elif not unsupported and precise is not None:
+        posted = 0
     elif not unsupported:
         unknowns.append(_unknown('ORDINARY_SETTLEMENT_PENDING',
             '普通订单尚无已核验的收益入账流水'))
@@ -537,11 +546,11 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
         snapshot = OrderSegmentFinancialSnapshot.objects.filter(segment=segments[0]).first()
         transferred = hasattr(segments[0], 'original_transfer_out') \
             or hasattr(segments[0], 'original_transfer_in')
-        if transferred or not snapshot or snapshot.income_at_entry != amount:
+        if transferred or not snapshot or snapshot.income_at_entry != assignment.provider_income:
             unsupported = True
             unknowns.append(_unknown('ORDINARY_SEGMENT_SNAPSHOT_INVALID',
                 '普通订单逐段快照与本人已结算收益不一致'))
-    net = amount if assignment and assignment.settled_at and posted is not None and not unsupported else None
+    net = amount if posted is not None and not unsupported else None
     pending = net - posted if net is not None and posted is not None else None
     frozen, hold_refs, hold_unknowns = _hold_facts(tx, order=order, account_id=account.pk)
     unknowns.extend(hold_unknowns)
@@ -566,6 +575,7 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
         lines.append(line)
         unknowns.extend(line['unknown_items'])
     return {'main_net': net, 'pending': pending, 'frozen': frozen, 'posted': posted,
+            'coin_units_per_coin': precise['coin_units_per_coin'] if precise is not None else LEGACY_COIN_UNITS,
             'transactions': refs, 'lines': lines}
 
 
@@ -704,6 +714,7 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
         'scope': f'PROVIDER#{account.pk}',
         'generated_at': timezone.now().isoformat(),
         'status': status,
+        'coin_units_per_coin': main.get('coin_units_per_coin', LEGACY_COIN_UNITS),
         'main_segments': main['lines'],
         'addon_earnings': addons['lines'],
         'person_settlement': {

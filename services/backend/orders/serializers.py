@@ -563,6 +563,7 @@ class OrderSerializer(EntityNumberModelSerializer):
     can_reject = serializers.SerializerMethodField()
     allowed_actions = serializers.SerializerMethodField()
     expected_income = serializers.SerializerMethodField()
+    precise_income = serializers.SerializerMethodField()
     evaluation = serializers.SerializerMethodField()
     evaluations = serializers.SerializerMethodField()
     evaluation_targets = serializers.SerializerMethodField()
@@ -744,6 +745,9 @@ class OrderSerializer(EntityNumberModelSerializer):
         segmented, amount = self._verified_person_credit(obj, account_id)
         if segmented:
             return amount is not None
+        precise = self.get_precise_income(obj)
+        if precise is not None:
+            return precise['posted_at'] is not None if precise['expected_income'] is not None else None
         assignment = self._requester_assignment(obj)
         return bool(assignment.settled_at) if assignment else None
 
@@ -789,7 +793,7 @@ class OrderSerializer(EntityNumberModelSerializer):
             'boss_discount',
             'promo_discount',
             'coupon_discount', 'cancel_coupon_nonrefundable',
-            'expected_income', 'settlement_status', 'settlement_mode',
+            'expected_income', 'precise_income', 'settlement_status', 'settlement_mode',
             'commission_type', 'commission_fixed', 'commission_override', 'commission_source', 'commission_rate', 'commission_allocation_pending',
             'game_rounds',
             'quantity_unit',
@@ -1133,6 +1137,13 @@ class OrderSerializer(EntityNumberModelSerializer):
                 ).values_list('legacy_user_id', flat=True).first()
             return provider_id == self.context['_income_legacy_user_id']
         return provider_account_id == account.pk
+
+    def get_precise_income(self, obj):
+        assignment = self._requester_assignment(obj)
+        if assignment is None or not self._income_identity_matches(assignment.provider_id, assignment.provider_account_id):
+            return None
+        from wallet.settlement_display import precise_provider_income
+        return precise_provider_income(obj, assignment.provider_account_id, assignment.provider_id)
 
     def get_expected_income(self, obj):
         """当前陪玩预计到手金额；双陪订单优先取本人结算明细。"""

@@ -288,6 +288,7 @@ class SettlementClockEvidence(models.Model):
         ('SUBMISSION', '报单版本'), ('MANIFEST', '结算清单'),
         ('PERSON', '逐人结算'), ('ADDON', '加购逐段结算'),
         ('HOLD', '冻结收益'),
+        ('PRECISE_SHARE', '百分位逐席分账'), ('PRECISE_ORDER', '百分位整单分账'),
     ])
     subject_id = models.PositiveBigIntegerField()
     operation = models.CharField(max_length=16, choices=Operation.choices)

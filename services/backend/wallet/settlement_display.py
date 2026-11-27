@@ -70,7 +70,8 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                               .values_list('order_id', flat=True))
             for row in OrderProvider.objects.filter(order_id__in=detailed_ids).only(
                     'id', 'order_id', 'provider_id', 'provider_account_id', 'settlement_base',
-                    'provider_income', 'settled_at', 'released_at'):
+                    'provider_income', 'settled_at', 'released_at', 'provider_business_cycle',
+                    'commission_type', 'commission_rate'):
                 shares[row.order_id].append(row)
             reversals = Transaction.objects.filter(reversal_of_id=OuterRef('pk'))
             bad = (Q(reversal_of__isnull=False) | Q(has_reversal=True) | Q(tx_type='REFUND')
@@ -81,7 +82,7 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                     has_reversal=Exists(reversals),
                     is_referral=Case(When(Q(remark__startswith='推荐分佣：') | Q(remark__startswith='礼物推荐分佣：'), then=Value(True)),
                                      default=Value(False), output_field=BooleanField())).values('order_id', 'wallet__user_id',
-                    'wallet__account_id', 'tx_type', 'is_referral').annotate(total=Sum('amount'), count=Count('id'),
+                    'wallet__account_id', 'tx_type', 'is_referral', 'order__precise_settlement__id').annotate(total=Sum('amount'), count=Count('id'),
                                                                bad=Count('id', filter=bad)):
                 entries[row['order_id']].append(row)
             detailed_orders = [order for order in chunk if order.pk in detailed_ids]
@@ -96,6 +97,8 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                 legacy_accounts = dict(LegacyAccountMap.objects.filter(legacy_user_id__in=expected_account_users)
                                        .values_list('legacy_user_id', 'account_id'))
         for order in chunk:
+            if hasattr(order, '_display_precise_projection'):
+                del order._display_precise_projection
             order._display_has_direct = order.pk in direct_ids
             order._display_shares = shares[order.pk]
             order._display_entries = entries[order.pk]
@@ -161,6 +164,65 @@ def order_settlement_status(order):
             delattr(order, name)
 
 
+def _precise_projection(order):
+    if hasattr(order, '_display_precise_projection'):
+        return order._display_precise_projection
+    if not hasattr(order, '_display_entries'):
+        prepare_order_settlement_display([order])
+    plan_id = next((row['order__precise_settlement__id'] for row in order._display_entries
+                    if row['order__precise_settlement__id']), None)
+    if plan_id is None:
+        return None
+    if getattr(order, '_display_order_only', False):
+        prepare_order_settlement_display([order])
+    from orders.precise_settlement import verify_plan
+    from orders.precise_settlement_models import OrderPreciseSettlement
+    from orders.settlement import SettlementError
+    plan = OrderPreciseSettlement.objects.select_related(
+        'payment__wallet', 'shop_transaction__wallet__user').get(pk=plan_id, order=order)
+    try:
+        shares = verify_plan(order, plan, order._display_shares)
+    except SettlementError:
+        result = (plan, None)
+    else:
+        result = (plan, shares)
+    order._display_precise_projection = result
+    return result
+
+
+def precise_order_income(order):
+    projection = _precise_projection(order)
+    if projection is None:
+        return None
+    plan, shares = projection
+    return {'coin_units_per_coin': plan.coin_units_per_coin,
+            'provider_income': sum(row.provider_income for row in shares.values()) if shares else None,
+            'shop_income': plan.shop_income if shares else None}
+
+
+def precise_report_income(report):
+    if not report.order_id or not report.provider_account_id:
+        return None
+    return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report)
+
+
+def precise_provider_income(order, account_id, user_id, *, report=None):
+    projection = _precise_projection(order)
+    if projection is None:
+        return None
+    plan, shares = projection
+    share = (next((row for row in shares.values() if row.provider_id == user_id
+                   and row.provider_account_id == account_id), None) if shares else None)
+    known = share is not None
+    if known and report is not None:
+        from .reporting import report_has_valid_order_share
+        known = report_has_valid_order_share(report)
+    return {'coin_units_per_coin': plan.coin_units_per_coin,
+            'expected_income': share.provider_income if known else None,
+            'posted_income': share.provider_income if known and share.posted_at else None,
+            'posted_at': share.posted_at if known else None}
+
+
 def _order_settlement_status(order):
     from orders.points_service_payment import display_has_points
     from orders.points_checkout_test import ordinary_settlement_order
@@ -182,6 +244,10 @@ def _order_settlement_status(order):
         return REVIEW
     if order._display_has_refund or any(entry['bad'] for entry in order._display_entries):
         return REVIEW
+    precise = _precise_projection(order) if not getattr(order, '_display_order_only', False) else None
+    if precise is not None:
+        plan, shares = precise
+        return (SETTLED if plan.finalized_at else WAITING) if shares else REVIEW
     if not order.settled_at:
         if legacy_customer_settlement_reason(order):
             return REVIEW
@@ -259,6 +325,13 @@ def _order_settlement_status(order):
 
 def report_settlement_status(report):
     if report.order_id:
+        if not hasattr(report.order, '_display_entries'):
+            prepare_order_settlement_display([report.order])
+        precise = precise_report_income(report)
+        if precise is not None:
+            if precise['expected_income'] is None:
+                return REVIEW
+            return SETTLED if report.status == report.Status.APPROVED and precise['posted_at'] else WAITING
         from django.conf import settings
         from orders.models import OrderOrdinaryRefundAddonSettlementEvidence
         if (getattr(settings, 'ORDINARY_REFUNDED_ADDON_PERSON_POSTING_INTERNAL_TESTING', False)

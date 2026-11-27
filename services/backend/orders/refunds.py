@@ -36,6 +36,11 @@ def posted_settlement(order):
                 tx_type__in=['INCOME','GIFT','SHOP_INCOME'],amount__gt=0).exists()
                 or order.providers.filter(settled_at__isnull=False,provider_income__gt=0).exists())
 
+def reject_precise_settlement_refund(order):
+    from .precise_settlement_models import OrderPreciseSettlementShare
+    if OrderPreciseSettlementShare.objects.filter(settlement__order=order, posted_at__isnull=False).exists():
+        raise RefundError('已入账的百分位收益须按原分账凭证核对退款', code='REFUND_LEDGER_INCOMPLETE')
+
 def refunded_amount(order):
     if 'refund_records' in getattr(order, '_prefetched_objects_cache', {}):
         return sum(row.amount for row in order.refund_records.all())
@@ -239,6 +244,7 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
     originals = list(order.transactions.filter(status='SUCCESS',reversal_of__isnull=True).order_by('pk'))
     credits = [row for row in originals if row.tx_type in ('INCOME','GIFT','SHOP_INCOME') and row.amount > 0]
     settled = posted_settlement(order)
+    reject_precise_settlement_refund(order)
     if not settled and amount != order.amount-prior:
         raise RefundError('未结算订单仅支持退还全部余款',code='REFUND_PARTIAL_UNSETTLED')
     referral_funding = None

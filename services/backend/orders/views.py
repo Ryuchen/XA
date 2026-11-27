@@ -1186,6 +1186,9 @@ class CreateOrderView(APIView):
                 else:
                     schedule_immediate(order)
 
+            if units != LEGACY_COIN_UNITS:
+                from .precise_settlement import capture_selected_team
+                capture_selected_team(order, payment)
             result = fund_success(request, 'order.create', msg='下单成功',
                                   data=OrderSerializer(order, context={'request': request}).data)
 

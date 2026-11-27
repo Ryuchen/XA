@@ -84,6 +84,7 @@ class ReportSerializer(PointsReportReadMixin, EntityNumberModelSerializer):
     refund_summary = serializers.SerializerMethodField()
     settled_at = serializers.SerializerMethodField()
     settlement_status = serializers.SerializerMethodField()
+    precise_income = serializers.SerializerMethodField()
     negotiated_settlement = serializers.SerializerMethodField()
     expected_income = serializers.SerializerMethodField()
     platform_funding_insufficient = serializers.SerializerMethodField()
@@ -105,7 +106,7 @@ class ReportSerializer(PointsReportReadMixin, EntityNumberModelSerializer):
             'completion_image_url', 'result_image_urls', 'result_images',
             'status', 'status_display', 'commission_rate', 'payout_amount',
             'remark', 'audit_remark', 'created_at', 'audited_at', 'submitted_at',
-            'order_status', 'payment_status', 'aftersale_status', 'refund_summary', 'settled_at', 'settlement_status', 'negotiated_settlement', 'expected_income', 'platform_funding_insufficient', 'commission_type', 'commission_fixed', 'can_edit', 'can_submit', 'can_withdraw', 'edit_block_reason', 'evidence_upload_block_reasons',
+            'order_status', 'payment_status', 'aftersale_status', 'refund_summary', 'settled_at', 'settlement_status', 'precise_income', 'negotiated_settlement', 'expected_income', 'platform_funding_insufficient', 'commission_type', 'commission_fixed', 'can_edit', 'can_submit', 'can_withdraw', 'edit_block_reason', 'evidence_upload_block_reasons',
         ]
         read_only_fields = [
             'status', 'commission_rate', 'payout_amount', 'audit_remark', 'audited_at', 'submitted_at',
@@ -119,9 +120,16 @@ class ReportSerializer(PointsReportReadMixin, EntityNumberModelSerializer):
         from .settlement_display import report_settlement_status
         return report_settlement_status(obj)
 
+    def get_precise_income(self, obj):
+        from .settlement_display import precise_report_income
+        return precise_report_income(obj)
+
     def get_settled_at(self, obj):
         if not obj.order_id:
             return None
+        precise = self.get_precise_income(obj)
+        if precise is not None:
+            return precise['posted_at']
         from .reporting import report_subsidy_snapshot
         has_subsidy, amount, paid_at = report_subsidy_snapshot(obj)
         if has_subsidy:
