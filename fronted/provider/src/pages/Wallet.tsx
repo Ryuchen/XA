@@ -1091,9 +1091,11 @@ type PassProduct = {
   name: string
   daily_price: number
   delay_seconds: number
+  coin_units_per_coin?: CoinUnitsPerCoin
 }
 type PassData = {
   balance: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   points_payment_available?: boolean
   purchase_block_reason?: string
   active_tier: string
@@ -1116,7 +1118,15 @@ type PassData = {
     refunded: boolean
   }[]
 }
-type PassPointsQuote = { points_hundredths: number; discount_units: number; payable_units: number; balance_sufficient: boolean; quote_token: string }
+type PassPointsQuote = {
+  points_hundredths: number
+  discount_units: number
+  payable_units: number
+  daily_price: number
+  coin_units_per_coin?: CoinUnitsPerCoin
+  balance_sufficient: boolean
+  quote_token: string
+}
 function pointHundredths(value: string): number | null {
   if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(value)) return null
   const [whole, fraction = ""] = value.split(".")
@@ -1137,6 +1147,10 @@ export function PassPage() {
     pointQuoteSeq = useRef(0)
   const selectedPoints = pointInput === "" ? 0 : pointHundredths(pointInput)
   const wantsPoints = selectedPoints !== null && selectedPoints > 0
+  const units = data.data?.coin_units_per_coin ?? COIN_UNIT
+  const selectedPriceChanged = !!product && !!data.data &&
+    (product.coin_units_per_coin !== units ||
+      data.data.products.find(row => row.tier === product.tier)?.daily_price !== product.daily_price)
   useEffect(() => {
     pointQuoteSeq.current++
     setPointInput(""); setPointQuote(null); setPointError(""); setPointQuoting(false)
@@ -1146,7 +1160,8 @@ export function PassPage() {
   }, ["wallet_update"])
   async function buy() {
     if (!product || busy || issue || data.loading || data.error || data.data?.purchase_block_reason ||
-        selectedPoints === null || pointQuoting || (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
+        selectedPriceChanged || selectedPoints === null || pointQuoting ||
+        (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
         (!wantsPoints && (data.data?.balance ?? 0) < product.daily_price)) return
     setBusy(true)
     try {
@@ -1154,6 +1169,7 @@ export function PassPage() {
         tier: product.tier,
         days: 1,
         expected_daily_price: product.daily_price,
+        ...(units !== COIN_UNIT ? { coin_units_per_coin: units } : {}),
         ...(wantsPoints && pointQuote ? { points_quote_token: pointQuote.quote_token } : {}),
       })
       data.setData(value)
@@ -1172,14 +1188,19 @@ export function PassPage() {
     }
   }
   async function previewPoints() {
-    if (!product || selectedPoints === null || selectedPoints <= 0 || pointQuoting) return
+    if (!product || selectedPoints === null || selectedPoints <= 0 || pointQuoting || selectedPriceChanged) return
     const seq = ++pointQuoteSeq.current
     setPointQuoting(true); setPointError(""); setPointQuote(null)
     try {
       const quote = await api<PassPointsQuote>("/users/provider-pass/points-quote/", { method: "POST", data: {
         tier: product.tier, selected_point_hundredths: selectedPoints,
       } })
-      if (pointQuoteSeq.current === seq) setPointQuote(quote)
+      if (pointQuoteSeq.current !== seq) return
+      if ((quote.coin_units_per_coin ?? COIN_UNIT) !== product.coin_units_per_coin || quote.daily_price !== product.daily_price) {
+        setPointError("采购价格或钱包单位已更新，请刷新后重新确认。")
+        return
+      }
+      setPointQuote(quote)
     } catch (cause) {
       if (pointQuoteSeq.current === seq) setPointError(message(cause))
     } finally {
@@ -1237,7 +1258,7 @@ export function PassPage() {
                     },
                     {
                       label: "钱包余额",
-                      value: `${money(data.data.balance)} ${coinUnit()}`,
+                      value: `${money(data.data.balance, units)} ${coinUnit()}`,
                     },
                     { label: "有效至", value: date(data.data.expires_at) },
                   ]}
@@ -1263,7 +1284,7 @@ export function PassPage() {
                     {row.name}
                   </h2>
                   <p className="mt-4 text-lg font-semibold">
-                    {money(row.daily_price)}
+                    {money(row.daily_price, units)}
                     <span className="ml-1 text-xs font-normal text-muted-foreground">
                       {coinText("浪花 / 天")}</span>
                   </p>
@@ -1287,7 +1308,7 @@ export function PassPage() {
                       !!data.data!.purchase_block_reason
                     }
                     onClick={() => {
-                      setProduct(row)
+                      setProduct({ ...row, coin_units_per_coin: units })
                       setIssue("")
                     }}
                   >
@@ -1311,8 +1332,8 @@ export function PassPage() {
                   <strong>
                     {row.tier_display} · {row.days} 天
                   </strong>
-                  <p>{money(row.paid_amount)} {coinText(" 浪花")}</p>
-                  {!!row.points_hundredths && <p>积分抵扣 {row.points_hundredths / 100} 积分，抵 {money(row.point_discount_amount)} {coinUnit()}</p>}
+                  <p>{money(row.paid_amount, units)} {coinText(" 浪花")}</p>
+                  {!!row.points_hundredths && <p>积分抵扣 {row.points_hundredths / 100} 积分，抵 {money(row.point_discount_amount, units)} {coinUnit()}</p>}
                   <p className="text-xs text-muted-foreground">
                     {date(row.starts_at)} — {date(row.expires_at)}
                   </p>
@@ -1334,11 +1355,12 @@ export function PassPage() {
         onConfirm={() => void buy()}
         busy={busy}
         disabled={!!issue || data.loading || !!data.error || !!data.data?.purchase_block_reason ||
-          selectedPoints === null || pointQuoting || (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
+          selectedPriceChanged || selectedPoints === null || pointQuoting || (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
           (!!product && !wantsPoints && (data.data?.balance ?? 0) < product.daily_price)}
         label="确认采购"
       >
         <Notice tone="warning">{issue}</Notice>
+        {selectedPriceChanged && <p role="status" className="text-sm">采购价格或钱包单位已更新，请重新选择通行证。</p>}
         {data.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><RefreshCw className="size-4 animate-spin" aria-hidden="true" />正在更新通行证与钱包余额…</p>}
         {data.error && <Notice error>
           <div className="space-y-3">
@@ -1353,9 +1375,9 @@ export function PassPage() {
               { label: "采购时长", value: "1 天" },
               {
                 label: "扣款金额",
-                value: `${money(pointQuote?.payable_units ?? product.daily_price)} ${coinUnit()}`,
+                value: `${money(pointQuote?.payable_units ?? product.daily_price, product.coin_units_per_coin)} ${coinUnit()}`,
               },
-              { label: "当前余额", value: `${money(data.data?.balance)} ${coinUnit()}` },
+              { label: "当前余额", value: `${money(data.data?.balance, units)} ${coinUnit()}` },
             ]}
           />
         )}
@@ -1363,10 +1385,10 @@ export function PassPage() {
           <label htmlFor="pass-points" className="text-sm">选择使用积分（选填）</label>
           <div className="flex gap-2"><Input id="pass-points" inputMode="decimal" value={pointInput} disabled={busy || pointQuoting}
             onChange={event => { pointQuoteSeq.current++; setPointInput(event.target.value); setPointQuote(null); setPointError("") }} />
-            <Button type="button" variant="outline" disabled={busy || pointQuoting || !wantsPoints} onClick={() => void previewPoints()}>{pointQuoting ? "试算中" : "试算"}</Button></div>
+            <Button type="button" variant="outline" disabled={busy || pointQuoting || !wantsPoints || selectedPriceChanged} onClick={() => void previewPoints()}>{pointQuoting ? "试算中" : "试算"}</Button></div>
           {selectedPoints === null && <p className="text-sm text-destructive">请输入最多两位小数的积分。</p>}
           {pointError && <p role="alert" className="text-sm text-destructive">{pointError}</p>}
-          {pointQuote && <p className="text-sm">实际使用 {pointQuote.points_hundredths / 100} 积分，抵扣 {money(pointQuote.discount_units)} {coinUnit()}；{pointQuote.balance_sufficient ? "钱包余额充足" : "钱包余额不足"}。</p>}
+          {pointQuote && !selectedPriceChanged && <p role="status" className="text-sm">实际使用 {pointQuote.points_hundredths / 100} 积分，抵扣 {money(pointQuote.discount_units, units)} {coinUnit()}；{pointQuote.balance_sufficient ? "钱包余额充足" : "钱包余额不足"}。</p>}
         </div>}
         {issue && (
           <Button
@@ -1395,7 +1417,7 @@ export function PassPage() {
           const row = data.data.history.find((item) => item.id === refundId)
           return row ? <DetailGrid items={[
             { label: "通行证", value: row.tier_display },
-            { label: "退回金额", value: `${money(row.paid_amount)} ${coinUnit()}` },
+              { label: "退回金额", value: `${money(row.paid_amount, units)} ${coinUnit()}` },
             ...(row.points_hundredths ? [{ label: "退回积分", value: `${row.points_hundredths / 100} 积分` }] : []),
             { label: "原生效时间", value: date(row.starts_at) },
           ]} /> : null

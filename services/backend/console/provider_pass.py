@@ -12,6 +12,7 @@ from wallet.models import (
     SystemConfig, PASS_DAILY_PRICE_KEY_PREFIX, PASS_DELAY_SECONDS_KEY_PREFIX,
     get_pass_daily_price, get_pass_delay_seconds,
 )
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -169,6 +170,16 @@ class PassPurchaseSerializer(EntityNumberModelSerializer):
     refund_shortfall = serializers.IntegerField(source='refund.shortfall_amount', default=None, read_only=True)
     points_hundredths = serializers.IntegerField(source='point_redemption.points_hundredths', default=0, read_only=True)
     points_returned = serializers.IntegerField(source='refund.points_returned', default=0, read_only=True)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        units = instance.transaction.coin_units_per_coin
+        if units != LEGACY_COIN_UNITS:
+            for field in ('original_amount', 'paid_amount', 'point_discount_amount', 'refund_amount', 'refund_shortfall'):
+                if data[field] is not None:
+                    data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
+            data['coin_units_per_coin'] = units
+        return data
 
     class Meta:
         model = ProviderPassPurchase

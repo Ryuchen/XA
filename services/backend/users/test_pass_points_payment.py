@@ -78,6 +78,57 @@ class PassPointsPaymentTests(APITestCase):
         self.assertEqual((row['original_amount'], row['paid_amount'], row['point_discount_amount'],
                           row['points_hundredths']), (200, 180, 20, 20000))
 
+    def test_precise_pass_uses_original_quote_and_posts_both_wallets_in_hundredths(self):
+        original_quote = self.quote()
+        shop = get_platform_wallet()
+        for wallet in (self.wallet, shop):
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        quote = self.quote()
+        self.assertEqual((quote['daily_price'], quote['discount_units'], quote['payable_units'],
+                          quote['wallet_balance'], quote['coin_units_per_coin']), (2000, 200, 1800, 10000, 100))
+        details = self.client.get(self.url).data['data']
+        self.assertEqual((details['coin_units_per_coin'], details['balance']), (100, 10000))
+        self.assertEqual(next(row['daily_price'] for row in details['products'] if row['tier'] == 'BRONZE'), 2000)
+
+        body = {'tier': 'BRONZE', 'days': 1, 'expected_daily_price': 200,
+                'points_quote_token': original_quote['quote_token'], 'client_request_id': 'upgrade-pass-payment'}
+        stale = self.client.post(self.url, body, format='json')
+        self.assertEqual(stale.data['errorCode'], 'WALLET_UNIT_CHANGED')
+        wrong = self.client.post(self.url, {**body, 'coin_units_per_coin': 100}, format='json')
+        self.assertNotEqual(wrong.data['code'], 0)
+        self.assertFalse(ProviderPassPurchase.objects.exists())
+        body.update(expected_daily_price=2000, coin_units_per_coin=100)
+        result = self.client.post(self.url, body, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        purchase = ProviderPassPurchase.objects.get(account=self.account)
+        debit = purchase.transaction
+        credit = Transaction.objects.get(tx_type='PASS_INCOME', external_tx_id=debit.tx_no)
+        self.assertEqual((debit.amount, debit.coin_units_per_coin, credit.amount, credit.coin_units_per_coin),
+                         (-1800, 100, 1800, 100))
+        self.assertEqual((purchase.daily_price, purchase.paid_amount, purchase.point_discount_amount), (200, 180, 20))
+        self.assertEqual(purchase.point_redemption.ledger.amount, -20000)
+        self.assertEqual((result.data['data']['balance'], result.data['data']['history'][0]['paid_amount']),
+                         (8200, 1800))
+        replay = self.client.post(self.url, body, format='json')
+        self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED')
+        self.assertEqual(replay.data['fundResult']['data']['history'][0]['paid_amount'], 1800)
+        self.assertEqual(ProviderPassPurchase.objects.count(), 1)
+        self.wallet.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((self.wallet.balance, shop.balance), (8200, 1800))
+
+        from rest_framework.test import APIClient
+        staff = make_console_user(['escort:view'])
+        actor = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = actor
+        staff.admin_membership.save(update_fields=['account'])
+        admin = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+        record = admin.get('/api/admin/pass-purchases/').data['data']['list'][0]
+        self.assertEqual((record['coin_units_per_coin'], record['paid_amount'], record['point_discount_amount']),
+                         (100, 1800, 200))
+
     def test_change_in_balance_rules_or_switch_rejects_without_debit(self):
         quote = self.quote()
         self.points.points_balance = 5000; self.points.save(update_fields=['points_balance'])

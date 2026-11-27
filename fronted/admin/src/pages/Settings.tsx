@@ -1154,13 +1154,13 @@ export function PassesPage() {
           {
             key: "paid_amount",
             label: "实付",
-            render: (row) => `${amountToXaCoin(row.paid_amount)} ${coinUnit()}`,
+            render: (row) => `${amountToXaCoin(row.paid_amount, row.coin_units_per_coin)} ${coinUnit()}`,
           },
           {
             key: "points_hundredths",
             label: "积分抵扣",
             render: (row) => row.points_hundredths > 0
-              ? `${Number(row.points_hundredths) / 100} 积分，抵 ${amountToXaCoin(row.point_discount_amount)} ${coinUnit()}` : "—",
+              ? `${Number(row.points_hundredths) / 100} 积分，抵 ${amountToXaCoin(row.point_discount_amount, row.coin_units_per_coin)} ${coinUnit()}` : "—",
           },
           {
             key: "starts_at",
@@ -1177,7 +1177,7 @@ export function PassesPage() {
             key: "refund_amount",
             label: "退款 / 本店待补",
             render: (row) => row.refunded_at
-              ? `已退 ${amountToXaCoin(row.refund_amount)}，待补 ${amountToXaCoin(row.refund_shortfall)} ${coinUnit()}${row.points_returned ? `；退回 ${Number(row.points_returned) / 100} 积分` : ""}`
+              ? `已退 ${amountToXaCoin(row.refund_amount, row.coin_units_per_coin)}，待补 ${amountToXaCoin(row.refund_shortfall, row.coin_units_per_coin)} ${coinUnit()}${row.points_returned ? `；退回 ${Number(row.points_returned) / 100} 积分` : ""}`
               : "—",
           },
           {

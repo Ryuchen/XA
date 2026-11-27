@@ -13,6 +13,7 @@ from orders.points_redemption_math import PointsRedemptionError, quote_points_re
 from stores.context import current_store
 from stores.db import transaction
 from wallet.models import SystemConfig
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 SALT = 'users.pass-points.v1'
 
@@ -124,7 +125,15 @@ class ProviderPassPointsQuoteView(APIView):
             message = str(exc.detail[0]) if isinstance(exc, ValidationError) else str(exc)
             return Response({'code': 400, 'msg': message}, status=400)
         wallet = get_wallet(account=request.account, user=request.legacy_user)
-        return Response({'code': 0, 'data': {'tier': tier, 'daily_price': price,
-            'selected_point_hundredths': selected, **terms['calculation'],
-            'wallet_balance': wallet.balance, 'balance_sufficient': wallet.is_active and wallet.balance >= terms['calculation']['payable_units'],
-            'rules': terms['rules'], 'quote_token': token}})
+        units = wallet.coin_units_per_coin
+        calculation = dict(terms['calculation'])
+        for field in ('payable_units', 'discount_units'):
+            calculation[field] = convert_coin_units(calculation[field], LEGACY_COIN_UNITS, units)
+        rules = {**terms['rules'],
+                 'group_coin_units': convert_coin_units(terms['rules']['group_coin_units'], LEGACY_COIN_UNITS, units)}
+        return Response({'code': 0, 'data': {'tier': tier,
+            'daily_price': convert_coin_units(price, LEGACY_COIN_UNITS, units),
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
+            'selected_point_hundredths': selected, **calculation, 'wallet_balance': wallet.balance,
+            'balance_sufficient': wallet.is_active and wallet.balance >= calculation['payable_units'],
+            'rules': rules, 'quote_token': token}})

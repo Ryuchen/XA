@@ -39,6 +39,7 @@ from wallet.models import (
     get_pass_delay_seconds,
     get_platform_wallet,
 )
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from wallet.services import get_wallet, claim_fund_write, peek_fund_write
 from wallet.receipts import fund_success, recover_fund_result
 from common.logging_utils import log_money_event
@@ -780,11 +781,12 @@ class ProviderPassView(APIView):
         from .pass_rules import pass_purchase_block_reason
         from .pass_points import available as points_payment_available
         wallet = get_wallet(account=request.account, user=request.legacy_user)
+        units = wallet.coin_units_per_coin
         products = []
         for tier, label in EscortProfile.PassTier.choices:
             products.append({
                 'tier': tier, 'name': label,
-                'daily_price': get_pass_daily_price(tier),
+                'daily_price': convert_coin_units(get_pass_daily_price(tier), LEGACY_COIN_UNITS, units),
                 'delay_seconds': get_pass_delay_seconds(tier),
             })
         owner = Q(account=request.account) | Q(account__isnull=True, provider_id=profile.user_id)
@@ -800,6 +802,7 @@ class ProviderPassView(APIView):
         license_status = pass_license_status()
         return {
             'balance': wallet.balance,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             'license_status': license_status,
             'license_purchase_allowed': license_status == 'ALLOW',
             'points_payment_available': points_payment_available(),
@@ -818,8 +821,8 @@ class ProviderPassView(APIView):
             'history': [{
                 'id': item.id, 'tier': item.tier,
                 'tier_display': item.get_tier_display(), 'days': item.days,
-                'paid_amount': item.paid_amount, 'starts_at': item.starts_at,
-                'point_discount_amount': item.point_discount_amount,
+                'paid_amount': convert_coin_units(item.paid_amount, LEGACY_COIN_UNITS, units), 'starts_at': item.starts_at,
+                'point_discount_amount': convert_coin_units(item.point_discount_amount, LEGACY_COIN_UNITS, units),
                 'points_hundredths': item.point_redemption.points_hundredths if hasattr(item, 'point_redemption') else 0,
                 'points_returned': item.refund.points_returned if hasattr(item, 'refund') else 0,
                 'expires_at': item.expires_at, 'created_at': item.created_at,
@@ -862,6 +865,10 @@ class ProviderPassView(APIView):
             return Response({'code': 400, 'msg': '购买天数非法'})
         if days != 1:
             return Response({'code': 400, 'msg': '通行证按日采购，每次有效期 1 天'})
+        try:
+            requested_units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
 
         with transaction.atomic():
             from .pass_license import status as pass_license_status, refusal
@@ -885,7 +892,8 @@ class ProviderPassView(APIView):
             daily_price = get_pass_daily_price(tier, lock=True)
             if daily_price < 1 or daily_price > 2147483647:
                 return Response({'code': 400, 'msg': '通行证价格配置异常，请联系客服'})
-            if 'expected_daily_price' in request.data and request.data['expected_daily_price'] != daily_price:
+            if ('expected_daily_price' in request.data and request.data['expected_daily_price']
+                    != convert_coin_units(daily_price, LEGACY_COIN_UNITS, requested_units)):
                 return Response({'code': 400, 'msg': '通行证价格已更新，请刷新后确认购买'})
             original_amount = daily_price * days
             paid_amount = original_amount
@@ -905,6 +913,11 @@ class ProviderPassView(APIView):
             )
             if not wallet.is_active:
                 return Response({'code': 403, 'msg': '钱包不可用'})
+            units = wallet.coin_units_per_coin
+            if (requested_units != units
+                    and ('expected_daily_price' in request.data or 'coin_units_per_coin' in request.data)):
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
             point_terms = None
             point_profile = None
             if points_token is not None:
@@ -919,12 +932,18 @@ class ProviderPassView(APIView):
                 point_profile = locked_points_profile(locked_account)
                 point_terms = lock_and_verify(locked_account, tier, daily_price, points_token, point_profile)
                 paid_amount = point_terms['calculation']['payable_units']
-            if wallet.balance < paid_amount:
+            wallet_amount = convert_coin_units(paid_amount, LEGACY_COIN_UNITS, units)
+            if wallet.balance < wallet_amount:
                 if points_token is not None:
                     transaction.set_rollback(True)
                 return Response({'code': 400, 'msg': f'{current_currency_name()}余额不足，请联系客服核对'})
             platform_wallet = get_platform_wallet(for_update=True)
-            if platform_wallet.balance + paid_amount > 2147483647:
+            if (platform_wallet.coin_units_per_coin != units
+                    or (units != LEGACY_COIN_UNITS and not platform_wallet.is_active)):
+                if points_token is not None:
+                    transaction.set_rollback(True)
+                return Response({'code': 409, 'msg': '陪玩和门店钱包单位待核对'}, status=409)
+            if platform_wallet.balance + wallet_amount > coin_amount_limit(units):
                 if points_token is not None:
                     transaction.set_rollback(True)
                 return Response({'code': 400, 'msg': '平台入账金额超过系统范围，请联系客服'})
@@ -945,10 +964,10 @@ class ProviderPassView(APIView):
             starts_at = timezone.now()
             expires_at = starts_at + timedelta(days=days)
             before = wallet.balance
-            wallet.balance -= paid_amount
+            wallet.balance -= wallet_amount
             wallet.save(update_fields=['balance'])
             tx = Transaction.objects.create(
-                wallet=wallet, amount=-paid_amount,
+                wallet=wallet, amount=-wallet_amount, coin_units_per_coin=units,
                 tx_type=Transaction.TxType.PASS_PURCHASE,
                 balance_before=before, balance_after=wallet.balance,
                 remark=f'{dict(EscortProfile.PassTier.choices)[tier]} {days}天',
@@ -976,10 +995,10 @@ class ProviderPassView(APIView):
                     max_ratio_basis_points=rules['max_ratio_basis_points'], config_version=rules['version'],
                     groups=calculation['selected_groups'])
             platform_before = platform_wallet.balance
-            platform_wallet.balance += paid_amount
+            platform_wallet.balance += wallet_amount
             platform_wallet.save(update_fields=['balance'])
             Transaction.objects.create(
-                wallet=platform_wallet, amount=paid_amount,
+                wallet=platform_wallet, amount=wallet_amount, coin_units_per_coin=units,
                 tx_type=Transaction.TxType.PASS_INCOME,
                 balance_before=platform_before, balance_after=platform_wallet.balance,
                 external_tx_id=tx.tx_no, remark=f'通行证购买 #{purchase.pk}：{tx.remark}',
