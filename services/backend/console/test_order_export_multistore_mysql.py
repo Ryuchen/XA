@@ -3,8 +3,9 @@ import io
 from unittest import skipUnless
 
 from django.conf import settings
-from django.db import connection
+from django.db import connection, connections
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
@@ -14,6 +15,7 @@ from console.models import AdminAuditLog, AdminMembership
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_order, make_service, make_user
 from stores.context import resolve_store, store_context
+from stores.models import Store
 from stores.tests_hosts import xinan_store
 
 
@@ -24,14 +26,30 @@ URL = '/api/admin/orders/export/'
 @override_settings(ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False,
                    LOGIN_OTP_REQUIRED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False)
 class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
-    databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    databases = {'default', 'store_b'} & settings.DATABASES.keys()
+    if settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES:
+        databases.add('store_a')
     reset_sequences = True
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         if connection.vendor == 'mysql':
-            require_disposable_mysql(connection)
+            for alias in cls.databases:
+                require_disposable_mysql(connections[alias])
+
+    def export_stores(self):
+        if not settings.ISOLATED_CONTROL_PLANE:
+            return resolve_store(), xinan_store()
+        return [
+            Store.objects.update_or_create(slug=slug, defaults={
+                'name': name, 'database_alias': alias, 'status': Store.Status.ACTIVE,
+                'initialized_at': timezone.now(),
+            })[0]
+            for slug, name, alias in (
+                ('shenglang', '声浪电竞', 'store_a'), ('xinan', '兴安电竞', 'store_b'),
+            )
+        ]
 
     def create_store_export(self, store, label):
         with store_context(store):
@@ -59,7 +77,7 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
         return dict(zip(rows[9], rows[10])), rows
 
     def test_same_numeric_ids_and_store_hints_never_cross_export_boundaries(self):
-        first, second = resolve_store(), xinan_store()
+        first, second = self.export_stores()
         first_token, first_no, first_id, first_account = self.create_store_export(first, 'first')
         second_token, second_no, second_id, second_account = self.create_store_export(second, 'second')
         self.assertEqual(first_id, second_id)
@@ -98,8 +116,8 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
 
     @skipUnless(connection.vendor == 'mysql', 'SHOW SESSION STATUS requires the registered MySQL test database')
     def test_read_only_export_does_not_write_any_store_business_table(self):
-        for store in (resolve_store(), xinan_store()):
-            with store.subTest(store=store.slug):
+        for store in self.export_stores():
+            with self.subTest(store=store.slug):
                 token, order_no, _, _ = self.create_store_export(store, 'read-only')
                 before = business_write_counters(store)
                 response = self.client_for(token).get(URL, {'order_no_exact': order_no})
@@ -108,7 +126,6 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
 
 
 def business_write_counters(store):
-    from django.db import connections
     with store_context(store):
         alias = store.database_alias
         with connections[alias].cursor() as cursor:

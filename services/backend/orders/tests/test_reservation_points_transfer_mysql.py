@@ -22,7 +22,7 @@ from rest_framework.test import APIClient
 from chat.models import ChatMessage, ChatSession
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
-from common.mysql_test_support import mysql_locking_sessions
+from common.mysql_test_support import mysql_locking_sessions, mysql_settlement_time
 from console import test_payroll_late_activity as payroll_fixture
 from console.models import AdminAuditLog
 from console.payroll_models import PayrollEventBarrier, PayrollRun
@@ -1437,7 +1437,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         funding = self.ok(self.finance_client.get(funding_url))
         self.assertEqual((funding['required_units'], funding['allocated_units']),
                          (required_funding, 0 if self.defer_funding else required_funding))
-        with patch('django.utils.timezone.now', return_value=due):
+        with mysql_settlement_time(due):
             if self.defer_funding:
                 funding_receipts = self.allocate_funding_after_returned_addon_refund(
                     order, funding_url, refund.created_at, required_funding)
@@ -2924,7 +2924,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             self.confirm_completed_room_addon(affected_payment, affected)
         reports = [self.approve_report(account, segment_id) for account, segment_id in reporting]
         due = max(report.submitted_at for report in reports) + timedelta(hours=order.service_freeze_hours)
-        with patch('django.utils.timezone.now', return_value=due):
+        with mysql_settlement_time(due):
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
         order.refresh_from_db()
@@ -3632,7 +3632,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual(self.api(self.original).get(url).status_code, 403)
         alias = self.store.database_alias
 
-        with patch('django.utils.timezone.now', return_value=first_due - timedelta(seconds=1)):
+        with mysql_settlement_time(first_due - timedelta(seconds=1)):
             staff = self.api(self.staff)
             with connections[alias].execute_wrapper(self.reject_detail_writes):
                 preview = self.ok(staff.get(url))
@@ -3656,7 +3656,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         for person in preview['persons']:
             self.assertIn('本人报单冻结期尚未结束', person['blockers'])
 
-        with transaction.atomic(using=alias):
+        with mysql_settlement_time(first_due - timedelta(seconds=1)), transaction.atomic(using=alias):
             OrderFinancialLock.objects.filter(pk=1).update(id=2)
             with connections[alias].execute_wrapper(self.reject_detail_writes):
                 unavailable = self.api(self.staff).get(url)
@@ -3716,7 +3716,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.ok(replacement.post(path + 'complete/', {'completion_image': release_fixture.screenshot(),
             'client_request_id': 'points-transfer-complete'}, format='multipart'))
         original_report = self.approve_report(self.original, change.previous_segment_id)
-        with patch('django.utils.timezone.now', return_value=original_report.submitted_at + timedelta(minutes=15)):
+        with mysql_settlement_time(original_report.submitted_at + timedelta(minutes=15)):
             replacement_report = self.approve_report(self.replacement, change.next_segment_id)
 
         order = Order.objects.get(pk=self.order_id)
@@ -3728,12 +3728,12 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         loyalty_points = PointLedger.objects.filter(order=order, kind='CONSUMPTION')
         self.assert_preview(order, change, first_due, second_due)
         self.assertFalse(OrderSegmentSettlementManifest.objects.filter(order=order).exists())
-        with patch('django.utils.timezone.now', return_value=first_due - timedelta(seconds=1)):
+        with mysql_settlement_time(first_due - timedelta(seconds=1)):
             self.assertEqual(confirm_due_consumption.run(), 0)
         self.assertFalse(income.exists())
         self.assertFalse(consumption.exists())
 
-        with patch('django.utils.timezone.now', return_value=first_due):
+        with mysql_settlement_time(first_due):
             self.assertEqual(confirm_due_consumption.run(), 0)
             self.assertEqual(confirm_due_consumption.run(), 0)
             self.assertEqual(self.api(self.staff).get(preview_url).status_code, 409)
@@ -3746,7 +3746,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertFalse(consumption.exists())
         self.assertFalse(loyalty_points.exists())
 
-        with patch('django.utils.timezone.now', return_value=second_due):
+        with mysql_settlement_time(second_due):
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
         order.refresh_from_db()

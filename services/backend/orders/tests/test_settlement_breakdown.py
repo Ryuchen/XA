@@ -1,5 +1,4 @@
 from copy import deepcopy
-from datetime import timedelta
 import hashlib
 import json
 from unittest import skipUnless
@@ -380,10 +379,13 @@ class SettlementBreakdownTest(APITransactionTestCase):
         self.assertEqual({row['tx_type'] for row in frozen['main_segments'][0]['transactions']},
                          {'INCOME', 'EARNINGS_FREEZE'})
 
-        IncomeHold.objects.filter(pk=hold.pk).update(release_at=timezone.now() - timedelta(minutes=1))
         with store_context(Store.objects.get(slug='shenglang')), transaction.atomic():
             from wallet.income import release_due_income
-            self.assertEqual(release_due_income(now=timezone.now()), 1)
+            from wallet.settlement_clocks import trusted_test_clock
+
+            clock = trusted_test_clock(hold.release_at)
+            self.assertEqual(release_due_income(now=clock), 1)
+            self.assertEqual(release_due_income(now=clock), 0)
         released = self.read(order, self.provider)
         self.assertEqual(released['main_segments'][0]['settlement_status'], 'POSTED')
         self.assertEqual(released['main_segments'][0]['frozen_income_raw'], 0)

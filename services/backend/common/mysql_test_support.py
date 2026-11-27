@@ -1,5 +1,8 @@
-"""Restricted-account observation for tests that already hold a known row lock."""
+"""Database observations and fixture controls for isolated MySQL tests."""
 import re
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from unittest.mock import patch
 
 from django.conf import settings
@@ -26,6 +29,31 @@ def require_disposable_mysql(connection):
                              f'vendor={connection.vendor!r}, settings={module!r}, '
                              f'database={database.get("NAME")!r}, user={database.get("USER")!r}, '
                              f'host={database.get("HOST")!r}')
+
+
+@contextmanager
+def mysql_settlement_time(instant):
+    """Advance only the current isolated connection to a fixture's deadline."""
+    from stores.db import connections
+    from wallet import settlement_clocks
+
+    store_connection = connections['default']
+    require_disposable_mysql(store_connection)
+    elapsed = instant.astimezone(dt_timezone.utc) - datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
+    timestamp = Decimal(elapsed.days * 86400 + elapsed.seconds) + Decimal(elapsed.microseconds).scaleb(-6)
+    # Simulate the same elapsed time for the anomaly bound and legacy consumers.
+    # The actual sample still reads UTC_TIMESTAMP(6), UUID and connection ID.
+    elapsed_wait = max(instant - datetime.now(dt_timezone.utc), timedelta(0))
+    simulated_skew = settlement_clocks.MAX_FUTURE_SKEW + elapsed_wait
+    with store_connection.cursor() as cursor:
+        cursor.execute('SET SESSION timestamp = %s', [timestamp])
+    try:
+        with (patch('django.utils.timezone.now', return_value=instant),
+              patch.object(settlement_clocks, 'MAX_FUTURE_SKEW', simulated_skew)):
+            yield
+    finally:
+        with store_connection.cursor() as cursor:
+            cursor.execute('SET SESSION timestamp = DEFAULT')
 
 
 def mysql_locking_statements(observer, table, *, session_id=None, include_shared=False):

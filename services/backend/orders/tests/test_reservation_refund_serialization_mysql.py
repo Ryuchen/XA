@@ -14,9 +14,9 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import mysql_locking_statements, require_disposable_mysql
+from common.mysql_test_support import mysql_locking_statements, mysql_settlement_time, require_disposable_mysql
 from console.reservation_deadlines import save_deadlines
-from engagement.confirmation import refund_within_aftersale_window
+from engagement.confirmation import process_order, refund_within_aftersale_window
 from engagement.models import PointFundingLot
 from engagement.services import wallet_funding_parts
 from orders.models import Order, OrderSegmentSettlementManifest, RefundRecoveryLine, Reservation
@@ -45,7 +45,6 @@ class ReservationRefundSerializationMySQLTest(TransactionTestCase):
     recharge = flow.ReleaseFlowTest.recharge
     new_order = flow.ReleaseFlowTest.new_order
     finish = flow.ReleaseFlowTest.finish
-    settle_after_window = flow.ReleaseFlowTest.settle_after_window
 
     def test_reservation_and_negotiated_refund_serialize_on_same_buyer_wallet(self):
         self.run_in_stores(self.exercise)
@@ -283,9 +282,10 @@ class ReservationRefundSerializationMySQLTest(TransactionTestCase):
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
-        # Generate actual legacy-shaped settlement rows at the due time. The
-        # concurrent refund runs on the ordinary clock, within the refund window.
-        self.settle_after_window()
+        # Seed real legacy settlement rows for the lock-order regression. A
+        # natural settlement would already close the window for a new refund.
+        with mysql_settlement_time(timezone.now() + timedelta(hours=73)):
+            process_order(order.pk)
         order.refresh_from_db()
         profile.refresh_from_db()
         self.assertIsNotNone(order.settled_at)

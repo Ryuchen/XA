@@ -16,6 +16,17 @@ ln -s "$(brew --prefix)/lib/docker/cli-plugins/docker-buildx" ~/.docker/cli-plug
 
 已有插件链接可以复用。脚本默认启动专用 Colima 配置 `xa-local`，并使用 `colima-xa-local` context。可用 `XA_DOCKER_CONTEXT` 指定已配置当前仓库挂载的本机 Docker context。首次启动拉取 ARM64 镜像、安装 Linux 依赖并执行完整迁移；配置未变时复用已有卷与凭据。
 
+### 排查虚拟机时钟回拨
+
+Colima 0.10.3 配合 Lima 2.3.0 时，`xa-local` 曾观测到容器墙钟反复回拨。已在该虚拟机的 `/etc/systemd/system/lima-guestagent.service.d/60-xa-clock.conf` 配置下列内容，限制 guest agent 写系统时钟。`systemd-timesyncd` 继续按 NTP 校时。[Lima 上游记录](https://github.com/lima-vm/lima/pull/5565)
+
+```ini
+[Service]
+CapabilityBoundingSet=~CAP_SYS_TIME
+```
+
+更新虚拟机或重建配置后，用 `colima --profile xa-local ssh -- sudo systemctl cat lima-guestagent.service` 核对覆盖文件，用 `colima --profile xa-local ssh -- timedatectl show -p NTP -p NTPSynchronized` 核对同步状态。需要恢复 Lima 校时时，先把该文件改为 `.conf.disabled`，再在虚拟机内执行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart lima-guestagent.service`。
+
 ## 五个本机入口
 
 | 门店 | 老板端 | 陪玩端 |
