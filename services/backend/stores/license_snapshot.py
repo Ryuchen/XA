@@ -169,11 +169,11 @@ def _persist_after_commit(store, payload, signature):
         logger.warning('Unable to persist License snapshot for store %s', store.slug, exc_info=True)
 
 
-def business_status(store):
+def business_status(store, *, use_snapshot=True):
     """Read online terms first; on a control DB failure use a verified snapshot."""
     if current_store() is None or current_store().slug != store.slug or current_database() != store.database_alias:
         raise ValueError('授权查询与当前门店不一致')
-    enabled = getattr(settings, 'LICENSE_SNAPSHOT_CACHE_ENABLED', True)
+    enabled = use_snapshot and getattr(settings, 'LICENSE_SNAPSHOT_CACHE_ENABLED', True)
     try:
         from .license_status import status_for_store
         from .license_features import tier_features

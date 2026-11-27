@@ -2261,11 +2261,16 @@ class AdminRoleSerializer(EntityNumberModelSerializer):
         return list(dict.fromkeys(value))
 
     def validate(self, attrs):
-        from .store_roles import is_store_finance
+        from .store_roles import ORDER_EXPORT_AUDIT_FINANCE, ORDER_EXPORT_AUDIT_VIEW, is_store_finance
         code = attrs.get('code', getattr(self.instance, 'code', ''))
         name = attrs.get('name', getattr(self.instance, 'name', ''))
         if is_store_finance(code, name):
             raise serializers.ValidationError('门店不设置财务角色；平台财务使用独立平台账号')
+        permissions = attrs.get('permissions', getattr(self.instance, 'permissions', []))
+        if code == ORDER_EXPORT_AUDIT_FINANCE and permissions != [ORDER_EXPORT_AUDIT_VIEW]:
+            raise serializers.ValidationError({'permissions': '导出审计财务角色仅可查看本店订单导出审计'})
+        if code not in ('super_admin', ORDER_EXPORT_AUDIT_FINANCE) and ORDER_EXPORT_AUDIT_VIEW in permissions:
+            raise serializers.ValidationError({'permissions': '此权限仅可授予导出审计财务角色'})
         if self.instance:
             if attrs.get('code', self.instance.code) != self.instance.code:
                 raise serializers.ValidationError({'code': '已有角色的标识不可修改'})

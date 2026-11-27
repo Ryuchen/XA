@@ -76,7 +76,7 @@ def _fetch_store(slug):
     return query.filter(slug=slug).first()
 
 
-def resolve_store(slug=None, *, require_active=True, allow_cached=False):
+def resolve_store(slug=None, *, require_active=True, allow_cached=False, publish_snapshot=True):
     from django.db import DatabaseError, InterfaceError, transaction
 
     slug = default_store_slug() if slug is None else slug
@@ -104,7 +104,7 @@ def resolve_store(slug=None, *, require_active=True, allow_cached=False):
             ensure_store_connection(store)
         except ValueError as exc:
             raise StoreUnavailable('门店数据库尚未配置，请联系平台管理员') from exc
-    if (not cached and getattr(settings, 'ISOLATED_CONTROL_PLANE', False)
+    if (publish_snapshot and not cached and getattr(settings, 'ISOLATED_CONTROL_PLANE', False)
             and store.initialized_at and store.status in ('ACTIVE', 'DISABLED')):
         from .routing_snapshot import schedule
         schedule(store, store.route_snapshot_version)

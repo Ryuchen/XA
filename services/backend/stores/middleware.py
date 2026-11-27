@@ -5,7 +5,7 @@ from django.db import DatabaseError, InterfaceError
 from django.http import JsonResponse
 
 from .context import StoreNotFound, StoreUnavailable, resolve_store, store_context
-from .hosts import host_store_slug, is_admin_host, request_store_slug
+from .hosts import CONTROL_DB_EXPORT_PATHS, host_store_slug, is_admin_host, request_store_slug
 
 
 class StoreMiddleware:
@@ -76,9 +76,10 @@ class StoreMiddleware:
             # never merely because a query parameter/header named a store.
             if slug is None:
                 raise StoreNotFound('缺少所属门店，请使用门店入口')
-            allow_cached = bool(host_store_slug(request.get_host()))
+            control_only = request.path.rstrip('/') in CONTROL_DB_EXPORT_PATHS
+            allow_cached = not control_only and bool(host_store_slug(request.get_host()))
             try:
-                store = resolve_store(slug, allow_cached=allow_cached)
+                store = resolve_store(slug, allow_cached=allow_cached, publish_snapshot=not control_only)
             except StoreUnavailable:
                 if (request.method not in ('GET', 'HEAD') or request.path not in (
                         '/api/stores/current/', '/api/stores/closure/')):

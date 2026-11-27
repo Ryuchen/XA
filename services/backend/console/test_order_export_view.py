@@ -9,7 +9,7 @@ from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
-from console.models import AdminAuditLog, AdminMembership
+from console.models import AdminMembership
 from console.order_export import filters_digest
 from console.order_export_view import StaffOrderExportView
 from console.views import OrderViewSet
@@ -22,6 +22,7 @@ from orders.tests.factories import (
     make_service,
     make_user,
 )
+from stores.models import StoreOrderExportAudit
 
 
 urlpatterns = [
@@ -107,11 +108,11 @@ class StaffOrderExportViewTest(APITestCase):
         })
         self.assertEqual(listed.status_code, 200, listed.data)
         self.assertEqual([row['order_no'] for row in listed.data['data']['list']], [self.completed.order_no])
-        audit = AdminAuditLog.objects.get(resource='order-export', status_code=200)
+        audit = StoreOrderExportAudit.objects.get(status_code=200)
         self.assertEqual(audit.request_body['row_count'], 1)
         self.assertEqual(audit.request_body['filters']['customer_phone'], '***')
         self.assertNotIn('13800138000', str(audit.request_body))
-        self.assertEqual(audit.object_id, response['X-Export-Id'])
+        self.assertEqual(str(audit.export_id), response['X-Export-Id'])
         self.assertIn(['导出凭证', response['X-Export-Id']], rows)
         self.assertEqual(audit.request_body['filters_digest'], rows[5][1])
         self.assertNotEqual(audit.request_body['filters_digest'],
@@ -122,7 +123,7 @@ class StaffOrderExportViewTest(APITestCase):
         second = self.exporter.get(self.url, {'order_no_exact': self.in_service.order_no})
         self.assertEqual(first.status_code, 200, getattr(first, 'data', None))
         self.assertEqual(second.status_code, 200, getattr(second, 'data', None))
-        audits = list(AdminAuditLog.objects.filter(resource='order-export', status_code=200).order_by('id'))
+        audits = list(StoreOrderExportAudit.objects.filter(status_code=200).order_by('id'))
         self.assertEqual(len(audits), 2)
         self.assertNotEqual(audits[0].request_body['filters_digest'],
                             audits[1].request_body['filters_digest'])
@@ -146,7 +147,7 @@ class StaffOrderExportViewTest(APITestCase):
         response = self.denied.get(self.url, {'customer_username': 'secret-boss'})
         self.assertEqual(response.status_code, 403)
         self.assertNotIn('Content-Disposition', response)
-        audit = AdminAuditLog.objects.get(resource='order-export', status_code=403)
+        audit = StoreOrderExportAudit.objects.get(status_code=403)
         self.assertEqual(audit.request_body['result'], 'PERMISSION_DENIED')
         self.assertEqual(audit.request_body['filters']['customer_username'], '***')
         self.assertNotIn('secret-boss', str(audit.request_body))
@@ -158,18 +159,14 @@ class StaffOrderExportViewTest(APITestCase):
                 response = client.get(self.url, {'customer_phone': '13800138000'})
                 self.assertEqual(response.status_code, 401)
                 self.assertNotIn('Content-Disposition', response)
-        self.assertFalse(AdminAuditLog.objects.filter(
-            resource='order-export', status_code=403,
-        ).exists())
+        self.assertFalse(StoreOrderExportAudit.objects.filter(status_code=403).exists())
 
     def test_authenticated_denials_are_throttled_before_more_audits_are_written(self):
         cache.clear()
         self.addCleanup(cache.clear)
         responses = [self.denied.get(self.url) for _ in range(21)]
         self.assertEqual([response.status_code for response in responses], [403] * 20 + [429])
-        self.assertEqual(AdminAuditLog.objects.filter(
-            resource='order-export', status_code=403,
-        ).count(), 20)
+        self.assertEqual(StoreOrderExportAudit.objects.filter(status_code=403).count(), 20)
 
     def test_authorized_exports_do_not_consume_denial_throttle(self):
         cache.clear()
@@ -179,17 +176,19 @@ class StaffOrderExportViewTest(APITestCase):
         self.assertEqual([response.status_code for response in responses], [200, 200, 200])
 
     def test_invalid_filters_are_audited_and_return_no_file(self):
-        response = self.exporter.get(self.url, {'order_kind': 'INVALID'})
+        response = self.exporter.get(self.url, {'order_kind': '13800138000'})
         self.assertEqual(response.status_code, 400)
         self.assertNotIn('Content-Disposition', response)
-        audit = AdminAuditLog.objects.get(resource='order-export', status_code=400)
+        audit = StoreOrderExportAudit.objects.get(status_code=400)
         self.assertEqual(audit.request_body['result'], 'INVALID_FILTERS')
+        self.assertEqual(audit.request_body['filters']['order_kind'], '***')
+        self.assertNotIn('13800138000', str(audit.request_body))
 
     def test_row_limit_is_enforced_before_serialization(self):
         with patch('console.order_export_view.MAX_ORDER_EXPORT_ROWS', 1):
             response = self.exporter.get(self.url)
         self.assertEqual(response.status_code, 413)
-        audit = AdminAuditLog.objects.get(resource='order-export', status_code=413)
+        audit = StoreOrderExportAudit.objects.get(status_code=413)
         self.assertEqual(audit.request_body['result'], 'ROW_LIMIT_EXCEEDED')
         self.assertEqual(audit.request_body['row_count'], 2)
 

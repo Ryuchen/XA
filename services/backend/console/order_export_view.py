@@ -2,7 +2,6 @@ import logging
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import transaction
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status
@@ -14,12 +13,12 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 
-from .models import AdminAuditLog
 from .order_export import audit_filters, build_order_csv, export_filter_facts, filters_digest
 from .permissions import get_account_permissions, is_console_account
 from .serializers import AdminOrderWithIdentitySerializer
 from .views import OrderViewSet
 from stores.context import current_database, current_store
+from stores.models import StoreOrderExportAudit
 
 
 logger = logging.getLogger(__name__)
@@ -35,7 +34,10 @@ def _client_ip(request):
 
 
 def _record_export_audit(request, *, export_id, filters, filter_digest, status_code, result, row_count=None):
-    account = getattr(request, 'account', None)
+    account = request.account
+    store = current_store()
+    if store is None or account._state.db != current_database():
+        raise ValueError('导出审计缺少本店操作者')
     body = {
         'action': 'export',
         'export_id': export_id,
@@ -46,19 +48,13 @@ def _record_export_audit(request, *, export_id, filters, filter_digest, status_c
     }
     if row_count is not None:
         body['row_count'] = row_count
-    with transaction.atomic(using='default'):
-        AdminAuditLog.objects.using('default').create(
-            operator=getattr(request, 'legacy_user', None),
-            operator_account=account,
-            operator_name=(account.nickname or account.username)[:150] if account else '',
-            method=request.method,
-            path=request.path[:255],
-            resource='order-export',
-            object_id=export_id,
-            request_body=body,
-            status_code=status_code,
-            ip=_client_ip(request),
-        )
+    StoreOrderExportAudit.objects.create(
+        store=store, export_id=export_id, operator_account_id=account.pk,
+        operator_business_cycle=account.business_cycle,
+        operator_name=(account.nickname or account.username)[:150],
+        method=request.method, path=request.path[:255], request_body=body,
+        status_code=status_code, ip=_client_ip(request),
+    )
 
 
 def _order_export_allowed(request):

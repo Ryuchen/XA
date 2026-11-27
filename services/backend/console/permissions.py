@@ -271,6 +271,7 @@ PERMISSION_GROUPS = [
             ('admin:view', '查看管理员'),
             ('admin:edit', '编辑管理员'),
             ('audit:view', '查看操作审计'),
+            ('order_export_audit:view', '查看本店订单导出审计'),
         ],
     },
 ]

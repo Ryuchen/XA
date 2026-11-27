@@ -207,6 +207,7 @@ from orders.timeout_views import OrderTimeoutConfigView, OrderTimeoutConfigHisto
 from orders.payment_fee_policy_views import PaymentFeePolicyView, PaymentFeePolicyHistoryView, PaymentFeePolicyPreviewView
 from .referral_config import ReferralConfigView
 from .order_export_view import StaffOrderExportView
+from .order_export_audit import PlatformOrderExportAuditView, StaffOrderExportAuditView
 from .order_settlement_breakdown import StaffOrderSettlementBreakdownView
 
 urlpatterns = [
@@ -348,6 +349,7 @@ urlpatterns = [
     path('platform/store-payroll/<slug:slug>/<str:resource>/<int:plan_id>', StorePayrollView.as_view()),
     path('platform/dashboard', PlatformDashboardView.as_view()),
     path('platform/orders', PlatformOrdersView.as_view()),
+    path('platform/orders/export/audit', PlatformOrderExportAuditView.as_view()),
     path('platform/orders/<slug:slug>/<int:order_id>', PlatformOrderDetailView.as_view()),
     path('platform/withdrawals', PlatformWithdrawalStoresView.as_view()),
     path('platform/withdrawals/<slug:slug>', PlatformWithdrawalListView.as_view()),
@@ -420,5 +422,6 @@ urlpatterns = [
     path('deposit-applications/<int:pk>/reject/', StaffDepositApplicationRejectView.as_view()),
     path('deposit-applications/<int:pk>/remind/', StaffDepositApplicationRemindView.as_view()),
     path('orders/export/', StaffOrderExportView.as_view()),
+    path('orders/export/audit/', StaffOrderExportAuditView.as_view()),
     path('', include(router.urls)),
 ]

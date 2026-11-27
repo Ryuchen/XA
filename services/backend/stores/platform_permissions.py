@@ -13,6 +13,7 @@ ROLE_ACTIONS = {
         'pass_refund_shortfall:view',
         'withdraw:view',
         'orders:view',
+        'order_export_audit:view',
         'compliance:view', 'compliance:manage',
         'guarantee:view', 'guarantee:configure', 'guarantee:record',
         'closure:view', 'closure:manage',
@@ -26,11 +27,13 @@ ROLE_ACTIONS = {
         'pass_refund_shortfall:view', 'pass_refund_repayment:register',
         'guarantee:view', 'guarantee:record',
         'closure:view',
+        'order_export_audit:view',
     }),
 }
 GLOBAL_ACTIONS = frozenset({
     'stores:manage', 'dashboard:view', 'platform_accounts:view', 'platform_accounts:manage',
     'platform_salary:view', 'platform_salary:configure', 'platform_salary:confirm', 'platform_ledger:view',
+    'order_export_audit:view',
 })
 
 

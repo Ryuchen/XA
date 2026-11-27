@@ -10,6 +10,7 @@ from .context import StoreNotFound
 
 DEFAULT_HOST_BINDINGS = {'sl.esports.club': 'shenglang', 'xa.esports.club': 'xinan'}
 STORE_SLUG = re.compile(r'[a-z][a-z0-9-]{0,47}')
+CONTROL_DB_EXPORT_PATHS = frozenset({'/api/admin/orders/export', '/api/admin/orders/export/audit'})
 
 
 def is_admin_host(host):

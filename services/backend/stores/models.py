@@ -81,6 +81,26 @@ class Store(DirectoryModel):
         return self.name
 
 
+class StoreOrderExportAudit(DirectoryModel):
+    """Control-plane evidence of a CSV export by an authenticated store employee."""
+
+    store = models.ForeignKey(Store, on_delete=models.PROTECT, related_name='order_export_audits')
+    export_id = models.UUIDField(unique=True, editable=False)
+    operator_account_id = models.PositiveBigIntegerField()
+    operator_business_cycle = models.PositiveIntegerField()
+    operator_name = models.CharField(max_length=150)
+    method = models.CharField(max_length=10)
+    path = models.CharField(max_length=255)
+    request_body = models.JSONField(default=dict)
+    status_code = models.PositiveIntegerField()
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-pk']
+        indexes = [models.Index(fields=['store', '-created_at', '-id'], name='export_audit_store_recent_idx')]
+
+
 class StorePlatformGrant(DirectoryModel):
     """An explicit grant to an account in the original/default business database.
 

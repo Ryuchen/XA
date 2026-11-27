@@ -4,7 +4,7 @@ from datetime import timedelta
 from django.utils import timezone
 from rest_framework.exceptions import APIException, PermissionDenied
 
-from .license_benefits import check_new_benefits
+from .license_benefits import check_license_benefits
 
 
 class AuditLicenseUnavailable(APIException):
@@ -13,13 +13,13 @@ class AuditLicenseUnavailable(APIException):
     default_code = 'license_unavailable'
 
 
-def restrict_audit_logs(queryset):
+def restrict_audit_logs(queryset, *, use_snapshot=True):
     """Basic recent view covers the preceding 30 days, inclusive at cutoff.
 
     READ_ONLY (including expired licenses) retains this bounded security view.
     License checks never change the separate role permission or audit writes.
     """
-    outcome, evidence = check_new_benefits('AUDIT_LOG_VIEW')
+    outcome, evidence = check_license_benefits('AUDIT_LOG_VIEW', use_snapshot=use_snapshot)
     if evidence.get('status') == 'ENFORCEMENT_DISABLED':
         return queryset
     if outcome == 'UNKNOWN':

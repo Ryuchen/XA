@@ -9,7 +9,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from .context import StoreUnavailable, resolve_store, store_context
-from .hosts import STORE_SLUG, request_store_slug
+from .hosts import CONTROL_DB_EXPORT_PATHS, STORE_SLUG, request_store_slug
 
 
 CHALLENGE_SALT = 'xa.neutral-admin.otp.v1'
@@ -27,11 +27,12 @@ class AdminLoginError(ValueError):
         self.status, self.code = status, code
 
 
-def _active_store(slug):
+def _active_store(slug, *, require_control=False):
     if not isinstance(slug, str) or not STORE_SLUG.fullmatch(slug):
         raise ValueError('登录未绑定有效门店，请重新登录')
     from .models import Store
-    store = resolve_store(slug, require_active=False, allow_cached=True)
+    store = resolve_store(slug, require_active=False, allow_cached=not require_control,
+                          publish_snapshot=not require_control)
     if store.initialized_at is None:
         raise StoreUnavailable('门店尚未完成初始化')
     if store.status not in (Store.Status.ACTIVE, Store.Status.CONFIGURING):
@@ -222,7 +223,7 @@ def neutral_admin_request(request, get_response):
             if len(authorization) != 2 or authorization[0].lower() != 'bearer':
                 raise TokenError('请先登录后台')
             claims = _verified_claims(authorization[1])
-        store = _active_store(claims.get('store_slug'))
+        store = _active_store(claims.get('store_slug'), require_control=path in CONTROL_DB_EXPORT_PATHS)
         hint = request_store_slug(request.get_host(), request.headers.get('X-Store-Slug'), request.GET.getlist('store'))
         if hint is not None and hint != store.slug:
             return JsonResponse({'code': 400, 'msg': '请求门店与登录账号不一致，请重新登录'}, status=400)

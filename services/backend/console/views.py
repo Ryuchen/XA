@@ -6062,7 +6062,7 @@ class AuditLogViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
     def get_queryset(self):
         from stores.license_audit import restrict_audit_logs
-        qs = restrict_audit_logs(AdminAuditLog.objects.select_related('operator').all())
+        qs = restrict_audit_logs(AdminAuditLog.objects.select_related('operator').exclude(resource='order-export'))
         operator = self.request.query_params.get('operator')
         if operator:
             qs = qs.filter(operator_id=operator)

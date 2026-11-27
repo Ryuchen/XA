@@ -54,7 +54,7 @@ def check_new_benefits(feature=None):
     return outcome, evidence
 
 
-def check_license_benefits(feature=None):
+def check_license_benefits(feature=None, *, use_snapshot=True):
     """Distinguish a definite denial from an unavailable control plane.
 
     An unavailable control plane uses only a signed local snapshot. Without
@@ -71,7 +71,7 @@ def check_license_benefits(feature=None):
         return 'UNKNOWN', {'status': 'STORE_CONTEXT_UNAVAILABLE'}
     try:
         from .license_snapshot import business_status
-        status = business_status(store)
+        status = business_status(store, use_snapshot=use_snapshot)
     except (DatabaseError, InterfaceError):
         logger.warning('License benefit admission could not be verified for store %s', store.slug)
         return 'UNKNOWN', {'status': 'CONTROL_UNAVAILABLE'}

@@ -2,10 +2,12 @@ import csv
 import io
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from django.utils.crypto import salted_hmac
+
+from orders.models import Order
 
 
 EXPORT_COLUMNS = (
@@ -75,9 +77,22 @@ def export_filter_facts(query_params):
 
 def audit_filters(query_params):
     result = export_filter_facts(query_params)
-    for key in _SENSITIVE_FILTER_KEYS:
-        if key in result:
-            result[key] = '***'
+    choices = {
+        'order_kind': ('SERVICE', 'GIFT'),
+        'status': Order.Status.values,
+        'payment_status': Order.PaymentStatus.values,
+        'dispatch_route': Order.DispatchRoute.values,
+    }
+    for key, value in result.items():
+        if key in ('created_day', 'refund_day'):
+            try:
+                if date.fromisoformat(value).isoformat() == value:
+                    continue
+            except ValueError:
+                pass
+        elif key not in _SENSITIVE_FILTER_KEYS and value.upper() in choices.get(key, ('1',)):
+            continue
+        result[key] = '***'
     return result
 
 

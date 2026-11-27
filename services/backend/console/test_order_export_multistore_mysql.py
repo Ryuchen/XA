@@ -8,23 +8,28 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITransactionTestCase
 
+from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
-from console.models import AdminAuditLog, AdminMembership
+from console.models import AdminAuditLog, AdminMembership, AdminRole
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_order, make_service, make_user
 from stores.context import resolve_store, store_context
-from stores.models import Store
+from stores.models import PlatformAccount, PlatformRoleGrant, Store, StoreOrderExportAudit
+from stores.platform_auth import issue_tokens
 from stores.tests_hosts import xinan_store
 
 
 URL = '/api/admin/orders/export/'
+STORE_AUDIT_URL = '/api/admin/orders/export/audit/'
+PLATFORM_AUDIT_URL = '/api/admin/platform/orders/export/audit'
 
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two isolated store databases')
 @override_settings(ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False,
-                   LOGIN_OTP_REQUIRED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False)
+                   LOGIN_OTP_REQUIRED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+                   PLATFORM_IDENTITY_ENABLED=True)
 class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
     databases = {'default', 'store_b'} & settings.DATABASES.keys()
     if settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES:
@@ -71,6 +76,90 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
                            HTTP_AUTHORIZATION='Bearer ' + token, **headers)
         return client
 
+    def audit_actor(self, store, code, permissions):
+        with store_context(store):
+            user = make_console_user([])
+            account = get_or_create_account_for_legacy_user(user)
+            link_legacy_relations(user, account)
+            membership = AdminMembership.objects.get(user=user)
+            membership.account = account
+            membership.save(update_fields=['account'])
+            role, _ = AdminRole.objects.get_or_create(code=code, defaults={
+                'name': code, 'permissions': permissions,
+            })
+            membership.roles.set([role])
+            token, _ = issue_account_tokens(account)
+        return self.client_for(token), role
+
+    def platform_actor(self, role, scope, *, phone):
+        account = PlatformAccount.objects.create(username=f'{role}-{scope}', phone=phone,
+                                                 is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=account, role=role, scope_slug=scope)
+        return self.client_for(issue_tokens(account, 'SMS', account.phone)[0])
+
+    def audit_ids(self, client, url, **filters):
+        response = client.get(url, filters)
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', response.content))
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        return {(row['store_slug'], row['export_id']) for row in response.data['data']['list']}
+
+    def test_audits_only_allow_authorized_store_roles_and_global_platform_roles(self):
+        first, second = self.export_stores()
+        exports = {}
+        for store in (first, second):
+            token, order_no, _, _ = self.create_store_export(store, 'roles')
+            response = self.client_for(token).get(URL, {'order_no_exact': order_no})
+            self.rows(response)
+            exports[store.slug] = response['X-Export-Id']
+
+        for store, other in ((first, second), (second, first)):
+            with self.subTest(store=store.slug):
+                own_audit = {(store.slug, exports[store.slug])}
+                admin, _ = self.audit_actor(store, 'super_admin', ['audit:view', 'role:edit', 'admin:edit'])
+                role_path = '/api/admin/roles/'
+                finance_data = {'code': 'order_export_audit_finance', 'name': '订单导出审计（店内财务）',
+                                'permissions': ['order_export_audit:view']}
+                created = admin.post(role_path, finance_data, format='json')
+                self.assertEqual(created.status_code, 201, created.data)
+                role_id = created.data['data']['id']
+                forbidden = admin.patch(f'{role_path}{role_id}/',
+                                        {'permissions': ['order_export_audit:view', 'withdraw:audit']}, format='json')
+                self.assertEqual(forbidden.status_code, 400, forbidden.data)
+                assigned = admin.post('/api/admin/admins/', {
+                    'username': 'export-audit-finance', 'password': 'Test-Audit-Finance!4321',
+                    'phone': '10000000044', 'roles': [role_id],
+                }, format='json')
+                self.assertEqual(assigned.status_code, 201, assigned.data)
+                with store_context(store):
+                    finance_role = AdminRole.objects.get(pk=role_id)
+                    account = ClubAccount.objects.get(username='export-audit-finance')
+                    finance = self.client_for(issue_account_tokens(account)[0])
+                    AdminAuditLog.objects.create(resource='order-export', object_id='previous-export', method='GET')
+                staff, _ = self.audit_actor(store, 'audit_staff', ['audit:view', 'order:export'])
+                self.assertEqual(self.audit_ids(admin, STORE_AUDIT_URL), own_audit)
+                self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL), own_audit)
+                self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL, export_id=exports[other.slug]), set())
+                self.assertEqual(finance.get(STORE_AUDIT_URL, {'store_slug': other.slug}).status_code, 400)
+                self.assertEqual(finance.get(STORE_AUDIT_URL, HTTP_X_STORE_SLUG=other.slug).status_code, 400)
+                self.assertEqual(staff.get(STORE_AUDIT_URL).status_code, 403)
+                old_audits = staff.get('/api/admin/audit-logs/')
+                self.assertEqual(old_audits.status_code, 200, old_audits.data)
+                self.assertNotIn('previous-export', str(old_audits.data))
+                self.assertEqual(admin.get(PLATFORM_AUDIT_URL).status_code, 401)
+                with store_context(store):
+                    finance_role.is_active = False
+                    finance_role.save(update_fields=['is_active'])
+                self.assertEqual(finance.get(STORE_AUDIT_URL).status_code, 403)
+
+        platform = self.platform_actor(PlatformRoleGrant.Role.SUPER_ADMIN, '*', phone='10000000041')
+        global_finance = self.platform_actor(PlatformRoleGrant.Role.FINANCE, '*', phone='10000000042')
+        scoped_finance = self.platform_actor(PlatformRoleGrant.Role.FINANCE, first.slug, phone='10000000043')
+        self.assertEqual(self.audit_ids(platform, PLATFORM_AUDIT_URL), set(exports.items()))
+        self.assertEqual(self.audit_ids(global_finance, PLATFORM_AUDIT_URL, store_slug=second.slug),
+                         {(second.slug, exports[second.slug])})
+        self.assertEqual(scoped_finance.get(PLATFORM_AUDIT_URL).status_code, 403)
+        self.assertEqual(platform.get(STORE_AUDIT_URL).status_code, 401)
+
     def rows(self, response):
         self.assertEqual(response.status_code, 200, getattr(response, 'data', response.content))
         rows = list(csv.reader(io.StringIO(response.content.decode('utf-8-sig'))))
@@ -99,8 +188,10 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
                 self.assertEqual(watermark['门店'], f'{store.name}（{store.slug}）')
                 self.assertNotIn(other_slug, watermark['门店'])
                 self.assertIn(response['X-Export-Id'].encode(), response.content)
-                audit = AdminAuditLog.objects.using('default').get(object_id=response['X-Export-Id'])
+                audit = StoreOrderExportAudit.objects.get(export_id=response['X-Export-Id'])
+                self.assertEqual(audit.store_id, store.pk)
                 self.assertEqual(audit.operator_account_id, account_id)
+                self.assertEqual(audit.operator_business_cycle, 1)
                 self.assertEqual(audit.request_body['filters']['order_no_exact'], '***')
 
                 wrong_header = client.get(URL, {'order_no_exact': own_no},
@@ -108,21 +199,30 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
                 self.assertEqual(wrong_header.status_code, 400, getattr(wrong_header, 'data', wrong_header.content))
                 wrong_query = client.get(URL + '?store=' + other_slug)
                 self.assertEqual(wrong_query.status_code, 400, getattr(wrong_query, 'data', wrong_query.content))
-                exports.append((audit.object_id, store.slug))
+                exports.append((audit.export_id, store.slug))
 
         self.assertEqual(len(set(exports)), 2)
-        self.assertEqual(AdminAuditLog.objects.using('default').filter(
-            resource='order-export', status_code=200).count(), 2)
+        self.assertEqual(StoreOrderExportAudit.objects.filter(status_code=200).count(), 2)
 
     @skipUnless(connection.vendor == 'mysql', 'SHOW SESSION STATUS requires the registered MySQL test database')
     def test_read_only_export_does_not_write_any_store_business_table(self):
-        for store in self.export_stores():
+        for store, store_host in zip(self.export_stores(), ('sl.esports.club', 'xa.esports.club')):
             with self.subTest(store=store.slug):
                 token, order_no, _, _ = self.create_store_export(store, 'read-only')
                 before = business_write_counters(store)
-                response = self.client_for(token).get(URL, {'order_no_exact': order_no})
-                self.rows(response)
-                self.assertEqual(business_write_counters(store), before)
+                writes = []
+
+                def observe_write(execute, sql, params, many, context):
+                    statement = sql.split(maxsplit=3)
+                    if statement and statement[0].upper() in {'INSERT', 'UPDATE', 'DELETE', 'REPLACE'}:
+                        writes.append(' '.join(statement[:3]))
+                    return execute(sql, params, many, context)
+
+                with connections[store.database_alias].execute_wrapper(observe_write):
+                    client = self.client_for(token)
+                    for host in ('admin.esports.club', store_host):
+                        self.rows(client.get(URL, {'order_no_exact': order_no}, HTTP_HOST=host))
+                self.assertEqual(business_write_counters(store), before, writes)
 
 
 def business_write_counters(store):
