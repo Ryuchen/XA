@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { formatXaCoin } from "@xa/shared"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { formatDateTime } from "@/lib/format"
@@ -57,13 +58,13 @@ function Blockers({ items }: { items: ClosureReadinessBlocker[] }) {
 
 function ReadinessView({ data }: { data: ClosureReadiness }) {
   const totals = data.funds.totals
-  const amounts: Array<[string, number | null]> = [
-    ["钱包余额（内部单位）", totals?.walletUnits ?? null],
-    ["可核本金（内部单位）", totals?.principalUnits ?? null],
-    ["赠送（内部单位）", totals?.giftUnits ?? null],
-    ["赔付（内部单位）", totals?.compensationUnits ?? null],
+  const amounts: Array<[string, number | null, boolean?]> = [
+    ["钱包余额（店币）", totals?.walletUnits ?? null, true],
+    ["可核本金（店币）", totals?.principalUnits ?? null, true],
+    ["赠送（店币）", totals?.giftUnits ?? null, true],
+    ["赔付（店币）", totals?.compensationUnits ?? null, true],
     ["积分（百分位）", totals?.pointsHundredths ?? null],
-    ["已冻结（内部单位）", totals?.frozenUnits ?? null],
+    ["已冻结（店币）", totals?.frozenUnits ?? null, true],
     ["可退人民币（分）", totals?.refundFen ?? null],
     ["已付人民币（分）", totals?.paidFen ?? null],
   ]
@@ -81,7 +82,7 @@ function ReadinessView({ data }: { data: ClosureReadiness }) {
         ["已完成返还账户数", data.funds.complete ? data.funds.completedCount : null],
         ["明确零余额账户数", data.funds.complete ? data.funds.zeroBalanceCount : null],
       ] as Array<[string, number | null]>).map(([label, value]) => <div key={label} className="rounded-lg bg-muted/20 p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-lg font-semibold">{formatClosureReadinessValue(value)}</p></div>)}</div>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{amounts.map(([label, value]) => <div key={label} className="rounded-lg bg-muted/20 p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-lg font-semibold">{formatClosureReadinessValue(value)}</p></div>)}</div>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{amounts.map(([label, value, coin]) => <div key={label} className="rounded-lg bg-muted/20 p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-lg font-semibold">{coin && value !== null ? formatXaCoin(value, data.funds.coinUnitsPerCoin) : formatClosureReadinessValue(value)}</p></div>)}</div>
       {!totals && <p role="status" className="mt-3 text-xs text-muted-foreground">资金读取不完整，八项合计整体待核；“—”不表示 0。</p>}
       <Blockers items={data.funds.blockers} />
       <dl className="mt-3 text-xs"><Digest label="资金事实 SHA-256" value={data.funds.factsSha256} /></dl>

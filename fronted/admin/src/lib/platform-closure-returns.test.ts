@@ -15,6 +15,7 @@ import {
   createClosureReturnPaymentIntent,
   createClosureReturnPrepareIntent,
   createClosureReturnReleaseIntent,
+  createClosureReturnTailIntent,
   parseClosureReturnDetail,
   parseClosureReturnIntent,
   parseClosureReturnList,
@@ -64,6 +65,30 @@ function row(status: ClosureReturnRow["status"] = "READY_TO_PREPARE", overrides:
   return parseClosureReturnRow({ ...base, ...state, status, ...overrides })
 }
 const ready = row(), frozen = row("FROZEN"), paid = row("PAID"), review = row("REVIEW_REQUIRED"), releasedHistory = row("RELEASED")
+
+test("exact principal preserves the original stored unit and enables only verified zero-cash settlement", async () => {
+  const precise = row("READY_TO_PREPARE", {
+    wallet_units: 9, principal_units: 9, refund_fen: 0, coin_units_per_coin: 100, tail_hundredths: 9,
+  })
+  const preparation = createClosureReturnPrepareIntent(context, precise, "precise-prepare")
+  assert.deepEqual(parseClosureReturnIntent(JSON.stringify(preparation), context), preparation)
+  const held = row("FROZEN", { principal_units: 9, frozen_units: 9, refund_fen: 0,
+    coin_units_per_coin: 100, tail_hundredths: 9 })
+  assert.deepEqual(closureReturnAllowedActions(held, true), ["settle-tail", "release"])
+  const intent = createClosureReturnTailIntent(context, held, "precise-tail")
+  assert.equal(intent.operation, "settle-tail")
+  assert.deepEqual(parseClosureReturnIntent(JSON.stringify(intent), context), intent)
+  const settled = parseClosureReturnRow({ ...held, status: "TAIL_SETTLED", frozen_units: 0, paid_fen: 0 })
+  const receipt = { ...settled, replayed: false, wallet_balance: 0, wallet_frozen_units: 0,
+    channel_status: "NOT_REQUESTED", fee_fen: 0, fee_policy: "SA02_PRINCIPAL_ZERO_V1" }
+  assert.equal(parseClosureReturnPaymentResult(receipt, intent).row.status, "TAIL_SETTLED")
+  assert.throws(() => parseClosureReturnPaymentResult({ ...receipt, paid_fen: 1 }, intent))
+  const checked = await recoverClosureReturnWrite(intent, {
+    findCase: async () => null, readCase: async () => detail(settled, [recoveryEvent(intent)]),
+  })
+  assert.equal(checked.status, "FOUND")
+})
+
 function list(rows: ClosureReturnRow[], complete = true, overrides: Record<string, unknown> = {}) {
   return {
     list: rows, total: rows.length, page: 1, page_size: 20, has_more: false,
@@ -93,15 +118,20 @@ function releaseIntent(id = "release-request-1") {
   return createClosureReturnReleaseIntent(context, frozen, "原冻结登记有误，核对后解除", id) as Extract<ClosureReturnIntent, { operation: "release" }>
 }
 function recoveryEvent(intent: ClosureReturnIntent, changes: Record<string, unknown> = {}) {
-  const kind = intent.operation === "prepare" ? "PREPARED" : intent.operation === "record-payment" ? "PAYMENT_RECORDED" : "RELEASED"
+  const kind = intent.operation === "prepare" ? "PREPARED" : intent.operation === "record-payment"
+    ? "PAYMENT_RECORDED" : intent.operation === "settle-tail" ? "TAIL_SETTLED" : "RELEASED"
   const detail = intent.operation === "prepare" ? {
     account_id: intent.accountId, business_cycle: intent.businessCycle,
-    principal_units: intent.payload.expected_principal_units, refund_fen: intent.payload.expected_principal_units,
+    principal_units: intent.payload.expected_principal_units,
+    refund_fen: Math.floor(intent.payload.expected_principal_units / (intent.payload.coin_units_per_coin ? 10 : 1)),
+    ...(intent.payload.coin_units_per_coin ? { coin_units_per_coin: intent.payload.coin_units_per_coin } : {}),
     wallet_before: intent.payload.expected_wallet_units,
   } : intent.operation === "record-payment" ? {
     amount_fen: intent.payload.amount_fen,
     external_reference_sha256: "db8731986ed2c1f4cd536eec6bf361bb8cf6da7afbba3288d430ff0bd79ec198",
     proof_sha256: intent.payload.proof_sha256, occurred_at: "2026-11-25T02:00:00+00:00",
+  } : intent.operation === "settle-tail" ? {
+    amount_fen: 0, tail_hundredths: 9, tail_transaction_id: 700,
   } : { reason: intent.payload.reason }
   return {
     event_id: "event-1", kind, client_request_id: intent.client_request_id,

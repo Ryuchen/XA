@@ -1,9 +1,10 @@
 import { sha256 } from "@noble/hashes/sha2.js"
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin, type CoinUnitsPerCoin } from "@xa/shared"
 import { platformGuaranteeClosureAccess, type PlatformWriteContext } from "./platform-guarantee-closure.ts"
 import type { PlatformProfile } from "./platform-session.ts"
 
-export const CLOSURE_RETURN_STATUSES = ["READY_TO_PREPARE", "REVIEW_REQUIRED", "FROZEN", "PAID", "RELEASED"] as const
+export const CLOSURE_RETURN_STATUSES = ["READY_TO_PREPARE", "REVIEW_REQUIRED", "FROZEN", "PAID", "TAIL_SETTLED", "RELEASED"] as const
 export type ClosureReturnStatus = (typeof CLOSURE_RETURN_STATUSES)[number]
 export type NullableUnits = number | null
 
@@ -21,6 +22,8 @@ export type ClosureReturnRow = {
   frozen_units: NullableUnits
   refund_fen: NullableUnits
   paid_fen: NullableUnits
+  coin_units_per_coin?: 100
+  tail_hundredths?: NullableUnits
   version: number
   blocking_reasons: string[]
   updated_at: string
@@ -51,7 +54,8 @@ export type ClosureReturnWriteResult = {
 }
 
 export type ClosureReturnContext = PlatformWriteContext & { scopeSignature: string }
-type ReturnTarget = Pick<ClosureReturnRow, "case_id" | "account_id" | "business_cycle" | "status" | "refund_fen">
+type ReturnTarget = Pick<ClosureReturnRow, "case_id" | "account_id" | "business_cycle" | "status" | "refund_fen"
+  | "coin_units_per_coin" | "tail_hundredths">
 type PrepareTarget = ReturnTarget & Pick<ClosureReturnRow,
   "wallet_units" | "principal_units" | "gift_units" | "compensation_units" | "frozen_units" | "paid_fen" | "blocking_reasons">
 export type ClosureReturnPreparePayload = {
@@ -60,6 +64,7 @@ export type ClosureReturnPreparePayload = {
   expected_wallet_units: number
   expected_principal_units: number
   client_request_id: string
+  coin_units_per_coin?: 100
 }
 export type ClosureReturnPaymentPayload = {
   amount_fen: number
@@ -83,6 +88,7 @@ export type ClosureReturnIntent = {
 } & (
   | { operation: "prepare"; payload: ClosureReturnPreparePayload }
   | { operation: "record-payment"; payload: ClosureReturnPaymentPayload }
+  | { operation: "settle-tail"; payload: { client_request_id: string } }
   | { operation: "release"; payload: ClosureReturnReleasePayload }
 )
 
@@ -92,6 +98,8 @@ export const CLOSURE_RETURN_ROW_KEYS = [
   "refund_fen", "paid_fen", "version", "blocking_reasons", "updated_at",
 ] as const
 const LIST_KEYS = ["list", "total", "page", "page_size", "has_more", "summary"] as const
+const UNIT_KEYS = ["coin_units_per_coin", "tail_hundredths"] as const
+const FEE_KEYS = ["fee_fen", "fee_policy"] as const
 const INTENT_KEYS = [
   "version", "storeId", "storeSlug", "actorId", "sessionId", "scopeSignature", "caseId",
   "accountId", "businessCycle", "client_request_id", "operation", "payload",
@@ -113,6 +121,14 @@ function record(value: unknown): value is Record<string, unknown> {
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]) {
   const actual = Object.keys(value).sort(), expected = [...keys].sort()
   return actual.length === expected.length && actual.every((key, index) => key === expected[index])
+}
+function allowedRowKeys(value: Record<string, unknown>, keys: readonly string[], allowFee = false) {
+  const hasUnits = UNIT_KEYS.some(key => Object.hasOwn(value, key))
+  const hasFee = allowFee && FEE_KEYS.some(key => Object.hasOwn(value, key))
+  return exactKeys(value, [
+    ...keys, ...(hasUnits ? UNIT_KEYS : []), ...(hasFee ? FEE_KEYS : []),
+  ]) && (!hasFee || ((value.fee_fen === 0 && value.fee_policy === "SA02_PRINCIPAL_ZERO_V1")
+    || (value.fee_fen === null && value.fee_policy === null)))
 }
 function integer(value: unknown, positive = false): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && (positive ? value > 0 : value >= 0)
@@ -141,15 +157,16 @@ export function closureReturnStatusPresentation(value: ClosureReturnStatus) {
   const presentation = {
     READY_TO_PREPARE: { label: "可准备冻结", tone: "primary", readOnly: "" },
     REVIEW_REQUIRED: { label: "待人工复核", tone: "warning", readOnly: "" },
-    FROZEN: { label: "已冻结待实付", tone: "warning", readOnly: "" },
+    FROZEN: { label: "已冻结待结清", tone: "warning", readOnly: "" },
     PAID: { label: "已登记实付", tone: "success", readOnly: "只读，不可解除" },
+    TAIL_SETTLED: { label: "尾额已归店", tone: "success", readOnly: "已结清" },
     RELEASED: { label: "历史已解除", tone: "muted", readOnly: "历史已解除，只读" },
   } as const
   return presentation[value]
 }
 
 export function parseClosureReturnRow(value: unknown): ClosureReturnRow {
-  if (!record(value) || !exactKeys(value, CLOSURE_RETURN_ROW_KEYS) ||
+  if (!record(value) || !allowedRowKeys(value, CLOSURE_RETURN_ROW_KEYS) ||
       !(value.case_id === null || caseId(value.case_id)) || !integer(value.account_id, true) ||
       !integer(value.business_cycle, true) || typeof value.account_label !== "string" ||
       !value.account_label.trim() || value.account_label.length > 200 || !status(value.status) ||
@@ -160,7 +177,15 @@ export function parseClosureReturnRow(value: unknown): ClosureReturnRow {
       !integer(value.version) || !Array.isArray(value.blocking_reasons) ||
       !value.blocking_reasons.every(reason => typeof reason === "string" && !!reason.trim() && reason.length <= 500) ||
       !dateTime(value.updated_at) ||
-      ((value.status === "FROZEN" || value.status === "PAID" || value.status === "RELEASED") && value.case_id === null)) {
+      (Object.hasOwn(value, "coin_units_per_coin") && (value.coin_units_per_coin !== HUNDREDTH_COIN_UNIT
+        || !nullableInteger(value.tail_hundredths) || (value.tail_hundredths ?? 0) >= 10)) ||
+      (value.status === "TAIL_SETTLED" && (value.coin_units_per_coin !== HUNDREDTH_COIN_UNIT
+        || !integer(value.tail_hundredths, true) || value.principal_units !== value.tail_hundredths
+        || value.refund_fen !== 0 || value.paid_fen !== 0)) ||
+      (value.status === "PAID" && value.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+        && (!integer(value.paid_fen, true) || !integer(value.tail_hundredths)
+          || value.refund_fen !== value.paid_fen || value.principal_units !== value.paid_fen * 10 + value.tail_hundredths)) ||
+      (["FROZEN", "PAID", "TAIL_SETTLED", "RELEASED"].includes(value.status) && value.case_id === null)) {
     invalid("余额返还账户行、账号周期或金额字段待核")
   }
   return {
@@ -169,6 +194,8 @@ export function parseClosureReturnRow(value: unknown): ClosureReturnRow {
     principal_units: value.principal_units, gift_units: value.gift_units,
     compensation_units: value.compensation_units, points_hundredths: value.points_hundredths,
     frozen_units: value.frozen_units, refund_fen: value.refund_fen, paid_fen: value.paid_fen,
+    ...(value.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+      ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT, tail_hundredths: value.tail_hundredths as NullableUnits } : {}),
     version: value.version, blocking_reasons: [...value.blocking_reasons], updated_at: value.updated_at,
   }
 }
@@ -211,11 +238,11 @@ function parseEvent(value: unknown): ClosureReturnEvent {
 
 /** Detail uses the same flattened account row as the write receipts, plus events and channel_status. */
 export function parseClosureReturnDetail(value: unknown, expected?: { caseId: string; accountId: number; businessCycle: number }): ClosureReturnDetail {
-  if (!record(value) || !exactKeys(value, [...CLOSURE_RETURN_ROW_KEYS, "events", "channel_status"]) ||
+  if (!record(value) || !allowedRowKeys(value, [...CLOSURE_RETURN_ROW_KEYS, "events", "channel_status"], true) ||
       !Array.isArray(value.events) || value.channel_status !== "NOT_REQUESTED") {
     invalid("余额返还详情、事件或渠道状态待核")
   }
-  const row = parseClosureReturnRow(Object.fromEntries(CLOSURE_RETURN_ROW_KEYS.map(key => [key, value[key]])))
+  const row = rowFromReceipt(value)
   if (row.case_id === null || (expected && (row.case_id !== expected.caseId ||
       row.account_id !== expected.accountId || row.business_cycle !== expected.businessCycle))) {
     invalid("余额返还详情与原门店账号周期或 case 不一致")
@@ -242,9 +269,12 @@ function baseIntent(context: ClosureReturnContext, target: ReturnTarget, id: str
   }
 }
 function purePrincipalReady(row: PrepareTarget) {
+  const perFen = row.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? 10 : 1
   return row.status === "READY_TO_PREPARE" && row.blocking_reasons.length === 0 &&
     integer(row.wallet_units, true) && row.wallet_units === row.principal_units &&
-    row.refund_fen === row.principal_units && row.gift_units === 0 && row.compensation_units === 0 &&
+    row.refund_fen === Math.floor(row.wallet_units / perFen)
+    && (row.coin_units_per_coin !== HUNDREDTH_COIN_UNIT || row.tail_hundredths === row.wallet_units % perFen)
+    && row.gift_units === 0 && row.compensation_units === 0 &&
     row.frozen_units === 0 && row.paid_fen === 0
 }
 
@@ -254,6 +284,7 @@ export function createClosureReturnPrepareIntent(context: ClosureReturnContext, 
     ...baseIntent(context, { ...row, case_id: null }, id), operation: "prepare", payload: {
       account_id: row.account_id, business_cycle: row.business_cycle,
       expected_wallet_units: row.wallet_units!, expected_principal_units: row.principal_units!, client_request_id: id,
+      ...(row.coin_units_per_coin ? { coin_units_per_coin: row.coin_units_per_coin } : {}),
     },
   }
 }
@@ -287,6 +318,13 @@ export function createClosureReturnReleaseIntent(context: ClosureReturnContext, 
   }
 }
 
+export function createClosureReturnTailIntent(context: ClosureReturnContext, row: ReturnTarget, id: string): ClosureReturnIntent {
+  if (row.status !== "FROZEN" || row.case_id === null || row.refund_fen !== 0
+      || row.coin_units_per_coin !== HUNDREDTH_COIN_UNIT || !integer(row.tail_hundredths, true)
+      || row.tail_hundredths >= 10) invalid("仅无需线下实付的原冻结尾额可结清归店")
+  return { ...baseIntent(context, row, id), operation: "settle-tail", payload: { client_request_id: id } }
+}
+
 export function parseClosureReturnIntent(raw: string | null, context: ClosureReturnContext): ClosureReturnIntent | null {
   if (raw === null) return null
   try {
@@ -297,11 +335,15 @@ export function parseClosureReturnIntent(raw: string | null, context: ClosureRet
         value.scopeSignature !== context.scopeSignature || !record(value.payload) ||
         typeof value.client_request_id !== "string" || !integer(value.accountId, true) ||
         !integer(value.businessCycle, true) || !(value.caseId === null || caseId(value.caseId))) invalid("invalid")
+    const precise = value.payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+    const originalPrincipal = value.payload.expected_principal_units as number
     const target: ReturnTarget = {
       case_id: value.caseId, account_id: value.accountId, business_cycle: value.businessCycle,
       status: value.operation === "prepare" ? "READY_TO_PREPARE" : "FROZEN",
-      refund_fen: value.operation === "prepare" ? value.payload.expected_principal_units as number
-        : value.operation === "record-payment" ? value.payload.amount_fen as number : 1,
+      refund_fen: value.operation === "prepare" ? Math.floor(originalPrincipal / (precise ? 10 : 1))
+        : value.operation === "record-payment" ? value.payload.amount_fen as number
+          : value.operation === "settle-tail" ? 0 : 1,
+      ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT, tail_hundredths: originalPrincipal % 10 } : {}),
     }
     let parsed: ClosureReturnIntent
     if (value.operation === "prepare") {
@@ -319,6 +361,10 @@ export function parseClosureReturnIntent(raw: string | null, context: ClosureRet
       }, value.client_request_id)
     } else if (value.operation === "release") {
       parsed = createClosureReturnReleaseIntent(context, target, value.payload.reason as string, value.client_request_id)
+    } else if (value.operation === "settle-tail") {
+      parsed = createClosureReturnTailIntent(context, {
+        ...target, coin_units_per_coin: HUNDREDTH_COIN_UNIT, tail_hundredths: 1,
+      }, value.client_request_id)
     } else invalid("invalid")
     if (JSON.stringify(parsed.payload) !== JSON.stringify(value.payload) || parsed.caseId !== value.caseId ||
         parsed.accountId !== value.accountId || parsed.businessCycle !== value.businessCycle) invalid("invalid")
@@ -327,10 +373,11 @@ export function parseClosureReturnIntent(raw: string | null, context: ClosureRet
 }
 
 function rowFromReceipt(value: Record<string, unknown>) {
-  return parseClosureReturnRow(Object.fromEntries(CLOSURE_RETURN_ROW_KEYS.map(key => [key, value[key]])))
+  const keys = [...CLOSURE_RETURN_ROW_KEYS, ...UNIT_KEYS.filter(key => Object.hasOwn(value, key))]
+  return parseClosureReturnRow(Object.fromEntries(keys.map(key => [key, value[key]])))
 }
-function writeReceipt(value: unknown, keys: readonly string[]): Record<string, unknown> {
-  if (!record(value) || !exactKeys(value, keys) || typeof value.replayed !== "boolean" ||
+function writeReceipt(value: unknown, keys: readonly string[], allowFee = false): Record<string, unknown> {
+  if (!record(value) || !allowedRowKeys(value, keys, allowFee) || typeof value.replayed !== "boolean" ||
       !integer(value.wallet_balance) || !integer(value.wallet_frozen_units)) invalid("余额返还写入回执或钱包结果待核")
   return value
 }
@@ -348,18 +395,21 @@ export function parseClosureReturnPrepareResult(value: unknown, intent: Extract<
     wallet_balance: receipt.wallet_balance as number, wallet_frozen_units: receipt.wallet_frozen_units as number,
   }
   if (result.row.status !== "FROZEN" || result.row.case_id === null ||
-      result.row.principal_units !== intent.payload.expected_principal_units) invalid("准备冻结回执未形成匹配的全额本金冻结单")
+      result.row.principal_units !== intent.payload.expected_principal_units ||
+      result.row.coin_units_per_coin !== intent.payload.coin_units_per_coin) invalid("准备冻结回执未形成匹配的全额本金冻结单")
   return verifyReceiptIdentity(result, intent)
 }
-export function parseClosureReturnPaymentResult(value: unknown, intent: Extract<ClosureReturnIntent, { operation: "record-payment" }>) {
-  const receipt = writeReceipt(value, [...CLOSURE_RETURN_ROW_KEYS, "replayed", "wallet_balance", "wallet_frozen_units", "channel_status"])
+export function parseClosureReturnPaymentResult(value: unknown, intent: Extract<ClosureReturnIntent, { operation: "record-payment" | "settle-tail" }>) {
+  const receipt = writeReceipt(value, [...CLOSURE_RETURN_ROW_KEYS, "replayed", "wallet_balance", "wallet_frozen_units", "channel_status"], true)
   if (receipt.channel_status !== "NOT_REQUESTED") invalid("实付登记不得表示银行或支付渠道成功")
   const result: ClosureReturnWriteResult = {
     row: rowFromReceipt(receipt), replayed: receipt.replayed as boolean,
     wallet_balance: receipt.wallet_balance as number, wallet_frozen_units: receipt.wallet_frozen_units as number,
     channel_status: "NOT_REQUESTED",
   }
-  if (result.row.status !== "PAID" || result.row.paid_fen !== intent.payload.amount_fen) invalid("实付回执金额或状态与原请求不一致")
+  if (intent.operation === "settle-tail"
+    ? result.row.status !== "TAIL_SETTLED" || receipt.fee_fen !== 0
+    : result.row.status !== "PAID" || result.row.paid_fen !== intent.payload.amount_fen) invalid("结清回执金额或状态与原请求不一致")
   return verifyReceiptIdentity(result, intent)
 }
 export function parseClosureReturnReleaseResult(value: unknown, intent: Extract<ClosureReturnIntent, { operation: "release" }>) {
@@ -373,10 +423,12 @@ export function parseClosureReturnReleaseResult(value: unknown, intent: Extract<
   return verifyReceiptIdentity(result, intent)
 }
 
-export function closureReturnAllowedActions(row: ClosureReturnRow, canManage: boolean, blocked = false): Array<"prepare" | "record-payment" | "release"> {
+export function closureReturnAllowedActions(row: ClosureReturnRow, canManage: boolean, blocked = false): Array<ClosureReturnIntent["operation"]> {
   if (!canManage || blocked) return []
   if (purePrincipalReady(row)) return ["prepare"]
   if (row.status === "FROZEN" && row.case_id !== null && integer(row.refund_fen, true)) return ["record-payment", "release"]
+  if (row.status === "FROZEN" && row.case_id !== null && row.refund_fen === 0
+      && row.coin_units_per_coin === HUNDREDTH_COIN_UNIT && integer(row.tail_hundredths, true)) return ["settle-tail", "release"]
   return []
 }
 
@@ -386,7 +438,7 @@ export type ClosureReturnRecovery = {
 }
 function compareEvent(intent: ClosureReturnIntent, event: ClosureReturnEvent): "MATCH" | "CONFLICT" | "UNKNOWN" {
   const expectedKind = intent.operation === "prepare" ? "PREPARED"
-    : intent.operation === "record-payment" ? "PAYMENT_RECORDED" : "RELEASED"
+    : intent.operation === "record-payment" ? "PAYMENT_RECORDED" : intent.operation === "settle-tail" ? "TAIL_SETTLED" : "RELEASED"
   if (event.kind !== expectedKind) return "CONFLICT"
   if (!record(event.detail)) return "UNKNOWN"
   if (event.platform_actor_id !== intent.actorId) return "CONFLICT"
@@ -397,7 +449,8 @@ function compareEvent(intent: ClosureReturnIntent, event: ClosureReturnEvent): "
     return source.account_id === intent.payload.account_id &&
       source.business_cycle === intent.payload.business_cycle &&
       source.principal_units === intent.payload.expected_principal_units &&
-      source.refund_fen === intent.payload.expected_principal_units &&
+      source.coin_units_per_coin === intent.payload.coin_units_per_coin &&
+      source.refund_fen === Math.floor(intent.payload.expected_principal_units / (intent.payload.coin_units_per_coin ? 10 : 1)) &&
       source.wallet_before === intent.payload.expected_wallet_units ? "MATCH" : "CONFLICT"
   }
   if (intent.operation === "record-payment") {
@@ -411,6 +464,11 @@ function compareEvent(intent: ClosureReturnIntent, event: ClosureReturnEvent): "
       source.proof_sha256 === intent.payload.proof_sha256 &&
       Date.parse(source.occurred_at) === Date.parse(intent.payload.occurred_at) ? "MATCH" : "CONFLICT"
   }
+  if (intent.operation === "settle-tail") {
+    if (!["amount_fen", "tail_hundredths", "tail_transaction_id"].every(key => Object.hasOwn(source, key))) return "UNKNOWN"
+    return source.amount_fen === 0 && integer(source.tail_hundredths, true) && source.tail_hundredths < 10
+      && integer(source.tail_transaction_id, true) ? "MATCH" : "CONFLICT"
+  }
   if (!Object.hasOwn(source, "reason")) return "UNKNOWN"
   return source.reason === intent.payload.reason ? "MATCH" : "CONFLICT"
 }
@@ -418,6 +476,9 @@ function unchangedByAnotherRequest(intent: ClosureReturnIntent, row: ClosureRetu
   if (intent.operation === "prepare" && row.status === "FROZEN") return { status: "ALREADY_EXISTS", message: "该账号周期已由其他请求冻结，本次不重复建立返还单。" }
   if (intent.operation === "record-payment" && row.status === "PAID") return { status: "ALREADY_EXISTS", message: "该 case 已登记其他实付请求，本次不重复登记。" }
   if (intent.operation === "record-payment" && row.status === "RELEASED") return { status: "CONFLICT", message: "该历史 case 已解除，禁止再登记实付。" }
+  if (intent.operation === "settle-tail" && row.status === "TAIL_SETTLED") return { status: "ALREADY_EXISTS", message: "尾额已经归店。" }
+  if (intent.operation === "settle-tail" && row.status !== "FROZEN") return { status: "CONFLICT", message: "原冻结单状态已变化。" }
+  if (intent.operation !== "settle-tail" && row.status === "TAIL_SETTLED") return { status: "CONFLICT", message: "尾额已归店，原冻结已结清。" }
   if (intent.operation === "release" && row.status === "PAID") return { status: "CONFLICT", message: "该 case 已实付，禁止解除。" }
   if (intent.operation === "release" && row.status !== "FROZEN") return { status: "ALREADY_EXISTS", message: "该冻结单已解除或状态已变化，本次不重复解除。" }
   return null
@@ -521,8 +582,8 @@ export function closureReturnsViewMode(state: {
   if (state.hasSnapshot && state.rowCount === 0) return "empty" as const
   return "ready" as const
 }
-export function closureReturnUnits(value: number | null) {
-  return value === null ? "待核" : new Intl.NumberFormat("zh-CN").format(value)
+export function closureReturnUnits(value: number | null, units: CoinUnitsPerCoin = COIN_UNIT) {
+  return value === null ? "待核" : formatXaCoin(value, units)
 }
 export function closureReturnPoints(value: number | null) {
   return value === null ? "待核" : `${new Intl.NumberFormat("zh-CN").format(value)}（百分位）`

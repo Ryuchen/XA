@@ -28,6 +28,7 @@ export type ClosureReadiness = {
     accountCount: number
     completedCount: number
     zeroBalanceCount: number
+    coinUnitsPerCoin?: 100
     totals: ClosureReadinessTotals | null
     blockers: ClosureReadinessBlocker[]
     factsSha256: string
@@ -140,7 +141,10 @@ function parseTotals(value: unknown): ClosureReadinessTotals {
   }
 }
 function parseFunds(value: unknown): ClosureReadiness["funds"] {
-  if (!record(value) || !exactKeys(value, FUNDS_KEYS) || typeof value.complete !== "boolean" ||
+  if (!record(value) ||
+      !exactKeys(value, Object.hasOwn(value, "coin_units_per_coin") ? [...FUNDS_KEYS, "coin_units_per_coin"] : FUNDS_KEYS) ||
+      (Object.hasOwn(value, "coin_units_per_coin") && value.coin_units_per_coin !== 100) ||
+      typeof value.complete !== "boolean" ||
       !domainStatus(value.status) || !nonNegativeInteger(value.account_count) ||
       !nonNegativeInteger(value.completed_count) || !nonNegativeInteger(value.zero_balance_count) ||
       value.completed_count > value.account_count || value.zero_balance_count > value.account_count ||
@@ -154,6 +158,7 @@ function parseFunds(value: unknown): ClosureReadiness["funds"] {
     accountCount: value.account_count,
     completedCount: value.completed_count,
     zeroBalanceCount: value.zero_balance_count,
+    ...(value.coin_units_per_coin === 100 ? { coinUnitsPerCoin: 100 as const } : {}),
     totals: value.totals === null ? null : parseTotals(value.totals),
     blockers,
     factsSha256: value.facts_sha256,

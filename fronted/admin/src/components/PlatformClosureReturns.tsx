@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
-import { formatRmb, parseRmbFen, randomUuid } from "@xa/shared"
+import { formatRmbFen, parseRmbFen, randomUuid } from "@xa/shared"
 import { Feedback, MutationDialog, ReadOnlyNotice, Status } from "@/components/business"
 import { ReadErrorNotice } from "@/components/page-data-state"
 import { Button } from "@/components/ui/button"
@@ -21,6 +21,7 @@ import {
   createClosureReturnPaymentIntent,
   createClosureReturnPrepareIntent,
   createClosureReturnReleaseIntent,
+  createClosureReturnTailIntent,
   parseClosureReturnDetail,
   parseClosureReturnList,
   parseClosureReturnPaymentResult,
@@ -43,10 +44,11 @@ const PAGE_SIZE = 20
 const operationLabels: Record<ClosureReturnIntent["operation"], string> = {
   prepare: "准备全额本金冻结",
   "record-payment": "登记全额线下实付",
+  "settle-tail": "结清尾额归店",
   release: "解除未实付冻结",
 }
 type StoreTarget = Pick<PlatformStore, "id" | "slug" | "name"> & { status: string }
-type Editor = { kind: "prepare"; row: ClosureReturnRow } | { kind: "record-payment"; row: ClosureReturnRow } | { kind: "release"; row: ClosureReturnRow }
+type Editor = { kind: ClosureReturnIntent["operation"]; row: ClosureReturnRow }
 
 function returnPath(storeId: number, suffix = "") {
   return `store-management/${storeId}/closure/returns${suffix}` as const
@@ -61,8 +63,8 @@ async function sendWrite(intent: ClosureReturnIntent): Promise<ClosureReturnWrit
       method: "POST", data: intent.payload,
     }), intent)
   }
-  if (intent.operation === "record-payment") {
-    return parseClosureReturnPaymentResult(await platformRequest<unknown>(returnPath(intent.storeId, `/${encodeURIComponent(intent.caseId!)}/record-payment`), {
+  if (intent.operation === "record-payment" || intent.operation === "settle-tail") {
+    return parseClosureReturnPaymentResult(await platformRequest<unknown>(returnPath(intent.storeId, `/${encodeURIComponent(intent.caseId!)}/${intent.operation}`), {
       method: "POST", data: intent.payload,
     }), intent)
   }
@@ -71,7 +73,7 @@ async function sendWrite(intent: ClosureReturnIntent): Promise<ClosureReturnWrit
   }), intent)
 }
 function money(value: number | null) {
-  return value === null ? "待核" : `¥${formatRmb(value)}`
+  return value === null ? "待核" : `¥${formatRmbFen(value)}`
 }
 function editorCatch(cause: unknown, onClose: () => void) {
   if ((cause as { localCode?: string })?.localCode === "STORAGE_UNAVAILABLE") return
@@ -200,7 +202,8 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
       if (!live(sequence, intent)) return
       setEditor(null)
       if (intent.operation === "prepare") toast.success(`已建立全额本金冻结单 ${result.row.case_id || "待核"}`)
-      else if (intent.operation === "record-payment") toast.success("已登记全额线下实付；channel_status=NOT_REQUESTED，不代表银行或支付渠道成功")
+      else if (intent.operation === "record-payment") toast.success("已登记线下实付")
+      else if (intent.operation === "settle-tail") toast.success("尾额已归店，实付 ¥0.00")
       else toast.success("已按原请求解除未实付冻结；历史事件未被覆盖")
       await load()
     } catch (cause) {
@@ -296,9 +299,9 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
             const actions = closureReturnAllowedActions(row, canManage, writeBlocked)
             const presentation = closureReturnStatusPresentation(row.status)
             return <tr key={`${row.account_id}:${row.business_cycle}`} className="border-b align-top last:border-0"><td className="p-2"><strong>{row.account_label}</strong><p className="mt-1 font-mono text-xs">ID {row.account_id} · 周期 {row.business_cycle}</p><p className="mt-1 break-all font-mono text-xs text-muted-foreground">case {row.case_id || "尚未建立"}</p><div className="mt-2"><Status value={row.status} label={presentation.label} tone={presentation.tone} /></div></td>
-              <td>{closureReturnUnits(row.wallet_units)}</td><td>{closureReturnUnits(row.principal_units)}</td><td>{closureReturnUnits(row.gift_units)}</td><td>{closureReturnUnits(row.compensation_units)}</td><td>{closureReturnPoints(row.points_hundredths)}</td><td>{closureReturnUnits(row.frozen_units)}</td><td>{money(row.refund_fen)}</td><td>{money(row.paid_fen)}</td>
+              <td>{closureReturnUnits(row.wallet_units, row.coin_units_per_coin)}</td><td>{closureReturnUnits(row.principal_units, row.coin_units_per_coin)}</td><td>{closureReturnUnits(row.gift_units, row.coin_units_per_coin)}</td><td>{closureReturnUnits(row.compensation_units, row.coin_units_per_coin)}</td><td>{closureReturnPoints(row.points_hundredths)}</td><td>{closureReturnUnits(row.frozen_units, row.coin_units_per_coin)}</td><td>{money(row.refund_fen)}</td><td>{money(row.paid_fen)}</td>
               <td className="max-w-64"><ul className="space-y-1 text-xs">{row.blocking_reasons.length ? row.blocking_reasons.map(reason => <li key={reason} className="break-words">{reason}</li>) : <li className="text-muted-foreground">无</li>}</ul></td>
-              <td className="p-2 text-right">{presentation.readOnly ? <span className="text-xs text-muted-foreground">{presentation.readOnly}</span> : <div className="flex justify-end gap-1">{actions.includes("prepare") && <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => openEditor("prepare", row)}>准备冻结</Button>}{actions.includes("record-payment") && <Button size="sm" disabled={writeBlocked} onClick={() => openEditor("record-payment", row)}>登记全额实付</Button>}{actions.includes("release") && <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => openEditor("release", row)}>解除冻结</Button>}{!actions.length && row.status !== "REVIEW_REQUIRED" && <span className="text-xs text-muted-foreground">当前不可写</span>}</div>}</td></tr>
+              <td className="p-2 text-right">{presentation.readOnly ? <span className="text-xs text-muted-foreground">{presentation.readOnly}</span> : <div className="flex justify-end gap-1">{actions.includes("prepare") && <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => openEditor("prepare", row)}>准备冻结</Button>}{actions.includes("record-payment") && <Button size="sm" disabled={writeBlocked} onClick={() => openEditor("record-payment", row)}>登记全额实付</Button>}{actions.includes("settle-tail") && <Button size="sm" disabled={writeBlocked} onClick={() => openEditor("settle-tail", row)}>结清尾额</Button>}{actions.includes("release") && <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => openEditor("release", row)}>解除冻结</Button>}{!actions.length && row.status !== "REVIEW_REQUIRED" && <span className="text-xs text-muted-foreground">当前不可写</span>}</div>}</td></tr>
           })}
           {!data.list.length && <tr><td colSpan={11} className="p-8 text-center text-muted-foreground" role="status">本页没有可展示的老板账户；空清单不代表金额为零。</td></tr>}
         </tbody></table></div>
@@ -307,6 +310,7 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
       </>}
     {editor?.kind === "prepare" && <PrepareEditor context={context} row={editor.row} onClose={() => setEditor(null)} onSubmit={runIntent} />}
     {editor?.kind === "record-payment" && <PaymentEditor context={context} row={editor.row} onClose={() => setEditor(null)} onSubmit={runIntent} />}
+    {editor?.kind === "settle-tail" && <TailEditor context={context} row={editor.row} onClose={() => setEditor(null)} onSubmit={runIntent} />}
     {editor?.kind === "release" && <ReleaseEditor context={context} row={editor.row} onClose={() => setEditor(null)} onSubmit={runIntent} />}
   </section>
 }
@@ -322,20 +326,33 @@ function PrepareEditor({ context, row, onClose, onSubmit }: EditorProps) {
   return <MutationDialog title="准备全额本金冻结" description="服务端将在锁内重验闭店状态、账号周期、钱包和全部本金批次；预期值不一致会返回 409。本操作不登记实付。" onClose={onClose} submitText="确认准备全额冻结" confirmDiscard disabled={!reviewed} onSubmit={async () => {
     const intent = createClosureReturnPrepareIntent(context, row, randomUuid())
     try { await onSubmit(intent) } catch (cause) { editorCatch(cause, onClose); throw cause }
-  }}><dl className="grid gap-3 rounded-lg bg-muted/20 p-4 text-sm md:grid-cols-2"><div><dt className="text-muted-foreground">账号 / 业务周期</dt><dd className="font-mono">{row.account_id} / {row.business_cycle}</dd></div><div><dt className="text-muted-foreground">账户</dt><dd>{row.account_label}</dd></div><div><dt className="text-muted-foreground">预期钱包（内部单位）</dt><dd>{closureReturnUnits(row.wallet_units)}</dd></div><div><dt className="text-muted-foreground">预期本金（内部单位）</dt><dd>{closureReturnUnits(row.principal_units)}</dd></div><div><dt className="text-muted-foreground">全额可退（人民币）</dt><dd>{money(row.refund_fen)}</dd></div><div><dt className="text-muted-foreground">赠送 / 赔付 / 已冻结</dt><dd>{closureReturnUnits(row.gift_units)} / {closureReturnUnits(row.compensation_units)} / {closureReturnUnits(row.frozen_units)}</dd></div></dl><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已明确核对 account_id={row.account_id}、business_cycle={row.business_cycle}、预期钱包 {row.wallet_units ?? "待核"} 和本金 {row.principal_units ?? "待核"}；仅建立全额本金冻结</label></MutationDialog>
+  }}><dl className="grid gap-3 rounded-lg bg-muted/20 p-4 text-sm md:grid-cols-2"><div><dt className="text-muted-foreground">账号 / 业务周期</dt><dd className="font-mono">{row.account_id} / {row.business_cycle}</dd></div><div><dt className="text-muted-foreground">账户</dt><dd>{row.account_label}</dd></div><div><dt className="text-muted-foreground">预期钱包</dt><dd>{closureReturnUnits(row.wallet_units, row.coin_units_per_coin)}</dd></div><div><dt className="text-muted-foreground">预期本金</dt><dd>{closureReturnUnits(row.principal_units, row.coin_units_per_coin)}</dd></div><div><dt className="text-muted-foreground">全额可退（人民币）</dt><dd>{money(row.refund_fen)}</dd></div><div><dt className="text-muted-foreground">赠送 / 赔付 / 已冻结</dt><dd>{closureReturnUnits(row.gift_units, row.coin_units_per_coin)} / {closureReturnUnits(row.compensation_units, row.coin_units_per_coin)} / {closureReturnUnits(row.frozen_units, row.coin_units_per_coin)}</dd></div></dl><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已明确核对 account_id={row.account_id}、business_cycle={row.business_cycle}、预期钱包 {closureReturnUnits(row.wallet_units, row.coin_units_per_coin)} 和本金 {closureReturnUnits(row.principal_units, row.coin_units_per_coin)}；仅建立全额本金冻结</label></MutationDialog>
 }
 function PaymentEditor({ context, row, onClose, onSubmit }: EditorProps) {
   const expected = row.refund_fen
-  const [amount, setAmount] = useState(expected === null ? "" : (expected / 100).toFixed(2))
+  const [amount, setAmount] = useState(expected === null ? "" : formatRmbFen(expected))
   const [reference, setReference] = useState("")
   const [digest, setDigest] = useState("")
   const [occurredAt, setOccurredAt] = useState("")
   const [reviewed, setReviewed] = useState(false)
   const amountFen = /^\d+(?:\.\d{1,2})?$/.test(amount) ? parseRmbFen(amount) : -1
-  return <MutationDialog title="登记全额线下实付" description="仅登记已经核实的线下事实；金额必须等于原可退本金。channel_status=NOT_REQUESTED，不代表银行或支付渠道成功，登记后不可解除。" onClose={onClose} submitText="确认登记全额实付" confirmDiscard disabled={!reviewed || expected === null || amountFen !== expected || !reference.trim() || !/^[0-9a-fA-F]{64}$/.test(digest.trim()) || !occurredAt} onSubmit={async () => {
+  return <MutationDialog title="登记全额线下实付" description="仅登记已经核实的线下事实；金额必须等于原应退人民币分数。有尾额时随本次结清记入门店钱包。channel_status=NOT_REQUESTED，不代表银行或支付渠道成功，登记后不可解除。" onClose={onClose} submitText="确认登记全额实付" confirmDiscard disabled={!reviewed || expected === null || amountFen !== expected || !reference.trim() || !/^[0-9a-fA-F]{64}$/.test(digest.trim()) || !occurredAt} onSubmit={async () => {
     const intent = createClosureReturnPaymentIntent(context, row, { amountFen, externalReference: reference, proofSha256: digest, occurredAt: new Date(occurredAt).toISOString() }, randomUuid())
     try { await onSubmit(intent) } catch (cause) { editorCatch(cause, onClose); throw cause }
-  }}><div className="grid gap-4 md:grid-cols-2"><label className="space-y-2 text-sm"><span>实付金额（人民币元，必须全额 {expected === null ? "待核" : (expected / 100).toFixed(2)}）</span><Input value={amount} onChange={event => setAmount(event.target.value)} inputMode="decimal" /></label><label className="space-y-2 text-sm"><span>实际发生时间（浏览器本地时区）</span><Input type="datetime-local" value={occurredAt} onChange={event => setOccurredAt(event.target.value)} /></label><label className="space-y-2 text-sm md:col-span-2"><span>外部编号安全引用（服务端脱敏，不填完整银行账号或 URL）</span><Input value={reference} onChange={event => setReference(event.target.value)} maxLength={128} autoComplete="off" className="font-mono" placeholder="OFFLINE-RETURN-0001" /></label><label className="space-y-2 text-sm md:col-span-2"><span>proof SHA-256（只填摘要，不上传凭证正文）</span><Input value={digest} onChange={event => setDigest(event.target.value)} maxLength={64} className="font-mono" /></label></div><p className="rounded-lg bg-muted/20 p-3 text-xs text-muted-foreground">case {row.case_id} · 账号 {row.account_id} · 周期 {row.business_cycle}。部分金额会在本地校验中拒绝；不会提供银行成功按钮。</p><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已核对全额实付、脱敏外部编号、凭证摘要和实际发生时间；明确 NOT_REQUESTED 不代表银行成功，登记后不得解除</label></MutationDialog>
+  }}><div className="grid gap-4 md:grid-cols-2"><label className="space-y-2 text-sm"><span>实付金额（人民币元，必须全额 {expected === null ? "待核" : formatRmbFen(expected)}）</span><Input value={amount} onChange={event => setAmount(event.target.value)} inputMode="decimal" /></label><label className="space-y-2 text-sm"><span>实际发生时间（浏览器本地时区）</span><Input type="datetime-local" value={occurredAt} onChange={event => setOccurredAt(event.target.value)} /></label><label className="space-y-2 text-sm md:col-span-2"><span>外部编号安全引用（服务端脱敏，不填完整银行账号或 URL）</span><Input value={reference} onChange={event => setReference(event.target.value)} maxLength={128} autoComplete="off" className="font-mono" placeholder="OFFLINE-RETURN-0001" /></label><label className="space-y-2 text-sm md:col-span-2"><span>proof SHA-256（只填摘要，不上传凭证正文）</span><Input value={digest} onChange={event => setDigest(event.target.value)} maxLength={64} className="font-mono" /></label></div><p className="rounded-lg bg-muted/20 p-3 text-xs text-muted-foreground">case {row.case_id} · 账号 {row.account_id} · 周期 {row.business_cycle}。部分金额会在本地校验中拒绝；不会提供银行成功按钮。</p><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已核对全额实付、脱敏外部编号、凭证摘要和实际发生时间；明确 NOT_REQUESTED 不代表银行成功，登记后不得解除</label></MutationDialog>
+}
+function TailEditor({ context, row, onClose, onSubmit }: EditorProps) {
+  const [reviewed, setReviewed] = useState(false)
+  return <MutationDialog title="结清尾额归店" description="原冻结本金不足人民币一分，实际支付 ¥0.00。确认后从原冻结本金结清，并将全部尾额记入本店钱包。"
+    onClose={onClose} submitText="确认尾额归店" disabled={!reviewed} onSubmit={async () => {
+      const intent = createClosureReturnTailIntent(context, row, randomUuid())
+      try { await onSubmit(intent) } catch (cause) { editorCatch(cause, onClose); throw cause }
+    }}>
+    <label className="flex items-start gap-2 text-sm">
+      <input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} />
+      已核对账号 {row.account_id}、周期 {row.business_cycle} 和原冻结单，无需线下付款。
+    </label>
+  </MutationDialog>
 }
 function ReleaseEditor({ context, row, onClose, onSubmit }: EditorProps) {
   const [reason, setReason] = useState("")
@@ -343,5 +360,5 @@ function ReleaseEditor({ context, row, onClose, onSubmit }: EditorProps) {
   return <MutationDialog title="解除未实付冻结" description="仅当前未实付的 FROZEN 冻结单可解除；服务端按原请求精确恢复钱包与冻结凭证，不覆盖历史事件。实付与解除互斥。" onClose={onClose} submitText="确认解除冻结" confirmDiscard disabled={!reviewed || !reason.trim()} onSubmit={async () => {
     const intent = createClosureReturnReleaseIntent(context, row, reason, randomUuid())
     try { await onSubmit(intent) } catch (cause) { editorCatch(cause, onClose); throw cause }
-  }}><p className="rounded-lg bg-muted/20 p-3 text-sm">case {row.case_id} · 账号 {row.account_id} · 周期 {row.business_cycle} · 冻结 {closureReturnUnits(row.frozen_units)} 内部单位</p><label className="space-y-2 text-sm"><span>解除原因（最多 500 字）</span><Textarea value={reason} onChange={event => setReason(event.target.value)} maxLength={500} /></label><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已核实该 case 尚未实付；解除只恢复本次冻结，不修改历史流水，也不代表银行或支付渠道结果</label></MutationDialog>
+  }}><p className="rounded-lg bg-muted/20 p-3 text-sm">case {row.case_id} · 账号 {row.account_id} · 周期 {row.business_cycle} · 冻结 {closureReturnUnits(row.frozen_units, row.coin_units_per_coin)}</p><label className="space-y-2 text-sm"><span>解除原因（最多 500 字）</span><Textarea value={reason} onChange={event => setReason(event.target.value)} maxLength={500} /></label><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已核实该 case 尚未实付；解除只恢复本次冻结，不修改历史流水，也不代表银行或支付渠道结果</label></MutationDialog>
 }
