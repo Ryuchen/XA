@@ -855,57 +855,6 @@ class CustomerAchievementTest(APITestCase):
         self.assertTrue({f'achievement:{amount.pk}', f'achievement:{count.pk}'}.issubset(keys))
 
 
-@override_settings(WECHAT_MOCK_LOGIN=True)
-class AccountLoginMockTest(APITestCase):
-    """陪玩端账号登录（开发期 mock 分支）：免密自动建陪玩号/登录。"""
-
-    URL = '/api/users/account-login/'
-
-    def test_missing_username_rejected(self):
-        res = self.client.post(self.URL, {}, format='json')
-        self.assertEqual(res.data['code'], 400)
-
-    @skipUnless(os.environ.get('XA_WECHAT_MOCK_LOGIN_LEGACY') == '1',
-                '免密 mock 登录开发分支已被真实注册＋双因子登录取代（18-盘点账号登录补充）；断言保留')
-    def test_first_login_creates_provider(self):
-        res = self.client.post(
-            self.URL, {'username': 'escort1'}, format='json'
-        )
-        self.assertEqual(res.data['code'], 0)
-        self.assertTrue(res.data['data']['token'])
-        info = res.data['data']['userInfo']
-        self.assertEqual(info['role'], 'provider')
-        self.assertEqual(info['backendRole'], 'PROVIDER')
-        user = User.objects.get(username='escort1')
-        self.assertEqual(user.role, User.Role.PROVIDER)
-        self.assertEqual(user.escort_profile.display_name, 'escort1')
-        self.assertEqual(user.escort_profile.status, EscortProfile.Status.OFFLINE)
-
-    @skipUnless(os.environ.get('XA_WECHAT_MOCK_LOGIN_LEGACY') == '1',
-                '免密 mock 登录开发分支已被真实注册＋双因子登录取代（18-盘点账号登录补充）；断言保留')
-    def test_same_username_reuses_user(self):
-        first = self.client.post(
-            self.URL, {'username': 'escort2'}, format='json'
-        )
-        second = self.client.post(
-            self.URL, {'username': 'escort2'}, format='json'
-        )
-        self.assertEqual(first.data['data']['userInfo']['id'],
-                         second.data['data']['userInfo']['id'])
-        self.assertEqual(User.objects.filter(username='escort2').count(), 1)
-
-    @skipUnless(os.environ.get('XA_WECHAT_MOCK_LOGIN_LEGACY') == '1',
-                '免密 mock 登录开发分支已被真实注册＋双因子登录取代（18-盘点账号登录补充）；断言保留')
-    def test_non_provider_account_rejected(self):
-        # 老板账号不能从陪玩端登录，且角色不被改写。
-        make_user(role=User.Role.CUSTOMER, username='bossX')
-        res = self.client.post(
-            self.URL, {'username': 'bossX', 'password': 'pass1234'}, format='json'
-        )
-        self.assertEqual(res.data['code'], 403)
-        self.assertEqual(User.objects.get(username='bossX').role, User.Role.CUSTOMER)
-
-
 @override_settings(WECHAT_MOCK_LOGIN=False)
 class AccountLoginRealTest(APITestCase):
     """陪玩端账号登录（生产分支）：真实密码＋短信验证双因子。"""
@@ -939,6 +888,18 @@ class AccountLoginRealTest(APITestCase):
             self.URL, {'username': 'realescort'}, format='json'
         )
         self.assertEqual(res.data['code'], 400)
+
+    def test_missing_username_rejected(self):
+        self.assertEqual(self.client.post(self.URL, {}, format='json').data['code'], 400)
+
+    @override_settings(WECHAT_MOCK_LOGIN=True)
+    def test_mock_wechat_setting_does_not_enable_passwordless_provider_signup(self):
+        from club_accounts.models import ClubAccount
+        before = ClubAccount.objects.count()
+        result = self.client.post(self.URL, {'username': 'no-password-provider'}, format='json')
+        self.assertEqual(result.data['code'], 400)
+        self.assertEqual(ClubAccount.objects.count(), before)
+        self.assertFalse(User.objects.filter(username='no-password-provider').exists())
 
     def test_wrong_password_rejected(self):
         make_user(role=User.Role.PROVIDER, username='realescort2', password='secret123')

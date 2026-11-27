@@ -37,7 +37,7 @@ class MessagePaginationWorkflowTest(APITestCase):
         first = self.reader.get('/api/messages/', {'page_size': 50}).data['data']
         self.assertEqual((len(first['messages']), first['total'], first['unread'], first['has_more']), (50, 55, 55, True))
         sent = self.client.post('/api/admin/messages/push/', {
-            'audience': 'CUSTOM', 'recipient_account_ids': [self.account.pk],
+            'recipient_account_ids': [self.account.pk],
             'title': '新订单提醒', 'preview': '新的待处理订单',
         }, format='json')
         self.assertEqual(sent.data['code'], 0, sent.data)

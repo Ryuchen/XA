@@ -1,8 +1,5 @@
 """B1 资金加固的核心断言：幂等键、税额舍入、通行证配置下沉。"""
 
-import os
-from unittest import skipUnless
-
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.test import SimpleTestCase, TestCase
@@ -15,6 +12,7 @@ from wallet.models import (
     DEFAULT_PASS_DELAY_SECONDS,
     IdempotencyKey,
     SystemConfig,
+    Transaction,
     Wallet,
     WithdrawRequest,
     compute_withdraw_tax,
@@ -158,56 +156,6 @@ class ClaimFundWriteTest(TestCase):
         self.assertFalse(allowed)
         self.assertTrue(reason)
 
-    @skipUnless(os.environ.get('XA_FUND_DERIVED_KEY_LEGACY') == '1',
-                '派生键＋窗口去重已被强制显式 client_request_id＋永久唯一约束取代（18-盘点写操作幂等收敛）；最终联调启用')
-    def test_derived_key_blocks_double_submit_within_window(self):
-        """旧客户端未带键时，同参数连点仍应被拦下。"""
-        with transaction.atomic():
-            allowed, _ = claim_fund_write(
-                account=self.account, request_id=None,
-                scope='withdraw', fingerprint='100|WECHAT|acct',
-            )
-            self.assertTrue(allowed)
-        with transaction.atomic():
-            allowed, reason = claim_fund_write(
-                account=self.account, request_id='',
-                scope='withdraw', fingerprint='100|WECHAT|acct',
-            )
-        self.assertFalse(allowed)
-        self.assertTrue(reason)
-
-    @skipUnless(os.environ.get('XA_FUND_DERIVED_KEY_LEGACY') == '1',
-                '派生键＋窗口去重已被强制显式 client_request_id＋永久唯一约束取代（18-盘点写操作幂等收敛）；最终联调启用')
-    def test_derived_key_allows_different_parameters(self):
-        with transaction.atomic():
-            first, _ = claim_fund_write(
-                account=self.account, request_id=None,
-                scope='withdraw', fingerprint='100',
-            )
-        with transaction.atomic():
-            second, _ = claim_fund_write(
-                account=self.account, request_id=None,
-                scope='withdraw', fingerprint='200',
-            )
-        self.assertTrue(first)
-        self.assertTrue(second)
-
-    @skipUnless(os.environ.get('XA_FUND_DERIVED_KEY_LEGACY') == '1',
-                '派生键＋窗口去重已被强制显式 client_request_id＋永久唯一约束取代（18-盘点写操作幂等收敛）；最终联调启用')
-    def test_zero_window_allows_retry(self):
-        """窗口过期后视为一次全新操作。"""
-        with transaction.atomic():
-            claim_fund_write(
-                account=self.account, request_id=None,
-                scope='deposit', fingerprint='500', window_seconds=0,
-            )
-        with transaction.atomic():
-            allowed, _ = claim_fund_write(
-                account=self.account, request_id=None,
-                scope='deposit', fingerprint='500', window_seconds=0,
-            )
-        self.assertTrue(allowed)
-
     def test_client_cannot_forge_derived_key(self):
         with transaction.atomic():
             allowed, reason = claim_fund_write(
@@ -224,15 +172,14 @@ class ClaimFundWriteTest(TestCase):
         self.assertFalse(allowed)
         self.assertTrue(reason)
 
-    def test_strict_mode_requires_client_key(self):
-        with self.settings(REQUIRE_CLIENT_REQUEST_ID=True):
-            with transaction.atomic():
-                allowed, reason = claim_fund_write(
-                    account=self.account, request_id=None,
-                    scope='withdraw', fingerprint='1',
-                )
-        self.assertFalse(allowed)
-        self.assertIn('client_request_id', reason)
+    def test_missing_or_blank_key_cannot_claim_a_funds_write(self):
+        for key in (None, '', '  '):
+            with self.subTest(key=key), transaction.atomic():
+                allowed, reason = claim_fund_write(account=self.account, request_id=key,
+                    scope='withdraw', fingerprint='1')
+                self.assertFalse(allowed)
+                self.assertIn('client_request_id', reason)
+        self.assertFalse(IdempotencyKey.objects.filter(account=self.account).exists())
 
 
 class WithdrawIdempotencyApiTest(APITestCase):
@@ -291,17 +238,15 @@ class WithdrawIdempotencyApiTest(APITestCase):
         retried = self._post(amount=20000, client_request_id='cid-retry')
         self.assertEqual(retried.data['code'], 0)
 
-    @skipUnless(os.environ.get('XA_FUND_DERIVED_KEY_LEGACY') == '1',
-                '未带 client_request_id 的旧客户端派生去重已被强制显式键取代（18-盘点写操作幂等收敛）；最终联调启用')
-    def test_legacy_client_without_key_is_still_deduped(self):
-        """未带 client_request_id 的旧客户端，连点仍应只成功一次。"""
-        first = self._post()
-        second = self._post()
-        self.assertEqual(first.data['code'], 0)
-        self.assertEqual(second.data['code'], 409)
-        self.assertEqual(
-            WithdrawRequest.objects.filter(user=self.provider).count(), 1,
-        )
+    def test_missing_request_id_rejects_both_attempts_without_freezing(self):
+        for _ in range(2):
+            response = self._post()
+            self.assertEqual((response.status_code, response.data['code']), (200, 409), response.data)
+            self.assertEqual(response.data['msg'], '缺少 client_request_id')
+        wallet = Wallet.objects.get(user=self.provider)
+        self.assertEqual((wallet.balance, wallet.frozen_amount), (50000, 0))
+        self.assertFalse(WithdrawRequest.objects.filter(user=self.provider).exists())
+        self.assertFalse(Transaction.objects.filter(wallet=wallet, tx_type='WITHDRAW').exists())
 
 
 class DepositIdempotencyApiTest(APITestCase):

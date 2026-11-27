@@ -158,7 +158,7 @@ async function messageList(input) {
   const held = intercept(url => url.pathname === `/api/messages/${input.oldest}/`, { hold: true });
   const pending = client.get(`/messages/${input.oldest}/`); await held.received;
   login(input.secondToken); held.release(); await assert.rejects(pending, error => error.code === 'SESSION_CHANGED');
-  assert.ok(rows(await client.get('/messages/')).every(row => row.title === '另一账号消息'));
+  assert.deepEqual(rows(await client.get('/messages/')).map(row => row.title), ['另一账号消息']);
   login(input.firstToken);
   let visible = true, snapshot = [], reads = 0;
   const refresh = ui.createRefreshCoordinator({ delay: 0, isVisible: () => visible,
@@ -168,7 +168,7 @@ async function messageList(input) {
       snapshot = pages; reads++;
     } });
   const push = title => raw(input.staffToken, '/admin/messages/push/', 'POST', { title,
-    audience: 'CUSTOM', recipient_account_ids: [input.firstAccount] });
+    recipient_account_ids: [input.firstAccount] });
   const has = title => snapshot.some(row => row.title === title);
   await push('React实时消息'); refresh.event('site_message_update'); await until(() => has('React实时消息'));
   const liveRefresh = has('React实时消息') && snapshot.some(row => row.id === input.oldest);

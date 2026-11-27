@@ -98,6 +98,7 @@ class AuditionLifecycleMySQLTest(TransactionTestCase):
 
         path = f'/api/orders/orders/{order.pk}/'
         first = self.upload(self.provider, '甲试音')
+        recordings = {provider.pk: first['id']}
         payload = {'recording_id': first['id']}
         if count == 2:
             partner = make_provider(deposit_paid=40000, wechat_avatar_legacy_exempt=True)
@@ -111,14 +112,16 @@ class AuditionLifecycleMySQLTest(TransactionTestCase):
             self.login(self.boss)
             self.assertNotEqual(self.client.post(selection, {}, format='json').data['code'], 0)
             second = self.upload(partner, '乙试音')
+            recordings[partner_account.pk] = second['id']
             action = f'{path}applications/{application.pk}/action/'
             self.ok(self.client.post(action, {'action': 'CONFIRM_TEAM', 'recording_id': second['id']}, format='json'))
 
         self.login(self.boss)
         candidate = self.ok(self.client.get(path))['applications'][0]
         self.assertTrue(candidate['ready'])
-        self.assertEqual(set(application.voices.values_list('owner_id', flat=True)), set(providers))
+        self.assertEqual(dict(application.voices.values_list('owner_id', 'recording_id')), recordings)
         self.assertEqual(len(candidate['members']), count)
+        self.assertEqual({member['id']: member['recording']['id'] for member in candidate['members']}, recordings)
         for member in candidate['members']:
             url = urlsplit(member['recording']['audio_url'])
             response = self.client.get(f'{url.path}?{url.query}', HTTP_RANGE='bytes=0-43')

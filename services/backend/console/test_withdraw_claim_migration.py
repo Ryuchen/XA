@@ -1,4 +1,4 @@
-"""Historical pending withdrawals survive claim migration and remain actionable."""
+"""Historical pending withdrawals stay frozen until their payment is verified."""
 from unittest import skipIf
 
 from django.conf import settings
@@ -16,7 +16,7 @@ from orders.tests.migration_isolation import IsolatedMigrationDatabaseMixin
 @skipIf(bool(settings.MIGRATION_MODULES), 'Requires real migrations')
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class WithdrawClaimMigrationTest(IsolatedMigrationDatabaseMixin, TransactionTestCase):
-    def test_old_pending_is_preserved_unclaimed_then_claimed_and_reviewed(self):
+    def test_old_pending_is_preserved_and_requires_payment_verification(self):
         old = [('wallet', '0031_incomehold_recovered_amount_and_more')]
         executor = MigrationExecutor(connection)
         executor.migrate(old)
@@ -47,6 +47,7 @@ class WithdrawClaimMigrationTest(IsolatedMigrationDatabaseMixin, TransactionTest
                          ('PENDING', 20000, 20000, 'isolated-old-account', '历史待审保留', tx.pk))
         self.assertIsNone(current.claimed_by_account_id)
         self.assertIsNone(current.claimed_at)
+        self.assertEqual(current.workflow_version, 1)
         self.assertEqual((Wallet.objects.get(pk=wallet.pk).balance, Wallet.objects.get(pk=wallet.pk).frozen_amount),
                          (40000, 20000))
 
@@ -58,12 +59,14 @@ class WithdrawClaimMigrationTest(IsolatedMigrationDatabaseMixin, TransactionTest
         client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff_account)[0])
         url = f'/api/admin/withdrawals/{withdraw.pk}/'
         claimed = client.post(url + 'claim/')
-        self.assertEqual((claimed.status_code, claimed.data['code']), (200, 0), claimed.data)
-        self.assertTrue(claimed.data['data']['claim_is_mine'])
-        approved = client.post(url + 'approve/', {'payout_reference': 'ISOLATED-MIGRATION-TEST',
-                                                   'expected_claimed_at': claimed.data['data']['claimed_at']}, format='json')
-        self.assertEqual((approved.status_code, approved.data['code']), (200, 0), approved.data)
-        self.assertEqual(WithdrawRequest.objects.get(pk=withdraw.pk).status, 'APPROVED')
-        self.assertEqual(Transaction.objects.get(pk=tx.pk).status, 'SUCCESS')
+        self.assertEqual((claimed.status_code, claimed.data['code']), (409, 409), claimed.data)
+        self.assertEqual(claimed.data['msg'], '历史提现须先人工核实付款状态')
+        approved = client.post(url + 'approve/', {}, format='json')
+        self.assertEqual((approved.status_code, approved.data['code']), (409, 409), approved.data)
+        self.assertEqual(approved.data['msg'], '历史提现须先人工核实付款状态，不能直接审核')
+        current.refresh_from_db()
+        self.assertEqual((current.status, current.claimed_by_account_id, current.transaction_id),
+                         ('PENDING', None, tx.pk))
+        self.assertEqual(Transaction.objects.get(pk=tx.pk).status, 'PENDING')
         current_wallet = Wallet.objects.get(pk=wallet.pk)
-        self.assertEqual((current_wallet.balance, current_wallet.frozen_amount), (40000, 0))
+        self.assertEqual((current_wallet.balance, current_wallet.frozen_amount), (40000, 20000))

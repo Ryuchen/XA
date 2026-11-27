@@ -16,15 +16,11 @@ from wallet.models import IdempotencyKey, SystemConfig, Transaction, WithdrawReq
 from wallet.services import get_wallet
 
 
-@override_settings(LEGACY_FORCE_AUTH_COMPAT=False,
-                   GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True,
-                   GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True)
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 class FundReceiptTest(APITestCase):
     def setUp(self):
         from engagement.models import ClubOperationConfig, PointFundingLot
-        from console.grab_config import save_grab_window
         ClubOperationConfig.objects.get_or_create(pk=1)
-        save_grab_window(30, 0, lambda *args: None)
         self.boss = make_user()
         self.provider = make_provider(deposit_required=10000)
         self.accounts = {}
@@ -60,7 +56,7 @@ class FundReceiptTest(APITestCase):
         return [
             (self.boss, '/api/orders/create/', 'order.create', {
                 'service_id': self.service.pk, 'game_rounds': 1, 'game_region': '微信区',
-                'game_nickname': '回执测试', 'expected_amount': 1000,
+                'game_nickname': '回执测试', 'expected_amount': 1000, 'dispatch_mode': 'BOSS_SELECT',
             }),
             (self.boss, f'/api/orders/orders/{self.source.pk}/tip/', 'order.tip', {
                 'gift_service_id': self.gift.pk, 'expected_amount': 500,
@@ -219,14 +215,22 @@ class FundReceiptConcurrencyTest(TransactionTestCase):
         return success
 
     def test_simultaneous_first_requests_share_a_receipt_for_each_funds_operation(self):
+        debits = {'order.create': 1000, 'order.tip': 500, 'provider.pass': 200, 'deposit': 10000, 'withdraw': 20000}
         for user, path, scope, payload in self.operations():
             with self.subTest(scope=scope):
+                wallet = get_wallet(account=self.accounts[user.pk])
+                before = wallet.balance
+                existing = list(wallet.transactions.values_list('pk', flat=True))
                 payload['client_request_id'] = f'race-{scope}'
                 self.race(user, path, payload)
                 self.assertEqual(IdempotencyKey.objects.filter(
                     account=self.accounts[user.pk], request_id=payload['client_request_id'],
                     response__isnull=False,
                 ).count(), 1)
+                wallet.refresh_from_db()
+                self.assertEqual(wallet.balance, before - debits[scope])
+                self.assertEqual(list(wallet.transactions.exclude(pk__in=existing).values_list('amount', 'balance_after')),
+                                 [(-debits[scope], wallet.balance)])
         self.assertEqual(Order.objects.count(), 3)  # Fixture + purchase + gift.
         self.assertEqual(ProviderPassPurchase.objects.count(), 1)
         self.assertEqual(WithdrawRequest.objects.count(), 1)

@@ -14,7 +14,7 @@ from rest_framework.test import APITransactionTestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from orders.models import Order
 from orders.tests import test_release_flow as flow
-from orders.tests.factories import make_provider
+from orders.tests.factories import make_escort_level, make_provider
 from wallet.models import ProviderReport, Transaction
 
 
@@ -276,7 +276,7 @@ class TeamReportHandoffTest(APITransactionTestCase):
             self.assertEqual(by_id[row['id']]['expected_income'], share.provider_income)
 
     def test_evidence_cannot_bypass_team_handoff_and_both_reports_reach_review(self):
-        second = make_provider(display_name='第二陪玩', deposit_paid=40000)
+        second = make_provider(display_name='第二陪玩', deposit_paid=40000, level=make_escort_level(commission_rate=30))
         self.accounts[second.pk] = get_or_create_account_for_legacy_user(second)
         second.escort_profile.account = self.accounts[second.pk]
         second.escort_profile.save(update_fields=['account'])
@@ -332,9 +332,20 @@ class TeamReportHandoffTest(APITransactionTestCase):
                                      {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
             self.assertEqual(self.ok(self.client.post(f'/api/wallet/reports/{report_id}/submit/'))['status'], 'PENDING')
         self.login(self.admin)
-        for report_id in reports:
-            self.assertEqual(self.ok(self.client.post(f'/api/admin/reports/{report_id}/approve/'))['status'], 'APPROVED')
         order = Order.objects.get(pk=order_id)
+        shares = {row.provider_id: row for row in order.providers.all()}
+        self.assertEqual(order.amount, 20000)
+        self.assertEqual({user_id: (share.provider_income, share.commission_rate) for user_id, share in shares.items()},
+                         {self.provider.pk: (8000, 20), second.pk: (7000, 30)})
+        self.assertEqual(order.provider_income, 15000)
+        for provider, report_id in zip((self.provider, second), reports):
+            share = shares[provider.pk]
+            receipt = self.ok(self.client.post(f'/api/admin/reports/{report_id}/approve/'))
+            self.assertEqual(receipt['status'], 'APPROVED')
+            self.assertEqual((receipt['payout_amount'], receipt['commission_rate']),
+                             (share.provider_income, share.commission_rate))
+        self.assertFalse(order.transactions.filter(tx_type=Transaction.TxType.INCOME).exists())
+        order.refresh_from_db()
         self.assertIsNone(order.settled_at)
         self.assertIsNotNone(order.consumption_ready_at)
 

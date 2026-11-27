@@ -66,6 +66,40 @@ class PlatformWithdrawalWorkflowTest(TestCase):
     def action(self, pk, action, **data):
         return self.f.post(f'/api/admin/platform/withdrawals/xinan/{pk}/{action}', data, format='json')
 
+    def test_platform_payment_reconciles_net_and_tax_once(self):
+        for rate, tax in ((0, 0), (5, 1000)):
+            with self.subTest(rate=rate):
+                with store_context(self.second):
+                    SystemConfig.objects.filter(key='withdraw_tax_rate').update(value=str(rate))
+                    platform = get_platform_wallet()
+                    platform_before = platform.balance
+                    wallet_before = get_wallet(account=self.account).balance
+                    existing_tax = list(platform.transactions.filter(tx_type='WITHDRAW_TAX').values_list('pk', flat=True))
+                pk = self.apply(f'tax-{rate}')
+                self.initial(pk)
+                approved = self.action(pk, 'approve', client_request_id=f'tax-approval-{rate}')
+                self.assertEqual(approved.data['code'], 0, approved.data)
+                with store_context(self.second):
+                    self.assertEqual(get_wallet(account=self.account).frozen_amount, 20000)
+                    self.assertEqual(get_platform_wallet().balance, platform_before)
+                net = 20000 - tax
+                payment = {'client_request_id': f'tax-payment-{rate}', 'payout_reference': f'QA-TAX-{rate}',
+                           'paid_amount_fen': net, 'paid_at': timezone.now().isoformat()}
+                paid = self.action(pk, 'paid', **payment)
+                self.assertEqual(paid.data['code'], 0, paid.data)
+                self.assertTrue(self.action(pk, 'paid', **payment).data['data']['replayed'])
+                with store_context(self.second):
+                    row = WithdrawRequest.objects.get(pk=pk)
+                    wallet = get_wallet(account=self.account)
+                    platform.refresh_from_db()
+                    traces = platform.transactions.filter(tx_type='WITHDRAW_TAX').exclude(pk__in=existing_tax)
+                    self.assertEqual((row.status, row.tax_amount, row.actual_amount), ('PAID', tax, net))
+                    self.assertEqual((row.transaction.status, row.transaction.amount), ('SUCCESS', -20000))
+                    self.assertEqual((wallet_before - wallet.balance, wallet.frozen_amount), (net + tax, 0))
+                    self.assertEqual(platform.balance - platform_before, tax)
+                    self.assertEqual(list(traces.values_list('amount', 'balance_before', 'balance_after')),
+                                     [(tax, platform_before, platform_before + tax)] if tax else [])
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_store_initial_and_platform_final_do_not_pay_until_recorded(self):

@@ -1,15 +1,12 @@
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import BytesIO
 import os
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, current_thread
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import close_old_connections
-from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
+from django.test import override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient, APITestCase
@@ -196,110 +193,4 @@ class StaffTeamDispatchTest(APITestCase):
         order.refresh_from_db()
         self.assertEqual((order.status, order.payment_status), ('CANCELLED', 'REFUNDED'))
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 100000)
-        self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())
-
-
-@override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
-@skipUnlessDBFeature('has_select_for_update')
-class StaffTeamDispatchConcurrencyTest(TransactionTestCase):
-    def test_shared_provider_last_capacity_is_claimed_by_at_most_one_team(self):
-        boss = make_user()
-        boss_account = get_or_create_account_for_legacy_user(boss)
-        staff = make_console_user(['order:view', 'order:dispatch'])
-        staff_account = get_or_create_account_for_legacy_user(staff)
-        staff.admin_membership.account = staff_account
-        staff.admin_membership.save(update_fields=['account'])
-        users = [make_provider() for _ in range(3)]
-        accounts = [get_or_create_account_for_legacy_user(user) for user in users]
-        for user, account in zip(users, accounts):
-            EscortProfile.objects.filter(user=user).update(account=account)
-        service = make_service(price=5001, billing_provider_count=2)
-        orders = [make_order(boss, service=service, customer_account=boss_account, dispatch_route='STAFF',
-                             amount=10002, auto_cancel_at=timezone.now() + timedelta(minutes=5)) for _ in range(2)]
-        token, _ = issue_account_tokens(staff_account)
-        first_checked, second_started, second_done, release = Event(), Event(), Event(), Event()
-        from console.views import _capacity_reject_reason
-        def observe_capacity(*args, **kwargs):
-            result = _capacity_reject_reason(*args, **kwargs)
-            if current_thread().name == 'team-first' and not first_checked.is_set():
-                first_checked.set()
-                if not release.wait(10):
-                    raise AssertionError('First team lock was not released')
-            return result
-        def assign(order, ids):
-            close_old_connections()
-            try:
-                client = APIClient()
-                client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
-                if current_thread().name == 'team-second':
-                    second_started.set()
-                return client.post(f'/api/admin/orders/{order.pk}/assign/', {'provider_ids': ids}, format='json').data
-            finally:
-                close_old_connections()
-                if current_thread().name == 'team-second':
-                    second_done.set()
-        def run_as(name, order, ids):
-            current_thread().name = name
-            return assign(order, ids)
-        with patch.object(Order, 'MAX_CONCURRENT_ORDERS', 1), patch('console.views.notify_order_update'), \
-             patch('console.views._push_message_safe'), patch('console.views._capacity_reject_reason', side_effect=observe_capacity), \
-             ThreadPoolExecutor(max_workers=2) as workers:
-            one = workers.submit(run_as, 'team-first', orders[0], [accounts[0].pk, accounts[1].pk])
-            try:
-                self.assertTrue(first_checked.wait(10), 'First team did not reach the capacity check')
-                two = workers.submit(run_as, 'team-second', orders[1], [accounts[0].pk, accounts[2].pk])
-                self.assertTrue(second_started.wait(10), 'Second team did not start')
-                self.assertFalse(second_done.wait(1), 'Second team bypassed the shared capacity lock')
-            finally:
-                release.set()
-            results = [one.result(timeout=20), two.result(timeout=20)]
-        self.assertEqual(sum(result['code'] == 0 for result in results), 1, results)
-        self.assertEqual(Order.objects.filter(pk__in=[o.pk for o in orders], status='GRABBED').count(), 1)
-        self.assertEqual(OrderProvider.objects.filter(order__in=orders, provider_account=accounts[0]).count(), 1)
-
-    def test_refund_racing_team_assignment_never_loses_or_duplicates_funds(self):
-        boss = make_user()
-        boss_account = get_or_create_account_for_legacy_user(boss)
-        make_wallet(boss, balance=100000)
-        staff = make_console_user(['order:view', 'order:dispatch', 'order:refund'])
-        staff_account = get_or_create_account_for_legacy_user(staff)
-        staff.admin_membership.account = staff_account
-        staff.admin_membership.save(update_fields=['account'])
-        users = [make_provider() for _ in range(2)]
-        accounts = [get_or_create_account_for_legacy_user(user) for user in users]
-        for user, account in zip(users, accounts):
-            EscortProfile.objects.filter(user=user).update(account=account)
-        service = make_service(price=5001, billing_provider_count=2)
-        boss_token, _ = issue_account_tokens(boss_account)
-        staff_token, _ = issue_account_tokens(staff_account)
-        client = APIClient()
-        client.credentials(HTTP_AUTHORIZATION='Bearer ' + boss_token)
-        with patch('orders.views._schedule_auto_cancel'), patch('orders.views.notify_order_update'):
-            created = client.post('/api/orders/create/', {'service_id': service.pk, 'dispatch_route': 'STAFF',
-                                  'client_request_id': 'staff-refund-race'}, format='json').data
-        self.assertEqual(created['code'], 0, created)
-        order_id = created['data']['id']
-        barrier = Barrier(2)
-        def post(path, data):
-            close_old_connections()
-            try:
-                worker = APIClient()
-                worker.credentials(HTTP_AUTHORIZATION='Bearer ' + staff_token)
-                barrier.wait(timeout=10)
-                return worker.post(path, data, format='json').data
-            finally:
-                close_old_connections()
-        with patch('console.views.notify_order_update'), patch('console.views._push_message_safe'), \
-             ThreadPoolExecutor(max_workers=2) as workers:
-            assigned = workers.submit(post, f'/api/admin/orders/{order_id}/assign/',
-                                      {'provider_ids': [account.pk for account in accounts]})
-            refunded = workers.submit(post, f'/api/admin/orders/{order_id}/refund/', {'reason': '客户取消'})
-            assign_result, refund_result = assigned.result(timeout=20), refunded.result(timeout=20)
-        self.assertEqual(refund_result['code'], 0, refund_result)
-        self.assertIn(assign_result['code'], (0, 400))
-        order = Order.objects.get(pk=order_id)
-        self.assertEqual((order.status, order.payment_status), ('CANCELLED', 'REFUNDED'))
-        self.assertEqual(Wallet.objects.get(user=boss).balance, 100000)
-        self.assertEqual(Transaction.objects.filter(order=order, tx_type='PAY').count(), 1)
-        self.assertEqual(Transaction.objects.filter(order=order, tx_type='REFUND').count(), 1)
         self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())

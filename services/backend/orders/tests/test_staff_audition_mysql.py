@@ -131,6 +131,7 @@ class StaffAuditionMySQLTest(TransactionTestCase):
         lead = self.prepare(self.provider)
         recording = self.upload(self.provider, '本人试音')
         data = {'recording_id': recording['id']}
+        recordings = {lead.pk: recording['id']}
         providers = [lead.pk]
         if count == 2:
             partner = make_provider(deposit_paid=40000, wechat_avatar_legacy_exempt=True)
@@ -146,33 +147,43 @@ class StaffAuditionMySQLTest(TransactionTestCase):
         if count == 2:
             self.assertEqual(self.post(f'{detail}quote/', quote_payload).status_code, 409)
             partner_recording = self.upload(partner, '队友本人试音')
+            recordings[partner_account.pk] = partner_recording['id']
             self.ok(self.post(f"{detail}candidates/{candidate['id']}/confirm/", {'recording_id': partner_recording['id']}))
             self.login(self.boss)
         listing = self.ok(self.client.get(detail))['candidates'][0]
         self.assertTrue(listing['ready'])
         self.assertEqual(len(listing['members']), count)
-        for member in listing['members']:
-            url = urlsplit(member['recording']['audio_url'])
-            response = self.client.get(f'{url.path}?{url.query}', HTTP_RANGE='bytes=0-43')
-            self.assertEqual(response.status_code, 206)
-            self.assertEqual(b''.join(response.streaming_content)[:4], b'RIFF')
+        self.assertEqual({member['account_id']: member['recording']['id'] for member in listing['members']}, recordings)
         other_host = 'xa.esports.club' if slug == 'shenglang' else 'sl.esports.club'
         self.assertIn(self.client.get(detail, HTTP_HOST=other_host).status_code, (401, 403))
-        if url.query:
-            self.assertEqual(self.client.get(f'{url.path}?{url.query}', HTTP_HOST=other_host).status_code, 400)
-        self.assertEqual(self.client.get(url.path, HTTP_HOST=other_host).status_code, 404)
+        audio_urls = []
+        for member in listing['members']:
+            url = urlsplit(member['recording']['audio_url'])
+            audio_path = f'{url.path}?{url.query}' if url.query else url.path
+            audio_urls.append(audio_path)
+            response = self.client.get(audio_path, HTTP_RANGE='bytes=0-43')
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(b''.join(response.streaming_content)[:4], b'RIFF')
+            if url.query:
+                self.assertEqual(self.client.get(audio_path, HTTP_HOST=other_host).status_code, 400)
+            self.assertEqual(self.client.get(url.path, HTTP_HOST=other_host).status_code, 404)
         quote = self.ok(self.post(f'{detail}quote/', quote_payload))
         authorized = {'quote_token': quote['quote_token'], 'client_request_id': 'confirm-1'}
         self.login(self.admin)
         self.assertEqual(self.post(f'{detail}confirm/', authorized).status_code, 404)
         self.login(self.boss)
-        confirmation = self.ok(self.post(f'{detail}confirm/', authorized))['confirmation']
-        self.assertEqual(self.ok(self.post(f'{detail}confirm/', authorized))['confirmation']['id'], confirmation['id'])
+        previous = self.ok(self.post(f'{detail}confirm/', authorized))['confirmation']
+        self.assertEqual(self.ok(self.post(f'{detail}confirm/', authorized))['confirmation']['id'], previous['id'])
+        confirmation = self.ok(self.post(f'{detail}confirm/', {**authorized, 'client_request_id': 'confirm-2'}))['confirmation']
+        self.assertNotEqual(previous['id'], confirmation['id'])
         self.assertFalse(Order.objects.exists())
         self.login(self.admin)
         execute = {'confirmation_id': confirmation['id'], 'client_request_id': 'execute-1'}
+        self.assertEqual(self.post(f'{work}execute/', {**execute, 'confirmation_id': previous['id']}).status_code, 409)
+        self.assertFalse(Order.objects.exists())
         wallet = Wallet.objects.get(account=boss)
         self.assertEqual(wallet.balance, 21000)
+        prior_entries = list(wallet.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount'))
         if expired:
             deadline = StaffAudition.objects.get(pk=item['id']).expires_at
             with mysql_settlement_time(deadline + timedelta(seconds=1)):
@@ -180,7 +191,10 @@ class StaffAuditionMySQLTest(TransactionTestCase):
                     self.assertGreaterEqual(expire_staff_auditions.apply(headers={'store_slug': slug}).get(), 1)
                     self.assertEqual(expire_staff_auditions.apply(headers={'store_slug': slug}).get(), 0)
                 self.assertEqual(self.post(f'{work}execute/', execute).status_code, 409)
-                self.assertEqual(self.client.get(f'{url.path}?{url.query}').status_code, 404)
+                self.login(self.boss)
+                for audio_path in audio_urls:
+                    self.assertEqual(self.client.get(audio_path).status_code, 404)
+                self.login(self.admin)
             self.assertEqual(self.ok(self.client.get(work))['status'], 'EXPIRED')
             self.assertIsNone(StaffAudition.objects.get(pk=item['id']).active_group_id)
             self.assertEqual(Message.objects.filter(recipient_account=boss, title='客服代派试音已超时',
@@ -188,6 +202,7 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             self.assertFalse(Order.objects.exists())
             wallet.refresh_from_db()
             self.assertEqual(wallet.balance, 21000)
+            self.assertEqual(list(wallet.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')), prior_entries)
             print(f'SA05 {slug} audition={item["id"]} expired balance=21000 order=none', flush=True)
         else:
             self.service.price += 100
@@ -200,8 +215,9 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             outcome = outcomes[0]
             self.assertEqual(outcomes[1]['order_id'], outcome['order_id'])
             self.assertEqual(self.ok(self.post(f'{work}execute/', execute))['order_id'], outcome['order_id'])
-            self.assertEqual(self.post(f'{work}execute/', {**execute, 'confirmation_id': confirmation['id'] + 1}).status_code, 409)
+            self.assertEqual(self.post(f'{work}execute/', {**execute, 'confirmation_id': previous['id']}).status_code, 409)
             order = Order.objects.get(pk=outcome['order_id'])
+            self.assertEqual(Order.objects.count(), 1)
             self.assertEqual((order.status, order.payment_status), ('GRABBED', 'PAID'))
             self.assertEqual((order.responsible_staff_id, order.funding_confirmation['confirmed_by_account_id'],
                               order.funding_confirmation['confirmation_id']), (staff.pk, boss.pk, confirmation['id']))

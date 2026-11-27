@@ -1,9 +1,7 @@
 """跨菜单资金闭环与后台任务的过时状态回归。"""
-import os
 from datetime import timedelta
 from io import BytesIO
 from tempfile import TemporaryDirectory
-from unittest import skipUnless
 from unittest.mock import patch
 
 from PIL import Image
@@ -244,20 +242,25 @@ class BusinessClosureTest(APITestCase):
         self.assertEqual(ProviderPassPurchase.objects.filter(provider=self.provider).count(), 1)
         self.assertEqual((first.expires_at - first.starts_at).total_seconds(), 86400)
 
-    @skipUnless(os.environ.get('XA_PASS_NO_KEY_LEGACY') == '1',
-                '本用例假定旧客户端不带 client_request_id 仍可购买且双击返回 400/409，已被强制幂等键＋同键回放取代（18-盘点写操作幂等收敛）；最终联调启用')
-    def test_pass_old_client_double_click_is_blocked(self):
-        make_wallet(self.provider, balance=20000)
+    def test_pass_missing_request_id_never_debits(self):
+        wallet = make_wallet(self.provider, balance=20000)
         payload = {'tier': 'BLACK', 'days': 1}
-        self.ok(self.provider_client.post('/api/users/provider-pass/', payload))
-        self.assertIn(self.provider_client.post('/api/users/provider-pass/', payload).data['code'], (400, 409))
-        self.assertEqual(ProviderPassPurchase.objects.filter(provider=self.provider).count(), 1)
+        for _ in range(2):
+            response = self.provider_client.post('/api/users/provider-pass/', payload)
+            self.assertEqual((response.status_code, response.data['code']), (200, 409), response.data)
+            self.assertEqual(response.data['msg'], '缺少 client_request_id')
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 20000)
+        self.assertFalse(wallet.transactions.exists())
+        self.assertFalse(ProviderPassPurchase.objects.filter(provider=self.provider).exists())
 
     def test_pass_rejects_fractional_days_and_changed_price(self):
         make_wallet(self.provider, balance=20000)
-        for extra in ({'days': 1.9}, {'days': True}, {'expected_daily_price': 1}):
-            response = self.provider_client.post('/api/users/provider-pass/', {'tier': 'BLACK', **extra}, format='json')
-            self.assertEqual(response.data['code'], 400)
+        for index, extra in enumerate(({'days': 1.9}, {'days': True}, {'expected_daily_price': 1})):
+            with self.subTest(extra=extra):
+                response = self.provider_client.post('/api/users/provider-pass/', {
+                    'tier': 'BLACK', 'days': 1, 'client_request_id': f'invalid-pass-{index}', **extra}, format='json')
+                self.assertEqual(response.data['code'], 400, response.data)
         self.assertFalse(ProviderPassPurchase.objects.exists())
 
     def test_pass_config_validation_permission_and_purchase_snapshot(self):

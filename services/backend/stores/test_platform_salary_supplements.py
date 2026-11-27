@@ -1,11 +1,18 @@
 from uuid import uuid4
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from .models import PlatformSalaryAdjustmentWriteOff, PlatformSalaryConfirmation, PlatformSalarySeparation, PlatformSalarySupplement
 from . import test_platform_salary_separation
 
 
-class PlatformSalarySupplementTests(test_platform_salary_separation.PlatformSalarySeparationTests):
+@override_settings(PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
+class PlatformSalarySupplementTests(TestCase):
+    setUp = test_platform_salary_separation.PlatformSalarySeparationTests.setUp
+    salary = test_platform_salary_separation.PlatformSalarySeparationTests.salary
+    adjustment = test_platform_salary_separation.PlatformSalarySeparationTests.adjustment
+    separation = test_platform_salary_separation.PlatformSalarySeparationTests.separation
+
     def test_late_supplement_is_separate_cost_and_never_implicitly_paid(self):
         self.salary(self.previous, 10000)
         self.assertEqual(self.adjustment('REFUND_COMMISSION').status_code, 200)

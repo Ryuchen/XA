@@ -1,18 +1,12 @@
 """Real withdrawal claim and review; all accounts and balances are isolated."""
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-import os
-from unittest import skipUnless
-
-from django.db import close_old_connections
-from django.test import override_settings, skipUnlessDBFeature
+from django.test import override_settings
 from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from console.models import AdminAuditLog
 from orders.tests.factories import make_console_user, make_provider
-from wallet.models import SystemConfig, WithdrawRequest
+from wallet.models import SystemConfig, Transaction, WithdrawRequest
 from wallet.services import get_wallet
 
 
@@ -60,14 +54,12 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         return response.data['data']
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算（APPROVED＋解冻），已被两段式取代（18-盘点提现两段收敛）；领取/驳回/释放现行用例不受影响，最终联调启用')
-    def test_claim_owner_only_approval_and_idempotence(self):
+    def test_only_claimant_can_approve_and_replay_initial_review(self):
         first, other = [self.client_for(account) for account in self.staff]
         unclaimed = self.ok(first.get(self.url))
         self.assertIsNone(unclaimed['claimed_by_account'])
         self.assertFalse(unclaimed['claim_is_mine'])
-        denied = first.post(self.url + 'approve/', {'payout_reference': 'isolated-only'}, format='json')
+        denied = first.post(self.url + 'approve/', {}, format='json')
         self.assertEqual(denied.status_code, 409)
         viewer = self.client_for(self.viewer).post(self.url + 'claim/')
         self.assertEqual(viewer.status_code, 403)
@@ -77,21 +69,35 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         self.assertTrue(claimed['claimed_at'])
         self.assertEqual(self.ok(first.post(self.url + 'claim/'))['claimed_at'], claimed['claimed_at'])
         self.assertEqual(other.post(self.url + 'claim/').status_code, 409)
-        self.assertEqual(other.post(self.url + 'approve/', {'payout_reference':'other'}, format='json').status_code, 409)
-        self.assertEqual(other.post(self.url + 'reject/', {'audit_remark':'other'}, format='json').status_code, 409)
+        review = {'expected_claimed_at': claimed['claimed_at']}
+        self.assertEqual(other.post(self.url + 'approve/', review, format='json').status_code, 409)
+        self.assertEqual(other.post(self.url + 'reject/', {**review, 'audit_remark': '非领取人'}, format='json').status_code, 409)
         self.assertFalse(self.ok(other.get(self.url))['claim_is_mine'])
         self.wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
-        result = self.ok(first.post(self.url + 'approve/', {'payout_reference':'isolated-only', 'expected_claimed_at': claimed['claimed_at']}, format='json'))
-        self.assertEqual(result['status'], 'APPROVED')
+        result = self.ok(first.post(self.url + 'approve/', review, format='json'))
+        self.assertEqual(result['status'], 'STORE_APPROVED')
+        self.assertEqual(self.ok(first.post(self.url + 'approve/', review, format='json')), result)
         self.assertEqual(result['auditor_name'], result['claimed_by_name'])
         self.wallet.refresh_from_db()
-        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 0))
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
+        debit = WithdrawRequest.objects.get(pk=self.withdraw_id).transaction
+        self.assertEqual((debit.tx_type, debit.status, debit.amount), ('WITHDRAW', 'PENDING', -20000))
+        self.assertFalse(Transaction.objects.filter(tx_type='WITHDRAW_TAX').exists())
         self.assertEqual(first.post(self.url + 'claim/').status_code, 409)
 
     def test_owner_can_reject_and_restore_wallet(self):
         first = self.client_for(self.staff[0])
         claimed = self.ok(first.post(self.url + 'claim/'))
+        for remark in ({}, {'audit_remark': '  '}):
+            invalid = first.post(self.url + 'reject/', {'expected_claimed_at': claimed['claimed_at'], **remark},
+                                 format='json')
+            self.assertEqual((invalid.status_code, invalid.data['code']), (200, 400), invalid.data)
+            self.assertEqual(invalid.data['msg'], '请填写驳回原因')
+        row = WithdrawRequest.objects.get(pk=self.withdraw_id)
+        self.assertEqual((row.status, row.transaction.status), ('PENDING', 'PENDING'))
+        self.wallet.refresh_from_db()
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
         self.ok(first.post(self.url + 'reject/', {'audit_remark':'隔离测试驳回', 'expected_claimed_at': claimed['claimed_at']}, format='json'))
         self.wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (60000, 0))
@@ -140,8 +146,6 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         self.assertEqual(WithdrawRequest.objects.get(pk=self.withdraw_id).claimed_by_account_id, self.staff[0].pk)
         self.ok(first.post(self.url + 'reject/', {'audit_remark': '隔离测试驳回', 'expected_claimed_at': claimed['claimed_at']}, format='json'))
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算（APPROVED＋解冻），已被两段式取代（18-盘点提现两段收敛）；领取/驳回/释放现行用例不受影响，最终联调启用')
     def test_same_account_reclaim_rejects_old_device_approval(self):
         first = self.client_for(self.staff[0])
         second = self.client_for(self.staff[0])
@@ -158,21 +162,18 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         new = self.ok(second.post(self.url + 'claim/'))
         self.assertNotEqual(old['claimed_at'], new['claimed_at'])
         stale = first.post(self.url + 'approve/', {
-            'payout_reference': 'isolated-stale-reference', 'expected_claimed_at': old['claimed_at'],
+            'expected_claimed_at': old['claimed_at'],
         }, format='json')
         self.assertEqual(stale.status_code, 409, stale.data)
         self.wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
-        self.ok(second.post(self.url + 'approve/', {
-            'payout_reference': 'isolated-current-reference', 'expected_claimed_at': new['claimed_at'],
-        }, format='json'))
+        approved = self.ok(second.post(self.url + 'approve/', {'expected_claimed_at': new['claimed_at']}, format='json'))
+        self.assertEqual(approved['status'], 'STORE_APPROVED')
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算（APPROVED＋解冻），已被两段式取代（18-盘点提现两段收敛）；领取/驳回/释放现行用例不受影响，最终联调启用')
     def test_review_requires_current_claim_version(self):
         staff = self.client_for(self.staff[0])
         claimed = self.ok(staff.post(self.url + 'claim/'))
-        self.assertEqual(staff.post(self.url + 'approve/', {'payout_reference': 'isolated'}, format='json').status_code, 409)
+        self.assertEqual(staff.post(self.url + 'approve/', {}, format='json').status_code, 409)
         self.assertEqual(staff.post(self.url + 'reject/', {'audit_remark': '隔离测试'}, format='json').status_code, 409)
         self.wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
@@ -204,21 +205,3 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         self.ok(second.post(self.url + 'reject/', {
             'audit_remark': '新领取核对', 'expected_claimed_at': new['claimed_at'],
         }, format='json'))
-
-    @skipUnlessDBFeature('has_select_for_update')
-    def test_two_staff_race_to_claim_only_one_can_review(self):
-        barrier = Barrier(2)
-        def worker(account):
-            close_old_connections()
-            try:
-                client = self.client_for(account)
-                barrier.wait(timeout=10)
-                response = client.post(self.url + 'claim/')
-                return (account.pk, response.status_code)
-            finally:
-                close_old_connections()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(worker, self.staff))
-        self.assertEqual(sorted(status for _, status in results), [200, 409], results)
-        winner = next(pk for pk, status in results if status == 200)
-        self.assertEqual(WithdrawRequest.objects.get(pk=self.withdraw_id).claimed_by_account_id, winner)

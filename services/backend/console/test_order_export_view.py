@@ -197,4 +197,3 @@ class StaffOrderExportViewTest(APITestCase):
             response = self.exporter.get(self.url)
         self.assertEqual(response.status_code, 500)
         self.assertNotIn('Content-Disposition', response)
-        self.assertNotIn('Content-Disposition', response)

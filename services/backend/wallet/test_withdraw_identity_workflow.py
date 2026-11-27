@@ -1,7 +1,4 @@
 """Withdrawal review uses the same provider identity as the account app."""
-import os
-from unittest import skipUnless
-
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
@@ -60,8 +57,6 @@ class WithdrawalIdentityWorkflowTest(APITestCase):
         rows = self.ok(self.staff_client.get('/api/admin/withdrawals/', {'provider_nickname': '历史陪玩'}))['data']['list']
         self.assertEqual(next(item for item in rows if item['id'] == withdraw_id)['user_name'], '历史陪玩')
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '门店 approve 带 payout_reference 即登记打款属单段提现旧旅程，已被两段式取代（18-盘点提现两段收敛）；最终联调启用')
     def test_audit_messages_reach_withdrawal_account_after_legacy_remapping(self):
         payee = self.bind('mapping-test-wechat')
         one = self.ok(self.provider_client.post('/api/wallet/withdraw/', self.payload(payee, 'mapping-approved'), format='json'))['data']['request']['id']
@@ -73,10 +68,10 @@ class WithdrawalIdentityWorkflowTest(APITestCase):
         LegacyAccountMap.objects.create(legacy_user_id=self.provider.pk, account=other)
         first_claim = self.ok(self.staff_client.post(f'/api/admin/withdrawals/{one}/claim/'))['data']
         second_claim = self.ok(self.staff_client.post(f'/api/admin/withdrawals/{two}/claim/'))['data']
-        self.ok(self.staff_client.post(f'/api/admin/withdrawals/{one}/approve/', {'payout_reference': 'LOCAL-TEST-PAYOUT', 'expected_claimed_at': first_claim['claimed_at']}, format='json'))
+        self.ok(self.staff_client.post(f'/api/admin/withdrawals/{one}/approve/', {'expected_claimed_at': first_claim['claimed_at']}, format='json'))
         self.ok(self.staff_client.post(f'/api/admin/withdrawals/{two}/reject/', {'audit_remark': '隔离验收', 'expected_claimed_at': second_claim['claimed_at']}, format='json'))
         messages = self.ok(self.provider_client.get('/api/messages/'))['data']['messages']
-        titles = {item['title'] for item in messages}
-        self.assertTrue({'提现审核通过', '提现审核未通过'}.issubset(titles))
+        review_titles = ('提现门店初审通过', '提现审核未通过')
+        self.assertCountEqual([item['title'] for item in messages if item['title'] in review_titles], review_titles)
         from site_messages.models import Message
-        self.assertFalse(Message.objects.filter(recipient_account=other, title__in=['提现审核通过', '提现审核未通过']).exists())
+        self.assertFalse(Message.objects.filter(recipient_account=other, title__in=review_titles).exists())

@@ -122,8 +122,6 @@ class WalletMutationRealtimeTest(WalletFixtures, APITestCase):
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (30000, 20000))
         self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='WITHDRAW').count(), 1)
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '两段提现门店初审/平台终审的重放与驳回解冻时点语义属提现资金契约深水区（18-盘点提现两段收敛）；最终联调启用')
     def test_approval_and_rejection_notify_after_commit_without_duplicate_money(self):
         for action in ('paid', 'store_reject', 'finance_reject'):
             with self.subTest(action=action):
@@ -156,7 +154,8 @@ class WalletMutationRealtimeTest(WalletFixtures, APITestCase):
                 self.layer.sent.clear()
                 with self.captureOnCommitCallbacks(execute=True):
                     duplicate = self.admin.post(f'/api/admin/withdrawals/{row.pk}/{stage}/', data, format='json')
-                self.assertNotEqual(duplicate.data['code'], 0)
+                self.assertEqual(duplicate.data['code'], 0, duplicate.data)
+                self.assertEqual(duplicate.data['data'], response.data['data'])
                 self.assertEqual(self.layer.sent, [])
                 if action == 'store_reject':
                     continue
@@ -178,7 +177,7 @@ class WalletMutationRealtimeTest(WalletFixtures, APITestCase):
                     self.layer.sent.clear()
                     final_action='paid'
                     final_data={'client_request_id':'realtime-paid', 'payout_reference':'LOCAL_SIMULATED_PAYOUT',
-                                'paid_at':timezone.now().isoformat()}
+                                'paid_at':timezone.now().isoformat(), 'paid_amount_fen':row.actual_amount}
                 with self.captureOnCommitCallbacks(execute=True):
                     result=self.finance.post(url+final_action, final_data, format='json')
                     self.assertEqual(result.data['code'], 0, result.data)

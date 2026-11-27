@@ -1,8 +1,6 @@
-import os
 """console 后台接口的单元测试：评价管理 / 报单审核 / 提现审核 / 代派单 / 试音链接 / 客服信息。"""
 
 from datetime import timedelta
-from unittest import skipUnless
 from uuid import uuid4
 from decimal import Decimal
 
@@ -161,23 +159,10 @@ class ProviderReportApproveTest(APITestCase):
         tx = Transaction.objects.get(wallet=self.provider.wallet)
         self.assertEqual(tx.tx_type, Transaction.TxType.INCOME)
         self.assertEqual(tx.amount, 8000)
-
-    def test_order_report_approve_does_not_credit_twice(self):
-        customer = make_user()
-        order = make_completed_order(
-            customer, self.provider, amount=10000, provider_income=8000,
-        )
-        report = ProviderReport.objects.create(
-            provider=self.provider, order=order, game_name='王者', amount=10000,
-        )
-        balance_before = self.provider.wallet.balance
-        self.client.force_authenticate(self.admin)
-        res = self.client.post(f'/api/admin/reports/{report.id}/approve/')
-        self.assertEqual(res.data['code'], 0)
-        self.provider.wallet.refresh_from_db()
-        self.assertEqual(self.provider.wallet.balance, balance_before)
-        report.refresh_from_db()
-        self.assertEqual(report.payout_amount, 8000)
+        replay = self.client.post(f'/api/admin/reports/{report.id}/approve/')
+        self.assertEqual(replay.data['code'], 400, replay.data)
+        self.assertEqual(Wallet.objects.get(user=self.provider).balance, 8000)
+        self.assertEqual(list(Transaction.objects.filter(wallet=self.provider.wallet).values_list('pk', flat=True)), [tx.pk])
 
     def test_approve_uses_configured_rate(self):
         SystemConfig.objects.create(key=COMMISSION_RATE_KEY, value='30')
@@ -220,114 +205,6 @@ class ProviderReportApproveTest(APITestCase):
         self.assertEqual(self.provider.wallet.balance, 8800)
         tx = Transaction.objects.get(wallet=self.provider.wallet)
         self.assertIn('等级抽成（钻石）', tx.remark)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_approve_twice_rejected(self):
-        report = self._report()
-        self.client.force_authenticate(self.admin)
-        self.client.post(f'/api/admin/reports/{report.id}/approve/')
-        res = self.client.post(f'/api/admin/reports/{report.id}/approve/')
-        self.assertEqual(res.data['code'], 400)
-
-
-class WithdrawAdminTest(APITestCase):
-    def setUp(self):
-        self.admin = make_superuser()
-        self.provider = make_provider()
-        make_wallet(self.provider, balance=50000)
-
-    def _apply_withdraw(self, amount=20000):
-        """通过 C 端接口申请提现，得到冻结状态的提现单。"""
-        self.client.force_authenticate(self.provider)
-        res = self.client.post('/api/wallet/withdraw/', {
-            'amount': amount,
-            'payee_method': 'WECHAT',
-            'payee_account': 'wx123',
-            'payee_name': '李四',
-        })
-        self.assertEqual(res.data['code'], 0)
-        return WithdrawRequest.objects.get(user=self.provider)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_apply_freezes_balance(self):
-        self._apply_withdraw(amount=20000)
-        wallet = Wallet.objects.get(user=self.provider)
-        self.assertEqual(wallet.balance, 30000)
-        self.assertEqual(wallet.frozen_amount, 20000)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_approve_deducts_frozen(self):
-        withdraw = self._apply_withdraw(amount=20000)
-        self.client.force_authenticate(self.admin)
-        claim = self.client.post(f'/api/admin/withdrawals/{withdraw.id}/claim/').data
-        self.assertEqual(claim['code'], 0)
-        res = self.client.post(
-            f'/api/admin/withdrawals/{withdraw.id}/approve/',
-            {'payout_reference': 'WX-PAYOUT-001', 'expected_claimed_at': claim['data']['claimed_at']},
-        )
-        self.assertEqual(res.data['code'], 0)
-        wallet = Wallet.objects.get(user=self.provider)
-        self.assertEqual(wallet.balance, 30000)
-        self.assertEqual(wallet.frozen_amount, 0)
-        withdraw.refresh_from_db()
-        self.assertEqual(withdraw.status, WithdrawRequest.Status.APPROVED)
-        self.assertEqual(withdraw.payout_reference, 'WX-PAYOUT-001')
-        self.assertIsNotNone(withdraw.paid_at)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_reject_refunds_balance(self):
-        withdraw = self._apply_withdraw(amount=20000)
-        self.client.force_authenticate(self.admin)
-        claim = self.client.post(f'/api/admin/withdrawals/{withdraw.id}/claim/').data
-        self.assertEqual(claim['code'], 0)
-        res = self.client.post(
-            f'/api/admin/withdrawals/{withdraw.id}/reject/',
-            {'audit_remark': '信息有误', 'expected_claimed_at': claim['data']['claimed_at']},
-        )
-        self.assertEqual(res.data['code'], 0)
-        wallet = Wallet.objects.get(user=self.provider)
-        self.assertEqual(wallet.balance, 50000)
-        self.assertEqual(wallet.frozen_amount, 0)
-        withdraw.refresh_from_db()
-        self.assertEqual(withdraw.status, WithdrawRequest.Status.REJECTED)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_reject_requires_remark(self):
-        withdraw = self._apply_withdraw(amount=20000)
-        self.client.force_authenticate(self.admin)
-        res = self.client.post(f'/api/admin/withdrawals/{withdraw.id}/reject/', {})
-        self.assertEqual(res.data['code'], 400)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_approve_twice_rejected(self):
-        withdraw = self._apply_withdraw(amount=20000)
-        self.client.force_authenticate(self.admin)
-        claim = self.client.post(f'/api/admin/withdrawals/{withdraw.id}/claim/').data
-        self.assertEqual(claim['code'], 0)
-        self.client.post(
-            f'/api/admin/withdrawals/{withdraw.id}/approve/',
-            {'payout_reference': 'WX-PAYOUT-002', 'expected_claimed_at': claim['data']['claimed_at']},
-        )
-        res = self.client.post(
-            f'/api/admin/withdrawals/{withdraw.id}/approve/',
-            {'payout_reference': 'WX-PAYOUT-003', 'expected_claimed_at': claim['data']['claimed_at']},
-        )
-        self.assertEqual(res.data['code'], 400)
-
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '提现已改门店初审＋平台财务终审两级（18-盘点提现两级审核）；旧单级断言保留待最终联调核对')
-    def test_approve_requires_payout_reference(self):
-        withdraw = self._apply_withdraw(amount=20000)
-        self.client.force_authenticate(self.admin)
-        res = self.client.post(f'/api/admin/withdrawals/{withdraw.id}/approve/', {})
-        self.assertEqual(res.data['code'], 400)
-
 
 class RechargeAdminTest(APITestCase):
     def setUp(self):
@@ -799,26 +676,6 @@ class OrderDispatchTest(APITestCase):
         self.assertFalse(Order.objects.exists())
         self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 100000)
 
-    @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',
-                '客服指定派单旅程已被抢单池取代（18-盘点客服安排抢单）；断言保留待最终联调')
-    def test_dispatch_with_provider_assigns_grabbed_and_busy(self):
-        res = self.client.post(self.URL, {
-            'customer_id': self.boss_account.pk, 'client_request_id': uuid4().hex,
-            'service_id': self.service.id,
-            'game_rounds': 1,
-            'provider_id': self.provider.id,
-        })
-        self.assertEqual(res.data['code'], 0)
-        order = Order.objects.get(id=res.data['data']['id'])
-        self.assertEqual(order.status, Order.Status.GRABBED)
-        self.assertEqual(order.provider_id, self.provider.id)
-        profile = self.provider.escort_profile
-        profile.refresh_from_db()
-        self.assertEqual(profile.status, EscortProfile.Status.BUSY)
-        self.assertTrue(
-            order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN).exists()
-        )
-
     def test_dispatch_applies_boss_discount(self):
         boss_type = make_boss_type(name='VIP', discount_rate=90)
         self.boss_account.boss_type = boss_type
@@ -852,73 +709,6 @@ class OrderDispatchTest(APITestCase):
         self.assertEqual(order.inviter_commission, 1000)
         self.assertEqual(order.shop_income, 1000)
         self.assertEqual(order.provider_income, 8000)
-
-    @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',
-                '客服指定派单旅程已被抢单池取代（18-盘点客服安排抢单）；断言保留待最终联调')
-    def test_dispatch_with_fixed_commission(self):
-        inviter = make_user(nickname='推荐人')
-        inviter_account = get_or_create_account_for_legacy_user(inviter)
-        self.boss_account.inviter = inviter_account
-        self.boss_account.inviter_commission_rate = 50
-        self.boss_account.save(update_fields=['inviter', 'inviter_commission_rate'])
-
-        res = self.client.post(self.URL, {
-            'customer_id': self.boss_account.pk, 'client_request_id': uuid4().hex,
-            'service_id': self.service.id,
-            'game_rounds': 1,
-            'providers': [{
-                'provider_id': self.provider.id,
-                'commission_type': OrderProvider.CommissionType.FIXED,
-                'commission_fixed': 1500,
-            }],
-        }, format='json')
-
-        self.assertEqual(res.data['code'], 0)
-        order = Order.objects.get(id=res.data['data']['id'])
-        provider_row = order.providers.get()
-        self.assertEqual(order.amount, 10000)
-        self.assertEqual(order.status, Order.Status.GRABBED)
-        self.assertEqual(order.provider_id, self.provider.id)
-        self.assertEqual(order.commission_rate, 0)
-        self.assertEqual(order.provider_income, 8500)
-        self.assertEqual(order.inviter_commission, 750)
-        self.assertEqual(order.shop_income, 750)
-        self.assertEqual(provider_row.commission_type, OrderProvider.CommissionType.FIXED)
-        self.assertEqual(provider_row.commission_fixed, 1500)
-        self.assertEqual(provider_row.commission_rate, 0)
-        self.assertEqual(provider_row.provider_income, 8500)
-        self.assertEqual(Wallet.objects.get(user=self.boss).balance, 90000)
-
-    @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',
-                '客服指定派单旅程已被抢单池取代（18-盘点客服安排抢单）；断言保留待最终联调')
-    def test_double_dispatch_preserves_funds(self):
-        self.service.price = 5000
-        self.service.billing_provider_count = 2
-        self.service.save(update_fields=['price', 'billing_provider_count'])
-        second = make_provider()
-        res = self.client.post(self.URL, {
-            'customer_id': self.boss_account.pk, 'client_request_id': uuid4().hex,
-            'service_id': self.service.id,
-            'escort_mode': Order.EscortMode.DOUBLE,
-            'providers': [
-                {'provider_id': self.provider.id, 'commission_rate': 20},
-                {'provider_id': second.id, 'commission_rate': 30},
-            ],
-        }, format='json')
-
-        self.assertEqual(res.data['code'], 0)
-        order = Order.objects.get(id=res.data['data']['id'])
-        rows = list(order.providers.order_by('id'))
-        self.assertEqual([row.settlement_base for row in rows], [5000, 5000])
-        self.assertEqual([row.provider_income for row in rows], [4000, 3500])
-        self.assertEqual(order.provider_income, 7500)
-        self.assertEqual(order.inviter_commission, 0)
-        self.assertEqual(order.shop_income, 2500)
-        self.assertEqual(
-            sum(row.provider_income for row in rows)
-            + order.inviter_commission + order.shop_income,
-            order.amount,
-        )
 
     def test_dispatch_rejected_when_balance_insufficient(self):
         make_wallet(self.boss, balance=1000)

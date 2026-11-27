@@ -15,8 +15,15 @@ from wallet.models import Transaction, Wallet
 from wallet.services import get_wallet
 
 
-@override_settings(NEGOTIATION_PROPOSAL_ENABLED=True)
-class NegotiationExecutionPreparationTests(test_negotiation_proposals.NegotiationProposalTests):
+@override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+                   KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
+class NegotiationExecutionPreparationTests(APITestCase):
+    setUp = test_negotiation_proposals.NegotiationProposalTests.setUp
+    account = test_negotiation_proposals.NegotiationProposalTests.account
+    client_for = test_negotiation_proposals.NegotiationProposalTests.client_for
+    case = test_negotiation_proposals.NegotiationProposalTests.case
+    propose = test_negotiation_proposals.NegotiationProposalTests.propose
+
     def accepted(self, refund=5000):
         case = self.case()
         proposal = self.propose(case, refund=refund)

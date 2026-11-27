@@ -9,6 +9,7 @@ from rest_framework.test import APIClient, APITransactionTestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_console_user, make_provider
+from stores.context import current_store, store_context
 from wallet.models import SystemConfig, Transaction, WithdrawRequest
 from wallet.services import get_wallet
 
@@ -57,10 +58,13 @@ class WithdrawClaimMySQLRaceTest(APITransactionTestCase):
 
         def race(action, payload):
             barrier = Barrier(2)
+            store = current_store()
+
             def worker(account):
                 close_old_connections()
                 try:
-                    actor = client_for(account)
+                    with store_context(store):
+                        actor = client_for(account)
                     barrier.wait(timeout=10)
                     response = actor.post(url + action + '/', payload, format='json')
                     return account.pk, response.status_code, response.data['code']
@@ -70,7 +74,7 @@ class WithdrawClaimMySQLRaceTest(APITransactionTestCase):
                 return list(pool.map(worker, staff))
 
         claims = race('claim', {})
-        self.assertEqual(sorted(status for _, status, _ in claims), [200, 409], claims)
+        self.assertEqual(sorted((status, code) for _, status, code in claims), [(200, 0), (409, 409)])
         winner = next(pk for pk, status, _ in claims if status == 200)
         loser = next(pk for pk, status, _ in claims if status == 409)
         withdrawal = WithdrawRequest.objects.get(pk=withdrawal_id)
@@ -81,17 +85,13 @@ class WithdrawClaimMySQLRaceTest(APITransactionTestCase):
 
         winner_account = next(account for account in staff if account.pk == winner)
         current_claim = ok(client_for(winner_account).get(url))
-        reviews = race('approve', {'payout_reference': 'ISOLATED-PAYOUT-REFERENCE',
-                                   'expected_claimed_at': current_claim['claimed_at']})
-        self.assertEqual(next(status for pk, status, _ in reviews if pk == winner), 200, reviews)
-        loser_response = next((status, code) for pk, status, code in reviews if pk == loser)
-        # Some established API failures use HTTP 200 with a non-zero envelope.
-        self.assertIn(loser_response[0], (200, 400, 409), reviews)
-        self.assertIn(loser_response[1], (400, 409), reviews)
+        reviews = race('approve', {'expected_claimed_at': current_claim['claimed_at']})
+        self.assertCountEqual(reviews, [(winner, 200, 0), (loser, 409, 409)])
         withdrawal.refresh_from_db()
-        self.assertEqual(withdrawal.status, WithdrawRequest.Status.APPROVED)
+        self.assertEqual(withdrawal.status, WithdrawRequest.Status.STORE_APPROVED)
         self.assertEqual(withdrawal.auditor_account_id, winner)
         wallet.refresh_from_db()
-        self.assertEqual((wallet.balance, wallet.frozen_amount), (40000, 0))
-        self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='WITHDRAW', status='SUCCESS').count(), 1)
-        self.assertEqual(Transaction.objects.filter(tx_type='WITHDRAW_TAX', amount=400).count(), 1)
+        self.assertEqual((wallet.balance, wallet.frozen_amount), (40000, 20000))
+        self.assertEqual(list(Transaction.objects.filter(wallet=wallet).values_list('tx_type', 'status', 'amount')),
+                         [('WITHDRAW', 'PENDING', -20000)])
+        self.assertFalse(Transaction.objects.filter(tx_type='WITHDRAW_TAX').exists())

@@ -1,19 +1,20 @@
 """Real withdrawal workflow and receipt states used by the provider UI."""
-import os
-from unittest import skipUnless
-
 from django.test import override_settings
 from django.core.cache import cache
+from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_console_user, make_provider
-from wallet.models import IdempotencyKey, SystemConfig, WithdrawRequest
+from stores.models import PlatformAccount, PlatformRoleGrant
+from stores.platform_auth import issue_tokens
+from wallet.models import IdempotencyKey, SystemConfig, WithdrawalPlatformEvent, WithdrawRequest
 from wallet.services import get_wallet
 
 
-@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'withdraw-workflow-tests'}})
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, PLATFORM_IDENTITY_ENABLED=True,
+                   CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'withdraw-workflow-tests'}})
 class WithdrawalFeedbackRealTest(APITestCase):
     def setUp(self):
         cache.clear()
@@ -55,6 +56,19 @@ class WithdrawalFeedbackRealTest(APITestCase):
         return {'amount': 20000, 'withdrawal_account_id': row['id'],
                 'expected_payee_version': row['version'], 'client_request_id': request_id}
 
+    def record_platform_payment(self, request_id, reference, amount_fen):
+        finance = PlatformAccount.objects.create(username='feedback-platform-finance', phone='13800001111',
+                                                  is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug='shenglang')
+        client = APIClient(HTTP_HOST='admin.esports.club')
+        client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_tokens(finance, 'SMS', finance.phone)[0])
+        url = f'/api/admin/platform/withdrawals/shenglang/{request_id}/'
+        self.ok(client.post(url + 'approve', {'client_request_id': 'feedback-finance-approve'}, format='json'))
+        self.ok(client.post(url + 'paid', {
+            'client_request_id': 'feedback-finance-paid', 'payout_reference': reference,
+            'paid_amount_fen': amount_fen, 'paid_at': timezone.now().isoformat(),
+        }, format='json'))
+
     def test_pending_queue_prioritizes_oldest_request_across_pages(self):
         payee = self.bind('queue-account-1234')
         ids = [self.ok(self.provider_client.post('/api/wallet/withdraw/',
@@ -69,8 +83,6 @@ class WithdrawalFeedbackRealTest(APITestCase):
         all_rows = self.ok(self.staff_client.get('/api/admin/withdrawals/'))['data']['list']
         self.assertEqual(all_rows[0]['id'], ids[2])
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算并登记打款，已被两段式取代（18-盘点提现两段收敛）；排队/回执现行用例不受影响，最终联调启用')
     def test_provider_sees_claim_release_and_recorded_payout(self):
         payee = self.bind('status-account-1234')
         created = self.ok(self.provider_client.post('/api/wallet/withdraw/',
@@ -95,14 +107,14 @@ class WithdrawalFeedbackRealTest(APITestCase):
         self.assertEqual((current()['status'], current()['processing']), ('PENDING', False))
         second = self.ok(self.staff_client.post(f'/api/admin/withdrawals/{withdraw_id}/claim/'))['data']
         self.ok(self.staff_client.post(f'/api/admin/withdrawals/{withdraw_id}/approve/', {
-            'payout_reference': 'ISOLATED-PAYOUT', 'expected_claimed_at': second['claimed_at'],
+            'expected_claimed_at': second['claimed_at'],
         }, format='json'))
+        self.assertEqual((current()['status'], current()['payout_reference']), ('STORE_APPROVED', ''))
+        self.record_platform_payment(withdraw_id, 'ISOLATED-PAYOUT', created['actual_amount'])
         paid = current()
         self.assertEqual((paid['status'], paid['processing'], paid['payout_reference']),
-                         ('APPROVED', False, 'ISOLATED-PAYOUT'))
+                         ('PAID', False, 'ISOLATED-PAYOUT'))
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算并登记打款，已被两段式取代（18-盘点提现两段收敛）；排队/回执现行用例不受影响，最终联调启用')
     def test_pending_approval_and_changed_account_keep_real_snapshot(self):
         original = self.bind('first-account-1234')
         first_payload = self.payload(original, 'withdraw-first-receipt')
@@ -119,19 +131,14 @@ class WithdrawalFeedbackRealTest(APITestCase):
         first_id = first['data']['request']['id']
         claim = self.ok(self.staff_client.post(f'/api/admin/withdrawals/{first_id}/claim/'))['data']
         self.ok(self.staff_client.post(f'/api/admin/withdrawals/{first_id}/approve/',
-                                       {'payout_reference': 'LOCAL-TEST-TRANSFER', 'expected_claimed_at': claim['claimed_at']}, format='json'))
+                                       {'expected_claimed_at': claim['claimed_at']}, format='json'))
+        self.record_platform_payment(first_id, 'LOCAL-TEST-TRANSFER', 19600)
         inbox = self.ok(self.provider_client.get('/api/messages/'))['data']['messages']
-        paid = next(message for message in inbox if message['title'] == '提现审核通过')
-        self.assertIn('人民币 ¥196.00', paid['preview'])
-        message = self.ok(self.provider_client.get(f"/api/messages/{paid['id']}/"))['data']
-        self.assertIn('已登记打款人民币 ¥196.00', message['detail'])
-        self.assertIn('折合 1960 浪花', message['detail'])
-        self.assertIn('代扣税', message['detail'])
-        self.assertNotIn('将结算', message['detail'])
+        self.assertEqual([message['title'] for message in inbox].count('提现已登记打款'), 1)
         rows = self.ok(self.provider_client.get('/api/wallet/withdraw/'))['data']['requests']
         history = {row['id']: row for row in rows}
         self.assertEqual((history[first_id]['status'], history[first_id]['payee_account'], history[first_id]['payout_reference']),
-                         ('APPROVED', 'first-account-1234', 'LOCAL-TEST-TRANSFER'))
+                         ('PAID', 'first-account-1234', 'LOCAL-TEST-TRANSFER'))
         self.assertEqual((history[second['data']['request']['id']]['status'], history[second['data']['request']['id']]['payee_account']),
                          ('PENDING', 'second-account-5678'))
         self.wallet.refresh_from_db()
@@ -156,16 +163,14 @@ class WithdrawalFeedbackRealTest(APITestCase):
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
         self.assertEqual(WithdrawRequest.objects.filter(account=self.account).count(), 1)
 
-    @skipUnless(os.environ.get('XA_WITHDRAW_SINGLE_STAGE_LEGACY') == '1',
-                '本用例假定门店 approve 带 payout_reference 即终审结算并登记打款，已被两段式取代（18-盘点提现两段收敛）；排队/回执现行用例不受影响，最终联调启用')
-    def test_approval_message_preserves_actual_payout_cents(self):
+    def test_platform_payment_preserves_actual_payout_cents(self):
         account = self.bind('local-account-1234')
         payload = {**self.payload(account, 'withdraw-cents'), 'amount': 20001}
         request = self.ok(self.provider_client.post('/api/wallet/withdraw/', payload, format='json'))['data']['request']
         self.assertEqual(request['actual_amount'], 19601)
         claim = self.ok(self.staff_client.post(f"/api/admin/withdrawals/{request['id']}/claim/"))['data']
         self.ok(self.staff_client.post(f"/api/admin/withdrawals/{request['id']}/approve/",
-                                      {'payout_reference': 'LOCAL-CENTS-TEST', 'expected_claimed_at': claim['claimed_at']}, format='json'))
-        inbox = self.ok(self.provider_client.get('/api/messages/'))['data']['messages']
-        paid = next(message for message in inbox if message['title'] == '提现审核通过')
-        self.assertIn('人民币 ¥196.01', paid['preview'])
+                                      {'expected_claimed_at': claim['claimed_at']}, format='json'))
+        self.record_platform_payment(request['id'], 'LOCAL-CENTS-TEST', request['actual_amount'])
+        payment = WithdrawalPlatformEvent.objects.get(withdrawal_id=request['id'], action='paid')
+        self.assertEqual(payment.detail['paid_amount_fen'], 19601)

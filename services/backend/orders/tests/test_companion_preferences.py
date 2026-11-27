@@ -85,16 +85,20 @@ class CompanionPreferenceTest(APITestCase):
         self.assertEqual(self.client.post(f'/api/orders/orders/{order.pk}/grab/').data['code'],400)
         self.client.force_authenticate(self.female)
         self.assertEqual(self.client.post(f'/api/orders/orders/{order.pk}/grab/').data['code'],0)
-    @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',
-                '客服指派性别校验旧旅程已被抢单池取代（assign 恒回 409，18-盘点客服安排抢单）；最终联调启用')
-    def test_staff_assignment_cannot_bypass_gender(self):
-        order=self.pending(provider_gender='FEMALE');self.client.force_authenticate(make_superuser())
-        response=self.client.post(f'/api/admin/orders/{order.pk}/assign/',{'provider_id':self.male_account.pk},format='json')
-        self.assertEqual(response.data['code'],400,response.data);order.refresh_from_db();self.assertIsNone(order.provider_id)
-    def test_staff_quick_dispatch_validates_gender_before_debit(self):
+    def test_staff_quick_dispatch_rejects_manual_provider_even_when_gender_matches(self):
         self.client.force_authenticate(make_superuser())
-        response=self.client.post('/api/admin/orders/dispatch/',{'customer_id':self.boss.pk,'service_id':self.service.pk,'provider_gender':'FEMALE','provider_id':self.male.pk},format='json')
-        self.assertEqual(response.data['code'],400,response.data);self.wallet.refresh_from_db();self.assertEqual(self.wallet.balance,100000)
+        for provider in (self.male, self.female):
+            with self.subTest(gender=provider.escort_profile.gender):
+                response = self.client.post('/api/admin/orders/dispatch/', {
+                    'customer_id': self.boss.pk, 'service_id': self.service.pk,
+                    'provider_gender': 'FEMALE', 'provider_id': provider.pk,
+                }, format='json')
+                self.assertEqual((response.status_code, response.data['code']), (400, 400), response.data)
+                self.assertEqual(response.data['msg'], '客服代下新单统一进入抢单池，请勿指定陪玩')
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 100000)
+        self.assertFalse(Order.objects.filter(customer_account=self.account).exists())
+        self.assertFalse(self.wallet.transactions.exists())
     def test_recent_is_account_scoped_distinct_bounded_and_includes_double(self):
         providers=[make_provider() for _ in range(5)];accounts=[self.link(p) for p in providers]
         for user,account in zip(providers,accounts): self.pending(provider=user,provider_account=account)

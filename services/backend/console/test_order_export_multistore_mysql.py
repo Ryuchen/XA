@@ -179,12 +179,15 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
         ):
             with self.subTest(store=store.slug):
                 client = self.client_for(token)
+                unfiltered = client.get(URL)
+                _, unfiltered_rows = self.rows(unfiltered)
+                self.assertEqual([dict(zip(unfiltered_rows[9], row))['订单号'] for row in unfiltered_rows[10:]], [own_no])
+                self.assertNotIn(other_no.encode(), unfiltered.content)
                 response = client.get(URL, {'order_no_exact': own_no})
                 row, rows = self.rows(response)
                 watermark = dict(rows[:8])
                 self.assertEqual(row['订单号'], own_no)
                 self.assertEqual(row['门店'], store.slug)
-                self.assertNotIn(other_no.encode(), response.content)
                 self.assertEqual(watermark['门店'], f'{store.name}（{store.slug}）')
                 self.assertNotIn(other_slug, watermark['门店'])
                 self.assertIn(response['X-Export-Id'].encode(), response.content)
@@ -202,7 +205,7 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
                 exports.append((audit.export_id, store.slug))
 
         self.assertEqual(len(set(exports)), 2)
-        self.assertEqual(StoreOrderExportAudit.objects.filter(status_code=200).count(), 2)
+        self.assertEqual(StoreOrderExportAudit.objects.filter(status_code=200).count(), 4)
 
     @skipUnless(connection.vendor == 'mysql', 'SHOW SESSION STATUS requires the registered MySQL test database')
     def test_read_only_export_does_not_write_any_store_business_table(self):
