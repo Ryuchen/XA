@@ -252,6 +252,10 @@ def validate_reservation_provider_availability(profile):
     capacity place, but an offline or deposit-ineligible provider cannot be
     invited to it.
     """
+    from users.recruitment_eligibility import recruitment_acceptance_error
+    reason = recruitment_acceptance_error(profile.account)
+    if reason:
+        raise ReservationError(reason)
     from wallet.refund_deposit import protection_enabled
     if protection_enabled() and profile.account_id:
         from wallet.models import RefundDepositDeficit

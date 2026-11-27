@@ -263,6 +263,22 @@ class ProviderRegistrationTests(APITestCase):
         self.assertEqual(AdminAuditLog.objects.filter(path=url, status_code=201).count(), 1)
         self.assertEqual(CashDepositTopup.objects.filter(source_registration=application).count(), 1)
 
+        from orders.reservation_services import ReservationError, validate_reservation_provider_availability
+        profile = EscortProfile.objects.get(account=account)
+        profile.status = EscortProfile.Status.AVAILABLE
+        profile.save(update_fields=['status'])
+        with override_settings(PROVIDER_WECHAT_GATE_ENABLED=False):
+            self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), '')
+            validate_reservation_provider_availability(profile)
+            ClubAccount.objects.filter(pk=account.pk).update(business_cycle=account.business_cycle + 1)
+            profile.refresh_from_db()
+            reason = '本店招聘录取凭证待核对，请完成当前周期录取'
+            self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), reason)
+            with self.assertRaisesMessage(ReservationError, reason):
+                validate_reservation_provider_availability(profile)
+            self.assertEqual(profile.order_acceptance_error(reservation_confirmed_at=time,
+                                                             require_current_schedule=False), '')
+
     def test_missing_corrupt_and_oversize_photos_and_invalid_identity_are_rejected(self):
         bad_identity = self.payload(id_number=self.identity()[:-1]+'A')
         missing = self.payload()

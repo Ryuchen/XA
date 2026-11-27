@@ -411,6 +411,11 @@ class EscortProfile(models.Model):
         # conversion validates the recorded participants and cycles itself.
         if account and not account.license_membership_active and reservation_confirmed_at is None:
             return '陪玩已退出门店，请重新入驻后接单'
+        if account and reservation_confirmed_at is None:
+            from .recruitment_eligibility import recruitment_acceptance_error
+            reason = recruitment_acceptance_error(account)
+            if reason:
+                return reason
         if not self.is_verified:
             return '陪玩尚未通过认证'
         from django.conf import settings

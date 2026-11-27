@@ -391,6 +391,10 @@ def decide(booking_id, actor, *, accept, reason='', decision_key=None):
         if clock_decision.state != 'PENDING':
             require_before(clock_decision)
         if accept:
+            from users.recruitment_eligibility import recruitment_acceptance_error
+            error = recruitment_acceptance_error(current_actor)
+            if error:
+                raise ReservationError(error)
             if settings.PROVIDER_WECHAT_GATE_ENABLED:
                 error = profiles[actor.pk].wechat_acceptance_error()
                 if error:
