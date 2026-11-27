@@ -497,6 +497,7 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orders.tasks.check_pending_timeouts',
         'schedule': 60.0,
     },
+    'expire-staff-auditions': {'task': 'orders.tasks.expire_staff_auditions', 'schedule': 60.0},
     # 每 5 分钟扫描到期封禁并自动解封。封禁到期属于「多关几分钟没人受伤、
     # 但一直关着就是事故」的场景，5 分钟粒度足够，也不必每分钟空扫一次。
     'lift-expired-bans': {

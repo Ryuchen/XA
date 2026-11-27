@@ -1592,6 +1592,9 @@ class ReservationClockReceipt(models.Model):
 
 
 from .applications_models import OrderApplication  # noqa: E402,F401
+from .staff_audition_models import (  # noqa: E402,F401
+    StaffAudition, StaffAuditionCandidate, StaffAuditionConfirmation, StaffAuditionGroup,
+)
 
 from .traffic_models import OrderTrafficConfig  # noqa: E402,F401
 

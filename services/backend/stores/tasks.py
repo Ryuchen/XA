@@ -5,6 +5,7 @@ from celery import Task
 PERIODIC_STORE_TASKS = frozenset({
     'orders.tasks.award_continuations',
     'orders.tasks.expire_reservations',
+    'orders.tasks.expire_staff_auditions',
     'orders.tasks.recover_room_image_uploads',
     'orders.tasks.auto_confirm_room_orders',
     'orders.tasks.check_pending_timeouts',

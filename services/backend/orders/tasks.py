@@ -44,6 +44,12 @@ def expire_reservations() -> int:
 
 
 @shared_task
+def expire_staff_auditions() -> int:
+    from .staff_auditions import expire_due_auditions
+    return expire_due_auditions()
+
+
+@shared_task
 def recover_room_image_uploads():
     from .room_image_recovery import recover_stale_uploads
     return recover_stale_uploads()

@@ -210,7 +210,13 @@ from .order_export_view import StaffOrderExportView
 from .order_export_audit import PlatformOrderExportAuditView, StaffOrderExportAuditView
 from .order_settlement_breakdown import StaffOrderSettlementBreakdownView
 
+from orders.staff_audition_views import StaffAuditionActionView, StaffAuditionGroupView, StaffAuditionView
+
 urlpatterns = [
+    path('staff-auditions/groups/', StaffAuditionGroupView.as_view()),
+    path('staff-auditions/', StaffAuditionView.as_view()),
+    path('staff-auditions/<int:audition_id>/', StaffAuditionView.as_view()),
+    path('staff-auditions/<int:audition_id>/<str:action>/', StaffAuditionActionView.as_view()),
     path('config/referral-draft/', ReferralConfigView.as_view()),
     path('providers/<int:account_id>/retirement/', ProviderRetirementView.as_view()),
     path('continuations/', ContinuationReviewView.as_view()),

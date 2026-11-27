@@ -71,8 +71,21 @@ from .addon_refund import (
 from .addon_handover import UserAddonHandoverListView, UserAddonHandoverDecisionView
 from .addon_completion import UserAddonCompletionView
 from .grab_team_flow import TeamInviteView, TeamInvitationsView, TeamActionView
+from .staff_audition_views import (
+    AuditionCandidateActionView, AuditionCandidateView, AuditionDetailView, AuditionListView, AuditionTeammateView,
+    BossAuditionActionView,
+)
 
 urlpatterns = [
+    path('staff-auditions/', AuditionListView.as_view()),
+    path('staff-auditions/<int:audition_id>/', AuditionDetailView.as_view()),
+    path('staff-auditions/<int:audition_id>/teammates/', AuditionTeammateView.as_view()),
+    path('staff-auditions/<int:audition_id>/candidates/', AuditionCandidateView.as_view()),
+    path('staff-auditions/<int:audition_id>/candidates/<int:candidate_id>/confirm/',
+         AuditionCandidateActionView.as_view(), {'action': 'confirm'}),
+    path('staff-auditions/<int:audition_id>/candidates/<int:candidate_id>/withdraw/',
+         AuditionCandidateActionView.as_view(), {'action': 'withdraw'}),
+    path('staff-auditions/<int:audition_id>/<str:action>/', BossAuditionActionView.as_view()),
     path('orders/<int:order_id>/continuation/', ContinuationClaimView.as_view()),
     path('orders/<int:order_id>/grab-team/', TeamInviteView.as_view()),
     path('grab-team/invitations/', TeamInvitationsView.as_view()),

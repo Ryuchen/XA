@@ -137,13 +137,23 @@ def _ticket_matches_account(grant, account):
     return True
 
 
-def private_media_url(request, field):
+def _may_read_grant(account, obj, audition_candidate):
+    if audition_candidate is None:
+        return may_read(account, obj)
+    if (obj._meta.label_lower != 'users.voicerecording' or not account or not account.is_active
+            or not account.can_login or not account.license_membership_active):
+        return False
+    from orders.staff_auditions import can_listen
+    return can_listen(account, obj, audition_candidate)
+
+
+def private_media_url(request, field, *, audition_candidate=None):
     if current_store() is None:
         return ''
     account = getattr(request, 'account', None)
     obj = field.instance
     label = obj._meta.label_lower
-    if field.field.name not in PRIVATE_FIELDS.get(label, ()) or not may_read(account, obj):
+    if field.field.name not in PRIVATE_FIELDS.get(label, ()) or not _may_read_grant(account, obj, audition_candidate):
         return ''
     if not obj.pk or not field:
         return ''
@@ -154,6 +164,7 @@ def private_media_url(request, field):
         'model': label, 'pk': obj.pk,
         'field': field.field.name, 'file': _fingerprint(field),
         'store_slug': store_slug(),
+        **({'audition_candidate': audition_candidate} if audition_candidate is not None else {}),
     }, salt=SALT, compress=True)
     url = with_store_query(f'/api/media/private/{ticket}/')
     return request.build_absolute_uri(url) if hasattr(request, 'build_absolute_uri') else url
@@ -180,7 +191,8 @@ class RenewPrivateMediaView(APIView):
             if grant['field'] not in PRIVATE_FIELDS.get(grant['model'], ()):
                 raise Http404
             obj = apps.get_model(grant['model']).objects.filter(pk=grant['pk']).first()
-            if obj is None or not may_read(request.account, obj):
+            audition_candidate = grant.get('audition_candidate')
+            if obj is None or not _may_read_grant(request.account, obj, audition_candidate):
                 raise Http404
             field = getattr(obj, grant['field'])
             if not field or _fingerprint(field) != grant['file']:
@@ -189,7 +201,8 @@ class RenewPrivateMediaView(APIView):
                 from users.voice_availability import recording_available
                 if not recording_available(obj, verify_content=True):
                     raise Http404
-            return Response({'code': 0, 'data': {'url': private_media_url(request, field)}})
+            return Response({'code': 0, 'data': {'url': private_media_url(request, field,
+                                                                         audition_candidate=audition_candidate)}})
         except (signing.BadSignature, KeyError, TypeError, ValueError, Http404):
             return Response({'code': 404, 'msg': '图片已变更或无查看权限，请刷新列表'}, status=404)
 
@@ -220,7 +233,8 @@ def private_media(request, ticket):
             raise Http404
         account = ClubAccount.objects.filter(pk=grant['account']).first()
         obj = apps.get_model(label).objects.filter(pk=grant['pk']).first()
-        if obj is None or not _ticket_matches_account(grant, account) or not may_read(account, obj):
+        if (obj is None or not _ticket_matches_account(grant, account)
+                or not _may_read_grant(account, obj, grant.get('audition_candidate'))):
             raise Http404
         field = getattr(obj, field_name)
         if not field or _fingerprint(field) != grant['file']:

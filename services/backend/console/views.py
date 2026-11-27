@@ -2338,13 +2338,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return self._quick_dispatch(request)
         return self._quick_dispatch(request)
 
-    def _quick_dispatch(self, request):
-        """客服代派单：替指定老板下单（扣其钱包余额），可选直接指派陪玩。
-
-        资金口径复用 C 端下单流程：立即扣减目标老板余额，生成 PAID 订单并落拆账字段；
-        结算仍在订单完成/报单审核时进行。指派陪玩则订单直接转 GRABBED 并置陪玩 BUSY，
-        留空则保持 PENDING 并投递超时自动取消任务。
-        """
+    def _quick_dispatch(self, request, *, audition_payment=None):
+        """普通客服代下单入抢单池；只有锁定的站内试音确认可以指定已选陪玩。"""
         replayed, replay_reason = peek_fund_write(
             account=request.account, request_id=request.data.get('client_request_id'),
         )
@@ -2373,10 +2368,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             request.data.get(field, '')) for field in ORDER_ACCOUNT_FIELDS}
 
         try:
-            customer_account = _business_account(
-                customer_id,
-                ClubAccount.AccountType.BOSS,
-            )
+            if audition_payment is not None:
+                customer_account = ClubAccount.objects.filter(pk=customer_id, account_type='BOSS').first()
+            else:
+                customer_account = _business_account(customer_id, ClubAccount.AccountType.BOSS)
             if customer_account is None:
                 raise ClubAccount.DoesNotExist
             mapping = LegacyAccountMap.objects.filter(account=customer_account).first()
@@ -2428,16 +2423,16 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 400, 'msg': str(exc)}, status=400)
         # 去除空项
         providers_input = [p for p in providers_input if p and p.get('provider_id')]
-        if providers_input or request.data.get('provider_id'):
+        if audition_payment is None and (providers_input or request.data.get('provider_id')):
             return Response({'code': 400, 'msg': '客服代下新单统一进入抢单池，请勿指定陪玩'}, status=400)
         from orders.grab_single_flow import enabled as single_grab_enabled
         from orders.grab_team_flow import enabled as team_grab_enabled
         window_available = team_grab_enabled() if escort_mode == Order.EscortMode.DOUBLE else single_grab_enabled()
-        if not window_available:
+        if audition_payment is None and not window_available:
             return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
                              'msg': '抢单暂不可用，请稍后代下单'}, status=503)
         expected = 2 if escort_mode == Order.EscortMode.DOUBLE else 1
-        if providers_input and len(providers_input) != expected:
+        if (providers_input or audition_payment is not None) and len(providers_input) != expected:
             return Response({
                 'code': 400,
                 'msg': f'{"双陪需指定 2 名" if expected == 2 else "单陪最多 1 名"}打手',
@@ -2452,10 +2447,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         provider_objs = []
         for item in providers_input:
             try:
-                provider_account = _business_account(
-                    item['provider_id'],
-                    ClubAccount.AccountType.PROVIDER,
-                )
+                if audition_payment is not None:
+                    provider_account = ClubAccount.objects.filter(pk=item['provider_id'], account_type='PROVIDER').first()
+                else:
+                    provider_account = _business_account(item['provider_id'], ClubAccount.AccountType.PROVIDER)
                 if provider_account is None:
                     raise ClubAccount.DoesNotExist
                 pu = _legacy_user_for_account(provider_account)
@@ -2526,7 +2521,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             points_quote, points_receipt_token = verify_checkout_quote(customer_account, quote_data, points_token)
             amount = points_quote['calculation']['payable_units']
         boss_confirmation_method = request.data.get('boss_confirmation_method', '')
-        confirmation_required = bool(points_quote or getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)
+        confirmation_required = bool(audition_payment or points_quote or getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)
                                      or discount_enabled)
         if confirmation_required:
             if not isinstance(boss_confirmation_method, str) or not 2 <= len(boss_confirmation_method.strip()) <= 50:
@@ -2683,8 +2678,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         [account.pk for account, _pu, _item in provider_objs])}
                 except ValueError as exc:
                     return Response({'code': 409, 'msg': str(exc)}, status=409)
+            current_profiles = []
             for row_account, _pu, _item in provider_objs:
                 profile = EscortProfile.objects.select_related('account', 'user', 'level').get(account=row_account)
+                current_profiles.append(profile)
                 reject = profile.order_acceptance_error(service, provider_gender=provider_gender)
                 if reject:
                     return Response({'code': 400, 'msg': reject})
@@ -2719,22 +2716,36 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 verify_paid_scope(service.pk, paid_scope)
             except ValueError as exc:
                 return Response({'code': 409, 'errorCode': 'SERVICE_CHANGED', 'msg': str(exc)}, status=409)
-            if referral_lifecycle is not None:
+            def check_dispatch_referral():
+                if referral_lifecycle is None:
+                    return None
                 buyer_id, referral_snapshot = referral_lifecycle
                 if customer_account.pk != buyer_id:
                     return Response({'code': 409, 'msg': '老板账号已变化，请重新下单'}, status=409)
                 from orders.referral_cycle import validate
                 buyer_locked = ClubAccount.objects.select_for_update().get(pk=buyer_id)
                 try:
-                    validate(referral_snapshot, buyer_locked, customer, [])
+                    validate(referral_snapshot, buyer_locked, customer, [row[0] for row in provider_objs])
                 except ValueError as exc:
                     return Response({'code': 409, 'msg': str(exc)}, status=409)
+
+            if audition_payment is None and (denied := check_dispatch_referral()) is not None:
+                return denied
             wallet = get_wallet(
                 user=customer, account=customer_account, for_update=True,
             )
+            # Match boss retirement's wallet -> account lock order when using
+            # the audition authorization, including installations without referral integration.
+            if audition_payment is not None:
+                if (denied := check_dispatch_referral()) is not None:
+                    return denied
+                if referral_lifecycle is None:
+                    ClubAccount.objects.select_for_update().get(pk=customer_account.pk)
             if not wallet.is_active:
                 return Response({'code': 403, 'msg': '该老板钱包不可用'})
             if wallet.balance < amount:
+                if audition_payment is not None:
+                    return Response({'code': 409, 'msg': '老板钱包余额不足，请通知老板核对'}, status=409)
                 return Response({'code': 400, 'msg': f'该老板{current_currency_name()}不足，请先通过企微客服充值'})
             from engagement.funding_wallet import funding_quote
             funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount)
@@ -2756,9 +2767,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if safe_box_subsidy_basis and vip_safe_box_subsidy_basis(
                     customer_account, service, game_rounds, locked_coupon, pricing) != safe_box_subsidy_basis:
                 raise rest_serializers.ValidationError('安全箱优惠资格已变化，请重新报价')
+            receipt_scope = 'admin.dispatch'
+            if audition_payment is not None:
+                audition_payment.verify_locked(locked_service, current_profiles, pricing, promotion, locked_coupon,
+                                              gift_balance_amount, compensation_balance_amount)
+                receipt_scope = 'staff_audition.execute'
             allowed, reason = claim_fund_write(
                 account=request.account, request_id=request.data.get('client_request_id'),
-                scope='admin.dispatch',
+                scope=receipt_scope,
                 fingerprint=(f'{customer_account.pk}:{service.pk}:{game_rounds}:{amount}:{picked_ids}:{provider_gender}'
                              f':support={request.data.get("support_contact_id") or ""}'
                              f':gift={gift_balance_amount}:compensation={compensation_balance_amount}:confirmation={boss_confirmation}'
@@ -2777,7 +2793,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 customer=customer,
                 customer_account=customer_account,
                 support_contact=support_contact,
-                responsible_staff_id=support_contact.staff_account_id if support_contact else None,
+                responsible_staff_id=(request.account.pk if audition_payment is not None else
+                                      support_contact.staff_account_id if support_contact else None),
                 provider=provider,
                 provider_account=provider_account,
                 service=service,
@@ -2786,7 +2803,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 **game_fields,
                 remark=remark,
                 status=Order.Status.PENDING,
-                dispatch_route=(Order.DispatchRoute.STAFF if (getattr(settings, 'GRAB_POOL_ENTRY_SNAPSHOT_ENABLED', False)
+                dispatch_route=(Order.DispatchRoute.STAFF if (audition_payment is not None
+                                or getattr(settings, 'GRAB_POOL_ENTRY_SNAPSHOT_ENABLED', False)
                                 or getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False))
                                 else Order.DispatchRoute.PUBLIC),
                 escort_mode=escort_mode,
@@ -2798,7 +2816,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 provider_gender=provider_gender,
                 payment_status=Order.PaymentStatus.PAID,
                 pending_timeout_minutes=timeout_minutes,
-                auto_cancel_at=pending_timeout_deadline(minutes=timeout_minutes),
+                auto_cancel_at=None if audition_payment is not None else pending_timeout_deadline(minutes=timeout_minutes),
                 original_amount=pricing.original_amount,
                 boss_discount=pricing.boss_discount,
                 promo_discount=pricing.promo_discount,
@@ -2844,6 +2862,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     'compensation_balance_amount': compensation_balance_amount,
                     'points_hundredths': points_quote['calculation']['points_hundredths'] if points_quote else 0,
                     'recorded_at': timezone.now().isoformat()}
+                if audition_payment is not None:
+                    order.funding_confirmation.update(audition_payment.audit())
                 order.save(update_fields=['funding_confirmation'])
             from engagement.service_funding_route import use_order_funding_allocation
             funding_allocated = use_order_funding_allocation(amount=amount,
@@ -2920,6 +2940,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         operator=request.legacy_user,
                         operator_account=request.account,
                         action=OrderStatusLog.Action.ASSIGN,
+                        reason='客服根据老板试音确认派单' if audition_payment is not None else '',
                         side_effect=side_effect,
                         update_fields=['provider', 'provider_account', 'provider_name_snapshot'],
                     )
@@ -2927,28 +2948,38 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     transaction.set_rollback(True)
                     return Response({'code': 400, 'msg': str(exc) or '指派失败'})
 
-                for row in provider_rows:
+                if audition_payment is not None:
+                    from orders.staff_auditions import notice
+                    audition = audition_payment.audition
+                    for row in provider_rows:
+                        account = row['provider_account']
+                        notice(audition, account.pk, '客服已按试音确认派单', cycle=account.business_cycle,
+                               order_id=order.pk, is_provider=True)
+                    notice(audition, audition.boss_id, '客服已按你的试音确认付款派单', cycle=audition.boss_cycle,
+                           order_id=order.pk)
+                else:
+                    for row in provider_rows:
+                        _push_message_safe(
+                            recipient_id=row['provider'].id,
+                            recipient_account_id=row['provider_account'].pk,
+                            title='客服派单给你',
+                            preview=f'客服为你派单「{order.service_name_snapshot}」，请尽快开始服务',
+                            msg_type='ORDER',
+                            assignment_alert=True,
+                            related_order_id=order.id,
+                        )
+                    participant_names = [row['provider_account'].escort_profile.display_name
+                                         or row['provider'].nickname or row['provider'].username for row in provider_rows]
+                    from stores.display import provider_display_name
+                    participant_names = [provider_display_name(name) for name in participant_names]
                     _push_message_safe(
-                        recipient_id=row['provider'].id,
-                        recipient_account_id=row['provider_account'].pk,
-                        title='客服派单给你',
-                        preview=f'客服为你派单「{order.service_name_snapshot}」，请尽快开始服务',
+                        recipient_id=order.customer_id,
+                        recipient_account_id=order.customer_account_id,
+                        title='已为你指派双陪' if len(participant_names) == 2 else '已为你指派大神',
+                        preview=f'{"、".join(participant_names)}已接单你的「{order.service_name_snapshot}」',
                         msg_type='ORDER',
-                        assignment_alert=True,
                         related_order_id=order.id,
                     )
-                participant_names = [row['provider_account'].escort_profile.display_name
-                                     or row['provider'].nickname or row['provider'].username for row in provider_rows]
-                from stores.display import provider_display_name
-                participant_names = [provider_display_name(name) for name in participant_names]
-                _push_message_safe(
-                    recipient_id=order.customer_id,
-                    recipient_account_id=order.customer_account_id,
-                    title='已为你指派双陪' if len(participant_names) == 2 else '已为你指派大神',
-                    preview=(f'{"、".join(participant_names)}已接单你的「{order.service_name_snapshot}」'),
-                    msg_type='ORDER',
-                    related_order_id=order.id,
-                )
             else:
                 # quick_dispatch itself is atomic: workers must not receive an
                 # order ID before its debit and order have committed.
@@ -2967,7 +2998,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
             # A rolled-back order must not be broadcast to other clients.
             transaction.on_commit(lambda order=order: notify_order_update(order))
-            return fund_success(request, 'admin.dispatch', data=self.get_serializer(order).data, msg='派单成功')
+            result = {'id': order.pk, 'order_no': order.order_no} if audition_payment else self.get_serializer(order).data
+            return fund_success(request, receipt_scope, data=result, msg='派单成功')
 
     @action(detail=True, methods=['post'])
     def start(self, request, pk=None):
