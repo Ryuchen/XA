@@ -152,13 +152,9 @@ def clearance_facts(account, *, aftersale_windows=None):
         if len(matches) != 1 or len(rewards) != 1:
             paid_review += 1
             continue
-        reward, tx = rewards[0], rewards[0].transaction
+        reward = rewards[0]
         if (matches[0].get('provider_business_cycle') != reward.provider_business_cycle
-                or tx.order_id != claim.continuation_order_id or tx.wallet.account_id != account.pk
-                or tx.wallet.user_id != matches[0].get('provider_id') or tx.tx_type != 'REWARD'
-                or tx.status != 'SUCCESS' or reward.amount != 500 or tx.amount != reward.amount
-                or tx.reversal_of_id or tx.reversals.exists()
-                or tx.balance_after != tx.balance_before + tx.amount):
+                or not reward.has_verified_payment()):
             paid_review += 1
     if paid_review:
         blockers.append('续单奖励到账凭证待核对')

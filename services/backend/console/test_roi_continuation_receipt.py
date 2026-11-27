@@ -75,6 +75,21 @@ class RoiContinuationReceiptTest(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
 
+    def test_legacy_continuation_pays_full_reward_after_wallet_unit_switch(self):
+        self.provider_wallet.coin_units_per_coin = 100
+        self.provider_wallet.balance = 200000
+        self.provider_wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        self.pay_reward()
+        self.assertEqual(award_continuations(), 0)
+        self.provider_wallet.refresh_from_db()
+        self.assertEqual(self.provider_wallet.balance, 205000)
+        tx = self.reward.transaction
+        self.assertEqual((self.reward.amount, tx.amount, tx.coin_units_per_coin), (500, 5000, 100))
+        self.assertTrue(self.reward.has_verified_payment())
+        result = self.staff.get(self.claim_url).data['data']
+        self.assertEqual((result['rewards'][0]['amount'], result['rewards'][0]['coin_units_per_coin']), (5000, 100))
+        self.assertEqual(self.roi()['operating']['continuation_reward_cost_fen'], 500)
+
     def test_keeps_valid_payout_once_after_full_refund(self):
         self.pay_reward()
         self.assertEqual(award_continuations(), 0)

@@ -46,6 +46,8 @@ class OrderContinuationReward(models.Model):
 
     def has_verified_payment(self):
         """Check the recorded recipient and wallet posting for this reward."""
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+
         claim, tx = self.continuation, self.transaction
         participants = claim.participants if isinstance(claim.participants, list) else []
         expected = [item for item in participants
@@ -61,6 +63,7 @@ class OrderContinuationReward(models.Model):
                 and recipient['provider_business_cycle'] == self.provider_business_cycle
                 and tx.order_id == claim.continuation_order_id and tx.wallet.account_id == self.provider_id
                 and tx.wallet.user_id == recipient['provider_id']
-                and tx.tx_type == 'REWARD' and tx.status == 'SUCCESS' and tx.amount == self.amount == 500
+                and tx.tx_type == 'REWARD' and tx.status == 'SUCCESS' and self.amount == 500
+                and tx.amount == convert_coin_units(self.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
                 and tx.balance_after == tx.balance_before + tx.amount
                 and not tx.reversal_of_id and not tx.reversals.exists())

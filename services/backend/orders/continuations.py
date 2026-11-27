@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (Order, OrderContinuation, OrderContinuationReward, OrderOriginalShareTransfer,
                      OrderPointsRedemption, OrderPrestartHandoff)
 
@@ -74,7 +75,9 @@ def _serialize(row):
     reward_data = []
     for reward in rewards:
         valid = reward.has_verified_payment()
-        reward_data.append({'provider_id': reward.provider_id, 'amount': reward.amount if valid else None,
+        reward_data.append({'provider_id': reward.provider_id, 'amount': reward.transaction.amount if valid else None,
+            **({'coin_units_per_coin': reward.transaction.coin_units_per_coin}
+               if valid and reward.transaction.coin_units_per_coin != LEGACY_COIN_UNITS else {}),
             'transaction_id': reward.transaction_id if valid else None, 'created_at': reward.created_at,
             'evidence_status': 'VERIFIED' if valid else 'REVIEW',
             'notice_status': ('SENT' if reward.notice_message_id else
@@ -307,17 +310,21 @@ def award_one(claim_id):
         # the points service's capability context below.
         from .addon_settlement import has_paid_addons
         has_addons = has_paid_addons(order)
-        current = list(order.providers.order_by('provider_account_id')
-                       .values('provider_account_id', 'provider_id', 'provider_business_cycle'))
+        assignments = list(order.providers.order_by('provider_account_id'))
+        current = [{'provider_account_id': item.provider_account_id, 'provider_id': item.provider_id,
+                    'provider_business_cycle': item.provider_business_cycle} for item in assignments]
         if current != row.participants or len(current) != order.required_provider_count:
             raise ValueError('续单参与人已变化，请核对')
         lock_order_money()
         from .points_service_payment import needs_integrated_processing
+        from .precise_settlement_models import OrderPreciseSettlement
+
+        precise = OrderPreciseSettlement.objects.select_for_update().filter(order=order).first()
         receipt = OrderPointsRedemption.objects.filter(order=order).first()
         if not receipt and needs_integrated_processing(order):
             raise ValueError('续单积分付款凭据缺失')
         if receipt:
-            if not needs_integrated_processing(order):
+            if precise or not needs_integrated_processing(order):
                 raise ValueError('续单积分付款凭据待核对')
             from .points_business_access import service_order
             from .points_funding_plan import plan_verified_order
@@ -339,11 +346,32 @@ def award_one(claim_id):
             addon_tx_ids = OrderAddonPayment.objects.filter(intent__order=order).values('buyer_transaction_id')
             payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', reversal_of__isnull=True)
                             .exclude(pk__in=addon_tx_ids))
-            if (len(payments) != 1 or payments[0].amount != -order.amount
+            if (len(payments) != 1 or payments[0].amount != -convert_coin_units(
+                    order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
                     or payments[0].wallet.account_id != order.customer_account_id
                     or payments[0].balance_after != payments[0].balance_before + payments[0].amount
                     or payments[0].reversals.exists()):
                 raise ValueError('续单付款凭据待核对')
+            if precise or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+                from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+                from rest_framework.exceptions import ValidationError
+                from .precise_settlement import verify_plan
+                from .settlement import SettlementError
+
+                if not precise or precise.payment_id != payments[0].pk or has_addons:
+                    raise ValueError('百分位续单分账或加购待核对')
+                buyer = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id,
+                                   for_update=True, create=False, bind_missing=False)
+                if not buyer:
+                    raise ValueError('百分位续单老板钱包待核对')
+                try:
+                    snapshot = verify_default_principal_posting(order, buyer)
+                    sources = verified_sources(order, snapshot)
+                    if any(source.kind != 'PREPAID' or source.refunded_amount for source in sources):
+                        raise ValueError('百分位续单原本金凭证待核对')
+                    verify_plan(order, precise, assignments)
+                except (ValidationError, SettlementError) as exc:
+                    raise ValueError('百分位续单原付款或分账待核对') from exc
             deal = order.amount
             if has_addons:
                 from .points_settlement_test import verified_order_settlement_display
@@ -358,12 +386,13 @@ def award_one(claim_id):
         settlement = OrderPointsSettlement.objects.filter(order=order).first()
         if settlement and settlement.finalized_at != order.settled_at:
             raise ValueError('续单整单结算事实待核对')
-        for item in current:
-            account = locked_accounts.get(item['provider_account_id'])
-            if (not account or account.business_cycle != item['provider_business_cycle']
+        for assignment in assignments:
+            account = locked_accounts.get(assignment.provider_account_id)
+            if (not account or account.business_cycle != assignment.provider_business_cycle
                     or not account.license_membership_active):
                 raise ValueError('续单奖励陪玩业务周期待核对')
-            assignment = order.providers.get(provider_account_id=account.pk)
+            if precise:
+                continue
             if settlement:
                 # The current service settlement records each person in its
                 # own receipt and does not populate assignment.settled_at.
@@ -380,7 +409,12 @@ def award_one(claim_id):
             credits = list(order.transactions.filter(wallet__account_id=account.pk, tx_type='INCOME',
                 status='SUCCESS', reversal_of__isnull=True, remark=f'订单收入：{order.order_no}'))
             if assignment.provider_income:
-                if (len(credits) != 1 or credits[0].amount != assignment.provider_income
+                if len(credits) == 1 and credits[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+                    from .precise_settlement import legacy_wallet_conversion_supported
+                    if not legacy_wallet_conversion_supported(order, assignments):
+                        raise ValueError('续单历史收益记账单位待核对')
+                if (len(credits) != 1 or credits[0].amount != convert_coin_units(
+                        assignment.provider_income, LEGACY_COIN_UNITS, credits[0].coin_units_per_coin)
                         or credits[0].balance_after != credits[0].balance_before + credits[0].amount
                         or credits[0].reversals.exists()):
                     raise ValueError('续单陪玩收益流水待核对')
@@ -389,12 +423,15 @@ def award_one(claim_id):
         for item in current:
             account = locked_accounts[item['provider_account_id']]
             wallet = get_wallet(account_id=account.pk, user_id=item['provider_id'], for_update=True)
-            if not wallet.is_active or wallet.balance > 2147483147:
+            units = wallet.coin_units_per_coin
+            reward_amount = convert_coin_units(500, LEGACY_COIN_UNITS, units)
+            if not wallet.is_active or wallet.balance + reward_amount > coin_amount_limit(units):
                 raise ValueError('续单奖励钱包不可用')
             before = wallet.balance
-            wallet.balance += 500
+            wallet.balance += reward_amount
             wallet.save(update_fields=['balance'])
-            payment = Transaction.objects.create(wallet=wallet, order=order, tx_type='REWARD', amount=500,
+            payment = Transaction.objects.create(wallet=wallet, order=order, tx_type='REWARD', amount=reward_amount,
+                coin_units_per_coin=units,
                 balance_before=before, balance_after=wallet.balance, remark=f'续单奖励：{order.order_no}')
             reward = OrderContinuationReward.objects.create(continuation=row, provider=account,
                 provider_business_cycle=account.business_cycle, transaction=payment, amount=500)

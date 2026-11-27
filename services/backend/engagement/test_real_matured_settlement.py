@@ -410,6 +410,78 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
 
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True)
+    def test_precise_default_principal_continuation_pays_one_exact_reward(self):
+        from orders.models import OrderContinuationReward
+        from orders.tasks import award_continuations
+        from wallet.models import get_platform_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        self.service.price = 1000
+        self.service.save(update_fields=['price'])
+        original = self.new_order()
+        self.finish(original)
+        self._approve_precise_report(original, self.provider)
+        confirm_due_consumption()
+
+        shop = get_platform_wallet()
+        wallets = [*Wallet.objects.filter(account__in=[self.accounts[self.boss.pk], self.accounts[self.provider.pk]]), shop]
+        for wallet in wallets:
+            wallet.coin_units_per_coin = 100
+            fields = ('balance', 'frozen_amount', 'total_recharge', 'total_gift')
+            for field in fields:
+                setattr(wallet, field, getattr(wallet, field) * 10)
+            wallet.save(update_fields=['coin_units_per_coin', *fields])
+        self.service.price = 18900
+        self.service.save(update_fields=['price'])
+        self.login(self.boss)
+        data = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+            'support_contact_id': self.card.pk, 'client_request_id': 'precise-continuation-order',
+        }, format='json'))
+        order = Order.objects.get(pk=data['id'])
+        path = f'/api/orders/orders/{order.pk}/continuation/'
+        claim = self.ok(self.client.post(path, {'original_order_id': original.pk,
+            'client_request_id': 'precise-continuation-submit'}, format='json'))
+        self.finish(order)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'support:edit']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        self.ok(self.client.post(f"/api/admin/continuations/{claim['id']}/", {
+            'decision': 'VERIFIED', 'note': '核对已完成的原服务与续单', 'client_request_id': 'precise-continue-review',
+        }, format='json'))
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-189000, 100))
+        income = order.transactions.get(tx_type='INCOME')
+        Transaction.objects.filter(pk=income.pk).update(balance_after=income.balance_after + 1)
+        self.assertEqual(award_continuations(), 0)
+        self.assertFalse(OrderContinuationReward.objects.filter(continuation_id=claim['id']).exists())
+        Transaction.objects.filter(pk=income.pk).update(balance_after=income.balance_after)
+        self.assertEqual(award_continuations(), 1)
+        self.assertEqual(award_continuations(), 0)
+        reward = OrderContinuationReward.objects.get(continuation_id=claim['id'])
+        self.assertEqual((reward.amount, reward.transaction.amount, reward.transaction.coin_units_per_coin),
+                         (500, 5000, 100))
+        self.assertTrue(reward.has_verified_payment())
+        notice = reward.notice_message
+        self.assertIsNotNone(notice)
+        self.assertEqual((notice.recipient_account_id, notice.related_order_id), (self.accounts[self.provider.pk].pk, order.pk))
+        self.assertIn('50 ', notice.preview)
+        self.assertEqual(type(notice).objects.filter(related_order_id=order.pk, title='续单奖励已到账').count(), 1)
+        self.login(self.provider)
+        receipt = self.ok(self.client.get(path))['rewards'][0]
+        self.assertEqual((receipt['amount'], receipt['coin_units_per_coin'], receipt['transaction_id']),
+                         (5000, 100, reward.transaction_id))
+
     def test_precise_earnings_deposit_posts_original_ratio_and_stops_at_the_exact_target(self):
         from django.db import connection
         from common.mysql_test_support import mysql_settlement_time
