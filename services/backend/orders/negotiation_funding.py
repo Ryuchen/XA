@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from users.models import EscortProfile
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.models import Wallet
 
 
@@ -30,6 +31,8 @@ def funding_preview(order, terms):
         remaining = term['burden_units']
         pending = min(remaining, term['original_income_units'])
         remaining -= pending
+        if remaining and wallets and wallets[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+            raise ValidationError('陪玩钱包的百分位退款承担待核对')
         wallet_part = min(remaining, available)
         remaining -= wallet_part
         deposit_part = min(remaining, profile.deposit_paid)

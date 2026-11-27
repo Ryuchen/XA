@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react"
-import { ApiError, coinUnit, formatMoney, getSession, getStoreSlug } from "@xa/shared"
+import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, coinUnit, formatMoney, getSession, getStoreSlug } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Feedback, MutationDialog, useLoad, type Row } from "@/components/business"
 import { request, requestId } from "@/api/request"
 import { clearReview, reviewActive } from "@/lib/reviews"
 import { toast } from "sonner"
 
-type Intent = { proposal_id: number; client_request_id: string }
+type Intent = { proposal_id: number; client_request_id: string; refund_units?: number; coin_units_per_coin?: 100 }
 type FundingPreview = {
   refund_units: number
+  coin_units_per_coin?: 100
   book_amounts_sufficient: boolean
   providers: Row[]
   execution_check_required?: true
@@ -25,7 +26,9 @@ function readIntent(key: string): Intent | "invalid" | null {
     const value = JSON.parse(saved)
     return value && Number.isSafeInteger(value.proposal_id) && value.proposal_id > 0 &&
       typeof value.client_request_id === "string" && value.client_request_id.length > 0 &&
-      value.client_request_id.length <= 64 ? value : "invalid"
+      value.client_request_id.length <= 64 && (value.coin_units_per_coin === undefined ? value.refund_units === undefined :
+        value.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(value.refund_units) && value.refund_units > 0)
+      ? value : "invalid"
   } catch { return "invalid" }
 }
 
@@ -70,18 +73,22 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
   const [reviewed, setReviewed] = useState(false)
   const matches = proposal && (!pending || (pending !== "invalid" && proposal.id === pending.proposal_id))
   const zero = proposal?.refund_units === 0
+  const precise = proposal?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+  const units = precise ? HUNDREDTH_COIN_UNIT : COIN_UNIT
+  const money = (value: number) => formatMoney(value, units)
   const canCheck = !pending && proposal?.status === "ACCEPTED" && ticket.status === "OPEN" &&
     proposal.execution_enabled === true && (proposal.refund_units > 0 || (zero && proposal.zero_execution_enabled === true))
-  const fundingKey = canCheck ? `${getSession("admin").revision}/${ticket.id}/${proposal.id}/${proposal.refund_units}` : ""
+  const fundingKey = canCheck ? `${getSession("admin").revision}/${ticket.id}/${proposal.id}/${units}/${proposal.refund_units}` : ""
   const estimate = useLoad(async () => {
     if (!fundingKey || !proposal) return null
     const result = await request<FundingPreview | null>({ url: `/aftersales/${ticket.id}/negotiation-funding/`,
-      params: { refund_units: proposal.refund_units } })
+      params: { refund_units: proposal.refund_units, ...(precise ? {coin_units_per_coin: units} : {}) } })
     return { key: fundingKey, result }
   }, [fundingKey])
   const response = estimate.data?.key === fundingKey && !estimate.loading && !estimate.error ? estimate.data.result : null
   const preview = response?.data
   const funding = preview && preview.refund_units === proposal?.refund_units &&
+    (preview.coin_units_per_coin ?? COIN_UNIT) === units &&
     typeof preview.book_amounts_sufficient === "boolean" && Array.isArray(preview.providers) &&
     preview.providers.every(row => row && Number.isSafeInteger(row.account_id) && row.account_id > 0) &&
     (preview.execution_check_required === undefined || (preview.execution_check_required === true &&
@@ -103,34 +110,41 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
       let intent = pending
       if (!intent) {
         if (!canStart || !proposal) throw new Error("请先核对方案和资金。")
-        intent = { proposal_id: proposal.id, client_request_id: requestId("negotiation-refund") }
+        intent = { proposal_id: proposal.id, client_request_id: requestId("negotiation-refund"),
+          ...(precise ? {refund_units: proposal.refund_units, coin_units_per_coin: HUNDREDTH_COIN_UNIT} : {}) }
         try { localStorage.setItem(intentKey, JSON.stringify(intent)) }
         catch { throw new Error("无法保存协商操作凭证，请检查浏览器存储。") }
         setPending(intent)
       }
       if (intent === "invalid") throw new Error("原操作凭证无法读取，请联系管理员核对。")
       const submitted = intent
+      const payload = {proposal_id: submitted.proposal_id, client_request_id: submitted.client_request_id}
       const reviewKey = `/admin${path(ticket.id)}`
-      function finish(refundUnits: number) {
+      function finish(result: Row) {
+        if (submitted.coin_units_per_coin !== undefined && (result.status !== "COMPLETED" ||
+          result.proposal_id !== submitted.proposal_id || result.client_request_id !== submitted.client_request_id ||
+          result.order_id !== ticket.order || result.coin_units_per_coin !== submitted.coin_units_per_coin ||
+          result.refund_units !== submitted.refund_units || !Number.isSafeInteger(result.customer_transaction_id) ||
+          result.customer_transaction_id <= 0)) throw new Error("原退款回执待核对，请保留原请求。")
         clearIntent(intentKey, submitted)
-        toast.success(refundUnits === 0 ? "协商终止已完成" : "协商退款已完成")
+        toast.success(result.refund_units === 0 ? "协商终止已完成" : "协商退款已完成")
         onSaved()
       }
       try {
         if (pending) {
           if (reviewActive(reviewKey)) throw new Error("原请求仍在提交，请稍后核对。")
-          const result = await request<Row>({ url: path(ticket.id), params: submitted })
+          const result = await request<Row>({ url: path(ticket.id), params: payload })
           if (result.data.status === "COMPLETED") {
+            finish(result.data)
             clearReview(reviewKey, submitted.client_request_id)
-            finish(result.data.refund_units)
             return
           }
           if (result.data.status !== "NOT_FOUND") throw new Error("协商处理结果待核对，请联系管理员。")
           clearReview(reviewKey, submitted.client_request_id)
         }
-        const result = await request<Row>({ url: path(ticket.id), method: "POST", data: submitted })
+        const result = await request<Row>({ url: path(ticket.id), method: "POST", data: payload })
         if (result.data.status !== "COMPLETED") throw new Error("协商处理结果待核对，请联系管理员。")
-        finish(result.data.refund_units)
+        finish(result.data)
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 409 || error.errorCode !== "REFUND_REQUEST_CONFLICT") throw error
         clearReview(reviewKey, submitted.client_request_id)
@@ -142,13 +156,13 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
     {matches && proposal && <div className="space-y-1 rounded-md border p-3 text-sm">
       <p>已确认方案第 {proposal.version} 版</p>
       {zero ? <p>协商终止</p> : proposal.refund_coin_units !== undefined || proposal.refund_points_hundredths !== undefined
-        ? <p>退回 {formatMoney(proposal.refund_coin_units)} {coinUnit()}、{Number.isSafeInteger(proposal.refund_points_hundredths) &&
+        ? <p>退回 {money(proposal.refund_coin_units)} {coinUnit()}、{Number.isSafeInteger(proposal.refund_points_hundredths) &&
           proposal.refund_points_hundredths >= 0 ? proposal.refund_points_hundredths / 100 : "—"} 积分</p>
-        : <p>退款 {formatMoney(proposal.refund_units)} {coinUnit()}</p>}
+        : <p>退款 {money(proposal.refund_units)} {coinUnit()}</p>}
       <p>{proposal.explanation}</p>
       {(proposal.provider_terms || []).map((term: Row) => <p key={term.account_id}>
         {ticket.affected_provider_names?.[ticket.affected_provider_account_ids?.indexOf(term.account_id)] || `陪玩 #${term.account_id}`}：
-        承担 {formatMoney(term.burden_units)}、保留 {formatMoney(term.retained_units)} {coinUnit()}
+        承担 {money(term.burden_units)}、保留 {money(term.retained_units)} {coinUnit()}
       </p>)}
     </div>}
     {!pending && zero && !proposal?.zero_execution_enabled && <Feedback message="零退款的协商终止暂未开放，请联系管理员处理。" />}
@@ -158,8 +172,8 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
       <Feedback message={fundingError} />
       {fundingError && <Button type="button" variant="outline" size="sm" onClick={estimate.reload}>重试</Button>}
       {funding?.providers.map(row => <p key={row.account_id}>
-        陪玩 #{row.account_id}：待结算 {formatMoney(row.pending_income_units)}、钱包 {formatMoney(row.wallet_units)}、
-        押金 {formatMoney(row.deposit_units)}、缺口 {formatMoney(row.shortfall_units)} {coinUnit()}
+        陪玩 #{row.account_id}：待结算 {money(row.pending_income_units)}、钱包 {money(row.wallet_units)}、
+        押金 {money(row.deposit_units)}、缺口 {money(row.shortfall_units)} {coinUnit()}
       </p>)}
       <p role="status">{fundingStatus}</p>
     </div>}

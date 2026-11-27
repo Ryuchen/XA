@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import { formatXaCoin } from "@xa/money"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin } from "@xa/money"
 import { ApiError, createApiClient } from "./client"
 import { coinUnit, getStoreSlug } from "./store"
 import { getSession } from "./session"
@@ -7,7 +7,7 @@ import { useRealtime } from "./realtime"
 
 type Term = { account_id: number; retained_units: number; original_income_units: number; burden_units: number; additional_units: number }
 type Proposal = { id: number; version: number; status: "PENDING" | "ACCEPTED" | "REJECTED" | "SUPERSEDED";
-  refund_units: number; provider_terms: Term[]; explanation: string; my_decision: boolean | null }
+  refund_units: number; provider_terms: Term[]; explanation: string; my_decision: boolean | null; coin_units_per_coin?: 100 }
 type PendingDecision = {id:number; accepted:boolean} | "invalid" | null
 
 function readPending(key: string): PendingDecision {
@@ -23,7 +23,9 @@ function valid(value: unknown): value is Proposal {
   const data = value as Proposal | null
   return !!data && Number.isSafeInteger(data.id) && data.id > 0 && Number.isSafeInteger(data.version) && data.version > 0 &&
     ["PENDING", "ACCEPTED", "REJECTED", "SUPERSEDED"].includes(data.status) &&
-    Number.isSafeInteger(data.refund_units) && data.refund_units >= 0 && data.refund_units % 10 === 0 && typeof data.explanation === "string" &&
+    (data.coin_units_per_coin === undefined || data.coin_units_per_coin === HUNDREDTH_COIN_UNIT) &&
+    Number.isSafeInteger(data.refund_units) && data.refund_units >= 0 &&
+    data.refund_units % (data.coin_units_per_coin ?? COIN_UNIT) === 0 && typeof data.explanation === "string" &&
     Array.isArray(data.provider_terms) && data.provider_terms.length > 0 &&
     data.provider_terms.every(item => Number.isSafeInteger(item.account_id) && item.account_id > 0 &&
       [item.retained_units, item.original_income_units, item.burden_units, item.additional_units].every(n => Number.isSafeInteger(n) && n >= 0) &&
@@ -107,15 +109,16 @@ export function NegotiationProposalPanel({ role, orderId, names = {} }: {
     } finally { setBusy(false) }
   }
   if (!proposal && !error && !unknown) return null
+  const money = (value: number) => formatXaCoin(value, proposal?.coin_units_per_coin ?? COIN_UNIT)
   return <section className="space-y-3 rounded-lg border p-4 text-sm" aria-label="协商方案">
     <h3 className="font-semibold">协商方案 {proposal ? `· 第 ${proposal.version} 版` : ""}</h3>
     {error && <p role="alert" className="text-destructive">{error}</p>}
     {proposal && <>
-      <p>拟退还：{formatXaCoin(proposal.refund_units)} {coinUnit()}</p>
+      <p>拟退还：{money(proposal.refund_units)} {coinUnit()}</p>
       {proposal.provider_terms.map(term => <div key={term.account_id}>
-        <p>{role === "provider" ? "本人" : names[term.account_id] || `陪玩 #${term.account_id}`}原待结算收益：{formatXaCoin(term.original_income_units)} {coinUnit()}；承担退款：{formatXaCoin(term.burden_units)} {coinUnit()}</p>
-        <p>{role === "provider" ? "本人" : names[term.account_id] || `陪玩 #${term.account_id}`}拟保留收益：{formatXaCoin(term.retained_units)} {coinUnit()}（抵押金前）</p>
-        {term.additional_units > 0 && <p>另需承担 {formatXaCoin(term.additional_units)} {coinUnit()}，将依次核对钱包和押金。</p>}
+        <p>{role === "provider" ? "本人" : names[term.account_id] || `陪玩 #${term.account_id}`}原待结算收益：{money(term.original_income_units)} {coinUnit()}；承担退款：{money(term.burden_units)} {coinUnit()}</p>
+        <p>{role === "provider" ? "本人" : names[term.account_id] || `陪玩 #${term.account_id}`}拟保留收益：{money(term.retained_units)} {coinUnit()}（抵押金前）</p>
+        {term.additional_units > 0 && <p>另需承担 {money(term.additional_units)} {coinUnit()}，将依次核对钱包和押金。</p>}
       </div>)}
       <p className="whitespace-pre-wrap break-words">协商说明：{proposal.explanation}</p>
       <p className="text-muted-foreground">{proposal.status === "ACCEPTED" ? "所需人员均已确认，等待客服处理。" :

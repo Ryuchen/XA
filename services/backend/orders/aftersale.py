@@ -387,7 +387,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 else:
                     from .points_followup_termination import endpoint_available
                     points_followup_execution = endpoint_available(latest.points_terms.prior_refund_id)
+            from .precise_negotiation import applies as precise_applies
+            from wallet.money import COIN_HUNDREDTHS
             return Response({'code':0, 'data':{'version':version,
+                **({'coin_units_per_coin': COIN_HUNDREDTHS} if precise_applies(case.order) else {}),
                 'proposal':proposals.serialize(latest, actor=request.account, staff=True) if latest else None,
                 'followup_preview_only':followup_only,
                 'execution_available':bool(not followup_only and authorized_refund(request.account) and
@@ -395,7 +398,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                      or (not points_pending and
                      getattr(settings, 'NEGOTIATION_REFUND_EXECUTION_ENABLED', False))))}})
         data = request.data
-        if not isinstance(data, dict) or set(data) != {'request_id', 'expected_version', 'refund_units', 'provider_terms', 'explanation'}:
+        fields = {'request_id', 'expected_version', 'refund_units', 'provider_terms', 'explanation'}
+        if not isinstance(data, dict) or set(data) - {'coin_units_per_coin'} != fields:
             raise serializers.ValidationError('协商方案格式无效')
         proposal = proposals.create(case.pk, actor=request.account, **data)
         return Response({'code':0, 'data':proposals.serialize(proposal, actor=request.account, staff=True),
@@ -412,6 +416,15 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         requested = serializers.IntegerField(min_value=0).run_validation(request.query_params.get('refund_units'))
         initial = self.get_object()
         order, case = proposals._lock_case(initial.pk)
+        from . import precise_negotiation
+        if precise_negotiation.applies(order):
+            units = serializers.IntegerField().run_validation(request.query_params.get('coin_units_per_coin'))
+            amount = precise_negotiation.request_amount(order, requested, units)
+            result = preview(order, proposals._scope(order, case), amount)
+            basis = result.pop('precise_basis')
+            return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, basis,
+                amount_fields=('refund_units', 'rounding_to_store_units'), row_field='provider_terms',
+                row_amount_fields=('retained_units', 'original_income_units', 'burden_units', 'additional_units'))})
         from .subsidy_agreement import applies as is_subsidy
         if is_subsidy(order):
             if requested != 0:
@@ -601,6 +614,16 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         requested = serializers.IntegerField(min_value=0).run_validation(request.query_params.get('refund_units'))
         initial = self.get_object()
         order, case = proposals._lock_case(initial.pk)
+        from . import precise_negotiation
+        if precise_negotiation.applies(order):
+            units = serializers.IntegerField().run_validation(request.query_params.get('coin_units_per_coin'))
+            amount = precise_negotiation.request_amount(order, requested, units)
+            calculated = preview(order, proposals._scope(order, case), amount)
+            result = funding_preview(order, calculated['provider_terms'])
+            result['refund_units'] = amount
+            return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, calculated['precise_basis'],
+                amount_fields=('refund_units',), row_field='providers',
+                row_amount_fields=('pending_income_units', 'wallet_units', 'deposit_units', 'shortfall_units'))})
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(order):
             from .models import OrderOriginalShareTransfer
@@ -1183,10 +1206,15 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 except (SettlementError, ValueError) as exc:
                     raise serializers.ValidationError('协商退款凭证待核对') from exc
         zero = not receipt.refund_id
-        return Response({'code':0, 'data':{'status':'COMPLETED', 'execution_id':receipt.pk,
+        result = {'status':'COMPLETED', 'execution_id':receipt.pk,
             'order_id':receipt.zero_order_id if zero else receipt.refund.order_id, 'refund_id':receipt.refund_id,
             'refund_units':0 if zero else receipt.refund.amount, 'processed_at':receipt.termination_processed_at,
-            'client_request_id':receipt.zero_request_id if zero else receipt.refund.client_request_id},
+            'client_request_id':receipt.zero_request_id if zero else receipt.refund.client_request_id}
+        from .precise_negotiation import project_amounts
+        basis = receipt.proposal.precise_basis
+        if basis is not None:
+            result.update(proposal_id=receipt.proposal_id, customer_transaction_id=receipt.customer_transaction_id)
+        return Response({'code':0, 'data':project_amounts(result, basis, amount_fields=('refund_units',)),
             'msg':'协商终止已完成' if zero else '协商退款已完成'})
 
     @action(detail=False, methods=['post'], url_path='open-negotiation')

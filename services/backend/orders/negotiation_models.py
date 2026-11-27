@@ -15,6 +15,7 @@ class NegotiationProposal(models.Model):
     provider_terms = models.JSONField()
     ordinary_segment_pending_plan = models.JSONField(null=True, blank=True)
     ordinary_paid_settlement_snapshot = models.JSONField(null=True, blank=True)
+    precise_basis = models.JSONField(null=True, editable=False)
     explanation = models.TextField()
     terms_hash = models.CharField(max_length=64)
     status = models.CharField(max_length=12, default='PENDING', choices=[

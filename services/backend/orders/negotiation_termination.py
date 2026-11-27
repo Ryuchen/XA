@@ -82,8 +82,26 @@ def verify_termination_evidence(receipt):
         raise ValidationError('协商终止记录待核对')
     from .points_service_payment import needs_integrated_processing
     order = receipt.refund.order
-    if order.funding_terms is None or needs_integrated_processing(order):
+    if ((order.funding_terms is None and receipt.proposal.precise_basis is None)
+            or needs_integrated_processing(order)):
         raise ValidationError('协商退款的付款来源待核对')
+    if receipt.proposal.precise_basis is not None:
+        from .models import Order, OrderWorkStint
+        order = Order.objects.get(pk=order.pk)
+        released = list(OrderWorkStint.objects.filter(order=order).values_list('account_id', 'started_at', 'released_at'))
+        basis = receipt.proposal.precise_basis
+        account_id = basis.get('scope') if isinstance(basis, dict) else None
+        expected_release = receipt.accepted_at if receipt.completed_by_negotiation else None
+        recorded_completion = receipt.refund.benefit_effects.get('preexisting_completion_at')
+        if receipt.completed_by_negotiation:
+            completion_ok = recorded_completion is None and order.completed_at == receipt.accepted_at
+        else:
+            completion_ok = (order.completed_at and recorded_completion == order.completed_at.isoformat()
+                             and receipt.proposal.case_opened_at <= order.completed_at <= receipt.termination_processed_at)
+        if (not account_id or order.status != order.Status.COMPLETED or not completion_ok
+                or released != [(account_id, order.in_service_at, expected_release)]
+                or list(order.providers.values_list('provider_account_id', 'released_at')) != [(account_id, expected_release)]):
+            raise ValidationError('百分位协商的履约终止凭证待核对')
     from django.utils.dateparse import parse_datetime
     from .models import AfterSale
     case = AfterSale.objects.get(pk=receipt.proposal.case_id)
@@ -260,7 +278,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     from .models import OrderOriginalShareTransfer
     if needs_integrated_processing(order):
         raise ValidationError('积分抵扣订单的协商退款尚未接通')
-    if order.funding_terms is None:
+    from .precise_negotiation import applies as precise_applies
+    if order.funding_terms is None and not precise_applies(order):
         raise ValidationError('历史付款来源尚未完成核对，不能执行协商退款')
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         from .negotiation_transfer_preview import agreement_testing_available
@@ -353,6 +372,14 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
                     raise ValidationError('陪玩当前履约与逐段记录不一致，请先核对')
                 segment.released_at = accepted_at
                 segment.save(update_fields=['released_at'])
+                work[0].released_at = accepted_at
+                work[0].save(update_fields=['released_at'])
+            if not segments and receipt.proposal.precise_basis is not None:
+                from .models import OrderWorkStint
+                work = list(OrderWorkStint.objects.select_for_update().filter(order=order, released_at__isnull=True))
+                if (len(work) != 1 or work[0].started_at != order.in_service_at
+                        or work[0].account_id != assignment.provider_account_id):
+                    raise ValidationError('百分位协商的原履约记录待核对')
                 work[0].released_at = accepted_at
                 work[0].save(update_fields=['released_at'])
             assignment.released_at = accepted_at

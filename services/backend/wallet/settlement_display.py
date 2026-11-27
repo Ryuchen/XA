@@ -194,6 +194,13 @@ def _precise_projection(order):
     return result
 
 
+def _precise_refunded_share(order):
+    if not hasattr(order, '_display_precise_refunded_share'):
+        from orders.precise_negotiation import settled_refund_evidence
+        order._display_precise_refunded_share = settled_refund_evidence(order)
+    return order._display_precise_refunded_share
+
+
 def precise_order_income(order):
     if order.is_gift_snapshot:
         from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
@@ -202,6 +209,8 @@ def precise_order_income(order):
             return {'coin_units_per_coin': COIN_HUNDREDTHS,
                     'provider_income': proof.income.amount if proof else None,
                     'shop_income': (proof.shop.amount if proof.shop else 0) if proof else None}
+    if _precise_refunded_share(order):
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': 0, 'shop_income': 0}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -222,6 +231,10 @@ def precise_report_income(report):
 
 
 def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):
+    refunded = _precise_refunded_share(order)
+    if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': 0,
+                'posted_income': 0 if refunded.settled_at else None, 'posted_at': refunded.settled_at}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -244,6 +257,9 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
 
 
 def _order_settlement_status(order):
+    refunded = _precise_refunded_share(order)
+    if refunded:
+        return SETTLED if refunded.settled_at else WAITING
     from orders.points_service_payment import display_has_points
     from orders.points_checkout_test import ordinary_settlement_order
     if display_has_points(order) or ordinary_settlement_order(order):

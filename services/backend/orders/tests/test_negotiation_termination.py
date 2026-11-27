@@ -1014,6 +1014,7 @@ class NegotiationTerminationConcurrencyTest(APITransactionTestCase):
         from threading import Barrier
         from django.db import close_old_connections
         from console.models import AdminAuditLog
+        from stores.context import resolve_store, store_context
 
         case, proposal = self.accepted()
         boss = get_wallet(user=self.boss, account=self.boss_account)
@@ -1021,14 +1022,16 @@ class NegotiationTerminationConcurrencyTest(APITransactionTestCase):
         url = f'/api/admin/aftersales/{case.pk}/negotiation-execution/'
         payload = {'proposal_id':proposal.pk, 'client_request_id':'simultaneous-refund'}
         barrier = Barrier(2, timeout=20)
+        store = resolve_store()
 
         def submit():
             close_old_connections()
             try:
-                client = self.client_for(self.operator_account)
-                barrier.wait()
-                response = client.post(url, payload, format='json')
-                return response.status_code, response.data
+                with store_context(store):
+                    client = self.client_for(self.operator_account)
+                    barrier.wait()
+                    response = client.post(url, payload, format='json')
+                    return response.status_code, response.data
             finally:
                 close_old_connections()
 

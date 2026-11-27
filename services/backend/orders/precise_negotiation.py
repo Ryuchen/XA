@@ -1,0 +1,152 @@
+"""Original payment proof for a full, unpaid ordinary single-service agreement."""
+from rest_framework.exceptions import ValidationError
+
+from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.models import Transaction
+
+from .precise_settlement_models import OrderPreciseSettlement
+from .settlement import SettlementError
+
+
+def applies(order):
+    return OrderPreciseSettlement.objects.filter(order=order).exists()
+
+
+def request_amount(order, amount, units):
+    if not applies(order):
+        if units not in (None, LEGACY_COIN_UNITS):
+            raise ValidationError('协商金额单位待核对')
+        return amount
+    if type(units) is not int or units != COIN_HUNDREDTHS or type(amount) is not int or amount % COIN_HUNDREDTHS:
+        raise ValidationError('请按百分位重新确认协商的整数店币金额')
+    return convert_coin_units(amount, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+
+
+def project_amounts(result, basis, *, amount_fields=(), row_field=None, row_amount_fields=()):
+    if basis is None:
+        return result
+    units = basis['coin_units_per_coin']
+    result = {**result, 'coin_units_per_coin': units}
+    for name in amount_fields:
+        if name in result:
+            result[name] = convert_coin_units(result[name], LEGACY_COIN_UNITS, units)
+    if row_field is not None and row_field in result:
+        result[row_field] = [{**row, **{name: convert_coin_units(row[name], LEGACY_COIN_UNITS, units)
+                                         for name in row_amount_fields if name in row}} for row in result[row_field]]
+    return result
+
+
+def basis_for(order, *, lock, refund=None):
+    """Return the signed original inputs, before posting or on receipt recovery."""
+    from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
+    from .precise_settlement import verify_plan
+
+    plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
+    assignments = list(order.providers.order_by('pk'))
+    if (not plan or len(assignments) != 1 or order.required_provider_count != 1
+            or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
+            or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
+            or not order.in_service_at or not refund and (order.consumption_confirmed_at or order.settled_at)
+            or order.provider_income != order.amount or order.shop_income or order.inviter_commission
+            or order.addon_intents.filter(payment__isnull=False).exists()
+            or OrderPlatformSubsidy.objects.filter(order=order).exists()
+            or OrderPrestartHandoff.objects.filter(order=order).exists()
+            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()):
+        raise ValidationError('当前百分位订单的协商资金待核对')
+    assignment = assignments[0]
+    if (assignment.provider_income != order.amount or assignment.settlement_base != order.amount
+            or assignment.commission_type != 'PERCENT' or assignment.commission_rate != 0
+            or not assignment.provider_business_cycle):
+        raise ValidationError('陪玩原收益与百分位协商承担不一致')
+    if not refund:
+        try:
+            verify_plan(order, plan, assignments)
+        except SettlementError as exc:
+            raise ValidationError('百分位原分账待核对') from exc
+    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    share = plan.shares.filter(assignment=assignment).first()
+    if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
+            or plan.shop_income or plan.shop_transaction_id or plan.finalized_at or plan.paid_amount != paid
+            or share.posted_at or share.income_transaction_id or share.settlement_base != paid
+            or share.commission_rate != 0 or share.provider_income != paid
+            or (share.provider_id, share.provider_account_id, share.provider_business_cycle) != (
+                assignment.provider_id, assignment.provider_account_id, assignment.provider_business_cycle)
+            or (order.provider_id, order.provider_account_id) != (share.provider_id, share.provider_account_id)):
+        raise ValidationError('百分位协商原分账待核对')
+    payment = plan.payment
+    snapshot = verify_default_principal_posting(order, payment.wallet)
+    sources = verified_sources(order, snapshot, lock=lock)
+    if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS or payment.wallet.coin_units_per_coin != COIN_HUNDREDTHS
+            or payment.wallet.user_id != order.customer_id or payment.amount != -paid
+            or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
+            or order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME', 'GIFT'), status='SUCCESS').exists()
+            or not sources or any(source.kind != 'PREPAID' or source.refunded_amount != (source.amount if refund else 0)
+                                  for source in sources)):
+        raise ValidationError('百分位协商付款或原本金流水待核对')
+    return {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': share.pk,
+            'scope': share.provider_account_id, 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
+            'snapshot_id': snapshot.pk, 'started_at': order.in_service_at.isoformat(),
+            'sources': [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]}
+
+
+def preview(order, scope, amount, *, lock):
+    if amount != order.amount or amount % LEGACY_COIN_UNITS:
+        raise ValidationError('当前百分位协商仅支持整数店币原本金全退')
+    basis = basis_for(order, lock=lock)
+    if scope != [basis['scope']]:
+        raise ValidationError('受影响的陪玩与原分账不一致')
+    return {'refund_units': amount, 'rounding_to_store_units': 0, 'precise_basis': basis,
+            'provider_terms': [{'account_id': scope[0], 'retained_units': 0, 'additional_units': 0,
+                                'original_income_units': amount, 'burden_units': amount}]}
+
+
+def verify_refund(execution):
+    proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
+    order = refund.order
+    basis = basis_for(order, lock=True, refund=refund)
+    paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    if (proposal.precise_basis != basis or refund.amount != order.amount or refund.customer_transaction_id != tx.pk
+            or order.payment_status != order.PaymentStatus.REFUNDED or refund.recovered_amount
+            or execution.finalized_at != order.settled_at
+            or (order.consumption_confirmed_at and not execution.finalized_at)
+            or tx.coin_units_per_coin != COIN_HUNDREDTHS or tx.amount != paid
+            or tx.wallet_id != basis['wallet_id'] or tx.created_at < execution.accepted_at
+            or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
+            or list(order.transactions.filter(tx_type='REFUND', status='SUCCESS').values_list('pk', flat=True)) != [tx.pk]):
+        raise ValidationError('百分位协商退款凭证待核对')
+    return tx
+
+
+def settled_refund_evidence(order):
+    """Verified display proof for a fully refunded precise service."""
+    if order.payment_status != order.PaymentStatus.REFUNDED:
+        return None
+    from stores.db import transaction
+    from .financial_lock import lock_existing_order_money
+    from .models import NegotiationExecution, Order
+    from .negotiation_execution import verify_execution
+    from .negotiation_termination import verify_termination_evidence
+    from .negotiation_settlement import _verify_settled_assignment
+
+    if not NegotiationExecution.objects.filter(refund__order=order, proposal__precise_basis__isnull=False).exists():
+        return None
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order.pk)
+        try:
+            lock_existing_order_money()
+            receipt = NegotiationExecution.objects.select_for_update().get(
+                refund__order=order, proposal__precise_basis__isnull=False)
+            shares = verify_execution(receipt)
+            verify_termination_evidence(receipt)
+            if len(shares) != 1:
+                return None
+            share = shares[0]
+            if receipt.finalized_at:
+                _verify_settled_assignment(order, receipt, share.assignment, share, share.settled_report)
+            elif share.settled_at or share.assignment.settled_at:
+                return None
+            return share
+        except (ValidationError, SettlementError, ValueError, NegotiationExecution.DoesNotExist,
+                NegotiationExecution.MultipleObjectsReturned):
+            return None

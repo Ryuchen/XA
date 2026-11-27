@@ -8,6 +8,9 @@ from .settlement import compute_provider_income
 
 def preview(order, scope, refund_units, *, lock=False):
     """Verified simple unpaid shares only; transfer histories need separate reconciliation."""
+    from . import precise_negotiation
+    if precise_negotiation.applies(order):
+        return precise_negotiation.preview(order, scope, refund_units, lock=lock)
     from .negotiation_transfer_preview import agreement_testing_available, preview_locked as transfer_preview
     if agreement_testing_available(order):
         case = order.aftersales.filter(status='OPEN').first()

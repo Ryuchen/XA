@@ -506,15 +506,17 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             or execution.termination_processed_at < execution.accepted_at
             or (execution.completed_by_negotiation and order.completed_at != execution.accepted_at)):
         raise SettlementError('协商退款状态或时间凭证待核对')
-    if order.refund_records.count() != (0 if is_zero else 1) or order.funding_terms is None:
+    precise = execution.proposal.precise_basis is not None
+    if order.refund_records.count() != (0 if is_zero else 1) or (order.funding_terms is None and not precise):
         raise SettlementError('协商退款后的历史付款或追加退款待核对')
     # The fallback cannot infer cash from promotional balances. Such orders
     # must use the funded settlement path, which reserves the whole shortfall
     # (including the designated rounding surplus) before paying anyone.
-    funding = list(order.funding_allocations.select_for_update().order_by('pk'))
-    if (not funding or sum(row.amount for row in funding) != order.amount
-            or any(row.kind in ('GIFT', 'COMPENSATION') and row.amount > row.refunded_amount for row in funding)):
-        raise SettlementError('订单赠送或赔付来源须先通过门店补资结算')
+    if not precise:
+        funding = list(order.funding_allocations.select_for_update().order_by('pk'))
+        if (not funding or sum(row.amount for row in funding) != order.amount
+                or any(row.kind in ('GIFT', 'COMPENSATION') and row.amount > row.refunded_amount for row in funding)):
+            raise SettlementError('订单赠送或赔付来源须先通过门店补资结算')
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         raise SettlementError('协商退款后的转单收益待核对')
     rows = list(order.providers.select_for_update().order_by('pk'))

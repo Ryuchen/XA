@@ -204,7 +204,7 @@ def _episode(case, proposal):
 
 
 def _digest(case, version, scope, refund_units, terms, explanation, segments=None, ordinary_segment_plan=None,
-            ordinary_paid_snapshot=None):
+            ordinary_paid_snapshot=None, precise_basis=None):
     payload = {'case':case.pk, 'opened_at':case.created_at.isoformat(), 'case_request_id':case.client_request_id,
                'version':version, 'scope':scope, 'refund_units':refund_units,
                'provider_terms':terms, 'explanation':explanation, 'affected_segment_ids':segments}
@@ -212,6 +212,8 @@ def _digest(case, version, scope, refund_units, terms, explanation, segments=Non
         payload['ordinary_segment_pending_plan'] = ordinary_segment_plan
     if ordinary_paid_snapshot is not None:
         payload['ordinary_paid_settlement_snapshot'] = ordinary_paid_snapshot
+    if precise_basis is not None:
+        payload['precise_basis'] = precise_basis
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -223,7 +225,7 @@ def _verified(case, proposal):
             or not _episode(case, proposal) or proposal.terms_hash != _digest(case, proposal.version,
             proposal.affected_accounts, proposal.refund_units, proposal.provider_terms, proposal.explanation,
             proposal.affected_segment_ids, proposal.ordinary_segment_pending_plan,
-            proposal.ordinary_paid_settlement_snapshot)):
+            proposal.ordinary_paid_settlement_snapshot, proposal.precise_basis)):
         raise ValidationError('方案内容或所属售后已变化，请联系客户服务核对')
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(case.order):
@@ -320,7 +322,7 @@ def serialize(proposal, *, actor, staff=False):
             raise ValidationError('追加协商逐段承担计划缺失')
     if ordinary_segment_plan is not None and not staff and mine.role != 'BOSS':
         ordinary_segment_plan = [item for item in ordinary_segment_plan if item['account_id'] == actor.pk]
-    return {'id': proposal.pk, 'version':proposal.version, 'status':proposal.status,
+    result = {'id': proposal.pk, 'version':proposal.version, 'status':proposal.status,
             'refund_units':proposal.refund_units, 'provider_terms':terms, 'explanation':proposal.explanation,
             'affected_segment_ids': segment_ids,
             **({'segment_pending_plan': ordinary_segment_plan} if ordinary_segment_plan is not None else {}),
@@ -346,6 +348,10 @@ def serialize(proposal, *, actor, staff=False):
             **({'request_id':proposal.request_id, 'created_by_id':proposal.created_by_id} if staff else {}),
             'decisions':[{'account_id':row.account_id, 'role':row.role, 'accepted':row.accepted,
                           'decided_at':row.decided_at} for row in visible_decisions]}
+    from .precise_negotiation import project_amounts
+    return project_amounts(result, proposal.precise_basis, amount_fields=('refund_units', 'rounding_to_store_units'),
+                           row_field='provider_terms', row_amount_fields=(
+                               'retained_units', 'original_income_units', 'burden_units', 'additional_units'))
 
 
 def latest_for_case(case):
@@ -491,15 +497,27 @@ def _proposal_calculation(order, case, scope, refund_units, requested_terms=None
 
 @transaction.atomic
 @scoped_refund_case_operation
-def create(case_id, *, actor, request_id, expected_version, refund_units, provider_terms, explanation):
+def create(case_id, *, actor, request_id, expected_version, refund_units, provider_terms, explanation,
+           coin_units_per_coin=None):
     if not enabled() or not _staff(actor):
         raise ValidationError('当前无法登记协商方案')
     if (not isinstance(request_id, str) or not request_id.strip() or not 1 <= len(request_id) <= 64
             or type(expected_version) is not int or not 0 <= expected_version < 2147483647
-            or type(refund_units) is not int or not 0 <= refund_units <= 2147483647 or refund_units % 10
+            or type(refund_units) is not int or refund_units < 0
             or not isinstance(explanation, str) or not 2 <= len(explanation.strip()) <= 1000):
         raise ValidationError('协商方案格式无效')
     order, case = _lock_case(case_id)
+    from .precise_negotiation import applies as precise_applies, request_amount
+    if precise_applies(order):
+        from .financial_lock import lock_order_money
+        lock_order_money()
+        if not isinstance(provider_terms, list):
+            raise ValidationError('陪玩收益格式不正确')
+        provider_terms = [{**item, 'retained_units': request_amount(order, item.get('retained_units'), coin_units_per_coin)}
+                          if isinstance(item, dict) else item for item in provider_terms]
+    refund_units = request_amount(order, refund_units, coin_units_per_coin)
+    if refund_units > 2147483647 or refund_units % 10:
+        raise ValidationError('协商方案格式无效')
     from django.conf import settings
     if getattr(settings, 'SERVICE_POINTS_TRANSFER_REFUND_RECEIPT_USAGE_TESTING', False):
         from .points_service_payment import needs_integrated_processing
@@ -532,6 +550,7 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     ordinary_segment_plan = (calculation.get('segment_pending_plan') if not needs_integrated_processing(order) else None)
     ordinary_paid_snapshot = (calculation.get('ordinary_paid_settlement_snapshot')
                               if not needs_integrated_processing(order) else None)
+    precise_basis = calculation.get('precise_basis')
     if terms != [{'account_id':item['account_id'], 'retained_units':item['retained_units']} for item in verified_terms]:
         raise ValidationError('陪玩承担及保留收益已变化，请重新计算方案')
     latest = NegotiationProposal.objects.select_for_update().filter(case=case).order_by('-version').first()
@@ -550,7 +569,8 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
                 or previous.provider_terms != verified_terms or previous.explanation != explanation
                 or previous.affected_segment_ids != case.affected_segment_ids
                 or previous.ordinary_segment_pending_plan != ordinary_segment_plan
-                or previous.ordinary_paid_settlement_snapshot != ordinary_paid_snapshot):
+                or previous.ordinary_paid_settlement_snapshot != ordinary_paid_snapshot
+                or previous.precise_basis != precise_basis):
             raise ValidationError('操作凭证已用于其他方案，请刷新核对')
         if assets is not None:
             from .points_negotiation_preview import verified_asset_terms
@@ -575,9 +595,9 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         created_by=actor, affected_accounts=scope, refund_units=refund_units,
         provider_terms=verified_terms, explanation=explanation, affected_segment_ids=case.affected_segment_ids,
         ordinary_segment_pending_plan=ordinary_segment_plan,
-        ordinary_paid_settlement_snapshot=ordinary_paid_snapshot,
+        ordinary_paid_settlement_snapshot=ordinary_paid_snapshot, precise_basis=precise_basis,
         terms_hash=_digest(case, expected_version + 1, scope, refund_units, verified_terms, explanation,
-                           case.affected_segment_ids, ordinary_segment_plan, ordinary_paid_snapshot))
+                           case.affected_segment_ids, ordinary_segment_plan, ordinary_paid_snapshot, precise_basis))
     from .ordinary_transfer_addon_agreement import applies as addon_applies, bind_locked as bind_addons
     from .points_service_payment import needs_integrated_processing
     if not needs_integrated_processing(order) and addon_applies(order):
@@ -649,7 +669,7 @@ def decide(case_id, *, actor, proposal_id, accepted):
     from .ordinary_transfer_followup import applies as transfer_followup_applies, verify_draft_locked
     if transfer_followup_applies(order):
         verify_draft_locked(proposal, calculation)
-    if calculation['provider_terms'] != proposal.provider_terms:
+    if calculation['provider_terms'] != proposal.provider_terms or calculation.get('precise_basis') != proposal.precise_basis:
         raise ValidationError('陪玩收益或退款分摊已变化，请联系客服重新确认')
     if not needs_integrated_processing(order) and calculation.get('segment_pending_plan') != proposal.ordinary_segment_pending_plan:
         raise ValidationError('逐段承担计划已变化，请联系客服重新确认')

@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import Transaction, Wallet
 from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
@@ -69,8 +70,16 @@ def prepare_locked(case_id, proposal_id, *, operator):
     _decisions(case, proposal, lock=True)
     if proposal.status != 'ACCEPTED':
         raise ValidationError('协商方案尚未获得全部当事人同意')
+    if proposal.precise_basis is not None:
+        # Staff balance adjustments take the owner wallet before the same
+        # principal lots and do not share the order money lock.
+        customer = Wallet.objects.select_for_update().filter(
+            account_id=order.customer_account_id, user_id=order.customer_id).first()
+        if not customer or customer.pk != proposal.precise_basis.get('wallet_id'):
+            raise ValidationError('原付款钱包的账号归属待核对')
     calculation = preview(order, scope, proposal.refund_units, lock=True)
-    if calculation['provider_terms'] != proposal.provider_terms:
+    if (calculation['provider_terms'] != proposal.provider_terms
+            or calculation.get('precise_basis') != proposal.precise_basis):
         raise ValidationError('订单收益或退款分摊已变化，请重新确认方案')
     if not needs_integrated_processing(order) and calculation.get('segment_pending_plan') != proposal.ordinary_segment_pending_plan:
         raise ValidationError('逐段承担计划已变化，请重新确认方案')
@@ -151,6 +160,8 @@ def prepare_locked(case_id, proposal_id, *, operator):
             wallet = None
         pending = min(term['burden_units'], term['original_income_units'])
         remaining = term['burden_units'] - pending
+        if remaining and wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+            raise ValidationError('陪玩钱包的百分位退款承担待核对')
         available = min(remaining, wallet.balance if wallet else 0)
         remaining -= available
         deposit = min(remaining, profile.deposit_paid)
@@ -179,6 +190,9 @@ def verify_execution(execution):
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
     _verified(episode, proposal)
     _decisions(episode, proposal, lock=True)
+    if proposal.precise_basis is not None:
+        from .precise_negotiation import verify_refund
+        verify_refund(execution)
     if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
             or execution.accepted_at != proposal.accepted_at or refund.order_id != case.order_id
             or refund.operator_account_id != execution.operator_id or refund.amount != proposal.refund_units
@@ -188,7 +202,9 @@ def verify_execution(execution):
             or refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason,
                 {'proposal_id':proposal.pk, 'terms_hash':proposal.terms_hash})
             or tx.order_id != case.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
-            or tx.amount != refund.amount or tx.wallet.account_id != case.account_id
+            or (proposal.precise_basis is None and (tx.amount != refund.amount
+                or tx.coin_units_per_coin != LEGACY_COIN_UNITS))
+            or tx.wallet.account_id != case.account_id
             or tx.wallet.user_id != case.order.customer_id or tx.operator_account_id != execution.operator_id
             or tx.operator_id != refund.operator_id or tx.reversal_of_id or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount):
@@ -385,12 +401,17 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     from .models import OrderPlatformSubsidy
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
-    if order.funding_terms is None and order.point_allocations.exists():
+    precise = proposal.precise_basis is not None
+    if order.funding_terms is None and order.point_allocations.exists() and not precise:
         raise ValidationError('历史付款来源须先核对，暂不能自动退款')
     payment = order.transactions.select_for_update().select_related('wallet').get(
         tx_type='PAY', status='SUCCESS', reversal_of__isnull=True)
     customer = Wallet.objects.select_for_update().get(pk=payment.wallet_id)
-    if customer.balance + proposal.refund_units > 2147483647:
+    units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
+    credit = convert_coin_units(proposal.refund_units, LEGACY_COIN_UNITS, units)
+    if customer.coin_units_per_coin != units or not customer.is_active:
+        raise ValidationError('老板钱包归属或记账单位待核对')
+    if customer.balance + credit > coin_amount_limit(units):
         raise ValidationError('老板钱包余额超过系统范围')
     from engagement.refunds import lock_refund_vip_operation
     vip_operation = lock_refund_vip_operation()
@@ -413,11 +434,18 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,
                                                 {'proposal_id':proposal.pk, 'terms_hash':proposal.terms_hash}),
         negotiated_allocation=allocations)
-    before = customer.balance; customer.balance += proposal.refund_units; customer.save(update_fields=['balance'])
-    customer_tx = Transaction.objects.create(wallet=customer, order=order, tx_type='REFUND', amount=proposal.refund_units,
+    before = customer.balance
+    customer.balance += credit
+    customer.save(update_fields=['balance'])
+    customer_tx = Transaction.objects.create(wallet=customer, order=order, tx_type='REFUND', amount=credit,
+        coin_units_per_coin=units,
         balance_before=before, balance_after=customer.balance, operator=legacy_operator, operator_account=operator,
         remark=f'协商退款：{order.order_no}')
-    if order.funding_terms is not None:
+    if precise:
+        from engagement.default_funding_refunds import refund_default_sources
+        refund_default_sources(order, refund.amount, wallet_units=units)
+        refund.customer_transaction = customer_tx
+    elif order.funding_terms is not None:
         from engagement.funding_wallet import refund_locked_order_funding
         refund_locked_order_funding(order, customer, proposal.refund_units)
     from engagement.services import reverse_order_points
@@ -425,6 +453,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     from engagement.refunds import reverse_refund_benefits
     refund.benefit_effects = reverse_refund_benefits(order, refund, operator, vip_operation=vip_operation)
     refund.benefit_effects['negotiation_execution_version'] = 1
+    if precise:
+        refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
     if proposal.refund_units == order.amount:
@@ -461,7 +491,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             deposit_deduction=item['deposit_units'], retained_income=term['retained_units'],
             wallet_transaction=wallet_tx, deposit_deficit=deficit)
     refund.recovered_amount = sum(item['wallet_units'] + item['deposit_units'] for item in plan['providers'])
-    refund.save(update_fields=['recovered_amount', 'benefit_effects'])
+    refund.save(update_fields=['recovered_amount', 'benefit_effects', 'customer_transaction'])
     from django.utils import timezone
     order.payment_status = order.PaymentStatus.REFUNDED if proposal.refund_units == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = timezone.now()

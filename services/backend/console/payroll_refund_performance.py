@@ -74,13 +74,21 @@ def verify_refund_wallet_event(refund):
         tx = matches[0]
     payments = list(Transaction.objects.filter(order_id=refund.order_id, tx_type='PAY', status='SUCCESS',
                                                amount__lte=0).select_related('wallet')[:2])
+    from wallet.money import COIN_HUNDREDTHS
+    precise = negotiation and negotiation.proposal.precise_basis is not None
+    if precise and (refund.customer_transaction_id != tx.pk or tx.coin_units_per_coin != COIN_HUNDREDTHS
+            or len(payments) != 1 or payments[0].coin_units_per_coin != COIN_HUNDREDTHS):
+        raise ValidationError('百分位协商退款缺少原付款及返款凭证，不能核算工资')
+    units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
+    expected_credit = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, units)
+    expected_debit = convert_coin_units(refund.order.amount, LEGACY_COIN_UNITS, units)
     if (tx.order_id != refund.order_id or tx.wallet.account_id != refund.order.customer_account_id
             or tx.wallet.user_id != refund.order.customer_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
-            or tx.amount != refund.amount or tx.operator_id != refund.operator_id
+            or tx.amount != expected_credit or tx.operator_id != refund.operator_id
             or tx.operator_account_id != refund.operator_account_id or tx.reversal_of_id or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount
             or len(payments) != 1 or payments[0].wallet_id != tx.wallet_id
-            or payments[0].amount != -refund.order.amount or payments[0].created_at > tx.created_at
+            or payments[0].amount != -expected_debit or payments[0].created_at > tx.created_at
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount
             or payments[0].reversal_of_id or payments[0].reversals.exists()):
         raise ValidationError('主单退款钱包流水或发生月份待核对，不能核算工资')

@@ -261,6 +261,27 @@ def ordinary_negotiation_cost(order, start, end):
     refund = refunds[0]
     execution = (NegotiationExecution.objects.filter(refund=refund)
                  .select_related('proposal__case__order', 'refund', 'customer_transaction').first())
+    if execution and execution.proposal.precise_basis is not None:
+        from orders.financial_lock import lock_order_money
+        from orders.negotiation_termination import verify_termination_evidence
+        try:
+            with transaction.atomic():
+                from django.conf import settings
+                if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
+                    from .payroll_event_barrier import lock_payment_refund_events
+                    lock_payment_refund_events()
+                order = Order.objects.select_for_update().get(pk=order.pk)
+                lock_order_money()
+                execution = NegotiationExecution.objects.select_for_update().get(pk=execution.pk)
+                shares = verify_execution(execution)
+                verify_termination_evidence(execution)
+                payment = order.precise_settlement.payment
+                refund_at = ordinary_refund_event_time(execution.refund)
+                return {'provider': (order.provider_income if start <= payment.created_at < end else 0)
+                                    - (sum(share.burden for share in shares) if start <= refund_at < end else 0),
+                        'referral': 0, 'gift_compensation': 0}
+        except (ValidationError, DjangoValidationError):
+            return None
     payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', amount__lt=0))
     assignments = list(order.providers.all())
     sources = list(OrderFundingAllocation.objects.filter(order=order).select_related('lot'))
