@@ -12,6 +12,9 @@ class OrderAddonIntent(models.Model):
     operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     request_id = models.CharField(max_length=80)
     request_hash = models.CharField(max_length=64)
+    confirmation_coin_units_per_coin = models.PositiveSmallIntegerField(
+        choices=[(10, '十分位'), (100, '百分位')], null=True, editable=False,
+    )
     unit = models.CharField(max_length=12)
     quantity = models.PositiveIntegerField()
     unit_price = models.PositiveIntegerField()
@@ -30,6 +33,8 @@ class OrderAddonIntent(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['order', 'request_id'], name='addon_intent_request_unique'),
+            models.CheckConstraint(condition=models.Q(confirmation_coin_units_per_coin__isnull=True)
+                | models.Q(confirmation_coin_units_per_coin__in=(10, 100)), name='addon_intent_confirmation_units_valid'),
             models.CheckConstraint(condition=models.Q(quantity__gte=1), name='addon_intent_quantity_positive'),
             models.CheckConstraint(condition=models.Q(amount=models.F('unit_price') * models.F('quantity')),
                                    name='addon_intent_price_total_valid'),

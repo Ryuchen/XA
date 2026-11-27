@@ -130,7 +130,7 @@ export default function ConsultationAddonCase({ sessionId, messageId, orderId }:
               <Label htmlFor={`${formId}-payment`}>原加购付款（必选）</Label>
               <select id={`${formId}-payment`} name="addon_payment" required disabled={busy || loading || !!restored.error} className="h-10 w-full rounded-md border bg-background px-3 text-sm" value={paymentId} onChange={event => { setPaymentId(event.target.value); setSelectedScope(false); setError("") }}>
                 <option value="">请选择已付加购</option>
-                {payments.map(item => <option key={item.payment_id} value={String(item.payment_id)}>{item.addon_name || "加购"} · 付款 #{item.payment_id} · 原履约段 #{item.segment_id} · {Number.isSafeInteger(item.amount_raw) ? `${amountToXaCoin(item.amount_raw)} ${coinUnit()}` : "金额待核对"}</option>)}
+                {payments.map(item => <option key={item.payment_id} value={String(item.payment_id)}>{item.addon_name || "加购"} · 付款 #{item.payment_id} · 原履约段 #{item.segment_id} · {Number.isSafeInteger(item.amount_raw) ? `${amountToXaCoin(item.amount_raw, item.coin_units_per_coin)} ${coinUnit()}` : "金额待核对"}</option>)}
               </select>
               {loading && <p className="text-xs text-muted-foreground">正在读取付款…</p>}
               {loaded && !payments.length && <p className="text-sm text-muted-foreground">当前已读取记录没有已付加购。{before ? "可继续读取更早记录。" : "请返回订单核对。"}</p>}

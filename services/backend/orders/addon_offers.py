@@ -6,6 +6,8 @@ from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.services import WalletAddressingError, get_wallet
 from .catalog import visible_service_q
 from .models import (Order, OrderParticipationSegment, OrderProvider,
                      ServiceAddonConfiguration, ServiceAddonPriceOption)
@@ -80,6 +82,16 @@ class AddonSelectionError(Exception):
         self.status = status
 
 
+def quote_coin_units(order, *, lock=False):
+    """Resolve the buyer's unit without creating or changing wallet ownership."""
+    try:
+        wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id,
+                            for_update=lock, create=False, bind_missing=False)
+    except WalletAddressingError as exc:
+        raise AddonSelectionError('加购钱包归属待核对') from exc
+    return wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+
+
 def validate_selection(order, data, *, lock=False):
     """Rebuild a selection from current store data, optionally under locks."""
     fields = {'addon_id', 'unit', 'quantity', 'configuration_version', 'provider_account_id'}
@@ -139,11 +151,15 @@ class OrderAddonOffersView(APIView):
             return Response({'code': 0, 'data': {'order_id': order.pk, 'items': [],
                 'purchase_available': False, 'reason': 'ORDER_NOT_ELIGIBLE'}})
 
+        try:
+            units = quote_coin_units(order)
+        except AddonSelectionError as exc:
+            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
         rows = (_configurations(order).select_related('addon').prefetch_related('price_options')
                 .order_by('addon__sort_order', 'pk'))
         items = []
         for row in rows:
-            options = [{'unit': option.unit, 'unit_price_raw': option.price}
+            options = [{'unit': option.unit, 'unit_price_raw': convert_coin_units(option.price, LEGACY_COIN_UNITS, units)}
                        for option in row.price_options.all() if option.enabled and option.price > 0]
             if options:
                 items.append({'addon_id': row.addon_id, 'name': row.addon.name,
@@ -153,6 +169,7 @@ class OrderAddonOffersView(APIView):
         # The catalogue is not a purchase authorization: game rules, pricing,
         # wallet posting and settlement must be checked together on purchase.
         return Response({'code': 0, 'data': {'order_id': order.pk, 'items': items,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             'purchase_available': False, 'reason': 'PURCHASE_NOT_AVAILABLE'}})
 
 
@@ -167,6 +184,7 @@ class OrderAddonQuoteView(APIView):
             return Response({'code': 404, 'msg': '订单不存在'}, status=404)
         try:
             config, option, segment, amount = validate_selection(order, request.data)
+            units = quote_coin_units(order)
         except AddonSelectionError as exc:
             return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
         # A quote can tell the buyer whether the selected facts support an
@@ -214,7 +232,9 @@ class OrderAddonQuoteView(APIView):
                     intent_reason = 'PROVIDER_REVIEW_REQUIRED'
         return Response({'code': 0, 'data': {'order_id': order.pk, 'addon_id': config.addon_id,
             'name': config.addon.name, 'unit': option.unit, 'quantity': request.data['quantity'],
-            'unit_price_raw': option.price, 'amount_raw': amount, 'configuration_version': config.version,
+            'unit_price_raw': convert_coin_units(option.price, LEGACY_COIN_UNITS, units),
+            'amount_raw': convert_coin_units(amount, LEGACY_COIN_UNITS, units), 'configuration_version': config.version,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             'provider_account_id': segment.provider_account_id, 'segment_id': segment.pk,
             'conditions': config.conditions, 'condition_mode': config.condition_mode,
             'intent_available': intent_reason is None, 'intent_reason': intent_reason,

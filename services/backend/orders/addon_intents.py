@@ -10,7 +10,8 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
-from .addon_offers import AddonSelectionError, _owner_order, validate_selection
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from .addon_offers import AddonSelectionError, _owner_order, quote_coin_units, validate_selection
 from .models import (Order, OrderAddonIntent, OrderSegmentFinancialCoverage,
                      OrderSegmentFinancialSnapshot, ServiceAddonConfiguration)
 from .settlement import compute_provider_income
@@ -21,16 +22,21 @@ SELECTION_FIELDS = {'addon_id', 'unit', 'quantity', 'configuration_version', 'pr
 
 def _clean(data, *, staff):
     extra = {'request_id', 'expected_amount', 'gift_balance_amount', 'compensation_balance_amount'}
+    if isinstance(data, dict) and 'coin_units_per_coin' in data:
+        extra.add('coin_units_per_coin')
     if staff:
         extra |= {'confirmation_method', 'confirmation_content', 'review_note'}
     if not isinstance(data, dict) or set(data) != SELECTION_FIELDS | extra:
         raise AddonSelectionError('请完整填写加购项目、金额和确认信息', 400)
+    units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    if type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+        raise AddonSelectionError('加购金额单位无效，请重新报价', 400)
     request_id = data['request_id']
     if not isinstance(request_id, str) or not request_id.strip() or request_id != request_id.strip() or len(request_id) > 80:
         raise AddonSelectionError('请求编号无效', 400)
     for field in ('expected_amount', 'gift_balance_amount', 'compensation_balance_amount'):
         value = data[field]
-        if type(value) is not int or not 0 <= value <= 2147483647 or value % 10:
+        if type(value) is not int or not 0 <= value <= coin_amount_limit(units) or value % units:
             raise AddonSelectionError('金额须为非负整数店币', 400)
     if data['gift_balance_amount'] + data['compensation_balance_amount'] > data['expected_amount']:
         raise AddonSelectionError('赠送和赔付不能超过应付金额', 400)
@@ -75,20 +81,24 @@ def _commission(segment, *, allow_refund_review=False, lock=True):
 
 def _data(intent, *, actor, payment_table_known=None):
     payment = None
-    from .addon_payment import payment_table_exists, verify_receipt
+    from .addon_payment import _verify_intent, payment_available, payment_table_exists, verify_receipt
     from .models import OrderAddonPayment
+    _verify_intent(intent, intent.order)
     available = payment_table_exists() if payment_table_known is None else payment_table_known
     if available:
         payment = OrderAddonPayment.objects.select_related('intent', 'buyer_transaction__wallet').filter(intent=intent).first()
         if payment:
             verify_receipt(payment)
-    from .addon_payment import payment_available
     can_pay = bool(available and not payment and payment_available(intent, actor=actor))
+    units = intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS
     return {'id': intent.pk, 'order_id': intent.order_id, 'addon_id': intent.addon_id,
             'addon_name': intent.addon_name, 'provider_account_id': intent.provider_id,
             'segment_id': intent.segment_id, 'unit': intent.unit, 'quantity': intent.quantity,
-            'unit_price_raw': intent.unit_price, 'amount_raw': intent.amount,
-            'source_raw': {'principal': intent.principal, 'gift': intent.gift, 'compensation': intent.compensation},
+            'unit_price_raw': convert_coin_units(intent.unit_price, LEGACY_COIN_UNITS, units),
+            'amount_raw': convert_coin_units(intent.amount, LEGACY_COIN_UNITS, units),
+            'source_raw': {kind: convert_coin_units(getattr(intent, kind), LEGACY_COIN_UNITS, units)
+                           for kind in ('principal', 'gift', 'compensation')},
+            **({'coin_units_per_coin': units} if intent.confirmation_coin_units_per_coin is not None else {}),
             'configuration_version': intent.config_version, 'condition_mode': intent.condition_mode,
             'conditions': intent.condition_snapshot, 'confirmation': intent.confirmation,
             'request_id': intent.request_id, 'created_at': intent.created_at,
@@ -166,7 +176,8 @@ def _create_locked(request, order, *, staff, lifecycle=None):
             previous = OrderAddonIntent.objects.select_related('segment').filter(
                 order=order, request_id=request.data['request_id']).first()
             if previous:
-                if previous.operator_id != request.account.pk or previous.request_hash != fingerprint:
+                if (previous.operator_id != request.account.pk or previous.request_hash != fingerprint
+                        or previous.confirmation_coin_units_per_coin != request.data.get('coin_units_per_coin')):
                     raise AddonSelectionError('请求编号已用于不同的加购内容')
                 return Response({'code': 0, 'data': _data(previous, actor=request.account, payment_table_known=available)})
             if not staff and (order.customer_account_id != request.account.pk
@@ -181,7 +192,12 @@ def _create_locked(request, order, *, staff, lifecycle=None):
                         or segment.provider_business_cycle != lifecycle.business_cycle
                         or not provider_membership_current(lifecycle)):
                     raise AddonSelectionError('加购陪玩履约来源周期已变化，请重新核对')
-            if amount != request.data['expected_amount']:
+            units = quote_coin_units(order, lock=True)
+            submitted_units = request.data.get('coin_units_per_coin')
+            if units != (submitted_units or LEGACY_COIN_UNITS):
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                 'msg': '店币金额单位已变化，请重新报价'}, status=409)
+            if convert_coin_units(amount, LEGACY_COIN_UNITS, units) != request.data['expected_amount']:
                 raise AddonSelectionError('加购价格已变化，请重新核对')
             if not staff and config.condition_mode != ServiceAddonConfiguration.ConditionMode.NONE:
                 raise AddonSelectionError('该加购需要联系客服核实')
@@ -197,9 +213,11 @@ def _create_locked(request, order, *, staff, lifecycle=None):
                              'content': request.data['confirmation_content'],
                              'review_note': request.data['review_note'],
                              'recorded_at': timezone.now().isoformat()} if staff else {})
-            gift, compensation = request.data['gift_balance_amount'], request.data['compensation_balance_amount']
+            gift, compensation = (convert_coin_units(request.data[field], units, LEGACY_COIN_UNITS)
+                                  for field in ('gift_balance_amount', 'compensation_balance_amount'))
             row = OrderAddonIntent.objects.create(order=order, segment=segment, provider_id=segment.provider_account_id, addon=config.addon,
                 buyer=order.customer_account, operator=request.account, request_id=request.data['request_id'],
+                confirmation_coin_units_per_coin=submitted_units,
                 request_hash=fingerprint, unit=option.unit, quantity=selection['quantity'], unit_price=option.price,
                 amount=amount, principal=amount-gift-compensation, gift=gift, compensation=compensation,
                 config_version=config.version, condition_mode=config.condition_mode,
@@ -212,6 +230,7 @@ def _create_locked(request, order, *, staff, lifecycle=None):
                     path=request.path[:255], resource='order-addon-intent', object_id=str(row.pk),
                     request_body={'order_id': order.pk, 'request_id': row.request_id, 'selection': selection,
                                   'amount': amount, 'gift': gift, 'compensation': compensation,
+                                  **({'confirmation_coin_units_per_coin': submitted_units} if submitted_units is not None else {}),
                                   'confirmation': confirmation}, status_code=200)
                 request._request._business_audit_recorded = True
             return Response({'code': 0, 'data': _data(row, actor=request.account, payment_table_known=available)})

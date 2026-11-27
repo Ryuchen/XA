@@ -47,6 +47,50 @@ class AddonIntentTests(APITestCase):
         self.assertEqual(self.client.get(self.url).data['data']['items'][0]['id'], row.pk)
         self.assertEqual(self.other_client.get(self.url).status_code, 404)
 
+    def test_precise_quote_and_intent_fix_unit_without_rewriting_original_request(self):
+        from wallet.services import get_wallet
+
+        self.config.condition_mode = 'NONE'
+        self.config.conditions = ''
+        self.config.save(update_fields=['condition_mode', 'conditions'])
+        wallet = get_wallet(account=self.boss, user=self.boss_user)
+        original = self.client.post(self.url, self.payload, format='json')
+        self.assertEqual(original.status_code, 200, original.data)
+        original_data = original.data['data']
+        wallet.coin_units_per_coin = 100
+        wallet.balance = 20007
+        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+
+        offer = self.client.get(self.url.removesuffix('intents/')).data['data']
+        self.assertEqual((offer['coin_units_per_coin'], offer['items'][0]['options'][0]['unit_price_raw']), (100, 5000))
+        quote = self.client.post(self.quote_url, self.quote, format='json').data['data']
+        self.assertEqual((quote['coin_units_per_coin'], quote['unit_price_raw'], quote['amount_raw']), (100, 5000, 15000))
+        stale = {**self.payload, 'request_id': 'addon-after-unit-change'}
+        mismatch = self.client.post(self.url, stale, format='json')
+        self.assertEqual((mismatch.status_code, mismatch.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        self.assertFalse(OrderAddonIntent.objects.filter(request_id=stale['request_id']).exists())
+        current = {**stale, 'expected_amount': quote['amount_raw'], 'coin_units_per_coin': 100,
+                   'gift_balance_amount': 0, 'compensation_balance_amount': 0}
+        response = self.client.post(self.url, current, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data['data']
+        self.assertEqual((data['coin_units_per_coin'], data['amount_raw'], data['source_raw']['principal']),
+                         (100, 15000, 15000))
+        row = OrderAddonIntent.objects.get(pk=data['id'])
+        self.assertEqual((row.amount, row.confirmation_coin_units_per_coin), (1500, 100))
+        self.assertEqual(self.client.post(self.url, self.payload, format='json').data['data'], original_data)
+        self.assertEqual(self.client.post(self.url, current, format='json').data['data'], data)
+        self.assertEqual(self.client.post(self.url, {**current, 'coin_units_per_coin': 10}, format='json').status_code, 409)
+        for damaged_unit in (10, None):
+            OrderAddonIntent.objects.filter(pk=row.pk).update(confirmation_coin_units_per_coin=damaged_unit)
+            self.assertEqual(self.client.post(self.url, current, format='json').status_code, 409)
+            self.assertNotEqual(self.client.get(self.url).status_code, 200)
+        OrderAddonIntent.objects.filter(pk=row.pk).update(confirmation_coin_units_per_coin=100)
+        self.assertEqual(self.client.get(self.url).data['data']['items'][0], data)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 20007)
+        self.assertFalse(wallet.transactions.exists())
+
     def test_staff_review_requires_explicit_confirmation_and_audit(self):
         self.assertEqual(self.client.post(self.url, self.payload, format='json').status_code, 409)
         payload = {**self.payload, 'confirmation_method':'电话', 'confirmation_content':'老板确认三小时及钱包来源',

@@ -18,7 +18,7 @@ from engagement.models import PointFundingLot
 from engagement.services import _funding_lot_parts
 from stores.db import transaction
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import get_wallet
 
 from .addon_intents import _commission, _hash
@@ -107,8 +107,13 @@ def _verify_intent(intent, order):
     staff = intent.operator.account_type == ClubAccount.AccountType.STAFF
     if not staff and (intent.operator.account_type != ClubAccount.AccountType.BOSS or intent.operator_id != intent.buyer_id):
         raise ValidationError('加购申请人身份待核对')
-    body = {**_selection(intent), 'request_id': intent.request_id, 'expected_amount': intent.amount,
-            'gift_balance_amount': intent.gift, 'compensation_balance_amount': intent.compensation}
+    units = intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS
+    body = {**_selection(intent), 'request_id': intent.request_id,
+            'expected_amount': convert_coin_units(intent.amount, LEGACY_COIN_UNITS, units),
+            'gift_balance_amount': convert_coin_units(intent.gift, LEGACY_COIN_UNITS, units),
+            'compensation_balance_amount': convert_coin_units(intent.compensation, LEGACY_COIN_UNITS, units)}
+    if intent.confirmation_coin_units_per_coin is not None:
+        body['coin_units_per_coin'] = units
     if staff:
         confirmation = intent.confirmation
         if (not isinstance(confirmation, dict) or not confirmation.get('recorded_at')
@@ -127,6 +132,7 @@ def _verify_intent(intent, order):
                 or audit.request_body.get('amount') != intent.amount
                 or audit.request_body.get('gift') != intent.gift
                 or audit.request_body.get('compensation') != intent.compensation
+                or audit.request_body.get('confirmation_coin_units_per_coin') != intent.confirmation_coin_units_per_coin
                 or audit.request_body.get('confirmation') != confirmation):
             raise ValidationError('加购客服核验审计待核对')
     elif intent.confirmation or intent.condition_mode != 'NONE':
@@ -311,7 +317,8 @@ def _validate_unpaid(order, intent, wallet, *, lock):
     if any(applies_to(case, intent.provider_id) for case in order.aftersales.filter(status='OPEN')):
         raise ValidationError('该陪玩的售后尚未处理，请先核对')
     fee, plan = _commission_plan(intent, 0)
-    if wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+    if wallet and (wallet.coin_units_per_coin != LEGACY_COIN_UNITS
+            or intent.confirmation_coin_units_per_coin not in (None, LEGACY_COIN_UNITS)):
         raise ValidationError('加购付款的原报价与钱包单位待核对')
     if not wallet or not wallet.is_active or wallet.balance < intent.amount:
         raise ValidationError('钱包不可用或余额不足')
