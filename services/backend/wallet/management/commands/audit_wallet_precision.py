@@ -11,7 +11,7 @@ from club_accounts.models import ClubAccount
 from engagement.models import PointFundingLot
 from stores.context import StoreNotFound, StoreUnavailable, resolve_store, store_context
 from wallet.models import Transaction, Wallet
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 WALLET_AMOUNTS = ('balance', 'frozen_amount', 'total_recharge', 'total_gift')
@@ -62,19 +62,24 @@ class Command(BaseCommand):
                              if row['account__account_type'] == ClubAccount.AccountType.BOSS]
             batch_totals = PointFundingLot.objects.filter(
                 account_id__in=[row['account_id'] for row in customer_rows],
-            ).order_by().values('account_id').annotate(
+            ).order_by().values('account_id', 'coin_units_per_coin').annotate(
                 balance=Sum('remaining'),
                 known_gift=Sum('gift_remaining', default=0),
                 unknown_gift=Count('pk', filter=Q(kind=PointFundingLot.Kind.RECHARGE,
                                                   remaining__gt=0, gift_remaining__isnull=True)),
             )
-            by_account = {row['account_id']: row for row in batch_totals}
+            by_account = defaultdict(Counter)
+            for batch in batch_totals:
+                totals = by_account[batch['account_id']]
+                for name in ('balance', 'known_gift'):
+                    totals[name] += convert_coin_units(batch[name], batch['coin_units_per_coin'], COIN_HUNDREDTHS)
+                totals['unknown_gift'] += batch['unknown_gift']
             for row in customer_rows:
                 batch = by_account.get(row['account_id'])
                 if batch is None and row['balance']:
                     flag('WALLET', row, 'MISSING_FUNDING_LOTS')
                 balance = convert_coin_units(row['balance'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
-                if batch is not None and balance != legacy_coin_units_to_hundredths(batch['balance']):
+                if batch is not None and balance != batch['balance']:
                     flag('WALLET', row, 'FUNDING_LOT_BALANCE')
 
             transaction_page = list(Transaction.objects.filter(pk__gt=transaction_after_id).order_by('pk').values(
@@ -100,8 +105,7 @@ class Command(BaseCommand):
         wallet_report.update({
             'customer_wallets_with_funding_lots': len(by_account),
             'unlinked_wallets': sum(row['account_id'] is None for row in wallet_rows),
-            'known_mixed_gift_coin_hundredths': legacy_coin_units_to_hundredths(
-                sum(row['known_gift'] for row in by_account.values())),
+            'known_mixed_gift_coin_hundredths': sum(row['known_gift'] for row in by_account.values()),
             'unknown_mixed_gift_lots': sum(row['unknown_gift'] for row in by_account.values()),
         })
 

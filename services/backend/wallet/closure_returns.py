@@ -28,9 +28,9 @@ from stores.platform_permissions import platform_may
 from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
 from .models import (
     ClosureReturnCase, ClosureReturnEvent, ClosureReturnLot, ClosureReturnOutbox,
-    Transaction, Wallet,
+    Transaction, Wallet, get_platform_wallet,
 )
-from .money import legacy_coin_units_to_fen
+from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 
 MAX_UNITS = 2147483647
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
@@ -38,6 +38,8 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 EXTERNAL_REFERENCE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}')
 BANK_ACCOUNT = re.compile(r'(?<![A-Za-z0-9])(?:\d[ -]?){12,19}(?![A-Za-z0-9])')
 PRINCIPAL_RETURN_FEE = {'fee_fen': 0, 'fee_policy': 'SA02_PRINCIPAL_ZERO_V1'}
+SETTLED_STATUSES = (ClosureReturnCase.Status.PAID, ClosureReturnCase.Status.TAIL_SETTLED)
+COIN_TOTAL_FIELDS = ('wallet_units', 'principal_units', 'gift_units', 'compensation_units', 'frozen_units')
 ROW_FIELDS = (
     'case_id', 'account_id', 'business_cycle', 'account_label', 'status',
     'wallet_units', 'principal_units', 'gift_units', 'compensation_units',
@@ -58,9 +60,9 @@ def _request_id(value):
     return value.strip()
 
 
-def _integer(value, label, *, positive=False):
+def _integer(value, label, *, positive=False, maximum=MAX_UNITS):
     minimum = 1 if positive else 0
-    if type(value) is not int or not minimum <= value <= MAX_UNITS:
+    if type(value) is not int or not minimum <= value <= maximum:
         raise ClosureReturnError(f'{label}无效')
     return value
 
@@ -111,6 +113,12 @@ def _updated_at(account, wallet, case=None):
     return max(value for value in values if value is not None)
 
 
+def _unit_fields(units, tail=None):
+    if units == LEGACY_COIN_UNITS:
+        return {}
+    return {'coin_units_per_coin': units, 'tail_hundredths': tail}
+
+
 def _inventory(account, wallet, lots, points, *, zero_blocks=True):
     reasons = []
     complete = True
@@ -119,10 +127,13 @@ def _inventory(account, wallet, lots, points, *, zero_blocks=True):
         reasons.append('WALLET_UNAVAILABLE')
         complete = False
     else:
-        values, source_complete, source_reasons = verified_source_balances(account, lots)
+        units = wallet.coin_units_per_coin
+        values, source_complete, source_reasons = verified_source_balances(account, lots, units=units)
         reasons.extend(source_reasons)
         complete = complete and source_complete
-        if sum(lot.remaining for lot in lots) != wallet.balance:
+        if (any(lot.coin_units_per_coin > units for lot in lots)
+                or sum(convert_coin_units(lot.remaining, lot.coin_units_per_coin, units)
+                       for lot in lots) != wallet.balance):
             values = {'PREPAID': None, 'GIFT': None, 'COMPENSATION': None}
             reasons.append('WALLET_LOT_MISMATCH')
             complete = False
@@ -144,6 +155,8 @@ def _live_row(account, wallet, lots, points, case=None):
         reasons.append('NON_PRINCIPAL_BALANCE')
     reasons = list(dict.fromkeys(reasons))
     ready = not reasons and bool(principal)
+    units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+    refund_fen, tail = coin_cash_parts(principal, units) if ready else (None, None)
     return {
         'case_id': str(case.pk) if case else None, 'account_id': account.pk,
         'business_cycle': account.business_cycle, 'account_label': account.nickname or account.username,
@@ -151,7 +164,7 @@ def _live_row(account, wallet, lots, points, case=None):
         'wallet_units': wallet.balance if wallet else None, 'principal_units': principal,
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'],
         'points_hundredths': points, 'frozen_units': wallet.frozen_amount if wallet else None,
-        'refund_fen': legacy_coin_units_to_fen(principal) if ready else None,
+        'refund_fen': refund_fen, **_unit_fields(units, tail),
         'paid_fen': 0,
         'version': case.version if case else 0, 'blocking_reasons': reasons,
         'updated_at': _updated_at(account, wallet, case).isoformat(),
@@ -161,14 +174,17 @@ def _live_row(account, wallet, lots, points, case=None):
 def _case_row(case, account, wallet, points):
     lots = list(PointFundingLot.objects.filter(account=account, remaining__gt=0))
     values, blocking, _complete = _inventory(account, wallet, lots, points, zero_blocks=False)
+    units = wallet.coin_units_per_coin if wallet else case.coin_units_per_coin
+    settled = case.status in SETTLED_STATUSES
     return {
         'case_id': str(case.pk), 'account_id': account.pk, 'business_cycle': case.business_cycle,
         'account_label': account.nickname or account.username, 'status': case.status,
-        'wallet_units': wallet.balance if wallet else None, 'principal_units': case.principal_units,
+        'wallet_units': wallet.balance if wallet else None, 'principal_units': case.principal_in(units),
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'], 'points_hundredths': points,
         'frozen_units': wallet.frozen_amount if wallet else None,
-        'refund_fen': case.principal_refund_fen if case.status in ('FROZEN', 'PAID') else None,
-        'paid_fen': case.paid_fen if case.status == 'PAID' else 0,
+        'refund_fen': case.principal_refund_fen if settled or case.status == 'FROZEN' else None,
+        'paid_fen': case.paid_fen if settled else 0,
+        **_unit_fields(units, case.tail_hundredths if settled or case.status == 'FROZEN' else None),
         'version': case.version, 'blocking_reasons': blocking,
         'updated_at': case.updated_at.isoformat(),
     }
@@ -178,13 +194,16 @@ def _frozen_issues(case, account, wallet, lots):
     issues = ['MIGRATION_REVIEW_REQUIRED'] if case.migration_review_required else []
     snapshots = list(case.lots.order_by('source_lot_id'))
     by_id = {lot.pk: lot for lot in lots}
-    if (wallet is None or wallet.frozen_amount < case.principal_units or not snapshots
+    if (wallet is None or wallet.coin_units_per_coin < case.coin_units_per_coin
+            or wallet.frozen_amount < case.principal_in(wallet.coin_units_per_coin) or not snapshots
             or sum(row.principal_units for row in snapshots) != case.principal_units):
         issues.append('FROZEN_WALLET_MISMATCH')
     freeze = case.freeze_transaction
     if (freeze.wallet_id != (wallet.pk if wallet else None) or freeze.tx_type != 'CLOSURE_FREEZE'
+            or freeze.coin_units_per_coin != case.coin_units_per_coin
             or freeze.status != 'SUCCESS' or freeze.amount != -case.principal_units
-            or freeze.balance_after != freeze.balance_before - case.principal_units):
+            or freeze.balance_after != freeze.balance_before - case.principal_units
+            or freeze.reversal_of_id or freeze.reversals.exists()):
         issues.append('FROZEN_WALLET_MISMATCH')
     for snapshot in snapshots:
         lot = by_id.get(snapshot.source_lot_id)
@@ -209,14 +228,17 @@ def _frozen_row(case, account, wallet, lots, points):
     serious = issues or current_reasons
     status = 'REVIEW_REQUIRED' if serious else 'FROZEN'
     principal = values['PREPAID']
+    units = wallet.coin_units_per_coin if wallet else case.coin_units_per_coin
+    frozen_principal = case.principal_in(units) if units >= case.coin_units_per_coin else None
     return {
         'case_id': str(case.pk), 'account_id': account.pk, 'business_cycle': case.business_cycle,
         'account_label': account.nickname or account.username, 'status': status,
         'wallet_units': wallet.balance if wallet else None,
-        'principal_units': case.principal_units + principal if principal is not None else None,
+        'principal_units': frozen_principal + principal if principal is not None and frozen_principal is not None else None,
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'],
         'points_hundredths': points, 'frozen_units': wallet.frozen_amount if wallet else None,
         'refund_fen': case.principal_refund_fen if status == 'FROZEN' else None,
+        **_unit_fields(units, case.tail_hundredths if status == 'FROZEN' else None),
         'paid_fen': 0, 'version': case.version, 'blocking_reasons': reasons,
         'updated_at': _updated_at(account, wallet, case).isoformat(),
     }, bool(not issues and current_complete and points is not None)
@@ -239,7 +261,7 @@ def _account_projection(account, *, case=None, lock=False, wallet=None):
     current_activity = bool(wallet is not None and (
         wallet.balance or wallet.frozen_amount or any(lot.remaining > 0 for lot in lots)
     ))
-    if case is not None and case.status == ClosureReturnCase.Status.PAID and not current_activity:
+    if case is not None and case.status in SETTLED_STATUSES and not current_activity:
         return _case_row(case, account, wallet, points), bool(wallet and points is not None)
     return _live_row(account, wallet, lots, points, case)
 
@@ -271,31 +293,36 @@ def closure_return_list(*, page=1, page_size=20):
             }
             row_complete = False
         complete = complete and row_complete
-        counts[row['status']] += 1
+        counts[row['status']] = counts.get(row['status'], 0) + 1
         all_rows.append(row)
     totals = None
+    units = max((row.get('coin_units_per_coin', LEGACY_COIN_UNITS) for row in all_rows), default=LEGACY_COIN_UNITS)
     if complete:
-        totals = {field: sum((row[field] or 0) for row in all_rows) for field in (
-            'wallet_units', 'principal_units', 'gift_units', 'compensation_units',
-            'points_hundredths', 'frozen_units', 'refund_fen', 'paid_fen',
-        )}
+        totals = {field: sum(convert_coin_units(row[field] or 0, row.get('coin_units_per_coin', LEGACY_COIN_UNITS), units)
+                             for row in all_rows) for field in COIN_TOTAL_FIELDS}
+        totals.update({field: sum(row[field] or 0 for row in all_rows)
+                       for field in ('points_hundredths', 'refund_fen', 'paid_fen')})
     rows = all_rows[(page - 1) * page_size:page * page_size]
     return {
         'list': rows, 'total': total, 'page': page, 'page_size': page_size,
         'has_more': page * page_size < total,
-        'summary': {'complete': complete, 'counts': counts, 'totals': totals},
+        'summary': {'complete': complete, 'counts': counts, 'totals': totals,
+                    **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})},
     }
 
 
 def _historical_row(case):
     kind = {
-        'FROZEN': 'PREPARED', 'PAID': 'PAYMENT_RECORDED', 'RELEASED': 'RELEASED',
+        'FROZEN': 'PREPARED', 'PAID': 'PAYMENT_RECORDED', 'TAIL_SETTLED': 'TAIL_SETTLED', 'RELEASED': 'RELEASED',
     }.get(case.status)
     event = case.events.filter(kind=kind).first() if kind else None
     if event is None or not isinstance(event.response, dict):
         raise ClosureReturnError('原周期返还回执待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
     row = {key: event.response.get(key) for key in ROW_FIELDS}
-    if kind == 'PAYMENT_RECORDED':
+    for key in ('coin_units_per_coin', 'tail_hundredths'):
+        if key in event.response:
+            row[key] = event.response[key]
+    if kind in ('PAYMENT_RECORDED', 'TAIL_SETTLED'):
         row.update(_payment_fee(event))
     return row
 
@@ -321,7 +348,7 @@ def closure_return_detail(case_id):
     if account is None:
         raise ClosureReturnError('返还账号不存在或类型已变化', 409, 'CLOSURE_RETURN_ACCOUNT_REVIEW')
     if (account.business_cycle != case.business_cycle
-            or case.status in (ClosureReturnCase.Status.PAID, ClosureReturnCase.Status.RELEASED)):
+            or case.status in (*SETTLED_STATUSES, ClosureReturnCase.Status.RELEASED)):
         row = _historical_row(case)
     else:
         row = closure_return_row(account, case=case)
@@ -380,7 +407,7 @@ def _prior(request_id, fingerprint, kind, *, actor, case_id=None, account_id=Non
     )
     if not valid:
         raise ClosureReturnError('请求编号已用于其他返还内容', 409, 'REQUEST_ID_CONFLICT')
-    if kind == 'PAYMENT_RECORDED':
+    if kind in ('PAYMENT_RECORDED', 'TAIL_SETTLED'):
         _payment_fee(prior)
     return {**prior.response, 'replayed': True}, prior
 
@@ -396,19 +423,25 @@ def _event(case, kind, request_id, fingerprint, actor, from_status, to_status, d
 
 
 def prepare_return(actor, store, data):
-    if not isinstance(data, dict) or set(data) != {
+    fields = {
         'account_id', 'business_cycle', 'expected_wallet_units', 'expected_principal_units', 'client_request_id',
-    }:
+    }
+    if not isinstance(data, dict) or set(data) not in (fields, fields | {'coin_units_per_coin'}):
         raise ClosureReturnError('请严格填写账号、周期、预期钱包、预期本金和请求编号')
+    units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    if type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+        raise ClosureReturnError('店币单位无效')
     account_id = _integer(data['account_id'], 'account_id', positive=True)
     cycle = _integer(data['business_cycle'], 'business_cycle', positive=True)
-    expected_wallet = _integer(data['expected_wallet_units'], 'expected_wallet_units')
-    expected_principal = _integer(data['expected_principal_units'], 'expected_principal_units')
+    expected_wallet = _integer(data['expected_wallet_units'], 'expected_wallet_units', maximum=coin_amount_limit(units))
+    expected_principal = _integer(data['expected_principal_units'], 'expected_principal_units', maximum=coin_amount_limit(units))
     request_id = _request_id(data['client_request_id'])
     values = {
         'account_id': account_id, 'business_cycle': cycle,
         'expected_wallet_units': expected_wallet, 'expected_principal_units': expected_principal,
     }
+    if 'coin_units_per_coin' in data:
+        values['coin_units_per_coin'] = units
     fingerprint = _fingerprint(store.pk, actor.pk, 'PREPARED', values)
     try:
         with store_context(store), transaction.atomic():
@@ -418,6 +451,8 @@ def prepare_return(actor, store, data):
             if replay:
                 return replay[0], False, replay[1].pk
             wallet, account = _lock_wallet_account(account_id, cycle)
+            if wallet.coin_units_per_coin != units:
+                raise ClosureReturnError('店币单位已变化，请重新清点', 409, 'CLOSURE_RETURN_EXPECTATION_CONFLICT')
             active = ClosureReturnCase.objects.select_for_update().filter(
                 account=account, business_cycle=cycle, active_key='ACTIVE',
             ).first()
@@ -441,20 +476,22 @@ def prepare_return(actor, store, data):
                 gift = lot.gift_remaining or 0
                 principal = lot.remaining - gift
                 if principal:
-                    source_parts.append((lot, principal, gift))
+                    source_parts.append((lot, convert_coin_units(principal, lot.coin_units_per_coin, units), gift))
             if sum(principal for _, principal, _ in source_parts) != expected_principal:
                 raise ClosureReturnError('可退本金批次已变化，请重新清点', 409, 'CLOSURE_RETURN_LOT_MISMATCH')
-            if wallet.frozen_amount + expected_principal > MAX_UNITS:
+            if wallet.frozen_amount + expected_principal > coin_amount_limit(units):
                 raise ClosureReturnError('冻结金额超出账本上限', 409, 'CLOSURE_RETURN_LIMIT_EXCEEDED')
             balance_before, frozen_before = wallet.balance, wallet.frozen_amount
             freeze = Transaction.objects.create(
                 wallet=wallet, tx_type=Transaction.TxType.CLOSURE_FREEZE, amount=-expected_principal,
+                coin_units_per_coin=units,
                 balance_before=balance_before, balance_after=balance_before - expected_principal,
                 status=Transaction.Status.SUCCESS, remark='闭店老板本金返还冻结',
             )
             case = ClosureReturnCase.objects.create(
                 account=account, business_cycle=cycle, wallet=wallet, status='FROZEN', active_key='ACTIVE',
-                principal_units=expected_principal, version=1, freeze_transaction=freeze, prepared_by=actor.pk,
+                principal_units=expected_principal, coin_units_per_coin=units,
+                version=1, freeze_transaction=freeze, prepared_by=actor.pk,
             )
             snapshots = []
             for lot, principal, _ in source_parts:
@@ -482,12 +519,14 @@ def prepare_return(actor, store, data):
             }
             event = _event(case, 'PREPARED', request_id, fingerprint, actor, 'READY_TO_PREPARE', 'FROZEN', {
                 'account_id': account.pk, 'business_cycle': cycle, 'principal_units': expected_principal,
+                **_unit_fields(units, case.tail_hundredths),
                 'refund_fen': case.principal_refund_fen, 'wallet_before': balance_before,
                 'wallet_after': wallet.balance, 'frozen_before': frozen_before,
                 'frozen_after': wallet.frozen_amount, 'lot_ids': [lot.source_lot_id for lot in snapshots],
                 'freeze_transaction_id': freeze.pk,
                 'source_parts': [
-                    {'lot_id': lot.pk, 'remaining_before': lot.remaining, 'gift_before': gift,
+                    {'lot_id': lot.pk, 'remaining_before': convert_coin_units(lot.remaining, lot.coin_units_per_coin, units),
+                     'gift_before': convert_coin_units(gift, lot.coin_units_per_coin, units),
                      'principal_frozen': principal}
                     for lot, principal, gift in source_parts
                 ],
@@ -518,12 +557,15 @@ def _locked_case(case_id):
 
 
 def _validate_frozen_sources(case, account, wallet):
-    if wallet.frozen_amount < case.principal_units:
+    if (wallet.coin_units_per_coin < case.coin_units_per_coin
+            or wallet.frozen_amount < case.principal_in(wallet.coin_units_per_coin)):
         raise ClosureReturnError('原钱包冻结金额待核对', 409, 'CLOSURE_RETURN_WALLET_REVIEW')
     freeze = Transaction.objects.select_for_update().filter(pk=case.freeze_transaction_id, wallet=wallet).first()
     if (freeze is None or freeze.tx_type != 'CLOSURE_FREEZE' or freeze.status != 'SUCCESS'
+            or freeze.coin_units_per_coin != case.coin_units_per_coin
             or freeze.amount != -case.principal_units
-            or freeze.balance_after != freeze.balance_before - case.principal_units):
+            or freeze.balance_after != freeze.balance_before - case.principal_units
+            or freeze.reversal_of_id or freeze.reversals.exists()):
         raise ClosureReturnError('原冻结流水待核对', 409, 'CLOSURE_RETURN_FREEZE_REVIEW')
     snapshots = list(case.lots.order_by('source_lot_id'))
     ids = [row.source_lot_id for row in snapshots]
@@ -537,7 +579,7 @@ def _validate_frozen_sources(case, account, wallet):
                 or lot.kind not in CASH_LOT_KINDS or lot.kind != snapshot.source_kind
                 or snapshot.gift_units != 0 or snapshot.principal_units != snapshot.remaining_units):
             raise ClosureReturnError('原本金批次身份已变化，冻结保持不变', 409, 'CLOSURE_RETURN_LOT_MISMATCH')
-    _values, provable, reasons = verified_source_balances(account, lots)
+    _values, provable, reasons = verified_source_balances(account, lots, units=wallet.coin_units_per_coin)
     if not provable or reasons:
         raise ClosureReturnError('原充值凭证或本金上限待核对', 409, 'CLOSURE_RETURN_LOT_MISMATCH')
     return snapshots, by_id
@@ -562,57 +604,106 @@ def record_payment(actor, store, case_id, data):
         'case_id': str(case_id), 'amount_fen': amount, 'external_reference': normalized_reference,
         'proof_sha256': proof, 'occurred_at': occurred_at.isoformat(),
     }
-    fingerprint = _fingerprint(store.pk, actor.pk, 'PAYMENT_RECORDED', values)
+    return _settle_return(actor, store, case_id, request_id, values, payment={
+        'paid_fen': amount, 'proof_sha256': proof, 'external_reference_masked': masked,
+        'external_reference_sha256': reference_digest, 'offline_occurred_at': occurred_at,
+    })
+
+
+def settle_tail(actor, store, case_id, data):
+    if not isinstance(data, dict) or set(data) != {'client_request_id'}:
+        raise ClosureReturnError('零实付结清只接受原请求编号')
+    request_id = _request_id(data['client_request_id'])
+    return _settle_return(actor, store, case_id, request_id, {'case_id': str(case_id)}, payment=None)
+
+
+def _credit_tail(case):
+    amount = case.tail_hundredths
+    if not amount:
+        return None
+    shop = get_platform_wallet(for_update=True)
+    if (shop.pk == case.wallet_id or shop.coin_units_per_coin != COIN_HUNDREDTHS
+            or shop.balance + amount > coin_amount_limit(COIN_HUNDREDTHS)):
+        raise ClosureReturnError('门店钱包单位或余额待核对，原本金保持冻结', 409, 'CLOSURE_RETURN_TAIL_WALLET_REVIEW')
+    before = shop.balance
+    shop.balance += amount
+    shop.save(update_fields=['balance', 'updated_at'])
+    return Transaction.objects.create(
+        wallet=shop, tx_type=Transaction.TxType.CLOSURE_TAIL, coin_units_per_coin=COIN_HUNDREDTHS,
+        amount=amount, balance_before=before, balance_after=shop.balance,
+        status=Transaction.Status.SUCCESS, remark=f'闭店本金不足人民币一分尾额归店：{case.pk}',
+        external_tx_id=str(case.pk),
+    )
+
+
+def _settle_return(actor, store, case_id, request_id, values, *, payment):
+    kind = 'PAYMENT_RECORDED' if payment else 'TAIL_SETTLED'
+    target = ClosureReturnCase.Status.PAID if payment else ClosureReturnCase.Status.TAIL_SETTLED
+    amount = payment['paid_fen'] if payment else 0
+    fingerprint = _fingerprint(store.pk, actor.pk, kind, values)
     try:
         with store_context(store), transaction.atomic():
             _revalidate_control(actor, store)
-            replay = _prior(request_id, fingerprint, 'PAYMENT_RECORDED', actor=actor, case_id=case_id)
+            replay = _prior(request_id, fingerprint, kind, actor=actor, case_id=case_id)
             if replay:
                 return replay[0], False, replay[1].pk
             case, account, wallet = _locked_case(case_id)
             if case.status != ClosureReturnCase.Status.FROZEN:
-                raise ClosureReturnError('仅冻结中的返还单可登记实付', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
+                raise ClosureReturnError('仅冻结中的返还单可以结清', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
             if amount != case.principal_refund_fen:
-                raise ClosureReturnError('只允许登记与原冻结本金相等的全额实付', 409, 'CLOSURE_RETURN_AMOUNT_CONFLICT')
-            _snapshots, _lots = _validate_frozen_sources(case, account, wallet)
+                raise ClosureReturnError('实付须等于应返人民币分数', 409, 'CLOSURE_RETURN_AMOUNT_CONFLICT')
+            _validate_frozen_sources(case, account, wallet)
+            units = wallet.coin_units_per_coin
             frozen_before = wallet.frozen_amount
-            changed = Wallet.objects.filter(pk=wallet.pk, balance=wallet.balance, frozen_amount=frozen_before).update(
-                frozen_amount=frozen_before - case.principal_units, updated_at=timezone.now(),
+            frozen_after = frozen_before - case.principal_in(units)
+            changed = Wallet.objects.filter(pk=wallet.pk, balance=wallet.balance, frozen_amount=frozen_before,
+                                            coin_units_per_coin=units).update(
+                frozen_amount=frozen_after, updated_at=timezone.now(),
             )
             if changed != 1:
                 raise ClosureReturnError('钱包发生并发变化', 409, 'CLOSURE_RETURN_WALLET_CONFLICT')
             wallet.refresh_from_db()
-            payment = Transaction.objects.create(
-                wallet=wallet, tx_type=Transaction.TxType.CLOSURE_PAYMENT, amount=0,
-                balance_before=wallet.balance, balance_after=wallet.balance,
-                status=Transaction.Status.SUCCESS, remark=f'闭店本金线下实付登记，扣减原冻结：{case.pk}',
-                external_tx_id=reference_digest[:64],
-            )
+            tail = _credit_tail(case)
             now = timezone.now()
-            changed = ClosureReturnCase.objects.filter(pk=case.pk, status='FROZEN', version=case.version).update(
-                status='PAID', active_key=None, payment_transaction=payment, paid_fen=amount,
-                proof_sha256=proof, proof_ref=f'closure-proof:{case.pk}', external_reference_masked=masked,
-                external_reference_sha256=reference_digest, offline_occurred_at=occurred_at,
-                paid_by=actor.pk, paid_at=now, version=case.version + 1, updated_at=now,
-            )
+            changes = {
+                'status': target, 'active_key': None, 'paid_fen': amount, 'tail_transaction': tail,
+                'version': case.version + 1, 'updated_at': now,
+            }
+            detail = {
+                'amount_fen': amount, **PRINCIPAL_RETURN_FEE, 'frozen_before': frozen_before,
+                'frozen_after': wallet.frozen_amount, 'channel_status': 'NOT_REQUESTED',
+            }
+            if units != LEGACY_COIN_UNITS:
+                detail.update(coin_units_per_coin=units, tail_hundredths=case.tail_hundredths,
+                              tail_transaction_id=tail.pk if tail else None)
+            if payment:
+                posting = Transaction.objects.create(
+                    wallet=wallet, tx_type=Transaction.TxType.CLOSURE_PAYMENT, amount=0,
+                    coin_units_per_coin=units, balance_before=wallet.balance, balance_after=wallet.balance,
+                    status=Transaction.Status.SUCCESS, remark=f'闭店本金线下实付登记，扣减原冻结：{case.pk}',
+                    external_tx_id=payment['external_reference_sha256'],
+                )
+                proof_ref = f'closure-proof:{case.pk}'
+                changes.update(payment, proof_ref=proof_ref, payment_transaction=posting, paid_by=actor.pk, paid_at=now)
+                detail.update(
+                    external_reference_masked=payment['external_reference_masked'],
+                    external_reference_sha256=payment['external_reference_sha256'],
+                    proof_sha256=payment['proof_sha256'], proof_ref=proof_ref,
+                    occurred_at=payment['offline_occurred_at'].isoformat(), payment_transaction_id=posting.pk,
+                )
+            changed = ClosureReturnCase.objects.filter(pk=case.pk, status='FROZEN', version=case.version).update(**changes)
             if changed != 1:
-                raise ClosureReturnError('实付与解除发生竞争，请核对原事件', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
+                raise ClosureReturnError('结清与解除发生竞争，请核对原事件', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
             case.refresh_from_db()
             row = _case_row(case, account, wallet, _points(account))
             response = {
                 **row, **PRINCIPAL_RETURN_FEE, 'channel_status': 'NOT_REQUESTED', 'replayed': False,
                 'wallet_balance': wallet.balance, 'wallet_frozen_units': wallet.frozen_amount,
             }
-            event = _event(case, 'PAYMENT_RECORDED', request_id, fingerprint, actor, 'FROZEN', 'PAID', {
-                'amount_fen': amount, **PRINCIPAL_RETURN_FEE, 'external_reference_masked': masked,
-                'external_reference_sha256': reference_digest, 'proof_sha256': proof,
-                'proof_ref': case.proof_ref, 'occurred_at': occurred_at.isoformat(),
-                'frozen_before': frozen_before, 'frozen_after': wallet.frozen_amount,
-                'payment_transaction_id': payment.pk, 'channel_status': 'NOT_REQUESTED',
-            }, response)
+            event = _event(case, kind, request_id, fingerprint, actor, 'FROZEN', target, detail, response)
             return response, True, event.pk
     except IntegrityError as exc:
-        raise ClosureReturnError('实付登记发生竞争，请用原请求编号核对', 409,
+        raise ClosureReturnError('结清发生竞争，请用原请求编号核对', 409,
                                  'CLOSURE_RETURN_CONCURRENCY_CONFLICT') from exc
 
 
@@ -635,27 +726,33 @@ def release_return(actor, store, case_id, data):
             if case.status != ClosureReturnCase.Status.FROZEN:
                 raise ClosureReturnError('已实付或非冻结返还单不可解除', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
             snapshots, lots = _validate_frozen_sources(case, account, wallet)
-            if wallet.balance + case.principal_units > MAX_UNITS:
+            units = wallet.coin_units_per_coin
+            principal = case.principal_in(units)
+            if wallet.balance + principal > coin_amount_limit(units):
                 raise ClosureReturnError('解除后钱包金额超出账本上限', 409, 'CLOSURE_RETURN_LIMIT_EXCEEDED')
             balance_before, frozen_before = wallet.balance, wallet.frozen_amount
             for snapshot in snapshots:
                 lot = lots[snapshot.source_lot_id]
-                if lot.remaining + snapshot.principal_units > MAX_UNITS:
+                try:
+                    restored = convert_coin_units(snapshot.principal_units, case.coin_units_per_coin, lot.coin_units_per_coin)
+                except ValueError as exc:
+                    raise ClosureReturnError('原批次单位待核对', 409, 'CLOSURE_RETURN_LOT_MISMATCH') from exc
+                if lot.remaining + restored > coin_amount_limit(lot.coin_units_per_coin):
                     raise ClosureReturnError('解除后批次金额超出账本上限', 409, 'CLOSURE_RETURN_LIMIT_EXCEEDED')
                 changed = PointFundingLot.objects.filter(pk=lot.pk, remaining=lot.remaining).update(
-                    remaining=lot.remaining + snapshot.principal_units,
+                    remaining=lot.remaining + restored,
                 )
                 if changed != 1:
                     raise ClosureReturnError('原批次发生并发变化', 409, 'CLOSURE_RETURN_LOT_MISMATCH')
             changed = Wallet.objects.filter(pk=wallet.pk, balance=balance_before, frozen_amount=frozen_before).update(
-                balance=balance_before + case.principal_units,
-                frozen_amount=frozen_before - case.principal_units, updated_at=timezone.now(),
+                balance=balance_before + principal,
+                frozen_amount=frozen_before - principal, updated_at=timezone.now(),
             )
             if changed != 1:
                 raise ClosureReturnError('钱包发生并发变化', 409, 'CLOSURE_RETURN_WALLET_CONFLICT')
             wallet.refresh_from_db()
             release = Transaction.objects.create(
-                wallet=wallet, tx_type=Transaction.TxType.CLOSURE_RELEASE, amount=case.principal_units,
+                wallet=wallet, tx_type=Transaction.TxType.CLOSURE_RELEASE, amount=principal, coin_units_per_coin=units,
                 balance_before=balance_before, balance_after=wallet.balance,
                 status=Transaction.Status.SUCCESS, reversal_of=case.freeze_transaction,
                 remark=f'闭店本金未实付解除：{case.pk}',
@@ -674,7 +771,8 @@ def release_return(actor, store, case_id, data):
                 'wallet_frozen_units': wallet.frozen_amount,
             }
             event = _event(case, 'RELEASED', request_id, fingerprint, actor, 'FROZEN', 'RELEASED', {
-                'reason': reason, 'principal_units': case.principal_units,
+                'reason': reason, 'principal_units': principal,
+                **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
                 'wallet_before': balance_before, 'wallet_after': wallet.balance,
                 'frozen_before': frozen_before, 'frozen_after': wallet.frozen_amount,
                 'release_transaction_id': release.pk, 'original_freeze_transaction_id': case.freeze_transaction_id,

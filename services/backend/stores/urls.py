@@ -6,7 +6,7 @@ from .platform_closure import PublicStoreClosureView
 from .platform_closure_returns import (
     PlatformStoreClosureReturnDetailView, PlatformStoreClosureReturnPaymentView,
     PlatformStoreClosureReturnPrepareView, PlatformStoreClosureReturnReleaseView,
-    PlatformStoreClosureReturnsView,
+    PlatformStoreClosureReturnsView, PlatformStoreClosureReturnTailView,
 )
 
 # Root URLconf includes these exact admin-origin routes. Keeping their complete
@@ -18,6 +18,8 @@ closure_return_urlpatterns = [
          PlatformStoreClosureReturnPrepareView.as_view()),
     path('api/admin/platform/store-management/<int:pk>/closure/returns/<uuid:case_id>/record-payment',
          PlatformStoreClosureReturnPaymentView.as_view()),
+    path('api/admin/platform/store-management/<int:pk>/closure/returns/<uuid:case_id>/settle-tail',
+         PlatformStoreClosureReturnTailView.as_view()),
     path('api/admin/platform/store-management/<int:pk>/closure/returns/<uuid:case_id>/release',
          PlatformStoreClosureReturnReleaseView.as_view()),
     path('api/admin/platform/store-management/<int:pk>/closure/returns/<uuid:case_id>',

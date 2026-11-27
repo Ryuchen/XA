@@ -15,11 +15,13 @@ from .models import ClosureReturnEvent, ClosureReturnOutbox
 ACTIONS = {
     'PREPARED': 'closure_return.prepared',
     'PAYMENT_RECORDED': 'closure_return.payment_recorded',
+    'TAIL_SETTLED': 'closure_return.tail_settled',
     'RELEASED': 'closure_return.released',
 }
 TRANSITIONS = {
     'PREPARED': ('READY_TO_PREPARE', 'FROZEN'),
     'PAYMENT_RECORDED': ('FROZEN', 'PAID'),
+    'TAIL_SETTLED': ('FROZEN', 'TAIL_SETTLED'),
     'RELEASED': ('FROZEN', 'RELEASED'),
 }
 

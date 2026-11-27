@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 from django.core.validators import MinValueValidator, MaxValueValidator
+from wallet.money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS
 
 
 class AchievementLicenseEvent(models.Model):
@@ -197,16 +198,19 @@ class PointFundingLot(models.Model):
 
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT)
     source_key = models.CharField(max_length=160, unique=True)
-    remaining = models.PositiveIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
+    remaining = models.PositiveBigIntegerField()
     kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.PREPAID, db_index=True)
     points_rate = models.PositiveSmallIntegerField(default=100)
     # NULL preserves the historical inferred split until the new funding flow
     # explicitly locks and snapshots this mixed recharge's remaining gift.
-    gift_remaining = models.PositiveIntegerField(null=True, blank=True)
+    gift_remaining = models.PositiveBigIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         constraints = [models.CheckConstraint(
+            condition=models.Q(coin_units_per_coin__in=[10, 100]), name='funding_lot_coin_unit_valid',
+        ), models.CheckConstraint(
             condition=models.Q(gift_remaining__isnull=True) | (
                 models.Q(kind='RECHARGE') & models.Q(gift_remaining__lte=models.F('remaining'))),
             name='funding_lot_gift_within_remaining',

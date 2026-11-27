@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 
+from django.conf import settings
 from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
 
@@ -16,8 +17,10 @@ from stores.models import PlatformAuditEvent
 
 from .closure_return_audit import _matches as audit_matches, read_event
 from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
-from .closure_returns import ClosureReturnError, _payment_fee, closure_return_list
+from .closure_returns import (COIN_TOTAL_FIELDS, PRINCIPAL_RETURN_FEE, SETTLED_STATUSES,
+                              ClosureReturnError, _payment_fee, closure_return_list)
 from .models import ClosureReturnCase, ClosureReturnOutbox
+from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -68,6 +71,7 @@ def _common_case_errors(case):
     errors = []
     freeze = case.freeze_transaction
     if (freeze is None or freeze.wallet_id != case.wallet_id or freeze.tx_type != 'CLOSURE_FREEZE'
+            or freeze.coin_units_per_coin != case.coin_units_per_coin
             or freeze.status != 'SUCCESS' or freeze.amount != -case.principal_units
             or freeze.balance_after != freeze.balance_before - case.principal_units):
         errors.append('FREEZE_TRANSACTION_INVALID')
@@ -82,7 +86,11 @@ def _common_case_errors(case):
         return errors + ['FROZEN_SNAPSHOT_INVALID']
     _, verified, reasons = verified_source_balances(
         case.account, [row.source_lot for row in snapshots], business_cycle=case.business_cycle,
-        snapshot_principal={row.source_lot_id: row.principal_units for row in snapshots},
+        units=COIN_HUNDREDTHS,
+        snapshot_principal_hundredths={
+            row.source_lot_id: convert_coin_units(row.principal_units, case.coin_units_per_coin, COIN_HUNDREDTHS)
+            for row in snapshots
+        },
     )
     if not verified or reasons:
         errors.append('FROZEN_SNAPSHOT_INVALID')
@@ -98,6 +106,8 @@ def _prepare_errors(case, events):
     if (detail.get('account_id') != case.account_id
             or detail.get('business_cycle') != case.business_cycle
             or detail.get('principal_units') != case.principal_units
+            or detail.get('coin_units_per_coin', LEGACY_COIN_UNITS) != case.coin_units_per_coin
+            or (case.coin_units_per_coin == COIN_HUNDREDTHS and detail.get('tail_hundredths') != case.tail_hundredths)
             or detail.get('refund_fen') != case.principal_refund_fen
             or detail.get('freeze_transaction_id') != case.freeze_transaction_id):
         return ['PREPARE_EVENT_INVALID']
@@ -159,6 +169,75 @@ def _audit_errors(store, case):
     return list(dict.fromkeys(errors)), event_facts
 
 
+def _tail_valid(case, detail, response):
+    if not isinstance(detail, dict) or not isinstance(response, dict):
+        return False
+    tail = case.tail_transaction
+    amount = case.tail_hundredths
+    return bool(
+        type(detail.get('tail_hundredths', 0)) is int and detail.get('tail_hundredths', 0) == amount
+        and type(response.get('tail_hundredths', 0)) is int
+        and response.get('tail_hundredths', 0) == amount
+        and detail.get('tail_transaction_id') == case.tail_transaction_id
+        and ((tail is None and not amount) or (
+            tail is not None and amount > 0 and tail.amount == amount
+            and tail.coin_units_per_coin == COIN_HUNDREDTHS and tail.wallet_id != case.wallet_id
+            and tail.wallet.user_id is not None and tail.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
+            and tail.tx_type == 'CLOSURE_TAIL' and tail.status == 'SUCCESS'
+            and tail.balance_after - tail.balance_before == amount
+            and tail.external_tx_id == str(case.pk) and tail.reversal_of_id is None and not tail.reversals.exists()
+        ))
+    )
+
+
+def _settled_event_valid(case, event):
+    detail, response = event.detail, event.response
+    if not _tail_valid(case, detail, response):
+        return False
+    units = detail.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    if type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) or units < case.coin_units_per_coin:
+        return False
+    principal = case.principal_in(units)
+    if units == COIN_HUNDREDTHS and (
+        type(detail.get('frozen_before')) is not int or type(detail.get('frozen_after')) is not int
+        or detail['frozen_after'] < 0 or detail['frozen_before'] - detail['frozen_after'] != principal
+        or response.get('wallet_frozen_units') != detail['frozen_after']
+    ):
+        return False
+    return (
+        detail.get('amount_fen') == case.paid_fen
+        and detail.get('channel_status') == 'NOT_REQUESTED'
+        and response.get('channel_status') == 'NOT_REQUESTED'
+        and response.get('case_id') == str(case.pk)
+        and response.get('business_cycle') == case.business_cycle
+        and response.get('status') == case.status
+        and response.get('paid_fen') == case.paid_fen
+        and response.get('refund_fen') == case.principal_refund_fen
+        and response.get('coin_units_per_coin', LEGACY_COIN_UNITS) == units
+        and response.get('principal_units') == principal
+    )
+
+
+def _tail_settled_errors(case, events):
+    errors = _prepare_errors(case, events)
+    event = events.get('TAIL_SETTLED')
+    if (set(events) != {'PREPARED', 'TAIL_SETTLED'} or event is None
+            or event.from_status != 'FROZEN' or event.to_status != 'TAIL_SETTLED'
+            or case.principal_refund_fen != 0 or case.paid_fen != 0 or not case.tail_hundredths
+            or case.payment_transaction_id is not None or case.proof_sha256 or case.external_reference_sha256
+            or not _settled_event_valid(case, event)
+            or any(key in event.detail for key in ('payment_transaction_id', 'proof_sha256', 'proof_ref',
+                                                   'occurred_at', 'external_reference_sha256'))):
+        errors.append('TAIL_SETTLEMENT_INVALID')
+    else:
+        try:
+            if _payment_fee(event) != PRINCIPAL_RETURN_FEE:
+                errors.append('TAIL_SETTLEMENT_INVALID')
+        except ClosureReturnError:
+            errors.append('TAIL_SETTLEMENT_INVALID')
+    return errors
+
+
 def _paid_errors(case, events):
     errors = _prepare_errors(case, events)
     if len(events) != 2 or set(events) != {'PREPARED', 'PAYMENT_RECORDED'}:
@@ -184,7 +263,6 @@ def _paid_errors(case, events):
     if event is None:
         return list(dict.fromkeys(errors))
     detail = event.detail
-    response = event.response
     try:
         fee = _payment_fee(event)
         prepare = events.get('PREPARED')
@@ -199,16 +277,13 @@ def _paid_errors(case, events):
             or detail.get('proof_ref') != case.proof_ref
             or detail.get('external_reference_sha256') != case.external_reference_sha256
             or detail.get('external_reference_masked') != case.external_reference_masked
-            or detail.get('occurred_at') != case.offline_occurred_at.isoformat()
+            or not case.offline_occurred_at or detail.get('occurred_at') != case.offline_occurred_at.isoformat()
             or detail.get('payment_transaction_id') != case.payment_transaction_id
+            or (payment is not None and payment.coin_units_per_coin !=
+                detail.get('coin_units_per_coin', LEGACY_COIN_UNITS))
             or detail.get('channel_status') != 'NOT_REQUESTED'):
         errors.append('PAYMENT_EVENT_INVALID')
-    if (not isinstance(response, dict) or response.get('case_id') != str(case.pk)
-            or response.get('business_cycle') != case.business_cycle
-            or response.get('status') != 'PAID' or response.get('paid_fen') != case.paid_fen
-            or response.get('refund_fen') != case.principal_refund_fen
-            or response.get('principal_units') != case.principal_units
-            or response.get('channel_status') != 'NOT_REQUESTED'):
+    if not _settled_event_valid(case, event):
         errors.append('PAYMENT_EVENT_INVALID')
     return list(dict.fromkeys(errors))
 
@@ -219,8 +294,9 @@ def _release_errors(case, events):
         errors.append('RELEASE_EVENT_INVALID')
     release = case.release_transaction
     if (release is None or release.wallet_id != case.wallet_id or release.tx_type != 'CLOSURE_RELEASE'
-            or release.status != 'SUCCESS' or release.amount != case.principal_units
-            or release.balance_after != release.balance_before + case.principal_units
+            or release.status != 'SUCCESS' or release.coin_units_per_coin < case.coin_units_per_coin
+            or release.amount != case.principal_in(release.coin_units_per_coin)
+            or release.balance_after != release.balance_before + release.amount
             or release.reversal_of_id != case.freeze_transaction_id):
         errors.append('RELEASE_TRANSACTION_INVALID')
     if (not case.released_at or timezone.is_naive(case.released_at) or not case.released_by
@@ -231,16 +307,19 @@ def _release_errors(case, events):
         return list(dict.fromkeys(errors))
     detail = event.detail
     response = event.response
+    units = detail.get('coin_units_per_coin', LEGACY_COIN_UNITS) if isinstance(detail, dict) else None
     if (event.from_status != 'FROZEN' or event.to_status != 'RELEASED'
             or event.platform_actor_id != case.released_by or not isinstance(detail, dict)
+            or type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) or units < case.coin_units_per_coin
             or detail.get('reason') != case.release_reason
-            or detail.get('principal_units') != case.principal_units
+            or detail.get('principal_units') != case.principal_in(units)
             or detail.get('release_transaction_id') != case.release_transaction_id
             or detail.get('original_freeze_transaction_id') != case.freeze_transaction_id):
         errors.append('RELEASE_EVENT_INVALID')
     if (not isinstance(response, dict) or response.get('case_id') != str(case.pk)
             or response.get('business_cycle') != case.business_cycle
             or response.get('status') != 'RELEASED' or response.get('paid_fen') != 0
+            or response.get('coin_units_per_coin', LEGACY_COIN_UNITS) != units
             or response.get('refund_fen') is not None
             or release is not None and response.get('wallet_balance') != release.balance_after):
         errors.append('RELEASE_EVENT_INVALID')
@@ -248,11 +327,11 @@ def _release_errors(case, events):
 
 
 def _row_facts(row):
-    return {key: row.get(key) for key in (
+    return {**{key: row.get(key) for key in (
         'case_id', 'account_id', 'business_cycle', 'status', 'wallet_units', 'principal_units',
         'gift_units', 'compensation_units', 'points_hundredths', 'frozen_units', 'refund_fen',
         'paid_fen', 'version', 'blocking_reasons',
-    )}
+    )}, **{key: row[key] for key in ('coin_units_per_coin', 'tail_hundredths') if key in row}}
 
 
 def _build_funds(store):
@@ -274,6 +353,9 @@ def _build_funds(store):
         blockers.append(_blocker('EMPTY_ACCOUNT_LIST'))
     status_counts = {key: listing['summary']['counts'].get(key, 0)
                      for key in ('READY_TO_PREPARE', 'REVIEW_REQUIRED', 'FROZEN', 'PAID', 'RELEASED')}
+    units = listing['summary'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    if units == COIN_HUNDREDTHS:
+        status_counts['TAIL_SETTLED'] = listing['summary']['counts'].get('TAIL_SETTLED', 0)
     for row in rows:
         facts_accounts.append(_row_facts(row))
         account_id = row.get('account_id')
@@ -295,7 +377,7 @@ def _build_funds(store):
                 if not reasons:
                     blockers.append(_blocker('FUNDS_REVIEW_REQUIRED', account_id=account_id, business_cycle=cycle))
                     blocked_accounts.add(account_id)
-        elif status not in ('PAID', 'RELEASED'):
+        elif status not in (*SETTLED_STATUSES, 'RELEASED'):
             blockers.append(_blocker('FUNDS_STATE_UNKNOWN', account_id=account_id, business_cycle=cycle))
             blocked_accounts.add(account_id)
         if any(row.get(field) is None for field in AMOUNT_FIELDS):
@@ -312,9 +394,9 @@ def _build_funds(store):
         complete = False
 
     cases = list(ClosureReturnCase.objects.select_related(
-        'account', 'wallet', 'freeze_transaction', 'payment_transaction', 'release_transaction',
+        'account', 'wallet', 'freeze_transaction', 'payment_transaction', 'release_transaction', 'tail_transaction__wallet__user',
     ).order_by('account_id', 'business_cycle', 'created_at', 'id'))
-    valid_paid, valid_released = set(), set()
+    valid_paid, valid_released, valid_tail = set(), set(), set()
     case_facts = []
     external_groups = defaultdict(list)
     rows_by_account = {row['account_id']: row for row in rows}
@@ -331,6 +413,8 @@ def _build_funds(store):
             case_errors.extend(_paid_errors(case, events))
             if case.external_reference_sha256:
                 external_groups[case.external_reference_sha256].append(case)
+        elif case.status == 'TAIL_SETTLED':
+            case_errors.extend(_tail_settled_errors(case, events))
         elif case.status == 'RELEASED':
             case_errors.extend(_release_errors(case, events))
         elif case.status == 'FROZEN':
@@ -349,11 +433,13 @@ def _build_funds(store):
         if not case_errors:
             if case.status == 'PAID':
                 valid_paid.add(str(case.pk))
+            elif case.status == 'TAIL_SETTLED':
+                valid_tail.add(str(case.pk))
             elif case.status == 'RELEASED':
                 valid_released.add(str(case.pk))
         current = rows_by_account.get(case.account_id)
         if current and current['business_cycle'] == case.business_cycle:
-            if case.status == 'PAID' and (current.get('wallet_units') or 0) > 0:
+            if case.status in SETTLED_STATUSES and (current.get('wallet_units') or 0) > 0:
                 blockers.append(_blocker('PAID_WITH_NEW_BALANCE', case=case))
                 blocked_accounts.add(case.account_id)
             if case.status == 'RELEASED' and (current.get('wallet_units') or 0) > 0:
@@ -363,6 +449,8 @@ def _build_funds(store):
             'case_id': str(case.pk), 'account_id': case.account_id,
             'business_cycle': case.business_cycle, 'status': case.status,
             'principal_units': case.principal_units, 'paid_fen': case.paid_fen,
+            **({'coin_units_per_coin': case.coin_units_per_coin, 'tail_transaction_id': case.tail_transaction_id}
+               if case.coin_units_per_coin != LEGACY_COIN_UNITS else {}),
             'migration_review_required': case.migration_review_required,
             'migration_review_reason': case.migration_review_reason,
             'external_reference_sha256': case.external_reference_sha256,
@@ -381,7 +469,7 @@ def _build_funds(store):
         if account_id in blocked_accounts:
             continue
         case_id = row.get('case_id')
-        if row['status'] == 'PAID' and case_id in valid_paid:
+        if row['status'] in SETTLED_STATUSES and (case_id in valid_paid or case_id in valid_tail):
             if row.get('wallet_units') == 0 and row.get('frozen_units') == 0:
                 completed += 1
             continue
@@ -390,7 +478,7 @@ def _build_funds(store):
             and row.get('principal_units') == 0 and row.get('gift_units') == 0
             and row.get('compensation_units') == 0 and row.get('points_hundredths') is not None
             and set(row.get('blocking_reasons') or []) == {'ZERO_BALANCE'}
-            and (case_id is None or case_id in valid_released or case_id in valid_paid)
+            and (case_id is None or case_id in valid_released or case_id in valid_paid or case_id in valid_tail)
         )
         if legal_zero:
             completed += 1
@@ -408,21 +496,22 @@ def _build_funds(store):
     }
     totals = None
     if complete:
-        totals = {field: sum((row.get(field) or 0) for row in rows) for field in (
-            'wallet_units', 'principal_units', 'gift_units', 'compensation_units',
-            'points_hundredths', 'frozen_units', 'refund_fen',
-        )}
+        totals = {field: sum(convert_coin_units(row[field] or 0, row.get('coin_units_per_coin', LEGACY_COIN_UNITS), units)
+                             for row in rows) for field in COIN_TOTAL_FIELDS}
+        totals.update({field: sum(row[field] or 0 for row in rows) for field in ('points_hundredths', 'refund_fen')})
         totals['paid_fen'] = sum(case.paid_fen for case in cases if str(case.pk) in valid_paid)
     facts = {
         'version': 'E3_FUNDS_V1',
         'store': {'id': store.pk, 'slug': store.slug, 'database_alias': store.database_alias},
         'complete': complete, 'counts': counts, 'totals': totals,
         'accounts': facts_accounts, 'cases': case_facts, 'blockers': blockers,
+        **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
     }
     return {
         'status': 'UNKNOWN' if not complete else 'BLOCKED' if blockers else 'CLEAR',
         'complete': complete, 'counts': counts, 'totals': totals,
         'blockers': blockers, 'facts_sha256': _digest(facts),
+        **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
     }
 
 

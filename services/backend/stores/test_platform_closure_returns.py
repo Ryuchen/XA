@@ -5,6 +5,7 @@ import hashlib
 from threading import Barrier
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError, close_old_connections
 from django.test import TransactionTestCase, override_settings
@@ -12,7 +13,7 @@ from rest_framework.test import APIClient
 
 from club_accounts.models import ClubAccount
 from engagement.models import MemberProfile, PointFundingLot, PointLedger
-from wallet.models import ClosureReturnCase, ClosureReturnEvent, ClosureReturnOutbox, RechargeRecord, Transaction, Wallet
+from wallet.models import ClosureReturnCase, ClosureReturnEvent, ClosureReturnOutbox, RechargeRecord, Transaction, Wallet, get_platform_wallet
 
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence
 from .context import resolve_store, store_context
@@ -41,12 +42,23 @@ ROW_FIELDS = {
 )
 class PlatformClosureReturnTests(TransactionTestCase):
     databases = {'default', 'store_b'}
+    if settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES:
+        databases.add('store_a')
 
     def setUp(self):
-        self.first = resolve_store()
+        if settings.ISOLATED_CONTROL_PLANE and 'store_a' in self.databases:
+            self.first, self.second = [
+                Store.objects.update_or_create(slug=slug, defaults={
+                    'database_alias': alias, 'name': name, 'status': Store.Status.ACTIVE,
+                    'initialized_at': datetime.now(datetime_timezone.utc),
+                })[0] for slug, alias, name in (
+                    ('shenglang', 'store_a', '声浪电竞'), ('xinan', 'store_b', '兴安电竞'),
+                )
+            ]
+        else:
+            self.first, self.second = resolve_store(), xinan_store()
         self.first.status = Store.Status.ACTIVE
         self.first.save(update_fields=['status', 'updated_at'])
-        self.second = xinan_store()
         self.super = self.actor('return-super', 'SUPER_ADMIN', '*', '13800009001')
         self.second_super = self.actor('return-second-super', 'SUPER_ADMIN', self.second.slug, '13800009002')
         self.finance = self.actor('return-finance', 'FINANCE', '*', '13800009003')
@@ -215,6 +227,118 @@ class PlatformClosureReturnTests(TransactionTestCase):
         response = (client or self.finance_client).get(self.url(store), {'page': 1, 'page_size': 100})
         self.assertEqual(response.status_code, 200, response.content)
         return response, next(row for row in response.data['data']['list'] if row['account_id'] == account_id)
+
+    def hundredth_balance(self, store, remaining):
+        with store_context(store), transaction.atomic():
+            wallet = self.wallets[store.slug]
+            old_balance = wallet.balance * 10
+            source = self.lots[store.slug]
+            legacy_lots = PointFundingLot.objects.filter(account=wallet.account).exclude(pk=source.pk)
+            total = remaining + sum(10 * lot.remaining for lot in legacy_lots)
+            Wallet.objects.filter(pk=wallet.pk).update(
+                balance=total, total_recharge=old_balance, coin_units_per_coin=100,
+            )
+            PointFundingLot.objects.filter(pk=source.pk).update(
+                remaining=remaining, coin_units_per_coin=100,
+            )
+            Transaction.objects.create(
+                wallet=wallet, tx_type='PAY', coin_units_per_coin=100, amount=total - old_balance,
+                balance_before=old_balance, balance_after=total,
+            )
+            shop = get_platform_wallet(for_update=True)
+            Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
+            return shop.pk
+
+    def test_hundredth_principal_records_cash_and_credits_tail_once(self):
+        store = self.first
+        with store_context(store):
+            self.verified_recharge(store, self.accounts[store.slug], self.wallets[store.slug], 1)
+        shop_id = self.hundredth_balance(store, 99_999)
+        self.enter_settlement(store)
+        body = dict(expected_wallet_units=100_009, expected_principal_units=100_009, coin_units_per_coin=100)
+        prepared = self.prepare(store, **body)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        row = prepared.data['data']
+        self.assertEqual((row['principal_units'], row['refund_fen'], row['tail_hundredths']), (100_009, 10_000, 9))
+        case_id = row['case_id']
+        failed = self.payment(store, case_id, amount_fen=10_001, request_id='wrong-hundredth-payment')
+        self.assertEqual(failed.status_code, 409, failed.content)
+        success = self.payment(store, case_id, amount_fen=10_000)
+        self.assertEqual(success.status_code, 200, success.content)
+        self.assertTrue(self.payment(store, case_id, amount_fen=10_000).data['data']['replayed'])
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            case.wallet.refresh_from_db()
+            self.assertEqual((case.paid_fen, case.wallet.balance, case.wallet.frozen_amount), (10_000, 0, 0))
+            self.assertEqual((case.tail_transaction.wallet_id, case.tail_transaction.amount), (shop_id, 9))
+            self.assertEqual(Wallet.objects.get(pk=shop_id).balance, 9)
+            self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_TAIL').count(), 1)
+            self.assertEqual(list(case.lots.order_by('source_lot_id').values_list('principal_units', flat=True)),
+                             [99_999, 10])
+            self.assertEqual(ClosureReturnOutbox.objects.filter(event__case=case, status='RECORDED').count(), 2)
+
+    def test_tail_only_principal_settlement_has_no_external_payment(self):
+        store = self.second
+        shop_id = self.hundredth_balance(store, 9)
+        self.enter_settlement(store)
+        prepared = self.prepare(store, expected_wallet_units=9, expected_principal_units=9, coin_units_per_coin=100)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        case_id = prepared.data['data']['case_id']
+        url = self.url(store, f'/{case_id}/settle-tail')
+        payload = {'client_request_id': 'tail-only-settlement'}
+        self.assertEqual(self.finance_client.post(url, payload, format='json').status_code, 403)
+        with store_context(store):
+            Wallet.objects.filter(pk=shop_id).update(coin_units_per_coin=10)
+        unready = self.client.post(url, payload, format='json')
+        self.assertEqual(unready.data['errorCode'], 'CLOSURE_RETURN_TAIL_WALLET_REVIEW', unready.content)
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            self.assertEqual((case.wallet.frozen_amount, case.events.count()), (9, 1))
+            Wallet.objects.filter(pk=shop_id).update(coin_units_per_coin=100)
+        settled = self.client.post(url, payload, format='json')
+        self.assertEqual(settled.status_code, 200, settled.content)
+        self.assertEqual((settled.data['data']['status'], settled.data['data']['paid_fen']), ('TAIL_SETTLED', 0))
+        self.assertTrue(self.client.post(url, payload, format='json').data['data']['replayed'])
+        self.assertEqual(self.release(store, case_id).status_code, 409)
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            self.assertEqual((case.wallet.frozen_amount, case.payment_transaction_id, case.proof_sha256), (0, None, ''))
+            self.assertEqual((case.tail_transaction.wallet_id, case.tail_transaction.amount), (shop_id, 9))
+            self.assertEqual(Wallet.objects.get(pk=shop_id).balance, 9)
+            event = ClosureReturnEvent.objects.get(case=case, kind='TAIL_SETTLED')
+            self.assertNotIn('external_reference_sha256', event.detail)
+            self.assertTrue(ClosureReturnOutbox.objects.filter(event=event, status='RECORDED').exists())
+        from wallet.closure_settlement_readiness import build_closure_funds_readiness
+        readiness = build_closure_funds_readiness(store)['funds']
+        self.assertEqual(readiness['status'], 'CLEAR', readiness)
+        self.assertEqual(readiness['counts']['completed'], 1)
+        self.assertEqual(readiness['totals']['paid_fen'], 0)
+        with store_context(store):
+            Transaction.objects.filter(pk=case.tail_transaction_id).update(amount=8)
+        damaged = build_closure_funds_readiness(store)['funds']
+        self.assertEqual(damaged['status'], 'UNKNOWN', damaged)
+        self.assertIn('TAIL_SETTLEMENT_INVALID', {row['code'] for row in damaged['blockers']})
+
+    def test_legacy_freeze_releases_in_current_units_without_editing_old_receipt(self):
+        store = self.first
+        self.enter_settlement(store)
+        prepared = self.prepare(store)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        original = prepared.data['data']
+        with store_context(store):
+            Wallet.objects.filter(pk=self.wallets[store.slug].pk).update(coin_units_per_coin=100, frozen_amount=125_000)
+            PointFundingLot.objects.filter(pk=self.lots[store.slug].pk).update(coin_units_per_coin=100)
+        self.assertEqual(self.prepare(store).data['data'], {**original, 'replayed': True})
+        released = self.release(store, original['case_id'])
+        self.assertEqual(released.status_code, 200, released.content)
+        self.assertEqual(released.data['data']['wallet_balance'], 125_000)
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=original['case_id'])
+            self.assertEqual((case.freeze_transaction.amount, case.freeze_transaction.coin_units_per_coin), (-12_500, 10))
+            self.assertEqual((case.release_transaction.amount, case.release_transaction.coin_units_per_coin), (125_000, 100))
+            self.assertEqual(case.lots.get().source_lot.remaining, 125_000)
+            event = ClosureReturnEvent.objects.get(case=case, kind='RELEASED')
+            self.assertEqual((event.detail['principal_units'], event.detail['coin_units_per_coin']), (125_000, 100))
 
     def test_permissions_scope_host_status_and_no_store(self):
         self.assertEqual(APIClient(HTTP_HOST='admin.esports.club').get(self.url(self.first)).status_code, 401)

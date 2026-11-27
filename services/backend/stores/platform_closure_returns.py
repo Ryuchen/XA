@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from wallet.closure_return_audit import mark_pending, mark_recorded, publish_committed_event
 from wallet.closure_returns import (
     ClosureReturnError, closure_return_detail, closure_return_list, prepare_return,
-    record_payment, release_return,
+    record_payment, release_return, settle_tail,
 )
 from stores.context import store_context
 
@@ -126,14 +126,20 @@ class PlatformStoreClosureReturnPaymentView(PlatformClosureBase):
 
 
 class PlatformStoreClosureReturnReleaseView(PlatformClosureBase):
+    operation = staticmethod(release_return)
+
     def post(self, request, pk, case_id):
         try:
             store = self.authorized_store(request, pk, 'closure:manage')
             _require_settlement(store)
             data = dict(request.data) if isinstance(request.data, Mapping) else request.data
-            result, created, event_id = release_return(request.platform_account, store, case_id, data)
+            result, created, event_id = self.operation(request.platform_account, store, case_id, data)
             return _committed_response(store, result, created, event_id)
         except (ClosureError, ClosureReturnError) as error:
             return _error(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
+
+
+class PlatformStoreClosureReturnTailView(PlatformStoreClosureReturnReleaseView):
+    operation = staticmethod(settle_tail)

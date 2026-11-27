@@ -6,7 +6,7 @@ from django.db import IntegrityError, models
 from stores.db import transaction
 from stores.context import current_currency_name
 
-from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units, legacy_coin_units_to_fen
+from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units
 
 # 抽成率配置在 SystemConfig 中的键名
 COMMISSION_RATE_KEY = 'platform_commission_rate'
@@ -128,6 +128,7 @@ class Transaction(models.Model):
         CLOSURE_FREEZE = 'CLOSURE_FREEZE', '闭店本金返还冻结'
         CLOSURE_PAYMENT = 'CLOSURE_PAYMENT', '闭店本金线下实付登记'
         CLOSURE_RELEASE = 'CLOSURE_RELEASE', '闭店本金返还解冻'
+        CLOSURE_TAIL = 'CLOSURE_TAIL', '闭店本金尾额归店'
 
     class Status(models.TextChoices):
         PENDING = 'PENDING', '处理中'
@@ -195,7 +196,7 @@ class Transaction(models.Model):
                         'PENALTY', 'DEPOSIT', 'DEPOSIT_INCOME', 'SHOP_INCOME',
                         'REFUND', 'PASS_PURCHASE', 'PASS_INCOME', 'WITHDRAW_TAX', 'WITHDRAW_TAIL', 'ADJUST',
                         'EARNINGS_FREEZE', 'EARNINGS_RELEASE', 'SUBSIDY_EXPENSE',
-                        'CLOSURE_FREEZE', 'CLOSURE_PAYMENT', 'CLOSURE_RELEASE',
+                        'CLOSURE_FREEZE', 'CLOSURE_PAYMENT', 'CLOSURE_RELEASE', 'CLOSURE_TAIL',
                     ]
                 ),
                 name='transaction_type_valid',
@@ -329,6 +330,7 @@ class ClosureReturnCase(models.Model):
     class Status(models.TextChoices):
         FROZEN = 'FROZEN', '本金已冻结'
         PAID = 'PAID', '线下实付已登记'
+        TAIL_SETTLED = 'TAIL_SETTLED', '尾额已归店'
         RELEASED = 'RELEASED', '未实付冻结已解除'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -341,13 +343,16 @@ class ClosureReturnCase(models.Model):
     # PAID/RELEASED terminal cases use NULL, preserving history without blocking
     # a later independently inventoried balance, on both SQLite and MySQL.
     active_key = models.CharField(max_length=8, null=True, blank=True, default='ACTIVE', editable=False)
-    principal_units = models.PositiveIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
+    principal_units = models.PositiveBigIntegerField()
     version = models.PositiveIntegerField(default=1)
     freeze_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, related_name='closure_return_freeze')
     payment_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, null=True, blank=True,
                                                related_name='closure_return_payment')
     release_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, null=True, blank=True,
                                                related_name='closure_return_release')
+    tail_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, null=True, blank=True,
+                                            related_name='closure_return_tail')
     paid_fen = models.PositiveBigIntegerField(null=True, blank=True)
     proof_sha256 = models.CharField(max_length=64, blank=True, default='')
     proof_ref = models.CharField(max_length=100, blank=True, default='')
@@ -369,6 +374,8 @@ class ClosureReturnCase(models.Model):
         indexes = [models.Index(fields=['account', 'business_cycle', 'status'],
                                 name='closure_return_account_idx')]
         constraints = [
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]),
+                                   name='closure_return_coin_unit_valid'),
             models.UniqueConstraint(fields=['account', 'business_cycle', 'active_key'],
                                     name='closure_return_active_cycle'),
             models.CheckConstraint(condition=models.Q(principal_units__gt=0),
@@ -376,25 +383,45 @@ class ClosureReturnCase(models.Model):
             models.CheckConstraint(condition=models.Q(version__gte=1),
                                    name='closure_return_version_positive'),
             models.CheckConstraint(condition=(
-                models.Q(status='FROZEN', active_key='ACTIVE', payment_transaction__isnull=True,
+                models.Q(status='FROZEN', active_key='ACTIVE', payment_transaction__isnull=True, tail_transaction__isnull=True,
                          release_transaction__isnull=True, paid_fen__isnull=True, paid_at__isnull=True,
                          released_at__isnull=True, paid_by__isnull=True, released_by__isnull=True,
                          proof_sha256='', external_reference_sha256='', offline_occurred_at__isnull=True)
                 | models.Q(status='PAID', active_key__isnull=True, payment_transaction__isnull=False,
-                           release_transaction__isnull=True, paid_fen=models.F('principal_units'),
+                           release_transaction__isnull=True, paid_fen__isnull=False, paid_fen__gt=0,
                            paid_at__isnull=False, released_at__isnull=True, paid_by__isnull=False,
                            released_by__isnull=True, offline_occurred_at__isnull=False)
-                | models.Q(status='RELEASED', active_key__isnull=True, payment_transaction__isnull=True,
+                | models.Q(status='TAIL_SETTLED', active_key__isnull=True, payment_transaction__isnull=True,
+                           tail_transaction__isnull=False, release_transaction__isnull=True,
+                           coin_units_per_coin=100, principal_units__lt=10, paid_fen__isnull=False, paid_fen=0,
+                           paid_at__isnull=True, released_at__isnull=True, paid_by__isnull=True, released_by__isnull=True,
+                           offline_occurred_at__isnull=True, proof_sha256='', proof_ref='',
+                           external_reference_sha256='', external_reference_masked='')
+                | models.Q(status='RELEASED', active_key__isnull=True, payment_transaction__isnull=True, tail_transaction__isnull=True,
                            release_transaction__isnull=False, paid_fen__isnull=True, paid_at__isnull=True,
                            released_at__isnull=False, paid_by__isnull=True, released_by__isnull=False,
                            offline_occurred_at__isnull=True)
             ), name='closure_return_state_facts'),
+            models.CheckConstraint(condition=(
+                ~models.Q(status='PAID')
+                | models.Q(coin_units_per_coin=10, paid_fen=models.F('principal_units'), tail_transaction__isnull=True)
+                | models.Q(coin_units_per_coin=100, principal_units=models.F('paid_fen') * 10, tail_transaction__isnull=True)
+                | models.Q(coin_units_per_coin=100, principal_units__gt=models.F('paid_fen') * 10,
+                           principal_units__lt=models.F('paid_fen') * 10 + 10, tail_transaction__isnull=False)
+            ), name='closure_return_cash_and_tail'),
         ]
 
 
     @property
     def principal_refund_fen(self):
-        return legacy_coin_units_to_fen(self.principal_units)
+        return coin_cash_parts(self.principal_units, self.coin_units_per_coin)[0]
+
+    @property
+    def tail_hundredths(self):
+        return coin_cash_parts(self.principal_units, self.coin_units_per_coin)[1]
+
+    def principal_in(self, units):
+        return convert_coin_units(self.principal_units, self.coin_units_per_coin, units)
 
 
 class ClosureReturnImmutableQuerySet(models.QuerySet):
@@ -419,8 +446,8 @@ class ClosureReturnLot(models.Model):
     source_lot = models.ForeignKey('engagement.PointFundingLot', on_delete=models.PROTECT, related_name='+')
     source_key = models.CharField(max_length=160)
     source_kind = models.CharField(max_length=16)
-    remaining_units = models.PositiveIntegerField()
-    principal_units = models.PositiveIntegerField()
+    remaining_units = models.PositiveBigIntegerField()
+    principal_units = models.PositiveBigIntegerField()
     gift_units = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -449,6 +476,7 @@ class ClosureReturnEvent(models.Model):
     class Kind(models.TextChoices):
         PREPARED = 'PREPARED', '本金冻结'
         PAYMENT_RECORDED = 'PAYMENT_RECORDED', '线下实付登记'
+        TAIL_SETTLED = 'TAIL_SETTLED', '零实付尾额归店'
         RELEASED = 'RELEASED', '冻结解除'
 
     objects = ClosureReturnImmutableManager()
@@ -468,7 +496,7 @@ class ClosureReturnEvent(models.Model):
         ordering = ['created_at', 'id']
         constraints = [
             models.UniqueConstraint(fields=['case', 'kind'], name='closure_return_case_event_once'),
-            models.CheckConstraint(condition=models.Q(kind__in=['PREPARED', 'PAYMENT_RECORDED', 'RELEASED']),
+            models.CheckConstraint(condition=models.Q(kind__in=['PREPARED', 'PAYMENT_RECORDED', 'TAIL_SETTLED', 'RELEASED']),
                                    name='closure_return_event_kind_valid'),
         ]
 

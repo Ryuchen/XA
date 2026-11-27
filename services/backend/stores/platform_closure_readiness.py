@@ -9,6 +9,7 @@ from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
 
 from wallet.closure_settlement_readiness import build_closure_funds_readiness
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
 from .closure import ClosureError, read_platform_closure
 from .context import store_context
@@ -77,10 +78,11 @@ def _public_funds(raw, store):
     count_values = [counts.get(key) for key in ('accounts', 'completed', 'zero_balance')]
     valid_counts = all(type(value) is int and value >= 0 for value in count_values)
     totals = raw.get('totals')
+    units = raw.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     blockers = [_public_blocker(row, store) for row in raw.get('blockers', [])]
     facts = raw.get('facts_sha256')
     valid_facts = isinstance(facts, str) and re.fullmatch(r'[0-9a-f]{64}', facts) is not None
-    if not valid_counts or not valid_facts:
+    if not valid_counts or not valid_facts or type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
         complete = False
         blockers.append(_read_blocker(store))
     if complete and (not isinstance(totals, dict) or set(totals) != set(TOTAL_FIELDS)
@@ -109,6 +111,7 @@ def _public_funds(raw, store):
         'totals': public_totals,
         'blockers': blockers,
         'facts_sha256': facts,
+        **({'coin_units_per_coin': units} if units == COIN_HUNDREDTHS else {}),
     }
 
 

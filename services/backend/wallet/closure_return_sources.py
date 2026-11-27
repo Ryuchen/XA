@@ -1,6 +1,7 @@
 """Cash provenance for closure returns; funding classifications are not receipts."""
 from __future__ import annotations
 
+from collections import defaultdict
 import hashlib
 import re
 
@@ -9,6 +10,7 @@ from django.db.models import Sum
 from engagement.models import PointFundingLot
 
 from .models import ClosureReturnCase, ClosureReturnLot, RechargeGiftApproval, RechargeRecord, Transaction
+from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 RECHARGE_KEY = re.compile(r'recharge:([1-9][0-9]*)')
@@ -67,8 +69,6 @@ def _record_for_lot(account, lot, business_cycle):
                 _verify_completed(record, approval, tx.wallet)
         except RechargeApprovalError:
             return _reason('CASH_GIFT_EVIDENCE_INVALID')
-        if lot.remaining > record.amount:
-            return _reason('CASH_LOT_AMOUNT_INVALID')
     else:
         if lot.kind != PointFundingLot.Kind.RECHARGE:
             return _reason('CASH_SOURCE_UNVERIFIED')
@@ -76,17 +76,17 @@ def _record_for_lot(account, lot, business_cycle):
         if record.gift_amount:
             if (gift is None or gift.wallet_id != tx.wallet_id or gift.tx_type != Transaction.TxType.GIFT
                     or gift.status != Transaction.Status.SUCCESS or gift.amount != record.gift_amount
+                    or gift.coin_units_per_coin != tx.coin_units_per_coin
                     or gift.order_id is not None or gift.reversal_of_id is not None or gift.reversals.exists()
                     or gift.balance_after != gift.balance_before + gift.amount):
                 return _reason('CASH_GIFT_EVIDENCE_INVALID')
         elif gift is not None:
             return _reason('CASH_GIFT_EVIDENCE_INVALID')
-        if lot.remaining > record.amount + record.gift_amount:
-            return _reason('CASH_LOT_AMOUNT_INVALID')
     return (record, approval), None
 
 
-def verified_source_balances(account, lots, *, business_cycle=None, snapshot_principal=None):
+def verified_source_balances(account, lots, *, business_cycle=None,
+                             snapshot_principal_hundredths=None, units=LEGACY_COIN_UNITS):
     """Return known source amounts and independent blocking reasons.
 
     Any unproved positive source makes all cash-source totals unknown. Dedicated
@@ -94,22 +94,30 @@ def verified_source_balances(account, lots, *, business_cycle=None, snapshot_pri
     """
     if business_cycle is None:
         business_cycle = account.business_cycle
-    snapshot_principal = snapshot_principal or {}
+    snapshot_principal_hundredths = snapshot_principal_hundredths or {}
     values = {'PREPAID': 0, 'GIFT': 0, 'COMPENSATION': 0}
     reasons = []
     unknown = False
     cash_lot_ids = [lot.pk for lot in lots if lot.kind in CASH_LOT_KINDS]
-    returned_or_frozen = dict(
-        ClosureReturnLot.objects.filter(source_lot_id__in=cash_lot_ids,
-            case__status__in=[ClosureReturnCase.Status.FROZEN, ClosureReturnCase.Status.PAID])
-        .values('source_lot_id').annotate(units=Sum('principal_units')).values_list('source_lot_id', 'units')
+    returned_or_frozen = defaultdict(int)
+    captures = (
+        ClosureReturnLot.objects.filter(
+            source_lot_id__in=cash_lot_ids,
+            case__status__in=[ClosureReturnCase.Status.FROZEN, ClosureReturnCase.Status.PAID,
+                              ClosureReturnCase.Status.TAIL_SETTLED],
+        ).order_by().values('source_lot_id', 'case__coin_units_per_coin').annotate(amount=Sum('principal_units'))
     )
+    for row in captures:
+        returned_or_frozen[row['source_lot_id']] += convert_coin_units(
+            row['amount'], row['case__coin_units_per_coin'], COIN_HUNDREDTHS,
+        )
     for lot in lots:
+        amount = convert_coin_units(lot.remaining, lot.coin_units_per_coin, COIN_HUNDREDTHS)
         if lot.kind == PointFundingLot.Kind.GIFT:
-            values['GIFT'] += lot.remaining
+            values['GIFT'] += amount
             continue
         if lot.kind == PointFundingLot.Kind.COMPENSATION:
-            values['COMPENSATION'] += lot.remaining
+            values['COMPENSATION'] += amount
             continue
         if lot.kind not in CASH_LOT_KINDS:
             unknown = True
@@ -121,21 +129,23 @@ def verified_source_balances(account, lots, *, business_cycle=None, snapshot_pri
             reasons.append(error)
             continue
         record, approval = evidence
-        principal = lot.remaining
+        principal = amount
         gift = 0
         if lot.kind == PointFundingLot.Kind.RECHARGE:
             if type(lot.gift_remaining) is not int or not 0 <= lot.gift_remaining <= lot.remaining:
                 unknown = True
                 reasons.append('UNKNOWN_RECHARGE_SPLIT')
                 continue
-            gift = lot.gift_remaining
+            gift = convert_coin_units(lot.gift_remaining, lot.coin_units_per_coin, COIN_HUNDREDTHS)
             principal -= gift
         elif lot.gift_remaining not in (None, 0):
             unknown = True
             reasons.append('CASH_LOT_KIND_MISMATCH')
             continue
-        principal_required = max(snapshot_principal.get(lot.pk, 0), principal + returned_or_frozen.get(lot.pk, 0))
-        if gift > record.gift_amount or principal_required > record.amount:
+        principal_required = max(snapshot_principal_hundredths.get(lot.pk, 0), principal + returned_or_frozen[lot.pk])
+        receipt_units = record.recharge_tx.coin_units_per_coin
+        if (gift > convert_coin_units(record.gift_amount, receipt_units, COIN_HUNDREDTHS)
+                or principal_required > convert_coin_units(record.amount, receipt_units, COIN_HUNDREDTHS)):
             unknown = True
             reasons.append('CASH_LOT_AMOUNT_INVALID')
             continue
@@ -145,4 +155,8 @@ def verified_source_balances(account, lots, *, business_cycle=None, snapshot_pri
         values['PREPAID'] += principal
     if unknown:
         return {'PREPAID': None, 'GIFT': None, 'COMPENSATION': None}, False, list(dict.fromkeys(reasons))
-    return values, True, list(dict.fromkeys(reasons))
+    try:
+        return ({kind: convert_coin_units(amount, COIN_HUNDREDTHS, units) for kind, amount in values.items()},
+                True, list(dict.fromkeys(reasons)))
+    except ValueError:
+        return dict.fromkeys(values), False, ['FUNDING_UNIT_MISMATCH']

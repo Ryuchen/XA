@@ -176,6 +176,23 @@ class ClosureReturn0067MigrationTests(IsolatedMigrationDatabaseMixin, Transactio
         self.assertEqual(Outbox.objects.filter(event__case_id=paid['case_id']).count(), 2)
         self.assertEqual(Snapshot.objects.get(pk=paid['snapshot_ids'][0]).principal_units, 100)
 
+        old_events = {key: _facts(Event, case_id=row['case_id']) for key, row in (('safe', safe), ('paid', paid))}
+        target = [('wallet', '0071_closure_principal_units')]
+        executor = MigrationExecutor(connection)
+        executor.migrate(target)
+        apps = executor.loader.project_state(target).apps
+        Case = apps.get_model('wallet', 'ClosureReturnCase')
+        FundingLot = apps.get_model('engagement', 'PointFundingLot')
+        Event = apps.get_model('wallet', 'ClosureReturnEvent')
+        self.assertEqual(Case.objects.values_list('coin_units_per_coin', 'principal_units', 'paid_fen',
+            'tail_transaction_id').get(pk=paid['case_id']), (10, 100, 100, None))
+        self.assertEqual(Case.objects.values_list('coin_units_per_coin', 'principal_units', 'status')
+            .get(pk=safe['case_id']), (10, 100, 'FROZEN'))
+        self.assertEqual(FundingLot.objects.values_list('remaining', 'coin_units_per_coin')
+            .get(pk=safe['lot_ids'][0]), (0, 10))
+        for key, row in (('safe', safe), ('paid', paid)):
+            self.assertEqual(_facts(Event, case_id=row['case_id']), old_events[key])
+
     def test_shortfall_rolls_back_partial_lot_changes_and_marks_review(self):
         executor = MigrationExecutor(connection)
         executor.migrate(OLD)
