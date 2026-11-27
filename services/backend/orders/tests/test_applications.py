@@ -13,7 +13,7 @@ from django.core.management import call_command
 from django.db import connections, close_old_connections
 from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.utils import timezone
-from rest_framework.test import APITestCase, APIClient
+from rest_framework.test import APITransactionTestCase, APITestCase, APIClient
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
@@ -224,18 +224,157 @@ class ApplicationTest(APITestCase):
             self.assertEqual(EscortProfile.objects.filter(account__username__startswith='xa_virtual_',deposit_mode='EARNINGS',deposit_paid=0).count(),100)
             content=output.read_text(encoding='utf-8');call_command('seed_virtual_providers',output=str(output));self.assertEqual(content,output.read_text(encoding='utf-8'))
 
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                   GAME_COMMISSION_PAYMENT_ENABLED=False, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+                   KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
+class PreciseApplicationPaymentTest(APITransactionTestCase):
+    setUp = ApplicationTest.setUp
+    auth = ApplicationTest.auth
+    apply = ApplicationTest.apply
+    action = ApplicationTest.action
+    select = ApplicationTest.select
+    row = ApplicationTest.row
+
+    def purchase(self, seats):
+        from engagement.models import ClubOperationConfig, PointFundingLot
+        from wallet.models import SystemConfig, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.enterContext(patch('orders.views._schedule_auto_cancel'))
+
+        self.service = make_service(name='百分位报名订单', price=150, billing_provider_count=seats,
+            fulfillment_provider_count=seats, commission_policy='LEGACY', commission_override=True, commission_rate=7)
+        buyer_wallet = get_wallet(account=self.boss_account, user=self.boss)
+        Wallet.objects.filter(pk=buyer_wallet.pk).update(coin_units_per_coin=100, balance=30000)
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        PointFundingLot.objects.create(account=self.boss_account, kind=PointFundingLot.Kind.PREPAID,
+                                       source_key='precise-application-principal', remaining=3000)
+        SystemConfig.objects.create(key=CONFIG_KEY, value='{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}')
+        payout_wallets = [get_platform_wallet().pk]
+        for player, provider in zip(self.providers, self.accounts):
+            profile = player.escort_profile
+            profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+            profile.pass_tier, profile.pass_expires_at = 'BLACK', timezone.now() + timedelta(hours=1)
+            profile.save(update_fields=['deposit_mode', 'deposit_paid', 'pass_tier', 'pass_expires_at'])
+            payout_wallets.append(get_wallet(account=provider, user=player).pk)
+        Wallet.objects.filter(pk__in=payout_wallets).update(coin_units_per_coin=100)
+
+        self.auth(self.boss_account)
+        result = self.client.post('/api/orders/create/', {'service_id': self.service.pk,
+            'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'precise-application-checkout'}, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.order = Order.objects.get(pk=result.data['data']['id'])
+        return self.order.transactions.get(tx_type='PAY')
+
+    def test_precise_selection_reuses_the_paid_team_and_its_original_rate(self):
+        from engagement.tasks import confirm_due_consumption
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.factories import make_console_user
+
+        paid = self.purchase(2)
+        self.assertEqual((paid.amount, paid.coin_units_per_coin), (-3000, 100))
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=self.order).exists())
+        result = self.apply(team_size=2, partner_id=self.accounts[1].pk)
+        self.assertEqual(result.data['code'], 0, result.data)
+        row = self.row()
+        self.assertEqual(self.select(row).data['code'], 400)
+        confirmed = self.action(row, self.accounts[1], 'CONFIRM_TEAM')
+        self.assertEqual(confirmed.data['code'], 0, confirmed.data)
+        self.service.commission_rate = 19
+        self.service.save(update_fields=['commission_rate'])
+        for _ in range(2):
+            choice = self.select(row)
+            self.assertEqual(choice.data['code'], 0, choice.data)
+        plan = OrderPreciseSettlement.objects.get(order=self.order)
+        self.assertEqual((plan.payment_id, plan.shop_income), (paid.pk, 210))
+        self.assertEqual(dict(plan.shares.values_list('provider_account_id', 'provider_income')),
+                         {member.pk: 1395 for member in self.accounts[:2]})
+        self.assertEqual(list(self.order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+        base = f'/api/orders/orders/{self.order.pk}/'
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            for player in self.accounts[:2]:
+                self.auth(player)
+                result = self.client.post(base + action + '/', {field: image()}, format='multipart')
+                self.assertEqual(result.data['code'], 0, result.data)
+        staff = make_console_user(['order:view', 'report:view', 'report:audit'])
+        reviewer = account(staff)
+        staff.admin_membership.account = reviewer
+        staff.admin_membership.save(update_fields=['account'])
+        for index, player in enumerate(self.accounts[:2]):
+            self.auth(player)
+            report = ProviderReport.objects.get(order=self.order, provider_account=player)
+            report_url = f'/api/wallet/reports/{report.pk}/'
+            uploaded = self.client.post(report_url + 'images/', {'kind': 'RESULT', 'image': image()}, format='multipart')
+            self.assertEqual(uploaded.data['code'], 0, uploaded.data)
+            submitted = self.client.post(report_url + 'submit/', {}, format='json')
+            self.assertEqual(submitted.data['code'], 0, submitted.data)
+            self.auth(reviewer)
+            approved = self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+            self.assertEqual(approved.data['code'], 0, approved.data)
+            confirm_due_consumption()
+            self.assertEqual(self.order.transactions.filter(tx_type='INCOME').count(), index + 1)
+            self.assertEqual(self.order.transactions.filter(tx_type='SHOP_INCOME').count(), index)
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(self.order.transactions.order_by('pk').values_list('amount', 'coin_units_per_coin')),
+                         [(-3000, 100), (1395, 100), (1395, 100), (210, 100)])
+
+    def test_precise_selection_with_invalid_source_keeps_the_paid_single_order_pending(self):
+        from engagement.models import DefaultPaymentPointsSnapshot, DefaultPaymentSource
+        from orders.precise_settlement_models import OrderPreciseSettlement
+
+        paid = self.purchase(1)
+        result = self.apply()
+        self.assertEqual(result.data['code'], 0, result.data)
+        row = self.row()
+        DefaultPaymentSource.objects.filter(snapshot__order=self.order).update(refunded_amount=1)
+        choice = self.select(row)
+        self.assertEqual(choice.data['code'], 400, choice.data)
+        self.order.refresh_from_db()
+        row.refresh_from_db()
+        self.assertEqual((self.order.status, self.order.payment_status, row.status), ('PENDING', 'PAID', 'PENDING'))
+        self.assertFalse(self.order.providers.exists())
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=self.order).exists())
+        self.assertEqual(list(self.order.transactions.values_list('pk', flat=True)), [paid.pk])
+
+        DefaultPaymentSource.objects.filter(snapshot__order=self.order).delete()
+        DefaultPaymentPointsSnapshot.objects.filter(order=self.order).delete()
+        Transaction.objects.filter(pk=paid.pk).update(coin_units_per_coin=10)
+        self.assertEqual(self.select(row).data['code'], 400)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, 'PENDING')
+        self.assertFalse(self.order.providers.exists())
+
+
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 @skipUnlessDBFeature('has_select_for_update')
 class ApplicationConcurrencyTest(TransactionTestCase):
     def setUp(self):
+        media = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         self.boss=make_user();self.boss_account=account(self.boss);self.service=make_service()
         self.users=[make_provider() for _ in range(2)];self.accounts=[account(u) for u in self.users]
-        for u,a in zip(self.users,self.accounts):EscortProfile.objects.filter(user=u).update(account=a)
+        for user, provider in zip(self.users, self.accounts):
+            profile = user.escort_profile
+            profile.account = provider
+            profile.deposit_paid = profile.effective_deposit_required
+            profile.save(update_fields=['account', 'deposit_paid'])
         self.order=self.new_order()
     def new_order(self):
         o=make_order(self.boss,service=self.service,customer_account=self.boss_account,requires_boss_selection=True)
         Order.objects.filter(pk=o.pk).update(created_at=timezone.now()-timedelta(hours=1))
         return o
+
+    def application_for(self, order, provider):
+        client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(provider)[0])
+        uploaded = client.post('/api/users/recordings/', {'audio': audio_file(),
+            'title': '并发选人本人录音', 'client_request_id': uuid4().hex}, format='multipart')
+        self.assertEqual(uploaded.data['code'], 0, uploaded.data)
+        applied = client.post(f'/api/orders/orders/{order.pk}/grab/',
+                              {'recording_id': uploaded.data['data']['id']}, format='json')
+        self.assertEqual(applied.data['code'], 0, applied.data)
+        return OrderApplication.objects.get(order=order, applicant=provider)
     def race(self,targets,token):
         barrier=threading.Barrier(2)
         def post(path):
@@ -248,14 +387,14 @@ class ApplicationConcurrencyTest(TransactionTestCase):
             jobs=[pool.submit(post,path) for path in targets]
             return [job.result(timeout=15) for job in jobs]
     def test_two_boss_selections_cannot_assign_the_same_order_twice(self):
-        rows=[OrderApplication.objects.create(order=self.order,applicant=a,partner_confirmed=True) for a in self.accounts]
+        rows = [self.application_for(self.order, provider) for provider in self.accounts]
         token,_=issue_account_tokens(self.boss_account)
         result=self.race([f'/api/orders/orders/{self.order.pk}/applications/{r.pk}/select/' for r in rows],token)
         self.assertEqual(sum(r['code']==0 for r in result),1,result)
         self.assertEqual(self.order.providers.count(),1)
     def test_two_orders_compete_for_last_slot(self):
         second=self.new_order()
-        rows=[OrderApplication.objects.create(order=o,applicant=self.accounts[0],partner_confirmed=True) for o in [self.order,second]]
+        rows = [self.application_for(order, self.accounts[0]) for order in [self.order, second]]
         token,_=issue_account_tokens(self.boss_account)
         with patch.object(Order,'MAX_CONCURRENT_ORDERS',1):
             result=self.race([f'/api/orders/orders/{o.pk}/applications/{r.pk}/select/' for o,r in zip([self.order,second],rows)],token)

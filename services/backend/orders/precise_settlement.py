@@ -61,49 +61,84 @@ def capture_selected_service(order, payment):
     return plan
 
 
-def capture_grab_winner(order, round_):
-    """The resolver already holds the order, round and winner's profile locks."""
+def _assignment_payment(order, *, opening=None):
+    """Read original payment under the order lock, without acquiring funding locks."""
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from rest_framework.exceptions import ValidationError
-    from .models import OrderGrabPoolOpeningIntent, OrderPaidServiceScope
+    from .direct_payment_models import DirectPaymentIntent
     from .order_commission_override import OVERRIDE_SOURCE
     from .points_service_payment import needs_integrated_processing
 
     snapshot = getattr(order, 'default_points_snapshot', None)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY).select_related('wallet').order_by('pk')[:2])
-    intent = OrderGrabPoolOpeningIntent.objects.filter(order=order).first()
     if (not any(row.coin_units_per_coin == COIN_HUNDREDTHS for row in payments)
             and not (snapshot and snapshot.coin_units_per_coin == COIN_HUNDREDTHS)):
-        if ((intent or snapshot) and (len(payments) != 1 or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS
-                                      or payments[0].amount != -order.amount)):
-            raise ValueError('原抢单付款金额或单位待核对')
+        if ((opening or snapshot or payments)
+                and (len(payments) != 1 or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS
+                     or payments[0].amount != -order.amount)):
+            raise ValueError('原付款金额或单位待核对')
         return
     if (not _ordinary_service(order)
-            or order.requires_boss_selection
             or order.commission_source == OVERRIDE_SOURCE or order.commission_allocation_pending or needs_integrated_processing(order)
-            or round_.pool.order_id != order.pk or round_.pool.required_provider_count != order.required_provider_count
+            or order.payment_status != order.PaymentStatus.PAID
             or len(payments) != 1 or payments[0].coin_units_per_coin != COIN_HUNDREDTHS
+            or order.funding_allocations.exists() or DirectPaymentIntent.objects.filter(order=order).exists()
             or OrderPreciseSettlement.objects.filter(order=order).exists()):
-        raise ValueError('原百分位抢单付款或派单条件待核对')
-    if order.dispatch_route == order.DispatchRoute.STAFF and not OrderPaidServiceScope.objects.filter(order=order).exists():
-        raise ValueError('百分位客服安排缺少原付款服务范围')
+        raise ValueError('原百分位付款或派单条件待核对')
     payment = payments[0]
-    if ((getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False) and (not intent or intent.state != 'OBSERVED'))
-            or (intent and (intent.payment_id != payment.pk or intent.paid_amount != order.amount or intent.state != 'OBSERVED'))):
-        raise ValueError('百分位抢单的原付款开池凭证待核对')
     if payment.wallet.user_id != order.customer_id:
-        raise ValueError('百分位抢单的原付款人待核对')
+        raise ValueError('百分位订单的原付款人待核对')
     try:
         snapshot = verify_default_principal_posting(order, payment.wallet)
         # The order lock protects the payment and its allocations. This
         # snapshot must not acquire funding-lot locks after the winner profile.
         sources = verified_sources(order, snapshot, lock=False)
     except ValidationError as exc:
-        raise ValueError('百分位抢单的原本金来源待核对') from exc
+        raise ValueError('百分位订单的原本金来源待核对') from exc
     if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
-        raise ValueError('百分位抢单的原本金来源待核对')
+        raise ValueError('百分位订单的原本金来源待核对')
+    return payment
+
+
+def capture_grab_winner(order, round_):
+    """The resolver already holds the order, round and winner's profile locks."""
+    from .models import OrderGrabPoolOpeningIntent, OrderPaidServiceScope
+
+    opening = OrderGrabPoolOpeningIntent.objects.filter(order=order).first()
+    payment = _assignment_payment(order, opening=opening)
+    if not payment:
+        return
+    if (order.requires_boss_selection or round_.pool.order_id != order.pk
+            or round_.pool.required_provider_count != order.required_provider_count):
+        raise ValueError('原百分位抢单轮次或席数待核对')
+    if order.dispatch_route == order.DispatchRoute.STAFF and not OrderPaidServiceScope.objects.filter(order=order).exists():
+        raise ValueError('百分位客服安排缺少原付款服务范围')
+    if ((getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False) and not opening) or (
+            opening and (opening.payment_id != payment.pk or opening.paid_amount != order.amount or opening.state != 'OBSERVED'))):
+        raise ValueError('百分位抢单的原付款开池凭证待核对')
     if not capture_selected_service(order, payment):
         raise ValueError('百分位抢单的原陪玩份额待核对')
+
+
+def capture_application_choice(order, application):
+    from .models import OrderGrabPoolOpeningIntent, OrderGrabPoolSnapshot
+
+    payment = _assignment_payment(order)
+    if not payment:
+        return
+    if (application.order_id != order.pk or not order.requires_boss_selection
+            or order.dispatch_route != order.DispatchRoute.PUBLIC
+            or OrderGrabPoolOpeningIntent.objects.filter(order=order).exists()
+            or OrderGrabPoolSnapshot.objects.filter(order=order).exists()):
+        raise ValueError('百分位报名订单的原选人方式待核对')
+    candidates = {(application.applicant_id, application.applicant_business_cycle)}
+    if application.partner_id:
+        if not application.partner_confirmed:
+            raise ValueError('百分位报名订单的队友确认待核对')
+        candidates.add((application.partner_id, application.partner_business_cycle))
+    assignments = set(order.providers.values_list('provider_account_id', 'provider_business_cycle'))
+    if candidates != assignments or not capture_selected_service(order, payment):
+        raise ValueError('百分位报名订单的原陪玩份额待核对')
 
 
 def _valid_credit(tx, *, order_id, amount, kind, units):

@@ -907,6 +907,11 @@ class SelectApplicationView(APIView):
                                 'commission_rate':share.commission_rate,'commission_fixed':share.commission_fixed,
                                 'game_commission_snapshot':(personal_evidence[index] if personal_evidence is not None else current.game_commission_snapshot),
                                 'provider_income':share.provider_income,'released_at':None})
+                    from .precise_settlement import capture_application_choice
+                    try:
+                        capture_application_choice(current, row)
+                    except ValueError as exc:
+                        raise ApplicationError(str(exc)) from exc
                     mark_escort_busy(account_ids=[a.pk for a in accounts])
                     current.applications.filter(status='PENDING').exclude(pk=row.pk).update(status='NOT_SELECTED')
                     row.status='SELECTED';row.save(update_fields=['status','updated_at'])
