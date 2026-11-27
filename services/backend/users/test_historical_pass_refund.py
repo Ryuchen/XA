@@ -122,6 +122,67 @@ class HistoricalPassRefundTests(APITestCase):
         self.assertEqual(self.refund(self.b).data['code'], 409)
         self.assertFalse(ProviderPassRefund.objects.exists())
 
+    def test_original_queued_pass_refunds_hundredths_without_touching_deposit_tail(self):
+        from wallet.deposit_amounts import deposit_pool_balance
+
+        for wallet in (self.wallet, self.shop):
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        old_pool = Transaction.objects.create(wallet=self.shop, tx_type='DEPOSIT_INCOME',
+            amount=150, balance_before=600, balance_after=750)
+        new_pool = Transaction.objects.create(wallet=self.shop, tx_type='DEPOSIT_INCOME',
+            amount=1, coin_units_per_coin=100, balance_before=7500, balance_after=7501)
+        self.shop.balance = 7501
+        self.shop.save(update_fields=['balance'])
+        entry = Transaction.objects.get(wallet=self.shop, tx_type='PASS_INCOME', external_tx_id=self.b.transaction.tx_no)
+        Transaction.objects.filter(pk=entry.pk).update(coin_units_per_coin=100)
+        self.assertEqual(self.refund(self.b).data['code'], 409)
+        self.assertFalse(ProviderPassRefund.objects.exists())
+        Transaction.objects.filter(pk=entry.pk).update(coin_units_per_coin=10)
+
+        result = self.refund(self.b)
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.assertEqual((result.data['data']['refunded_amount'], result.data['data']['coin_units_per_coin']), (2000, 100))
+        row = ProviderPassRefund.objects.get(purchase=self.b)
+        self.assertEqual((row.amount, row.funded_amount, row.shortfall_amount), (200, 200, 0))
+        self.assertEqual((row.provider_transaction.amount, row.provider_transaction.coin_units_per_coin,
+                          row.provider_transaction.reversal_of_id), (2000, 100, self.b.transaction_id))
+        self.assertEqual((row.shop_transaction.amount, row.shop_transaction.coin_units_per_coin,
+                          row.shop_transaction.reversal_of_id), (-2000, 100, entry.pk))
+        self.assertEqual(self.refund(self.b).data['fundResult']['data'], result.data['data'])
+        self.wallet.refresh_from_db()
+        self.shop.refresh_from_db()
+        self.c.refresh_from_db()
+        self.assertEqual((self.wallet.balance, self.shop.balance, deposit_pool_balance(self.shop)), (96000, 5501, 1501))
+        self.assertEqual(self.c.starts_at, self.b.starts_at)
+        self.assertFalse(Transaction.objects.filter(reversal_of_id__in=(old_pool.pk, new_pool.pk)).exists())
+
+    def test_queued_pass_refund_new_wallet_records_original_fen_shortfall(self):
+        for wallet in (self.wallet, self.shop):
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        Transaction.objects.create(wallet=self.shop, tx_type='DEPOSIT_INCOME',
+            amount=501, coin_units_per_coin=100, balance_before=0, balance_after=501)
+        self.shop.balance = 1502
+        self.shop.save(update_fields=['balance'])
+        reviewed = self.refund(self.b)
+        self.assertEqual((reviewed.status_code, reviewed.data['code']), (409, 409))
+        self.assertFalse(ProviderPassRefund.objects.exists())
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 94000)
+        self.shop.balance = 1501
+        self.shop.save(update_fields=['balance'])
+        result = self.refund(self.b)
+        self.assertEqual(result.data['code'], 0, result.data)
+        row = ProviderPassRefund.objects.get(purchase=self.b)
+        self.assertEqual((row.amount, row.funded_amount, row.shortfall_amount), (200, 100, 100))
+        self.wallet.refresh_from_db()
+        self.shop.refresh_from_db()
+        self.assertEqual((row.shop_transaction.amount, row.provider_transaction.amount, self.wallet.balance, self.shop.balance),
+                         (-1000, 2000, 96000, 501))
+
     def test_refund_each_queued_purchase_keeps_active_pass_and_no_pending_ghost(self):
         self.assertEqual(self.refund(self.b).data['code'], 0)
         self.assertEqual(self.refund(self.c, 'refund-2').data['code'], 0)

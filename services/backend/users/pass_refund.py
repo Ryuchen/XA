@@ -1,6 +1,6 @@
 """Historical, not-yet-active pass refunds, within the current store only."""
 from django.conf import settings
-from django.db.models import Q, Sum
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -8,8 +8,9 @@ from rest_framework.views import APIView
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from wallet.deposit_amounts import deposit_pool_balance
 from wallet.models import Transaction, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.receipts import fund_success, recover_fund_result
 from wallet.services import claim_fund_write, get_wallet
 
@@ -95,13 +96,19 @@ class ProviderPassRefundView(APIView):
             original_tx = selected.transaction
             if (original_tx.tx_type != Transaction.TxType.PASS_PURCHASE
                     or original_tx.status != Transaction.Status.SUCCESS
-                    or selected.paid_amount <= 0 or original_tx.amount != -selected.paid_amount
+                    or selected.paid_amount <= 0
+                    or original_tx.amount != -convert_coin_units(
+                        selected.paid_amount, LEGACY_COIN_UNITS, original_tx.coin_units_per_coin)
                     or ProviderPassPurchase.objects.filter(transaction_id=original_tx.pk).count() != 1
                     or original_tx.reversals.filter(status=Transaction.Status.SUCCESS, amount__gt=0).exists()):
                 return Response({'code': 409, 'msg': '原付款记录需核对，请联系客服'})
             wallet = get_wallet(account=request.account, user_id=profile.user_id, for_update=True)
             if original_tx.wallet_id != wallet.pk:
                 return Response({'code': 409, 'msg': '原付款账户需核对，请联系客服'})
+            units = wallet.coin_units_per_coin
+            refund_amount = convert_coin_units(selected.paid_amount, LEGACY_COIN_UNITS, units)
+            if original_tx.coin_units_per_coin > units:
+                return Response({'code': 409, 'msg': '原购买与当前钱包单位待核对'}, status=409)
             points = ProviderPassPointRedemption.objects.select_for_update().select_related('ledger').filter(purchase=selected).first()
             points_profile = None
             if bool(selected.point_discount_amount) != bool(points):
@@ -115,21 +122,39 @@ class ProviderPassRefundView(APIView):
                     return Response({'code': 409, 'msg': '原积分支付记录需核对，请联系客服'})
                 from engagement.services import locked_profile
                 points_profile = locked_profile(request.account)
-            if wallet.balance + selected.paid_amount > 2147483647:
+            if wallet.balance + refund_amount > coin_amount_limit(units):
                 return Response({'code': 409, 'msg': '退款金额超出钱包范围，请联系客服'})
             shop = get_platform_wallet(for_update=True)
-            if any(units != LEGACY_COIN_UNITS for units in (wallet.coin_units_per_coin, shop.coin_units_per_coin,
-                                                             original_tx.coin_units_per_coin)):
+            if shop.coin_units_per_coin != units:
                 return Response({'code': 409, 'msg': '通行证退款的原付款或钱包单位待核对'}, status=409)
+            source_income = None
+            if units != LEGACY_COIN_UNITS:
+                receipts = list(Transaction.objects.select_for_update().filter(tx_type=Transaction.TxType.PASS_INCOME,
+                    external_tx_id=original_tx.tx_no, status=Transaction.Status.SUCCESS).order_by('pk')[:2])
+                if len(receipts) != 1:
+                    return Response({'code': 409, 'msg': '通行证原门店收入待核对'}, status=409)
+                source_income = receipts[0]
+                if (shop.pk == wallet.pk or shop.account_id or source_income.wallet_id != shop.pk
+                        or source_income.coin_units_per_coin != original_tx.coin_units_per_coin
+                        or source_income.amount != -original_tx.amount or source_income.order_id or original_tx.order_id
+                        or original_tx.balance_after != original_tx.balance_before + original_tx.amount
+                        or source_income.balance_after != source_income.balance_before + source_income.amount
+                        or source_income.created_at < original_tx.created_at
+                        or source_income.reversal_of_id or source_income.reversals.exists()
+                        or original_tx.reversal_of_id or original_tx.reversals.exists()):
+                    return Response({'code': 409, 'msg': '通行证原门店收入待核对'}, status=409)
             # The shared shop wallet contains a dedicated deposit pool. A pass
             # refund must not consume that pool; the unfunded amount is owed.
-            deposit_pool = Transaction.objects.filter(
-                wallet=shop, tx_type=Transaction.TxType.DEPOSIT_INCOME,
-                status=Transaction.Status.SUCCESS,
-            ).aggregate(total=Sum('amount'))['total'] or 0
-            available = max(0, shop.balance - max(0, deposit_pool))
-            funded = min(selected.paid_amount, available)
-            shortfall = selected.paid_amount - funded
+            try:
+                available = max(0, shop.balance - max(0, deposit_pool_balance(shop)))
+                funded = min(refund_amount, available)
+                funded_fen = convert_coin_units(funded, units, LEGACY_COIN_UNITS)
+            except ValueError:
+                return Response({'code': 409, 'msg': '门店出资或待补款尾额待核对'}, status=409)
+            shortfall = selected.paid_amount - funded_fen
+            now = timezone.now()
+            if selected.starts_at <= now:
+                return Response({'code': 400, 'msg': '通行证已生效，不能退款'})
             allowed, reason = claim_fund_write(
                 account=request.account, request_id=request_id,
                 scope='provider.pass.refund', fingerprint=str(selected.pk),
@@ -159,11 +184,11 @@ class ProviderPassRefundView(APIView):
             profile.save(update_fields=['pass_tier', 'pass_expires_at'])
 
             before = wallet.balance
-            wallet.balance += selected.paid_amount
+            wallet.balance += refund_amount
             wallet.save(update_fields=['balance'])
             provider_tx = Transaction.objects.create(
                 wallet=wallet, tx_type=Transaction.TxType.PASS_PURCHASE,
-                amount=selected.paid_amount, balance_before=before, balance_after=wallet.balance,
+                amount=refund_amount, coin_units_per_coin=units, balance_before=before, balance_after=wallet.balance,
                 reversal_of=original_tx, remark=f'通行证退款 #{selected.pk}',
             )
             shop_tx = None
@@ -173,7 +198,8 @@ class ProviderPassRefundView(APIView):
                 shop.save(update_fields=['balance'])
                 shop_tx = Transaction.objects.create(
                     wallet=shop, tx_type=Transaction.TxType.PASS_INCOME,
-                    amount=-funded, balance_before=before_shop, balance_after=shop.balance,
+                    amount=-funded, coin_units_per_coin=units, balance_before=before_shop, balance_after=shop.balance,
+                    reversal_of=source_income,
                     external_tx_id=provider_tx.tx_no, remark=f'通行证退款 #{selected.pk}',
                 )
             if points:
@@ -182,7 +208,7 @@ class ProviderPassRefundView(APIView):
                     f'pass:{selected.pk}:points-refund', 'PASS_POINTS_RETURN', f'通行证退款 #{selected.pk} 退回积分')
             refund = ProviderPassRefund.objects.create(
                 purchase=selected, account=request.account, amount=selected.paid_amount,
-                funded_amount=funded, shortfall_amount=shortfall,
+                funded_amount=funded_fen, shortfall_amount=shortfall,
                 provider_transaction=provider_tx, shop_transaction=shop_tx,
                 original_starts_at=old_start, original_expires_at=old_end, schedule_changes=changes,
                 **({'points_returned': points.points_hundredths,
@@ -190,7 +216,8 @@ class ProviderPassRefundView(APIView):
             )
             result = fund_success(request, 'provider.pass.refund', msg='通行证退款成功', data={
                 'purchase_id': selected.pk, 'refund_id': refund.pk,
-                'refunded_amount': refund.amount, 'balance': wallet.balance,
+                'refunded_amount': refund_amount, 'balance': wallet.balance,
+                **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
                 'points_returned': refund.points_returned,
             })
             from wallet.notifier import notify_wallet_update
