@@ -50,6 +50,14 @@ def verify_refund_wallet_event(refund):
     """Match the recorded refund to an actual customer-wallet credit."""
     from django.utils import timezone
     from orders.models import NegotiationExecution, OrderPointsRefund
+    from orders.legacy_funding_refunds import requires_proof, verify_posted
+    from orders.refunds import RefundError
+
+    if requires_proof(refund):
+        try:
+            return verify_posted(refund)
+        except RefundError as exc:
+            raise ValidationError('主单退款原混合资金或入账流水待核对，不能核算工资') from exc
 
     points = OrderPointsRefund.objects.filter(refund_id=refund.pk).select_related('coin_transaction__wallet').first()
     negotiation = NegotiationExecution.objects.filter(refund_id=refund.pk).select_related('customer_transaction__wallet').first()

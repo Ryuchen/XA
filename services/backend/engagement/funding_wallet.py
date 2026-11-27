@@ -191,11 +191,16 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
         return plan
 
 
-def refund_locked_order_funding(order, wallet, amount):
+def refund_locked_order_funding(order, wallet, amount, *, legacy_funding_into_precise_wallet=False):
     """Restore this order's original source lots; caller credits the wallet."""
     _in_transaction()
     with transaction.atomic():
-        _owned_wallet(order, wallet)
+        wallet = _owned_wallet(order, wallet)
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        if (wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not (
+                legacy_funding_into_precise_wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS
+                and amount == order.amount)):
+            raise ValidationError('订单资金来源的退款单位待核对')
         rows = list(order.funding_allocations.select_for_update().order_by('id'))
         if not rows or sum(row.amount for row in rows) != order.amount:
             raise ValidationError('订单资金来源不完整，请先核对')
@@ -219,16 +224,18 @@ def refund_locked_order_funding(order, wallet, amount):
             if not delta:
                 continue
             lot = lots[row.lot_id]
-            fields = ['remaining']
+            from .services import funding_lot_in_units
+            fields = {'remaining', *funding_lot_in_units(lot, wallet.coin_units_per_coin)}
+            wallet_delta = convert_coin_units(delta, LEGACY_COIN_UNITS, wallet.coin_units_per_coin)
             if lot.kind == PointFundingLot.Kind.RECHARGE:
                 if lot.gift_remaining is None:
                     raise ValidationError('历史混合资金来源缺少快照，请先核对')
                 if row.kind == 'GIFT':
-                    lot.gift_remaining += delta
-                    fields.append('gift_remaining')
+                    lot.gift_remaining += wallet_delta
+                    fields.add('gift_remaining')
             elif lot.kind != row.kind:
                 raise ValidationError('资金来源类型已变化，请先核对')
-            lot.remaining += delta
+            lot.remaining += wallet_delta
             lot.save(update_fields=fields)
             row.refunded_amount += delta
             row.save(update_fields=['refunded_amount'])

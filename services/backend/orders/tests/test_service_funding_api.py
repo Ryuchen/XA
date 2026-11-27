@@ -218,6 +218,86 @@ class ServiceFundingApiTest(APITestCase):
         self.assertFalse(order.transactions.filter(tx_type='REFUND').exists())
         self.assertFalse(order.funding_allocations.filter(refunded_amount__gt=0).exists())
 
+    def test_legacy_mixed_funding_full_refund_restores_original_lots_in_precise_wallet(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from wallet.models import Transaction
+
+        mixed = PointFundingLot.objects.get(account=self.account, kind='PREPAID')
+        mixed.kind, mixed.remaining, mixed.gift_remaining = 'RECHARGE', 1400, 400
+        mixed.save(update_fields=['kind', 'remaining', 'gift_remaining'])
+        PointFundingLot.objects.filter(account=self.account, kind='GIFT').update(remaining=0)
+        placed = self.boss.post('/api/orders/create/', self.payload(gift_balance_amount=200,
+                                compensation_balance_amount=100), format='json')
+        self.assertEqual(placed.data['code'], 0, placed.data)
+        order = Order.objects.get(pk=placed.data['data']['id'])
+        debit = order.transactions.get(tx_type=Transaction.TxType.PAY)
+        self.assertEqual((debit.amount, debit.coin_units_per_coin), (-1000, 10))
+
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 700)
+        self.wallet.coin_units_per_coin, self.wallet.balance = 100, 7001
+        self.wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        mixed.refresh_from_db()
+        self.assertEqual((mixed.remaining, mixed.gift_remaining), (500, 200))
+        mixed.coin_units_per_coin, mixed.remaining, mixed.gift_remaining = 100, 5001, 2001
+        mixed.save(update_fields=['coin_units_per_coin', 'remaining', 'gift_remaining'])
+
+        path = f'/api/admin/orders/{order.pk}'
+        preview = self.admin.get(f'{path}/refund-preview/')
+        self.assertEqual(preview.data['code'], 0, preview.data)
+        self.assertEqual((preview.data['data']['wallet_credit_amount'], preview.data['data']['wallet_coin_units_per_coin']),
+                         (10000, 100))
+        payload = {'reason': '旧混合来源百分位全退', 'plan_token': preview.data['data']['plan_token'],
+                   'client_request_id': 'funding-legacy-sources-upgraded-wallet'}
+        alternative = PointFundingLot.objects.get(account=self.account, kind='GIFT')
+        allocation = order.funding_allocations.get(kind='GIFT')
+        OrderFundingAllocation.objects.filter(pk=allocation.pk).update(lot=alternative)
+        stale = self.admin.post(f'{path}/refund/', payload, format='json')
+        self.assertEqual(stale.data['errorCode'], 'REFUND_PLAN_CHANGED', stale.data)
+        self.assertFalse(order.refund_records.exists())
+        OrderFundingAllocation.objects.filter(pk=allocation.pk).update(lot=mixed)
+        response = self.admin.post(f'{path}/refund/', payload, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        refund = order.refund_records.get()
+        posting = refund.customer_transaction
+        self.assertEqual((refund.amount, posting.amount, posting.coin_units_per_coin), (1000, 10000, 100))
+        self.assertEqual((posting.balance_before, posting.balance_after), (7001, 17001))
+        self.assertEqual(verify_refund_wallet_event(refund).pk, posting.pk)
+        credit = response.data['data']['refund_summary']['records'][0]['wallet_credit']
+        self.assertEqual(credit, {'amount': 10000, 'coin_units_per_coin': 100, 'transaction_id': posting.pk})
+        customer = self.boss.get(f'/api/orders/orders/{order.pk}/')
+        self.assertEqual(customer.data['data']['refund_summary']['records'][0]['wallet_credit'], credit)
+        self.wallet.refresh_from_db()
+        self.assertEqual(wallet_funding_parts(self.wallet),
+                         {'prepaid_balance': 10000, 'gift_balance': 4001, 'compensation_balance': 3000})
+        mixed.refresh_from_db()
+        self.assertEqual((mixed.remaining, mixed.gift_remaining), (14001, 4001))
+        self.assertEqual(dict(order.funding_allocations.values_list('kind', 'refunded_amount')),
+                         {'PREPAID': 700, 'GIFT': 200, 'COMPENSATION': 100})
+        self.assertEqual(self.admin.post(f'{path}/refund/', payload, format='json').data['code'], 0)
+        end = timezone.now() + timedelta(seconds=1)
+        self.assertEqual(period_revenue(debit.created_at, end)['net_units'], 0)
+        OrderFundingAllocation.objects.filter(pk=allocation.pk).update(refunded_amount=allocation.amount - 1)
+        bad_replay = self.admin.post(f'{path}/refund/', payload, format='json')
+        self.assertEqual((bad_replay.status_code, bad_replay.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+        detail = self.admin.get(f'{path}/')
+        self.assertIsNone(detail.data['data']['refund_summary']['records'][0]['wallet_credit'])
+        self.assertIn(order.pk, period_revenue(debit.created_at, end)['invalid_order_ids'])
+        OrderFundingAllocation.objects.filter(pk=allocation.pk).update(refunded_amount=allocation.amount)
+        from orders.legacy_funding_refunds import EVIDENCE_KEY
+        saved_effects = refund.benefit_effects
+        without_evidence = {key: value for key, value in saved_effects.items() if key != EVIDENCE_KEY}
+        OrderRefund.objects.filter(pk=refund.pk).update(benefit_effects=without_evidence)
+        self.assertIsNone(self.boss.get(f'/api/orders/orders/{order.pk}/').data['data']['refund_summary']['records'][0]['wallet_credit'])
+        self.assertEqual(self.admin.post(f'{path}/refund/', payload, format='json').status_code, 409)
+        OrderRefund.objects.filter(pk=refund.pk).update(benefit_effects=saved_effects)
+        Order.objects.filter(pk=order.pk).update(funding_terms=None)
+        self.assertEqual(self.admin.post(f'{path}/refund/', payload, format='json').status_code, 409)
+        Order.objects.filter(pk=order.pk).update(funding_terms=order.funding_terms)
+        self.assertEqual(self.admin.post(f'{path}/refund/', payload, format='json').data['code'], 0)
+        self.assertEqual(order.transactions.count(), 2)
+
     def test_default_principal_and_insufficient_selection_are_not_charged(self):
         self.wallet.balance = 700; self.wallet.save(update_fields=['balance'])
         PointFundingLot.objects.filter(account=self.account, kind='PREPAID').update(remaining=0)

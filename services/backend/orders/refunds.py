@@ -113,7 +113,7 @@ def refund_amount_in_order_units(order, amount, request_id):
         raise
 
 
-def replay_refund(order,request_id,amount,reason,allocation=None):
+def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_account=None):
     if not request_id:
         return None
     if not isinstance(request_id,str) or not 1 <= len(request_id) <= 64:
@@ -141,6 +141,11 @@ def replay_refund(order,request_id,amount,reason,allocation=None):
             from .precise_gift_refunds import posted_gift_refund
             if posted_gift_refund(order, existing) is None:
                 raise RefundError('原礼物退款冲正流水待核对', code='REFUND_RECEIPT_REVIEW')
+        from .legacy_funding_refunds import requires_proof, verify_posted
+        if requires_proof(existing, order):
+            if not operator_account or existing.operator_account_id != operator_account.pk:
+                raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
+            verify_posted(existing)
     return existing
 
 def is_partially_settled_transfer(order):
@@ -275,6 +280,10 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
     customer = _customer_wallet(order)
     if lock:
         customer = Wallet.objects.select_for_update().get(pk=customer.pk)
+    legacy_return = None
+    if customer.coin_units_per_coin == COIN_HUNDREDTHS and order.funding_terms is not None:
+        from .legacy_funding_refunds import basis_for
+        legacy_return = basis_for(order, customer, amount, lock=lock)
     originals = list(order.transactions.filter(status='SUCCESS',reversal_of__isnull=True).order_by('pk'))
     credits = [row for row in originals if row.tx_type in ('INCOME','GIFT','SHOP_INCOME') and row.amount > 0]
     settled = posted_settlement(order)
@@ -469,16 +478,24 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
              'recoveries':recoveries}
     if negotiated is not None:
         facts['negotiated'] = negotiated['fingerprint']
+    if legacy_return:
+        facts['legacy_funding_full_return'] = legacy_return
     if referral_funding:
         facts['referral_funding'] = [referral_funding.pk, referral_funding.receipt_id,
                                      referral_funding.amount, referral_funding.request_key]
     fingerprint = hashlib.sha256(json.dumps(facts,sort_keys=True,default=str).encode()).hexdigest()
+    signed = {'order_id': order.pk, 'refund_amount': amount, 'fingerprint': fingerprint}
+    if legacy_return:
+        from .legacy_funding_refunds import EVIDENCE_KEY
+        signed[EVIDENCE_KEY] = legacy_return
     public = {'order_id':order.pk,'is_settled':settled,'eligible':bool(valid and not shortfalls),
               'original_amount':order.amount,'refunded_amount':prior,'remaining_amount':order.amount-prior,
               'refund_amount':amount,'remaining_after_refund':order.amount-prior-amount,'full_refund':prior+amount == order.amount,
               'recovery_total':sum(deltas.values()),'referral_store_funding':referral_funding_amount,
               'recoveries':recoveries,'shortfalls':shortfalls,
-              'plan_token':signing.dumps({'order_id':order.pk,'refund_amount':amount,'fingerprint':fingerprint},salt=PLAN_SALT,compress=True)}
+              **({'wallet_credit_amount': convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
+                  'wallet_coin_units_per_coin': COIN_HUNDREDTHS} if legacy_return else {}),
+              'plan_token':signing.dumps(signed, salt=PLAN_SALT, compress=True)}
     return public,{'wallets':wallets,'credits':credits,'deltas':deltas,'hold_freezes':hold_freezes,
                   'deposit_pairs':deposit_pairs,'fingerprint':fingerprint,'referral_funding':referral_funding}
 
@@ -666,7 +683,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     if zero_subsidy and (refund_amount is None or type(refund_amount) is int and refund_amount == 0
                          or refund_amount == '0'):
         refund_amount = None
-    replayed = replay_refund(order,client_request_id,refund_amount,reason)
+    replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account)
     if replayed:
         from django.core.exceptions import ValidationError as DjangoValidationError
         from .referral_refund_funding import verify_replay
@@ -893,8 +910,17 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     if provider and any(row.negotiated_allocation for row in rows):
         from club_accounts.models import LegacyAccountMap
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
+    from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     for row in rows:
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
+        if (detailed or customer_owner) and requires_proof(row, order):
+            try:
+                credit = mixed_return_posted(row)
+            except RefundError:
+                item['wallet_credit'] = None
+            else:
+                item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                         'transaction_id': credit.pk}
         if include_coupon_results or (account and account.account_type == 'BOSS' and (account.pk == order.customer_account_id or customer_owner)):
             # Only events explicitly recorded at refund time are exposed;
             # old refunds have no reliable coupon-to-order link after restoration.

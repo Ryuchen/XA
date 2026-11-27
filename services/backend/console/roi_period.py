@@ -144,12 +144,21 @@ def period_revenue(start, end):
                                           reversal_of__isnull=True, amount__lt=0).select_related('order', 'wallet'):
         original[row.order_id].append(row)
     expected, expected_period = defaultdict(Counter), defaultdict(Counter)
-    for row in refund_event_queryset(OrderRefund.objects.filter(order_id__in=ids, amount__gt=0)).filter(payroll_refund_time__lt=end):
+    invalid = set()
+    from orders.legacy_funding_refunds import requires_proof, verify_posted as verify_mixed_return
+    from orders.refunds import RefundError
+    originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
+        'order', 'customer_transaction__wallet')
+    for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
+        if requires_proof(row):
+            try:
+                verify_mixed_return(row)
+            except RefundError:
+                invalid.add(row.order_id)
         expected[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
         if row.payroll_refund_time >= start:
             expected_period[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
     actual, actual_period = defaultdict(Counter), defaultdict(Counter)
-    invalid = set()
     for row in Transaction.objects.filter(order_id__in=ids, tx_type='REFUND', status='SUCCESS', amount__gt=0,
                                           created_at__lt=end).select_related('wallet', 'order'):
         if (row.wallet.account_id == row.order.customer_account_id and row.wallet.user_id == row.order.customer_id

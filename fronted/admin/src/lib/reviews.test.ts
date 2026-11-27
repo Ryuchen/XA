@@ -13,6 +13,47 @@ function storage() {
   }
 }
 
+test("a mixed refund retains its original request until the wallet credit is verified", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { pendingMixedRefund, reviewedMixedRefund } = await import("./mixed-refund-review.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 39 } })
+  const intent = { path: "/admin/aftersales/12/refund/", order_id: 82,
+    plan_token: "confirmed-plan", reason: "按原资金批次退款", client_request_id: "original-refund",
+    wallet_credit_amount: 10000, coin_units_per_coin: 100 as const }
+  const posted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  const envelope = (data: unknown) => new Response(JSON.stringify({ code: 0, data }), {
+    status: 200, headers: { "Content-Type": "application/json" },
+  })
+  try {
+    globalThis.fetch = async (_input, init) => {
+      if (init?.method === "POST") {
+        posted.push(JSON.parse(String(init.body)))
+        return envelope({ id: 12 })
+      }
+      if (posted.length === 1) throw new TypeError("读取原订单时断线")
+      const credit = { amount: 10000, coin_units_per_coin: posted.length === 2 ? 10 : 100, transaction_id: 79 }
+      return envelope({ id: 82, refund_summary: { records: [{client_request_id: "original-refund", wallet_credit: credit}] } })
+    }
+    await assert.rejects(reviewedMixedRefund(intent, false))
+    assert.deepEqual(pendingMixedRefund(82), intent)
+    await assert.rejects(reviewedMixedRefund(pendingMixedRefund(82)!, true), /入账回执待核对/)
+    assert.deepEqual(pendingMixedRefund(82), intent)
+    await reviewedMixedRefund(pendingMixedRefund(82)!, true)
+    assert.equal(pendingMixedRefund(82), null)
+    const payload = { client_request_id: intent.client_request_id, plan_token: intent.plan_token, resolution: intent.reason }
+    assert.deepEqual(posted, [payload, payload, payload])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("pending precise adjustment resumes only its original request in the original store", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

@@ -639,6 +639,9 @@ export function OrderPage() {
                         <div>
                           <strong>{money(item.amount)} {coinText(" 浪花")}</strong>
                           <p>{item.reason}</p>
+                          {item.wallet_credit === null ? <p>原路入账待核对</p> : item.wallet_credit && (
+                            <p>实际退回 {money(item.wallet_credit.amount, item.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
+                          )}
                           <small className="boss-muted">
                             {date(item.created_at)}
                           </small>

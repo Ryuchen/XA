@@ -1706,7 +1706,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         try:
             request_id = request.data.get('client_request_id')
             original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id)
-            existing = replay_refund(order, request_id, original_amount, resolution)
+            existing = replay_refund(order, request_id, original_amount, resolution, operator_account=request.account)
         except RefundError as exc:
             return Response({'code':409,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
         if existing:

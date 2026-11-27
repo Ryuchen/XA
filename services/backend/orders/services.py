@@ -1301,7 +1301,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     reject_additional_negotiation_refund(order)
     allocation = negotiated['allocation'] if negotiated is not None else None
     intent = negotiated['intent'] if negotiated is not None else None
-    existing = replay_refund(order,client_request_id,refund_amount,reason,intent)
+    existing = replay_refund(order,client_request_id,refund_amount,reason,intent,operator_account=operator_account)
     if existing:
         from django.core.exceptions import ValidationError as DjangoValidationError
         from .referral_refund_funding import verify_replay
@@ -1371,9 +1371,16 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     customer_wallet = get_wallet(user_id=order.customer_id,account_id=order.customer_account_id,for_update=True) if amount else None
     from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
     units = customer_wallet.coin_units_per_coin if customer_wallet else LEGACY_COIN_UNITS
-    if not native_gift and units != LEGACY_COIN_UNITS and (settled or order.is_gift_snapshot or order.funding_terms is not None):
+    legacy_return = None
+    if (units != LEGACY_COIN_UNITS and order.funding_terms is not None and client_request_id
+            and negotiated is None and authorized_refund(operator_account)):
+        from .legacy_funding_refunds import basis_for, verify_confirmed_plan
+        legacy_return = basis_for(order, customer_wallet, amount, lock=True)
+        verify_confirmed_plan(order, amount, legacy_return, plan_token)
+    if not native_gift and not legacy_return and units != LEGACY_COIN_UNITS and (
+            settled or order.is_gift_snapshot or order.funding_terms is not None):
         raise SettlementError('该退款方式的钱包记账单位待核对')
-    if units != LEGACY_COIN_UNITS and not native_gift:
+    if units != LEGACY_COIN_UNITS and not native_gift and not legacy_return:
         from rest_framework.exceptions import ValidationError
         from engagement.default_funding_refunds import verify_default_principal_posting
         try:
@@ -1420,7 +1427,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     from engagement.services import reverse_order_points, release_order_allocations
     if order.funding_terms is not None and amount:
         from engagement.funding_wallet import refund_locked_order_funding
-        refund_locked_order_funding(order, customer_wallet, amount)
+        refund_locked_order_funding(order, customer_wallet, amount,
+                                    legacy_funding_into_precise_wallet=legacy_return is not None)
     if order.funding_terms is None and amount and not order.is_gift_snapshot:
         from engagement.default_funding_refunds import refund_default_sources
         refund_default_sources(order, amount, wallet_units=units)
@@ -1451,6 +1459,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     refund.benefit_effects = reverse_refund_benefits(order,refund,operator_account, vip_operation=vip_operation)
     if units != LEGACY_COIN_UNITS:
         refund.benefit_effects['wallet_coin_units_per_coin'] = units
+    if legacy_return:
+        from .legacy_funding_refunds import EVIDENCE_KEY
+        refund.benefit_effects[EVIDENCE_KEY] = legacy_return
     if coupon_results:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])

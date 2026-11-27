@@ -64,6 +64,7 @@ import DispatchDialog from "@/pages/OrderDispatch"
 import OrderMessages from "@/pages/OrderMessages"
 import OrderConfig from "@/pages/OrderConfig"
 import RefundDialog from "@/pages/OrderRefund"
+import { pendingMixedRefund } from "@/lib/mixed-refund-review"
 import { NegotiationProposalEditor, NegotiationProposalEntry } from "@/pages/NegotiationProposal"
 import { NegotiationExecutionDialog, NegotiationExecutionEntry } from "@/pages/NegotiationExecution"
 import { ORDER_STATUS, PAYMENT_STATUS } from "@/lib/dict"
@@ -849,6 +850,9 @@ function OrderDetail({
                                 <time>{formatDateTime(refund.created_at)}</time>
                               </div>
                               <p>{refund.reason || "未填写退款原因"}</p>
+                              {refund.wallet_credit === null ? <p>原路入账待核对</p> : refund.wallet_credit && (
+                                <p>实际退回 {amountToXaCoin(refund.wallet_credit.amount, refund.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
+                              )}
                               {refund.recovered_amount != null && (
                                 <p>
                                   已追回{" "}
@@ -1225,6 +1229,9 @@ function OrderDetail({
                             退款试算
                           </Button>
                         )}
+                      {auth.hasPerm("order:refund") && pendingMixedRefund(Number(row.id)) && (
+                        <Button size="sm" variant="outline" onClick={() => onOperation("refund", row)}>核对原退款</Button>
+                      )}
                     </div>
                   </FormSection>
                   <FormSection title="游戏资料">
