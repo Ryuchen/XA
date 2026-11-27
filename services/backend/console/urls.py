@@ -213,8 +213,11 @@ from .order_settlement_breakdown import StaffOrderSettlementBreakdownView
 from orders.staff_audition_views import StaffAuditionActionView, StaffAuditionGroupView, StaffAuditionView
 from engagement.store_follow import StoreFollowersView
 from orders.order_commission_override import OrderCommissionRuleView
+from .recruitment_position_rules import RecruitmentPositionRulesListView, RecruitmentPositionRulesView
 
 urlpatterns = [
+    path('recruitment/positions/', RecruitmentPositionRulesListView.as_view()),
+    path('recruitment/positions/<slug:code>/', RecruitmentPositionRulesView.as_view()),
     path('store-followers/', StoreFollowersView.as_view()),
     path('orders/<int:order_id>/commission-rule/', OrderCommissionRuleView.as_view()),
     path('staff-auditions/groups/', StaffAuditionGroupView.as_view()),

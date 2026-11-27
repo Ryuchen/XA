@@ -44,6 +44,10 @@ PERMISSION_GROUPS = [
     {'group': 'registration', 'label': '陪玩注册审核', 'permissions': [
         ('registration:view', '查看注册资料'), ('registration:audit', '审核注册申请'),
     ]},
+    {'group': 'recruitment', 'label': '陪玩招聘', 'permissions': [
+        ('recruitment:view', '查看本店招聘岗位规则'),
+        ('recruitment:config', '配置本店招聘岗位规则'),
+    ]},
     {'group': 'dispatch_config', 'label': 'KOOK 派单配置', 'permissions': [
         ('dispatch_config:view', '查看频道与文案'),
         ('dispatch_config:edit', '配置机器人、频道与文案'),
