@@ -229,6 +229,50 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual(shop.balance, 210)
 
+    def test_precise_selected_single_pays_original_commission_on_maturity(self):
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        profile = self.provider.escort_profile
+        profile.deposit_mode = 'CASH'
+        profile.deposit_paid = profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        provider_wallet = get_wallet(account=profile.account, user=self.provider)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(provider_wallet.pk, shop.pk)).update(coin_units_per_coin=100)
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        self.ok(self.recharge())
+        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+            coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+        )
+        self.login(self.boss)
+        payload = {
+            'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+            'support_contact_id': self.card.pk, 'client_request_id': 'precise-single-service',
+        }
+        result = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+        order = Order.objects.get(pk=result['id'])
+        self.assertEqual((order.amount, order.providers.get().commission_rate), (150, 7))
+        self.service.commission_rate = 19
+        self.service.save(update_fields=['commission_rate'])
+        repeated = self.client.post('/api/orders/create/', payload, format='json')
+        self.assertEqual((repeated.status_code, repeated.data['errorCode']), (200, 'FUND_ALREADY_PROCESSED'))
+        self.assertEqual(repeated.data['fundResult']['data'], result)
+        self.finish(order)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1500, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100)])
+        provider_wallet.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
+
     def test_open_aftersale_pauses_due_settlement_until_staff_resolves_it(self):
         order = self.new_order()
         report = self.finish(order)

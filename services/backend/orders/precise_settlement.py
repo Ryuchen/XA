@@ -13,15 +13,22 @@ from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettl
 from .settlement import SettlementError, compute_provider_income
 
 
-def capture_selected_team(order, payment):
+def _ordinary_service(order):
+    expected_mode = {1: order.EscortMode.SINGLE, 2: order.EscortMode.DOUBLE}.get(order.required_provider_count)
+    return bool(expected_mode and order.escort_mode == expected_mode and order.amount > 0
+        and order.amount == order.original_amount and not order.experience_kind and not order.is_gift_snapshot
+        and not order.inviter_id and not order.inviter_account_id and not order.inviter_commission
+        and not order.source_order_id and order.funding_terms is None)
+
+
+def capture_selected_service(order, payment):
     """The order, owner payment and selected assignments share one transaction."""
-    if (payment.coin_units_per_coin != COIN_HUNDREDTHS or order.amount <= 0 or order.amount != order.original_amount
-            or order.required_provider_count != 2 or order.is_gift_snapshot or order.inviter_id or order.inviter_account_id
-            or order.inviter_commission or order.source_order_id or order.funding_terms is not None):
+    count = order.required_provider_count
+    if payment.coin_units_per_coin != COIN_HUNDREDTHS or not _ordinary_service(order):
         return
     assignments = list(order.providers.select_related('provider_account').order_by('pk'))
-    if (len(assignments) != 2 or any(not row.provider_id or not row.provider_account_id or row.released_at
-            or row.commission_type != 'PERCENT' or row.settlement_base * 2 != order.amount
+    if (len(assignments) != count or any(not row.provider_id or not row.provider_account_id or row.released_at
+            or row.commission_type != 'PERCENT' or row.settlement_base * count != order.amount
             or row.provider_business_cycle != row.provider_account.business_cycle for row in assignments)):
         return
     units = payment.coin_units_per_coin
@@ -49,12 +56,11 @@ def _valid_credit(tx, *, order_id, amount, kind, units):
 def verify_plan(order, plan, assignments, *, clock=None):
     """Verify ownership, original terms and every issued credit before paying another seat."""
     units = plan.coin_units_per_coin
+    count = order.required_provider_count
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
-    if (plan.order_id != order.pk or plan.paid_amount != paid or order.amount != order.original_amount
-            or units != COIN_HUNDREDTHS or order.is_gift_snapshot or order.required_provider_count != 2
-            or order.source_order_id or order.inviter_id or order.inviter_account_id
-            or order.inviter_commission or order.funding_terms is not None or order.refund_records.exists()
+    if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS or not _ordinary_service(order)
+            or order.refund_records.exists() or order.addon_intents.filter(payment__isnull=False).exists()
             or order.payment_status != order.PaymentStatus.PAID
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
@@ -65,8 +71,11 @@ def verify_plan(order, plan, assignments, *, clock=None):
         raise SettlementError('百分位分账存在未核对退款或冲正')
     shares = {row.assignment_id: row for row in plan.shares.select_related(
         'income_transaction__wallet', 'provider_account').order_by('assignment_id')}
-    if len(shares) != 2 or len(assignments) != 2 or set(shares) != {row.pk for row in assignments}:
+    if len(shares) != count or len(assignments) != count or set(shares) != {row.pk for row in assignments}:
         raise SettlementError('百分位分账的原陪玩席位待核对')
+    if count == 1 and (order.provider_id, order.provider_account_id) != (
+            assignments[0].provider_id, assignments[0].provider_account_id):
+        raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:
         clock = require_clock(clock)
@@ -85,7 +94,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     for row in assignments:
         share = shares[row.pk]
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
-        if (row.released_at or row.commission_type != 'PERCENT' or row.settlement_base * 2 != order.amount
+        if (row.released_at or row.commission_type != 'PERCENT' or row.settlement_base * count != order.amount
                 or (row.provider_id, row.provider_account_id, row.provider_business_cycle, row.commission_rate, base)
                 != (share.provider_id, share.provider_account_id, share.provider_business_cycle, share.commission_rate,
                     share.settlement_base)
