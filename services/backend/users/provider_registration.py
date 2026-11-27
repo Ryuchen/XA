@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import re
 from datetime import date
 from uuid import uuid4
@@ -16,17 +17,22 @@ from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount
+from engagement.db_conflict import api_lock_conflict
 from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, ProviderRegistration
+from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule
 from wallet.club_rules import deposit_target, deposit_rules
+from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 IMAGE_FIELDS = ('id_front', 'id_back', 'deposit_proof')
+RECRUITMENT_FIELDS = ('position_code', 'expected_position_version', 'client_request_id')
 
 
 def _cipher(key):
@@ -107,22 +113,42 @@ class RegistrationSubmission(RegistrationCredentials):
     id_back = serializers.ImageField(validators=[validate_picture])
     deposit_mode = serializers.ChoiceField(choices=['CASH', 'EARNINGS'], default='CASH')
     deposit_proof = serializers.ImageField(validators=[validate_picture], required=False)
+    position_code = serializers.RegexField(rf'\A{POSITION_CODE_PATTERN}\Z', max_length=32, required=False)
+    expected_position_version = serializers.IntegerField(min_value=1, max_value=2147483647, required=False)
+    client_request_id = serializers.CharField(max_length=64, required=False)
 
     def validate_display_name(self, value):
-        from common.compliance import check_content
-        result = check_content('PROVIDER_REGISTRATION_DISPLAY_NAME', value)
-        self._compliance_result = result
+        if 'position_code' not in self.initial_data:
+            self.check_display_name(value)
         return value
+
+    def check_display_name(self, value):
+        from common.compliance import check_content
+        self._compliance_result = check_content('PROVIDER_REGISTRATION_DISPLAY_NAME', value)
 
     def validate(self, attrs):
         if attrs['deposit_mode'] == 'CASH' and not attrs.get('deposit_proof'):
             raise serializers.ValidationError({'deposit_proof': '现金押金须上传交付凭证'})
         attrs['id_number'] = validate_identity(attrs['id_number'])
+        if any(field in attrs for field in RECRUITMENT_FIELDS):
+            if not all(field in attrs for field in RECRUITMENT_FIELDS):
+                raise serializers.ValidationError('岗位报名须填写岗位代码、规则版本和请求编号')
+            request_id = normalize_request_id(attrs['client_request_id'])
+            if request_id.startswith(DERIVED_KEY_PREFIX):
+                raise serializers.ValidationError({'client_request_id': '请求编号不可使用服务端保留前缀'})
+            attrs['client_request_id'] = request_id
         return attrs
 
 
+def recruitment_summary(row):
+    if row.recruitment_rule_id is None:
+        return None
+    rule = row.recruitment_rule
+    return {'position_code': rule.position.code, 'version': rule.version}
+
+
 def public_summary(row):
-    return {
+    summary = {
         'id': row.pk, 'username': row.username, 'display_name': row.display_name,
         'status': row.status, 'status_display': row.get_status_display(),
         'review_note': row.review_note, 'reviewed_at': row.reviewed_at,
@@ -130,6 +156,9 @@ def public_summary(row):
         'deposit_required': row.deposit_required, 'deposit_mode': row.deposit_mode,
         'level_name': row.level.name if row.level_id else '',
     }
+    if row.recruitment_rule_id is not None:
+        summary['recruitment'] = recruitment_summary(row)
+    return summary
 
 
 def _error(message, status=400, fields=None):
@@ -186,6 +215,39 @@ def _saved_files(row):
             for name in IMAGE_FIELDS if getattr(row, name)._committed]
 
 
+def _recruitment_request_fingerprints(data):
+    content = {field: value for field, value in data.items() if field not in (*IMAGE_FIELDS, 'password')}
+    for field in IMAGE_FIELDS:
+        if field not in data:
+            continue
+        upload = data[field]
+        digest = hashlib.sha256()
+        for chunk in upload.chunks():
+            digest.update(chunk)
+        upload.seek(0)
+        content[field] = digest.hexdigest()
+    payload = 'xa.recruitment.initial.v1:' + json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return tuple(hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+                 for key in (settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS))
+
+
+def _recruitment_replay(data, fingerprints):
+    existing = ProviderRegistration.objects.filter(username__iexact=data['username'],
+        recruitment_request_id=data['client_request_id'], recruitment_rule__isnull=False).first()
+    if existing is None:
+        return None
+    if (not check_password(data['password'], existing.password_hash)
+            or not any(hmac.compare_digest(existing.recruitment_request_fingerprint, fingerprint)
+                       for fingerprint in fingerprints)):
+        return _error('请求编号已用于其他报名内容，请查询申请状态', 409)
+    response = existing.recruitment_initial_response
+    if (not isinstance(response, dict) or response.get('id') != existing.pk
+            or response.get('recruitment') != recruitment_summary(existing)
+            or response.keys() != public_summary(existing).keys()):
+        return _error('原报名凭证待核对，请查询申请状态', 409)
+    return Response({'code': 0, 'data': response}, status=201, headers={'Cache-Control': 'no-store'})
+
+
 class PublicRegistrationView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -193,6 +255,7 @@ class PublicRegistrationView(APIView):
     throttle_scope = 'login'
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
+    @api_lock_conflict
     def post(self, request):
         serializer = RegistrationSubmission(data=request.data)
         invalid = _validate(serializer)
@@ -200,8 +263,24 @@ class PublicRegistrationView(APIView):
             return invalid
         data = serializer.validated_data
         row = ProviderRegistration()
+        fingerprints = _recruitment_request_fingerprints(data) if 'position_code' in data else ()
         try:
             with transaction.atomic():
+                if fingerprints:
+                    position = RecruitmentPosition.objects.select_for_update().filter(code=data['position_code']).first()
+                    replay = _recruitment_replay(data, fingerprints)
+                    if replay is not None:
+                        return replay
+                    rule = position.rules.order_by('-version').first() if position else None
+                    if rule is None or not rule.accepting or rule.version != data['expected_position_version']:
+                        return _error('岗位规则已变化或岗位暂停报名，请刷新后重试', 409)
+                    try:
+                        serializer.check_display_name(data['display_name'])
+                    except serializers.ValidationError as exc:
+                        return _error('请检查注册资料', fields={'display_name': exc.detail})
+                    row.recruitment_rule = rule
+                    row.recruitment_request_id = data['client_request_id']
+                    row.recruitment_request_fingerprint = fingerprints[0]
                 if _duplicates(data):
                     return _error('账号、手机号或实名资料已有申请，请查询申请状态或联系客服', 409)
                 _assign(row, data)
@@ -219,13 +298,21 @@ class PublicRegistrationView(APIView):
                         'provider_registration', row.pk, PROVIDER_REGISTRATION_DISPLAY_NAME,
                         serializer._compliance_result, actor_label='PUBLIC_REGISTRATION',
                     )
+                if fingerprints:
+                    row.recruitment_initial_response = json.loads(JSONRenderer().render(public_summary(row)))
+                    row.save(update_fields=['recruitment_initial_response'])
         except IntegrityError:
             _delete_files(_saved_files(row))
+            if fingerprints:
+                replay = _recruitment_replay(data, fingerprints)
+                if replay is not None:
+                    return replay
             return _error('该资料已有申请，请查询申请状态或联系客服', 409)
         except Exception:
             _delete_files(_saved_files(row))
             raise
-        return Response({'code': 0, 'data': public_summary(row)}, status=201)
+        return Response({'code': 0, 'data': row.recruitment_initial_response or public_summary(row)},
+                        status=201, headers={'Cache-Control': 'no-store'})
 
 
 class RegistrationStatusView(PublicRegistrationView):
@@ -235,11 +322,13 @@ class RegistrationStatusView(PublicRegistrationView):
         if invalid is not None:
             return invalid
         data = serializer.validated_data
-        row = ProviderRegistration.objects.select_related('level').filter(username__iexact=data['username']).first()
+        row = ProviderRegistration.objects.select_related('level', 'recruitment_rule__position').filter(
+            username__iexact=data['username'],
+        ).first()
         encoded = row.password_hash if row else make_password('nonexistent-registration')
         if not check_password(data['password'], encoded) or row is None:
             return _error('账号或密码不正确', 400)
-        return Response({'code': 0, 'data': public_summary(row)})
+        return Response({'code': 0, 'data': public_summary(row)}, headers={'Cache-Control': 'no-store'})
 
 
 class RegistrationResubmitView(PublicRegistrationView):
@@ -249,6 +338,8 @@ class RegistrationResubmitView(PublicRegistrationView):
         if invalid is not None:
             return invalid
         data = serializer.validated_data
+        if 'position_code' in data:
+            return _error('补交资料沿用原岗位和规则版本，请移除首次报名字段')
         row = None
         new_files = []
         replaced_images = False
@@ -287,7 +378,7 @@ class RegistrationResubmitView(PublicRegistrationView):
         except Exception:
             _delete_files(_saved_files(row) if replaced_images else new_files)
             raise
-        return Response({'code': 0, 'data': public_summary(row)})
+        return Response({'code': 0, 'data': public_summary(row)}, headers={'Cache-Control': 'no-store'})
 
 
 class PublicRegistrationRulesView(APIView):
@@ -295,4 +386,7 @@ class PublicRegistrationRulesView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        return Response({'code': 0, 'data': deposit_rules()})
+        rules = RecruitmentPositionRule.current_rules().filter(accepting=True).select_related('position')
+        positions = [{'code': rule.position.code, 'title': rule.title, 'version': rule.version}
+                     for rule in rules.order_by('position__code')]
+        return Response({'code': 0, 'data': {**deposit_rules(), 'recruitment_positions': positions}})

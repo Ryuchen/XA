@@ -17,7 +17,7 @@ from console.mixins import EnvelopeViewSetMixin
 from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration
-from users.provider_registration import decrypt_identity
+from users.provider_registration import decrypt_identity, recruitment_summary
 from wallet.models import CashDepositTopup, Wallet, Transaction, get_platform_wallet
 
 
@@ -30,6 +30,7 @@ class RegistrationAdminSerializer(EntityNumberModelSerializer):
     reviewer_name = serializers.SerializerMethodField()
     level_name = serializers.CharField(source='level.name', default='')
     status_display = serializers.CharField(source='get_status_display')
+    recruitment = serializers.SerializerMethodField()
 
     class Meta:
         model = ProviderRegistration
@@ -37,7 +38,7 @@ class RegistrationAdminSerializer(EntityNumberModelSerializer):
             'id', 'username', 'phone', 'real_name', 'display_name', 'id_number_masked', 'id_number',
             'id_front_url', 'id_back_url', 'deposit_proof_url', 'status', 'status_display',
             'deposit_mode', 'deposit_required', 'deposit_paid', 'revision', 'level', 'level_name', 'account',
-            'review_note', 'reviewer_name', 'reviewed_at', 'submitted_at',
+            'review_note', 'reviewer_name', 'reviewed_at', 'submitted_at', 'recruitment',
         )
 
     def detail(self):
@@ -63,6 +64,9 @@ class RegistrationAdminSerializer(EntityNumberModelSerializer):
 
     def get_reviewer_name(self, obj):
         return (obj.reviewer.nickname or obj.reviewer.username) if obj.reviewer_id else ''
+
+    def get_recruitment(self, obj):
+        return recruitment_summary(obj)
 
 
 class RegistrationReviewInput(serializers.Serializer):
@@ -98,7 +102,9 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     ordering_fields = ['submitted_at', 'id']
 
     def get_queryset(self):
-        queryset = ProviderRegistration.objects.select_related('reviewer', 'level', 'account').order_by('-submitted_at', '-id')
+        queryset = ProviderRegistration.objects.select_related(
+            'reviewer', 'level', 'account', 'recruitment_rule__position',
+        ).order_by('-submitted_at', '-id')
         if self.action == 'list':
             status = (self.request.query_params.get('status') or '').strip()
             search = (self.request.query_params.get('search') or '').strip()
@@ -118,9 +124,11 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         data = serializer.validated_data
         try:
             with transaction.atomic():
-                row = self.get_queryset().select_for_update().get(pk=self.get_object().pk)
+                row = ProviderRegistration.objects.select_for_update().get(pk=self.get_object().pk)
                 if row.revision != data['revision']:
                     return Response({'code': 409, 'msg': '申请资料已更新，请重新打开后审核'}, status=409)
+                if approve and row.recruitment_rule_id:
+                    return Response({'code': 409, 'msg': '岗位申请须通过本店招聘考核和录取后开户'}, status=409)
                 if row.status == 'APPROVED' and approve:
                     return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
                 if row.status != 'PENDING':

@@ -31,6 +31,11 @@ class ProviderRegistration(models.Model):
     deposit_paid = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True)
     revision = models.PositiveIntegerField(default=1)
+    recruitment_rule = models.ForeignKey('users.RecruitmentPositionRule', null=True, blank=True,
+                                         on_delete=models.PROTECT, related_name='applications')
+    recruitment_request_id = models.CharField(max_length=64, blank=True, default='')
+    recruitment_request_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    recruitment_initial_response = models.JSONField(null=True, blank=True)
     account = models.OneToOneField(
         'club_accounts.ClubAccount', null=True, blank=True, on_delete=models.SET_NULL,
         related_name='provider_registration',

@@ -14,6 +14,7 @@ from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_console_user, make_provider, make_service
 from users.models import EscortLevel, EscortProfile, ProviderRegistration
 from users.provider_registration import decrypt_identity, validate_identity
+from users.recruitment_models import RecruitmentPosition, RecruitmentPositionRule
 from wallet.models import CashDepositTopup, Transaction, Wallet, get_platform_wallet
 
 
@@ -29,9 +30,9 @@ class ProviderRegistrationTests(APITestCase):
         self.addCleanup(setting.disable)
         self.level = EscortLevel.objects.create(name='审核测试等级', commission_rate=20, sort_order=1)
 
-    def picture(self, name='proof.png'):
+    def picture(self, name='proof.png', color='#a2b5cc'):
         data = BytesIO()
-        Image.new('RGB', (64, 40), '#a2b5cc').save(data, 'PNG')
+        Image.new('RGB', (64, 40), color).save(data, 'PNG')
         return SimpleUploadedFile(name, data.getvalue(), content_type='image/png')
 
     def identity(self, sequence='001'):
@@ -82,6 +83,53 @@ class ProviderRegistrationTests(APITestCase):
         self.assertEqual(status.data['code'],0)
         self.assertFalse(any(k in status.data['data'] for k in ('id_number','password_hash','id_front_url','phone','real_name')))
         self.assertEqual(self.client.get('/media/'+row.id_front.name).status_code,404)
+
+    def test_recruitment_submission_pins_rule_and_cannot_bypass_admission(self):
+        operator = self.authenticate_admin()
+        self.client.credentials()
+        position = RecruitmentPosition.objects.create(code='game-coach')
+        terms = {'title': '游戏教练', 'training_standard': '训练规则', 'assessment_standard': '考试规则',
+                 'validity_days': 30, 'operator': operator}
+        RecruitmentPositionRule.objects.create(position=position, version=1, accepting=True, **terms)
+        fields = {'position_code': position.code, 'expected_position_version': '1',
+                  'client_request_id': 'apply-for-game-coach'}
+        rules = self.client.get(self.url+'rules/').data['data']['recruitment_positions']
+        self.assertEqual(rules, [{'code': 'game-coach', 'title': '游戏教练', 'version': 1}])
+        for changes in ({'position_code': 'other-store-role'}, {'expected_position_version': '2'}):
+            rejected = self.client.post(self.url, self.payload(**(fields | changes)), format='multipart')
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+        self.assertFalse(ProviderRegistration.objects.exists())
+        created = self.client.post(self.url, self.payload(**fields), format='multipart')
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data['data']['recruitment'], {'position_code': 'game-coach', 'version': 1})
+        row = ProviderRegistration.objects.get(pk=created.data['data']['id'])
+        RecruitmentPositionRule.objects.create(position=position, version=2, accepting=False, **terms)
+        from common.compliance import ComplianceUnavailable
+        with patch('common.compliance.check_content', side_effect=ComplianceUnavailable()) as check:
+            replay = self.client.post(self.url, self.payload(**fields), format='multipart')
+        check.assert_not_called()
+        self.assertEqual(replay.status_code, 201, replay.data)
+        self.assertEqual(replay.json(), created.json())
+        self.assertEqual(replay['Cache-Control'], 'no-store')
+        for changes in ({'display_name': '另一姓名'}, {'password': 'somebody-else'},
+                        {'id_front': self.picture('different.png', '#ccccaa')}, {'expected_position_version': '2'}):
+            conflict = self.client.post(self.url, self.payload(**(fields | changes)), format='multipart')
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+        self.assertEqual(ProviderRegistration.objects.count(), 1)
+        self.assertEqual(self.client.get(self.url+'rules/').data['data']['recruitment_positions'], [])
+        blocked = self.client.post(self.url, self.payload(**(fields | {'username': 'new_applicant',
+            'phone': '13900001002', 'id_number': self.identity('002'), 'expected_position_version': '2'})), format='multipart')
+        self.assertEqual(blocked.status_code, 409, blocked.data)
+        status = self.client.post(self.url+'status/', {'username': row.username, 'password': 'test-password-only'})
+        self.assertEqual(status.data['data']['recruitment'], created.data['data']['recruitment'])
+        rejected_status = self.client.post(self.url+'status/', {'username': row.username, 'password': 'another-password'})
+        self.assertEqual(rejected_status.status_code, 400)
+        self.authenticate_admin()
+        self.assertEqual(self.approve(row).status_code, 409)
+        self.assertFalse(ClubAccount.objects.filter(username=row.username).exists())
+        self.assertFalse(CashDepositTopup.objects.filter(source_registration=row).exists())
+        row.refresh_from_db()
+        self.assertEqual(row.status, ProviderRegistration.Status.PENDING)
 
     def test_missing_corrupt_and_oversize_photos_and_invalid_identity_are_rejected(self):
         bad_identity = self.payload(id_number=self.identity()[:-1]+'A')

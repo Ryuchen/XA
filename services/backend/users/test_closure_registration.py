@@ -135,6 +135,34 @@ class ClosurePublicAccountTests(APITestCase):
         with store_context(store):
             return ProviderRegistration.objects.get(pk=response.data['data']['id'])
 
+    def test_provider_recruitment_keeps_same_login_and_position_code_in_each_store(self):
+        for store, versions in ((self.first, 1), (self.second, 2)):
+            reviewer = self.reviewer(store, ['recruitment:view', 'recruitment:config'])
+            for version in range(1, versions + 1):
+                response = reviewer.put('/api/admin/recruitment/positions/coach/', {
+                    'title': store.slug, 'training_standard': '本店训练规则', 'assessment_standard': '本店考试规则',
+                    'validity_days': 30, 'accepting': True, 'expected_version': version - 1,
+                    'client_request_id': f'coach-rules-v{version}',
+                }, format='json')
+                self.assertEqual(response.status_code, 200, response.content)
+
+        for store, client, correct_version, password in (
+                (self.first, self.first_client, 1, 'store-first-only'),
+                (self.second, self.second_client, 2, 'store-second-only')):
+            rules = client.get('/api/provider-registration/rules/').data['data']['recruitment_positions']
+            self.assertEqual(rules, [{'code': 'coach', 'title': store.slug, 'version': correct_version}])
+            self.submit_provider(store, client, position_code='coach', expected_position_version=str(correct_version),
+                                 client_request_id='same-signup', password=password)
+
+        for client, password, correct_version in ((self.first_client, 'store-first-only', 1),
+                                                  (self.second_client, 'store-second-only', 2)):
+            credentials = {'username': 'closure_provider', 'password': password}
+            result = client.post('/api/provider-registration/status/', credentials)
+            self.assertEqual(result.status_code, 200, result.content)
+            self.assertEqual(result.data['data']['recruitment']['version'], correct_version)
+            other_client = self.second_client if client is self.first_client else self.first_client
+            self.assertEqual(other_client.post('/api/provider-registration/status/', credentials).status_code, 400)
+
     def reviewer(self, store, perms=None):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from console.models import AdminMembership

@@ -4,7 +4,6 @@ import json
 import re
 
 from django.db import IntegrityError
-from django.db.models import OuterRef, Subquery
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -14,7 +13,7 @@ from club_accounts.models import ClubAccount
 from engagement.db_conflict import api_lock_conflict
 from stores.context import current_store
 from stores.db import transaction
-from users.recruitment_models import RecruitmentPosition, RecruitmentPositionRule
+from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
 
@@ -25,7 +24,7 @@ from .permissions import HasConsolePerm, IsConsoleUser, get_account_permissions,
 
 SCOPE = 'recruitment.position'
 WRITE_PERMISSIONS = ('recruitment:view', 'recruitment:config')
-CODE = re.compile(r'[a-z][a-z0-9-]{0,31}')
+CODE = re.compile(POSITION_CODE_PATTERN)
 
 
 class RecruitmentRuleInput(serializers.Serializer):
@@ -67,8 +66,7 @@ class RecruitmentPositionRulesListView(APIView):
 
     def get(self, request):
         _require_store(request)
-        latest = RecruitmentPositionRule.objects.filter(position_id=OuterRef('position_id')).order_by('-version')
-        rules = RecruitmentPositionRule.objects.filter(pk=Subquery(latest.values('pk')[:1]))
+        rules = RecruitmentPositionRule.current_rules()
         paginator = ConsolePagination()
         page = paginator.paginate_queryset(rules.select_related('position').order_by('position__code'), request, view=self)
         response = paginator.get_paginated_response([_data(rule) for rule in page])

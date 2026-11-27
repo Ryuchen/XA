@@ -1,4 +1,8 @@
 from django.db import models
+from django.db.models import OuterRef, Subquery
+
+
+POSITION_CODE_PATTERN = r'[a-z][a-z0-9-]{0,31}'
 
 
 class RecruitmentPosition(models.Model):
@@ -27,3 +31,8 @@ class RecruitmentPositionRule(models.Model):
             models.CheckConstraint(condition=models.Q(version__gt=0, validity_days__gt=0),
                                    name='recruitment_position_rule_positive'),
         ]
+
+    @classmethod
+    def current_rules(cls):
+        latest = cls.objects.filter(position_id=OuterRef('position_id')).order_by('-version')
+        return cls.objects.filter(pk=Subquery(latest.values('pk')[:1]))
