@@ -962,6 +962,19 @@ test("report presentation keeps resolved aftersales, actual net earnings and set
   assert.match(result.settlementNotice, /等待/);
 });
 
+test("provider order and report use verified hundredths for the provider's own share", () => {
+  const order = {
+    expected_income: 140,
+    precise_income: { coin_units_per_coin: 100, expected_income: 1395, posted_income: 1395 },
+  };
+  for (const present of [providerOrderPresentation, providerReportPresentation]) {
+    const view = present(order);
+    assert.equal(view.displayIncome, 1395);
+    assert.equal(view.incomeCoinUnits, 100);
+    assert.equal(present({ ...order, precise_income: { coin_units_per_coin: 100 } }).displayIncome, null);
+  }
+});
+
 test("negotiated report displays retained income and the participant's own settlement", () => {
   const report = { status: "APPROVED", payment_status: "PARTIALLY_REFUNDED",
     negotiated_settlement: true, expected_income: 3000,

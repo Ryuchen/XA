@@ -769,18 +769,20 @@ function OrderDetail({
                         ],
                         ["inviter_commission", "推荐人收益"],
                         ["shop_income", "店铺留存快照"],
-                      ].map(([key, label]) => (
-                        <div key={key}>
+                      ].map(([key, label]) => {
+                        const precise = ["provider_income", "shop_income"].includes(key) ? row.precise_income : null
+                        const amount = precise ? precise[key] : row[key]
+                        return <div key={key}>
                           <p className="text-xs text-muted-foreground">
                             {label}
                           </p>
                           <p className="mt-1 tabular-nums">
-                            {row[key] == null && ["provider_income", "inviter_commission", "shop_income"].includes(key)
+                            {amount == null && ["provider_income", "inviter_commission", "shop_income"].includes(key)
                               ? "待核对"
-                              : `${amountToXaCoin(row[key])} ${coinText(" 浪花")}`}
+                              : `${amountToXaCoin(amount, precise?.coin_units_per_coin)} ${coinText(" 浪花")}`}
                           </p>
                         </div>
-                      ))}
+                      })}
                     </div>
                     <p className="mt-3 rounded-lg bg-muted/50 p-3 text-xs leading-5 text-muted-foreground">
                       订单净额和店铺留存均不等于利润，退款后按实际追回与冲正流水核对。

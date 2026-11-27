@@ -65,6 +65,7 @@ export type SettlementBreakdownView = {
   providerAccountId: string | null
   scope: string | null
   generatedAt: string | null
+  coinUnitsPerCoin: CoinUnitsPerCoin
   status: SettlementStatus | null
   freezeUntil: string | null
   lines: SettlementLine[]
@@ -133,6 +134,7 @@ const stopped = (state: "unsupported" | "mismatch", message: string, orderId: nu
   providerAccountId: null,
   scope: null,
   generatedAt: null,
+  coinUnitsPerCoin: COIN_UNIT,
   status: null,
   freezeUntil: null,
   lines: [],
@@ -311,6 +313,10 @@ export function normalizeSettlementBreakdown(payload: unknown, expectedOrderId?:
   if (expectedOrderId !== undefined && orderId !== expectedOrderId) {
     return stopped("mismatch", "逐段收益响应属于其他订单，已停止展示。", orderId)
   }
+  const coinUnitsPerCoin = data.coin_units_per_coin === undefined ? COIN_UNIT : data.coin_units_per_coin
+  if (coinUnitsPerCoin !== COIN_UNIT && coinUnitsPerCoin !== HUNDREDTH_COIN_UNIT) {
+    return stopped("unsupported", "逐段收益的店币单位待核对，未展示金额。", orderId)
+  }
   const orderUnknowns = unknownItems(data.unknown_items)
   const personUnknowns = unknownItems(person.unknown_items)
   if (!orderUnknowns || !personUnknowns) {
@@ -359,6 +365,7 @@ export function normalizeSettlementBreakdown(payload: unknown, expectedOrderId?:
     providerAccountId: provider.accountId,
     scope: provider.label,
     generatedAt: text(data.generated_at),
+    coinUnitsPerCoin,
     status: status(data.status),
     freezeUntil: text(person.freeze_until),
     lines,

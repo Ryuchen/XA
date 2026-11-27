@@ -572,7 +572,7 @@ function ProviderOrderDetail({
                       value:
                         presentation.displayIncome == null
                           ? "待核对"
-                          : `${money(presentation.displayIncome)} ${coinUnit()}`,
+                          : `${money(presentation.displayIncome, presentation.incomeCoinUnits)} ${coinUnit()}`,
                     },
                     {
                       label: "服务时间",
@@ -1371,7 +1371,8 @@ export function OrdersPage() {
                           null
                             ? "待核对"
                             : money(
-                                providerOrderPresentation(order).displayIncome
+                                providerOrderPresentation(order).displayIncome,
+                                providerOrderPresentation(order).incomeCoinUnits
                               )}
                           <span className="ml-1 text-xs font-normal text-muted-foreground">
                             {providerOrderPresentation(order).displayIncome ==
@@ -1918,7 +1919,7 @@ export function OrdersPage() {
                       providerOrderPresentation(action.order).displayIncome ==
                       null
                         ? "待核对"
-                        : `${money(providerOrderPresentation(action.order).displayIncome)} ${coinUnit()}`,
+                        : `${money(providerOrderPresentation(action.order).displayIncome, providerOrderPresentation(action.order).incomeCoinUnits)} ${coinUnit()}`,
                   },
                 ]}
               />

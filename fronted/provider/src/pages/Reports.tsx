@@ -310,7 +310,7 @@ export function ReportsPage() {
                       value:
                         providerReportPresentation(row).displayIncome == null
                           ? "待核对"
-                          : `${money(providerReportPresentation(row).displayIncome)} ${coinUnit()}`,
+                          : `${money(providerReportPresentation(row).displayIncome, providerReportPresentation(row).incomeCoinUnits)} ${coinUnit()}`,
                     },
                     {
                       label: "凭证准备",

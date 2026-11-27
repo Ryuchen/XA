@@ -431,7 +431,9 @@ export function ReportsPage() {
             >
               <p className="rounded-lg border bg-muted/40 p-4 text-sm leading-6">
                 {action.row.order
-                  ? "请确认该陪玩的入队、结单和战绩截图完整有效。全体报单通过、售后窗口结束且无未结客诉后，系统按订单分账快照结算。"
+                  ? action.row.precise_income
+                    ? "请确认该陪玩的入队、结单和战绩截图完整有效。报单通过且本人结算条件满足后，系统按原分账快照入账。"
+                    : "请确认该陪玩的入队、结单和战绩截图完整有效。全体报单通过、售后窗口结束且无未结客诉后，系统按订单分账快照结算。"
                   : `核定收益 ${amountToXaCoin(action.row.expected_income ?? action.row.payout_amount)} ${coinUnit()}，实际入账以结算记录为准。`}
               </p>
               {action.kind === "reject" && (

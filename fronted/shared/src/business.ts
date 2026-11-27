@@ -3,7 +3,7 @@ import { createApiClient } from "./client.ts";
 import { randomUuid } from "./ids.ts";
 import { getSession, sessionChangedError, type Role } from "./session.ts";
 import { getStoreSlug } from "./store.ts";
-import { COIN_UNIT, formatXaCoin, formatRmbFen } from "@xa/money";
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin, formatRmbFen } from "@xa/money";
 
 export type BusinessRecord = Record<string, any>;
 export function couponPresentation(coupon: BusinessRecord) {
@@ -329,11 +329,24 @@ function providerIncomeDisplay(record: BusinessRecord) {
     record.status === "CANCELLED" ||
     record.order_status === "CANCELLED" ||
     ["REFUNDED", "PARTIALLY_REFUNDED"].includes(record.payment_status);
+  if (!adjusted && record.precise_income != null) {
+    const precise = record.precise_income;
+    const amount = precise.posted_income ?? precise.expected_income;
+    return {
+      adjusted,
+      displayIncome: precise.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+        Number.isSafeInteger(amount) && amount >= 0 ? amount : null,
+      incomeCoinUnits: HUNDREDTH_COIN_UNIT,
+      posted: precise.posted_income != null,
+    };
+  }
   return {
     adjusted,
     displayIncome: adjusted
       ? (record.refund_summary?.net_income ?? null)
       : (record.expected_income ?? null),
+    incomeCoinUnits: COIN_UNIT,
+    posted: false,
   };
 }
 
@@ -351,6 +364,7 @@ export function providerReportPresentation(report: BusinessRecord) {
     missing,
     incomeLabel: report.negotiated_settlement === true ? "协商保留收益" : income.adjusted ? "服务收益流水净额" : "打手单钱",
     displayIncome: report.negotiated_settlement === true ? (report.expected_income ?? null) : income.displayIncome,
+    incomeCoinUnits: report.negotiated_settlement === true ? COIN_UNIT : income.incomeCoinUnits,
     aftersaleOpen: report.aftersale_status === "OPEN",
     netIncome: report.refund_summary?.net_income ?? null,
     refundedAmount: report.refund_summary?.amount ?? 0,
@@ -384,9 +398,10 @@ export function providerOrderPresentation(order: BusinessRecord) {
   const income = providerIncomeDisplay(order);
   return {
     zeroIncomeNotice:
-      order.expected_income === 0 ? coinText("本单预计收益为0浪花，请核对后继续。") : "",
-    incomeLabel: income.adjusted ? "服务收益流水净额" : "预计",
+      income.displayIncome === 0 && !income.adjusted && !income.posted ? coinText("本单预计收益为0浪花，请核对后继续。") : "",
+    incomeLabel: income.adjusted ? "服务收益流水净额" : income.posted ? "已入账" : "预计",
     displayIncome: income.displayIncome,
+    incomeCoinUnits: income.incomeCoinUnits,
     settlementLabel: income.adjusted
       ? "取消/退款后的实际收益以钱包流水为准"
       : order.my_assignment_settled === true

@@ -1,4 +1,4 @@
-import { coinUnit } from "@xa/shared"
+import { coinUnit, HUNDREDTH_COIN_UNIT } from "@xa/shared"
 import { amountToXaCoin } from "@/lib/format"
 type Report = Record<string, any>
 export function validReportAmount(amount: unknown): number | null {
@@ -16,10 +16,17 @@ export function reportPayoutValue(row: Report): unknown {
     : row.payout_amount
 }
 export function reportPayoutDisplay(row: Report) {
+  if (row.status === "REJECTED") return "—"
+  if (row.precise_income) {
+    const precise = row.precise_income
+    const amount = validReportAmount(precise.posted_income ?? precise.expected_income)
+    if (precise.coin_units_per_coin !== HUNDREDTH_COIN_UNIT || amount === null) return "收益待核对"
+    const label = precise.posted_income != null ? "已入账" : row.status === "PENDING" ? "预计" : "核定收益"
+    return `${label} ${amountToXaCoin(amount, HUNDREDTH_COIN_UNIT)} ${coinUnit()}`
+  }
   const value = validReportAmount(
     row.status === "PENDING" ? row.expected_income : reportPayoutValue(row)
   )
-  if (row.status === "REJECTED") return "—"
   if (value === null) return "收益待核对"
   if (row.status === "PENDING") return `预计 ${amountToXaCoin(value)} ${coinUnit()}`
   const refunded = ["PARTIALLY_REFUNDED", "REFUNDED"].includes(
@@ -62,9 +69,9 @@ export function reportSettlementLabel(row: Report) {
     }
     return "收益待核对"
   }
-  if (status === "WAITING") return "待整单结算"
+  if (status === "WAITING") return row.precise_income ? "待本人结算条件满足" : "待整单结算"
   if (status === "SETTLED") {
-    const value = validReportAmount(reportPayoutValue(row))
+    const value = validReportAmount(row.precise_income ? row.precise_income.posted_income : reportPayoutValue(row))
     return value === null
       ? "收益待核对"
       : value === 0

@@ -23,3 +23,11 @@ test('negotiated report distinguishes own settled, waiting and review states', (
   assert.equal(reportSettlementLabel({ ...row, negotiated_settlement: false, settlement_status: 'SETTLED' }),
     '已部分退款，净收益以钱包流水为准')
 })
+
+test('precise report uses posted hundredths and keeps missing proof unknown', () => {
+  const row = { status: 'APPROVED', settlement_status: 'SETTLED', payout_amount: 140,
+    precise_income: { coin_units_per_coin: 100, expected_income: 1395, posted_income: 1395 } }
+  assert.match(reportPayoutDisplay(row), /^已入账 13 /)
+  assert.equal(reportSettlementLabel(row), '已入账（可能冻结）')
+  assert.equal(reportPayoutDisplay({ ...row, precise_income: { coin_units_per_coin: 100 } }), '收益待核对')
+})

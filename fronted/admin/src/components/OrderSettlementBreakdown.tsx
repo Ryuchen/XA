@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react"
-import { coinUnit } from "@xa/shared"
+import { coinUnit, type CoinUnitsPerCoin } from "@xa/shared"
 import { errorMessage, request } from "@/api/request"
 import { Feedback, type Row } from "@/components/business"
 import {
@@ -17,10 +17,10 @@ const statusText: Record<string, string> = {
   POSTED: "已入账",
 }
 
-function Amount({ label, value }: { label: string; value: number | null }) {
+function Amount({ label, value, units }: { label: string; value: number | null; units: CoinUnitsPerCoin }) {
   return <div>
     <p className="text-xs text-muted-foreground">{label}</p>
-    <p className="mt-1 tabular-nums">{settlementMoney(value)} {value === null ? "" : coinUnit()}</p>
+    <p className="mt-1 tabular-nums">{settlementMoney(value, units)} {value === null ? "" : coinUnit()}</p>
   </div>
 }
 
@@ -34,6 +34,7 @@ function Unknowns({ items }: { items: SettlementBreakdownView["unknownItems"] })
 }
 
 function ProviderBreakdown({ provider }: { provider: SettlementBreakdownView }) {
+  const units = provider.coinUnitsPerCoin
   return <article className="space-y-3 rounded-lg border p-4" aria-label={`陪玩 ${provider.scope || "未知"} 的逐段收益`}>
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div>
@@ -43,12 +44,12 @@ function ProviderBreakdown({ provider }: { provider: SettlementBreakdownView }) 
       {provider.generatedAt && <p className="text-xs text-muted-foreground">读取时间 {provider.generatedAt}</p>}
     </div>
     {provider.state === "empty" ? <p role="status" className="text-sm text-muted-foreground">没有可展示的逐段收益记录；仅保留服务端合计。</p> : <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      <Amount label="主单净收益" value={provider.totals.mainNet} />
-      <Amount label="加购净收益" value={provider.totals.addonNet} />
-      <Amount label="待入账" value={provider.totals.pending} />
-      <Amount label="已入账（含冻结）" value={provider.totals.posted} />
-      <Amount label="其中冻结" value={provider.totals.frozen} />
-      <Amount label="收益总额" value={provider.totals.total} />
+      <Amount label="主单净收益" value={provider.totals.mainNet} units={units} />
+      <Amount label="加购净收益" value={provider.totals.addonNet} units={units} />
+      <Amount label="待入账" value={provider.totals.pending} units={units} />
+      <Amount label="已入账（含冻结）" value={provider.totals.posted} units={units} />
+      <Amount label="其中冻结" value={provider.totals.frozen} units={units} />
+      <Amount label="收益总额" value={provider.totals.total} units={units} />
     </div>}
     {provider.lines.map(line => <div key={line.key} className="space-y-2 rounded-md border p-3 text-sm">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -56,10 +57,10 @@ function ProviderBreakdown({ provider }: { provider: SettlementBreakdownView }) 
         <p className="text-xs text-muted-foreground">{line.status ? statusText[line.status] : "状态待核对"}</p>
       </div>
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-        <Amount label="净收益" value={line.net} />
-        <Amount label="待入账" value={line.pending} />
-        <Amount label="冻结" value={line.frozen} />
-        <Amount label="已入账" value={line.posted} />
+        <Amount label="净收益" value={line.net} units={units} />
+        <Amount label="待入账" value={line.pending} units={units} />
+        <Amount label="冻结" value={line.frozen} units={units} />
+        <Amount label="已入账" value={line.posted} units={units} />
       </div>
       {line.transactions.length > 0 && <ul className="space-y-1 text-xs text-muted-foreground">
         {line.transactions.map(tx => <li key={tx.key}>流水 {tx.transactionNo || tx.key} · {tx.txType || "类型待核对"} · {settlementMoney(tx.amountRaw, tx.coinUnitsPerCoin ?? undefined)} {tx.amountRaw === null ? "" : coinUnit()}</li>)}

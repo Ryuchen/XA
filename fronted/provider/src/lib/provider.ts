@@ -7,6 +7,7 @@ import {
   fundRequest as sharedFund,
   formatMoney,
   formatDateTime,
+  type CoinUnitsPerCoin,
 } from "@xa/shared"
 export { requestId } from "@xa/shared"
 
@@ -23,8 +24,8 @@ export const anonymous = <T>(path: string, data?: unknown) =>
   })
 export const fund = <T>(path: string, data: Record<string, unknown>) =>
   sharedFund<T>("provider", path, data)
-export const money = (value: number | null | undefined) =>
-  value == null ? "—" : formatMoney(value)
+export const money = (value: number | null | undefined, units?: CoinUnitsPerCoin) =>
+  value == null ? "—" : formatMoney(value, units)
 export const date = (value: string | null | undefined) =>
   value ? formatDateTime(value) : "—"
 export const message = (cause: unknown) =>

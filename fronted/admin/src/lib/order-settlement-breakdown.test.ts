@@ -88,6 +88,14 @@ const payload = (): any => ({
   unknown_items: [],
 })
 
+test("逐段收益按百分位显示整数，未识别单位时暂停展示", () => {
+  const precise = { ...payload(), coin_units_per_coin: 100 }
+  const view = normalizeSettlementBreakdown(precise, 3)
+  assert.equal(view.coinUnitsPerCoin, 100)
+  assert.equal(settlementMoney(view.totals.mainNet, view.coinUnitsPerCoin), "12")
+  assert.equal(normalizeSettlementBreakdown({ ...precise, coin_units_per_coin: 1000 }, 3).state, "unsupported")
+})
+
 test("按陪玩本人实际契约读取主单、逐笔加购、待入账、冻结、已入账和流水", () => {
   const view = normalizeSettlementBreakdown(payload(), 3)
   assert.equal(view.state, "ready")
