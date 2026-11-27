@@ -8,7 +8,7 @@ from stores.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 
 from .models import IncomeHold, SettlementClockEvidence, Transaction, Wallet, get_platform_wallet
-from .money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope, receipt, record,
                                 require_clock, sample, validate_receipt)
 
@@ -149,7 +149,8 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
     return hold
 
 
-def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None, apply_without_hold=False, now=None):
+def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None, apply_without_hold=False,
+                         now=None, allow_precise_earnings_deposit=False):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('收益冻结须与收益入账处于同一事务')
     if income_tx is None:
@@ -206,34 +207,50 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
     deposit = 0
     initial_debit = initial_credit = None
     if profile and profile.deposit_mode == 'EARNINGS' and not (has_deficit and (priority_wait or hold_hours > 0)):
-        remaining = max(profile.effective_deposit_required - profile.deposit_paid, 0)
-        if remaining and percent and units != LEGACY_COIN_UNITS:
+        target = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS, units)
+        paid_before = convert_coin_units(profile.deposit_paid_hundredths, COIN_HUNDREDTHS, units)
+        remaining = max(target - paid_before, 0)
+        if remaining and percent and units == COIN_HUNDREDTHS and (
+                not allow_precise_earnings_deposit or hold_hours or priority_wait or has_deficit or deficit_repayment):
             raise ValueError('收益抵扣押金的记账单位待核对')
         deposit = min((income_tx.amount - deficit_repayment) * percent // 100, remaining)
     if deposit:
         platform = get_platform_wallet(for_update=True)
         if platform.coin_units_per_coin != units:
             raise ValueError('陪玩押金和门店钱包记账单位待核对')
+        if wallet.balance < deposit or platform.balance + deposit > coin_amount_limit(units):
+            raise ValueError('收益抵扣押金的余额待核对')
+        if units == COIN_HUNDREDTHS:
+            from .precise_earnings_deposit import verify_earnings_deposit_balance
+            verify_earnings_deposit_balance(profile, wallet, platform)
         from .deposit_cycle import deposit_cycle
-        deposit_cycle(profile, increase=True)
+        cycle = deposit_cycle(profile, increase=True)
         before = wallet.balance
         wallet.balance -= deposit
-        profile.deposit_paid += deposit
-        profile.save(update_fields=['deposit_paid', 'deposit_business_cycle'])
+        paid_after = paid_before + deposit
+        profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(
+            convert_coin_units(paid_after, units, COIN_HUNDREDTHS), COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+        profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths', 'deposit_business_cycle'])
+        required_yuan, required_fen = divmod(convert_coin_units(target, units, LEGACY_COIN_UNITS), 100)
         initial_debit = Transaction.objects.create(wallet=wallet, order=income_tx.order, amount=-deposit,
-                                   deposit_owner_id=profile.account_id, deposit_business_cycle=profile.deposit_business_cycle,
+                                   coin_units_per_coin=units, deposit_owner_id=profile.account_id, deposit_business_cycle=cycle,
                                    tx_type=Transaction.TxType.DEPOSIT,
                                    balance_before=before, balance_after=wallet.balance,
-                                   remark=f'订单净收益抵扣押金（{percent}%，应缴{profile.effective_deposit_required / 100:g}元）')
+                                   remark=f'订单净收益抵扣押金（{percent}%，应缴{required_yuan}.{required_fen:02d}元）')
         before_platform = platform.balance
         platform.balance += deposit
         platform.save(update_fields=['balance'])
         initial_credit = Transaction.objects.create(wallet=platform, order=income_tx.order, amount=deposit,
-                                   deposit_pair=initial_debit,
-                                   deposit_owner_id=profile.account_id, deposit_business_cycle=profile.deposit_business_cycle,
+                                   coin_units_per_coin=units, deposit_pair=initial_debit,
+                                   deposit_owner_id=profile.account_id, deposit_business_cycle=cycle,
                                    tx_type=Transaction.TxType.DEPOSIT_INCOME,
                                    balance_before=before_platform, balance_after=platform.balance,
                                    remark='订单净收益抵扣押金')
+        if units == COIN_HUNDREDTHS:
+            from .models import PreciseEarningsDeposit
+            PreciseEarningsDeposit.objects.create(income_transaction=income_tx, provider_transaction=initial_debit,
+                store_transaction=initial_credit, profile=profile, account_business_cycle=cycle,
+                income_percent=percent, deposit_required=target, paid_before=paid_before, paid_after=paid_after)
     held = income_tx.amount - deficit_repayment - deposit
     if hold_hours <= 0 and not priority_wait:
         if deposit:
@@ -618,6 +635,8 @@ def release_due_income(*, now=None, limit=500):
                         balance_before=before, balance_after=wallet.balance,
                         remark=f'订单净收益抵扣押金（{percent}%，延后处理）')
                     platform = get_platform_wallet(for_update=True)
+                    if platform.coin_units_per_coin != LEGACY_COIN_UNITS or profile.deposit_paid_tail_hundredths:
+                        raise ValueError('延后抵扣押金的记账单位待核对')
                     before_platform = platform.balance
                     platform.balance += ordinary
                     platform.save(update_fields=['balance'])

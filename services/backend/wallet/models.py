@@ -1297,5 +1297,6 @@ class DisposeRecord(models.Model):
 from .cash_deposit_models import CashDepositTopup  # noqa: E402,F401
 from .deposit_payment_models import DepositPaymentSnapshot  # noqa: E402,F401
 from .deposit_application_models import DepositRefundApplication  # noqa: E402,F401
+from .precise_deposit_models import PreciseEarningsDeposit  # noqa: E402,F401
 from .refund_deposit_models import RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment  # noqa: E402,F401
 from .refund_deposit_models import RefundDepositRecoveryPermit  # noqa: E402,F401

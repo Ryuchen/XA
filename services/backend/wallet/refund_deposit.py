@@ -10,6 +10,7 @@ from django.db.models import Q, Sum
 from stores.db import transaction
 
 from .settlement_clocks import require_clock
+from .money import LEGACY_COIN_UNITS
 
 from .models import (RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment,
                      Transaction, get_platform_wallet)
@@ -33,7 +34,7 @@ def _atomic():
 
 def _valid(tx, *, kind, amount, wallet_id, order_id):
     return bool(tx and tx.wallet_id == wallet_id and tx.order_id == order_id and tx.tx_type == kind
-        and tx.status == Transaction.Status.SUCCESS and tx.amount == amount
+        and tx.status == Transaction.Status.SUCCESS and tx.amount == amount and tx.coin_units_per_coin == LEGACY_COIN_UNITS
         and tx.balance_after == tx.balance_before + tx.amount)
 
 
@@ -258,7 +259,8 @@ def _verify_deposit_sources(profile, wallet, rows, platform):
                 and tx.remark.startswith('退还押金：') and counterpart.remark.startswith('退还押金：'))
         else:
             valid = False
-        if (not valid or tx.wallet_id != wallet.pk or tx.balance_after != tx.balance_before + tx.amount
+        if (not valid or tx.wallet_id != wallet.pk or tx.coin_units_per_coin != LEGACY_COIN_UNITS
+                or tx.balance_after != tx.balance_before + tx.amount
                 or ((tx.amount < 0 or not tx.order_id) and (tx.deposit_owner_id != profile.account_id
                     or tx.deposit_business_cycle != profile.deposit_business_cycle
                     or not counterpart or counterpart.deposit_owner_id != profile.account_id
@@ -391,6 +393,9 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         raise ValueError('陪玩押金钱包归属不一致') from exc
     wallets = [wallet] if wallet else []
     platform = get_platform_wallet(for_update=True)
+    if (platform.coin_units_per_coin != LEGACY_COIN_UNITS or profile.deposit_paid_tail_hundredths
+            or (wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS)):
+        raise ValueError('退款直接扣押金的记账单位待核对')
     topups = list(CashDepositTopup.objects.select_for_update().filter(profile=profile).order_by('pk'))
     for topup in topups:
         source = Transaction.objects.select_for_update().get(pk=topup.platform_transaction_id)
@@ -464,6 +469,9 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
     _atomic()
     if not enabled():
         return 0
+    if (wallet.coin_units_per_coin != LEGACY_COIN_UNITS or source.coin_units_per_coin != LEGACY_COIN_UNITS
+            or (profile and profile.deposit_paid_tail_hundredths)):
+        raise ValueError('释放收益补押金的记账单位待核对')
     if (not profile or not profile.account_id or wallet.pk != source.wallet_id
             or wallet.account_id != profile.account_id or wallet.user_id != profile.user_id
             or source.status != Transaction.Status.SUCCESS or source.amount <= 0
@@ -505,6 +513,8 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         account_id=profile.account_id, available_amount=source.amount)
     remaining = source.amount
     platform = get_platform_wallet(for_update=True) if deficits else None
+    if platform and platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ValueError('门店补押金的记账单位待核对')
     for deficit in deficits:
         if not remaining:
             break

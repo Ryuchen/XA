@@ -9,6 +9,7 @@ from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import DepositRefundApplication
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 
 
 def _data(row):
@@ -16,7 +17,25 @@ def _data(row):
             'cleared_at': row.cleared_at, 'eligible_at': row.eligible_at, 'created_at': row.created_at,
             'submitted_cleared_at': row.cleared_at, 'submitted_eligible_at': row.eligible_at,
             'processed_at': row.processed_at, 'resolution': row.resolution,
-            'refund_transaction_id': row.refund_transaction_id, 'notification_state': row.notification_state}
+            'refund_transaction_id': row.refund_transaction_id, 'notification_state': row.notification_state,
+            **({'coin_units_per_coin': row.coin_units_per_coin} if row.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
+
+
+def _processed(row, *, msg):
+    refund = row.refund_transaction
+    if refund and (row.coin_units_per_coin == COIN_HUNDREDTHS or refund.coin_units_per_coin == COIN_HUNDREDTHS):
+        from wallet.models import Transaction
+        from wallet.precise_earnings_deposit import verify_deposit_refund_pair
+
+        counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
+        try:
+            amount = verify_deposit_refund_pair(refund, counterpart, account_id=row.account_id, cycle=row.business_cycle)
+            if (amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)
+                    or refund.operator_account_id != row.operator_id):
+                raise ValueError('原退押金申请与实际退还流水不一致')
+        except ValueError as exc:
+            return Response({'code': 409, 'msg': str(exc)})
+    return Response({'code': 0, 'msg': msg, 'data': _data(row)})
 
 
 def _current_eligibility(row):
@@ -36,7 +55,7 @@ def _current_eligibility(row):
     except ValueError:
         return {'checked_at': checked_at, 'can_refund': False, 'wait_status': 'REVIEW',
                 'reasons': ['当前业务结清证据待核对'], 'cleared_at': None, 'eligible_at': None}
-    enough = row.amount <= profile.deposit_paid
+    enough = convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS) <= profile.deposit_paid_hundredths
     if not enough:
         current = {**current, 'can_refund': False,
                    'reasons': [*current.get('reasons', []), '申请金额超过当前已缴押金']}
@@ -104,11 +123,15 @@ class ProviderDepositApplicationView(APIView):
         if request.account.account_type != 'PROVIDER':
             return Response({'code': 403, 'msg': '仅陪玩可申请退押金'})
         body = request.data
-        if not isinstance(body, dict) or set(body) - {'request_id', 'amount', 'note'}:
+        if not isinstance(body, dict) or set(body) - {'request_id', 'amount', 'note', 'coin_units_per_coin'}:
             return Response({'code': 400, 'msg': '申请内容无效'})
         key, amount, note = body.get('request_id'), body.get('amount'), body.get('note', '')
+        try:
+            units = submitted_coin_units(body.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)})
         if (not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 64
-                or type(amount) is not int or amount <= 0 or amount > 2147483647
+                or type(amount) is not int or amount <= 0 or amount > coin_amount_limit(units)
                 or not isinstance(note, str) or len(note.strip()) > 255):
             return Response({'code': 400, 'msg': '请填写有效的申请编号和押金金额'})
         from club_accounts.provider_lifecycle import ProviderLifecycleError
@@ -121,20 +144,22 @@ class ProviderDepositApplicationView(APIView):
                 existing = DepositRefundApplication.objects.select_for_update().filter(account=request.account, request_id=key).first()
                 if existing:
                     if (existing.business_cycle != request.account.business_cycle or existing.amount != amount
-                            or existing.note != note.strip()):
+                            or existing.coin_units_per_coin != units or existing.note != note.strip()):
                         return Response({'code': 409, 'msg': '申请编号已用于其他请求'})
                     return Response({'code': 0, 'data': _data(existing)})
                 if DepositRefundApplication.objects.select_for_update().filter(profile=profile, status='PENDING').exists():
                     return Response({'code': 409, 'msg': '已有待处理退押金申请'})
                 wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True, create=False)
+                if units != (wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS):
+                    return Response({'code': 409, 'msg': '钱包记账单位已变化，请刷新后重新申请'})
                 result = deposit_refund_eligibility(profile, wallet)
                 allowed = result['can_refund'] or (result['wait_status'] == 'WAITING'
                     and result['reasons'] == ['业务结清后须等待 7 天'])
-                if not allowed or amount > profile.deposit_paid:
+                if not allowed or convert_coin_units(amount, units, COIN_HUNDREDTHS) > profile.deposit_paid_hundredths:
                     return Response({'code': 409, 'msg': '；'.join(result['reasons']) or '申请金额超过已缴押金', 'data': result})
                 row = DepositRefundApplication.objects.create(account=request.account, profile=profile,
                     business_cycle=request.account.business_cycle, request_id=key, amount=amount, note=note.strip(),
-                    cleared_at=result['cleared_at'], eligible_at=result['eligible_at'])
+                    coin_units_per_coin=units, cleared_at=result['cleared_at'], eligible_at=result['eligible_at'])
                 from site_messages.deposit_application_notice import record_all
                 record_all(row)
                 return Response({'code': 0, 'msg': '申请已提交，尚未退还押金', 'data': _data(row)})
@@ -201,14 +226,15 @@ class StaffDepositApplicationProcessView(APIView):
         if not row:
             return Response({'code': 404, 'msg': '申请不存在'})
         if row.status == 'REFUNDED' and row.refund_transaction_id:
-            return Response({'code': 0, 'msg': '申请已办理', 'data': _data(row)})
+            return _processed(row, msg='申请已办理')
         if row.status != 'PENDING':
             return Response({'code': 409, 'msg': '申请已结束', 'data': _data(row)})
         from console.deposit_refund import refund_deposit
-        code, msg, details = refund_deposit(request, row.profile_id, row.amount, reason.strip(), key, application_id=row.pk)
+        code, msg, details = refund_deposit(request, row.profile_id, row.amount, reason.strip(), key,
+                                          application_id=row.pk, coin_units_per_coin=row.coin_units_per_coin)
         row.refresh_from_db()
         if code and row.status == 'REFUNDED' and row.refund_transaction_id:
-            return Response({'code': 0, 'msg': '申请已办理', 'data': _data(row)})
+            return _processed(row, msg='申请已办理')
         return Response({'code': code, 'msg': msg, 'data': _data(row) if not code else details})
 
 

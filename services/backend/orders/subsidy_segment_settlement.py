@@ -5,6 +5,7 @@ from django.conf import settings
 from django.db.models import F
 from stores.db import transaction
 
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.settlement_clocks import (clock_scope, record as record_clock,
                                       require_clock, verify as verify_clock)
 
@@ -245,6 +246,8 @@ def _settle_locked_clocked(order, *, clock):
             raise SettlementError('安全箱存在未归属的历史收益或补贴支出')
         records = {}
     platform = get_platform_wallet(for_update=True)
+    if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise SettlementError('安全箱补贴的门店钱包单位待核对')
     outstanding = sum(share.amount for share in shares if not share.paid_at)
     if subsidy_funds(platform)['available'] < outstanding:
         return []
@@ -292,6 +295,8 @@ def _settle_locked_clocked(order, *, clock):
         income = expense = debit = credit = None
         if person.income:
             wallet = get_wallet(user_id=share.assignment.provider_id, account_id=person.account_id, for_update=True)
+            if wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+                raise SettlementError('安全箱补贴的陪玩钱包单位待核对')
             before = platform.balance; platform.balance -= person.income; platform.save(update_fields=['balance'])
             expense = Transaction.objects.create(wallet=platform, order=order, tx_type='SUBSIDY_EXPENSE',
                 amount=-person.income, balance_before=before, balance_after=platform.balance, remark=f'安全箱逐段补贴：{order.order_no}')

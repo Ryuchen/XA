@@ -1192,12 +1192,9 @@ class DepositView(APIView):
 
     def _overview(self, profile, wallet):
         from .club_rules import deposit_income_percent, service_clock_overview
-        deposit_required = profile.effective_deposit_required
-        deposit_paid = profile.deposit_paid
+        from .deposit_amounts import deposit_amounts
         return {
-            'deposit_required': deposit_required,
-            'deposit_paid': deposit_paid,
-            'deposit_remaining': max(deposit_required - deposit_paid, 0),
+            **deposit_amounts(profile, wallet.coin_units_per_coin),
             'balance': wallet.balance,
             'deposit_mode': profile.deposit_mode,
             'deposit_percent': deposit_income_percent(),
@@ -1284,6 +1281,9 @@ class DepositView(APIView):
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
 
             wallet, _ = _get_wallet(request, for_update=True)
+            platform_wallet = get_platform_wallet(for_update=True)
+            if wallet.coin_units_per_coin != LEGACY_COIN_UNITS or platform_wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+                return Response({'code': 409, 'msg': '现金押金钱包缴纳的记账单位待核对'}, status=409)
             if wallet.balance < amount:
                 return Response({'code': 400, 'msg': f'钱包{current_currency_name()}不足'})
 
@@ -1337,7 +1337,6 @@ class DepositView(APIView):
             #
             # 不传 ``order``：押金不属于任何订单，与 WITHDRAW_TAX 同理
             # （``Transaction.order`` 本就 nullable）。
-            platform_wallet = get_platform_wallet(for_update=True)
             platform_before = platform_wallet.balance
             platform_wallet.balance += amount
             platform_wallet.save(update_fields=['balance'])

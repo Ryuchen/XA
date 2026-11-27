@@ -24,12 +24,15 @@
 
 from stores.db import transaction
 from stores.context import current_currency_name
-from django.db.models import Q, Sum
+from django.db.models import Q
 
 from common.logging_utils import log_money_event, new_trace_id
 from orders.services import count_active_orders, ensure_provider_dispatch_locks, lock_provider_dispatch
 from users.models import EscortProfile
+from wallet.deposit_amounts import deposit_amounts, deposit_pool_balance
 from wallet.models import Transaction, get_platform_wallet
+from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
+                          coin_amount_limit, convert_coin_units, submitted_coin_units)
 from wallet.services import WalletAddressingError, claim_fund_write, get_wallet, peek_fund_write
 
 # 备注字段长度上限，与 ``Transaction.remark`` 保持一致。
@@ -38,12 +41,8 @@ REMARK_MAX_LENGTH = 255
 
 def _overview(profile, wallet):
     """退还后的押金概览。"""
-    deposit_required = profile.effective_deposit_required
-    deposit_paid = profile.deposit_paid
     return {
-        'deposit_required': deposit_required,
-        'deposit_paid': deposit_paid,
-        'deposit_remaining': max(deposit_required - deposit_paid, 0),
+        **deposit_amounts(profile, wallet.coin_units_per_coin),
         'balance': wallet.balance,
         'active_order_count': count_active_orders(
             profile.account, provider_id=profile.user_id,
@@ -122,7 +121,7 @@ def deposit_refund_eligibility(profile, wallet):
     reasons = []
     if account_id is None:
         reasons.append('陪玩业务账号归属待核对')
-    if not profile.deposit_paid:
+    if not profile.deposit_paid_hundredths:
         reasons.append('没有已缴押金')
     if active:
         reasons.append(f'仍有 {active} 笔进行中的订单')
@@ -147,7 +146,7 @@ def deposit_refund_eligibility(profile, wallet):
     if (active or active_reservations or aftersales or pending_orders or pending_reports
             or addon_evidence['pending'] or holds or refund_gap or recovery_order):
         wait = {'status': 'BLOCKED', 'cleared_at': None, 'eligible_at': None}
-    elif not profile.deposit_paid:
+    elif not profile.deposit_paid_hundredths:
         wait = {'status': 'NOT_APPLICABLE', 'cleared_at': None, 'eligible_at': None}
     else:
         wait = refund_wait_state(profile, wallet, addon_evidence=addon_evidence, reservation_evidence=reservation_evidence)
@@ -176,25 +175,13 @@ def preview_deposit_refund(profile):
             or (by_account and by_account.user_id not in (None, profile.user_id))
             or (by_user and by_user.account_id not in (None, profile.account_id))):
         return {'can_refund': False, 'reasons': ['钱包归属存在冲突，请先核对']}
-    return deposit_refund_eligibility(profile, by_account or by_user)
+    wallet = by_account or by_user
+    units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+    return {**deposit_refund_eligibility(profile, wallet), **deposit_amounts(profile, units)}
 
 
-def _platform_deposit_pool(platform_wallet):
-    """平台钱包里**属于押金**的那部分余额。
-
-    平台钱包同时归集抽成（``SHOP_INCOME``）、提现税（``WITHDRAW_TAX``）等
-    多种收入，总余额够不代表押金池够。只按 ``DEPOSIT_INCOME`` 聚合，
-    避免押金退还悄悄花掉平台的抽成收入。
-    """
-    total = Transaction.objects.filter(
-        wallet=platform_wallet,
-        tx_type=Transaction.TxType.DEPOSIT_INCOME,
-        status=Transaction.Status.SUCCESS,
-    ).aggregate(total=Sum('amount'))['total']
-    return total or 0
-
-
-def refund_deposit(request, profile_id, amount, reason, client_request_id, *, application_id=None):
+def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
+                   application_id=None, coin_units_per_coin=LEGACY_COIN_UNITS):
     """把陪玩已缴押金退回其钱包。
 
     Args:
@@ -210,10 +197,15 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         ``code`` 表达（400/403/404/409），由视图层包成 HTTP 200 信封。
     """
     try:
+        requested_units = submitted_coin_units(coin_units_per_coin)
+        if requested_units == COIN_HUNDREDTHS and type(amount) is not int and not (
+                isinstance(amount, str) and amount.isascii() and amount.isdigit()):
+            raise ValueError('百分位押金金额须按整数提交')
         amount = int(amount)
+        requested_hundredths = convert_coin_units(amount, requested_units, COIN_HUNDREDTHS)
     except (TypeError, ValueError):
         return 400, '金额非法', None
-    if amount <= 0:
+    if not 0 < amount <= coin_amount_limit(requested_units):
         return 400, '金额非法', None
 
     reason = (reason or '').strip()
@@ -289,7 +281,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         application = pending_applications.filter(pk=application_id).first() if application_id else None
         if application_id and (not application or application.account_id != profile.account_id
                 or not current_account or application.business_cycle != current_account.business_cycle
-                or not current_account.license_membership_active or application.amount != amount):
+                or not current_account.license_membership_active or application.amount != amount
+                or application.coin_units_per_coin != requested_units):
             return 409, '申请已处理或账号周期、金额已变化，请核对申请状态', None
         if not application_id and pending_applications.exists():
             return 409, '该陪玩有待处理退押金申请，请从申请办理', None
@@ -300,40 +293,59 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         except ValueError as exc:
             return 409, str(exc), None
 
-        deposit_paid = profile.deposit_paid
-        if deposit_paid == 0:
-            return 400, '该陪玩无已缴押金', None
-        if amount > deposit_paid:
-            return 400, f'退还金额超过已缴押金 {deposit_paid / 10:g} {current_currency_name()}', None
-
         try:
             escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True, create=False)
         except WalletAddressingError:
             return 409, '钱包归属存在冲突，请先核对', None
+        units = escort_wallet.coin_units_per_coin if escort_wallet else LEGACY_COIN_UNITS
+        if requested_units > units or (not application_id and requested_units != units):
+            return 409, '钱包记账单位已变化，请刷新后重新确认', None
+        deposit_paid = profile.deposit_paid_hundredths
+        if deposit_paid == 0:
+            return 400, '该陪玩无已缴押金', None
+        if requested_hundredths > deposit_paid:
+            return 400, f'退还金额超过已缴押金 {deposit_paid // COIN_HUNDREDTHS} {current_currency_name()}', None
         eligibility = deposit_refund_eligibility(profile, escort_wallet)
         if not eligibility['can_refund']:
             return 409, '；'.join(eligibility['reasons']) + '，暂不能退还押金', eligibility
         if escort_wallet is None:
             escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True)
-        from wallet.refund_deposit import MAX_LEDGER_AMOUNT
-        if escort_wallet.balance + amount > MAX_LEDGER_AMOUNT:
+        wallet_amount = convert_coin_units(amount, requested_units, units)
+        if escort_wallet.balance + wallet_amount > coin_amount_limit(units):
             return 409, '退还后钱包余额超过系统范围，请先核对', None
         platform_wallet = get_platform_wallet(for_update=True)
+        if platform_wallet.coin_units_per_coin != units:
+            return 409, '陪玩和门店钱包单位待核对', None
+        if units == COIN_HUNDREDTHS:
+            from wallet.precise_earnings_deposit import verify_earnings_deposit_balance
+            if profile.deposit_mode != 'EARNINGS':
+                return 409, '现金押金的百分位退还凭证待核对', None
+            try:
+                verify_earnings_deposit_balance(profile, escort_wallet, platform_wallet)
+            except ValueError as exc:
+                return 409, str(exc), None
 
         # 护栏①：平台钱包总余额兜底。余额不足还硬退会击穿
         # ``wallet_balance_nonnegative`` 约束，直接 500。
-        if platform_wallet.balance < amount:
+        if platform_wallet.balance < wallet_amount:
             return 400, '平台钱包余额不足，无法退还', None
         # 护栏②：押金池专款专用，不得挪用抽成/税费收入。
-        if _platform_deposit_pool(platform_wallet) < amount:
+        try:
+            reserved = deposit_pool_balance(platform_wallet)
+        except ValueError:
+            return 409, '门店押金池流水单位待核对', None
+        if units == COIN_HUNDREDTHS and platform_wallet.balance < reserved:
+            return 409, '门店钱包余额不足以覆盖原押金池', None
+        if reserved < wallet_amount:
             return 400, '平台押金账户余额不足', None
 
         # 全部校验通过后、动钱之前才占幂等键：校验失败的分支会正常 return，
         # 事务照常提交 —— 提前占键会让运营改正参数后无法用同一个键重试。
+        scope = 'deposit_refund.precise' if units == COIN_HUNDREDTHS and not application_id else 'deposit_refund'
         allowed, claim_reason = claim_fund_write(
             account=request.account,
             request_id=client_request_id,
-            scope='deposit_refund',
+            scope=scope,
             fingerprint=f'{profile_id}:{amount}',
         )
         if not allowed:
@@ -352,11 +364,12 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         # ④ 平台钱包扣钱 + 平台侧 DEPOSIT_INCOME 负数流水
         # 任何一件失败都必须整体回滚，不存在「押金减了钱没到账」的中间态。
         escort_before = escort_wallet.balance
-        escort_wallet.balance += amount
+        escort_wallet.balance += wallet_amount
         escort_wallet.save(update_fields=['balance'])
 
-        profile.deposit_paid -= amount
-        profile.save(update_fields=['deposit_paid'])
+        profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(
+            deposit_paid - requested_hundredths, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+        profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
 
         operator = getattr(request, 'legacy_user', None)
         operator_account = getattr(request, 'account', None)
@@ -365,7 +378,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
             wallet=escort_wallet,
             deposit_owner_id=profile.account_id,
             deposit_business_cycle=profile.deposit_business_cycle,
-            amount=amount,
+            amount=wallet_amount,
+            coin_units_per_coin=units,
             tx_type=Transaction.TxType.DEPOSIT,
             balance_before=escort_before,
             balance_after=escort_wallet.balance,
@@ -376,14 +390,15 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         )
 
         platform_before = platform_wallet.balance
-        platform_wallet.balance -= amount
+        platform_wallet.balance -= wallet_amount
         platform_wallet.save(update_fields=['balance'])
         Transaction.objects.create(
             wallet=platform_wallet,
             deposit_owner_id=profile.account_id,
             deposit_business_cycle=profile.deposit_business_cycle,
             deposit_pair=deposit_return,
-            amount=-amount,
+            amount=-wallet_amount,
+            coin_units_per_coin=units,
             tx_type=Transaction.TxType.DEPOSIT_INCOME,
             balance_before=platform_before,
             balance_after=platform_wallet.balance,
@@ -412,7 +427,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
             account_id=profile.account_id,
             user_id=profile.user_id,
             tx_type=Transaction.TxType.DEPOSIT,
-            amount=amount,
+            amount=wallet_amount,
+            coin_units_per_coin=units,
             balance_before=escort_before,
             balance_after=escort_wallet.balance,
             trace_id=trace_id,
@@ -423,7 +439,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
             'deposit.platform_debit',
             account_id=profile.account_id,
             tx_type=Transaction.TxType.DEPOSIT_INCOME,
-            amount=-amount,
+            amount=-wallet_amount,
+            coin_units_per_coin=units,
             balance_before=platform_before,
             balance_after=platform_wallet.balance,
             trace_id=trace_id,
@@ -432,6 +449,11 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *, ap
         )
 
         data = _overview(profile, escort_wallet)
+        if units == COIN_HUNDREDTHS:
+            data.update(profile_id=profile.pk, refunded_amount=wallet_amount, refund_transaction_id=deposit_return.pk)
+            if not application_id:
+                from wallet.receipts import fund_success
+                fund_success(request, scope, data=data, msg='押金退还成功')
         from wallet.notifier import notify_wallet_update
         transaction.on_commit(lambda: notify_wallet_update(escort_wallet))
 

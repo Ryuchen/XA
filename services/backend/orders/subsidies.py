@@ -9,6 +9,7 @@ from .financial_lock import lock_order_money
 from .models import Order, OrderPlatformSubsidyShare
 from wallet.income import hold_provider_income
 from wallet.models import Transaction, get_platform_wallet
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.services import get_wallet
 from wallet.settlement_clocks import (
     ClockConflict, clock_scope, receipt as clock_receipt, record as record_clock,
@@ -301,11 +302,15 @@ def settle_platform_subsidy_share(share_id, *, finishing_order=None, transferrin
     from users.models import EscortProfile
     profile = EscortProfile.objects.select_for_update().filter(user_id=assignment.provider_id).first()
     platform = get_platform_wallet(for_update=True)
+    if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ClockConflict('安全箱补贴的门店钱包单位待核对')
     unpaid = OrderPlatformSubsidyShare.objects.filter(subsidy=share.subsidy, paid_at__isnull=True).aggregate(
         total=Sum('amount'))['total'] or 0
     if subsidy_funds(platform)['available'] < unpaid:
         return False
     provider = get_wallet(user_id=assignment.provider_id, account_id=assignment.provider_account_id, for_update=True)
+    if provider.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ClockConflict('安全箱补贴的陪玩钱包单位待核对')
     if plan is None:
         record_clock(order, 'MANIFEST', _direct_subject_id(share.subsidy.pk), 'PLAN', clock)
     platform_before = platform.balance

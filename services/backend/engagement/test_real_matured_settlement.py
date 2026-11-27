@@ -331,6 +331,196 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
 
+    def test_precise_earnings_deposit_posts_original_ratio_and_stops_at_the_exact_target(self):
+        from django.db import connection
+        from common.mysql_test_support import mysql_settlement_time
+        from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY
+        from wallet.deposit_amounts import deposit_pool_balance
+        from wallet.models import PreciseEarningsDeposit
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+        from wallet.test_deposit_refund import fund_platform_deposit_pool
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_TARGET_KEY, defaults={
+            'value': '{"cash_target": 40000, "earnings_target": 84, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_PERCENT_KEY, defaults={'value': '60'})
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'EARNINGS', 0
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        seller = get_wallet(account=profile.account, user=self.provider)
+        shop = fund_platform_deposit_pool(100)
+        Wallet.objects.filter(pk=seller.pk).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100, balance=1000)
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        self.ok(self.recharge())
+        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+            coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+        )
+
+        for index, held in enumerate((837, 3), start=1):
+            SystemConfig.objects.filter(key=DEPOSIT_PERCENT_KEY).update(value='60')
+            self.login(self.boss)
+            result = self.ok(self.client.post('/api/orders/create/', {
+                'service_id': self.service.pk, 'provider_id': profile.account_id, 'support_contact_id': self.card.pk,
+                'client_request_id': f'precise-earnings-deposit-{index}',
+            }, format='json'))
+            order = Order.objects.get(pk=result['id'])
+            self.assertEqual(order.service_deposit_percent, 60)
+            SystemConfig.objects.filter(key=DEPOSIT_PERCENT_KEY).update(value='10')
+            self.finish(order)
+            self._approve_precise_report(order, self.provider)
+            confirm_due_consumption()
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                [('PAY', -1500, 100), ('INCOME', 1395, 100), ('DEPOSIT', -held, 100),
+                 ('DEPOSIT_INCOME', held, 100), ('SHOP_INCOME', 105, 100)])
+            deposit = order.transactions.get(tx_type='DEPOSIT')
+            receipt = order.transactions.get(tx_type='DEPOSIT_INCOME')
+            self.assertEqual((receipt.deposit_pair_id, receipt.deposit_owner_id),
+                             (deposit.pk, profile.account_id))
+            original = PreciseEarningsDeposit.objects.get(income_transaction__order=order)
+            self.assertEqual((original.income_percent, original.deposit_required, original.paid_before, original.paid_after),
+                             (60, 840, 0 if index == 1 else 837, 837 if index == 1 else 840))
+            profile.refresh_from_db()
+            self.assertEqual((profile.deposit_paid, profile.deposit_paid_tail_hundredths),
+                             (83, 7) if index == 1 else (84, 0))
+            self.assertEqual(confirm_due_consumption(), 0)
+        profile.refresh_from_db()
+        seller.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((profile.deposit_paid, profile.deposit_paid_tail_hundredths), (84, 0))
+        self.assertEqual((seller.balance, shop.balance, deposit_pool_balance(shop)), (1950, 2050, 1840))
+
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'escort:view', 'escort:deposit_refund']
+        role.save(update_fields=['permissions'])
+        self.login(self.provider)
+        summary = self.ok(self.client.get('/api/wallet/deposit/'))
+        self.assertEqual((summary['deposit_paid'], summary['coin_units_per_coin']), (840, 100))
+        apply_path = '/api/wallet/deposit-applications/'
+        apply = {'amount': 840, 'coin_units_per_coin': 100, 'request_id': 'earnings-deposit-return'}
+        application = self.ok(self.client.post(apply_path, apply, format='json'))
+        self.assertEqual((application['status'], application['amount'], application['coin_units_per_coin']),
+                         ('PENDING', 840, 100))
+        self.assertEqual(self.ok(self.client.post(apply_path, apply, format='json'))['id'], application['id'])
+
+        self.login(self.admin)
+        return_path = f"/api/admin/deposit-applications/{application['id']}/process/"
+        decision = {'request_id': 'earnings-deposit-return-payment', 'reason': '核对订单和收益后退还押金'}
+        too_early = self.client.post(return_path, decision, format='json')
+        self.assertEqual((too_early.data['code'], too_early.data['data']['wait_status']), (409, 'WAITING'), too_early.data)
+        self.login(self.provider)
+        self.assertEqual(self.ok(self.client.post(f"{apply_path}{application['id']}/cancel/", {}))['status'], 'CANCELLED')
+        after_wait = timezone.now() + timedelta(days=8)
+        clock = mysql_settlement_time(after_wait) if connection.vendor == 'mysql' else patch(
+            'django.utils.timezone.now', return_value=after_wait)
+        with clock:
+            self.login(self.admin)
+            direct_path = f'/api/admin/escorts/{profile.pk}/deposit-refund/'
+            partial = {'amount': 839, 'coin_units_per_coin': 100, 'reason': '审核后先退还部分押金',
+                       'client_request_id': 'earnings-deposit-partial-return'}
+            posting = PreciseEarningsDeposit.objects.filter(profile=profile, paid_before=0)
+            posting.update(income_percent=59)
+            denied = self.client.post(direct_path, partial, format='json')
+            self.assertEqual(denied.data['code'], 409, denied.data)
+            posting.update(income_percent=60)
+            direct = self.ok(self.client.post(direct_path, partial, format='json'))
+            self.assertEqual(direct['deposit_paid'], 1)
+            again = self.client.post(direct_path, partial, format='json')
+            self.assertEqual((again.data['errorCode'], again.data['fundResult']['data']), ('FUND_ALREADY_PROCESSED', direct))
+            profile.refresh_from_db()
+            self.assertEqual((profile.deposit_paid, profile.deposit_paid_tail_hundredths), (0, 1))
+            exact = self.ok(self.client.get(f'/api/admin/escorts/{profile.pk}/'))
+            self.assertTrue(exact['has_paid_deposit'])
+
+            self.login(self.provider)
+            tail = self.ok(self.client.post(apply_path, {**apply, 'amount': 1, 'request_id': 'earnings-deposit-tail'},
+                                            format='json'))
+            self.login(self.admin)
+            return_path = f"/api/admin/deposit-applications/{tail['id']}/process/"
+            returned = self.ok(self.client.post(return_path, decision, format='json'))
+            self.assertEqual(self.ok(self.client.post(return_path, decision, format='json')), returned)
+            tail_return = Transaction.objects.filter(pk=returned['refund_transaction_id'])
+            tail_return.update(coin_units_per_coin=10)
+            self.assertEqual(self.client.post(return_path, decision, format='json').data['code'], 409)
+            tail_return.update(coin_units_per_coin=100)
+        self.assertEqual(returned['status'], 'REFUNDED')
+        refund = Transaction.objects.get(pk=returned['refund_transaction_id'])
+        counterpart = Transaction.objects.get(deposit_pair=refund)
+        self.assertEqual((refund.amount, refund.coin_units_per_coin, counterpart.amount, counterpart.coin_units_per_coin),
+                         (1, 100, -1, 100))
+        profile.refresh_from_db()
+        seller.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((profile.deposit_paid_hundredths, seller.balance, shop.balance, deposit_pool_balance(shop)),
+                         (0, 2790, 1210, 1000))
+
+    def test_legacy_earnings_deposit_application_keeps_its_amount_across_wallet_upgrade(self):
+        from django.db import connection
+        from common.mysql_test_support import mysql_settlement_time
+        from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY
+        from wallet.models import DepositRefundApplication, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_TARGET_KEY, defaults={
+            'value': '{"cash_target": 40000, "earnings_target": 84, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_PERCENT_KEY, defaults={'value': '60'})
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'EARNINGS', 0
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        self.ok(self.recharge())
+        self.login(self.boss)
+        result = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': profile.account_id, 'support_contact_id': self.card.pk,
+            'client_request_id': 'legacy-income-before-wallet-upgrade',
+        }, format='json'))
+        order = Order.objects.get(pk=result['id'])
+        self.finish(order)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        original = order.transactions.get(tx_type='DEPOSIT')
+        self.assertEqual((original.amount, original.coin_units_per_coin), (-84, 10))
+
+        self.login(self.provider)
+        path = '/api/wallet/deposit-applications/'
+        request = {'amount': 84, 'request_id': 'legacy-earnings-deposit-return'}
+        old = self.ok(self.client.post(path, request, format='json'))
+        seller = get_wallet(account=profile.account, user=self.provider)
+        shop = get_platform_wallet()
+        for wallet in (seller, shop):
+            Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=wallet.balance * 10)
+        self.assertEqual(self.ok(self.client.post(path, request, format='json')), old)
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'escort:view', 'escort:deposit_refund']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        after_wait = timezone.now() + timedelta(days=8)
+        clock = mysql_settlement_time(after_wait) if connection.vendor == 'mysql' else patch(
+            'django.utils.timezone.now', return_value=after_wait)
+        with clock:
+            returned = self.ok(self.client.post(f"/api/admin/deposit-applications/{old['id']}/process/", {
+                'request_id': 'legacy-deposit-refund-payout', 'reason': '按原申请退还已缴押金',
+            }, format='json'))
+        application = DepositRefundApplication.objects.get(pk=old['id'])
+        self.assertEqual((application.amount, application.coin_units_per_coin), (84, 10))
+        self.assertEqual((returned['amount'], application.refund_transaction.amount,
+                          application.refund_transaction.coin_units_per_coin), (84, 840, 100))
+        seller.refresh_from_db()
+        shop.refresh_from_db()
+        profile.refresh_from_db()
+        self.assertEqual((seller.balance, shop.balance, profile.deposit_paid_hundredths), (1400, 100, 0))
+
     def test_open_aftersale_pauses_due_settlement_until_staff_resolves_it(self):
         order = self.new_order()
         report = self.finish(order)

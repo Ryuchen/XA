@@ -845,13 +845,28 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
         if request.method == 'GET':
             from .deposit_refund import preview_deposit_refund
             return Response({'code': 0, 'data': preview_deposit_refund(profile)})
+        from wallet.money import COIN_HUNDREDTHS
+        if request.data.get('coin_units_per_coin') in (COIN_HUNDREDTHS, str(COIN_HUNDREDTHS)):
+            return self._precise_deposit_refund(request, profile)
+        return self._post_deposit_refund(request, profile)
 
+    @recover_fund_result('deposit_refund.precise')
+    def _precise_deposit_refund(self, request, profile):
+        response = self._post_deposit_refund(request, profile)
+        if response.data['code'] in (400, 403, 404, 409):
+            response.data['errorCode'] = 'DEPOSIT_REFUND_REFUSED'
+        return response
+
+    def _post_deposit_refund(self, request, profile):
+        from .deposit_refund import refund_deposit
+        from wallet.money import LEGACY_COIN_UNITS
         code, msg, data = refund_deposit(
             request,
             profile_id=profile.pk,
             amount=request.data.get('amount', 0),
             reason=request.data.get('reason', ''),
             client_request_id=request.data.get('client_request_id'),
+            coin_units_per_coin=request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS),
         )
         if code != 0:
             return Response({'code': code, 'msg': msg, 'data': data})

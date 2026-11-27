@@ -207,6 +207,10 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         # it is never a provider wallet recharge.
                         amount = data['deposit_paid']
                         platform = get_platform_wallet(for_update=True)
+                        from wallet.money import LEGACY_COIN_UNITS
+                        if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+                            transaction.set_rollback(True)
+                            return Response({'code': 409, 'msg': '现金入驻押金的门店记账单位待核对'}, status=409)
                         before = platform.balance
                         if before + amount > 2147483647:
                             transaction.set_rollback(True)

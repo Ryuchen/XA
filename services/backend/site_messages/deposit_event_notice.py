@@ -2,15 +2,16 @@
 from django.conf import settings
 from django.utils import timezone
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS
 
 
 def enabled():
     return bool(getattr(settings, 'DEPOSIT_EVENT_NOTICE_RECOVERY_ENABLED', False))
 
 
-def _amount(value):
+def _amount(value, units=LEGACY_COIN_UNITS):
     from stores.context import current_currency_name
-    return f'{value // 10} {current_currency_name()}'
+    return f'{value // units} {current_currency_name()}'
 
 
 def record_topup(topup):
@@ -31,7 +32,7 @@ def record_refund(refund):
     from .models import DepositEventNotice
     defaults = {'kind': 'REFUND', 'account_id': refund.deposit_owner_id,
                 'business_cycle': refund.deposit_business_cycle,
-                'preview': f'押金 {_amount(refund.amount)} 已退回你的钱包，请查看钱包流水。'}
+                'preview': f'押金 {_amount(refund.amount, refund.coin_units_per_coin)} 已退回你的钱包，请查看钱包流水。'}
     notice, created = DepositEventNotice.objects.get_or_create(refund=refund, defaults=defaults)
     if not created and any(getattr(notice, key) != value for key, value in defaults.items()):
         raise ValueError('押金退还通知来源不一致')
@@ -60,6 +61,7 @@ def deliver(notice_id):
                 and topup.account_business_cycle == cycle and topup.amount > 0
                 and topup.paid_after == topup.paid_before + topup.amount and tx
                 and tx.tx_type == 'DEPOSIT_INCOME' and tx.status == 'SUCCESS' and tx.amount == topup.amount
+                and tx.coin_units_per_coin == LEGACY_COIN_UNITS
                 and tx.operator_account_id == topup.operator_id and tx.balance_after == tx.balance_before + tx.amount
                 and tx.wallet.user and tx.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
                 and not tx.reversal_of_id and not tx.reversals.exists())
@@ -72,6 +74,7 @@ def deliver(notice_id):
                 and not tx.reversal_of_id and not tx.reversals.exists() and pair
                 and pair.deposit_owner_id == notice.account_id and pair.deposit_business_cycle == cycle
                 and pair.tx_type == 'DEPOSIT_INCOME' and pair.status == 'SUCCESS' and pair.amount == -tx.amount
+                and pair.coin_units_per_coin == tx.coin_units_per_coin
                 and pair.balance_after == pair.balance_before + pair.amount and pair.wallet.user
                 and pair.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
                 and not pair.reversal_of_id and not pair.reversals.exists())

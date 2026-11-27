@@ -9,6 +9,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
 from wallet.models import Transaction, get_platform_wallet
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.receipts import fund_success, recover_fund_result
 from wallet.services import claim_fund_write, get_wallet
 
@@ -117,6 +118,9 @@ class ProviderPassRefundView(APIView):
             if wallet.balance + selected.paid_amount > 2147483647:
                 return Response({'code': 409, 'msg': '退款金额超出钱包范围，请联系客服'})
             shop = get_platform_wallet(for_update=True)
+            if any(units != LEGACY_COIN_UNITS for units in (wallet.coin_units_per_coin, shop.coin_units_per_coin,
+                                                             original_tx.coin_units_per_coin)):
+                return Response({'code': 409, 'msg': '通行证退款的原付款或钱包单位待核对'}, status=409)
             # The shared shop wallet contains a dedicated deposit pool. A pass
             # refund must not consume that pool; the unfunded amount is owed.
             deposit_pool = Transaction.objects.filter(

@@ -211,6 +211,11 @@ def verify_plan(order, plan, assignments, *, clock=None):
             credits.add(tx.pk)
         elif tx:
             raise SettlementError('未入账或零额席位不应关联收益流水')
+    from wallet.precise_earnings_deposit import verify_order_deposits
+    try:
+        verify_order_deposits(order, income_ids=credits)
+    except ValueError as exc:
+        raise SettlementError(str(exc)) from exc
     if sum(share.provider_income for share in shares.values()) + plan.shop_income != paid:
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
     tx = plan.shop_transaction
@@ -236,6 +241,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
 
 def lock_recipients(plan, shares, profiles):
     from wallet.refund_deposit import enabled as deficit_repayment_enabled
+    from wallet.models import RefundDepositRecoveryPermit
     pending = sorted((share for share in shares.values() if not share.posted_at), key=lambda row: row.provider_account_id)
     if pending and deficit_repayment_enabled():
         raise SettlementError('百分位收益自动补押金待核对')
@@ -244,10 +250,15 @@ def lock_recipients(plan, shares, profiles):
         account = share.provider_account
         profile = profiles.get(share.provider_id)
         if (not account.is_active or not account.license_membership_active or account.business_cycle != share.provider_business_cycle
-                or not profile or profile.account_id != share.provider_account_id or profile.deposit_mode != 'CASH'
-                or profile.deposit_paid < profile.effective_deposit_required
+                or not profile or profile.account_id != share.provider_account_id
                 or RefundDepositDeficit.objects.filter(account_id=account.pk, remaining__gt=0).exists()):
             raise SettlementError('陪玩钱包、押金或业务周期待核对')
+        if profile.deposit_mode == 'EARNINGS':
+            if len(shares) != 1 or RefundDepositRecoveryPermit.objects.filter(
+                    profile=profile, closed_at__isnull=True).exists():
+                raise SettlementError('收益抵扣押金的原席位或补差待核对')
+        elif profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
+            raise SettlementError('陪玩押金待核对')
         wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
         if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
                 or wallet.balance + share.provider_income > limit):

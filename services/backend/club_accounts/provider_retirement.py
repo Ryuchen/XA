@@ -94,7 +94,7 @@ def clearance_facts(account, *, aftersale_windows=None):
             blockers.append('存在其他关联钱包，请先核对')
     if wallet and (wallet.balance or wallet.frozen_amount):
         blockers.append('钱包余额或冻结资金未结清')
-    if profile and profile.deposit_paid:
+    if profile and profile.deposit_paid_hundredths:
         blockers.append('已缴押金尚未退清')
     pending_withdrawals = WithdrawRequest.objects.filter(
         Q(account=account) | (Q(user_id=profile.user_id) if profile else Q(pk__in=[])),

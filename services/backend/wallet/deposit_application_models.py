@@ -1,4 +1,5 @@
 from django.db import models
+from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS
 
 
 class DepositRefundApplication(models.Model):
@@ -7,6 +8,7 @@ class DepositRefundApplication(models.Model):
     business_cycle = models.PositiveIntegerField()
     request_id = models.CharField(max_length=64)
     amount = models.PositiveBigIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     note = models.CharField(max_length=255, blank=True, default='')
     status = models.CharField(max_length=12, default='PENDING')
     eligible_at = models.DateTimeField(null=True, blank=True)
@@ -22,5 +24,7 @@ class DepositRefundApplication(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['account', 'request_id'], name='deposit_application_request_unique'),
                        models.CheckConstraint(condition=models.Q(amount__gt=0), name='deposit_application_amount_positive'),
+                       models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]),
+                                              name='deposit_application_coin_unit_valid'),
                        models.CheckConstraint(condition=models.Q(status__in=['PENDING', 'REFUNDED', 'REJECTED', 'CANCELLED']),
                                               name='deposit_application_status_valid')]

@@ -255,6 +255,10 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
     pass_tier_display = serializers.SerializerMethodField()
     game_category_names = serializers.SerializerMethodField()
     service_item_names = serializers.SerializerMethodField()
+    has_paid_deposit = serializers.SerializerMethodField()
+
+    def get_has_paid_deposit(self, obj):
+        return obj.deposit_paid_hundredths > 0
 
     class Meta:
         model = EscortProfile
@@ -269,7 +273,7 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
             'game_categories', 'game_category_names',
             'service_items', 'service_item_names',
             'status', 'status_display', 'is_verified', 'escort_no',
-            'deposit_required', 'deposit_paid', 'deposit_mode', 'effective_deposit_required', 'total_reward', 'total_penalty',
+            'deposit_required', 'deposit_paid', 'has_paid_deposit', 'deposit_mode', 'effective_deposit_required', 'total_reward', 'total_penalty',
             'rating_avg', 'rating_count',
             'completed_order_count', 'created_at',
             'active_pass_tier', 'pass_tier_display', 'pass_expires_at',
@@ -323,7 +327,7 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
             })
         from wallet.club_rules import deposit_target
         mode = attrs.get('deposit_mode', instance.deposit_mode)
-        if mode != instance.deposit_mode and instance.deposit_paid:
+        if mode != instance.deposit_mode and instance.deposit_paid_hundredths:
             raise serializers.ValidationError({'deposit_mode': '已有押金时请先走退还流程，再切换缴纳模式'})
         if mode != instance.deposit_mode:
             attrs['deposit_required'] = deposit_target(mode)
@@ -366,7 +370,7 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
         instance = EscortProfile.objects.select_for_update().get(pk=instance.pk)
         if avatar_changed and instance.account_id != account_id:
             raise serializers.ValidationError('陪玩账号已变化，请刷新后重试')
-        if validated_data.get('deposit_mode', instance.deposit_mode) != instance.deposit_mode and instance.deposit_paid:
+        if validated_data.get('deposit_mode', instance.deposit_mode) != instance.deposit_mode and instance.deposit_paid_hundredths:
             raise serializers.ValidationError({'deposit_mode': '已有押金时请先走退还流程，再切换缴纳模式'})
         avatar = validated_data.get('avatar')
         if avatar_changed:

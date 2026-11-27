@@ -276,7 +276,8 @@ class EscortProfile(models.Model):
         choices=[('UNKNOWN', '未知'), ('WECHAT', '微信'), ('UPLOAD', '本人上传'), ('STAFF_UPLOAD', '后台上传')])
     escort_no = models.CharField(max_length=32, blank=True, default='', db_index=True)  # 陪玩编号
     deposit_required = models.PositiveIntegerField(default=0)  # 应缴押金浪花（内部账务单位）
-    deposit_paid = models.PositiveIntegerField(default=0)  # 已缴押金浪花（内部账务单位）
+    deposit_paid = models.PositiveIntegerField(default=0)  # 已缴押金的十分位整额
+    deposit_paid_tail_hundredths = models.PositiveSmallIntegerField(default=0, editable=False)
     deposit_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
     deposit_mode = models.CharField(
         max_length=10, default='CASH', choices=[('CASH', '现金缴纳'), ('EARNINGS', '打单抵扣')],
@@ -314,6 +315,10 @@ class EscortProfile(models.Model):
         verbose_name = 'Escort Profile'
         verbose_name_plural = 'Escort Profiles'
         constraints = [
+            models.CheckConstraint(
+                condition=models.Q(deposit_paid_tail_hundredths__range=(0, 9)),
+                name='escort_deposit_paid_tail_valid',
+            ),
             models.CheckConstraint(
                 condition=models.Q(win_rate__range=(0, 100)),
                 name='escort_profile_win_rate_valid',
@@ -494,6 +499,11 @@ class EscortProfile(models.Model):
     def effective_deposit_required(self):
         from wallet.club_rules import deposit_target
         return deposit_target(self.deposit_mode)
+
+    @property
+    def deposit_paid_hundredths(self):
+        from wallet.money import legacy_coin_units_to_hundredths
+        return legacy_coin_units_to_hundredths(self.deposit_paid) + self.deposit_paid_tail_hundredths
 
 
 class ProviderQualification(models.Model):

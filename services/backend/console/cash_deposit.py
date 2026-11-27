@@ -12,6 +12,7 @@ from common.media import build_media_url
 from users.models import EscortProfile
 from users.provider_registration import validate_picture
 from wallet.models import CashDepositTopup, Transaction, Wallet, get_platform_wallet
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.services import claim_fund_write, normalize_request_id
 
 
@@ -109,6 +110,8 @@ def register_topup(request, profile_id):
             except ValueError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             platform = get_platform_wallet(for_update=True)
+            if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+                return Response({'code': 409, 'msg': '线下现金押金的门店记账单位待核对'}, status=409)
             if platform.balance + amount > 2147483647:
                 return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
             allowed, reason_code = claim_fund_write(account=request.account, request_id=request_id,

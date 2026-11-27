@@ -4,9 +4,8 @@ import hashlib
 import json
 
 from django.core import signing
-from django.db.models import Sum
-
 from stores.context import current_store
+from wallet.deposit_amounts import deposit_pool_balance
 from wallet.income import _require_freeze_clock, valid_freeze_transaction
 from wallet.models import IncomeHold, Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -79,13 +78,7 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None):
     except SettlementClockError as exc:
         raise RefundError(str(exc), code='REFUND_LEDGER_INCOMPLETE') from exc
 
-    deposit_pool = 0
-    if proof.shop:
-        grouped = Transaction.objects.filter(wallet_id=proof.shop.wallet_id,
-            tx_type=Transaction.TxType.DEPOSIT_INCOME, status=Transaction.Status.SUCCESS
-        ).order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
-        deposit_pool = max(0, sum(convert_coin_units(entry['total'], entry['coin_units_per_coin'], COIN_HUNDREDTHS)
-                                  for entry in grouped))
+    deposit_pool = max(0, deposit_pool_balance(wallets[proof.shop.wallet_id])) if proof.shop else 0
     recoveries = []
     shortfalls = []
     for credit in credits:
