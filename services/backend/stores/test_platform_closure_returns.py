@@ -16,6 +16,7 @@ from wallet.models import ClosureReturnCase, ClosureReturnEvent, ClosureReturnOu
 
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence
 from .context import resolve_store, store_context
+from .db import transaction
 from .models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store
 from .platform_auth import issue_tokens
 from .tests_hosts import xinan_store
@@ -264,9 +265,9 @@ class PlatformClosureReturnTests(TransactionTestCase):
         rows = {row['account_id']: row for row in data['list']}
         self.assertFalse(data['summary']['complete'])
         self.assertIsNone(data['summary']['totals'])
-        self.assertEqual(rows[self.gift.pk]['status'], 'REVIEW_REQUIRED')
+        self.assertEqual(rows[self.gift.pk]['status'], 'READY_TO_PREPARE')
         self.assertEqual((rows[self.gift.pk]['principal_units'], rows[self.gift.pk]['gift_units']), (600, 400))
-        self.assertIsNone(rows[self.gift.pk]['refund_fen'])
+        self.assertEqual(rows[self.gift.pk]['refund_fen'], 600)
         self.assertEqual(rows[self.unknown.pk]['status'], 'REVIEW_REQUIRED')
         self.assertIsNone(rows[self.unknown.pk]['principal_units'])
         self.assertIsNone(rows[self.unknown.pk]['gift_units'])
@@ -308,7 +309,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
             self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_FREEZE').count(), 1)
             self.assertEqual(ClosureReturnOutbox.objects.count(), 1)
 
-    def test_nonprincipal_unknown_and_mismatch_can_never_prepare(self):
+    def test_claiming_nonprincipal_as_cash_and_unknown_sources_cannot_prepare(self):
         self.enter_settlement(self.first)
         for account, amount in ((self.gift, 1000), (self.unknown, 1000), (self.compensation, 900), (self.mismatch, 500)):
             with self.subTest(account=account.pk):
@@ -322,6 +323,59 @@ class PlatformClosureReturnTests(TransactionTestCase):
                     self.assertEqual(Wallet.objects.get(account=account).balance, amount)
         with store_context(self.first):
             self.assertFalse(Transaction.objects.filter(tx_type__startswith='CLOSURE_').exists())
+
+    def test_mixed_wallet_freezes_releases_and_pays_only_verified_principal(self):
+        with store_context(self.first):
+            boss = self.boss(807107, 'return-mixed-principal', '本人混合余额')
+            wallet = Wallet.objects.create(account=boss, balance=0)
+            _record, lot = self.verified_recharge(self.first, boss, wallet, 8000, gift=1000)
+            self.points(boss, 0)
+        self.enter_settlement(self.first)
+        expected = {'expected_wallet_units': 9000, 'expected_principal_units': 8000}
+        prepared = self.prepare(self.first, boss, request_id='mixed-prepare-release', **expected)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        self.assertEqual((prepared.data['data']['wallet_units'], prepared.data['data']['frozen_units'],
+                          prepared.data['data']['gift_units']), (1000, 8000, 1000))
+        case_id = prepared.data['data']['case_id']
+        released = self.release(self.first, case_id, request_id='mixed-release')
+        self.assertEqual(released.status_code, 200, released.content)
+        self.assertEqual((released.data['data']['wallet_units'], released.data['data']['frozen_units'],
+                          released.data['data']['gift_units']), (9000, 0, 1000))
+        with store_context(self.first):
+            lot.refresh_from_db()
+            self.assertEqual((lot.remaining, lot.gift_remaining), (9000, 1000))
+
+        prepared = self.prepare(self.first, boss, request_id='mixed-prepare-pay', **expected)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        case_id = prepared.data['data']['case_id']
+        paid = self.payment(self.first, case_id, amount_fen=8000, request_id='mixed-payment')
+        self.assertEqual(paid.status_code, 200, paid.content)
+        self.assertEqual((paid.data['data']['wallet_units'], paid.data['data']['frozen_units'],
+                          paid.data['data']['gift_units'], paid.data['data']['paid_fen'],
+                          paid.data['data']['fee_fen']), (1000, 0, 1000, 8000, 0))
+        replay = self.payment(self.first, case_id, amount_fen=8000, request_id='mixed-payment')
+        self.assertEqual(replay.data['data'], {**paid.data['data'], 'replayed': True})
+        history = self.finance_client.get(self.url(self.first, f'/{case_id}')).data['data']
+        prepared_event = next(event for event in history['events'] if event['kind'] == 'PREPARED')
+        self.assertEqual(prepared_event['detail']['source_parts'], [
+            {'lot_id': lot.pk, 'remaining_before': 9000, 'gift_before': 1000, 'principal_frozen': 8000},
+        ])
+        with store_context(self.first):
+            lot.refresh_from_db()
+            self.assertEqual((lot.remaining, lot.gift_remaining), (1000, 1000))
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            self.assertEqual(sum(part.principal_units for part in case.lots.all()), 8000)
+            self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='CLOSURE_PAYMENT').count(), 1)
+        _, remaining = self.listed(self.first, boss.pk)
+        self.assertEqual((remaining['principal_units'], remaining['gift_units']), (0, 1000))
+        self.assertIn('NON_PRINCIPAL_BALANCE', remaining['blocking_reasons'])
+        with store_context(self.first), transaction.atomic():
+            PointFundingLot.objects.filter(pk=lot.pk).update(remaining=1010)
+            Wallet.objects.filter(pk=wallet.pk).update(balance=1010)
+            _, overstated = self.listed(self.first, boss.pk)
+            self.assertIsNone(overstated['principal_units'])
+            self.assertIn('CASH_LOT_AMOUNT_INVALID', overstated['blocking_reasons'])
+            transaction.set_rollback(True)
 
     def test_full_payment_conserves_wallet_lots_and_immutable_transactions(self):
         self.enter_settlement(self.first)

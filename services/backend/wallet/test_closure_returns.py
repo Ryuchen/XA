@@ -87,13 +87,20 @@ class ClosureReturnInventoryTests(TestCase):
         self.assertEqual(row['status'], 'READY_TO_PREPARE')
         self.assertEqual((row['principal_units'], row['gift_units'], row['refund_fen']), (1000, 0, 1000))
 
-    def test_verified_mixed_recharge_shows_split_but_is_never_cash_ready(self):
+    def test_verified_mixed_recharge_shows_its_returnable_principal(self):
         account, _wallet, _record, _lot = self.cash_account(amount=600, gift=400)
         row = closure_return_row(account)
-        self.assertEqual(row['status'], 'REVIEW_REQUIRED')
+        self.assertEqual(row['status'], 'READY_TO_PREPARE')
         self.assertEqual((row['principal_units'], row['gift_units'], row['compensation_units']), (600, 400, 0))
-        self.assertIsNone(row['refund_fen'])
-        self.assertIn('NON_PRINCIPAL_BALANCE', row['blocking_reasons'])
+        self.assertEqual(row['refund_fen'], 600)
+
+    def test_mixed_lot_cannot_convert_original_gifts_to_principal(self):
+        account, _wallet, _record, lot = self.cash_account(amount=8000, gift=1000)
+        PointFundingLot.objects.filter(pk=lot.pk).update(gift_remaining=0)
+        row = closure_return_row(account)
+        self.assertEqual(row['status'], 'REVIEW_REQUIRED')
+        self.assertIsNone(row['principal_units'])
+        self.assertIn('CASH_LOT_AMOUNT_INVALID', row['blocking_reasons'])
 
     def test_null_gift_split_is_unknown_even_with_real_recharge_evidence(self):
         account, _wallet, _record, lot = self.cash_account()

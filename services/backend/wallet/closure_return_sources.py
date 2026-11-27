@@ -4,12 +4,15 @@ from __future__ import annotations
 import hashlib
 import re
 
+from django.db.models import Sum
+
 from engagement.models import PointFundingLot
 
-from .models import RechargeGiftApproval, RechargeRecord, Transaction
+from .models import ClosureReturnCase, ClosureReturnLot, RechargeGiftApproval, RechargeRecord, Transaction
 
 
 RECHARGE_KEY = re.compile(r'recharge:([1-9][0-9]*)')
+CASH_LOT_KINDS = (PointFundingLot.Kind.PREPAID, PointFundingLot.Kind.RECHARGE)
 
 
 def _reason(code):
@@ -92,6 +95,12 @@ def verified_source_balances(account, lots):
     values = {'PREPAID': 0, 'GIFT': 0, 'COMPENSATION': 0}
     reasons = []
     unknown = False
+    cash_lot_ids = [lot.pk for lot in lots if lot.kind in CASH_LOT_KINDS]
+    returned_or_frozen = dict(
+        ClosureReturnLot.objects.filter(source_lot_id__in=cash_lot_ids,
+            case__status__in=[ClosureReturnCase.Status.FROZEN, ClosureReturnCase.Status.PAID])
+        .values('source_lot_id').annotate(units=Sum('principal_units')).values_list('source_lot_id', 'units')
+    )
     for lot in lots:
         if lot.kind == PointFundingLot.Kind.GIFT:
             values['GIFT'] += lot.remaining
@@ -99,7 +108,7 @@ def verified_source_balances(account, lots):
         if lot.kind == PointFundingLot.Kind.COMPENSATION:
             values['COMPENSATION'] += lot.remaining
             continue
-        if lot.kind not in (PointFundingLot.Kind.PREPAID, PointFundingLot.Kind.RECHARGE):
+        if lot.kind not in CASH_LOT_KINDS:
             unknown = True
             reasons.append('UNRECOGNIZED_FUNDING_SOURCE')
             continue
@@ -108,24 +117,28 @@ def verified_source_balances(account, lots):
             unknown = True
             reasons.append(error)
             continue
-        _record, approval = evidence
-        if approval is not None and approval.status == RechargeGiftApproval.Status.PENDING:
-            values['PREPAID'] += lot.remaining
-            reasons.append('PENDING_GIFT_APPROVAL')
-            continue
+        record, approval = evidence
+        principal = lot.remaining
+        gift = 0
         if lot.kind == PointFundingLot.Kind.RECHARGE:
             if type(lot.gift_remaining) is not int or not 0 <= lot.gift_remaining <= lot.remaining:
                 unknown = True
                 reasons.append('UNKNOWN_RECHARGE_SPLIT')
                 continue
-            values['GIFT'] += lot.gift_remaining
-            values['PREPAID'] += lot.remaining - lot.gift_remaining
-        else:
-            if lot.gift_remaining not in (None, 0):
-                unknown = True
-                reasons.append('CASH_LOT_KIND_MISMATCH')
-                continue
-            values['PREPAID'] += lot.remaining
+            gift = lot.gift_remaining
+            principal -= gift
+        elif lot.gift_remaining not in (None, 0):
+            unknown = True
+            reasons.append('CASH_LOT_KIND_MISMATCH')
+            continue
+        if gift > record.gift_amount or principal + returned_or_frozen.get(lot.pk, 0) > record.amount:
+            unknown = True
+            reasons.append('CASH_LOT_AMOUNT_INVALID')
+            continue
+        if approval is not None and approval.status == RechargeGiftApproval.Status.PENDING:
+            reasons.append('PENDING_GIFT_APPROVAL')
+        values['GIFT'] += gift
+        values['PREPAID'] += principal
     if unknown:
         return {'PREPAID': None, 'GIFT': None, 'COMPENSATION': None}, False, list(dict.fromkeys(reasons))
     return values, True, list(dict.fromkeys(reasons))

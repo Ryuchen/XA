@@ -15,7 +15,8 @@ from stores.db import transaction
 from stores.models import PlatformAuditEvent
 
 from .closure_return_audit import _matches as audit_matches, read_event
-from .closure_returns import closure_return_list
+from .closure_return_sources import CASH_LOT_KINDS
+from .closure_returns import ClosureReturnError, _payment_fee, closure_return_list
 from .models import ClosureReturnCase, ClosureReturnOutbox
 
 
@@ -77,7 +78,7 @@ def _common_case_errors(case):
     for row in snapshots:
         lot = row.source_lot
         if (lot.account_id != case.account_id or lot.source_key != row.source_key
-                or lot.kind != row.source_kind):
+                or lot.kind not in CASH_LOT_KINDS or lot.kind != row.source_kind):
             errors.append('FROZEN_SNAPSHOT_INVALID')
             break
     return errors
@@ -95,6 +96,18 @@ def _prepare_errors(case, events):
             or detail.get('refund_fen') != case.principal_units
             or detail.get('freeze_transaction_id') != case.freeze_transaction_id):
         return ['PREPARE_EVENT_INVALID']
+    if 'source_parts' in detail:
+        parts = detail['source_parts']
+        captured = list(case.lots.order_by('source_lot_id').values_list('source_lot_id', 'principal_units'))
+        if not isinstance(parts, list) or len(parts) != len(captured):
+            return ['PREPARE_EVENT_INVALID']
+        for part, (lot_id, principal) in zip(parts, captured):
+            if (not isinstance(part, dict) or set(part) != {
+                'lot_id', 'remaining_before', 'gift_before', 'principal_frozen',
+            } or any(type(value) is not int for value in part.values())
+                    or (part['lot_id'], part['principal_frozen']) != (lot_id, principal)
+                    or part['gift_before'] < 0 or part['remaining_before'] != principal + part['gift_before']):
+                return ['PREPARE_EVENT_INVALID']
     return []
 
 
@@ -166,6 +179,13 @@ def _paid_errors(case, events):
         return list(dict.fromkeys(errors))
     detail = event.detail
     response = event.response
+    try:
+        fee = _payment_fee(event)
+        prepare = events.get('PREPARED')
+        if prepare and isinstance(prepare.detail, dict) and 'source_parts' in prepare.detail and fee['fee_fen'] != 0:
+            errors.append('PAYMENT_EVENT_INVALID')
+    except ClosureReturnError:
+        errors.append('PAYMENT_EVENT_INVALID')
     if (event.from_status != 'FROZEN' or event.to_status != 'PAID'
             or event.platform_actor_id != case.paid_by or not isinstance(detail, dict)
             or detail.get('amount_fen') != case.paid_fen
