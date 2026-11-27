@@ -4,6 +4,7 @@ import {
   giftBenefitPresentation,
   loadProviderBenefits,
   withdrawalPresentation,
+  withdrawalPayoutFen,
   useCurrentStore,
   useSession,
 } from "@xa/shared"
@@ -21,7 +22,8 @@ import {
   TicketCheck,
   WalletCards,
 } from "lucide-react"
-import { formatRmb, toRawAmount, useRealtime } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatRmb, formatRmbFen, formatXaCoin, parseCoinAmount,
+  useRealtime, type CoinUnitsPerCoin } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -70,6 +72,9 @@ type Withdrawal = {
   actual_amount: number
   tax_amount: number
   tax_rate: number
+  coin_units_per_coin?: CoinUnitsPerCoin
+  payout_fen?: number
+  retained_hundredths?: number
   payee_method_display: string
   payee_name: string
   payee_account: string
@@ -92,6 +97,9 @@ type Overview = {
   tax_rate: number
   config_version?: string
   payout_eligible?: boolean
+  coin_units_per_coin?: CoinUnitsPerCoin
+  payout_fen?: number
+  retained_hundredths?: number
   requests: Withdrawal[]
   requested_withdrawal?: Withdrawal | null
   requests_pagination?: { page: number; page_size: number; total: number }
@@ -104,6 +112,7 @@ type Transaction = {
   tx_no: string
   tx_type: string
   amount: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   status: string
   remark: string
   created_at: string
@@ -201,21 +210,23 @@ export function WalletPage() {
     ])
     return { overview, transactions, benefits, accounts }
   }, [page, tab, focus])
-  const parsedAmount = /^(?:0|[1-9]\d*)(?:\.\d)?$/.test(amount.trim())
-    ? toRawAmount(amount)
-    : 0
+  const units = data.data?.overview.coin_units_per_coin ?? COIN_UNIT
+  const maximum = units === HUNDREDTH_COIN_UNIT ? 21_474_836_470 : 2_147_483_647
+  const parsedAmount = parseCoinAmount(amount, units)
   const rawAmount =
     Number.isSafeInteger(parsedAmount) &&
     parsedAmount > 0 &&
-    parsedAmount <= 2147483647
+    parsedAmount <= maximum
       ? parsedAmount
       : 0
   const quote = useLoad(
-    () =>
-      open && rawAmount > 0
-        ? api<Overview>(`/wallet/withdraw/?requests_page=1&amount=${rawAmount}`)
-        : Promise.resolve(null),
-    [open, rawAmount]
+    () => {
+      if (!open || rawAmount <= 0) return Promise.resolve(null)
+      const params = new URLSearchParams({ requests_page: "1", amount: String(rawAmount) })
+      if (units !== COIN_UNIT) params.set("coin_units_per_coin", String(units))
+      return api<Overview>(`/wallet/withdraw/?${params}`)
+    },
+    [open, rawAmount, units]
   )
   useRefresh(async () => {
     if (!busy) {
@@ -257,9 +268,14 @@ export function WalletPage() {
       setIssue("收款账户已变化，请重新选择并核对。")
     }
   }, [data.data, open, accountId])
+  const payoutFen = withdrawalPayoutFen(q)
   const validQuote =
     !!q &&
     q.amount === rawAmount &&
+    (q.coin_units_per_coin ?? COIN_UNIT) === units &&
+    payoutFen !== null &&
+    (units === COIN_UNIT || (Number.isInteger(q.retained_hundredths)
+      && q.retained_hundredths! >= 0 && q.retained_hundredths! < 10)) &&
     [
       q.amount,
       q.tax_amount,
@@ -278,14 +294,14 @@ export function WalletPage() {
     data.loading || !!data.error
       ? "请先重新读取钱包信息"
       : !rawAmount
-        ? "请输入有效金额，最多一位小数"
+        ? `请输入有效金额，最多${units === HUNDREDTH_COIN_UNIT ? "两" : "一"}位小数`
         : quote.loading || !validQuote
           ? "请等待完整试算后再提交"
           : q?.can_withdraw === false
             ? "可用余额未达到提现条件"
             : rawAmount < q!.min_amount
-              ? `最低提现 ${money(q!.min_amount)} ${coinUnit()}`
-              : q!.payout_eligible === false
+              ? `最低提现 ${formatXaCoin(q!.min_amount, units)} ${coinUnit()}`
+              : q!.payout_eligible === false || payoutFen === 0
                 ? "预计实际打款为零，请调整金额或核对费率"
               : rawAmount > q!.balance
                 ? "提现金额超出可用余额"
@@ -306,6 +322,11 @@ export function WalletPage() {
         expected_tax_amount: q.tax_amount,
         expected_actual_amount: q.actual_amount,
         expected_config_version: q.config_version,
+        ...(units === HUNDREDTH_COIN_UNIT ? {
+          coin_units_per_coin: units,
+          expected_payout_fen: payoutFen,
+          expected_retained_hundredths: q.retained_hundredths,
+        } : {}),
       })
       if (!currentView()) return
       reloadPending()
@@ -319,6 +340,7 @@ export function WalletPage() {
       const failure = cause as Failure
       if (failure.errorCode === "WITHDRAW_QUOTE_CHANGED") {
         setIssue("提现规则已更新，请重新试算并核对。")
+        await data.reload().catch(() => {})
         await quote.reload().catch(() => {})
       } else if (failure.errorCode === "PAYEE_CHANGED") {
         setAccountId("")
@@ -419,7 +441,7 @@ export function WalletPage() {
             {pending.map(item => (
               <li key={item.original.key} className="flex flex-wrap items-center justify-between gap-2 py-2">
                 <div className="min-w-0">
-                  <p className="text-sm">{item.kind === "apply" ? `提现申请 ${money(item.amount)} ${coinUnit()}` : `取消申请 #${item.rowId}`}</p>
+                  <p className="text-sm">{item.kind === "apply" ? `提现申请 ${formatXaCoin(item.amount, item.units)} ${coinUnit()}` : `取消申请 #${item.rowId}`}</p>
                   <p className="break-all text-xs text-muted-foreground">原编号 {item.original.requestId}</p>
                 </div>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => {
@@ -444,7 +466,7 @@ export function WalletPage() {
               <WalletCards className="size-4 text-sky-300" />
               {coinText("可提现浪花")}</p>
             <p className="mt-4 text-[32px] leading-none font-semibold tabular-nums">
-              {money(overview?.balance)}
+              {formatXaCoin(overview?.balance, units)}
               <span className="ml-2 text-sm font-normal text-slate-300">
                 {coinUnit()}</span>
             </p>
@@ -457,7 +479,7 @@ export function WalletPage() {
             <div className="min-w-0 border-r border-white/10 p-4">
               <p className="text-xs text-slate-400">冻结金额</p>
               <p className="mt-1 text-lg font-semibold tabular-nums">
-                {money(overview?.frozen_amount)}
+                {formatXaCoin(overview?.frozen_amount, units)}
                 <span className="ml-1 text-xs font-normal text-slate-300">
                   {coinUnit()}</span>
               </p>
@@ -465,7 +487,7 @@ export function WalletPage() {
             <div className="min-w-0 p-4">
               <p className="text-xs text-slate-400">服务及推荐净收益</p>
               <p className="mt-1 text-lg font-semibold tabular-nums">
-                {money(data.data?.transactions.total_income)}
+                {formatXaCoin(data.data?.transactions.total_income, units)}
                 <span className="ml-1 text-xs font-normal text-slate-300">
                   {coinUnit()}</span>
               </p>
@@ -496,7 +518,7 @@ export function WalletPage() {
             empty={total === 0}
             emptyTitle="暂无钱包记录"
             emptyDescription="完成服务并结算后，资金流水会在这里显示。"
-            emptyContent={tab === "withdraw" ? <section className="rounded-[12px] border bg-card p-8 text-center"><History className="mx-auto size-7 text-muted-foreground" /><h2 className="mt-3 text-sm font-medium">暂无提现记录</h2><p className="mt-2 text-xs text-muted-foreground">{overview ? `最低提现 ${money(overview.min_amount)} ${coinUnit()}，提交前会核对税费与到账金额。` : "提交前会核对提现规则与到账金额。"}</p><Button variant="outline" className="mt-5 h-11" disabled={data.loading || !!data.error || !overview || overview.balance <= 0} onClick={() => { setIssue(""); chosenVersion.current = null; setAccountId(""); setOpen(true) }}>申请提现</Button></section> : undefined}
+            emptyContent={tab === "withdraw" ? <section className="rounded-[12px] border bg-card p-8 text-center"><History className="mx-auto size-7 text-muted-foreground" /><h2 className="mt-3 text-sm font-medium">暂无提现记录</h2><p className="mt-2 text-xs text-muted-foreground">{overview ? `最低提现 ${formatXaCoin(overview.min_amount, units)} ${coinUnit()}，提交前会核对税费与到账金额。` : "提交前会核对提现规则与到账金额。"}</p><Button variant="outline" className="mt-5 h-11" disabled={data.loading || !!data.error || !overview || overview.balance <= 0} onClick={() => { setIssue(""); chosenVersion.current = null; setAccountId(""); setOpen(true) }}>申请提现</Button></section> : undefined}
           >
             {data.data && (
               <section className="overflow-hidden rounded-[12px] border bg-card">
@@ -532,7 +554,7 @@ export function WalletPage() {
                         className={`shrink-0 text-right text-base font-semibold whitespace-nowrap tabular-nums ${row.amount > 0 ? "text-success" : ""}`}
                       >
                         {row.amount > 0 ? "+" : ""}
-                        {money(row.amount)} {coinText(" 浪花")}</strong>
+                        {formatXaCoin(row.amount, row.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                     </div>
                   ))}
                 {tab === "dispose" &&
@@ -613,14 +635,17 @@ export function WalletPage() {
                           申请 #{row.id} · {row.payee_account}
                         </p>
                         <p className="text-sm">
-                          原申请 {money(row.amount)} {coinText(" 浪花 ·")}{" "}
+                          原申请 {formatXaCoin(row.amount, row.coin_units_per_coin)} {coinText(" 浪花 ·")}{" "}
                           {withdrawalPresentation(row).payoutText}
                         </p>
                         {row.tax_amount > 0 && row.status !== "REJECTED" && (
                           <p className="text-xs text-muted-foreground">
-                            扣除 {money(row.tax_amount)} {coinText(" 浪花 · 费率")}{" "}
+                            扣除 {formatXaCoin(row.tax_amount, row.coin_units_per_coin)} {coinText(" 浪花 · 费率")}{" "}
                             {row.tax_rate}%
                           </p>
+                        )}
+                        {row.status === "PAID" && (row.retained_hundredths ?? 0) > 0 && (
+                          <p className="text-xs text-muted-foreground">不足人民币 1 分的尾额已退回余额。</p>
                         )}
                         {withdrawalPresentation(row).auditRemark && (
                           <p className="text-xs">
@@ -721,6 +746,7 @@ export function WalletPage() {
           <div className="min-w-0 space-y-2">
             <Field label={coinText("提现浪花")}>
               <Input
+                name="amount"
                 inputMode="decimal"
                 value={amount}
                 maxLength={12}
@@ -729,13 +755,14 @@ export function WalletPage() {
               />
             </Field>
             <p className="text-xs leading-5 text-muted-foreground">
-              可用 {money(overview?.balance)} {coinUnit()} · 单笔最低 {money(overview?.min_amount)} {coinUnit()}
-              {overview?.balance_threshold != null && ` · 余额须大于 ¥${formatRmb(overview.balance_threshold)}`}
+              可用 {formatXaCoin(overview?.balance, units)} {coinUnit()} · 单笔最低 {formatXaCoin(overview?.min_amount, units)} {coinUnit()}
+              {overview?.balance_threshold != null && ` · 余额须大于 ¥${formatRmb(overview.balance_threshold, units)}`}
             </p>
           </div>
           <div className="min-w-0 space-y-2">
             <Field label="收款账户">
               <select
+                name="withdrawal_account_id"
                 className={`${selectClass} min-h-11`}
                 value={accountId}
                 onChange={(e) => {
@@ -775,10 +802,13 @@ export function WalletPage() {
         {validQuote ? (
           <DetailGrid
             items={[
-              { label: "申请金额", value: `${amount} ${coinUnit()}` },
+              { label: "申请金额", value: `${formatXaCoin(rawAmount, units)} ${coinUnit()}` },
               { label: "扣除费率", value: `${q!.tax_rate}%` },
-              { label: "扣除费用", value: `${money(q!.tax_amount)} ${coinUnit()}` },
-              { label: "预计打款", value: `¥${formatRmb(q!.actual_amount!)}` },
+              { label: "扣除费用", value: `${formatXaCoin(q!.tax_amount, units)} ${coinUnit()}` },
+              { label: "预计打款", value: `¥${formatRmbFen(payoutFen)}` },
+              ...((q!.retained_hundredths ?? 0) > 0
+                ? [{ label: "尾额", value: "不足人民币 1 分，付款登记后退回余额" }]
+                : []),
             ]}
           />
         ) : (
@@ -803,8 +833,8 @@ export function WalletPage() {
         {recovery && <DetailGrid items={[
           { label: "原操作编号", value: <span className="break-all">{recovery.original.requestId}</span> },
           ...(recovery.kind === "apply" ? [
-            { label: "原申请金额", value: `${money(recovery.amount)} ${coinUnit()}` },
-            { label: "原预计打款", value: `¥${formatRmb(recovery.actualAmount)}` },
+            { label: "原申请金额", value: `${formatXaCoin(recovery.amount, recovery.units)} ${coinUnit()}` },
+            { label: "原预计打款", value: `¥${formatRmbFen(recovery.payoutFen)}` },
           ] : [{ label: "原提现申请", value: `#${recovery.rowId}` }]),
         ]} />}
         <Notice error>{recoveryIssue}</Notice>

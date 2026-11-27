@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatXaCoin, formatRmb, formatRmbFen, toCoin, toRawAmount } from "@xa/money";
+import { formatXaCoin, formatRmb, formatRmbFen, parseCoinAmount, toCoin, toRawAmount } from "@xa/money";
 
 test("store coin displays floor signed amounts after calculating the total", () => {
   assert.equal(formatXaCoin(0), "0");
@@ -20,4 +20,12 @@ test("money input and RMB presentation keep their existing units", () => {
   assert.equal(toRawAmount(String(toCoin(12345))), 12345);
   assert.equal(formatRmb(13200), "132.00");
   assert.equal(formatRmbFen(13200), "132.00");
+});
+
+test("hundredth coin inputs are exact and values display in whole coins", () => {
+  assert.equal(parseCoinAmount("1000.09", 100), 100009);
+  assert.equal(parseCoinAmount("1000.09"), 0);
+  assert.equal(parseCoinAmount("1000.009", 100), 0);
+  assert.equal(formatXaCoin(100009, 100), "1,000");
+  assert.equal(formatXaCoin(-100009, 100), "-1,001");
 });

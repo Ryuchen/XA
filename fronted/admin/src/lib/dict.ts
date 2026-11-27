@@ -82,6 +82,7 @@ export const TX_TYPE: Dict = {
   PASS_PURCHASE: { label: "通行证购买", type: "warning" },
   PASS_INCOME: { label: "通行证收入", type: "success" },
   WITHDRAW_TAX: { label: "提现税费", type: "info" },
+  WITHDRAW_TAIL: { label: "提现尾额退回", type: "info" },
   ADJUST: { label: "后台调账", type: "primary" },
   SUBSIDY_EXPENSE: { label: "平台补贴支出", type: "warning" },
 }

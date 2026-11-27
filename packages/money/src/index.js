@@ -9,17 +9,14 @@
  *   零构建步骤、零 loader 配置。类型信息由同目录的 `index.d.ts` 提供。
  *
  * 金额口径（与后端完全一致）：
- * - 后端全链路使用「内部账务单位」整数，10 个账务单位 = 1 浪花。
- * - 后端任何环节都**不**做 ÷10 / ×10 的换算；换算只在「展示 / 输入」边界发生。
- * - 因此前端也必须在统一的边界函数里做换算，禁止在业务代码里写裸的
- *   `/ 10`、`* 10`、`/ 100` 等，防止再次出现「真实值被缩小 10 倍」的 bug。
+ * - 店币接口金额使用内部整数。旧记录每店币 10 单位，百分位记录每店币 100 单位。
+ * - 带单位的记录按该单位换算。未标单位的既有接口仍按十分位。
  *
  * 调用方约定：
  * - 从后端拿到 / 传给后端的金额一律是「内部账务单位」整数。
  * - 页面展示用 formatXaCoin，表单从原账务单位精确回填时用 toCoin。
- * - 仅在读取用户输入（浪花）时用 toRawAmount 转回内部账务单位。
- * - 微信手续费接口另用人民币分；仅用 parseRmbFen / formatRmbFen 处理，
- *   不通过浪花或内部账务单位的汇率换算。
+ * - 百分位表单用 parseCoinAmount 严格读取输入。按十分位的现有表单可用 toRawAmount。
+ * - 人民币实付、手续费凭证使用分，用 parseRmbFen / formatRmbFen 处理。
  */
 
 /**
@@ -27,7 +24,19 @@
  * @type {number}
  */
 export const COIN_UNIT = 10;
+export const HUNDREDTH_COIN_UNIT = 100;
 export const RMB_TO_COIN_RATE = 10;
+
+/** 店币文本 → 指定单位的账务整数。拒绝超出精度的输入。 */
+export function parseCoinAmount(coins, units = COIN_UNIT) {
+  const text = coins.trim();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(text)) return 0;
+  const [whole, fraction = ''] = text.split('.');
+  const digits = units === HUNDREDTH_COIN_UNIT ? 2 : 1;
+  if (fraction.length > digits) return 0;
+  const amount = Number(whole + fraction.padEnd(digits, '0'));
+  return Number.isSafeInteger(amount) ? amount : 0;
+}
 
 /** 人民币元文本 → 人民币分；与浪花/账务单位的汇率独立，不接受隐式舍入。 */
 export function parseRmbFen(yuan) {
@@ -53,8 +62,8 @@ export function rmbToRawAmount(yuan) {
 }
 
 /** 内部账务单位 → 人民币元展示，供人工收款、打款核对。 */
-export function formatRmb(amount) {
-  return (toCoin(amount) / RMB_TO_COIN_RATE).toFixed(2);
+export function formatRmb(amount, units = COIN_UNIT) {
+  return (toCoin(amount, units) / RMB_TO_COIN_RATE).toFixed(2);
 }
 
 /**
@@ -63,10 +72,10 @@ export function formatRmb(amount) {
  * @param {number | null | undefined} amount 内部账务单位整数；非法输入按 0 处理。
  * @returns {number} 浪花数值。
  */
-export function toCoin(amount) {
+export function toCoin(amount, units = COIN_UNIT) {
   const value = Number(amount == null ? 0 : amount);
   if (!Number.isFinite(value)) return 0;
-  return value / COIN_UNIT;
+  return value / units;
 }
 
 /**
@@ -88,7 +97,7 @@ export function toRawAmount(coins) {
  * @param {number | null | undefined} amount 内部账务单位整数。
  * @returns {string} 用于展示的浪花字符串。
  */
-export function formatXaCoin(amount) {
-  const wholeCoins = Math.floor(toCoin(amount));
+export function formatXaCoin(amount, units = COIN_UNIT) {
+  const wholeCoins = Math.floor(toCoin(amount, units));
   return (wholeCoins || 0).toLocaleString('en-US');
 }

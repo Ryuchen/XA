@@ -1,7 +1,7 @@
 import { AdminFilters } from "@/components/AdminFilters"
 import { PendingResult } from "@/components/PayrollFields"
 import { DataValue, PageDataContext } from "@/components/page-data-state"
-import { coinText, coinUnit } from "@xa/shared"
+import { coinText, coinUnit, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { FileCheck2, WalletCards, FileText } from "@/components/ui/icons"
 import { ReceiptText, Banknote, BanknoteArrowDown, Gift, LockKeyhole, ArrowLeftRight, ArrowDownLeft, ArrowUpRight, ShieldCheck, Medal, CircleMinus, type LucideIcon } from "@/components/ui/icons"
@@ -53,7 +53,7 @@ import { PAYEE_METHOD, TX_TYPE } from "@/lib/dict"
 import { reportPayoutDisplay, reportSettlementLabel } from "@/lib/reports"
 
 // Missing money fields are unknown, including within an otherwise readable row.
-const displayCoin = (value: unknown) => hasMoneyAmount(value) ? amountToXaCoin(Number(value)) : "—"
+const displayCoin = (value: unknown, units?: CoinUnitsPerCoin) => hasMoneyAmount(value) ? amountToXaCoin(Number(value), units) : "—"
 const readAmountTotal = (rows: Row[], key: string) => rows.every(row => hasMoneyAmount(row[key])) ? rows.reduce((sum, row) => sum + Number(row[key]), 0) : undefined
 
 function FilterFields({ fields, value, onChange }: { fields: FormField[]; value: Row; onChange: (value: Row) => void }) {
@@ -540,8 +540,10 @@ export function WithdrawalsPage() {
                   : "—",
               },
               {
-                label: "本页初审申请金额",
-                value: list.data ? financialRmb(readAmountTotal(list.rows.filter(row => row.status === "PENDING" && row.workflow_version === 2), "actual_amount")) : "—",
+                label: "本页待初审应打款",
+                value: list.data ? financialRmb(readAmountTotal(list.rows
+                  .filter(row => row.status === "PENDING" && row.workflow_version === 2)
+                  .map(row => ({ payout: withdrawalPayoutFen(row) })), "payout")) : "—",
               },
             ]}
             title="提现审核"
@@ -650,8 +652,8 @@ export function WithdrawalsPage() {
             loading={list.loading}
             columns={[
 { key: "identity", label: "申请 / 陪玩", render: row => <div className="fin-identity"><span className="fin-avatar">{(row.user_name || "?").slice(0, 1)}</span><div><p className="font-medium">{row.user_name}</p><Button variant="link" size="sm" onClick={() => void view(row)}>#{row.id}</Button><small>{row.provider_username}</small></div></div> },
-{ key: "amount", label: "提现金额", render: row => <div><p className="fin-inline-amount">{displayCoin(row.amount)} {coinUnit()}</p><p className="mt-1 text-xs text-muted-foreground">扣除费用 {financialRmb(row.tax_amount)} · {row.tax_rate}%</p></div> },
-{ key: "actual_amount", label: "应打款", render: row => <strong className="fin-inline-amount">{financialRmb(row.actual_amount)}</strong> },
+{ key: "amount", label: "提现金额", render: row => <div><p className="fin-inline-amount">{displayCoin(row.amount, row.coin_units_per_coin)} {coinUnit()}</p><p className="mt-1 text-xs text-muted-foreground">扣除费用 {displayCoin(row.tax_amount, row.coin_units_per_coin)} {coinUnit()} · {row.tax_rate}%</p></div> },
+{ key: "actual_amount", label: "应打款", render: row => <strong className="fin-inline-amount">{financialRmb(withdrawalPayoutFen(row))}</strong> },
 { key: "status", label: "状态 / 领取", render: row => <div><Status value={row.status} label={row.status_display} /><div className="mt-1">{row.status === "PENDING" && row.workflow_version === 1 ? <Status label="历史申请待核实" tone="warning" /> : <Status label={claimLabel(row)} tone={claimState(row) === "mine" ? "primary" : claimState(row) === "unknown" ? "warning" : "muted"} />}</div></div> },
 { key: "payee_method", label: "收款信息", render: row => <div><p>{PAYEE_METHOD[row.payee_method]?.label} · {row.payee_name}</p><p className="mt-1 text-xs text-muted-foreground">{row.payee_account}</p></div> },
 { key: "created_at", label: "提交时间", render: row => formatDateTime(row.created_at) },
@@ -709,7 +711,7 @@ export function WithdrawalsPage() {
               ) : (
                 detail && (
                   <div className="space-y-4">
-                    <section className="fin-money-summary"><p>预计打款人民币</p><strong>{financialRmb(detail.actual_amount)}</strong><p className="mt-2 text-muted-foreground">{PAYEE_METHOD[detail.payee_method]?.label} · {detail.payee_name} · {detail.payee_account}</p></section>
+                    <section className="fin-money-summary"><p>预计打款人民币</p><strong>{financialRmb(withdrawalPayoutFen(detail))}</strong><p className="mt-2 text-muted-foreground">{PAYEE_METHOD[detail.payee_method]?.label} · {detail.payee_name} · {detail.payee_account}</p></section>
                     <Details
                       data={detail}
                       fields={[
@@ -738,7 +740,8 @@ export function WithdrawalsPage() {
                             {label}
                           </p>
                           <p className="mt-1 font-semibold">
-                            {key === "amount" ? `${displayCoin(detail[key])} ${coinUnit()}` : financialRmb(detail[key])}</p>
+                            {key === "actual_amount" ? financialRmb(withdrawalPayoutFen(detail))
+                              : `${displayCoin(detail[key], detail.coin_units_per_coin)} ${coinUnit()}`}</p>
                         </div>
                       ))}
                     </div>
@@ -802,7 +805,7 @@ export function WithdrawalsPage() {
                       ? "驳回提现"
                       : "释放领取"
               }
-              description={`申请 #${detail.id} · ${detail.user_name} · 应打款 ${financialRmb(detail.actual_amount)} · ${detail.payee_name} / ${detail.payee_account}`}
+              description={`申请 #${detail.id} · ${detail.user_name} · 应打款 ${financialRmb(withdrawalPayoutFen(detail))} · ${detail.payee_name} / ${detail.payee_account}`}
               submitVariant={
                 action === "reject"
                   ? "destructive"

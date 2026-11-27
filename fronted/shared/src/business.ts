@@ -3,7 +3,7 @@ import { createApiClient } from "./client.ts";
 import { randomUuid } from "./ids.ts";
 import { getSession, sessionChangedError, type Role } from "./session.ts";
 import { getStoreSlug } from "./store.ts";
-import { formatXaCoin, formatRmb } from "@xa/money";
+import { COIN_UNIT, formatXaCoin, formatRmbFen } from "@xa/money";
 
 export type BusinessRecord = Record<string, any>;
 export function couponPresentation(coupon: BusinessRecord) {
@@ -37,7 +37,15 @@ export function couponPresentation(coupon: BusinessRecord) {
         : "",
   };
 }
+export function withdrawalPayoutFen(row: BusinessRecord | null | undefined): number | null {
+  const fen = row?.payout_fen === undefined && (row?.coin_units_per_coin ?? COIN_UNIT) === COIN_UNIT
+    ? row?.actual_amount
+    : row?.payout_fen;
+  return typeof fen === "number" && Number.isSafeInteger(fen) && fen >= 0 ? fen : null;
+}
 export function withdrawalPresentation(row: BusinessRecord) {
+  const paid = ["APPROVED", "PAID"].includes(row.status);
+  const fen = withdrawalPayoutFen(row);
   return {
     title: `${row.payee_method_display} · ${row.payee_name}`,
     statusLabel:
@@ -51,7 +59,7 @@ export function withdrawalPresentation(row: BusinessRecord) {
     payoutText:
       ["REJECTED", "CANCELLED"].includes(row.status)
         ? "已退回余额"
-        : `${["APPROVED", "PAID"].includes(row.status) ? "已登记打款" : "预计打款"} ¥${formatRmb(row.actual_amount)}`,
+        : fen === null ? "打款金额待核对" : `${paid ? "已登记打款" : "预计打款"} ¥${formatRmbFen(fen)}`,
     auditRemark: row.audit_remark || "",
     payoutReference: row.payout_reference || "",
   };
@@ -717,6 +725,7 @@ export function walletTransactionPresentation(row: BusinessRecord) {
           PAY: "订单支付",
           INCOME: "收益",
           WITHDRAW: "提现",
+          WITHDRAW_TAIL: "提现尾额退回",
           DEPOSIT: "押金",
           REWARD: "奖励",
           PENALTY: "罚款",

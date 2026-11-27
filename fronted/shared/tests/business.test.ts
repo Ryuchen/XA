@@ -218,6 +218,9 @@ test("withdrawal receipts distinguish registered, estimated and returned funds w
   assert.equal(rejected.payoutText, "已退回余额");
   assert.equal(rejected.auditRemark, "验收驳回，资金已释放");
   assert.equal(rejected.payoutReference, "");
+  const precise = { ...row, coin_units_per_coin: 100, actual_amount: 100009, payout_fen: 10000 };
+  assert.equal(withdrawalPresentation(precise).payoutText, "已登记打款 ¥100.00");
+  assert.equal(withdrawalPresentation({ ...precise, payout_fen: undefined }).payoutText, "打款金额待核对");
 });
 
 test("removing chat order context preserves conflicting drafts and isolates store and account scopes", () => {
