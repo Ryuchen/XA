@@ -336,9 +336,13 @@ class PlatformClosureReturnTests(TransactionTestCase):
         self.assertEqual(paid.status_code, 200, paid.content)
         self.assertEqual(paid.data['data']['channel_status'], 'NOT_REQUESTED')
         self.assertEqual((paid.data['data']['status'], paid.data['data']['paid_fen']), ('PAID', 12500))
+        self.assertEqual((paid.data['data']['fee_fen'], paid.data['data']['fee_policy']),
+                         (0, 'SA02_PRINCIPAL_ZERO_V1'))
         self.assertEqual((paid.data['data']['wallet_balance'], paid.data['data']['wallet_frozen_units']), (0, 0))
         replay = self.payment(self.first, case_id)
         self.assertTrue(replay.data['data']['replayed'])
+        self.assertEqual((replay.data['data']['fee_fen'], replay.data['data']['fee_policy']),
+                         (0, 'SA02_PRINCIPAL_ZERO_V1'))
         conflict = self.payment(self.first, case_id, proof_sha256=hashlib.sha256(b'different').hexdigest())
         self.assertEqual(conflict.status_code, 409)
         self.assertEqual(conflict.data['errorCode'], 'REQUEST_ID_CONFLICT')
@@ -360,6 +364,12 @@ class PlatformClosureReturnTests(TransactionTestCase):
         self.assertEqual(detail['Cache-Control'], 'no-store')
         self.assertEqual(detail.data['data']['channel_status'], 'NOT_REQUESTED')
         self.assertEqual(len(detail.data['data']['events']), 2)
+        self.assertEqual((detail.data['data']['fee_fen'], detail.data['data']['fee_policy']),
+                         (0, 'SA02_PRINCIPAL_ZERO_V1'))
+        payment_event = detail.data['data']['events'][-1]
+        self.assertEqual(payment_event['kind'], 'PAYMENT_RECORDED')
+        self.assertEqual((payment_event['detail']['fee_fen'], payment_event['detail']['fee_policy']),
+                         (0, 'SA02_PRINCIPAL_ZERO_V1'))
         rendered = str(detail.data)
         self.assertNotIn('OFFLINE-RETURN-0001', rendered)
         self.assertNotIn('closure-return-proof', rendered)

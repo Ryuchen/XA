@@ -11,6 +11,18 @@ from wallet.models import RechargeGiftApproval, RechargeRecord, Transaction, Wal
 
 
 class ClosureReturnInventoryTests(TestCase):
+    def test_principal_payment_fee_uses_original_evidence(self):
+        from types import SimpleNamespace
+        from .closure_returns import ClosureReturnError, _payment_fee
+
+        legacy = SimpleNamespace(detail={'amount_fen': 12500}, response={'paid_fen': 12500})
+        self.assertEqual(_payment_fee(legacy), {'fee_fen': None, 'fee_policy': None})
+        zero = {'fee_fen': 0, 'fee_policy': 'SA02_PRINCIPAL_ZERO_V1'}
+        self.assertEqual(_payment_fee(SimpleNamespace(detail=zero, response=zero)), zero)
+        for invalid in ({}, {**zero, 'fee_fen': 1}, {**zero, 'fee_fen': False}):
+            with self.subTest(invalid=invalid), self.assertRaises(ClosureReturnError):
+                _payment_fee(SimpleNamespace(detail=zero, response=invalid))
+
     def setUp(self):
         self.context = store_context(resolve_store())
         self.context.__enter__()

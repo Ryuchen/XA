@@ -36,6 +36,7 @@ REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 EXTERNAL_REFERENCE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}')
 BANK_ACCOUNT = re.compile(r'(?<![A-Za-z0-9])(?:\d[ -]?){12,19}(?![A-Za-z0-9])')
+PRINCIPAL_RETURN_FEE = {'fee_fen': 0, 'fee_policy': 'SA02_PRINCIPAL_ZERO_V1'}
 ROW_FIELDS = (
     'case_id', 'account_id', 'business_cycle', 'account_label', 'status',
     'wallet_units', 'principal_units', 'gift_units', 'compensation_units',
@@ -292,7 +293,23 @@ def _historical_row(case):
     event = case.events.filter(kind=kind).first() if kind else None
     if event is None or not isinstance(event.response, dict):
         raise ClosureReturnError('原周期返还回执待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
-    return {key: event.response.get(key) for key in ROW_FIELDS}
+    row = {key: event.response.get(key) for key in ROW_FIELDS}
+    if kind == 'PAYMENT_RECORDED':
+        row.update(_payment_fee(event))
+    return row
+
+
+def _payment_fee(event):
+    detail, receipt = event.detail, event.response
+    if not isinstance(detail, dict) or not isinstance(receipt, dict):
+        raise ClosureReturnError('返还手续费凭证待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
+    if not any(key in detail or key in receipt for key in PRINCIPAL_RETURN_FEE):
+        return {key: None for key in PRINCIPAL_RETURN_FEE}
+    for source in (detail, receipt):
+        for key, expected in PRINCIPAL_RETURN_FEE.items():
+            if type(source.get(key)) is not type(expected) or source[key] != expected:
+                raise ClosureReturnError('返还手续费凭证待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
+    return PRINCIPAL_RETURN_FEE
 
 
 def closure_return_detail(case_id):
@@ -362,6 +379,8 @@ def _prior(request_id, fingerprint, kind, *, actor, case_id=None, account_id=Non
     )
     if not valid:
         raise ClosureReturnError('请求编号已用于其他返还内容', 409, 'REQUEST_ID_CONFLICT')
+    if kind == 'PAYMENT_RECORDED':
+        _payment_fee(prior)
     return {**prior.response, 'replayed': True}, prior
 
 
@@ -560,11 +579,11 @@ def record_payment(actor, store, case_id, data):
             case.refresh_from_db()
             row = _case_row(case, account, wallet, _points(account))
             response = {
-                **row, 'channel_status': 'NOT_REQUESTED', 'replayed': False,
+                **row, **PRINCIPAL_RETURN_FEE, 'channel_status': 'NOT_REQUESTED', 'replayed': False,
                 'wallet_balance': wallet.balance, 'wallet_frozen_units': wallet.frozen_amount,
             }
             event = _event(case, 'PAYMENT_RECORDED', request_id, fingerprint, actor, 'FROZEN', 'PAID', {
-                'amount_fen': amount, 'external_reference_masked': masked,
+                'amount_fen': amount, **PRINCIPAL_RETURN_FEE, 'external_reference_masked': masked,
                 'external_reference_sha256': reference_digest, 'proof_sha256': proof,
                 'proof_ref': case.proof_ref, 'occurred_at': occurred_at.isoformat(),
                 'frozen_before': frozen_before, 'frozen_after': wallet.frozen_amount,
