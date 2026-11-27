@@ -6,20 +6,25 @@ export interface AddonProposalTarget {
   caseRequestId: string
   accounts: number[]
   segments: number[]
+  coinUnitsPerCoin?: 100
 }
 export interface AddonFirstIntent {
   target: AddonProposalTarget
-  payload: { create_only: true; case_id: number; case_request_id: string; request_id: string; amount_raw: number; explanation: string; affected_provider_account_ids: number[] }
+  payload: { create_only: true; case_id: number; case_request_id: string; request_id: string; amount_raw: number; explanation: string; affected_provider_account_ids: number[]; coin_units_per_coin?: 100 }
 }
 export const positiveId = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0
 export const validScopeIds = (value: unknown): value is number[] => Array.isArray(value) && value.length > 0 && value.every(positiveId) && new Set(value).size === value.length
 const sameIds = (actual: unknown, expected: number[]) => Array.isArray(actual) && actual.length === expected.length &&
   validScopeIds(actual) && validScopeIds(expected) && expected.every(value => actual.includes(value))
 
-export function integerCoinRefund(value: string): number | null {
+export function validCoinRefund(value: unknown, units: 10 | 100 = 10): value is number {
+  return positiveId(value) && value <= 2147483647 * (units / 10) && value % units === 0
+}
+
+export function integerCoinRefund(value: string, units: 10 | 100 = 10): number | null {
   if (!/^[1-9]\d{0,8}$/.test(value)) return null
-  const raw = BigInt(value) * 10n
-  return raw <= 2147483647n ? Number(raw) : null
+  const raw = Number(value) * units
+  return validCoinRefund(raw, units) ? raw : null
 }
 
 export function proposalsForCase(value: unknown, target: AddonProposalTarget): Data[] {
@@ -35,6 +40,7 @@ export function firstProposalBlocker(rows: Data[], target: AddonProposalTarget):
 
 export function verifyProposalScope(proposal: Data, target: AddonProposalTarget) {
   if (!positiveId(proposal?.id) || proposal.payment_id !== target.paymentId || proposal.case_id !== target.caseId || proposal.case_request_id !== target.caseRequestId ||
+    proposal.coin_units_per_coin !== target.coinUnitsPerCoin ||
     !Array.isArray(proposal.participants) || !sameIds(proposal.participants.map((person: Data) => person.account_id), target.accounts) ||
     !proposal.participants.every((person: Data) => Array.isArray(person.share_plan)) ||
     !sameIds(proposal.participants.flatMap((person: Data) => person.share_plan.map((share: Data) => share.segment_id)), target.segments)) {
@@ -50,19 +56,23 @@ export function parseFirstIntent(raw: string | null, current: AddonProposalTarge
     const target = value?.target
     const p = value?.payload
     if (target?.orderId === current.orderId && target.paymentId === current.paymentId && target.caseId === current.caseId &&
+      target.coinUnitsPerCoin === current.coinUnitsPerCoin &&
       positiveId(target.orderId) && positiveId(target.paymentId) && positiveId(target.caseId) && validScope(target) &&
       p?.create_only === true && p.case_id === target.caseId && p.case_request_id === target.caseRequestId &&
       typeof p.request_id === "string" && p.request_id.trim() === p.request_id && p.request_id.length > 0 && p.request_id.length <= 64 &&
-      Number.isSafeInteger(p.amount_raw) && p.amount_raw > 0 && p.amount_raw <= 2147483647 && p.amount_raw % 10 === 0 &&
+      p.coin_units_per_coin === target.coinUnitsPerCoin && validCoinRefund(p.amount_raw, target.coinUnitsPerCoin) &&
       typeof p.explanation === "string" && p.explanation.trim().length >= 2 && p.explanation.length <= 1000 &&
       sameIds(p.affected_provider_account_ids, target.accounts) &&
-      Object.keys(p).sort().join(",") === "affected_provider_account_ids,amount_raw,case_id,case_request_id,create_only,explanation,request_id") return value
+      Object.keys(p).sort().join(",") === (target.coinUnitsPerCoin
+        ? "affected_provider_account_ids,amount_raw,case_id,case_request_id,coin_units_per_coin,create_only,explanation,request_id"
+        : "affected_provider_account_ids,amount_raw,case_id,case_request_id,create_only,explanation,request_id")) return value
   } catch { /* Do not silently replace an unknown first creation. */ }
   throw new Error("原加购方案请求记录无法核对，请保留浏览器记录并联系管理员。")
 }
 
 export function validScope(target: AddonProposalTarget): boolean {
   return positiveId(target.orderId) && positiveId(target.paymentId) && positiveId(target.caseId) &&
+    (target.coinUnitsPerCoin === undefined || target.coinUnitsPerCoin === 100) &&
     typeof target.caseRequestId === "string" && target.caseRequestId.trim().length > 0 && target.caseRequestId.length <= 64 &&
     validScopeIds(target.accounts) && validScopeIds(target.segments)
 }

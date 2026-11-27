@@ -144,7 +144,7 @@ def verify_locked(event):
                     raise ValidationError('成就积分退款原时点凭证待核对')
             if not Transaction.objects.filter(order=order, wallet__account_id=event.account_id,
                     tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
-                    amount=-item['paid'], created_at__lte=event.decided_at).exists():
+                    amount__lt=0, created_at__lte=event.decided_at).exists():
                 raise ValidationError('成就主单原付款时点待核对')
         for item in data['addons']:
             addon = OrderAddonConsumption.objects.select_related('payment__intent',
@@ -172,7 +172,7 @@ def verify_locked(event):
                     or len(set(segment_ids)) != len(segment_ids)):
                 raise ValidationError('成就加购原结算清单缺失')
             ordinary = list(addon.payment.settlements.filter(settled_at__lte=addon.confirmed_at)
-                .select_related('segment__attribution', 'report', 'order_settlement',
+                .select_related('segment__attribution', 'report', 'order_settlement', 'precise_settlement',
                     'refund_settlement__posting__points_refund__redemption', 'income_transaction__wallet').order_by('pk'))
             segmented = list(addon.payment.segment_settlements.filter(settled_at__lte=addon.confirmed_at)
                 .select_related('segment__attribution', 'report', 'manifest', 'income_transaction__wallet').order_by('pk'))
@@ -183,11 +183,20 @@ def verify_locked(event):
                 if row.segment.attribution.order_id != item['order_id'] or row.settled_at > addon.confirmed_at:
                     raise ValidationError('成就加购收益归属待核对')
                 if row in ordinary:
-                    parent = (row.order_settlement.order_id if row.order_settlement_id else
+                    parent = ((row.precise_settlement or row.order_settlement).order_id
+                              if row.precise_settlement_id or row.order_settlement_id else
                               row.refund_settlement.posting.points_refund.redemption.order_id)
                     if (parent != item['order_id'] or row.report.order_id != item['order_id']
                             or row.report.provider_account_id != row.segment.provider_account_id):
                         raise ValidationError('成就加购报单归属待核对')
+                    if row.precise_settlement_id:
+                        from orders.precise_settlement import verify_plan
+                        from orders.settlement import SettlementError
+                        order = addon.payment.intent.order
+                        try:
+                            verify_plan(order, row.precise_settlement, list(order.providers.order_by('pk')))
+                        except SettlementError as exc:
+                            raise ValidationError('成就加购百分位结算凭证待核对') from exc
                 elif row.manifest.order_id != item['order_id'] or row.report.segment_id != row.segment_id:
                     raise ValidationError('成就转单加购报单归属待核对')
                 tx = row.income_transaction

@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .aftersale_scope import applies_to, normalize_scope
 from .points_business_access import scoped_addon_refund_action
 from .addon_refund_lifecycle import protect_addon_refund
@@ -105,18 +105,21 @@ def _locked(order_id, payment_id, *, case_id=None, expected_case_request_id=None
 
 
 def _remaining(payment):
-    return sum(row.amount - row.refunded_amount for row in payment.allocations.all())
+    total = sum(row.amount - row.refunded_amount for row in payment.allocations.all())
+    return payment.business_amount(total)
 
 
 def _source_plan(payment, amount):
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     allocations = list(payment.allocations.order_by('pk'))
+    units = payment.coin_units_per_coin
     try:
         planned = plan_refund([RefundablePart(row.pk, row.kind, row.amount, row.refunded_amount)
-                               for row in allocations], amount)
+                               for row in allocations], payment.funding_amount(amount))
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
-    return [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': planned[row.pk]}
+    return [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': planned[row.pk],
+             **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}
             for row in allocations if planned[row.pk]]
 
 
@@ -253,8 +256,7 @@ def _execution_receipt(proposal, refund):
             or proposal.case.order_id != intent.order_id or refund.amount != proposal.amount or refund.amount <= 0
             or intent.buyer_id != intent.order.customer_account_id or credit.wallet.account_id != intent.buyer_id
             or debit.order_id is not None or debit.wallet.account_id != intent.buyer_id
-            or debit.tx_type != 'PAY' or debit.status != 'SUCCESS' or debit.coin_units_per_coin != LEGACY_COIN_UNITS
-            or debit.amount != -intent.amount
+            or debit.tx_type != 'PAY' or debit.status != 'SUCCESS' or not payment.matches_buyer_debit_amount()
             or debit.balance_after != debit.balance_before + debit.amount
             or debit.reversal_of_id or debit.reversals.exists()
             or debit.operator_account_id != payment.operator_id
@@ -265,8 +267,16 @@ def _execution_receipt(proposal, refund):
             or not debit.created_at <= credit.created_at <= refund.created_at
             or credit.reversal_of_id or credit.reversals.exists()):
         return None
+    units = payment.coin_units_per_coin
+    if units == COIN_HUNDREDTHS:
+        from .addon_payment import verify_receipt
+        try:
+            verify_receipt(payment)
+        except ValidationError:
+            return None
     return {'refund_id': refund.pk, 'buyer_transaction_id': credit.pk,
-            'amount_raw': refund.amount, 'executed_at': refund.created_at,
+            'amount_raw': convert_coin_units(refund.amount, LEGACY_COIN_UNITS, units), 'executed_at': refund.created_at,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             **({'wallet_amount': credit.amount, 'wallet_coin_units_per_coin': credit.coin_units_per_coin}
                if credit.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
 
@@ -299,6 +309,11 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                   and (ordinary_paid_after_main or not order.providers.filter(settled_at__isnull=False).exists())
                   and 0 < proposal.amount <= _remaining(payment))
     production = production or (transferred and 0 < proposal.amount <= _remaining(payment))
+    units = payment.coin_units_per_coin
+    if units != LEGACY_COIN_UNITS:
+        from .precise_addon import refundable
+        production = (proposal.case.addon_payment_id == payment.pk
+                      and proposal.amount == payment.intent.amount and refundable(order, payment))
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
@@ -347,7 +362,22 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                            'decided_at': row.decided_at} for row in proposal.decisions.order_by('pk')
                           if not is_provider or row.account_id == account.pk or row.role == 'BOSS'],
             'created_at': proposal.created_at, 'accepted_at': proposal.accepted_at,
-            'refund_executed': executed, 'execution_available': (enabled() or production) and proposal.status == 'ACCEPTED' and not executed}
+            'refund_executed': executed,
+            'execution_available': (production or (units == LEGACY_COIN_UNITS and enabled()))
+                and proposal.status == 'ACCEPTED' and not executed}
+    if units != LEGACY_COIN_UNITS:
+        data['coin_units_per_coin'] = units
+        for item in [data, *data['participants'], *(entry for person in data['participants']
+                                                    for entry in (person['addon_deductions'] or []))]:
+            for key, amount in item.items():
+                if key.endswith('_raw') and amount is not None:
+                    item[key] = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+        for person in data['participants']:
+            person['share_plan'] = [
+                {key: value if key == 'segment_id' else convert_coin_units(value, LEGACY_COIN_UNITS, units)
+                 for key, value in share.items()}
+                for share in person['share_plan']
+            ]
     if account is not None and account.account_type == 'STAFF':
         data['case_request_id'] = proposal.case_request_id
         if proposal.created_by_id == account.pk:
@@ -381,11 +411,13 @@ class StaffAddonRefundProposalView(APIView):
         if not isinstance(body, Mapping):
             raise ValidationError('请填写退款方案')
         request_id, amount, explanation = body.get('request_id'), body.get('amount_raw'), body.get('explanation')
+        units = body.get('coin_units_per_coin', LEGACY_COIN_UNITS)
         if (not {'request_id', 'amount_raw', 'explanation'} <= set(body)
                 or set(body) - {'request_id', 'amount_raw', 'explanation', 'affected_provider_account_ids', 'case_id',
-                                'create_only', 'case_request_id'}
+                                'create_only', 'case_request_id', 'coin_units_per_coin'}
                 or not isinstance(request_id, str) or not 1 <= len(request_id.strip()) <= 64
-                or type(amount) is not int or amount <= 0 or amount % 10
+                or type(units) is not int or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                or type(amount) is not int or not 0 < amount <= coin_amount_limit(units) or amount % units
                 or not isinstance(explanation, str) or not 2 <= len(explanation.strip()) <= 1000):
             raise ValidationError('请填写整数店币退款金额和协商说明')
         selected = body.get('affected_provider_account_ids')
@@ -407,6 +439,9 @@ class StaffAddonRefundProposalView(APIView):
         request_id, explanation = request_id.strip(), explanation.strip()
         order, case, payment = _locked(order_id, payment_id, case_id=case_id,
                                        expected_case_request_id=case_request_id)
+        if units != payment.coin_units_per_coin:
+            raise AddonRefundProposalConflict('加购原付款单位已变化，请重新核对')
+        amount = convert_coin_units(amount, units, LEGACY_COIN_UNITS)
         proposals = payment.refund_proposals.all()
         previous = proposals.filter(request_id=request_id).first()
         if previous:
@@ -428,6 +463,11 @@ class StaffAddonRefundProposalView(APIView):
             raise AddonRefundProposalConflict('该加购已有退款方案，请刷新核对原方案')
         if amount > _remaining(payment):
             raise ValidationError('退款金额超过加购未退款金额')
+        if units != LEGACY_COIN_UNITS:
+            from .precise_addon import refundable
+            if (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]
+                    or amount != payment.intent.amount or not refundable(order, payment)):
+                raise ValidationError('当前百分位加购仅支持未结算的原本金全退')
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible

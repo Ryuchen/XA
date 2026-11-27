@@ -7,7 +7,7 @@ from stores.db import transaction
 from engagement.models import PointFundingLot
 from users.models import EscortProfile
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from .addon_refund import _locked, _source_plan
 from .financial_lock import lock_order_money
@@ -347,6 +347,13 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     usage_receipts = prelock_addon_receipts(order, payment_id=payment_id)
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
     production_addon = ordinary_addon_eligible(order, allow_open=True)
+    native = OrderAddonPayment.objects.select_related('intent').filter(pk=payment_id, intent__order=order,
+        intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS).first()
+    if native:
+        from .precise_addon import refundable
+        if not refundable(order, native):
+            raise ValidationError('百分位加购原付款或未结算收益待核对')
+        production_addon = True
     from .ordinary_transfer_capability import permits as ordinary_transfer_permits
     # Pending handovers are checked under lock below and invalidated only when
     # this refund actually changes their responsibility or earnings.
@@ -475,6 +482,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             raise ValidationError('追加加购退款尚未开放')
     case_id = OrderAddonRefundProposal.objects.filter(pk=proposal_id, payment_id=payment_id).values_list('case_id', flat=True).first()
     order, case, payment = _locked(order_id, payment_id, case_id=case_id)
+    if native and (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]):
+        raise ValidationError('百分位加购须关联原付款及履约段售后')
     from .points_voluntary_handover_event import entry_matches
     from .points_third_addon_refund import active as third_refund_active
     third_active = third_refund_active(order, payment)
@@ -859,9 +868,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if not buyer or not buyer.is_active:
         raise ValidationError('老板钱包不可用')
     buyer_units = buyer.coin_units_per_coin
+    source_units = payment.coin_units_per_coin
     wallet_amount = convert_coin_units(proposal.amount, LEGACY_COIN_UNITS, buyer_units)
     from .models import OrderPointsFundingAllocation
-    if buyer_units != LEGACY_COIN_UNITS and (
+    if (source_units > buyer_units or (buyer_units != LEGACY_COIN_UNITS and (
             not production_addon or transferred_addon or needs_integrated_processing(order)
             or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
             or proposal.amount != payment.intent.amount or payment.refund_records.exists() or payment.handovers.exists()
@@ -869,7 +879,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or any(wallet_deduction or deposit_deduction for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or payment.allocations.exclude(kind='PREPAID').exists()
             or buyer.pk != payment.buyer_transaction.wallet_id
-            or buyer.balance + wallet_amount > coin_amount_limit(buyer_units)):
+            or buyer.balance + wallet_amount > coin_amount_limit(buyer_units)))):
         raise ValidationError('加购退款的本金或钱包单位待核对')
     from engagement.refunds import lock_refund_vip_operation
     vip_operation = lock_refund_vip_operation()
@@ -885,7 +895,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         if buyer_units != LEGACY_COIN_UNITS and lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None:
             raise ValidationError('原充值批次赠送余额待核对')
         fields = {'remaining', *funding_lot_in_units(lot, buyer_units)}
-        restored = convert_coin_units(amount, LEGACY_COIN_UNITS, buyer_units)
+        restored = convert_coin_units(amount, source_units, buyer_units)
         lot.remaining += restored
         if lot.kind == PointFundingLot.Kind.RECHARGE and allocation.kind == 'GIFT':
             lot.gift_remaining += restored

@@ -5,7 +5,7 @@ from django.db.models import F, Q
 
 from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 def points_refund_event_time(proof):
@@ -88,8 +88,10 @@ def _verified_addon_costs(addons, start, end):
                     return None
                 refund_at = tx.created_at
                 expected = plan_refund([RefundablePart(row.pk, row.kind, row.amount, returned[row.pk])
-                                        for row in allocations], refund.amount)
-                expected_plan = [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': expected[row.pk]}
+                                        for row in allocations], addon.funding_amount(refund.amount))
+                expected_plan = [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': expected[row.pk],
+                                  **({'coin_units_per_coin': addon.coin_units_per_coin}
+                                     if addon.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
                                  for row in allocations if expected[row.pk]]
                 if refund.proposal.source_plan != expected_plan:
                     return None
@@ -98,8 +100,8 @@ def _verified_addon_costs(addons, start, end):
                 if start <= refund_at < end:
                     result['provider'] -= (refund.addon_pending_deduction + refund.main_pending_deduction
                                            + refund.wallet_deduction + refund.deposit_deduction)
-                    result['gift_compensation'] -= sum(item['amount_raw'] for item in expected_plan
-                                                       if item['kind'] in ('GIFT', 'COMPENSATION'))
+                    result['gift_compensation'] -= addon.business_amount(sum(
+                        item['amount_raw'] for item in expected_plan if item['kind'] in ('GIFT', 'COMPENSATION')))
             if any(row.refunded_amount != returned[row.pk] for row in allocations):
                 return None
     except (ValidationError, FundingPlanError):
@@ -187,7 +189,7 @@ def period_revenue(start, end):
     for row in related_addons.values():
         tx = row.buyer_transaction
         if (row.paid_at > tx.created_at or tx.order_id is not None or tx.wallet.account_id != row.intent.buyer_id or tx.tx_type != 'PAY'
-                or tx.status != 'SUCCESS' or tx.coin_units_per_coin != LEGACY_COIN_UNITS or tx.amount != -row.intent.amount
+                or tx.status != 'SUCCESS' or not row.matches_buyer_debit_amount()
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.intent.order_id)
     for row in addon_refunds:
@@ -430,6 +432,44 @@ def points_negotiation_cost(order, start, end):
     }
 
 
+def _precise_service_payment_cost(order_id, start, end):
+    from django.conf import settings
+    from rest_framework.exceptions import ValidationError
+    from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from orders.financial_lock import lock_order_money
+    from orders.precise_settlement import verify_plan
+    from orders.precise_settlement_models import OrderPreciseSettlement
+    from orders.settlement import SettlementError
+    from stores.db import transaction
+
+    try:
+        with transaction.atomic():
+            if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
+                from .payroll_event_barrier import lock_payment_refund_events
+                lock_payment_refund_events()
+            order = Order.objects.select_for_update().get(pk=order_id)
+            lock_order_money()
+            plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
+            if not plan:
+                return None
+            shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
+            original = verify_default_principal_posting(order, plan.payment.wallet)
+            sources = verified_sources(order, original)
+            if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                return None
+            addons = list(OrderAddonPayment.objects.filter(intent__order=order)
+                          .select_related('intent', 'buyer_transaction__wallet'))
+            costs = _verified_addon_costs(addons, start, end)
+            if costs is None:
+                return None
+            units = plan.coin_units_per_coin
+            main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
+            return {'provider': main + convert_coin_units(costs['provider'], LEGACY_COIN_UNITS, units),
+                    'coin_units_per_coin': units, 'referral': 0, 'gift_compensation': costs['gift_compensation']}
+    except (SettlementError, ValidationError, ValueError):
+        return None
+
+
 def service_payment_cost(order, start, end):
     """Cost a main payment and any add-on events with intact snapshots.
 
@@ -458,6 +498,8 @@ def service_payment_cost(order, start, end):
             or OrderAddonHandover.objects.filter(payment__in=addons, status='ACCEPTED').exists()):
         return None
     payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', amount__lt=0).select_related('wallet'))
+    if len(payments) == 1 and payments[0].coin_units_per_coin == COIN_HUNDREDTHS:
+        return _precise_service_payment_cost(order.pk, start, end)
     assignments = list(order.providers.all())
     sources = list(OrderFundingAllocation.objects.filter(order=order).select_related('lot'))
     if (len(payments) != 1 or not _valid_assignments(order, assignments) or not sources

@@ -1,4 +1,4 @@
-import { positiveId, validScope, verifyProposalScope, type AddonProposalTarget } from "./addon-first-proposal.ts"
+import { positiveId, validCoinRefund, validScope, verifyProposalScope, type AddonProposalTarget } from "./addon-first-proposal.ts"
 type Data = Record<string, any>
 type Signature = { account_id: number; role: string; accepted: true; decided_at: string }
 export interface AddonExecutionIntent {
@@ -10,7 +10,6 @@ export interface AddonExecutionIntent {
   signatures: Signature[]
 }
 const time = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value))
-const amount = (value: unknown): value is number => positiveId(value) && value <= 2147483647 && value % 10 === 0
 function signatures(value: unknown, target: AddonProposalTarget): Signature[] {
   if (!Array.isArray(value) || value.length !== target.accounts.length + 1 ||
     value.some(item => !positiveId(item?.account_id) || item.accepted !== true || !time(item.decided_at)) ||
@@ -21,7 +20,7 @@ function signatures(value: unknown, target: AddonProposalTarget): Signature[] {
 }
 function signed(proposal: Data, target: AddonProposalTarget) {
   verifyProposalScope(proposal, target)
-  if (!validScope(target) || proposal.status !== "ACCEPTED" || !time(proposal.accepted_at) || !amount(proposal.amount_raw) || typeof proposal.explanation !== "string" || proposal.explanation.trim().length < 2) throw new Error("方案状态、已签金额或工单范围待核对，暂不能执行。")
+  if (!validScope(target) || proposal.status !== "ACCEPTED" || !time(proposal.accepted_at) || !validCoinRefund(proposal.amount_raw, target.coinUnitsPerCoin) || typeof proposal.explanation !== "string" || proposal.explanation.trim().length < 2) throw new Error("方案状态、已签金额或工单范围待核对，暂不能执行。")
   return signatures(proposal.decisions, target)
 }
 export function captureAddonExecution(proposal: Data, target: AddonProposalTarget): AddonExecutionIntent {
@@ -40,7 +39,8 @@ export function parseAddonExecution(raw: string | null, current: AddonProposalTa
   try {
     const value = JSON.parse(raw)
     if (validScope(value?.target) && value.target.orderId === current.orderId && value.target.paymentId === current.paymentId &&
-      value.target.caseId === current.caseId && positiveId(value.proposalId) && amount(value.amountRaw) &&
+      value.target.caseId === current.caseId && value.target.coinUnitsPerCoin === current.coinUnitsPerCoin &&
+      positiveId(value.proposalId) && validCoinRefund(value.amountRaw, current.coinUnitsPerCoin) &&
       typeof value.explanation === "string" && value.explanation.trim().length >= 2 && time(value.acceptedAt) &&
       JSON.stringify(signatures(value.signatures, value.target)) === JSON.stringify(value.signatures)) return value
   } catch { /* Never replace an unreadable execution result. */ }
@@ -51,6 +51,7 @@ export function verifiedAddonExecution(proposal: Data, intent: AddonExecutionInt
   sameSignedProposal(proposal, intent)
   const proof = proposal.execution_receipt
   if (proposal.refund_executed !== true || !positiveId(proof?.refund_id) || !positiveId(proof.buyer_transaction_id) ||
+    proof.coin_units_per_coin !== intent.target.coinUnitsPerCoin ||
     proof.amount_raw !== intent.amountRaw || !time(proof.executed_at)) throw new Error("原方案退款及返款流水凭证尚未核实，原执行记录继续保留。")
   return proposal
 }
@@ -101,14 +102,16 @@ export type ExactAddonExecutionOutcome =
   | { status: "not-executed" | "unknown"; message: string }
 /** This receipt proves an original refund only. It never grants execution eligibility. */
 function inspectExactReceipt(data: Data, target: AddonProposalTarget, proposalId: number, expectedAmount?: number): ExactAddonExecutionOutcome {
-  if (!validScope(target) || !positiveId(proposalId) || expectedAmount !== undefined && !amount(expectedAmount) ||
+  if (!validScope(target) || !positiveId(proposalId) || expectedAmount !== undefined && !validCoinRefund(expectedAmount, target.coinUnitsPerCoin) ||
     data?.order_id !== target.orderId || data.payment_id !== target.paymentId ||
     data.proposal_id !== proposalId || data.case_id !== target.caseId || data.case_request_id !== target.caseRequestId) throw new Error("精确退款凭证与原订单、付款、方案或工单轮次不一致，请保留原记录。")
   if (data.refund_executed === false && data.execution_receipt === null) return { status: "not-executed", message: "服务端尚未记录原方案退款。原执行记录继续保留；此查询不表示当前可以执行。" }
   if (data.refund_executed === true && data.execution_receipt === null) return { status: "unknown", message: "原方案已有退款记录，返款流水凭证仍待核对。原执行记录继续保留。" }
   const proof = data.execution_receipt
   if (data.refund_executed !== true || !positiveId(proof?.refund_id) || !positiveId(proof.buyer_transaction_id) ||
-    !amount(proof.amount_raw) || expectedAmount !== undefined && proof.amount_raw !== expectedAmount || !time(proof.executed_at)) throw new Error("精确退款凭证的金额、退款或返款流水信息无法核对，请保留原记录。")
+    proof.coin_units_per_coin !== target.coinUnitsPerCoin ||
+    !validCoinRefund(proof.amount_raw, target.coinUnitsPerCoin) ||
+    expectedAmount !== undefined && proof.amount_raw !== expectedAmount || !time(proof.executed_at)) throw new Error("精确退款凭证的金额、退款或返款流水信息无法核对，请保留原记录。")
   return { status: "verified", receipt: { id: data.proposal_id, order_id: data.order_id, payment_id: data.payment_id,
     case_id: data.case_id, case_request_id: data.case_request_id, refund_executed: true, execution_receipt: proof } }
 }

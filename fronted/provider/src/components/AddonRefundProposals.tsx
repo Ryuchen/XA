@@ -39,7 +39,7 @@ const statuses: Record<string, string> = {
   SUPERSEDED: "已有更新方案",
 }
 const buttonClass = "min-h-11 rounded-md border px-3 py-2 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-const amount = (value: number) => Number.isSafeInteger(value) ? `${formatXaCoin(value)} ${coinUnit()}` : "待核对"
+const amount = (value: number, units?: 100) => Number.isSafeInteger(value) ? `${formatXaCoin(value, units)} ${coinUnit()}` : "待核对"
 const positiveId = (value: number | null | undefined): value is number =>
   Number.isSafeInteger(value) && Number(value) > 0
 
@@ -192,10 +192,10 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
       <div className="space-y-1">
         <p className="font-medium">{proposal.addon_name}</p>
         <p>{statuses[proposal.status] || "方案状态待核对"}{proposal.case_id ? ` · 售后工单 ${proposal.case_id}` : ""}</p>
-        <p>方案退款金额 · {amount(proposal.amount_raw)}</p>
+        <p>方案退款金额 · {amount(proposal.amount_raw, proposal.coin_units_per_coin)}</p>
         {role === "provider" && <>
-          <p>本人承担 · {amount(proposal.provider_burden_raw)}</p>
-          <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw)}</p>
+          <p>本人承担 · {amount(proposal.provider_burden_raw, proposal.coin_units_per_coin)}</p>
+          <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw, proposal.coin_units_per_coin)}</p>
         </>}
         <p className="whitespace-pre-wrap break-words">{proposal.explanation}</p>
       </div>

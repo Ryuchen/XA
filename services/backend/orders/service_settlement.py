@@ -205,6 +205,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     precision = OrderPreciseSettlement.objects.select_for_update().filter(order=order).first()
     units = payments[0].coin_units_per_coin
     precise_shares = {}
+    addon = None
     legacy_wallet_conversion = False
     if precision or units != LEGACY_COIN_UNITS:
         if not precision or precision.payment_id != payments[0].pk or precision.coin_units_per_coin != units:
@@ -220,10 +221,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
             raise SettlementError('百分位分账缺少完整原本金来源')
         precise_shares = verify_plan(order, precision, rows, clock=clock)
+        from .precise_addon import amounts_for_order
+        addon = amounts_for_order(order, precision)
     else:
         from .precise_settlement import legacy_wallet_conversion_supported
         legacy_wallet_conversion = legacy_wallet_conversion_supported(order, rows)
 
+    main_deduction = addon.main_deduction if addon else 0
     planned = [item[3] for item in participants]
     if sum(planned) != order.provider_income or (rows and sum(item[0].settlement_base for item in participants) != order.amount):
         raise SettlementError('订单陪玩份额与订单快照不一致，请先核对')
@@ -252,7 +256,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 if mapped != account_id:
                     raise SettlementError('已结算陪玩账号归属待核对')
                 credits = credits.filter(wallet__account_id=account_id)
-            posted_amount = precise_shares[row.pk].provider_income if precision else amount
+            posted_amount = precise_shares[row.pk].provider_income - main_deduction if precision else amount
             credits = list(credits[:2])
             if len(credits) != (1 if posted_amount else 0):
                 raise SettlementError('已结算陪玩收益流水待核对')
@@ -283,10 +287,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
         from .precise_settlement import lock_recipients
         lock_recipients(precision, precise_shares, profiles)
+        if addon:
+            profile = profiles.get(order.provider_id)
+            if not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
+                raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
     for row, user_id, account_id, amount in eligible:
         share = precise_shares.get(row.pk) if row else None
-        posted_amount = share.provider_income if share else amount
+        posted_amount = share.provider_income - main_deduction if share else amount
         profile = profiles.get(user_id)
         allow_conversion = bool(legacy_wallet_conversion and profile and profile.account_id == account_id
                                 and profile.deposit_mode == 'CASH' and profile.deposit_paid >= profile.effective_deposit_required)
@@ -333,7 +341,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 from .referral_evidence import record_referral_principal
                 record_referral_principal(inviter)
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
-        shop = _credit_wallet(order=order, amount=precision.shop_income if precision else order.shop_income,
+        shop = _credit_wallet(order=order, amount=precision.shop_income + main_deduction if precision else order.shop_income,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
@@ -342,6 +350,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             precision.shop_transaction = shop
             precision.finalized_at = now
             precision.save(update_fields=['shop_transaction', 'finalized_at'])
+        if addon:
+            from .precise_addon import post_addon
+            post_addon(order, precision, addon, reports[order.provider_id], trace_id)
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock)
         order.settled_at = now

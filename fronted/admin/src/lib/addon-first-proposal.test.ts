@@ -15,6 +15,17 @@ test("人民币与店币单位不混用，整数店币转换为十倍内部单�
   assert.equal(integerCoinRefund("50"), 500)
   for (const value of ["", "0", "-1", "1.5", "1e2", " 50", "214748365", "9007199254740993"]) assert.equal(integerCoinRefund(value), null)
 })
+test("百分位退款按原付款单位恢复，拒绝同金额的另一单位回执", () => {
+  const exactTarget = { ...target, coinUnitsPerCoin: 100 as const }
+  const exact = { ...intent, target: exactTarget,
+    payload: { ...intent.payload, amount_raw: 5000, coin_units_per_coin: 100 as const } }
+  assert.equal(integerCoinRefund("50", exactTarget.coinUnitsPerCoin), 5000)
+  assert.deepEqual(parseFirstIntent(JSON.stringify(exact), exactTarget), exact)
+  const exactProposal = { ...proposal, amount_raw: 5000, coin_units_per_coin: 100 }
+  assert.equal(checkedFirstProposal(exactProposal, exact).id, proposal.id)
+  assert.throws(() => checkedFirstProposal({ ...exactProposal, coin_units_per_coin: 10 }, exact), /范围/)
+  assert.throws(() => parseFirstIntent(JSON.stringify(exact), target), /无法核对/)
+})
 test("同账号原段不能代替工单转回段，付款、工单和陪玩均须一致", () => {
   verifyProposalScope(proposal, target)
   for (const changed of [{ payment_id: 9 }, { case_id: 13 }, { participants: [{ account_id: 21, share_plan: [{ segment_id: 32 }] }] }, { participants: [{ account_id: 20, share_plan: [{ segment_id: 30 }] }] }]) assert.throws(() => verifyProposalScope({ ...proposal, ...changed }, target), /范围/)

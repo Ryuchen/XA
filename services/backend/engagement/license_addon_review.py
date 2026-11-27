@@ -54,6 +54,7 @@ def _verify_payment_and_refund_history(consumption):
     """Prove both the current net and the source baseline at confirmation."""
     from orders.addon_payment import verify_receipt
     payment = consumption.payment
+    from wallet.money import LEGACY_COIN_UNITS
     verify_receipt(payment)
     if consumption.confirmed_at < payment.paid_at:
         raise ValidationError('加购实销早于付款，请先核对')
@@ -71,26 +72,28 @@ def _verify_payment_and_refund_history(consumption):
                 raise ValidationError('加购退款来源快照无效')
             pk, amount, kind = part.get('allocation_id'), part.get('amount_raw'), part.get('kind')
             if (type(pk) is not int or pk not in allocations or pk in seen
-                    or type(amount) is not int or amount <= 0 or kind != allocations[pk].kind):
+                    or type(amount) is not int or amount <= 0 or kind != allocations[pk].kind
+                    or part.get('coin_units_per_coin', LEGACY_COIN_UNITS) != payment.coin_units_per_coin):
                 raise ValidationError('加购退款来源与原付款不一致')
             seen.add(pk)
             totals[pk] += amount
             refund_total += amount
             if refund.created_at <= consumption.confirmed_at and kind == 'PREPAID':
                 original_principal += amount
-        if refund_total != refund.amount:
+        if refund_total != payment.funding_amount(refund.amount):
             raise ValidationError('加购退款来源合计不一致')
     if any(totals[pk] != row.refunded_amount or totals[pk] > row.amount for pk, row in allocations.items()):
         raise ValidationError('加购累计退款与原付款来源不一致')
     decisions = consumption.license_decisions
     points = decisions.get('points') if isinstance(decisions, dict) else None
-    if not isinstance(points, dict) or points.get('refunded_principal_at_decision') != original_principal:
+    if not isinstance(points, dict) or points.get('refunded_principal_at_decision') != payment.business_amount(original_principal):
         raise ValidationError('加购实销时本金退款与授权快照不一致')
 
 
 def _denial_baseline(consumption):
     """Validate original facts without depending on later refund state."""
     payment, terms, decisions = consumption.payment, consumption.payment.benefit_terms, consumption.license_decisions
+    from wallet.money import LEGACY_COIN_UNITS
     if not isinstance(terms, dict) or not isinstance(decisions, dict):
         raise ValidationError('加购原会员或授权快照缺失')
     vip, points = decisions.get('vip'), decisions.get('points')
@@ -111,7 +114,7 @@ def _denial_baseline(consumption):
             or payment.principal != intent.principal or intent.amount != intent.principal + intent.gift + intent.compensation
             or consumption.confirmed_at < payment.paid_at or debit.wallet.account_id != intent.buyer_id
             or debit.order_id is not None or debit.tx_type != 'PAY' or debit.status != 'SUCCESS'
-            or debit.amount != -intent.amount or debit.reversal_of_id
+            or not payment.matches_buyer_debit_amount() or debit.reversal_of_id
             or debit.operator_account_id != payment.operator_id
             or debit.balance_after != debit.balance_before + debit.amount
             or type(terms.get('vip_enabled')) is not bool or type(terms.get('points_enabled')) is not bool
@@ -121,12 +124,12 @@ def _denial_baseline(consumption):
             or consumption.awarded_points or consumption.points_ledger_id):
         raise ValidationError('加购原付款或实销事实待核对')
     allocations = {row.pk: row for row in payment.allocations.select_related('lot')}
-    if (not allocations or sum(row.amount for row in allocations.values()) != intent.amount
+    if (not allocations or sum(row.amount for row in allocations.values()) != payment.funding_amount(intent.amount)
             or any(row.lot.account_id != intent.buyer_id or row.kind not in ('PREPAID', 'GIFT', 'COMPENSATION')
                    or row.amount <= 0 for row in allocations.values())
-            or sum(row.amount for row in allocations.values() if row.kind == 'PREPAID') != intent.principal
-            or sum(row.amount for row in allocations.values() if row.kind == 'GIFT') != intent.gift
-            or sum(row.amount for row in allocations.values() if row.kind == 'COMPENSATION') != intent.compensation):
+            or sum(row.amount for row in allocations.values() if row.kind == 'PREPAID') != payment.funding_amount(intent.principal)
+            or sum(row.amount for row in allocations.values() if row.kind == 'GIFT') != payment.funding_amount(intent.gift)
+            or sum(row.amount for row in allocations.values() if row.kind == 'COMPENSATION') != payment.funding_amount(intent.compensation)):
         raise ValidationError('加购原付款来源待核对')
     totals = {pk: 0 for pk in allocations}
     baseline = 0
@@ -135,7 +138,7 @@ def _denial_baseline(consumption):
         returned, plan = refund.buyer_transaction, refund.proposal.source_plan
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk
                 or refund.proposal.status != 'ACCEPTED' or returned.wallet_id != debit.wallet_id
-                or returned.tx_type != 'REFUND' or returned.status != 'SUCCESS' or returned.amount != refund.amount
+                or returned.tx_type != 'REFUND' or returned.status != 'SUCCESS' or not refund.matches_buyer_credit_amount()
                 or returned.order_id is not None
                 or returned.balance_after != returned.balance_before + returned.amount
                 or not isinstance(plan, list) or not plan):
@@ -146,15 +149,17 @@ def _denial_baseline(consumption):
                 raise ValidationError('加购实销前退款来源待核对')
             pk, units, kind = part.get('allocation_id'), part.get('amount_raw'), part.get('kind')
             if (type(pk) is not int or pk not in allocations or pk in seen or type(units) is not int or units <= 0
-                    or kind != allocations[pk].kind):
+                    or kind != allocations[pk].kind
+                    or part.get('coin_units_per_coin', LEGACY_COIN_UNITS) != payment.coin_units_per_coin):
                 raise ValidationError('加购实销前退款来源与原付款不一致')
             seen.add(pk)
             totals[pk] += units
             amount += units
             if kind == 'PREPAID':
                 baseline += units
-        if amount != refund.amount:
+        if amount != payment.funding_amount(refund.amount):
             raise ValidationError('加购实销前退款金额不一致')
+    baseline = payment.business_amount(baseline)
     points_baseline, expected = points.get('refunded_principal_at_decision'), points.get('points_at_decision_hundredths')
     rate, multiplier = terms.get('points_rate'), terms.get('birthday_multiplier')
     if (any(totals[pk] > row.amount for pk, row in allocations.items()) or points_baseline != baseline

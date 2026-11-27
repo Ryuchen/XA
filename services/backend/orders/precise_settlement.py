@@ -154,7 +154,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS or not _ordinary_service(order)
-            or order.refund_records.exists() or order.addon_intents.filter(payment__isnull=False).exists()
+            or order.refund_records.exists()
             or order.payment_status != order.PaymentStatus.PAID
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
@@ -170,6 +170,10 @@ def verify_plan(order, plan, assignments, *, clock=None):
     if count == 1 and (order.provider_id, order.provider_account_id) != (
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
+    from .precise_addon import amounts_for_order, verified_credits
+    addon = amounts_for_order(order, plan)
+    main_deduction = addon.main_deduction if addon else 0
+    shop_income = plan.shop_income + main_deduction
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:
         clock = require_clock(clock)
@@ -203,8 +207,9 @@ def verify_plan(order, plan, assignments, *, clock=None):
                                              report.audited_at, payment.created_at)):
                 raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
-        if share.posted_at and share.provider_income:
-            if (not _valid_credit(tx, order_id=order.pk, amount=share.provider_income,
+        provider_income = share.provider_income - main_deduction
+        if share.posted_at and provider_income:
+            if (not _valid_credit(tx, order_id=order.pk, amount=provider_income,
                     kind=Transaction.TxType.INCOME, units=units)
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
@@ -226,13 +231,14 @@ def verify_plan(order, plan, assignments, *, clock=None):
         if plan.finalized_at < max(row.posted_at for row in posted):
             raise SettlementError('百分位整单分账时间早于逐席入账')
         verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
-    if plan.finalized_at and plan.shop_income:
-        if (not _valid_credit(tx, order_id=order.pk, amount=plan.shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
+    if plan.finalized_at and shop_income:
+        if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
             raise SettlementError('已入账门店收益流水待核对')
         credits.add(tx.pk)
     elif tx:
         raise SettlementError('未入账或零额门店收益不应关联流水')
+    credits.update(verified_credits(order, plan, addon, shares))
     observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
         tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME]).values_list('pk', flat=True))
     if observed != credits:

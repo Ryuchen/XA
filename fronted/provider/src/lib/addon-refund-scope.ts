@@ -25,6 +25,7 @@ export type AddonRefundProposal = {
   case_id?: number
   addon_name: string
   amount_raw: number
+  coin_units_per_coin?: 100
   provider_burden_raw: number
   provider_income_retained_raw: number
   explanation: string
@@ -166,6 +167,7 @@ function addonRefundReceiptStatusMatches(proposal: AddonRefundProposal, accepted
 }
 
 export function addonRefundAmountsKnown(proposal: AddonRefundProposal, role: AddonRefundRole) {
+  if (proposal.coin_units_per_coin !== undefined && proposal.coin_units_per_coin !== 100) return false
   return addonRefundAmounts(proposal, role).every(value => nonnegativeInteger(value))
 }
 

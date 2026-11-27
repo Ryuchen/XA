@@ -179,15 +179,17 @@ def _precise_projection(order):
         prepare_order_settlement_display([order])
     from orders.precise_settlement import verify_plan
     from orders.precise_settlement_models import OrderPreciseSettlement
+    from orders.precise_addon import amounts_for_order
     from orders.settlement import SettlementError
     plan = OrderPreciseSettlement.objects.select_related(
         'payment__wallet', 'shop_transaction__wallet__user').get(pk=plan_id, order=order)
     try:
         shares = verify_plan(order, plan, order._display_shares)
+        addon = amounts_for_order(order, plan)
     except SettlementError:
-        result = (plan, None)
+        result = (plan, None, None)
     else:
-        result = (plan, shares)
+        result = (plan, shares, addon)
     order._display_precise_projection = result
     return result
 
@@ -203,10 +205,14 @@ def precise_order_income(order):
     projection = _precise_projection(order)
     if projection is None:
         return None
-    plan, shares = projection
+    plan, shares, addon = projection
+    provider_total = sum(row.provider_income for row in shares.values()) if shares else None
+    shop_total = plan.shop_income if shares else None
+    if addon:
+        provider_total += addon.provider - addon.main_deduction
+        shop_total += addon.shop + addon.main_deduction
     return {'coin_units_per_coin': plan.coin_units_per_coin,
-            'provider_income': sum(row.provider_income for row in shares.values()) if shares else None,
-            'shop_income': plan.shop_income if shares else None}
+            'provider_income': provider_total, 'shop_income': shop_total}
 
 
 def precise_report_income(report):
@@ -215,20 +221,25 @@ def precise_report_income(report):
     return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report)
 
 
-def precise_provider_income(order, account_id, user_id, *, report=None):
+def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):
     projection = _precise_projection(order)
     if projection is None:
         return None
-    plan, shares = projection
+    plan, shares, addon = projection
     share = (next((row for row in shares.values() if row.provider_id == user_id
                    and row.provider_account_id == account_id), None) if shares else None)
     known = share is not None
     if known and report is not None:
         from .reporting import report_has_valid_order_share
         known = report_has_valid_order_share(report)
+    income = share.provider_income if known else None
+    if addon and known:
+        income -= addon.main_deduction
+        if include_addons:
+            income += addon.provider
     return {'coin_units_per_coin': plan.coin_units_per_coin,
-            'expected_income': share.provider_income if known else None,
-            'posted_income': share.provider_income if known and share.posted_at else None,
+            'expected_income': income,
+            'posted_income': income if known and share.posted_at else None,
             'posted_at': share.posted_at if known else None}
 
 
@@ -259,7 +270,7 @@ def _order_settlement_status(order):
             return SETTLED if precise_gift_posting(order) else REVIEW
     precise = _precise_projection(order) if not getattr(order, '_display_order_only', False) else None
     if precise is not None:
-        plan, shares = precise
+        plan, shares, _ = precise
         return (SETTLED if plan.finalized_at else WAITING) if shares else REVIEW
     if not order.settled_at:
         if legacy_customer_settlement_reason(order):

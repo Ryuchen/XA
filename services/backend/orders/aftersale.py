@@ -121,6 +121,7 @@ class AfterSaleSerializer(EntityNumberModelSerializer):
     order_no = serializers.CharField(source='order.order_no', read_only=True)
     affected_provider_names = serializers.SerializerMethodField()
     completed_followup_supported = serializers.SerializerMethodField()
+    addon_payment_coin_units_per_coin = serializers.SerializerMethodField()
 
     def to_representation(self, instance):
         from copy import deepcopy
@@ -154,6 +155,13 @@ class AfterSaleSerializer(EntityNumberModelSerializer):
         from .negotiation_followup import completed_followup_execution_enabled
         return bool(obj.status == 'OPEN' and obj.order.status == Order.Status.COMPLETED
                     and completed_followup_execution_enabled())
+
+    def get_addon_payment_coin_units_per_coin(self, obj):
+        payment = obj.addon_payment if obj.addon_payment_id else None
+        if (payment and payment.buyer_transaction.status == 'SUCCESS' and payment.buyer_transaction.tx_type == 'PAY'
+                and payment.matches_buyer_debit_amount()):
+            return payment.coin_units_per_coin
+        return None
 
     def get_affected_provider_names(self, obj):
         ids = obj.affected_provider_account_ids
@@ -1270,7 +1278,16 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                               or (order.required_provider_count == 2 and order.status == Order.Status.IN_SERVICE))
             from .points_business_access import permits as points_permits
             points_addon = points_permits(order, phase='refund', kind='addon')
-            if points_addon:
+            from wallet.money import COIN_HUNDREDTHS
+            if payment and payment.coin_units_per_coin == COIN_HUNDREDTHS:
+                from .precise_addon import refundable
+                if (not (order.status == Order.Status.IN_SERVICE
+                         or order.status == Order.Status.COMPLETED and deadline and timezone.now() < deadline)
+                        or not refundable(order, payment) or scope != [payment.intent.provider_id]
+                        or requested_segments != [payment.intent.segment_id]):
+                    raise serializers.ValidationError('百分位加购售后须在服务中或售后期内选择原付款及履约段')
+                addon_only = True
+            elif points_addon:
                 from .points_third_addon_refund import active as third_addon_refund_active
                 third_addon = bool(payment and third_addon_refund_active(order, payment))
                 from .models import OrderAddonFundingReleaseRun

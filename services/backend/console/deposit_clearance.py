@@ -436,7 +436,7 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             amount = share.provider_income
             units = LEGACY_COIN_UNITS
             if share.order_id in precise_order_ids:
-                precise = precise_provider_income(share.order, account_id, share.provider_id)
+                precise = precise_provider_income(share.order, account_id, share.provider_id, include_addons=False)
                 if not precise or precise['posted_income'] is None or precise['posted_at'] != share.settled_at:
                     invalid = True
                     continue

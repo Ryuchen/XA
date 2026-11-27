@@ -410,6 +410,203 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
 
+    def _buy_precise_addon(self):
+        from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
+        from orders.tests.factories import make_service
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        profile = self.provider.escort_profile
+        profile.deposit_mode = 'CASH'
+        profile.deposit_paid = profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        buyer = get_wallet(user=self.boss, account=self.accounts[self.boss.pk])
+        recipient = get_wallet(user=self.provider, account=profile.account)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(buyer.pk, recipient.pk, shop.pk)).update(coin_units_per_coin=100)
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'wallet:adjust', 'support:edit', 'roi:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        for index, amount in enumerate((1501, 999), 1):
+            self.ok(self.client.post(f'/api/admin/wallets/{buyer.pk}/adjust/', {
+                'amount': amount, 'coin_units_per_coin': 100, 'balance_kind': 'PREPAID',
+                'remark': '隔离本金批次核对', 'client_request_id': f'precise-addon-principal-{index}',
+            }, format='json'))
+        game = GameCategory.objects.create(name='隔离加购分类')
+        self.service.game_category, self.service.price, self.service.commission_rate = game, 150, 7
+        self.service.save(update_fields=['game_category', 'price', 'commission_rate'])
+        profile.service_items.add(self.service)
+        addon = make_service(name='隔离加购', game_category=game, is_addon=True)
+        config = ServiceAddonConfiguration.objects.create(service=self.service, addon=addon,
+            enabled=True, condition_mode='NONE', version=1)
+        ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=100)
+        self.login(self.boss)
+        order_id = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': profile.account_id, 'support_contact_id': self.card.pk,
+            'client_request_id': 'precise-single-addon-main',
+        }, format='json'))['id']
+        order = Order.objects.get(pk=order_id)
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': flow.screenshot()}, format='multipart'))
+        self.login(self.boss)
+        path = f'/api/orders/orders/{order_id}/addons/'
+        selection = {'addon_id': addon.pk, 'provider_account_id': profile.account_id,
+                     'unit': 'HOUR', 'quantity': 1, 'configuration_version': 1}
+        quote = self.ok(self.client.post(path + 'quote/', selection, format='json'))
+        self.assertTrue(quote['intent_available'], quote)
+        intent = self.ok(self.client.post(path + 'intents/', {**selection,
+            'request_id': 'precise-addon-intent', 'expected_amount': quote['amount_raw'],
+            'coin_units_per_coin': quote['coin_units_per_coin'], 'gift_balance_amount': 0, 'compensation_balance_amount': 0,
+        }, format='json'))
+        self.assertTrue(intent['payment_available'])
+        payment_path = f'{path}intents/{intent["id"]}/pay/'
+        result = self.ok(self.client.post(payment_path, {}, format='json'))
+        payment = OrderAddonPayment.objects.get(pk=result['payment_id'])
+        self.assertEqual((payment.buyer_transaction.amount, payment.buyer_transaction.coin_units_per_coin), (-1000, 100))
+        self.assertEqual(list(payment.allocations.order_by('pk').values_list('amount', flat=True)), [1, 999])
+        self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 0)
+        self.assertEqual(Wallet.objects.get(pk=recipient.pk).balance, 0)
+        self.assertEqual(self.ok(self.client.post(payment_path, {}, format='json')), result)
+        return order, payment, buyer, recipient, shop, payment_path, result
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_single_addon_settles_actual_principal_and_original_commission(self):
+        from console.deposit_addon_clearance import addon_clearance
+        from console.roi_period import period_revenue
+        from console.payroll_refund_performance import monthly_payment_refund_events
+
+        order, payment, _, recipient, shop, payment_path, result = self._buy_precise_addon()
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.consumption_confirmed_at)
+        self.assertEqual(confirm_due_consumption(), 0)
+        recipient.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((recipient.balance, shop.balance), (2325, 175))
+        self.assertEqual(payment.settlements.get().income_transaction.amount, 930)
+        revenue = period_revenue(order.precise_settlement.payment.created_at, timezone.now() + timedelta(seconds=1))
+        self.assertEqual((revenue['paid_units'], revenue['refunded_units']), (250, 0))
+        events = monthly_payment_refund_events(timezone.localdate().replace(day=1))
+        self.assertEqual(sorted(row['amount_fen'] for row in events if row['order_id'] == order.pk), [100, 150])
+        self.login(self.boss)
+        self.assertEqual(self.ok(self.client.post(payment_path, {}, format='json')), result)
+        self.assertEqual(self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))['settlement_status'], 'SETTLED')
+        self.login(self.admin)
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual(detail['precise_income'], {'coin_units_per_coin': 100, 'provider_income': 2325, 'shop_income': 175})
+        day = timezone.localdate().isoformat()
+        roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
+        self.assertEqual((roi['provider_cost_fen'], roi['realized_shop_income_fen'], roi['unknown_cost_order_ids']),
+                         (232, 17, []))
+        self.login(self.provider)
+        detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual(detail['precise_income']['posted_income'], 2325)
+        breakdown = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
+        self.assertEqual((breakdown['status'], breakdown['coin_units_per_coin'],
+                          breakdown['totals']['posted_income_raw']), ('POSTED', 100, 2325))
+        self.assertEqual([breakdown['main_segments'][0]['posted_income_raw'],
+                          breakdown['addon_earnings'][0]['posted_income_raw']], [1395, 930])
+        addon_evidence = addon_clearance(self.provider.escort_profile, recipient)
+        self.assertEqual((addon_evidence['pending'], addon_evidence['needs_review'],
+                          addon_evidence['income_transaction_ids']), (0, False, [payment.settlements.get().income_transaction_id]))
+        Transaction.objects.filter(pk=payment.settlements.get().income_transaction_id).update(coin_units_per_coin=10)
+        detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertIsNone(detail['precise_income']['posted_income'])
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_single_addon_returns_exact_principal_and_settles_net_main_share(self):
+        from console.deposit_addon_clearance import addon_clearance
+        from console.roi_period import _verified_addon_costs
+        from engagement.license_addon_review import _denial_baseline, _verify_payment_and_refund_history
+        from orders.models import OrderAddonRefundProposal
+
+        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon()
+        self.login(self.admin)
+        case_body = {
+            'order_id': order.pk, 'reason': '隔离加购未交付',
+            'affected_provider_account_ids': [self.accounts[self.provider.pk].pk],
+            'affected_segment_ids': [payment.intent.segment_id], 'addon_payment_id': payment.pk,
+            'client_request_id': 'precise-addon-refund-case',
+        }
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', case_body, format='json'))
+        self.assertEqual(case['addon_payment_coin_units_per_coin'], 100)
+        self.assertEqual(self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', case_body, format='json')), case)
+        path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+        payload = {'case_id': case['id'], 'request_id': 'precise-addon-full-refund', 'create_only': True,
+                   'case_request_id': case_body['client_request_id'],
+                   'amount_raw': 1000, 'explanation': '加购未交付，原路全退', 'coin_units_per_coin': 100}
+        self.assertEqual(self.client.post(path, {key: value for key, value in payload.items() if key != 'coin_units_per_coin'},
+                                          format='json').status_code, 409)
+        self.assertNotEqual(self.client.post(path, {**payload, 'amount_raw': 500}, format='json').status_code, 200)
+        proposal = self.ok(self.client.post(path, payload, format='json'))
+        self.assertEqual((proposal['amount_raw'], proposal['coin_units_per_coin']), (1000, 100))
+        self.assertEqual([(row['amount_raw'], row['coin_units_per_coin']) for row in proposal['refund_sources']],
+                         [(1, 100), (999, 100)])
+        decide = f'/api/orders/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(decide, {'accepted': True}, format='json'))
+        self.login(self.admin)
+        execute = f'{path}{proposal["id"]}/execute/'
+        result = self.ok(self.client.post(execute, {}, format='json'))
+        receipt = result['execution_receipt']
+        self.assertEqual((receipt['amount_raw'], receipt['wallet_amount'], receipt['coin_units_per_coin']), (1000, 1000, 100))
+        refund = payment.refund_records.get()
+        self.assertEqual((refund.addon_pending_deduction, refund.main_pending_deduction,
+                          refund.wallet_deduction, refund.deposit_deduction), (93, 7, 0, 0))
+        self.assertEqual(list(payment.allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
+                         [(1, 1), (999, 999)])
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, 1000)
+        self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '加购全退'}, format='json'))
+        self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        stored_sources = refund.proposal.source_plan
+        wrong_sources = [{**part, 'amount_raw': part['amount_raw'] + delta} for part, delta in zip(stored_sources, (1, -1))]
+        OrderAddonRefundProposal.objects.filter(pk=refund.proposal_id).update(source_plan=wrong_sources)
+        self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
+        self.assertNotEqual(self.client.post(execute, {}, format='json').status_code, 200)
+        OrderAddonRefundProposal.objects.filter(pk=refund.proposal_id).update(source_plan=stored_sources)
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.consumption_confirmed_at)
+        self.assertEqual(confirm_due_consumption(), 0)
+        recipient.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((recipient.balance, shop.balance), (1325, 175))
+        self.assertEqual(payment.settlements.get().amount, 0)
+        self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        self.assertEqual(_verified_addon_costs([payment], payment.paid_at, timezone.now() + timedelta(seconds=1)),
+                         {'provider': -7, 'gift_compensation': 0})
+        consumption = payment.consumption
+        _verify_payment_and_refund_history(consumption)
+        self.assertEqual(_denial_baseline(consumption)[2], 100)
+        day = timezone.localdate().isoformat()
+        roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
+        self.assertEqual((roi['provider_cost_fen'], roi['realized_shop_income_fen'], roi['unknown_cost_order_ids']),
+                         (132, 17, []))
+        self.login(self.provider)
+        breakdown = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
+        self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', 1325))
+        self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], 0)
+        self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
+
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True)
     def test_precise_default_principal_continuation_pays_one_exact_reward(self):
         from orders.models import OrderContinuationReward

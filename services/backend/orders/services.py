@@ -676,6 +676,10 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
             from .segment_settlement import settle_due_segment_people
             return settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     from .addon_payment import guard_main_settlement
+    from .precise_settlement_models import OrderPreciseSettlement
+    if has_paid_addons(order) and OrderPreciseSettlement.objects.filter(order=order).exists():
+        from .service_settlement import settle_due_service_shares
+        return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     guard_main_settlement(order)
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):

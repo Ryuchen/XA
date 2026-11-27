@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 
 from orders.models import OrderRefund, OrderAddonPayment, OrderAddonRefund
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from stores.db import transaction
 from .payroll_calculation import month_bounds, raw_to_fen, round_ratio
 from .payroll_models import PayrollLock, PayrollRefundPerformanceAdjustment, PayrollRun, SalaryActivity
@@ -31,11 +32,9 @@ def refund_event_time(refund):
 def addon_payment_time(payment):
     """Verify the debit and return the persisted add-on payment time."""
     from django.utils import timezone
-    from wallet.money import LEGACY_COIN_UNITS
     tx = payment.buyer_transaction
     if (tx.status != 'SUCCESS' or tx.tx_type != 'PAY' or tx.order_id is not None
-            or tx.coin_units_per_coin != LEGACY_COIN_UNITS
-            or tx.amount != -payment.intent.amount or tx.wallet.account_id != payment.intent.buyer_id
+            or not payment.matches_buyer_debit_amount() or tx.wallet.account_id != payment.intent.buyer_id
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id
             or tx.reversals.exists() or not payment.paid_at or timezone.is_naive(payment.paid_at)
             or not tx.created_at or timezone.is_naive(tx.created_at) or payment.paid_at > tx.created_at):
@@ -154,13 +153,15 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
     for order_id in order_ids:
         originals = original_payments[order_id]
         if (len(originals) != 1 or originals[0].wallet.account_id != originals[0].order.customer_account_id
-                or originals[0].amount != -originals[0].order.amount or originals[0].reversal_of_id
+                or originals[0].amount != -convert_coin_units(
+                    originals[0].order.amount, LEGACY_COIN_UNITS, originals[0].coin_units_per_coin)
+                or originals[0].reversal_of_id
                 or originals[0].reversals.exists()
                 or originals[0].balance_after != originals[0].balance_before + originals[0].amount):
             raise ValidationError('订单实付流水待核对，不能计算月度业绩')
     events = [
         {'kind': 'PAYMENT', 'origin': 'ORDER', 'id': item.pk, 'order_id': item.order_id, 'account_id': owners.get(item.order_id),
-         'occurred_at': item.created_at, 'amount_fen': raw_to_fen(-item.amount)}
+         'occurred_at': item.created_at, 'amount_fen': raw_to_fen(item.order.amount)}
         for item in payments
     ]
     for item in refunds:

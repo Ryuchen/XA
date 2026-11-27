@@ -19,7 +19,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.context import current_store
 from wallet.income import valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
 from .addon_payment_models import OrderAddonPayment
@@ -500,6 +500,42 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
     }
 
 
+def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
+    if len(segments) != 1 or not order.addon_intents.filter(
+            confirmation_coin_units_per_coin=COIN_HUNDREDTHS, payment__isnull=False).exists():
+        return None
+    from wallet.settlement_display import _precise_projection
+    projection = _precise_projection(order)
+    if not projection:
+        return None
+    plan, shares, addon = projection
+    if not addon or not shares or segments[0].pk != addon.payment.intent.segment_id:
+        return None
+    share = next(iter(shares.values()))
+    if not _identity_matches(share.assignment, account, legacy_user):
+        return None
+    settled = addon.payment.settlements.select_related('income_transaction__wallet').filter(precise_settlement=plan).first()
+    if bool(settled) != bool(plan.finalized_at):
+        return None
+    results = []
+    for kind, payment, amount, tx in (
+        ('MAIN', None, share.provider_income - addon.main_deduction, share.income_transaction),
+        ('ADDON', addon.payment, addon.provider, settled.income_transaction if settled else None),
+    ):
+        posted = amount if plan.finalized_at else 0
+        frozen, hold_refs, hold_unknowns = _hold_facts(tx, order=order, account_id=account.pk)
+        refs = ([_transaction_ref(tx, kind)] if tx else []) + hold_refs
+        unknowns.extend(hold_unknowns)
+        line_id = f'addon:{payment.pk}:{segments[0].pk}' if payment else f'main:{segments[0].pk}'
+        line = _line(line_id=line_id, kind=kind, segment=segments[0], payment=payment,
+            net=amount, pending=amount - posted, frozen=frozen, posted=posted, assignment_id=share.assignment_id,
+            transactions=refs, amount_basis='VERIFIED_ORDINARY_SETTLEMENT', unknown_rows=hold_unknowns)
+        results.append({'main_net' if kind == 'MAIN' else 'net': amount, 'pending': amount - posted,
+            'posted': posted, 'frozen': frozen, 'lines': [line], 'transactions': refs,
+            'coin_units_per_coin': plan.coin_units_per_coin})
+    return tuple(results)
+
+
 def _ordinary_main(order, account, segments, legacy_user, unknowns):
     participants = list(order.providers.select_related('provider', 'provider_account').all())
     assignments = [row for row in participants if _identity_matches(row, account, legacy_user)]
@@ -654,11 +690,14 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
         if hasattr(order, 'original_attribution') else []
     unknowns = []
     manifest = OrderSegmentSettlementManifest.objects.filter(order=order).first()
+    precise_parts = None
     if manifest:
         main = _manifest_main(order, account, segments, unknowns)
         addons = _manifest_addons(order, account, segments, manifest, main['plan'],
             person_settled=main['settlement'] is not None,
             plan_hash_valid=main['hash_valid'], unknowns=unknowns)
+    elif (precise_parts := _precise_addon_parts(order, account, segments, legacy_user, unknowns)) is not None:
+        main, addons = precise_parts
     else:
         main = _ordinary_main(order, account, segments, legacy_user, unknowns)
         paid = OrderAddonPayment.objects.filter(intent__order=order, intent__provider=account,
@@ -679,7 +718,7 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
 
     extra_refs = []
     posted_total_unknown = False
-    if manifest:
+    if manifest or precise_parts:
         extra_refs, posted_total_unknown = _reconcile_income_references(
             order, account, main, addons, unknowns)
 

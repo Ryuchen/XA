@@ -6,6 +6,7 @@ from django.db.models import Q
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
+from wallet.money import COIN_HUNDREDTHS
 
 
 def addon_clearance(profile, wallet, *, now=None):
@@ -13,6 +14,7 @@ def addon_clearance(profile, wallet, *, now=None):
     from orders.addon_handover import current_responsibilities
     from orders.models import (OrderAddonPayment, OrderAddonRefund,
                                OrderAddonSettlement, OrderSegmentAddonSettlement)
+    from orders.settlement import SettlementError
     from wallet.models import RefundDepositDeficit, Transaction
 
     now = now or timezone.now()
@@ -29,13 +31,21 @@ def addon_clearance(profile, wallet, *, now=None):
     for payment in payments:
         try:
             _, shares = current_responsibilities(payment)
-        except (ValidationError, ValueError, TypeError):
+            if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+                from orders.precise_settlement import verify_plan
+                from orders.precise_settlement_models import OrderPreciseSettlement
+                order = payment.intent.order
+                plan = OrderPreciseSettlement.objects.filter(order=order).first()
+                if not plan:
+                    raise SettlementError('加购结清缺少原百分位主单')
+                verify_plan(order, plan, list(order.providers.order_by('pk')))
+        except (ValidationError, SettlementError, ValueError, TypeError):
             needs_review = True
             continue
         expected = defaultdict(int)
         for share in shares:
             if share['provider_id'] == account_id:
-                expected[share['segment_id']] += share['income']
+                expected[share['segment_id']] += payment.funding_amount(share['income'])
         ordinary = OrderAddonSettlement.objects.filter(payment=payment,
             segment__provider_account_id=account_id).select_related('income_transaction__wallet')
         transferred = OrderSegmentAddonSettlement.objects.filter(payment=payment,
@@ -101,7 +111,8 @@ def addon_clearance(profile, wallet, *, now=None):
                 row = rows[0]
                 order = payment.intent.order
                 refunds = list(payment.refund_records.all())
-                parent_order = (row.order_settlement.order_id if row.order_settlement_id else
+                parent_order = ((row.precise_settlement or row.order_settlement).order_id
+                    if row.precise_settlement_id or row.order_settlement_id else
                     row.refund_settlement.posting.points_refund.redemption.order_id if row.refund_settlement_id else None)
                 try:
                     from orders.addon_payment import verify_receipt
@@ -183,7 +194,7 @@ def addon_clearance(profile, wallet, *, now=None):
                                      + person.wallet_deduction + person.deposit_deduction)
                 or not buyer or buyer.wallet.account_id != refund.payment.intent.order.customer_account_id
                 or buyer.tx_type != Transaction.TxType.REFUND or buyer.status != Transaction.Status.SUCCESS
-                or buyer.amount != refund.amount or buyer.balance_after != buyer.balance_before + buyer.amount
+                or not refund.matches_buyer_credit_amount() or buyer.balance_after != buyer.balance_before + buyer.amount
                 or buyer.reversal_of_id or buyer.reversals.exists()
                 or bool(debit) != bool(person.wallet_deduction)
                 or len(deficits) != (1 if person.deposit_deduction else 0)

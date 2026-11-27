@@ -372,7 +372,15 @@ def _process_order(order_id, *, lifecycle=None):
         return False
     from orders.addon_settlement import enabled as addon_settlement_enabled, has_paid_addons
     if has_paid_addons(order):
-        if segment_path:
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        precise = OrderPreciseSettlement.objects.select_related(
+            'payment__wallet', 'shop_transaction__wallet__user').filter(order=order).first()
+        if precise:
+            from orders.precise_settlement import verify_plan
+            if not precise.finalized_at:
+                return False
+            verify_plan(order, precise, list(order.providers.order_by('pk')), clock=service_clock)
+        elif segment_path:
             # The ordinary segment branch just verified this manifest under
             # the same locks. An alternate negotiated path has not done so.
             if not segment_manifest_verified:

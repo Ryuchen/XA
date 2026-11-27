@@ -24,7 +24,7 @@ const storage = {
 }
 const statuses = { PENDING: "等待确认", ACCEPTED: "所需人员已同意", REJECTED: "已有人员提出异议", SUPERSEDED: "已有更新方案" }
 const buttonClass = "min-h-11 rounded-md border px-3 py-2 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-const amount = (value: number) => Number.isSafeInteger(value) ? `${formatXaCoin(value)} ${coinUnit()}` : "待核对"
+const amount = (value: number, units?: 100) => Number.isSafeInteger(value) ? `${formatXaCoin(value, units)} ${coinUnit()}` : "待核对"
 
 /** Participants can consent to a specific paid add-on proposal; execution remains a staff action. */
 export function AddonRefundProposals({ role, orderId }: { role: "boss" | "provider"; orderId: number }) {
@@ -137,10 +137,10 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
     {proposal && <article className="space-y-2 rounded-md border p-3">
         <p className="font-medium">{proposal.addon_name}</p>
         <p>{statuses[proposal.status] || "方案状态待核对"}</p>
-        <p>方案退款金额 · {amount(proposal.amount_raw)}</p>
+        <p>方案退款金额 · {amount(proposal.amount_raw, proposal.coin_units_per_coin)}</p>
         {role === "provider" && <>
-          <p>本人承担 · {amount(proposal.provider_burden_raw)}</p>
-          <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw)}</p>
+          <p>本人承担 · {amount(proposal.provider_burden_raw, proposal.coin_units_per_coin)}</p>
+          <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw, proposal.coin_units_per_coin)}</p>
         </>}
         <p className="whitespace-pre-wrap break-words">{proposal.explanation}</p>
         <p className="text-muted-foreground">{own === true ? "你的同意已记录。" : own === false ? "你的异议已记录。" : "请核对本方案后选择是否同意。"}{proposal.refund_executed ? "退款已由客服执行，实际到账请查看钱包流水。" : "退款尚未执行。"}</p>

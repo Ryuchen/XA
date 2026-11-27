@@ -34,7 +34,7 @@ def confirm_addon_consumption(order):
         _, responsibilities = current_responsibilities(payment, lock=True)
         expected_segments = {row['segment_id'] for row in responsibilities}
         ordinary_rows = list(payment.settlements.select_related(
-            'segment__attribution', 'report', 'order_settlement',
+            'segment__attribution', 'report', 'order_settlement', 'precise_settlement',
             'refund_settlement__posting__points_refund__redemption'))
         segment_rows = list(payment.segment_settlements.select_related('segment__attribution', 'report', 'manifest'))
         settled_segments = {row.segment_id for row in ordinary_rows + segment_rows}
@@ -61,7 +61,8 @@ def confirm_addon_consumption(order):
         if (not responsibilities and refund_total == payment.intent.amount
                 and len(ordinary_rows) == 1 and not segment_rows):
             zero = ordinary_rows[0]
-            parent_order = (zero.order_settlement.order_id if zero.order_settlement_id else
+            parent_order = ((zero.precise_settlement or zero.order_settlement).order_id
+                if zero.precise_settlement_id or zero.order_settlement_id else
                 zero.refund_settlement.posting.points_refund.redemption.order_id if zero.refund_settlement_id else None)
             handovers = payment.handovers.filter(status='ACCEPTED', accepted_at__lt=zero.settled_at)
             original_owner = (not payment.handovers.exists() and zero.segment_id == payment.intent.segment_id
@@ -83,6 +84,7 @@ def confirm_addon_consumption(order):
             raise ValidationError('加购付款时的会员规则快照不存在')
         principal_refund = (payment.allocations.filter(kind='PREPAID')
                             .aggregate(amount=Sum('refunded_amount'))['amount'] or 0)
+        principal_refund = payment.business_amount(principal_refund)
         if refund_total > payment.intent.amount or principal_refund > payment.principal:
             raise ValidationError('加购退款超过原付款')
         existing = OrderAddonConsumption.objects.select_for_update().filter(payment=payment).first()
@@ -146,6 +148,7 @@ def reverse_addon_consumption(refund, *, vip_operation=None):
     refunded = sum(payment.refund_records.values_list('amount', flat=True))
     principal = (payment.allocations.filter(kind='PREPAID')
                  .aggregate(amount=Sum('refunded_amount'))['amount'] or 0)
+    principal = payment.business_amount(principal)
     if (refunded > consumption.paid_units or principal > consumption.principal_units
             or refunded < consumption.refunded_units or principal < consumption.refunded_principal_units):
         raise ValidationError('加购退款超过已确认实销')

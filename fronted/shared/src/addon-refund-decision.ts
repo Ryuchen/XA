@@ -16,6 +16,7 @@ export type AddonRefundProposal = {
   payment_id: number
   addon_name: string
   amount_raw: number
+  coin_units_per_coin?: 100
   provider_burden_raw: number
   provider_income_raw: number
   provider_income_retained_raw: number
@@ -72,6 +73,7 @@ export function ownAddonRefundDecision(proposal: AddonRefundProposal, accountId:
 }
 
 export function addonRefundAmountsKnown(proposal: AddonRefundProposal, role: "boss" | "provider") {
+  if (proposal.coin_units_per_coin !== undefined && proposal.coin_units_per_coin !== 100) return false
   return [proposal.amount_raw, ...(role === "provider" ? [proposal.provider_burden_raw, proposal.provider_income_retained_raw] : [])]
     .every(value => Number.isSafeInteger(value) && value >= 0)
 }

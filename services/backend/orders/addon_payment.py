@@ -15,10 +15,10 @@ from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions
 from engagement.funding_plan import AvailablePart, FundingPlanError, plan_payment
 from engagement.models import PointFundingLot
-from engagement.services import _funding_lot_parts
+from engagement.services import _funding_lot_parts, funding_lot_in_units
 from stores.db import transaction
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import get_wallet
 
 from .addon_intents import _commission, _hash
@@ -174,23 +174,28 @@ def _commission_plan(intent, inviter_rate):
 def _plan_lots(wallet, intent, *, lock):
     query = PointFundingLot.objects.filter(account_id=intent.buyer_id, remaining__gt=0).order_by('pk')
     lots = list(query.select_for_update() if lock else query)
-    if sum(lot.remaining for lot in lots) != wallet.balance:
+    units = wallet.coin_units_per_coin
+    if any(lot.coin_units_per_coin > units for lot in lots):
+        raise ValidationError('资金来源单位高于钱包单位，请先核对')
+    if sum(convert_coin_units(lot.remaining, lot.coin_units_per_coin, units) for lot in lots) != wallet.balance:
         raise ValidationError('钱包余额与资金来源不一致，请先核对')
     if any(lot.kind not in PointFundingLot.Kind.values or
            (lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None) for lot in lots):
         raise ValidationError('钱包资金来源待核对')
     parts = {lot.pk: _funding_lot_parts(lot, {}) for lot in lots}
     names = {'PREPAID': 'prepaid_balance', 'GIFT': 'gift_balance', 'COMPENSATION': 'compensation_balance'}
-    available = [AvailablePart(lot.pk, kind, parts[lot.pk][name]) for lot in lots
+    available = [AvailablePart(lot.pk, kind, convert_coin_units(parts[lot.pk][name], lot.coin_units_per_coin, units)) for lot in lots
                  for kind, name in names.items() if parts[lot.pk][name]]
     try:
-        plan = plan_payment(available, intent.amount, gift=intent.gift, compensation=intent.compensation)
+        total, gift, compensation = (convert_coin_units(value, LEGACY_COIN_UNITS, units)
+                                     for value in (intent.amount, intent.gift, intent.compensation))
+        plan = plan_payment(available, total, gift=gift, compensation=compensation)
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
     return lots, plan
 
 
-def _consume_lots(lots, plan):
+def _consume_lots(lots, plan, *, units):
     selected = defaultdict(lambda: {'total': 0, 'gift': 0})
     for part in plan:
         selected[part.lot_id]['total'] += part.amount
@@ -200,11 +205,11 @@ def _consume_lots(lots, plan):
         used = selected.get(lot.pk)
         if not used:
             continue
+        fields = {'remaining', *funding_lot_in_units(lot, units)}
         lot.remaining -= used['total']
-        fields = ['remaining']
         if lot.kind == PointFundingLot.Kind.RECHARGE:
             lot.gift_remaining -= used['gift']
-            fields.append('gift_remaining')
+            fields.add('gift_remaining')
         lot.save(update_fields=fields)
 
 
@@ -212,8 +217,7 @@ def verify_receipt(payment):
     """Reconcile a posted debit without using today's catalogue price."""
     intent, tx = payment.intent, payment.buyer_transaction
     if (tx.order_id is not None or tx.wallet.account_id != intent.buyer_id or tx.tx_type != 'PAY'
-            or tx.status != 'SUCCESS' or tx.coin_units_per_coin != LEGACY_COIN_UNITS
-            or tx.amount != -intent.amount or tx.reversal_of_id
+            or tx.status != 'SUCCESS' or not payment.matches_buyer_debit_amount() or tx.reversal_of_id
             or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount
             or tx.operator_account_id != payment.operator_id or payment.principal != intent.principal
             or not isinstance(payment.benefit_terms, dict)):
@@ -225,17 +229,25 @@ def verify_receipt(payment):
             or (payment.inviter_rate and not payment.inviter_id)):
         raise ValidationError('加购支付分账待核对')
     totals = defaultdict(int)
-    rows = list(payment.allocations.select_related('lot'))
+    rows = list(payment.allocations.select_related('lot').order_by('pk'))
     for row in rows:
         allowed = {'PREPAID', 'GIFT'} if row.lot.kind == 'RECHARGE' else {row.lot.kind}
         if row.lot.account_id != intent.buyer_id or row.kind not in allowed:
             raise ValidationError('加购资金来源待核对')
         totals[row.kind] += row.amount
-    if (totals['PREPAID'], totals['GIFT'], totals['COMPENSATION']) != (intent.principal, intent.gift, intent.compensation):
+    units = payment.coin_units_per_coin
+    if (totals['PREPAID'], totals['GIFT'], totals['COMPENSATION']) != tuple(
+            convert_coin_units(value, LEGACY_COIN_UNITS, units) for value in (intent.principal, intent.gift, intent.compensation)):
         raise ValidationError('加购支付来源合计不一致')
     refunds = list(payment.refund_records.select_related('buyer_transaction', 'provider_transaction__wallet'))
-    if sum(row.refunded_amount for row in rows) != sum(row.amount for row in refunds):
+    if sum(row.refunded_amount for row in rows) != payment.funding_amount(sum(row.amount for row in refunds)):
         raise ValidationError('加购退款与原资金来源不一致')
+    if units == COIN_HUNDREDTHS and refunds:
+        original = [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': row.amount, 'coin_units_per_coin': units}
+                    for row in rows]
+        if (len(refunds) != 1 or refunds[0].amount != intent.amount
+                or refunds[0].proposal.source_plan != original or any(row.refunded_amount != row.amount for row in rows)):
+            raise ValidationError('百分位加购退款的原本金批次待核对')
     for refund in refunds:
         customer_tx = refund.buyer_transaction
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk
@@ -293,7 +305,7 @@ def verify_receipt(payment):
 
 
 
-def _validate_unpaid(order, intent, wallet, *, lock):
+def _validate_unpaid(order, intent, wallet, *, lock, allow_precise=False):
     """Shared current-state check; the caller controls locking and mutation."""
     if (order.settled_at or not order.customer_account_id
             or order.customer_account.business_cycle != order.business_cycle):
@@ -317,10 +329,10 @@ def _validate_unpaid(order, intent, wallet, *, lock):
     if any(applies_to(case, intent.provider_id) for case in order.aftersales.filter(status='OPEN')):
         raise ValidationError('该陪玩的售后尚未处理，请先核对')
     fee, plan = _commission_plan(intent, 0)
-    if wallet and (wallet.coin_units_per_coin != LEGACY_COIN_UNITS
-            or intent.confirmation_coin_units_per_coin not in (None, LEGACY_COIN_UNITS)):
+    units = intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS
+    if wallet and (wallet.coin_units_per_coin != units or (units != LEGACY_COIN_UNITS and not allow_precise)):
         raise ValidationError('加购付款的原报价与钱包单位待核对')
-    if not wallet or not wallet.is_active or wallet.balance < intent.amount:
+    if not wallet or not wallet.is_active or wallet.balance < convert_coin_units(intent.amount, LEGACY_COIN_UNITS, units):
         raise ValidationError('钱包不可用或余额不足')
     lots, allocations = _plan_lots(wallet, intent, lock=lock)
     return fee, plan, lots, allocations
@@ -424,6 +436,21 @@ def payment_available(intent, *, actor):
     order = Order.objects.select_related('customer_account', 'service').filter(pk=intent.order_id).first()
     if not order:
         return False
+    if intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS:
+        from .precise_addon import verify_purchase
+        from wallet.services import WalletAddressingError
+        try:
+            if not OrderFinancialLock.objects.filter(pk=1).exists():
+                return False
+            _authorization(actor, intent)
+            _verify_intent(intent, order)
+            verify_order_debit_links(order, table_exists=True)
+            wallet = get_wallet(account_id=intent.buyer_id, user_id=order.customer_id, create=False, bind_missing=False)
+            verify_purchase(order, intent, wallet, lock=False)
+            _validate_unpaid(order, intent, wallet, lock=False, allow_precise=True)
+            return True
+        except (ValidationError, WalletAddressingError):
+            return False
     from .points_service_payment import needs_integrated_processing
     from .ordinary_transfer_capability import enabled as transferred_enabled
     from .models import OrderTransferNegotiationEvidence, OrderOriginalShareTransfer
@@ -609,9 +636,6 @@ def _pay(intent_id, *, actor, lifecycle=None):
         from .ordinary_transfer_capability import permits as ordinary_transfer_permits
         from .points_business_access import permits
         formal = permits(order, phase='payment', kind='addon')
-        if not (formal or getattr(settings, 'ADDON_PAYMENT_INTERNAL_TESTING', False)
-                or ordinary_addon_eligible(order, allow_unpaid=True, payment_intent_id=intent_id) or ordinary_transfer_permits(order)):
-            raise ValidationError('加购付款与结算尚未开放')
         if not actor or actor._state.db != transaction.get_connection().alias:
             raise ValidationError('账号不属于当前门店')
         actor = ClubAccount.objects.select_for_update().filter(pk=actor.pk).first()
@@ -619,6 +643,10 @@ def _pay(intent_id, *, actor, lifecycle=None):
             'segment__attribution', 'operator').get(pk=intent_id, order=order)
         _authorization(actor, intent)
         _verify_intent(intent, order)
+        precise = intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS
+        if not (precise or formal or getattr(settings, 'ADDON_PAYMENT_INTERNAL_TESTING', False)
+                or ordinary_addon_eligible(order, allow_unpaid=True, payment_intent_id=intent_id) or ordinary_transfer_permits(order)):
+            raise ValidationError('加购付款与结算尚未开放')
         verify_order_debit_links(order, table_exists=True, lock=True)
         existing = OrderAddonPayment.objects.select_for_update().select_related(
             'intent', 'buyer_transaction__wallet').filter(intent=intent).first()
@@ -637,13 +665,18 @@ def _pay(intent_id, *, actor, lifecycle=None):
                         license_membership_active=True, business_cycle=lifecycle.business_cycle).exists()):
                 raise ValidationError('加购陪玩账号或履约段已变化，请重新确认')
         wallet = get_wallet(account_id=intent.buyer_id, user_id=order.customer_id, for_update=True, create=False)
-        fee, plan, lots, allocations = _validate_unpaid(order, intent, wallet, lock=True)
+        if precise:
+            from .precise_addon import verify_purchase
+            verify_purchase(order, intent, wallet, lock=True)
+        fee, plan, lots, allocations = _validate_unpaid(order, intent, wallet, lock=True, allow_precise=precise)
         inviter_rate = 0
-        _consume_lots(lots, allocations)
+        units = wallet.coin_units_per_coin
+        _consume_lots(lots, allocations, units=units)
         before = wallet.balance
-        wallet.balance -= intent.amount
+        amount = convert_coin_units(intent.amount, LEGACY_COIN_UNITS, units)
+        wallet.balance -= amount
         wallet.save(update_fields=['balance', 'updated_at'])
-        debit = Transaction.objects.create(wallet=wallet, amount=-intent.amount, tx_type='PAY',
+        debit = Transaction.objects.create(wallet=wallet, amount=-amount, coin_units_per_coin=units, tx_type='PAY',
             balance_before=before, balance_after=wallet.balance, operator_account=actor,
             remark=f'订单 {order.order_no} 加购支付')
         paid_at = debit.created_at
@@ -659,7 +692,7 @@ def _pay(intent_id, *, actor, lifecycle=None):
         verify_receipt(payment)
         from .addon_funding_release import record_payment_funding_release
         from .ordinary_post_refund_transfer import refresh_for_event
-        if not refresh_for_event(order, source_kind='ADDON_PAYMENT', source_id=payment.pk):
+        if not precise and not refresh_for_event(order, source_kind='ADDON_PAYMENT', source_id=payment.pk):
             record_payment_funding_release(order, payment)
         if paid_before is not None:
             from .points_voluntary_paid_evidence import record_payment_locked
@@ -673,7 +706,8 @@ def _pay(intent_id, *, actor, lifecycle=None):
             AdminAuditLog.objects.create(operator_account=actor, operator_name=(actor.nickname or actor.username)[:150],
                 method='POST', path='/api/admin/orders/addons/pay/', resource='order-addon-payment',
                 object_id=str(payment.pk), request_body={'order_id': order.pk, 'intent_id': intent.pk,
-                    'buyer_id': intent.buyer_id, 'amount': intent.amount}, status_code=200)
+                    'buyer_id': intent.buyer_id, 'amount': amount,
+                    **({'coin_units_per_coin': units} if precise else {})}, status_code=200)
         from site_messages.addon_payment_notice import record as record_addon_payment_notice
         record_addon_payment_notice(payment)
         from wallet.notifier import notify_wallet_update

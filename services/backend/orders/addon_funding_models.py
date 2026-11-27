@@ -71,15 +71,24 @@ class OrderAddonSettlement(models.Model):
                                          related_name='addon_settlements', null=True, blank=True)
     refund_settlement = models.ForeignKey('orders.OrderPointsRefundSettlement', on_delete=models.PROTECT,
                                           related_name='addon_settlements', null=True, blank=True)
+    precise_settlement = models.ForeignKey('orders.OrderPreciseSettlement', on_delete=models.PROTECT,
+                                           related_name='addon_settlements', null=True, blank=True)
     report = models.ForeignKey('wallet.ProviderReport', on_delete=models.PROTECT, related_name='+')
     amount = models.PositiveBigIntegerField()
     income_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                               related_name='+', null=True, blank=True)
+    shop_income_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
+                                                   related_name='+', null=True, blank=True)
     settled_at = models.DateTimeField()
 
     class Meta:
-        constraints = [models.CheckConstraint(condition=(models.Q(order_settlement__isnull=False, refund_settlement__isnull=True) |
-            models.Q(order_settlement__isnull=True, refund_settlement__isnull=False)), name='addon_settlement_one_parent'),
+        constraints = [models.CheckConstraint(condition=(
+            models.Q(order_settlement__isnull=False, refund_settlement__isnull=True, precise_settlement__isnull=True) |
+            models.Q(order_settlement__isnull=True, refund_settlement__isnull=False, precise_settlement__isnull=True) |
+            models.Q(order_settlement__isnull=True, refund_settlement__isnull=True, precise_settlement__isnull=False)
+        ), name='addon_settlement_one_parent'),
+            models.CheckConstraint(condition=models.Q(shop_income_transaction__isnull=True)
+                | models.Q(precise_settlement__isnull=False), name='addon_separate_shop_income_precise'),
             models.CheckConstraint(condition=(models.Q(amount=0, income_transaction__isnull=True) |
             models.Q(amount__gt=0, income_transaction__isnull=False)), name='addon_settlement_income_valid'),
             models.UniqueConstraint(fields=['payment', 'segment'], name='addon_settlement_payment_segment_unique')]

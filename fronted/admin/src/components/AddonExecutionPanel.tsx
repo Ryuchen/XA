@@ -60,7 +60,7 @@ function AddonExactReceiptLookup({ target, history }: { target: AddonProposalTar
     </form>
     <Feedback message={error} />
     <ExactReceiptReadout state={readState} />
-    {receipt && <div role="status" className="space-y-1"><p>方案 #{receipt.id} · 退款 #{receipt.execution_receipt.refund_id} · 老板返款流水 #{receipt.execution_receipt.buyer_transaction_id}</p><p>服务端凭证实退金额 {amountToXaCoin(receipt.execution_receipt.amount_raw)} {coinUnit()} · {formatDateTime(receipt.execution_receipt.executed_at)}</p></div>}
+    {receipt && <div role="status" className="space-y-1"><p>方案 #{receipt.id} · 退款 #{receipt.execution_receipt.refund_id} · 老板返款流水 #{receipt.execution_receipt.buyer_transaction_id}</p><p>服务端凭证实退金额 {amountToXaCoin(receipt.execution_receipt.amount_raw, receipt.execution_receipt.coin_units_per_coin)} {coinUnit()} · {formatDateTime(receipt.execution_receipt.executed_at)}</p></div>}
   </section>
 }
 
@@ -140,20 +140,20 @@ export default function AddonExecutionPanel({ target, history, proposals, loadin
     <Feedback message={error} />
     <ExactReceiptReadout state={readState} />
     {receipt && <div role="status" className="space-y-1">
-      <p>已核对方案 #{receipt.id} 的退款：{amountToXaCoin(receipt.execution_receipt.amount_raw)} {coinUnit()}。</p>
+      <p>已核对方案 #{receipt.id} 的退款：{amountToXaCoin(receipt.execution_receipt.amount_raw, receipt.execution_receipt.coin_units_per_coin)} {coinUnit()}。</p>
       <p>退款 #{receipt.execution_receipt.refund_id} · 老板返款流水 #{receipt.execution_receipt.buyer_transaction_id} · {formatDateTime(receipt.execution_receipt.executed_at)}</p>
     </div>}
     {!current && canRefund && candidates.map(proposal => <Button key={proposal.id} type="button" size="sm" variant="outline" disabled={busy || blocked || loading || !!readError || !!restored.error || proposal.execution_available !== true || proposal.refund_executed !== false} onClick={() => select(proposal)}>核对并执行方案 #{proposal.id}</Button>)}
     {!current && candidates.some(row => row.execution_available !== true) && <p className="text-muted-foreground">已签字仍需服务端确认当前执行资格，请核对方案和资金记录。</p>}
     {current && <form aria-labelledby={`${formId}-title`} className="space-y-3" onSubmit={event => { event.preventDefault(); void run() }}>
       <h4 id={`${formId}-title`} className="font-medium">原方案 #{current.proposalId} · 原付款 #{current.target.paymentId}</h4>
-      <p>售后 #{current.target.caseId} · 已签退款金额 {amountToXaCoin(current.amountRaw)} {coinUnit()} · {current.target.accounts.map(id => `陪玩账号 #${id}`).join("、")}</p>
+      <p>售后 #{current.target.caseId} · 已签退款金额 {amountToXaCoin(current.amountRaw, current.target.coinUnitsPerCoin)} {coinUnit()} · {current.target.accounts.map(id => `陪玩账号 #${id}`).join("、")}</p>
       <p className="whitespace-pre-wrap break-words">已签说明：{current.explanation}</p>
       {pending && <p role="status">原方案执行结果尚待核对，已保留原付款、方案和已签金额。若上次未实际退款，本次重试可能首次执行；若已执行，则核对同一笔退款。只重试原方案，不另选目标。</p>}
       <div className="flex min-h-10 items-start gap-2"><input id={`${formId}-confirm`} name="confirm_execution" type="checkbox" required checked={confirmed} disabled={busy || !canRefund} className="mt-1 size-4" onChange={event => setConfirmed(event.target.checked)} /><Label htmlFor={`${formId}-confirm`}>我已核对原付款、方案和已签金额，确认执行该笔加购退款。{pending ? "原结果未明时，重试仍只使用同一已签方案。" : "提交前系统会再次读取并校验。"}</Label></div>
       <div className="flex flex-wrap gap-2">
         {pending ? <Button type="button" variant="outline" disabled={busy} onClick={() => void run(true)}>核对原方案退款凭证</Button> : <Button type="button" variant="ghost" disabled={busy} onClick={() => { setSelected(null); setConfirmed(false) }}>取消本次执行</Button>}
-        <Button type="submit" disabled={busy || !canRefund || !pending && (blocked || loading || !!readError)}>{busy ? "正在核对…" : `${pending ? "按原方案重试" : "执行方案"} #${current.proposalId} · ${amountToXaCoin(current.amountRaw)} ${coinUnit()}`}</Button>
+        <Button type="submit" disabled={busy || !canRefund || !pending && (blocked || loading || !!readError)}>{busy ? "正在核对…" : `${pending ? "按原方案重试" : "执行方案"} #${current.proposalId} · ${amountToXaCoin(current.amountRaw, current.target.coinUnitsPerCoin)} ${coinUnit()}`}</Button>
       </div>
     </form>}
   </section>}
