@@ -12,7 +12,7 @@ from orders.tests import test_game_commission_payment as fixture
 from orders.tests import test_grab_single_flow as grab_fixture
 from orders.tests.factories import make_console_user
 from orders.tests import test_staff_points_dispatch as points_fixture
-from wallet.models import Transaction
+from wallet.models import Transaction, Wallet
 
 
 @override_settings(GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
@@ -66,6 +66,27 @@ class GrabOpeningPaymentFlowTest(APITransactionTestCase):
         self.assertEqual(replay.data['code'], 409, replay.data)
         self.assertEqual(self.assert_observed_once(order).commit_observed_at, intent.commit_observed_at)
         self.assertEqual(Order.objects.count(), 1)
+
+    def test_staff_quote_does_not_bind_a_historical_wallet(self):
+        self.prepare()
+        self.auth(self.staff())
+        self.wallet.account = None
+        self.wallet.save(update_fields=['account'])
+        quote = self.client.get('/api/admin/orders/dispatch-quote/',
+                                {'customer_id': self.boss_account.pk, 'service_id': self.service.pk})
+        self.assertEqual(quote.data['code'], 0, quote.data)
+        self.wallet.refresh_from_db()
+        self.assertIsNone(self.wallet.account_id)
+        self.assertEqual(self.wallet.balance, 100000)
+
+        conflict = Wallet.objects.create(account=self.boss_account)
+        denied = self.client.get('/api/admin/orders/dispatch-quote/',
+                                 {'customer_id': self.boss_account.pk, 'service_id': self.service.pk})
+        self.assertEqual((denied.status_code, denied.data['errorCode']), (409, 'WALLET_PAYMENT_UNAVAILABLE'), denied.data)
+        self.wallet.refresh_from_db()
+        conflict.refresh_from_db()
+        self.assertIsNone(self.wallet.account_id)
+        self.assertIsNone(conflict.user_id)
 
     def test_marker_write_failure_rolls_back_actual_payment_and_order(self):
         self.prepare(); self.auth(self.boss_account)

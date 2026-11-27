@@ -813,7 +813,7 @@ class GrabTeamFlowTest(APITransactionTestCase):
         self.assertEqual(result.status_code, 200, result.data)
         return result.data['data']['team_id']
 
-    def prepare_precise_public_team(self):
+    def configure_precise_team_wallets(self):
         from wallet.models import Wallet, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
@@ -830,6 +830,9 @@ class GrabTeamFlowTest(APITransactionTestCase):
             payout_ids.append(get_wallet(account=account, user=provider).pk)
         Wallet.objects.filter(pk__in=payout_ids).update(coin_units_per_coin=100)
         Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1000000)
+
+    def prepare_precise_public_team(self):
+        self.configure_precise_team_wallets()
         self.auth(self.boss_account)
         created = self.create(dispatch_mode='AUTO_GRAB', client_request_id='precise-public-team-order')
         self.assertEqual(created.data['code'], 0, created.data)
@@ -914,6 +917,37 @@ class GrabTeamFlowTest(APITransactionTestCase):
         self.assertFalse(order.providers.exists())
         self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
         self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_staff_precise_team_pays_once_without_selecting_either_provider(self):
+        from orders.precise_settlement_models import OrderPreciseSettlement
+
+        self.configure_precise_team_wallets()
+        staff = make_console_user(['order:view', 'order:dispatch'])
+        account = self.link(staff)
+        staff.admin_membership.account = account
+        staff.admin_membership.save(update_fields=['account'])
+        self.auth(account)
+        args = {'customer_id': self.boss_account.pk, 'service_id': self.service.pk}
+        quote = self.client.get('/api/admin/orders/dispatch-quote/', args)
+        self.assertEqual((quote.data['data']['amount'], quote.data['data']['coin_units_per_coin']), (3000, 100))
+        result = self.client.post('/api/admin/orders/dispatch/', {
+            **args, 'escort_mode': 'DOUBLE', 'expected_amount': 3000, 'coin_units_per_coin': 100,
+            'client_request_id': 'staff-precise-team',
+        }, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.order = Order.objects.get(pk=result.data['data']['id'])
+        self.assertEqual((self.order.dispatch_route, self.order.required_provider_count), ('STAFF', 2))
+        self.assertFalse(self.order.providers.exists())
+        self.confirm_precise_public_team()
+        time.sleep(1.05)
+        self.assertEqual(resolve(self.order.pk), 'ASSIGNED')
+        plan = OrderPreciseSettlement.objects.get(order=self.order)
+        self.assertEqual((plan.paid_amount, plan.shop_income), (3000, 210))
+        self.assertEqual(dict(plan.shares.values_list('provider_account_id', 'provider_income')),
+                         {candidate.pk: 1395 for candidate in self.accounts})
+        self.assertEqual(list(self.order.transactions.values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -3000, 100)])
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单池窗口决议/绑定排名/团队抢单/分组派单/入场快照属正式契约深水区（18-盘点 抢单池/陪玩生命周期待联调）；最终联调启用')

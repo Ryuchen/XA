@@ -1374,7 +1374,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path='dispatch-quote')
     def dispatch_quote(self, request):
         from dataclasses import asdict
-        from orders.pricing import compute_order_amount, resolve_active_promotion
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         try:
             rounds = int(request.query_params.get('game_rounds', 1))
             if not 1 <= rounds <= 999:
@@ -1462,21 +1462,53 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except ValueError as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         from engagement.funding_wallet import funding_quote, parse_funding_selection
+        from engagement.service_funding_route import use_order_funding_allocation
         gift, compensation = parse_funding_selection(request.query_params)
-        if getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False):
-            from wallet.services import get_wallet
-            wallet = get_wallet(account=boss, create=False)
-            data.update(funding_quote(wallet, points_quote['calculation']['payable_units'] if points_quote else pricing.amount, gift, compensation))
-        else:
-            data['funding_selection_enabled'] = False
+        try:
+            wallet = get_wallet(account=boss, create=False, bind_missing=False)
+        except WalletAddressingError:
+            return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                             'msg': '该老板的钱包归属待核对'}, status=409)
+        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+        funding_selection = getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)
+        payable = points_quote['calculation']['payable_units'] if points_quote else pricing.amount
         data['user_coupon_id'] = coupon.pk if coupon else None
         data['commission_policy'] = 'EXPERIENCE' if service.experience_kind else service.commission_policy
         from orders.commission import quote, override_from
         from orders.pricing import PricingError
         try:
-            data.update(quote(service,pricing.amount,promotion=promotion,override=override_from(request.query_params)))
+            data.update(quote(service, pricing.amount, promotion=promotion, override=override_from(request.query_params)))
         except PricingError as exc:
             return Response({'code':400,'msg':str(exc)},status=400)
+        if units != LEGACY_COIN_UNITS:
+            from orders.grab_single_flow import enabled as single_grab_enabled
+            from orders.grab_team_flow import enabled as team_grab_enabled
+            from orders.inviter import buyer_inviter
+            from orders.paid_service_scope import enabled as paid_scope_enabled
+            seats = service.fulfillment_provider_count
+            if seats not in (1, 2) or not (single_grab_enabled() if seats == 1 else team_grab_enabled()):
+                return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
+                                 'msg': '抢单暂不可用，请稍后代下单'}, status=503)
+            legacy_id = LegacyAccountMap.objects.filter(account=boss).values_list('legacy_user_id', flat=True).first()
+            legacy_boss = User.objects.filter(pk=legacy_id).first() if legacy_id else None
+            inviter, inviter_account, _ = buyer_inviter(boss, legacy_boss)
+            if (not paid_scope_enabled() or service.is_addon or is_experience(service) or points_quote or discount_enabled
+                    or (service.service_category_id and service.service_category.is_gift) or inviter or inviter_account
+                    or coupon or promotion or pricing.amount <= 0 or pricing.amount != pricing.original_amount
+                    or pricing.amount % seats
+                    or use_order_funding_allocation(amount=payable, funding_selection_enabled=funding_selection)
+                    or data['commission_type'] != 'PERCENT' or data.get('commission_allocation_pending')):
+                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                 'msg': '该服务的百分位代下单条件待核对'}, status=409)
+            for field in ('amount', 'original_amount', 'boss_discount', 'promo_discount', 'coupon_discount'):
+                data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
+                if recommended:
+                    recommended[field] = convert_coin_units(recommended[field], LEGACY_COIN_UNITS, units)
+            data['coin_units_per_coin'] = units
+        if funding_selection or units != LEGACY_COIN_UNITS:
+            data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote))
+        else:
+            data['funding_selection_enabled'] = False
         return Response({'code': 0, 'data': data})
 
     @action(detail=True, methods=['get', 'post'], url_path='dispatch-message')
@@ -2537,15 +2569,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         else:
             boss_confirmation = ''
 
-        # 管理端与老板端一样，确认价过期时先阻断扣款，再由用户确认新报价。
-        if 'expected_amount' in request.data:
-            expected_amount = rest_serializers.IntegerField(min_value=0).run_validation(request.data['expected_amount'])
-            if expected_amount != amount:
-                return Response({
-                    'code': 409, 'msg': '价格或优惠已变化，请确认最新报价后重新派单',
-                    'errorCode': 'PRICE_CHANGED',
-                })
-
         # 旧的结算基数仍沿用现有计算，单笔抽成不接受客服覆盖。
         from orders.models import OrderProvider as _OP
         provider_specs = []
@@ -2745,12 +2768,37 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     ClubAccount.objects.select_for_update().get(pk=customer_account.pk)
             if not wallet.is_active:
                 return Response({'code': 403, 'msg': '该老板钱包不可用'})
-            if wallet.balance < amount:
+            from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+            from engagement.service_funding_route import use_order_funding_allocation
+            units = wallet.coin_units_per_coin
+            funding_allocated = use_order_funding_allocation(amount=amount,
+                funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
+            if 'expected_amount' in request.data or 'coin_units_per_coin' in request.data:
+                submitted_units = rest_serializers.ChoiceField(choices=(LEGACY_COIN_UNITS, COIN_HUNDREDTHS)).run_validation(
+                    request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+                if submitted_units != units:
+                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                     'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+            wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+            if 'expected_amount' in request.data:
+                expected_amount = rest_serializers.IntegerField(min_value=0).run_validation(request.data['expected_amount'])
+                if expected_amount != wallet_amount:
+                    return Response({'code': 409, 'errorCode': 'PRICE_CHANGED',
+                                     'msg': '价格或优惠已变化，请确认最新报价后重新派单'})
+            if units != LEGACY_COIN_UNITS and (not paid_scope or audition_payment or points_quote or discount_enabled
+                    or service.is_addon or is_experience(service) or promotion or user_coupon or gift_balance_amount
+                    or compensation_balance_amount or amount <= 0 or amount != pricing.original_amount or inviter or inviter_account
+                    or commission_pending or commission_plan['commission_type'] != 'PERCENT'
+                    or service.fulfillment_provider_count not in (1, 2) or amount % service.fulfillment_provider_count or funding_allocated):
+                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                 'msg': '该服务的百分位代下单条件待核对'}, status=409)
+            if wallet.balance < wallet_amount:
                 if audition_payment is not None:
                     return Response({'code': 409, 'msg': '老板钱包余额不足，请通知老板核对'}, status=409)
                 return Response({'code': 400, 'msg': f'该老板{current_currency_name()}不足，请先通过企微客服充值'})
             from engagement.funding_wallet import funding_quote
-            funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount)
+            funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount,
+                                    default_wallet_units=units != LEGACY_COIN_UNITS)
             if not funding['balance_sufficient']:
                 return Response({'code': 400, 'msg': '所选资金来源余额不足，请重新核对'})
 
@@ -2764,7 +2812,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         or getattr(locked_promotion, 'pk', None) != getattr(promotion, 'pk', None)):
                     raise rest_serializers.ValidationError('优惠条件已变化，请重新报价')
             else:
-                locked_coupon = lock_purchase(customer_account, service, game_rounds, user_coupon, pricing,
+                locked_coupon = lock_purchase(customer_account, locked_service if units != LEGACY_COIN_UNITS else service,
+                                              game_rounds, user_coupon, pricing,
                                               expected_promotion=promotion)
             if safe_box_subsidy_basis and vip_safe_box_subsidy_basis(
                     customer_account, service, game_rounds, locked_coupon, pricing) != safe_box_subsidy_basis:
@@ -2867,17 +2916,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if audition_payment is not None:
                     order.funding_confirmation.update(audition_payment.audit())
                 order.save(update_fields=['funding_confirmation'])
-            from engagement.service_funding_route import use_order_funding_allocation
-            funding_allocated = use_order_funding_allocation(amount=amount,
-                    funding_selection_enabled=funding['funding_selection_enabled'])
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
                                               points_checkout=bool(points_quote))
             else:
                 from engagement.services import allocate_order_points
-                allocate_order_points(order, wallet, balance_before)
-            wallet.balance -= amount
+                allocate_order_points(order, wallet, balance_before, units=units)
+            wallet.balance -= wallet_amount
             wallet.save(update_fields=['balance'])
             for index, row in enumerate(provider_rows):
                 pu = row['provider']
@@ -2898,7 +2944,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             payment = Transaction.objects.create(
                 wallet=wallet,
                 order=order,
-                amount=-amount,
+                amount=-wallet_amount,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.PAY,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
@@ -2914,7 +2961,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 order.refresh_from_db()
                 payment_created(order)
             from orders.grab_opening_intent import capture_isolated_payment
-            capture_isolated_payment(order, payment, grab_pool)
+            opening = capture_isolated_payment(order, payment, grab_pool)
+            if units != LEGACY_COIN_UNITS and not (grab_pool or opening):
+                raise rest_serializers.ValidationError('百分位代下单缺少原付款开池凭证')
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda wallet=wallet: notify_wallet_update(wallet))
             log_only(
@@ -3001,6 +3050,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             # A rolled-back order must not be broadcast to other clients.
             transaction.on_commit(lambda order=order: notify_order_update(order))
             result = {'id': order.pk, 'order_no': order.order_no} if audition_payment else self.get_serializer(order).data
+            if units != LEGACY_COIN_UNITS:
+                result['payment'] = {'amount': wallet_amount, 'coin_units_per_coin': units, 'transaction_id': payment.pk}
             return fund_success(request, receipt_scope, data=result, msg='派单成功')
 
     @action(detail=True, methods=['post'])

@@ -199,12 +199,11 @@ class GrabSingleFlowTest(APITransactionTestCase):
             profile.pass_expires_at = timezone.now() + timedelta(hours=1)
             profile.save(update_fields=['wechat_avatar_verified_at', 'pass_tier', 'pass_expires_at'])
 
-    def prepare_precise_public_single(self):
+    def configure_precise_single_wallets(self):
         from wallet.models import Wallet, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
-        self.prepare()
         self.service.price, self.service.commission_policy, self.service.commission_rate = 150, 'LEGACY', 7
         self.service.commission_override = True
         self.service.save(update_fields=['price', 'commission_policy', 'commission_rate', 'commission_override'])
@@ -219,6 +218,10 @@ class GrabSingleFlowTest(APITransactionTestCase):
         shop = get_platform_wallet()
         Wallet.objects.filter(pk__in=[*payout_ids, shop.pk]).update(coin_units_per_coin=100)
         Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1000000)
+
+    def prepare_precise_public_single(self):
+        self.prepare()
+        self.configure_precise_single_wallets()
         self.auth(self.boss_account)
         created = self.create(dispatch_mode='AUTO_GRAB', client_request_id='precise-public-order')
         self.assertEqual(created.data['code'], 0, created.data)
@@ -309,6 +312,86 @@ class GrabSingleFlowTest(APITransactionTestCase):
         self.assertFalse(order.providers.exists())
         self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
         self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_staff_precise_default_payment_uses_the_quoted_unit_and_staff_pool_winner(self):
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.factories import make_console_user
+        from wallet.models import IdempotencyKey
+
+        self.prepare()
+        self.configure_precise_single_wallets()
+        staff = make_console_user(['order:view', 'order:dispatch'])
+        staff_account = self.link(staff)
+        staff.admin_membership.account = staff_account
+        staff.admin_membership.save(update_fields=['account'])
+        self.auth(staff_account)
+        params = {'customer_id': self.boss_account.pk, 'service_id': self.service.pk}
+        quote = self.client.get('/api/admin/orders/dispatch-quote/', params)
+        self.assertEqual(quote.data['code'], 0, quote.data)
+        data = quote.data['data']
+        self.assertEqual((data['amount'], data['original_amount'], data['coin_units_per_coin'],
+                          data['balance_sufficient']), (1500, 1500, 100, True))
+        path = '/api/admin/orders/dispatch/'
+        payload = {**params, 'expected_amount': data['amount'], 'coin_units_per_coin': data['coin_units_per_coin'],
+                   'client_request_id': 'staff-precise-default'}
+        denied = self.client.post(path, {**payload, 'expected_amount': 150, 'coin_units_per_coin': 10}, format='json')
+        self.assertEqual((denied.status_code, denied.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'), denied.data)
+        self.assertFalse(IdempotencyKey.objects.filter(account=staff_account, request_id=payload['client_request_id']).exists())
+        created = self.client.post(path, payload, format='json')
+        self.assertEqual(created.data['code'], 0, created.data)
+        order = Order.objects.get(pk=created.data['data']['id'])
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((order.status, order.dispatch_route, order.original_amount), ('PENDING', 'STAFF', 150))
+        self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.operator_account_id),
+                         (-1500, 100, staff_account.pk))
+        self.assertEqual((created.data['data']['customer'], created.data['data']['service_item']),
+                         (self.boss_account.pk, self.service.pk))
+        self.assertFalse(order.providers.exists())
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
+        self.assertEqual((order.grab_opening_intent.payment_id, order.grab_opening_intent.paid_amount,
+                          order.grab_opening_intent.state), (payment.pk, 150, 'OBSERVED'))
+        self.assertEqual(created.data['data']['payment'],
+                         {'amount': 1500, 'coin_units_per_coin': 100, 'transaction_id': payment.pk})
+        repeated = self.client.post(path, payload, format='json')
+        self.assertEqual((repeated.data['errorCode'], repeated.data['fundResult']),
+                         ('FUND_ALREADY_PROCESSED', created.data), repeated.data)
+
+        self.auth(self.accounts[0])
+        admitted = self.client.post(f'/api/orders/orders/{order.pk}/grab/',
+            {'client_request_id': 'staff-precise-grab'}, format='json')
+        self.assertEqual((admitted.data['code'], admitted.data['data']['status']), (0, 'PENDING'), admitted.data)
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        plan = OrderPreciseSettlement.objects.get(order=order)
+        share = plan.shares.get()
+        self.assertEqual((plan.payment_id, share.provider_account_id, share.provider_income, plan.shop_income),
+                         (payment.pk, self.accounts[0].pk, 1395, 105))
+        self.assertEqual(order.transactions.count(), 1)
+
+    def test_staff_precise_payment_refuses_the_unconverted_formal_source_ledger(self):
+        from orders.tests.factories import make_console_user
+        from wallet.models import IdempotencyKey, Transaction
+
+        self.prepare()
+        self.configure_precise_single_wallets()
+        staff = make_console_user(['order:view', 'order:dispatch'])
+        account = self.link(staff)
+        staff.admin_membership.account = account
+        staff.admin_membership.save(update_fields=['account'])
+        self.auth(account)
+        params = {'customer_id': self.boss_account.pk, 'service_id': self.service.pk}
+        payload = {**params, 'expected_amount': 1500, 'coin_units_per_coin': 100, 'client_request_id': 'staff-wrong-funding'}
+        with patch('orders.points_checkout_test.ordinary_settlement_enabled', return_value=True):
+            quote = self.client.get('/api/admin/orders/dispatch-quote/', params)
+            checkout = self.client.post('/api/admin/orders/dispatch/', payload, format='json')
+        for result in (quote, checkout):
+            self.assertEqual((result.status_code, result.data['errorCode']), (409, 'WALLET_PAYMENT_UNAVAILABLE'), result.data)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 1000000)
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+        self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_precise_paid_public_single_reopened_round_uses_the_original_payment(self):

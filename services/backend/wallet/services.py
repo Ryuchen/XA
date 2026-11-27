@@ -232,6 +232,7 @@ def get_wallet(
     user_id=None,
     for_update=False,
     create=True,
+    bind_missing=True,
 ):
     """返回目标主体的钱包，必要时创建。
 
@@ -240,6 +241,7 @@ def get_wallet(
         user / user_id: 旧 CustomUser 维度入参（二选一）
         for_update: 加行锁，必须在 ``transaction.atomic`` 内调用
         create: 未命中时是否创建；False 时返回 None
+        bind_missing: 是否补写已找到钱包的缺失归属；只读查询传 False
 
     Raises:
         WalletAddressingError: 入参不足，或两维度指向不同钱包
@@ -267,7 +269,7 @@ def get_wallet(
 
     wallet = by_account or by_user
     if wallet is not None:
-        return _backfill(wallet, account_id=account_id, user_id=user_id)
+        return _backfill(wallet, account_id=account_id, user_id=user_id, bind_missing=bind_missing)
 
     if not create:
         return None
@@ -282,12 +284,12 @@ def get_wallet(
             wallet = _qs().filter(account_id=account_id).first()
         if wallet is None:
             raise
-        wallet = _backfill(wallet, account_id=account_id, user_id=user_id)
+        wallet = _backfill(wallet, account_id=account_id, user_id=user_id, bind_missing=bind_missing)
 
     return wallet
 
 
-def _backfill(wallet, *, account_id, user_id):
+def _backfill(wallet, *, account_id, user_id, bind_missing=True):
     """回填钱包缺失的维度；已有值且不一致时抛错，不覆盖。"""
     if account_id and wallet.account_id != account_id:
         if wallet.account_id is not None:
@@ -295,14 +297,16 @@ def _backfill(wallet, *, account_id, user_id):
                 f'钱包#{wallet.pk} 已绑定 account={wallet.account_id}，'
                 f'与目标 account={account_id} 冲突'
             )
-        wallet.account_id = account_id
-        wallet.save(update_fields=['account', 'updated_at'])
+        if bind_missing:
+            wallet.account_id = account_id
+            wallet.save(update_fields=['account', 'updated_at'])
     if user_id and wallet.user_id != user_id:
         if wallet.user_id is not None:
             raise WalletAddressingError(
                 f'钱包#{wallet.pk} 已绑定 user={wallet.user_id}，'
                 f'与目标 user={user_id} 冲突'
             )
-        wallet.user_id = user_id
-        wallet.save(update_fields=['user', 'updated_at'])
+        if bind_missing:
+            wallet.user_id = user_id
+            wallet.save(update_fields=['user', 'updated_at'])
     return wallet

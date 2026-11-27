@@ -65,7 +65,7 @@ def capture_grab_winner(order, round_):
     """The resolver already holds the order, round and winner's profile locks."""
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from rest_framework.exceptions import ValidationError
-    from .models import OrderGrabPoolOpeningIntent
+    from .models import OrderGrabPoolOpeningIntent, OrderPaidServiceScope
     from .order_commission_override import OVERRIDE_SOURCE
     from .points_service_payment import needs_integrated_processing
 
@@ -79,12 +79,14 @@ def capture_grab_winner(order, round_):
             raise ValueError('原抢单付款金额或单位待核对')
         return
     if (not _ordinary_service(order)
-            or order.dispatch_route != order.DispatchRoute.PUBLIC or order.requires_boss_selection
+            or order.requires_boss_selection
             or order.commission_source == OVERRIDE_SOURCE or order.commission_allocation_pending or needs_integrated_processing(order)
             or round_.pool.order_id != order.pk or round_.pool.required_provider_count != order.required_provider_count
             or len(payments) != 1 or payments[0].coin_units_per_coin != COIN_HUNDREDTHS
             or OrderPreciseSettlement.objects.filter(order=order).exists()):
         raise ValueError('原百分位抢单付款或派单条件待核对')
+    if order.dispatch_route == order.DispatchRoute.STAFF and not OrderPaidServiceScope.objects.filter(order=order).exists():
+        raise ValueError('百分位客服安排缺少原付款服务范围')
     payment = payments[0]
     if ((getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False) and (not intent or intent.state != 'OBSERVED'))
             or (intent and (intent.payment_id != payment.pk or intent.paid_amount != order.amount or intent.state != 'OBSERVED'))):

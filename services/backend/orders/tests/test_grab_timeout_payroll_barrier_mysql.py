@@ -82,6 +82,50 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
 
     @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
                        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)
+    def test_precise_staff_payment_opens_after_commit_and_keeps_the_original_winning_share(self):
+        from orders.grab_single_flow import resolve
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.factories import make_console_user
+
+        store, flow = self.prepare_flow()
+        with store_context(store):
+            flow.configure_precise_single_wallets()
+            staff = make_console_user(['order:view', 'order:dispatch'])
+            staff_account = flow.link(staff)
+            staff.admin_membership.account = staff_account
+            staff.admin_membership.save(update_fields=['account'])
+            flow.auth(staff_account)
+            args = {'customer_id': flow.boss_account.pk, 'service_id': flow.service.pk}
+            quote = flow.client.get('/api/admin/orders/dispatch-quote/', args)
+            self.assertEqual((quote.data['data']['amount'], quote.data['data']['coin_units_per_coin']), (1500, 100))
+            with patch.object(open_committed_grab_order, 'delay') as enqueue:
+                result = flow.client.post('/api/admin/orders/dispatch/', {
+                    **args, 'expected_amount': 1500, 'coin_units_per_coin': 100,
+                    'client_request_id': 'committed-precise-staff-order',
+                }, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            order = Order.objects.get(pk=result.data['data']['id'])
+            enqueue.assert_called_once_with(order.pk)
+            original = order.transactions.get(tx_type='PAY')
+            self.assertEqual((original.amount, original.coin_units_per_coin), (-1500, 100))
+            self.assertEqual((order.grab_opening_intent.payment_id, order.grab_opening_intent.paid_amount,
+                              order.grab_opening_intent.state), (original.pk, 150, 'PENDING'))
+            self.assertFalse(OrderGrabPoolSnapshot.objects.filter(order=order).exists())
+            self.assertEqual(open_committed_grab_order.run(order.pk), 'OPENED')
+            sleep(.075)
+
+            flow.auth(flow.accounts[0])
+            admitted = flow.client.post(f'/api/orders/orders/{order.pk}/grab/',
+                {'client_request_id': 'committed-precise-staff-grab'}, format='json')
+            self.assertEqual((admitted.data['code'], admitted.data['data']['status']), (0, 'PENDING'), admitted.data)
+            sleep(1.075)
+            self.assertEqual(resolve(order.pk), 'ASSIGNED')
+            plan = OrderPreciseSettlement.objects.get(order=order)
+            self.assertEqual((plan.payment_id, plan.shares.get().provider_income, plan.shop_income), (original.pk, 1395, 105))
+            self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+    @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
+                       PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)
     def test_formal_pool_queries_are_bounded_for_committed_rounds(self):
         from orders.grab_round_opening import opening_bounds
 
