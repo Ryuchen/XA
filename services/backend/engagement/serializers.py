@@ -7,6 +7,7 @@ from django.db.models.functions import Cast, Concat
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
     LotteryPrize, MemberProfile, MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
 from .services import validate_template
@@ -116,7 +117,7 @@ class _ClaimEventKey(Concat):
 def with_claim_return_status(queryset):
     return_key = _ClaimEventKey(':return')
     tag_key = _ClaimEventKey(':tag')
-    return queryset.annotate(points_were_returned=Exists(PointLedger.objects.filter(
+    return queryset.select_related('balance_transaction__wallet').annotate(points_were_returned=Exists(PointLedger.objects.filter(
         account_id=OuterRef('account_id'), event_key=return_key, kind='RETURN')),
         tag_was_reviewed=Exists(MemberTag.objects.filter(account_id=OuterRef('account_id'), event_key=tag_key, reviewed_at__isnull=False, suspended_at__isnull=True)),
         tag_needs_review=Exists(MemberTag.objects.filter(account_id=OuterRef('account_id'), event_key=tag_key,
@@ -140,6 +141,25 @@ class ClaimSerializer(EntityNumberModelSerializer):
     tag_editable = serializers.SerializerMethodField()
     tag_revision_submitted = serializers.SerializerMethodField()
     tag_expired = serializers.SerializerMethodField()
+
+    def to_representation(self, claim):
+        data = super().to_representation(claim)
+        if not claim.balance_transaction_id:
+            return data
+        tx = claim.balance_transaction
+        if (claim.kind_snapshot != RewardItem.Kind.BALANCE or claim.status != RewardClaim.Status.COMPLETED
+                or tx.wallet.account_id != claim.account_id or tx.order_id is not None
+                or tx.tx_type != 'GIFT' or tx.status != 'SUCCESS' or tx.reversal_of_id
+                or tx.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                or tx.amount != convert_coin_units(claim.balance_amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+                or tx.amount <= 0 or tx.balance_after != tx.balance_before + tx.amount
+                or not claim.completed_at or not claim.created_at <= tx.created_at <= claim.completed_at):
+            data['balance_amount'] = None
+        elif tx.coin_units_per_coin != LEGACY_COIN_UNITS:
+            data.update(balance_amount=tx.amount, coin_units_per_coin=tx.coin_units_per_coin,
+                        balance_transaction_id=tx.pk)
+        return data
+
     def get_tag_expired(self, claim):
         return bool(claim.kind_snapshot == 'TAG' and claim.status == 'COMPLETED'
                     and claim.expires_at and claim.expires_at <= timezone.now())

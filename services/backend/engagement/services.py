@@ -8,7 +8,7 @@ from django.db.models import Q, Sum, F
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (
     Broadcast, BroadcastRule, ClubOperationConfig, LotteryCampaign, LotteryDraw,
     LotteryPrize, LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
@@ -582,7 +582,8 @@ def reward_wallet(account, reward):
         wallet = get_wallet(account_id=account.pk, for_update=True)
         if not wallet.is_active:
             raise ValidationError('钱包已停用')
-        if not reward.balance_amount or wallet.balance + reward.balance_amount > 2147483647:
+        amount = convert_coin_units(reward.balance_amount, LEGACY_COIN_UNITS, wallet.coin_units_per_coin)
+        if not amount or max(wallet.balance, wallet.total_gift) + amount > coin_amount_limit(wallet.coin_units_per_coin):
             raise ValidationError('奖品余额金额配置有误或超过钱包范围')
         return wallet
 
@@ -622,18 +623,20 @@ def create_claim(account, reward, key, *, source, points_spent=0, details=None, 
         claim.status = RewardClaim.Status.COMPLETED
     elif reward.kind == RewardItem.Kind.BALANCE:
         from wallet.models import Transaction
+        amount = convert_coin_units(claim.balance_amount, LEGACY_COIN_UNITS, wallet.coin_units_per_coin)
         before = wallet.balance
-        wallet.balance += reward.balance_amount
-        wallet.total_gift += reward.balance_amount
+        wallet.balance += amount
+        wallet.total_gift += amount
         wallet.save(update_fields=['balance', 'total_gift'])
         source_label = '积分抽奖' if source == 'LOTTERY' else '权益发放'
-        Transaction.objects.create(wallet=wallet, amount=reward.balance_amount,
-            tx_type=Transaction.TxType.GIFT, balance_before=before, balance_after=wallet.balance,
+        claim.balance_transaction = Transaction.objects.create(wallet=wallet, amount=amount,
+            coin_units_per_coin=wallet.coin_units_per_coin, tx_type=Transaction.TxType.GIFT,
+            balance_before=before, balance_after=wallet.balance,
             remark=f'{source_label}：{reward.name}（权益记录 {claim.pk}）')
         PointFundingLot.objects.get_or_create(
             source_key=f'reward-claim:{claim.pk}',
-            defaults={'account': account, 'remaining': reward.balance_amount,
-                      'kind': PointFundingLot.Kind.GIFT, 'points_rate': 100},
+            defaults={'account': account, 'remaining': amount, 'kind': PointFundingLot.Kind.GIFT,
+                      'points_rate': 100, 'coin_units_per_coin': wallet.coin_units_per_coin},
         )
         from wallet.notifier import notify_wallet_update
         transaction.on_commit(lambda: notify_wallet_update(wallet))
@@ -644,7 +647,7 @@ def create_claim(account, reward, key, *, source, points_spent=0, details=None, 
         claim.save(update_fields=['delivery_note'])
     if claim.status == RewardClaim.Status.COMPLETED:
         claim.completed_at = timezone.now()
-        claim.save(update_fields=['status', 'completed_at', 'delivery_note'])
+        claim.save(update_fields=['status', 'completed_at', 'delivery_note', 'balance_transaction'])
     return claim
 
 
@@ -867,7 +870,7 @@ def lottery_ten_guarantee(campaign, *, prizes=None):
 def lottery_batch_draws(batch):
     if hasattr(batch, '_legacy_draw'):
         return [batch._legacy_draw]
-    return list(batch.draws.select_related('claim', 'prize__reward').order_by('draw_index'))
+    return list(batch.draws.select_related('claim__balance_transaction__wallet', 'prize__reward').order_by('draw_index'))
 
 
 def _existing_lottery_batch(key, campaign_id, count, fp, expected_version, account, *, lock=False):

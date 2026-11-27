@@ -1,4 +1,4 @@
-import { coinUnit } from "@xa/shared"
+import { coinUnit, type CoinUnitsPerCoin } from "@xa/shared"
 import { getStoreSlug, createPaginationController } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { useSearchParams } from "react-router"
@@ -72,6 +72,8 @@ type Claim = {
   tag_suspension_reason: string
   points_spent: number
   points_returned: boolean
+  balance_amount?: number | null
+  coin_units_per_coin?: CoinUnitsPerCoin
   status: string
   status_label: string
   delivery_note: string
@@ -549,13 +551,18 @@ export function PointsPage() {
                 <Panel key={row.id}>
                   <div className="flex justify-between gap-3">
                     <h2 className="font-semibold">{row.name_snapshot}</h2>
-                    <Status value={row.status} label={row.status_label} />
+                    {row.kind_snapshot === "BALANCE" && row.balance_amount == null
+                      ? <Badge variant="secondary">到账待核对</Badge>
+                      : <Status value={row.status} label={row.status_label} />}
                   </div>
                   <p className="text-xs text-muted-foreground">
                     消耗 {row.points_spent} 积分
                     {row.points_returned ? " · 积分已退回" : ""} · 申请 #
                     {row.id}
                   </p>
+                  {row.kind_snapshot === "BALANCE" && typeof row.balance_amount === "number" && (
+                    <p className="text-xs text-muted-foreground">已入账 {money(row.balance_amount, row.coin_units_per_coin)} {coinUnit()}</p>
+                  )}
                   {row.delivery_note && <Notice>{row.delivery_note}</Notice>}
                   {row.kind_snapshot === "TAG" && (
                     <Notice>

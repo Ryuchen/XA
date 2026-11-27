@@ -97,6 +97,44 @@ class NoBalanceRedemptionTest(APITestCase):
         self.assertEqual(MemberProfile.objects.get(account=self.boss).points_balance, 9000)
         self.assertEqual(PointLedger.objects.filter(account=self.boss, kind='LOTTERY_COST').count(), 1)
 
+    def test_balance_lottery_posts_in_hundredths_and_replays_original_units(self):
+        campaign = LotteryCampaign.objects.create(name='隔离百分位余额抽奖', point_cost=10, enabled=True)
+        LotteryPrize.objects.create(campaign=campaign, reward=self.balance_reward, probability=10000)
+        client = self.clients[0]
+        old_request = {'campaign_id': campaign.pk, 'version': campaign.version,
+                       'client_request_id': 'balance-lottery-original', 'count': 1}
+        old_result = client.post('/api/club/lottery/', old_request, format='json').data['data']['claim']
+        self.assertEqual(old_result['balance_amount'], 500)
+        wallet = get_wallet(account=self.boss)
+        wallet.balance = wallet.balance * 10 + 9
+        wallet.total_gift *= 10
+        wallet.coin_units_per_coin = 100
+        wallet.save(update_fields=['balance', 'total_gift', 'coin_units_per_coin'])
+        precise_request = {**old_request, 'client_request_id': 'balance-lottery-hundredths'}
+        response = client.post('/api/club/lottery/', precise_request, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        result = response.data['data']['claim']
+        self.assertEqual((result['balance_amount'], result['coin_units_per_coin']), (5000, 100))
+        claim = RewardClaim.objects.get(pk=result['id'])
+        self.assertEqual(claim.balance_amount, 500)
+        credit = claim.balance_transaction
+        self.assertEqual((credit.amount, credit.coin_units_per_coin, credit.balance_before, credit.balance_after),
+                         (5000, 100, 5009, 10009))
+        lot = PointFundingLot.objects.get(account=self.boss, source_key=f'reward-claim:{claim.pk}')
+        self.assertEqual((lot.kind, lot.remaining, lot.coin_units_per_coin), ('GIFT', 5000, 100))
+        self.assertEqual(client.post('/api/club/lottery/', old_request, format='json').data['data']['claim'], old_result)
+        self.assertEqual(client.post('/api/club/lottery/', precise_request, format='json').data['data']['claim'], result)
+        self.assertEqual(client.get(f'/api/club/claims/{claim.pk}/').data['data'], result)
+        wallet.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.total_gift, wallet.transactions.filter(tx_type='GIFT').count()),
+                         (10009, 10000, 2))
+        self.assertEqual(MemberProfile.objects.get(account=self.boss).points_balance, 8000)
+        Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+        reread = client.get(f'/api/club/claims/{claim.pk}/').data['data']
+        self.assertIsNone(reread['balance_amount'])
+        self.assertIsNone(client.post('/api/club/lottery/', precise_request, format='json').data['data']['claim']['balance_amount'])
+        self.assertEqual(wallet.transactions.filter(tx_type='GIFT').count(), 2)
+
     def test_admin_can_create_lottery_only_balance_but_not_publish_to_shop(self):
         admin = self.clients[2]
         payload = {'code': 'new-balance', 'name': '抽奖余额', 'kind': 'BALANCE', 'audience': 'BOSS',

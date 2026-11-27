@@ -989,7 +989,7 @@ export function PointsPage() {
                           </p>
                         </div>
                         <Badge variant="secondary">
-                          {item.status_label || label(item.status)}
+                          {balanceAwardText(item) ?? (item.status_label || label(item.status))}
                         </Badge>
                       </div>
                       {notices.length > 0 && (
@@ -1204,7 +1204,7 @@ export function ClaimPage() {
         title={claim?.name_snapshot || "权益交付详情"}
         description={
           claim
-            ? `权益 #${claim.id} · ${claim.status_label || label(claim.status)}`
+            ? `权益 #${claim.id} · ${balanceAwardText(claim) ?? (claim.status_label || label(claim.status))}`
             : undefined
         }
         action={
@@ -1221,12 +1221,12 @@ export function ClaimPage() {
         {claim && (
           <>
             <Panel title="交付进度" className="boss-claim-progress">
-              <div className={"boss-claim-current status-" + claim.status.toLowerCase()}><strong>{claim.status_label || label(claim.status)}</strong><span>{claim.kind_snapshot === "TAG" ? "专属标签交付" : claim.kind_snapshot === "NAMING" ? "冠名权益交付" : claim.kind_snapshot === "VIRTUAL" ? "虚拟权益交付" : "权益交付"}</span></div>
+              <div className={"boss-claim-current status-" + (claim.balance_amount === null ? "pending" : claim.status.toLowerCase())}><strong>{balanceAwardText(claim) ?? (claim.status_label || label(claim.status))}</strong><span>{claim.kind_snapshot === "TAG" ? "专属标签交付" : claim.kind_snapshot === "NAMING" ? "冠名权益交付" : claim.kind_snapshot === "VIRTUAL" ? "虚拟权益交付" : "权益交付"}</span></div>
               <Info
                 entries={[
                   [
                     "当前进度",
-                    claim.delivery_note ||
+                    balanceAwardText(claim) ?? (claim.delivery_note ||
                       (
                         {
                           PENDING: "补充资料后，俱乐部将为你安排",
@@ -1234,7 +1234,7 @@ export function ClaimPage() {
                           COMPLETED: "已完成交付",
                           CANCELLED: "本次权益已取消",
                         } as Row
-                      )[claim.status],
+                      )[claim.status]),
                   ],
                   [
                     "权益期限",
@@ -1390,6 +1390,13 @@ export function ClaimPage() {
       {dialog}
     </>
   )
+}
+
+function balanceAwardText(claim: Row) {
+  if (claim.kind_snapshot !== "BALANCE") return null
+  return typeof claim.balance_amount === "number"
+    ? `已入账 ${money(claim.balance_amount, claim.coin_units_per_coin)} ${coinUnit()}`
+    : "到账待核对"
 }
 
 function LotteryWheel({
@@ -1876,7 +1883,7 @@ export function LotteryPage() {
                       </Badge>
                       <h3>{item.claim.name_snapshot}</h3>
                       <p className="boss-muted">
-                        {item.claim.status_label || label(item.claim.status)}
+                        {balanceAwardText(item.claim) ?? (item.claim.status_label || label(item.claim.status))}
                         {item.is_pity ? " · 保底奖励" : ""}
                         {item.is_ten_guarantee ? " · 十连保障" : ""}
                       </p>

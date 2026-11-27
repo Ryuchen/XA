@@ -909,11 +909,13 @@ function ClaimsPage() {
                                   ],
                                 ]
                               : []),
-                            ...(claim.balance_amount > 0
+                            ...(claim.kind_snapshot === "BALANCE"
                               ? [
                                   [
                                     "到账余额",
-                                    `${amountToXaCoin(claim.balance_amount)} ${coinUnit()}`,
+                                    typeof claim.balance_amount === "number"
+                                      ? `${amountToXaCoin(claim.balance_amount, claim.coin_units_per_coin)} ${coinUnit()}`
+                                      : "待核对",
                                   ],
                                 ]
                               : []),

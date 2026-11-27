@@ -412,7 +412,9 @@ class RewardClaim(models.Model):
     highlighted = models.BooleanField(default=False)
     expires_at = models.DateTimeField(null=True, blank=True)
     points_spent = models.PositiveIntegerField(default=0)  # 整数积分
-    balance_amount = models.PositiveIntegerField(default=0)
+    balance_amount = models.PositiveIntegerField(default=0)  # 原权益档位，店币十分位
+    balance_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
+        null=True, blank=True, related_name='balance_reward_claim', editable=False)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     details = models.JSONField(default=dict, blank=True)  # 本人及有权限客服可读，绝不进入广播
     tag_revision_required = models.BooleanField(default=False)
