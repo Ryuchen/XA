@@ -1080,6 +1080,7 @@ class RechargeRecord(models.Model):
         help_text='第三方交易/转账流水号，用于对账溯源',
     )
     receipt_key = models.CharField(max_length=64, null=True, blank=True, unique=True, editable=False)
+    receipt_fingerprint = models.CharField(max_length=64, null=True, blank=True, editable=False)
     proof_image = models.ImageField(
         upload_to='recharges/', blank=True, null=True,
         help_text='充值凭证截图（转账/收款截图）',

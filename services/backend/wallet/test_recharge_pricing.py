@@ -98,6 +98,81 @@ class RechargePricingTest(APITestCase):
         self.assertEqual(self.manager.post(endpoint, {'decision': 'REJECTED'}, format='json').status_code, 409)
         wallet.refresh_from_db(); self.assertEqual(wallet.balance, 939000)
 
+    @override_settings(REQUIRE_RECHARGE_PROOF=True)
+    def test_same_receipt_replays_across_staff_and_request_ids(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from tempfile import TemporaryDirectory
+        from orders.tests.test_release_flow import screenshot
+
+        media = TemporaryDirectory(prefix='xa-recharge-replay-')
+        self.addCleanup(media.cleanup)
+        self.enterContext(override_settings(MEDIA_ROOT=media.name))
+        staff = make_console_user(['wallet:recharge'])
+        other = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = other
+        staff.admin_membership.save(update_fields=['account'])
+        other_client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(other)[0])
+        path = '/api/admin/wallets/recharge/'
+        payload = {'account_id': self.boss.pk, 'amount': 300000, 'gift_amount': 10000,
+                   'trade_no': 'Receipt-ABC', 'client_request_id': 'original-recharge'}
+
+        def post(client, **changes):
+            return client.post(path, {**payload, 'proof_image': screenshot(), **changes}, format='multipart')
+
+        first = post(self.client)
+        self.assertEqual((first.status_code, first.data['code']), (200, 0), first.data)
+        replay = post(other_client, trade_no=' receipt-abc ', client_request_id='other-staff-retry')
+        self.assertEqual((replay.status_code, replay.data['code']), (200, 0), replay.data)
+        self.assertTrue(replay.data['data']['replayed'])
+        self.assertEqual(replay.data['data']['record'], first.data['data']['record'])
+        self.high.gift_amount += 1
+        self.high.save(update_fields=['gift_amount'])
+        new_version = self.quote(300000)['version']
+        same_staff = post(self.client, client_request_id='same-staff-new-id', bonus_version=new_version,
+                          remark='另一位同事已核对')
+        self.assertTrue(same_staff.data['data']['replayed'], same_staff.data)
+        self.assertEqual(same_staff.data['data']['record'], first.data['data']['record'])
+        changed_note = post(self.client, client_request_id='same-staff-new-id', bonus_version=new_version,
+                            remark='改用同一个请求号补说明')
+        self.assertEqual(changed_note.status_code, 409, changed_note.data)
+
+        other_boss = get_or_create_account_for_legacy_user(make_user())
+        for changes in ({'amount': 300001}, {'account_id': other_boss.pk}, {'gift_amount': 0},
+                        {'proof_image': SimpleUploadedFile('changed.png', b'different', content_type='image/png')}):
+            conflict = post(other_client, client_request_id='conflicting-retry', **changes)
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+        reused_key = post(other_client, trade_no='Different-Receipt', client_request_id='other-staff-retry')
+        self.assertEqual(reused_key.status_code, 409, reused_key.data)
+        repeated = post(other_client, client_request_id='other-staff-retry')
+        self.assertEqual(repeated.status_code, 200, repeated.data)
+
+        record = RechargeRecord.objects.get()
+        self.assertEqual(record.operator_account_id, self.staff.pk)
+        wallet = Wallet.objects.get(account=self.boss)
+        self.assertEqual((wallet.balance, wallet.total_recharge, wallet.total_gift), (310000, 300000, 10000))
+        self.assertEqual(list(Transaction.objects.filter(wallet=wallet).order_by('pk').values_list('tx_type', 'amount')),
+                         [('TOPUP', 300000), ('GIFT', 10000)])
+        self.assertFalse(Wallet.objects.filter(account=other_boss).exists())
+        RechargeRecord.objects.filter(pk=record.pk).update(trade_no='damaged-trade-number')
+        for key in ('other-staff-retry', 'new-key-after-tamper'):
+            conflict = post(other_client, client_request_id=key)
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+        self.assertEqual(post(self.client).status_code, 409)
+
+    def test_historical_receipt_requires_original_request_for_replay(self):
+        path = '/api/admin/wallets/recharge/'
+        payload = {'account_id': self.boss.pk, 'amount': 300000, 'trade_no': 'older-receipt',
+                   'client_request_id': 'original-historical-id'}
+        first = self.client.post(path, payload, format='json')
+        self.assertEqual(first.data['code'], 0, first.data)
+        RechargeRecord.objects.filter(pk=first.data['data']['record']['id']).update(receipt_fingerprint=None)
+        repeat = self.client.post(path, payload, format='json')
+        self.assertTrue(repeat.data['data']['replayed'], repeat.data)
+        conflict = self.client.post(path, {**payload, 'client_request_id': 'new-historical-id'}, format='json')
+        self.assertEqual(conflict.status_code, 409, conflict.data)
+        self.assertEqual(Wallet.objects.get(account=self.boss).balance, 310000)
+        self.assertEqual(Transaction.objects.filter(wallet__account=self.boss, tx_type='TOPUP').count(), 1)
+
     def test_rejected_custom_bonus_credits_the_frozen_standard_amount(self):
         quote = self.quote(900000)
         result = self.client.post('/api/admin/wallets/recharge/', {'account_id': self.boss.pk, 'amount': 900000,

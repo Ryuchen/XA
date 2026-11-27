@@ -1,4 +1,3 @@
-import hashlib
 import json
 import logging
 from contextlib import ExitStack
@@ -3712,13 +3711,19 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         字段透传；legacy ``CustomUser.id`` 仍可由 ``user_id`` 字段兼容传入（旧后台 /
         内部工具）。两者是不同的 ID 空间，分字段传入可彻底避免"两套 ID 空间错充"。
         """
-        from wallet.recharge_receipts import RechargeReplayError, find as find_recharge, fingerprint as recharge_fingerprint
+        from wallet.recharge_receipts import (
+            RechargeReplayError, find as find_recharge, fingerprints as recharge_fingerprints,
+            receipt_key, restore_by_receipt, save as save_recharge_receipt,
+        )
+        key = request.data.get('client_request_id')
+        trade_no = str(request.data.get('trade_no') or '').strip()
         proof_for_receipt = request.FILES.get('proof_image')
-        signature = recharge_fingerprint(request.data, proof_for_receipt)
+        signatures = recharge_fingerprints(request.data, proof_for_receipt)
+        request_fingerprint, receipt_fingerprint = signatures
 
         def replay_response(record):
             from wallet.models import RechargeGiftApproval
-            approval = RechargeGiftApproval.objects.filter(recharge=record).first()
+            approval = getattr(record, 'gift_approval', None)
             return Response({'code': 0, 'msg': '已恢复原充值结果，本次未重复入账', 'data': {
                 'wallet': self.get_serializer(record.recharge_tx.wallet).data,
                 'record': AdminRechargeRecordSerializer(record).data,
@@ -3727,7 +3732,9 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 'replayed': True}})
 
         try:
-            prior = find_recharge(request.account, request.data.get('client_request_id'), signature)
+            prior = find_recharge(request.account, key, signatures)
+            if prior is None:
+                prior = restore_by_receipt(request.account, key, trade_no, signatures)
         except RechargeReplayError as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         if prior:
@@ -3785,7 +3792,6 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if amount <= 0:
             return Response({'code': 400, 'msg': '实充金额必须大于 0'})
         remark = (request.data.get('remark') or '').strip()[:255]
-        trade_no = str(request.data.get('trade_no') or '').strip()
         if len(trade_no) > 64:
             return Response({'code': 400, 'msg': '收款流水号不能超过64位'})
         proof_image = request.FILES.get('proof_image')
@@ -3805,7 +3811,9 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from engagement.recharge_pricing import lock_recharge_packages, recharge_quote
             lock_recharge_packages()
             try:
-                prior = find_recharge(request.account, request.data.get('client_request_id'), signature, lock=True)
+                prior = find_recharge(request.account, key, signatures, lock=True)
+                if prior is None:
+                    prior = restore_by_receipt(request.account, key, trade_no, signatures)
             except RechargeReplayError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             if prior:
@@ -3849,17 +3857,14 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 recharge_cycle = recharge_account.business_cycle
             if max(wallet.balance + amount + gift_amount, wallet.total_recharge + amount, wallet.total_gift + gift_amount) > 2147483647:
                 return Response({'code': 400, 'msg': '充值后余额或累计金额超过系统范围，请核对金额'})
-            # 全局收款流水去重，跨客服、跨老板重复录入也不能重复入账。
-            if trade_no and RechargeRecord.objects.filter(trade_no__iexact=trade_no).exists():
-                return Response({'code': 409, 'msg': '该收款流水已入账，请在充值记录中核对'})
             allowed, reason = claim_fund_write(
                 account=request.account,
-                request_id=request.data.get('client_request_id'),
+                request_id=key,
                 scope='admin.recharge',
                 fingerprint=f'{legacy_user_id if legacy_user_id is not None else "account:" + str(wallet.account_id)}:{amount}:{requested_gift}:{trade_no}',
             )
             if not allowed:
-                return Response({'code': 409, 'msg': reason})
+                return Response({'code': 409, 'msg': reason}, status=409)
             try:
                 with transaction.atomic():
                     record = RechargeRecord.objects.create(
@@ -3867,7 +3872,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         account_business_cycle=recharge_cycle,
                         amount=amount, gift_amount=gift_amount, trade_no=trade_no,
                         bonus_snapshot=bonus,
-                        receipt_key=hashlib.sha256(trade_no.casefold().encode()).hexdigest() if trade_no else None,
+                        receipt_key=receipt_key(trade_no), receipt_fingerprint=receipt_fingerprint if trade_no else None,
                         proof_image=proof_image, remark=remark,
                         operator=request.legacy_user, operator_account=request.account,
                     )
@@ -3915,8 +3920,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                                      requested_amount=requested_gift)
             from engagement.services import record_recharge
             record_recharge(record)
-            from wallet.recharge_receipts import save as save_recharge_receipt
-            save_recharge_receipt(request.account, request.data.get('client_request_id'), signature, record)
+            save_recharge_receipt(request.account, key, request_fingerprint, record)
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda: notify_wallet_update(wallet))
             # Bind the notice to this recharge's membership and currency.

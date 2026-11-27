@@ -186,6 +186,10 @@ class ClosureConsoleNewActivityTests(APITestCase):
         self.assertTrue(replay.data['data']['replayed'])
         self.assert_blocked(self.recharge(fixture, 'active'))
         self.pending(self.first)
+        changed_request_id = self.recharge(fixture, 'before', client_request_id='prior-receipt-after-close')
+        self.assertEqual((changed_request_id.status_code, changed_request_id.data['code']), (200, 0))
+        self.assertTrue(changed_request_id.data['data']['replayed'])
+        self.assertEqual(changed_request_id.data['data']['record'], replay.data['data']['record'])
         self.assert_blocked(self.recharge(fixture, 'pending'))
         with store_context(self.first):
             self.assertEqual(RechargeRecord.objects.count(), 1)
@@ -195,13 +199,14 @@ class ClosureConsoleNewActivityTests(APITestCase):
         self.assertEqual(fixture.client.get('/api/admin/recharge-records/').data['code'], 0)
         self.assertEqual(fixture.client.get('/api/admin/wallets/recharge-quote/', {'amount': 10000}).data['code'], 0)
         forbidden = fixture.member_client.post(
-            '/api/admin/wallets/recharge/', self.recharge_payload(fixture, 'forbidden'), format='json',
+            '/api/admin/wallets/recharge/', original_payload, format='json',
         )
         self.assertEqual(forbidden.status_code, 403, forbidden.content)
 
         other = self.f(self.second)
-        other_created = self.recharge(other, 'other-store')
+        other_created = self.recharge(other, 'before')
         self.assertEqual(other_created.data['code'], 0, other_created.data)
+        self.assertFalse(other_created.data['data'].get('replayed', False))
         with store_context(self.second):
             self.assertEqual(RechargeRecord.objects.count(), 1)
             self.assertEqual(Wallet.objects.get(account=other.boss_account).balance, 10000)

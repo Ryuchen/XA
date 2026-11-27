@@ -11,10 +11,23 @@ MAX_AMOUNT = 2147483647
 
 
 def lock_recharge_packages():
-    if not transaction.get_connection().in_atomic_block:
+    connection = transaction.get_connection()
+    if not connection.in_atomic_block:
         raise RuntimeError('充值档位锁须在事务内使用')
-    SystemConfig.objects.get_or_create(key=LOCK_KEY, defaults={'value': '', 'remark': '预存档位并发锁'})
-    return SystemConfig.objects.select_for_update().get(key=LOCK_KEY)
+    locked = SystemConfig.objects.select_for_update()
+    config = locked.filter(key=LOCK_KEY).first()
+    if config is not None:
+        return config
+    if connection.vendor == 'mysql':
+        # A concurrent first insert must take the exclusive lock directly.
+        # Duplicate-key shared locks would deadlock when promoted to FOR UPDATE.
+        SystemConfig.objects.bulk_create(
+            [SystemConfig(key=LOCK_KEY, value='', remark='预存档位并发锁')],
+            update_conflicts=True, update_fields=['key'],
+        )
+    else:
+        SystemConfig.objects.get_or_create(key=LOCK_KEY, defaults={'value': '', 'remark': '预存档位并发锁'})
+    return locked.get(key=LOCK_KEY)
 
 
 def recharge_quote(amount):
