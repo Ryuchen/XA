@@ -14,7 +14,7 @@ from wallet.models import RechargeGiftApproval, RechargeRecord, Transaction, Wal
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class RechargePricingTest(APITestCase):
     def setUp(self):
-        staff = make_console_user(['wallet:recharge', 'wallet:adjust', 'engagement:view', 'engagement:edit'])
+        staff = make_console_user(['wallet:view', 'wallet:recharge', 'wallet:adjust', 'engagement:view', 'engagement:edit'])
         self.staff = get_or_create_account_for_legacy_user(staff)
         staff.admin_membership.account = self.staff
         staff.admin_membership.save(update_fields=['account'])
@@ -29,10 +29,147 @@ class RechargePricingTest(APITestCase):
         self.high = RechargePackage.objects.create(amount=600000, gift_amount=25000, active=True)
         RechargePackage.objects.create(amount=100000, gift_amount=99999, active=False)
 
-    def quote(self, amount):
-        response = self.client.get('/api/admin/wallets/recharge-quote/', {'amount': amount})
+    def quote(self, amount, **params):
+        response = self.client.get('/api/admin/wallets/recharge-quote/', {'amount': amount, **params})
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
+
+    def test_hundredths_recharge_preserves_cash_and_original_receipt(self):
+        from tempfile import TemporaryDirectory
+        from engagement.models import PointFundingLot
+        from engagement.services import wallet_funding_parts
+        from engagement.views import member_data
+        from orders.tests.test_release_flow import screenshot
+
+        RechargePackage.objects.create(amount=105, gift_amount=8, active=True)
+        endpoint = '/api/admin/wallets/recharge/'
+        media = self.enterContext(TemporaryDirectory(prefix='xa-recharge-hundredths-'))
+
+        def post(payload):
+            with override_settings(REQUIRE_RECHARGE_PROOF=True, MEDIA_ROOT=media):
+                return self.client.post(endpoint, {**payload, 'proof_image': screenshot()}, format='multipart')
+
+        old = {'account_id': self.boss.pk, 'amount': 105, 'gift_amount': 8,
+               'trade_no': 'old-unit-receipt', 'client_request_id': 'old-unit-receipt'}
+        first = post(old)
+        self.assertEqual(first.data['code'], 0, first.data)
+        old_record = RechargeRecord.objects.get(trade_no=old['trade_no'])
+        old_snapshot = old_record.bonus_snapshot
+        wallet = Wallet.objects.get(account=self.boss)
+        # Simulate the wallet's exact balance cutover while preserving each original posting.
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=1130,
+                                                   total_recharge=1050, total_gift=80)
+        quote = self.quote(1050, coin_units_per_coin=100)
+        self.assertEqual((quote['gift_amount'], quote['remaining'], quote['coin_units_per_coin']), (80, 0, 100))
+        self.assertNotEqual(quote['version'], old_snapshot['version'])
+        payload = {**old, 'amount': 1050, 'gift_amount': 80, 'coin_units_per_coin': 100,
+                   'trade_no': 'new-unit-receipt', 'client_request_id': 'new-unit-receipt',
+                   'bonus_version': quote['version']}
+        non_cash = post({**payload, 'amount': 1051})
+        self.assertGreaterEqual(non_cash.data['code'], 400, non_cash.data)
+        stale = post({key: value for key, value in payload.items() if key != 'coin_units_per_coin'})
+        self.assertEqual(stale.status_code, 409, stale.data)
+        result = post(payload)
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.assertEqual(result.data['data']['credited_coins'], 11)
+        self.assertEqual(result.data['data']['wallet']['coin_units_per_coin'], 100)
+        self.assertEqual(result.data['data']['record']['paid_fen'], 105)
+        self.assertEqual(result.data['data']['record']['coin_units_per_coin'], 100)
+        new_record = RechargeRecord.objects.get(trade_no=payload['trade_no'])
+        self.assertEqual(new_record.bonus_snapshot, quote)
+        self.assertEqual((new_record.recharge_tx.coin_units_per_coin, new_record.gift_tx.coin_units_per_coin), (100, 100))
+        self.assertEqual(list(PointFundingLot.objects.filter(account=self.boss).order_by('pk').values_list(
+            'remaining', 'gift_remaining', 'coin_units_per_coin')), [(113, 8, 10), (1130, 80, 100)])
+        wallet.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.total_recharge, wallet.total_gift), (2260, 2100, 160))
+        self.assertEqual(wallet_funding_parts(wallet), {'prepaid_balance': 2100, 'gift_balance': 160, 'compensation_balance': 0})
+        member = member_data(self.boss)
+        self.assertEqual((member['recharge_amount'], member['recharge_coin_units_per_coin']), (2100, 100))
+        buyer = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss)[0])
+        projection = buyer.get('/api/wallet/transactions/').data['data']
+        self.assertEqual((projection['balance'], projection['coin_units_per_coin']), (2260, 100))
+        self.assertCountEqual([(row['amount'], row['coin_units_per_coin']) for row in projection['transactions']],
+                              [(105, 10), (8, 10), (1050, 100), (80, 100)])
+        for original in (old, payload):
+            replay = post(original)
+            self.assertTrue(replay.data['data']['replayed'], replay.data)
+            self.assertEqual(replay.data['data']['credited_coins'], 11)
+        conflict = post({**payload, 'trade_no': old['trade_no'], 'client_request_id': 'changed-unit-receipt'})
+        self.assertEqual(conflict.status_code, 409, conflict.data)
+        changed_unit = post({**old, 'coin_units_per_coin': 100})
+        self.assertEqual(changed_unit.status_code, 409, changed_unit.data)
+        old_record.refresh_from_db()
+        self.assertEqual((old_record.recharge_tx.amount, old_record.recharge_tx.coin_units_per_coin), (105, 10))
+        self.assertEqual(old_record.bonus_snapshot, old_snapshot)
+        self.assertEqual(Transaction.objects.filter(wallet=wallet).count(), 4)
+
+        detail = f'/api/admin/recharge-records/{new_record.pk}/'
+        admin_read = self.manager.get(detail)
+        self.assertEqual(admin_read.data['data']['paid_fen'], 105)
+        Transaction.objects.filter(pk=new_record.recharge_tx_id).update(balance_after=0)
+        self.assertIsNone(self.manager.get(detail).data['data']['paid_fen'])
+        self.assertIsNone(member_data(self.boss)['recharge_amount'])
+        self.assertEqual(post(payload).status_code, 409)
+
+    def test_preexisting_gift_approval_posts_in_current_wallet_units(self):
+        from engagement.models import PointFundingLot
+        from engagement.services import wallet_funding_parts
+
+        payload = {'account_id': self.boss.pk, 'amount': 105, 'gift_amount': 8,
+                   'trade_no': 'pending-legacy-gift', 'client_request_id': 'pending-legacy-gift'}
+        path = '/api/admin/wallets/recharge/'
+        first = self.client.post(path, payload, format='json')
+        self.assertTrue(first.data['data']['gift_approval_pending'], first.data)
+        record = RechargeRecord.objects.get()
+        wallet = record.recharge_tx.wallet
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=1050, total_recharge=1050)
+        endpoint = f'/api/admin/recharge-records/{record.pk}/gift-decision/'
+        decision = {'decision': 'APPROVED', 'reason': '核对原档位'}
+        for _ in range(2):
+            result = self.manager.post(endpoint, decision, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+        record.refresh_from_db()
+        wallet.refresh_from_db()
+        tx = record.gift_tx
+        self.assertEqual((record.gift_amount, record.gift_approval.requested_amount, tx.amount, tx.coin_units_per_coin),
+                         (8, 8, 80, 100))
+        self.assertEqual((wallet.balance, wallet.total_recharge, wallet.total_gift), (1130, 1050, 80))
+        gift_lot = PointFundingLot.objects.get(source_key=f'wallet-adjust:{tx.pk}')
+        self.assertEqual((gift_lot.remaining, gift_lot.coin_units_per_coin), (80, 100))
+        self.assertEqual(wallet_funding_parts(wallet), {'prepaid_balance': 1050, 'gift_balance': 80, 'compensation_balance': 0})
+        self.assertTrue(self.client.post(path, payload, format='json').data['data']['replayed'])
+
+    @override_settings(RECHARGE_RECEIPT_NOTICE_RECOVERY_ENABLED=True, RECHARGE_GIFT_DECISION_NOTICE_RECOVERY_ENABLED=True)
+    def test_hundredths_gift_approval_records_sub_tenth_and_cash_evidence(self):
+        from console.payroll_calculation import eligible_recharges
+        from site_messages.models import RechargeGiftDecisionNotice, RechargeReceiptNotice
+        from engagement.services import wallet_funding_parts
+        from wallet.services import get_wallet
+
+        wallet = get_wallet(account_id=self.boss.pk)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100)
+        payload = {'account_id': self.boss.pk, 'amount': 1050, 'gift_amount': 87, 'coin_units_per_coin': 100,
+                   'trade_no': 'pending-hundredths-gift', 'client_request_id': 'pending-hundredths-gift'}
+        with self.captureOnCommitCallbacks(execute=True):
+            posted = self.client.post('/api/admin/wallets/recharge/', payload, format='json')
+        self.assertTrue(posted.data['data']['gift_approval_pending'], posted.data)
+        record = eligible_recharges().get(trade_no=payload['trade_no'])
+        self.assertEqual(record.paid_fen, 105)
+        self.assertIsNone(posted.data['data']['record']['paid_fen'])
+        notice = RechargeReceiptNotice.objects.select_related('message').get(recharge=record)
+        self.assertEqual(notice.status, 'SENT')
+        self.assertIn('到账 10 ', notice.message.preview)
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.manager.post(f'/api/admin/recharge-records/{record.pk}/gift-decision/',
+                                       {'decision': 'APPROVED'}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        record.refresh_from_db()
+        wallet.refresh_from_db()
+        gift_notice = RechargeGiftDecisionNotice.objects.select_related('message').get(approval=record.gift_approval)
+        self.assertEqual((gift_notice.status, gift_notice.amount), ('SENT', 87))
+        self.assertIn('赠送 0 ', gift_notice.message.preview)
+        self.assertEqual((record.gift_tx.amount, record.gift_tx.coin_units_per_coin, wallet.balance), (87, 100, 1137))
+        self.assertEqual(wallet_funding_parts(wallet), {'prepaid_balance': 1050, 'gift_balance': 87, 'compensation_balance': 0})
 
     def test_greedy_combinations_are_store_rules_not_best_promotion(self):
         for amount, bonus, remaining, counts in [(700000, 25000, 100000, [1]),

@@ -18,6 +18,7 @@ from club_accounts.models import ClubAccount
 from orders.models import AfterSale, Order, OrderStatusLog
 from orders.refunds import PAID_STATES
 from wallet.models import RechargeRecord
+from wallet.money import LEGACY_COIN_UNITS
 from .dictionary_models import BusinessDictionaryItem
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
@@ -457,10 +458,12 @@ class SalaryActivityViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                           source_snapshot={'order_no': order.order_no, 'time_basis': '真实客服创建/首次派单事件'})
         elif kind == 'RECHARGE':
             recharge = get_object_or_404(eligible_recharges().select_related('recharge_tx'), pk=source_id)
+            units = recharge.coin_units_per_coin
             values.update(recharge=recharge, source_key=f'RECHARGE:{recharge.pk}', performed_at=recharge.recharge_tx.created_at,
                           source_snapshot={'trade_no': recharge.trade_no, 'gift_excluded': True,
                                            'recharge_tx_id': recharge.recharge_tx_id,
                                            'source_amount_raw': recharge.amount,
+                                           **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
                                            'buyer_account_id': recharge.account_id,
                                            'time_basis': '本金钱包到账时间'})
         elif kind == 'AFTERSALE':
@@ -477,7 +480,7 @@ class SalaryActivityViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         month_moment = payment.created_at if kind == 'DISPATCH' and refund_accounting else values['performed_at']
         month = timezone.localdate(month_moment).replace(day=1)
         terms = late_activity_terms(month, data['account'].pk, kind,
-            source_amount_fen=raw_to_fen(recharge.amount) if kind == 'RECHARGE' else None,
+            source_amount_fen=recharge.paid_fen if kind == 'RECHARGE' else None,
             order=order if kind == 'DISPATCH' else None,
             performed=performed if kind == 'DISPATCH' else values['performed_at'])
         if terms:
@@ -892,7 +895,7 @@ class PayrollSourcesView(APIView):
                 qs = qs.filter(pk=source_id)
             for row in _payroll_source_pages(qs):
                 rows.append({'id': row.pk, 'label': f'充值#{row.pk} · {name_of(row.account) if row.account else "历史老板"} · {row.trade_no}',
-                             'performed_at': row.recharge_tx.created_at.isoformat(), 'source_amount_fen': raw_to_fen(row.amount),
+                             'performed_at': row.recharge_tx.created_at.isoformat(), 'source_amount_fen': row.paid_fen,
                              'attributed': f'RECHARGE:{row.pk}' in attributed})
         else:
             qs = AfterSale.objects.filter(order__direct_payment__isnull=True).select_related('order')

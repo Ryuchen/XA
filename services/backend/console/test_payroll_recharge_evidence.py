@@ -5,9 +5,11 @@ from django.test import TestCase, override_settings
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from console import test_payroll_late_activity
+from console.payroll_models import PayrollEventBarrier
 from orders.tests.factories import make_user
 from orders.tests.test_addon_configuration import staff_client
-from wallet.models import RechargeRecord, Transaction
+from wallet.models import RechargeRecord, Transaction, Wallet
+from wallet.services import get_wallet
 
 
 @skipUnless(connection.vendor == 'mysql',
@@ -16,6 +18,8 @@ from wallet.models import RechargeRecord, Transaction
                    PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
 class PayrollRechargeEvidenceTest(TestCase):
     def setUp(self):
+        # TransactionTestCase can flush data migrations from the reusable test schema.
+        PayrollEventBarrier.objects.get_or_create(pk=1)
         self.salary = test_payroll_late_activity.LateActivityPayrollTest(methodName='test_late_recharge_is_paid_once_at_original_rate_and_keeps_rounding')
         self.salary.setUp()
         self.salary.plan.recharge_bps = 500
@@ -73,3 +77,24 @@ class PayrollRechargeEvidenceTest(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         confirmed = self.salary.confirm(self.salary.current_text)
         self.assertEqual(confirmed['totals']['recharge_commission_fen'], 1000)
+
+    def test_mixed_recharge_units_use_cash_fen_for_attribution_and_commission(self):
+        self.assertEqual(self.attribute().status_code, 201)
+        buyer = get_or_create_account_for_legacy_user(make_user())
+        wallet = get_wallet(account_id=buyer.pk)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100)
+        finance = staff_client(['wallet:recharge'])
+        payload = {'account_id': buyer.pk, 'amount': 201230, 'coin_units_per_coin': 100,
+                   'trade_no': 'payroll-evidence-hundredths', 'client_request_id': 'payroll-evidence-hundredths'}
+        response = finance.post('/api/admin/wallets/recharge/', payload, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        new = RechargeRecord.objects.get(trade_no=payload['trade_no'])
+        attribution = self.salary.client.post('/api/admin/salary-activities/', {
+            'kind': 'RECHARGE', 'account': self.salary.worker.pk, 'source_id': new.pk, 'reason': '核实百分位充值归属',
+        }, format='json')
+        self.assertEqual(attribution.status_code, 201, attribution.data)
+        data = attribution.data['data']
+        self.assertEqual((data['source_snapshot']['coin_units_per_coin'], data['source_amount_fen']), (100, 20123))
+        settled = self.salary.confirm(self.salary.current_text)
+        self.assertEqual(settled['lines'][0]['recharge_amount_fen'], 40123)
+        self.assertEqual(settled['totals']['recharge_commission_fen'], 2006)

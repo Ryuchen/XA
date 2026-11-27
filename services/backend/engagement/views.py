@@ -49,12 +49,23 @@ def available_tags(account):
 
 def member_data(account):
     from orders.refunds import with_net_amount
+    from wallet.models import Wallet
+    from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+    from wallet.recharge_receipts import recharges_with_posted_principal
     profile, _ = MemberProfile.objects.get_or_create(account=account)
     tags = available_tags(account)
     valid_keys = {tag['key'] for tag in tags}
     selected = [key for key in profile.selected_tags if key in valid_keys]
     preferred = [tag for key in selected for tag in tags if tag['key'] == key]
-    recharge = RechargeRecord.objects.filter(account=account).aggregate(amount=Sum('amount'))['amount'] or 0
+    units = (Wallet.objects.filter(account=account).values_list('coin_units_per_coin', flat=True)
+             .first() or LEGACY_COIN_UNITS)
+    recharges = RechargeRecord.objects.filter(account=account)
+    posted = recharges_with_posted_principal().filter(account=account).order_by()
+    if recharges.exclude(pk__in=posted.values('pk')).exists():
+        recharge = None
+    else:
+        recharge = sum(convert_coin_units(row['total'], row['recharge_tx__coin_units_per_coin'], units)
+                       for row in posted.values('recharge_tx__coin_units_per_coin').annotate(total=Sum('amount')))
     consumption = completed_consumption(account)
     tiers = VipTier.objects.select_related('boss_type').filter(active=True, boss_type__is_active=True).order_by('level')
     current = next((tier for tier in tiers if tier.boss_type_id == account.boss_type_id), None)
@@ -63,6 +74,7 @@ def member_data(account):
     return {'points': profile.points_balance / 100, 'birthday': profile.birthday,
         'birthday_public': profile.birthday_public, 'selected_tags': selected,
         'tags': tags, 'display_tags': preferred or tags[:3], 'recharge_amount': recharge,
+        'recharge_coin_units_per_coin': units,
         'consumption_amount': consumption, 'upgrade_basis':'CONFIRMED_CONSUMPTION',
         'business_cycle': account.business_cycle,
         'pending_consumption_amount': with_net_amount(Order.objects.filter(customer_account=account,business_cycle=account.business_cycle,

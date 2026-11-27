@@ -3,11 +3,11 @@ import hashlib
 import json
 
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from wallet.models import SystemConfig
 from .models import RechargePackage
 
 LOCK_KEY = 'recharge_package_config_lock'
-MAX_AMOUNT = 2147483647
 
 
 def lock_recharge_packages():
@@ -30,21 +30,30 @@ def lock_recharge_packages():
     return locked.get(key=LOCK_KEY)
 
 
-def recharge_quote(amount):
-    if type(amount) is not int or not 1 <= amount <= MAX_AMOUNT:
+def recharge_quote(amount, units=LEGACY_COIN_UNITS):
+    limit = coin_amount_limit(units)
+    if type(amount) is not int or not 1 <= amount <= limit:
         raise ValueError('充值金额必须为正整数且不超过系统范围')
+    if coin_cash_parts(amount, units)[1]:
+        raise ValueError('实充金额须能准确换算到人民币分')
     rows = list(RechargePackage.objects.filter(active=True).order_by('-amount', 'id').values('id', 'amount', 'gift_amount'))
     if any(type(row['amount']) is not int or row['amount'] <= 0 or row['gift_amount'] < 0 for row in rows):
         raise ValueError('门店预存档位无效，请先核对配置')
-    version = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    unit_metadata = {}
+    if units != LEGACY_COIN_UNITS:
+        unit_metadata = {'coin_units_per_coin': units}
+        rows = [{**row, **{field: convert_coin_units(row[field], LEGACY_COIN_UNITS, units)
+                           for field in ('amount', 'gift_amount')}} for row in rows]
+    version_payload = {**unit_metadata, 'packages': rows} if unit_metadata else rows
+    version = hashlib.sha256(json.dumps(version_payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     remaining, gift, matches = amount, 0, []
     for row in rows:
         count, remaining = divmod(remaining, row['amount'])
         if count:
             subtotal = count * row['gift_amount']
             gift += subtotal
-            if gift > MAX_AMOUNT:
+            if gift > limit:
                 raise ValueError('预存赠送总额超过系统范围，请核对档位')
             matches.append({**row, 'count': count, 'gift_total': subtotal})
     return {'amount': amount, 'gift_amount': gift, 'remaining': remaining, 'matches': matches,
-            'version': version, 'points_rule': 'VIP_AT_PAYMENT'}
+            'version': version, 'points_rule': 'VIP_AT_PAYMENT', **unit_metadata}

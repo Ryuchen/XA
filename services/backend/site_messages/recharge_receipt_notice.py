@@ -40,7 +40,7 @@ def deliver(notice_id):
         valid = bool(type(cycle) is int and cycle > 0 and recharge and recharge.account_id == notice.account_id
             and recharge.account_business_cycle == cycle and recharge.amount > 0 and tx and tx.pk == notice.recharge_tx_id
             and tx.wallet.account_id == notice.account_id and tx.tx_type == 'TOPUP' and tx.status == 'SUCCESS'
-            and tx.amount == recharge.amount and tx.balance_after == tx.balance_before + tx.amount
+            and recharge.paid_fen is not None and tx.balance_after == tx.balance_before + tx.amount
             and not tx.reversal_of_id and not tx.reversals.filter(status='SUCCESS').exists())
         if valid and notice.gift_pending:
             valid = bool(not notice.gift_units and not notice.gift_tx_id and hasattr(recharge, 'gift_approval'))
@@ -49,6 +49,7 @@ def deliver(notice_id):
             valid = bool(recharge.gift_amount == notice.gift_units and recharge.gift_tx_id == notice.gift_tx_id
                 and ((notice.gift_units == 0 and gift is None) or (gift and gift.wallet_id == tx.wallet_id
                     and gift.tx_type == 'GIFT' and gift.status == 'SUCCESS' and gift.amount == notice.gift_units
+                    and gift.coin_units_per_coin == tx.coin_units_per_coin
                     and gift.balance_after == gift.balance_before + gift.amount and not gift.reversal_of_id
                     and not gift.reversals.filter(status='SUCCESS').exists())))
         if not valid:
@@ -57,7 +58,7 @@ def deliver(notice_id):
             notice.status, notice.note = 'SKIPPED', '原账号业务周期已变化'
         else:
             from stores.context import current_currency_name
-            amount = (recharge.amount + notice.gift_units) // 10
+            amount = (recharge.amount + notice.gift_units) // tx.coin_units_per_coin
             preview = f'客服确认收款，到账 {amount} {current_currency_name()}'
             if notice.gift_pending:
                 preview += '；充值时赠送待审批，请查看当前审批状态'

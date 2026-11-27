@@ -1130,8 +1130,8 @@ class RechargeRecord(models.Model):
         related_name='recharge_records',
     )
     account_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
-    amount = models.PositiveIntegerField()  # 充值浪花（内部账务单位）
-    gift_amount = models.PositiveIntegerField(default=0)  # 赠送浪花（内部账务单位）
+    amount = models.PositiveBigIntegerField()  # 本金流水使用的单位
+    gift_amount = models.PositiveBigIntegerField(default=0)  # 沿用原本金单位
     bonus_snapshot = models.JSONField(null=True, blank=True, editable=False)  # 新规则档位及计算快照；历史不补造
     trade_no = models.CharField(
         max_length=64, blank=True, default='',
@@ -1189,10 +1189,23 @@ class RechargeRecord(models.Model):
     def total_amount(self) -> int:
         return self.amount + self.gift_amount
 
+    @property
+    def coin_units_per_coin(self) -> int:
+        return self.recharge_tx.coin_units_per_coin if self.recharge_tx_id else LEGACY_COIN_UNITS
+
+    @property
+    def paid_fen(self):
+        tx = self.recharge_tx
+        if not tx or tx.tx_type != Transaction.TxType.TOPUP or tx.amount != self.amount or tx.status != Transaction.Status.SUCCESS:
+            return None
+        fen, tail = coin_cash_parts(self.amount, self.coin_units_per_coin)
+        return fen if not tail else None
+
     def __str__(self):
         return (
             f"企微充值#{self.pk} {(self.account if self.account_id else self.user).username} "
-            f"充值{self.amount / 10:g}{current_currency_name()}，到账{self.total_amount / 10:g}{current_currency_name()}"
+            f"充值{self.amount // self.coin_units_per_coin}{current_currency_name()}，"
+            f"到账{self.total_amount // self.coin_units_per_coin}{current_currency_name()}"
         )
 
 
@@ -1204,8 +1217,8 @@ class RechargeGiftApproval(models.Model):
         REJECTED = 'REJECTED', '已驳回'
 
     recharge = models.OneToOneField(RechargeRecord, on_delete=models.PROTECT, related_name='gift_approval')
-    standard_amount = models.PositiveIntegerField()
-    requested_amount = models.PositiveIntegerField()
+    standard_amount = models.PositiveBigIntegerField()
+    requested_amount = models.PositiveBigIntegerField()
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     decision_reason = models.CharField(max_length=255, blank=True, default='')
     decided_by = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, null=True, blank=True, related_name='+')

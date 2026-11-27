@@ -16,6 +16,8 @@ from rest_framework import serializers
 from orders.models import AfterSale, Order, OrderPlatformSubsidyShare, OrderStatusLog
 from orders.refunds import PAID_STATES, with_net_amount
 from wallet.models import RechargeRecord, Transaction
+from wallet.money import LEGACY_COIN_UNITS
+from wallet.recharge_receipts import recharges_with_posted_principal
 from .payroll_models import OperatingCost, PayrollConfig, PayrollRun, SalaryActivity, SalaryAssignment
 
 PLAN_FIELDS = ('name', 'base_fen', 'performance_fen', 'target_fen', 'target_scope',
@@ -89,6 +91,7 @@ def recharge_snapshot_matches(activity):
     return (
         snapshot.get('recharge_tx_id') == recharge.recharge_tx_id
         and snapshot.get('source_amount_raw') == recharge.amount
+        and snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) == recharge.coin_units_per_coin
         and snapshot.get('buyer_account_id') == recharge.account_id
         and snapshot.get('trade_no') == recharge.trade_no
         and activity.performed_at == recharge.recharge_tx.created_at
@@ -101,7 +104,7 @@ def recharge_source_amount_fen(activity):
         return None
     if not eligible_recharges().filter(pk=activity.recharge_id).exists():
         return None
-    return raw_to_fen(activity.recharge.amount)
+    return activity.recharge.paid_fen
 
 
 def sum_known(values):
@@ -156,16 +159,8 @@ def aftersale_cycles(row):
 
 def eligible_recharges():
     """Only proved boss pre-deposits, never provider funding or adjustments."""
-    duplicates = RechargeRecord.objects.filter(recharge_tx_id=OuterRef('recharge_tx_id')).exclude(pk=OuterRef('pk'))
-    return RechargeRecord.objects.annotate(duplicate_recharge_tx=Exists(duplicates)).filter(
-        duplicate_recharge_tx=False, amount__gt=0, recharge_tx__status='SUCCESS', recharge_tx__tx_type='TOPUP',
-        recharge_tx__amount=F('amount'), recharge_tx__order__isnull=True, recharge_tx__reversal_of__isnull=True,
-        recharge_tx__reversals__isnull=True,
-        recharge_tx__balance_after=F('recharge_tx__balance_before') + F('recharge_tx__amount')).filter(
-        Q(account__account_type='BOSS') | Q(account__isnull=True, user__role='CUSTOMER')).filter(
-        Q(account__isnull=False, recharge_tx__wallet__account_id=F('account_id'))
-        | Q(recharge_tx__wallet__account__isnull=True, user__isnull=False,
-            recharge_tx__wallet__user_id=F('user_id')))
+    return recharges_with_posted_principal().filter(Q(account__account_type='BOSS')
+                                                   | Q(account__isnull=True, user__role='CUSTOMER'))
 
 
 def unassigned_sources(assignments, activities, start, end):
@@ -383,7 +378,7 @@ def calculate_payroll(month):
                     line['dispatch_day_amount_fen'] += amount
             elif activity.kind == 'RECHARGE' and not invalid_recharge:
                 line['recharge_amount_fen'] = add_known(
-                    line['recharge_amount_fen'], raw_to_fen(activity.recharge.amount))
+                    line['recharge_amount_fen'], activity.recharge.paid_fen)
             elif activity.kind == 'AFTERSALE':
                 line['aftersale_count'] += 1
             elif activity.kind == 'EXAM':

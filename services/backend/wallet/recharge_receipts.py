@@ -2,9 +2,11 @@
 import hashlib
 import json
 
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q
+from django.db.models.functions import Mod
 
 from stores.db import transaction
+from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, coin_cash_parts
 from .models import IdempotencyKey, RechargeRecord, Transaction
 from .services import DERIVED_KEY_PREFIX, claim_fund_write, normalize_request_id
 
@@ -17,15 +19,23 @@ class RechargeReplayError(ValueError):
     pass
 
 
+def recharge_units(value):
+    if type(value) in (int, str) and str(value) in (str(LEGACY_COIN_UNITS), str(COIN_HUNDREDTHS)):
+        return int(value)
+    raise ValueError('充值金额单位无效，请重新载入钱包')
+
+
 def _fingerprint(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=False).encode()).hexdigest()
 
 
-def fingerprints(data, proof):
+def fingerprints(data, proof, *, units=LEGACY_COIN_UNITS):
     fields = ('account_id', 'user_id', 'amount', 'gift_amount', 'trade_no', 'remark', 'bonus_version')
     payload = {field: '' if data.get(field) is None else str(data.get(field)).strip() for field in fields}
     payload['trade_no'] = payload['trade_no'].casefold()
+    if units != LEGACY_COIN_UNITS:
+        payload['coin_units_per_coin'] = units
     if proof:
         digest = hashlib.sha256()
         try:
@@ -44,6 +54,22 @@ def fingerprints(data, proof):
 def receipt_key(trade_no):
     normalized = trade_no.strip().casefold()
     return hashlib.sha256(normalized.encode()).hexdigest() if normalized else None
+
+
+def recharges_with_posted_principal():
+    """Recharge rows with a unique, unreversed principal posting in the owner's wallet."""
+    duplicates = RechargeRecord.objects.filter(recharge_tx_id=OuterRef('recharge_tx_id')).exclude(pk=OuterRef('pk'))
+    return RechargeRecord.objects.alias(duplicate_topup=Exists(duplicates),
+        cash_tail=Mod(F('amount'), COIN_HUNDREDTHS_PER_FEN)).filter(
+        duplicate_topup=False, amount__gt=0, recharge_tx__status='SUCCESS', recharge_tx__tx_type='TOPUP',
+        recharge_tx__amount=F('amount'), recharge_tx__order__isnull=True, recharge_tx__reversal_of__isnull=True,
+        recharge_tx__reversals__isnull=True,
+        recharge_tx__balance_after=F('recharge_tx__balance_before') + F('recharge_tx__amount')).filter(
+        Q(recharge_tx__coin_units_per_coin=LEGACY_COIN_UNITS)
+        | Q(recharge_tx__coin_units_per_coin=COIN_HUNDREDTHS, cash_tail=0)).filter(
+        Q(account__isnull=False, recharge_tx__wallet__account_id=F('account_id'))
+        | Q(recharge_tx__wallet__account__isnull=True, account__isnull=True, user__isnull=False,
+            recharge_tx__wallet__user_id=F('user_id')))
 
 
 def _records():
@@ -111,8 +137,10 @@ def _verify_record(record):
     if (not record or not record.operator_account_id or not tx or tx.wallet.account_id != record.account_id
             or (record.user_id is not None and tx.wallet.user_id != record.user_id) or tx.tx_type != Transaction.TxType.TOPUP
             or tx.operator_account_id != record.operator_account_id or tx.amount != record.amount
-            or tx.status != Transaction.Status.SUCCESS or tx.reversal_of_id
-            or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount):
+            or tx.status != Transaction.Status.SUCCESS or tx.order_id or tx.reversal_of_id
+            or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount
+            or tx.amount <= 0 or coin_cash_parts(tx.amount, tx.coin_units_per_coin)[1]
+            or RechargeRecord.objects.filter(recharge_tx_id=tx.pk).exclude(pk=record.pk).exists()):
         raise RechargeReplayError('原充值本金流水待核对')
     from .models import RechargeGiftApproval
     approval = getattr(record, 'gift_approval', None)
@@ -131,11 +159,13 @@ def _verify_record(record):
         gift = record.gift_tx
         snapshot = record.bonus_snapshot
         if (not isinstance(snapshot, dict) or snapshot.get('amount') != record.amount
+                or snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) != tx.coin_units_per_coin
                 or snapshot.get('gift_amount') != record.gift_amount
                 or (not record.gift_amount and gift)
                 or (record.gift_amount and (not gift or gift.wallet_id != tx.wallet_id
                     or gift.tx_type != Transaction.TxType.GIFT or gift.status != Transaction.Status.SUCCESS
-                    or gift.amount != record.gift_amount or gift.operator_account_id != record.operator_account_id
+                    or gift.amount != record.gift_amount or gift.coin_units_per_coin != tx.coin_units_per_coin
+                    or gift.operator_account_id != record.operator_account_id
                     or gift.reversal_of_id or gift.reversals.exists()
                     or gift.balance_after != gift.balance_before + gift.amount))):
             raise RechargeReplayError('原充值赠送流水待核对')

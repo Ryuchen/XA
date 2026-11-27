@@ -962,8 +962,8 @@ class AdminWalletSerializer(EntityNumberModelSerializer):
         model = Wallet
         fields = ['id', 'user', 'user_role', 'account_id', 'username', 'nickname', 'phone', 'boss_no', 'avatar_url',
                   'boss_type_name', 'balance',
-                  'frozen_amount', 'total_recharge', 'total_gift', 'is_active', 'updated_at']
-        read_only_fields = ['user', 'balance', 'frozen_amount', 'total_recharge', 'total_gift']
+                  'frozen_amount', 'total_recharge', 'total_gift', 'coin_units_per_coin', 'is_active', 'updated_at']
+        read_only_fields = ['user', 'balance', 'frozen_amount', 'total_recharge', 'total_gift', 'coin_units_per_coin']
 
     def _owner(self, obj):
         return obj.account if obj.account_id else obj.user
@@ -1008,7 +1008,7 @@ class AdminTransactionSerializer(EntityNumberModelSerializer):
     class Meta:
         model = Transaction
         fields = ['id', 'tx_no', 'wallet', 'username', 'order', 'order_no', 'related_order_id', 'addon', 'amount', 'tx_type',
-                  'tx_type_display', 'balance_before', 'balance_after', 'status',
+                  'tx_type_display', 'balance_before', 'balance_after', 'coin_units_per_coin', 'status',
                   'status_display', 'remark', 'operator', 'operator_name', 'created_at','reversal_of','is_reversal']
 
     def get_order_no(self, obj):
@@ -1044,17 +1044,27 @@ class AdminRechargeRecordSerializer(EntityNumberModelSerializer):
     operator_name = serializers.SerializerMethodField()
     proof_image_url = serializers.SerializerMethodField()
     total_amount = serializers.IntegerField(read_only=True)
+    coin_units_per_coin = serializers.IntegerField(read_only=True)
+    paid_fen = serializers.SerializerMethodField()
     gift_approval = serializers.SerializerMethodField()
 
     class Meta:
         model = RechargeRecord
         fields = ['id', 'user', 'user_role', 'username', 'nickname', 'phone', 'boss_no', 'avatar_url',
                   'boss_type_name', 'amount', 'gift_amount', 'bonus_snapshot', 'gift_approval',
-                  'total_amount', 'trade_no', 'proof_image_url', 'remark',
+                  'total_amount', 'coin_units_per_coin', 'paid_fen', 'trade_no', 'proof_image_url', 'remark',
                   'operator', 'operator_name', 'created_at']
 
     def _owner(self, obj):
         return obj.account if obj.account_id else obj.user
+
+    def get_paid_fen(self, obj):
+        from wallet.recharge_receipts import receipt_key, recharges_with_posted_principal
+        if not obj.receipt_key or not obj.proof_image or obj.receipt_key != receipt_key(obj.trade_no):
+            return None
+        verified = (obj.verified_principal if hasattr(obj, 'verified_principal')
+                    else recharges_with_posted_principal().filter(pk=obj.pk).exists())
+        return obj.paid_fen if verified else None
 
     def get_gift_approval(self, obj):
         from wallet.models import RechargeGiftApproval

@@ -8,6 +8,7 @@ from django.db.models import Q, Sum, F
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .models import (
     Broadcast, BroadcastRule, ClubOperationConfig, LotteryCampaign, LotteryDraw,
     LotteryPrize, LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
@@ -267,20 +268,27 @@ def wallet_funding_parts(wallet):
     if not wallet.account_id:
         return {**empty, 'prepaid_balance': wallet.balance}
     lots = list(PointFundingLot.objects.filter(account_id=wallet.account_id, remaining__gt=0).order_by('id'))
+    units = wallet.coin_units_per_coin
     recharge_ids = []
     for lot in lots:
-        if lot.kind == PointFundingLot.Kind.RECHARGE:
+        if lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None:
             try:
                 recharge_ids.append(int(lot.source_key.split(':')[1]))
             except (IndexError, ValueError):
                 continue
     from wallet.models import RechargeRecord
     recharge_gifts = {
-        f'recharge:{pk}': gift for pk, gift in
-        RechargeRecord.objects.filter(pk__in=recharge_ids).values_list('pk', 'gift_amount')
+        f'recharge:{record.pk}': record for record in
+        RechargeRecord.objects.filter(pk__in=recharge_ids).select_related('recharge_tx')
     }
-    rows = [_funding_lot_parts(lot, recharge_gifts) for lot in lots]
-    difference = wallet.balance - sum(lot.remaining for lot in lots)
+    rows = []
+    for lot in lots:
+        recharge = recharge_gifts.get(lot.source_key)
+        gift = (convert_coin_units(recharge.gift_amount, recharge.coin_units_per_coin, lot.coin_units_per_coin)
+                if recharge else 0)
+        parts = _funding_lot_parts(lot, {lot.source_key: gift})
+        rows.append({key: convert_coin_units(value, lot.coin_units_per_coin, units) for key, value in parts.items()})
+    difference = wallet.balance - sum(sum(parts.values()) for parts in rows)
     if difference > 0:
         rows.append({**empty, 'prepaid_balance': difference})
     elif difference < 0:
@@ -307,7 +315,7 @@ def record_wallet_adjustment(*, wallet, tx, kind):
             return  # 旧账号无批次时由 wallet_funding_parts 作为预存读取。
         PointFundingLot.objects.create(
             account_id=wallet.account_id, source_key=f'wallet-adjust:{tx.pk}',
-            remaining=tx.amount, kind=kind, points_rate=100,
+            remaining=tx.amount, kind=kind, points_rate=100, coin_units_per_coin=tx.coin_units_per_coin,
         )
         return
     # 负向调账不是新增一种资金来源，按既有批次顺序冲减；未被批次覆盖的
@@ -1115,20 +1123,25 @@ def record_recharge(record):
     if not record.account_id or record.account.account_type != 'BOSS':
         return
     account = record.account
+    units = record.coin_units_per_coin
     # 新充值前的存量先入批次，保证旧余额不会意外享受新的充值倍率。
     if record.recharge_tx_id and not PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}').exists():
-        tracked = PointFundingLot.objects.filter(account=account).aggregate(value=Sum('remaining'))['value'] or 0
+        balances = (PointFundingLot.objects.filter(account=account).order_by()
+                    .values('coin_units_per_coin').annotate(total=Sum('remaining')))
+        tracked = sum(convert_coin_units(row['total'], row['coin_units_per_coin'], units) for row in balances)
         legacy_balance = max(0, record.recharge_tx.balance_before - tracked)
         if legacy_balance:
             PointFundingLot.objects.get_or_create(source_key=f'recharge:{record.pk}:prior-balance',
-                defaults={'account': account, 'remaining': legacy_balance, 'points_rate': 100})
-    package = RechargePackage.objects.filter(active=True, amount__lte=record.amount).order_by('-amount').first()
+                defaults={'account': account, 'remaining': legacy_balance, 'points_rate': 100, 'coin_units_per_coin': units})
+    cash_units = convert_coin_units(record.amount, units, LEGACY_COIN_UNITS)
+    package = RechargePackage.objects.filter(active=True, amount__lte=cash_units).order_by('-amount').first()
     # Deferred gift is a distinct lot when approval resolves; the principal
     # lot must not be reclassified using the later record.gift_amount.
     from wallet.models import RechargeGiftApproval
     delayed_gift = RechargeGiftApproval.objects.filter(recharge_id=record.pk).exists()
     PointFundingLot.objects.get_or_create(source_key=f'recharge:{record.pk}', defaults={
         'account': account, 'remaining': record.amount + record.gift_amount,
+        'coin_units_per_coin': units,
         'kind': PointFundingLot.Kind.PREPAID if delayed_gift else PointFundingLot.Kind.RECHARGE,
         'gift_remaining': None if delayed_gift else record.gift_amount,
         'points_rate': package.points_rate if package else 100,

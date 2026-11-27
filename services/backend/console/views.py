@@ -3564,9 +3564,13 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def recharge_quote(self, request):
         from engagement.recharge_pricing import recharge_quote
         from rest_framework import serializers
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
+        from wallet.recharge_receipts import recharge_units
         try:
-            amount = serializers.IntegerField(min_value=1, max_value=2147483647).run_validation(request.query_params.get('amount'))
-            quote = recharge_quote(amount)
+            units = recharge_units(request.query_params.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            amount = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(units)).run_validation(
+                request.query_params.get('amount'))
+            quote = recharge_quote(amount, units)
         except (serializers.ValidationError, ValueError):
             return Response({'code': 400, 'msg': '充值金额或门店预存档位无效，请核对'}, status=400)
         return Response({'code': 0, 'data': quote})
@@ -3713,12 +3717,18 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """
         from wallet.recharge_receipts import (
             RechargeReplayError, find as find_recharge, fingerprints as recharge_fingerprints,
-            receipt_key, restore_by_receipt, save as save_recharge_receipt,
+            receipt_key, recharge_units, restore_by_receipt, save as save_recharge_receipt,
         )
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
+        try:
+            units = recharge_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        limit = coin_amount_limit(units)
         key = request.data.get('client_request_id')
         trade_no = str(request.data.get('trade_no') or '').strip()
         proof_for_receipt = request.FILES.get('proof_image')
-        signatures = recharge_fingerprints(request.data, proof_for_receipt)
+        signatures = recharge_fingerprints(request.data, proof_for_receipt, units=units)
         request_fingerprint, receipt_fingerprint = signatures
 
         def replay_response(record):
@@ -3727,7 +3737,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'msg': '已恢复原充值结果，本次未重复入账', 'data': {
                 'wallet': self.get_serializer(record.recharge_tx.wallet).data,
                 'record': AdminRechargeRecordSerializer(record).data,
-                'credited_coins': record.total_amount // 10, 'exchange_rate': 10,
+                'credited_coins': record.total_amount // record.coin_units_per_coin, 'exchange_rate': 10,
                 'gift_approval_pending': bool(approval and approval.status == RechargeGiftApproval.Status.PENDING),
                 'replayed': True}})
 
@@ -3784,8 +3794,8 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
         from rest_framework import serializers
         try:
-            amount = serializers.IntegerField(min_value=1, max_value=2147483647).run_validation(request.data.get('amount', 0))
-            requested_gift = (serializers.IntegerField(min_value=0, max_value=2147483647).run_validation(request.data['gift_amount'])
+            amount = serializers.IntegerField(min_value=1, max_value=limit).run_validation(request.data.get('amount', 0))
+            requested_gift = (serializers.IntegerField(min_value=0, max_value=limit).run_validation(request.data['gift_amount'])
                               if request.data.get('gift_amount') not in (None, '') else None)
         except serializers.ValidationError:
             return Response({'code': 400, 'msg': f'请输入合法的{current_currency_name()}金额'})
@@ -3823,7 +3833,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if denied is not None:
                 return denied
             try:
-                bonus = recharge_quote(amount)
+                bonus = recharge_quote(amount, units)
             except ValueError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             expected_bonus_version = request.data.get('bonus_version')
@@ -3835,6 +3845,10 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 wallet = get_wallet(account_id=target_account.pk, user_id=legacy_user_id, for_update=True) if target_account else get_wallet(user_id=legacy_user_id, for_update=True)
             except WalletAddressingError:
                 return Response({'code': 409, 'msg': '账号与钱包归属不一致，请先核对'}, status=409)
+            if wallet.coin_units_per_coin != units:
+                transaction.set_rollback(True)
+                return Response({'code': 409, 'errorCode': 'RECHARGE_COIN_UNITS_CHANGED',
+                                 'msg': '钱包记账单位已变化，请重新确认充值金额'}, status=409)
             # 旧 user_id 可能映射到陪玩的业务账户；不得借旧身份绕过限制。
             if wallet.account_id and wallet.account.account_type != ClubAccount.AccountType.BOSS:
                 transaction.set_rollback(True)
@@ -3855,7 +3869,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     transaction.set_rollback(True)
                     return Response({'code': 409, 'msg': '老板已退店或账号停用，请先恢复本店身份后充值'}, status=409)
                 recharge_cycle = recharge_account.business_cycle
-            if max(wallet.balance + amount + gift_amount, wallet.total_recharge + amount, wallet.total_gift + gift_amount) > 2147483647:
+            if max(wallet.balance + amount + gift_amount, wallet.total_recharge + amount, wallet.total_gift + gift_amount) > limit:
                 return Response({'code': 400, 'msg': '充值后余额或累计金额超过系统范围，请核对金额'})
             allowed, reason = claim_fund_write(
                 account=request.account,
@@ -3883,6 +3897,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             recharge_tx = Transaction.objects.create(
                 wallet=wallet,
                 amount=amount,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.TOPUP,
                 balance_before=balance_before,
                 balance_after=balance_before + amount,
@@ -3899,6 +3914,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 gift_tx = Transaction.objects.create(
                     wallet=wallet,
                     amount=gift_amount,
+                    coin_units_per_coin=units,
                     tx_type=Transaction.TxType.GIFT,
                     balance_before=gift_before,
                     balance_after=gift_before + gift_amount,
@@ -3934,8 +3950,8 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 recharge_currency = current_currency_name()
                 transaction.on_commit(lambda: _push_message_safe(
                     recipient_id=legacy_user_id, recipient_account_id=wallet.account_id, title='充值已到账',
-                    preview=(f'客服确认收款，本金到账 {amount // 10} {recharge_currency}，赠送待审批' if pending_gift
-                             else f'客服确认收款，到账 {(amount + gift_amount) // 10} {recharge_currency}'),
+                    preview=(f'客服确认收款，本金到账 {amount // units} {recharge_currency}，赠送待审批' if pending_gift
+                             else f'客服确认收款，到账 {(amount + gift_amount) // units} {recharge_currency}'),
                     recipient_business_cycle=recharge_cycle, require_cycle=bool(wallet.account_id),
                 ))
 
@@ -3945,7 +3961,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             'data': {
                 'wallet': self.get_serializer(wallet).data,
                 'record': AdminRechargeRecordSerializer(record).data,
-                'credited_coins': (amount + gift_amount) // 10,
+                'credited_coins': (amount + gift_amount) // units,
                 'exchange_rate': 10,
                 'gift_approval_pending': pending_gift,
             },
@@ -3978,7 +3994,10 @@ class RechargeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return Response({'code': 0, 'msg': message, 'data': self.get_serializer(record).data})
 
     def get_queryset(self):
-        qs = RechargeRecord.objects.select_related('user', 'user__boss_type', 'operator', 'operator_account', 'account', 'account__boss_type', 'gift_approval').order_by('-created_at')
+        from wallet.recharge_receipts import recharges_with_posted_principal
+        qs = RechargeRecord.objects.select_related('user', 'user__boss_type', 'operator', 'operator_account',
+            'account', 'account__boss_type', 'gift_approval', 'recharge_tx').annotate(
+            verified_principal=Exists(recharges_with_posted_principal().filter(pk=OuterRef('pk')))).order_by('-created_at')
         approval_status = self.request.query_params.get('gift_approval_status')
         if approval_status:
             if approval_status not in ('PENDING', 'APPROVED', 'REJECTED'):

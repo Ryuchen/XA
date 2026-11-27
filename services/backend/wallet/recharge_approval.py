@@ -3,6 +3,7 @@ from django.utils import timezone
 from stores.db import transaction
 
 from .models import RechargeGiftApproval, Transaction
+from .money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .services import get_wallet, WalletAddressingError
 
 
@@ -36,6 +37,7 @@ def _verify_original(record, approval, wallet):
     tx = record.recharge_tx
     if (not tx or tx.wallet_id != wallet.pk or tx.tx_type != Transaction.TxType.TOPUP
             or tx.status != Transaction.Status.SUCCESS or tx.amount != record.amount
+            or snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) != tx.coin_units_per_coin or record.paid_fen is None
             or tx.operator_account_id != record.operator_account_id
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()
             or tx.created_at < record.created_at):
@@ -53,11 +55,13 @@ def _verify_completed(record, approval, wallet):
         return
     from engagement.models import PointFundingLot
     if (not tx or tx.wallet_id != wallet.pk or tx.tx_type != Transaction.TxType.GIFT
-            or tx.status != Transaction.Status.SUCCESS or tx.amount != amount
+            or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin < record.coin_units_per_coin
+            or tx.amount != convert_coin_units(amount, record.coin_units_per_coin, tx.coin_units_per_coin)
             or tx.operator_account_id != approval.decided_by_id
-            or tx.balance_after != tx.balance_before + amount or tx.reversal_of_id or tx.reversals.exists()
+            or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()
             or not PointFundingLot.objects.filter(account_id=record.account_id,
-                source_key=f'wallet-adjust:{tx.pk}', kind=PointFundingLot.Kind.GIFT).exists()):
+                source_key=f'wallet-adjust:{tx.pk}', kind=PointFundingLot.Kind.GIFT,
+                coin_units_per_coin=tx.coin_units_per_coin).exists()):
         raise RechargeApprovalError('审批赠送流水或资金来源待核对')
 
 
@@ -97,17 +101,21 @@ def resolve_recharge_gift(recharge_id, decision, reason, actor, legacy_user):
             raise RechargeApprovalError('钱包已停用，请先核对账户状态')
         if amount and not wallet.account_id:
             raise RechargeApprovalError('钱包尚未关联老板账号，请先核对')
-        if max(wallet.balance + amount, wallet.total_gift + amount) > 2147483647:
+        units = wallet.coin_units_per_coin
+        if units < record.coin_units_per_coin:
+            raise RechargeApprovalError('钱包记账单位不一致，请先核对')
+        wallet_amount = convert_coin_units(amount, record.coin_units_per_coin, units)
+        if max(wallet.balance + wallet_amount, wallet.total_gift + wallet_amount) > coin_amount_limit(units):
             raise RechargeApprovalError('赠送到账后超过钱包范围，请先核对')
         if record.gift_tx_id or record.gift_amount:
             raise RechargeApprovalError('该充值已有赠送记录，请先核对')
         if amount:
             before = wallet.balance
-            tx = Transaction.objects.create(wallet=wallet, amount=amount, tx_type=Transaction.TxType.GIFT,
-                balance_before=before, balance_after=before + amount, remark='预存赠送审批到账',
+            tx = Transaction.objects.create(wallet=wallet, amount=wallet_amount, tx_type=Transaction.TxType.GIFT,
+                coin_units_per_coin=units, balance_before=before, balance_after=before + wallet_amount, remark='预存赠送审批到账',
                 operator=legacy_user, operator_account=actor)
-            wallet.balance += amount
-            wallet.total_gift += amount
+            wallet.balance += wallet_amount
+            wallet.total_gift += wallet_amount
             wallet.save(update_fields=['balance', 'total_gift'])
             from engagement.services import record_wallet_adjustment
             from engagement.models import PointFundingLot
@@ -130,7 +138,7 @@ def resolve_recharge_gift(recharge_id, decision, reason, actor, legacy_user):
             currency = current_store().currency_name if current_store() else '店币'
             from django.conf import settings
             guarded = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
-            preview = (f'赠送 {amount // 10} {currency}已按审批结果到账' if amount
+            preview = (f'赠送 {amount // record.coin_units_per_coin} {currency}已按审批结果到账' if amount
                        else '审批结果已生效，本次无赠送金额')
             transaction.on_commit(lambda: push_message_safe(recipient_id=record.user_id, recipient_account_id=record.account_id,
                 title='充值赠送审批完成', preview=preview, msg_type='SYSTEM',

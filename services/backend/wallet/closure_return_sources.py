@@ -41,12 +41,14 @@ def _record_for_lot(account, lot, business_cycle):
     tx = record.recharge_tx
     if (tx is None or tx.wallet.account_id != account.pk or tx.tx_type != Transaction.TxType.TOPUP
             or tx.status != Transaction.Status.SUCCESS or record.amount <= 0 or tx.amount != record.amount
+            or record.paid_fen is None
             or tx.order_id is not None or tx.reversal_of_id is not None or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount or tx.created_at < record.created_at
             or RechargeRecord.objects.filter(recharge_tx_id=tx.pk).count() != 1):
         return _reason('CASH_TRANSACTION_INVALID')
     snapshot = record.bonus_snapshot
     if (not isinstance(snapshot, dict) or snapshot.get('amount') != record.amount
+            or snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) != tx.coin_units_per_coin
             or snapshot.get('gift_amount') != (record.gift_approval.standard_amount
                                                if hasattr(record, 'gift_approval') else record.gift_amount)):
         return _reason('CASH_TERMS_MISMATCH')
