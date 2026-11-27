@@ -14,7 +14,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError, IntegrityError, InterfaceError
 from stores.db import transaction
 from django.db.models import (
-    Case, Count, Exists, ExpressionWrapper, F, FloatField, IntegerField, OuterRef,
+    BigIntegerField, Case, Count, Exists, ExpressionWrapper, F, FloatField, IntegerField, OuterRef,
     Prefetch, Q, Subquery, Sum, Value, When,
 )
 from django.db.models.functions import Coalesce, TruncDate
@@ -662,7 +662,7 @@ class ProviderStatsView(APIView):
 
     INCOME_TREND_DAYS = 7
 
-    def _income_trend(self, wallet):
+    def _income_trend(self, incomes, amount):
         """近 N 日陪玩收益趋势（INCOME+SUCCESS 按自然日聚合，缺失日补零）。"""
         today = timezone.localdate()
         start_date = today - timedelta(days=self.INCOME_TREND_DAYS - 1)
@@ -670,20 +670,10 @@ class ProviderStatsView(APIView):
             (start_date + timedelta(days=i)).isoformat(): 0
             for i in range(self.INCOME_TREND_DAYS)
         }
-        if wallet:
-            rows = (
-                wallet.transactions.filter(
-                    tx_type=Transaction.TxType.INCOME,
-                    status=Transaction.Status.SUCCESS,
-                    created_at__date__gte=start_date,
-                    created_at__date__lte=today,
-                )
-                .annotate(day=TruncDate('created_at'))
-                .values('day')
-                .annotate(total=Sum('amount'))
-            )
-            for row in rows:
-                buckets[row['day'].isoformat()] = row['total'] or 0
+        rows = (incomes.filter(created_at__date__gte=start_date, created_at__date__lte=today)
+                .annotate(day=TruncDate('created_at')).values('day').annotate(total=Sum(amount)))
+        for row in rows:
+            buckets[row['day'].isoformat()] = row['total'] or 0
         return [{'date': day, 'income': amount} for day, amount in buckets.items()]
 
     def get(self, request):
@@ -725,12 +715,15 @@ class ProviderStatsView(APIView):
         wallet = get_wallet(
             account=request.account, user=request.legacy_user, create=False,
         )
-        total_income = 0
-        if wallet:
-            total_income = wallet.transactions.filter(
-                tx_type=Transaction.TxType.INCOME,
-                status=Transaction.Status.SUCCESS,
-            ).aggregate(total=Sum('amount'))['total'] or 0
+        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+        incomes = Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.INCOME,
+            status=Transaction.Status.SUCCESS) if wallet else Transaction.objects.none()
+        amount = F('amount')
+        if units != LEGACY_COIN_UNITS:
+            amount = Case(When(coin_units_per_coin=LEGACY_COIN_UNITS,
+                               then=F('amount') * (units // LEGACY_COIN_UNITS)),
+                          default=F('amount'), output_field=BigIntegerField())
+        total_income = incomes.aggregate(total=Sum(amount))['total'] or 0
 
         total_completed = orders.filter(status=Order.Status.COMPLETED).count()
         total_cancelled = orders.filter(status=Order.Status.CANCELLED).count()
@@ -754,8 +747,9 @@ class ProviderStatsView(APIView):
                 'rating_avg': float(profile.rating_avg) if profile else 0,
                 'rating_count': profile.rating_count if profile else 0,
                 'total_income': total_income,
+                **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
                 'completion_rate': completion_rate,
-                'income_trend': self._income_trend(wallet),
+                'income_trend': self._income_trend(incomes, amount),
                 'escort_status': profile.status if profile else EscortProfile.Status.OFFLINE,
             }
         })

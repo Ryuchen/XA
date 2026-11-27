@@ -233,6 +233,7 @@ type Stats = {
   serving: number
   completion_rate: number
   total_income: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   active_orders: number
   max_concurrent_orders: number
 }
@@ -1253,7 +1254,7 @@ export function OrdersPage() {
                   label="服务及推荐净收益"
                   value={
                     <>
-                      {money(stats.data.total_income)}
+                      {money(stats.data.total_income, stats.data.coin_units_per_coin)}
                       <span className="ml-1 text-xs font-normal text-muted-foreground">
                         {coinUnit()}
                       </span>

@@ -420,6 +420,25 @@ class ProviderStatsExtensionTest(APITestCase):
         trend = res.data['data']['income_trend']
         self.assertEqual(trend[-1]['income'], 4000)
 
+    def test_stats_normalize_legacy_income_before_summing_precise_postings(self):
+        provider = make_provider()
+        wallet = make_wallet(provider, balance=2699)
+        wallet.coin_units_per_coin = 100
+        wallet.save(update_fields=['coin_units_per_coin'])
+        Transaction.objects.create(wallet=wallet, amount=140, tx_type=Transaction.TxType.INCOME,
+                                   balance_before=0, balance_after=140)
+        posting = Transaction.objects.create(wallet=wallet, amount=1395, coin_units_per_coin=100,
+            tx_type=Transaction.TxType.INCOME, balance_before=1400, balance_after=2795)
+        Transaction.objects.create(wallet=wallet, amount=-96, coin_units_per_coin=100, reversal_of=posting,
+            tx_type=Transaction.TxType.INCOME, balance_before=2795, balance_after=2699)
+        other = make_provider()
+        other_wallet = make_wallet(other, balance=1000)
+        Transaction.objects.create(wallet=other_wallet, amount=1000, tx_type=Transaction.TxType.INCOME)
+        self.client.force_authenticate(provider)
+        result = self.client.get('/api/users/provider-stats/').data['data']
+        self.assertEqual((result['total_income'], result['income_trend'][-1]['income'], result['coin_units_per_coin']),
+                         (2699, 2699, 100))
+
     def test_stats_completion_rate(self):
         from orders.models import Order
         from orders.tests.factories import make_order, make_user as make_customer
