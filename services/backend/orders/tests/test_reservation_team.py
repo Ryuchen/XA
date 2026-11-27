@@ -38,11 +38,24 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         self.team_service = make_service(price=10000, billing_provider_count=2,
                                          fulfillment_provider_count=2, price_unit='小时')
         self.start = slot(hour=10)
-        self.end = self.start + timedelta(minutes=90)
+        self.end = self.start + timedelta(hours=2)
 
     def create_team(self):
         return create_team_reservation(customer_account=self.boss_account, customer=self.boss,
             providers=self.members[:2], service=self.team_service, start_time=self.start, end_time=self.end)
+
+    def test_fractional_hour_package_does_not_allocate_any_seat(self):
+        boss = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
+        payload = self.create_payload(service_id=self.team_service.pk,
+            provider_account_ids=[row.pk for row in self.members[:2]], start_time=self.start.isoformat(),
+            end_time=(self.start + timedelta(minutes=90)).isoformat(), game_rounds=1)
+        result = boss.post('/api/orders/reservations/', payload, format='json')
+        self.assertNotEqual(result.data['code'], 0, result.data)
+        self.assertIn('整小时', result.data['msg'])
+        self.assertFalse(Reservation.objects.exists())
+        self.assertFalse(ReservationSeat.objects.exists())
+        self.assertFalse(ReservationSeatEvent.objects.exists())
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 100000)
 
     def test_unconfigured_store_rejects_team_booking_without_reserving_slots(self):
         from orders.reservation_deadlines import CONFIG_KEY
@@ -61,28 +74,30 @@ class TeamReservationDomainTest(ReservationApiTestBase):
     def test_configured_range_applies_to_single_and_team_cross_midnight(self):
         from console.reservation_deadlines import save_deadlines
         save_deadlines(30, 60, 1, lambda *_: None, slot_minutes=30,
-            min_duration_minutes=60, max_duration_minutes=180, max_advance_days=2)
+            min_duration_minutes=120, max_duration_minutes=180, max_advance_days=2)
         boss = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
         start = slot(hour=23, minute=30)
         for service, providers in ((self.service, [self.members[0]]),
                                    (self.team_service, self.members[:2])):
             payload = self.create_payload(service_id=service.pk,
-                start_time=start.isoformat(), end_time=(start + timedelta(minutes=60)).isoformat(), game_rounds=1)
+                start_time=start.isoformat(), end_time=(start + timedelta(hours=2)).isoformat(), game_rounds=1)
             if len(providers) == 2:
                 payload.pop('provider_account_id', None)
                 payload['provider_account_ids'] = [account.pk for account in providers]
-            bad = dict(payload, end_time=(start + timedelta(minutes=30)).isoformat())
-            self.assertNotEqual(boss.post('/api/orders/reservations/', bad, format='json').data['code'], 0)
+            bad = dict(payload, end_time=(start + timedelta(hours=1)).isoformat())
+            rejected = boss.post('/api/orders/reservations/', bad, format='json')
+            self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+            self.assertIn('不得少于 120 分钟', rejected.data['msg'])
             result = boss.post('/api/orders/reservations/', payload, format='json')
             self.assertEqual(result.data['code'], 0, result.data)
             Reservation.objects.all().delete()
         too_far = dict(payload, start_time=(start + timedelta(days=3)).isoformat(),
-                       end_time=(start + timedelta(days=3, minutes=60)).isoformat())
+                       end_time=(start + timedelta(days=3, hours=2)).isoformat())
         self.assertNotEqual(boss.post('/api/orders/reservations/', too_far, format='json').data['code'], 0)
 
     def test_both_confirm_separately_and_snapshot_payment_deadline(self):
         booking = self.create_team()
-        self.assertEqual((booking.required_provider_count, booking.estimated_amount), (2, 30000))
+        self.assertEqual((booking.required_provider_count, booking.estimated_amount), (2, 40000))
         booking, error = decide(booking.pk, self.members[0], accept=True)
         self.assertEqual((booking.status, error), ('PENDING', ''))
         self.assertTrue(find_conflicting_reservations(self.members[1], self.start, self.end).exists())
@@ -166,8 +181,8 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         self.assertEqual(replacement.post(path + 'confirm/', {}, format='json').data['code'], 0)
         quoted = boss.get(path + 'quote/')
         self.assertEqual(quoted.data['code'], 0, quoted.data)
-        self.assertEqual(quoted.data['data']['amount'], 30000)
-        paid = boss.post(path + 'convert/', {'expected_amount': 30000,
+        self.assertEqual(quoted.data['data']['amount'], 40000)
+        paid = boss.post(path + 'convert/', {'expected_amount': 40000,
             'client_request_id': 'double-reservation-pay'}, format='json')
         self.assertEqual(paid.data['code'], 0, paid.data)
         booking = Reservation.objects.get(pk=created.data['data']['id'])
@@ -175,7 +190,7 @@ class TeamReservationDomainTest(ReservationApiTestBase):
                          ('CONVERTED', 'DOUBLE', 2))
         self.assertEqual(list(booking.order.providers.order_by('pk').values_list('provider_account_id', flat=True)),
                          [self.members[0].pk, self.members[2].pk])
-        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 70000)
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60000)
         self.assertEqual(Transaction.objects.filter(order=booking.order, tx_type='PAY').count(), 1)
         history = rejected.get(path).data
         self.assertEqual(history['code'], 0, history)
@@ -197,7 +212,7 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         decide(booking.pk, self.members[1], accept=True)
         boss = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
         path = f'/api/orders/reservations/{booking.pk}/convert/'
-        payload = {'expected_amount': 30000, 'client_request_id': 'team-room-payment'}
+        payload = {'expected_amount': 40000, 'client_request_id': 'team-room-payment'}
         with patch('orders.rooms.OrderRoom.objects.get_or_create', side_effect=RuntimeError('room write failed')):
             with self.assertRaises(RuntimeError):
                 boss.post(path, payload, format='json')
@@ -208,7 +223,7 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         self.assertEqual(result.data['code'], 0, result.data)
         order_id = result.data['data']['order']['id']
         self.assertTrue(OrderRoom.objects.filter(order_id=order_id).exists())
-        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 70000)
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60000)
         for account in (self.boss_account, self.members[0], self.members[1]):
             client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
             self.assertEqual(client.get(f'/api/orders/orders/{order_id}/room/').status_code, 200)
@@ -285,7 +300,7 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         attribution = booking.order.original_attribution
         self.assertEqual(attribution.status, 'ACTIVE')
         self.assertEqual(list(attribution.segments.order_by('slot').values_list('provider_account_id', 'original_share')),
-                         [(self.members[0].pk, 15000), (self.members[1].pk, 15000)])
+                         [(self.members[0].pk, 20000), (self.members[1].pk, 20000)])
 
     @override_settings(REQUIRE_ORDER_EVIDENCE_IMAGES=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
     def test_paid_team_booking_can_start_above_capacity_and_complete(self):
@@ -342,7 +357,7 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
         path = f'/api/orders/reservations/{booking.pk}/'
         quote = client.get(path + 'quote/').data['data']
-        self.assertEqual((quote['original_amount'], quote['amount']), (30000, 24500))
+        self.assertEqual((quote['original_amount'], quote['amount']), (40000, 33000))
         payload = {'discount_selection_token': quote['discount_selection_token'],
                    'expected_amount': quote['amount'], 'client_request_id': 'team-coupon-once'}
         response = client.post(path + 'convert/', payload, format='json')
@@ -352,5 +367,5 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         owned.refresh_from_db()
         self.assertEqual((owned.status, owned.order_id), ('USED', booking.order_id))
         self.assertNotEqual(client.post(path + 'convert/', payload, format='json').data['code'], 0)
-        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 75500)
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 67000)
         self.assertEqual(Transaction.objects.filter(order=booking.order, tx_type='PAY').count(), 1)

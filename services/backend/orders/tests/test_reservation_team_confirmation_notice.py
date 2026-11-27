@@ -23,9 +23,10 @@ class TeamConfirmationNoticeTest(ReservationApiTestBase):
         link_legacy_relations(user, account)
         EscortProfile.objects.filter(user=user).update(account=account)
         self.members.append(account)
-        self.team_service = make_service(price=10000, billing_provider_count=2, price_unit='小时')
+        self.team_service = make_service(price=10000, billing_provider_count=2, fulfillment_provider_count=2,
+                                         price_unit='小时')
         self.start = slot(hour=10)
-        self.end = self.start + timedelta(minutes=90)
+        self.end = self.start + timedelta(hours=2)
     def create_team(self):
         from orders.reservation_team import create_team_reservation
         return create_team_reservation(customer_account=self.boss_account, customer=self.boss,

@@ -145,7 +145,7 @@ class ReservationClockWorkflowTest(ReservationApiTestBase):
                                fulfillment_provider_count=2, price_unit='小时')
         booking = create_team_reservation(customer_account=self.boss_account, customer=self.boss,
             providers=members[:2], service=service, start_time=self.start,
-            end_time=self.start + timedelta(minutes=90))
+            end_time=self.start + timedelta(hours=2))
         return booking, members, service
 
     def test_clock_unavailable_returns_503_without_creating_or_confirming(self):

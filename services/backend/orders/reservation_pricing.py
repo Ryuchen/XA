@@ -1,19 +1,29 @@
 """Pricing inputs derived from an appointment, never from client quantities."""
 
+from datetime import timedelta
+
 from rest_framework.exceptions import ValidationError
 
 HOURLY_UNITS = frozenset(('小时', '时', 'hour', '人·小时'))
 LEDGER_UNITS_PER_COIN = 10
 
 
+def hourly_purchase_minutes(service, start_time, end_time):
+    if service.price_unit not in HOURLY_UNITS:
+        return None
+    duration = end_time - start_time
+    if duration <= timedelta(0) or duration % timedelta(hours=1):
+        raise ValidationError('小时服务只支持按整小时预约购买')
+    return duration // timedelta(minutes=1)
+
+
 def hourly_minutes(reservation):
     """Return the booked duration for hourly services, otherwise None."""
     if reservation.service.price_unit not in HOURLY_UNITS:
         return None
-    seconds = (reservation.end_time - reservation.start_time).total_seconds()
-    if seconds != reservation.duration_minutes * 60:
+    if reservation.end_time - reservation.start_time != timedelta(minutes=reservation.duration_minutes):
         raise ValidationError('预约时间与时长不一致，请联系客服核对')
-    return reservation.duration_minutes
+    return hourly_purchase_minutes(reservation.service, reservation.start_time, reservation.end_time)
 
 
 def original_amount(service, units, duration_minutes=None):

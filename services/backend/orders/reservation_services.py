@@ -375,7 +375,6 @@ def create_reservation(
             return original
     if service.fulfillment_provider_count == 2:
         raise ReservationError('该双陪套餐需联系客服安排两名打手')
-    duration_minutes = int((end_time - start_time).total_seconds() // 60)
     # Reservations must not occupy a slot for a product the normal order
     # flow cannot sell. Reuse its catalog rules without reserving funds.
     if service.service_category_id and service.service_category.is_gift:
@@ -404,11 +403,13 @@ def create_reservation(
                 or locked_service.fulfillment_provider_count != service.fulfillment_provider_count
                 or locked_service.billing_provider_count != service.billing_provider_count):
             raise ReservationError('服务资料规则已变化，请重新核对')
+        from .reservation_pricing import hourly_purchase_minutes, original_amount
         try:
             validate_service_gameplay(locked_service, rounds)
             if locked_service.service_category_id and locked_service.service_category.is_gift:
                 raise ReservationError('礼物请从赠送礼物入口购买')
             lock_and_validate(locked_service, {'game_region': game_region, 'game_nickname': game_nickname, 'game_uid': game_uid})
+            purchased_minutes = hourly_purchase_minutes(locked_service, start_time, end_time)
         except ValidationError as exc:
             raise ReservationError(_first_error(exc.detail)) from exc
         # 档期锁：并发抢同一时间片时，后到者阻塞在这里，避免「都查到没冲突」
@@ -469,7 +470,6 @@ def create_reservation(
         # Match conversion/replacement: take the buyer row after booking and
         # provider locks, and persist only the cycle read while holding it.
         customer_account = lock_reservation_customer(customer_account)
-        from .reservation_pricing import HOURLY_UNITS, original_amount
         reservation = Reservation.objects.create(
             customer=customer,
             customer_account=customer_account,
@@ -482,8 +482,7 @@ def create_reservation(
             end_time=end_time,
             duration_minutes=duration_minutes,
             game_rounds=rounds,
-            estimated_amount=original_amount(locked_service, rounds,
-                duration_minutes if locked_service.price_unit in HOURLY_UNITS else None),
+            estimated_amount=original_amount(locked_service, rounds, purchased_minutes),
             game_region=game_region,
             game_nickname=game_nickname,
             game_uid=game_uid,

@@ -184,7 +184,7 @@ class ClosureNewOrderEntryTests(APITestCase):
             return {
                 'service_id': fixture.team_service.pk,
                 'provider_account_ids': [row.pk for row in fixture.provider_accounts],
-                'start_time': start.isoformat(), 'end_time': (start + timedelta(minutes=90)).isoformat(),
+                'start_time': start.isoformat(), 'end_time': (start + timedelta(hours=2)).isoformat(),
                 'game_rounds': 1,
             }
         return {

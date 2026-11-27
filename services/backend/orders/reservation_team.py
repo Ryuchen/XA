@@ -10,7 +10,7 @@ from stores.db import transaction
 from users.qualifications import service_skill
 from .models import Reservation, ReservationSeat, ReservationSeatEvent, ReservationStatusLog, ServiceItem
 from .reservation_deadlines import confirmation_snapshot, payment_snapshot, required_rules
-from .reservation_pricing import HOURLY_UNITS, original_amount
+from .reservation_pricing import HOURLY_UNITS, hourly_purchase_minutes, original_amount
 from .reservation_services import (ACTIVE_STATUS_LIST, ReservationConflictError, ReservationError,
     _first_error, _legacy_user_for_account, find_conflicting_reservations, lock_provider_profile,
     lock_team_conflicts, validate_reservation_window, validate_reservation_provider_availability,
@@ -142,6 +142,7 @@ def create_team_reservation(*, customer_account, customer, providers, service, s
             raise ReservationError('双陪服务已变化，请重新选择')
         try:
             validate_service_gameplay(service, rounds, companion_assignment=True)
+            purchased_minutes = hourly_purchase_minutes(service, start_time, end_time)
         except ValidationError as exc:
             raise ReservationError(_first_error(exc.detail)) from exc
         from .account_fields import lock_and_validate
@@ -172,7 +173,7 @@ def create_team_reservation(*, customer_account, customer, providers, service, s
             provider=legacy[0], provider_account=providers[0], provider_business_cycle=providers[0].business_cycle,
             required_provider_count=2, service=service,
             start_time=start_time, end_time=end_time, duration_minutes=duration, game_rounds=rounds,
-            estimated_amount=original_amount(service, rounds, duration if service.price_unit in HOURLY_UNITS else None),
+            estimated_amount=original_amount(service, rounds, purchased_minutes),
             game_region=game_region, game_nickname=game_nickname, game_uid=game_uid, remark=remark,
             confirmation_deadline=deadline, confirmation_timeout_minutes=rules['confirmation_minutes'],
             confirmation_config_version=rules['version'])

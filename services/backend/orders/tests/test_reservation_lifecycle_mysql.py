@@ -179,9 +179,10 @@ class ReservationDecisionLifecycleMySQLTest(TransactionTestCase):
                 link_legacy_relations(user, account)
                 EscortProfile.objects.filter(user=user).update(account=account)
                 self.members.append(account)
-            self.team_service = make_service(price=10000, billing_provider_count=2, price_unit='小时')
+            self.team_service = make_service(price=10000, billing_provider_count=2, fulfillment_provider_count=2,
+                                             price_unit='小时')
             self.start = slot(hour=10)
-            self.end = self.start + timedelta(minutes=90)
+            self.end = self.start + timedelta(hours=2)
             self.tokens = {a.pk: issue_account_tokens(a)[0] for a in [self.boss_account, *self.members]}
 
     def client_for(self, account):

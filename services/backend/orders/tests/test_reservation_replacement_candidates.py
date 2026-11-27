@@ -105,7 +105,7 @@ class ReservationReplacementCandidateTests(APITestCase):
                 billing_provider_count=2, fulfillment_provider_count=2, price_unit='小时',
             )
             start = slot(hour=10)
-            end = start + timedelta(minutes=90)
+            end = start + timedelta(hours=2)
             booking = create_team_reservation(
                 customer_account=boss_account, customer=boss, providers=providers[:2],
                 service=team_service, start_time=start, end_time=end,
