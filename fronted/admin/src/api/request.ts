@@ -1,5 +1,5 @@
-import { createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, requestId as sharedRequestId } from "@xa/shared"
-import { reviewDescriptor, trackReview } from "@/lib/reviews"
+import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, requestId as sharedRequestId } from "@xa/shared"
+import { clearReview, reviewDescriptor, storeReviewKey, trackReview } from "../lib/reviews"
 
 export interface ApiResult<T = any> {
   code: number
@@ -24,6 +24,12 @@ export interface RequestConfig {
   reviewPath?: string
 }
 export const adminClient = createApiClient("admin")
+export const dispatchPath = "/admin/orders/dispatch/"
+
+export function isDispatchQuoteConflict(error: unknown) {
+  return error instanceof ApiError &&
+    ["WALLET_UNIT_CHANGED", "WALLET_PAYMENT_UNAVAILABLE", "PRICE_CHANGED", "SERVICE_CHANGED"].includes(error.errorCode ?? "")
+}
 
 /** Preserve the existing console API envelope while sharing session refresh. */
 export function request<T = any>(config: RequestConfig): Promise<ApiResult<T>> {
@@ -67,21 +73,30 @@ export function reviewedFundRequest<T = any>(
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
+      if (path === dispatchPath) {
+        if (!receipt || !Number.isSafeInteger(receipt.id) || Number(receipt.id) <= 0 ||
+            receipt.customer !== Number(payload.customer_id) || receipt.service_item !== Number(payload.service_id))
+          return false
+        if (payload.coin_units_per_coin !== HUNDREDTH_COIN_UNIT)
+          return receipt.amount === payload.expected_amount
+        const payment = receipt.payment as Record<string, unknown> | null
+        return !!payment && payment.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+          payment.amount === payload.expected_amount && Number.isSafeInteger(payment.transaction_id) &&
+          Number(payment.transaction_id) > 0
+      }
       return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
     },
   } : {})
-  return descriptor
-    ? trackReview(
-        path,
-        descriptor,
-        payload.client_request_id
-          ? String(payload.client_request_id)
-          : undefined,
-        run,
-        recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined
-      )
-    : run()
+  if (!descriptor) return run()
+  const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
+  const reviewed = trackReview(path, descriptor, requestId, run,
+    recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
+  if (path !== dispatchPath || !recovery || !requestId) return reviewed
+  return reviewed.catch(error => {
+    if (isDispatchQuoteConflict(error)) clearReview(storeReviewKey(path), requestId)
+    throw error
+  })
 }
 export function errorMessage(error: unknown): string {
   const value = error as {

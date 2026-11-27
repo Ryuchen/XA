@@ -1,19 +1,23 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, coinText, coinUnit } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
-  DataTable,
   Feedback,
   Field,
   MutationDialog,
   OptionPicker,
   type Row,
 } from "@/components/business"
-import { request, requestId } from "@/api/request"
+import { dispatchPath, isDispatchQuoteConflict, request, requestId, reviewedFundRequest } from "@/api/request"
 import { amountToXaCoin } from "@/lib/format"
+import { pendingReviews, storeReviewKey } from "@/lib/reviews"
+
+function pendingDispatch() {
+  return pendingReviews().find(review => review.key === storeReviewKey(dispatchPath) || review.key === dispatchPath)
+}
 
 export default function DispatchDialog({
   onClose,
@@ -27,8 +31,6 @@ export default function DispatchDialog({
     service_id: null,
     game_rounds: 1,
     provider_gender: "ANY",
-    escort_mode: "SINGLE",
-    provider_ids: [],
     remark: "",
     game_region: "",
     game_nickname: "",
@@ -42,12 +44,13 @@ export default function DispatchDialog({
   const [fundingEnabled, setFundingEnabled] = useState(false)
   const [discountOptions, setDiscountOptions] = useState<Row[]>([])
   const [discountToken, setDiscountToken] = useState("")
-  const [rates, setRates] = useState<Record<number, Row>>({})
   const [error, setError] = useState("")
   const [quoting, setQuoting] = useState(false)
   const [reviewed, setReviewed] = useState(false)
-  const [unknown, setUnknown] = useState(false)
+  const [originalReview] = useState(pendingDispatch)
+  const [unknown, setUnknown] = useState(!!originalReview)
   const [intent] = useState(() => requestId("dispatch"))
+  const pending = useRef<Row | null>(originalReview?.originalPayload ?? null)
   const sequence = useRef(0)
   const alive = useRef(true)
   const owner = useRef(getSession("admin").revision)
@@ -63,9 +66,8 @@ export default function DispatchDialog({
     sequence.current === id &&
     owner.current === getSession("admin").revision
   const fixed = quote?.commission_type === "FIXED"
-  const count = Number(service?.billing_provider_count || 1)
-  const rateValid = (value: any) =>
-    Number.isInteger(value) && value >= 0 && value <= 100
+  const count = Number(service?.fulfillment_provider_count ?? service?.billing_provider_count ?? 1)
+  const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
   function change(patch: Row) {
     ++sequence.current
     if (["customer_id", "service_id", "game_rounds"].some(key => Object.prototype.hasOwnProperty.call(patch, key))) {
@@ -107,42 +109,6 @@ export default function DispatchDialog({
         })
       ).data
       if (!current(id)) return
-      const next: Record<number, Row> = {}
-      for (const provider_id of form.provider_ids) {
-        if (data.commission_locked || data.commission_type === "FIXED")
-          next[provider_id] = {
-            commission_rate: data.commission_rate,
-            source: data.commission_source_label,
-          }
-        else {
-          try {
-            const suggestion = (
-              await request({
-                url: "/orders/suggest-commission/",
-                params: {
-                  service_id: form.service_id,
-                  provider_id,
-                  amount: data.amount,
-                },
-              })
-            ).data
-            if (!current(id)) return
-            next[provider_id] = {
-              commission_rate: suggestion.commission_rate,
-              source:
-                suggestion.commission_source_label || suggestion.source_label,
-            }
-          } catch {
-            if (!current(id)) return
-            next[provider_id] = {
-              commission_rate: "",
-              source: "抽成读取失败，请重新试算。",
-            }
-          }
-        }
-      }
-      if (!current(id)) return
-      setRates(next)
       setFundingEnabled(data.funding_selection_enabled === true)
       setDiscountOptions(data.discount_options || [])
       setDiscountToken(data.discount_selection_token || "")
@@ -153,78 +119,69 @@ export default function DispatchDialog({
       if (current(id)) setQuoting(false)
     }
   }
-  const invalidProviders =
-    count === 2 ? form.provider_ids.length !== 2 : form.provider_ids.length > 1
-  const invalidRates =
-    !fixed &&
-    form.provider_ids.some(
-      (id: number) => !rateValid(rates[id]?.commission_rate)
-    )
   const accountLabels: Record<string, string> = {game_region: "游戏大区", game_nickname: "游戏昵称", game_uid: "游戏 UID"}
   const requiredFields: string[] | null = quote?.account_fields && Array.isArray(quote.account_fields.fields) &&
     quote.account_fields.fields.every((field: string) => Object.prototype.hasOwnProperty.call(accountLabels, field))
     ? quote.account_fields.fields : null
   const invalidAccountFields = !requiredFields || requiredFields.some(field => !String(form[field] || "").trim())
+  const missingPaymentConfirmation = (fundingEnabled || quote?.discount_selection_enabled) &&
+    String(form.bossConfirmation).trim().length < 2
   return (
     <MutationDialog
       contentClassName="admin-order-dispatch-dialog sm:max-w-5xl"
       title="快捷派单"
-      description="代老板创建订单并扣除钱包余额。先读取报价，再核对老板、陪玩、抽成与扣款金额。"
+      description="代老板确认扣款后，订单进入抢单池，由系统自动分配陪玩。"
       onClose={onClose}
-      submitText="确认扣款并派单"
-      disabled={
-        !quote ||
-        !reviewed ||
-        unknown ||
-        quoting ||
-        invalidProviders ||
-        invalidRates ||
-        invalidAccountFields ||
-        (fundingEnabled && !quote?.balance_sufficient) ||
-        ((fundingEnabled || quote?.discount_selection_enabled) && String(form.bossConfirmation).trim().length < 2)
-      }
+      submitText={unknown ? "核对原扣款请求" : "确认扣款并派单"}
+      disabled={unknown ? !pending.current : (
+        !quote || !reviewed || quoting || invalidAccountFields ||
+        quote.balance_sufficient === false || missingPaymentConfirmation
+      )}
       onSubmit={async () => {
-        if (!quote || !reviewed || invalidProviders || invalidRates || invalidAccountFields) return
-        const providers = form.provider_ids.map((provider_id: number) => ({ provider_id }))
+        if (!unknown) {
+          if (!quote || !reviewed || invalidAccountFields || quote.balance_sufficient === false || missingPaymentConfirmation)
+            return
+          const existing = pendingDispatch()
+          if (existing) {
+            pending.current = existing.originalPayload ?? null
+            setUnknown(true)
+            throw new Error("有一笔代下单结果待核对，请先查看原请求。")
+          }
+          pending.current = {
+            client_request_id: intent,
+            customer_id: form.customer_id,
+            service_id: form.service_id,
+            game_rounds: form.game_rounds,
+            expected_amount: quote.amount,
+            ...(quoteUnits !== COIN_UNIT ? {coin_units_per_coin: quoteUnits} : {}),
+            ...(quote.discount_selection_enabled ? {discount_selection_token: quote.discount_selection_token} : {}),
+            escort_mode: count === 2 ? "DOUBLE" : "SINGLE",
+            provider_gender: service?.service_type === "COMPANION" ? form.provider_gender : "ANY",
+            game_region: String(form.game_region).trim(),
+            game_nickname: String(form.game_nickname).trim(),
+            game_uid: String(form.game_uid).trim(),
+            remark: form.remark,
+            ...(fundingEnabled ? {gift_balance_amount: form.giftBalance * COIN_UNIT,
+              compensation_balance_amount: form.compensationBalance * COIN_UNIT} : {}),
+            ...((fundingEnabled || quote.discount_selection_enabled)
+              ? {boss_confirmation: String(form.bossConfirmation).trim()} : {}),
+          }
+        }
+        if (!pending.current) return
         try {
-          await request({
-            url: "/orders/dispatch/",
-            method: "POST",
-            data: {
-              client_request_id: intent,
-              customer_id: form.customer_id,
-              service_id: form.service_id,
-              game_rounds: form.game_rounds,
-              expected_amount: quote.amount,
-              ...(quote.discount_selection_enabled ? {discount_selection_token: quote.discount_selection_token} : {}),
-              escort_mode: count === 2 ? "DOUBLE" : "SINGLE",
-              provider_gender:
-                service?.service_type === "COMPANION"
-                  ? form.provider_gender
-                  : "ANY",
-              providers,
-              game_region: String(form.game_region).trim(),
-              game_nickname: String(form.game_nickname).trim(),
-              game_uid: String(form.game_uid).trim(),
-              remark: form.remark,
-              ...(fundingEnabled ? {gift_balance_amount: form.giftBalance * 10,
-                compensation_balance_amount: form.compensationBalance * 10} : {}),
-              ...((fundingEnabled || quote.discount_selection_enabled)
-                ? {boss_confirmation: String(form.bossConfirmation).trim()} : {}),
-            },
-          })
-          toast.success("已创建订单并派单")
+          await reviewedFundRequest(dispatchPath, pending.current, unknown ? "resume" : "capture")
+          pending.current = null
+          toast.success("已扣款，订单等待系统分配")
           onSaved()
         } catch (cause: any) {
-          if (
-            !cause.status ||
-            cause.status >= 500 ||
-            [408, 409].includes(cause.status)
-          )
-            setUnknown(true)
-          else {
+          if (isDispatchQuoteConflict(cause) ||
+              (!unknown && cause.status >= 400 && cause.status < 500 && ![408, 409, 429].includes(cause.status))) {
+            pending.current = null
+            setUnknown(false)
             setQuote(null)
             setReviewed(false)
+          } else {
+            setUnknown(true)
           }
           throw cause
         }
@@ -249,10 +206,8 @@ export default function DispatchDialog({
               query={{ is_active: 1 }}
               onChange={(value, row) => {
                 setService(row || null)
-                setRates({})
                 change({
                   service_id: value,
-                  provider_ids: [],
                   provider_gender: "ANY",
                 })
               }}
@@ -282,41 +237,9 @@ export default function DispatchDialog({
                   ],
                 }}
                 value={form.provider_gender}
-                onChange={(value) => {
-                  setRates({})
-                  change({ provider_gender: value, provider_ids: [] })
-                }}
+                onChange={(value) => change({ provider_gender: value })}
               />
             )}
-            <div className="col-span-2">
-              <OptionPicker
-                resource="escorts"
-                keyField="user"
-                label={`指派陪玩（${count === 2 ? "须选择两名" : "选填，留空进入大厅"}）`}
-                multiple
-                value={form.provider_ids}
-                query={{
-                  service_id: form.service_id,
-                  provider_gender:
-                    service?.service_type === "COMPANION"
-                      ? form.provider_gender
-                      : "ANY",
-                }}
-                onChange={(value) => {
-                  setRates({})
-                  change({ provider_ids: value })
-                }}
-              />
-              {invalidProviders && (
-                <Feedback
-                  message={
-                    count === 2
-                      ? "双陪套餐须指定两名不同陪玩。"
-                      : "单陪套餐最多选择一名陪玩。"
-                  }
-                />
-              )}
-            </div>
             <p className="col-span-2 text-sm text-muted-foreground">
               本单抽成按门店适用规则计算，不可在派单时修改。
             </p>
@@ -372,19 +295,22 @@ export default function DispatchDialog({
           )}
           {quote && (
             <div className="space-y-4 rounded-lg border bg-muted/40 p-4">
-              <p className="font-semibold">
-                本次扣款 {amountToXaCoin(quote.amount)} {coinText(" 浪花")}
+              <p className="font-semibold" role="status">
+                本次扣款 {amountToXaCoin(quote.amount, quoteUnits)} {coinText(" 浪花")}
               </p>
               <p className="text-sm">游戏资料：{Object.entries(accountLabels).map(([key, label]) => `${label} ${String(form[key] || "").trim() || "未填"}`).join(" · ")}</p>
               {quote.funding_selection_enabled && <>
-                <p className="text-sm">本金 {amountToXaCoin(quote.amount - form.giftBalance * 10 - form.compensationBalance * 10)} · 赠送 {form.giftBalance} · 赔付 {form.compensationBalance} {coinUnit()}</p>
-                <p className="text-xs text-muted-foreground">余额：本金 {amountToXaCoin(quote.prepaid_balance)} · 赠送 {amountToXaCoin(quote.gift_balance)} · 赔付 {amountToXaCoin(quote.compensation_balance)} {coinUnit()}</p>
+                <p className="text-sm">本金 {amountToXaCoin(quote.amount - form.giftBalance * COIN_UNIT - form.compensationBalance * COIN_UNIT, quoteUnits)} · 赠送 {form.giftBalance} · 赔付 {form.compensationBalance} {coinUnit()}</p>
+                <p className="text-xs text-muted-foreground">余额：本金 {amountToXaCoin(quote.prepaid_balance, quoteUnits)} · 赠送 {amountToXaCoin(quote.gift_balance, quoteUnits)} · 赔付 {amountToXaCoin(quote.compensation_balance, quoteUnits)} {coinUnit()}</p>
                 {!quote.balance_sufficient && <Feedback message="所选资金来源余额不足，请调整后重新试算。" />}
               </>}
+              {!quote.funding_selection_enabled && quote.balance_sufficient === false && (
+                <Feedback message="老板可用本金不足，请核对余额后重新试算。" />
+              )}
               <p className="text-xs text-muted-foreground">
-                原价 {amountToXaCoin(quote.original_amount)} · 老板优惠{" "}
-                {amountToXaCoin(quote.boss_discount)} · 活动优惠{" "}
-                {amountToXaCoin(quote.promo_discount)}
+                原价 {amountToXaCoin(quote.original_amount, quoteUnits)} · 老板优惠{" "}
+                {amountToXaCoin(quote.boss_discount, quoteUnits)} · 活动优惠{" "}
+                {amountToXaCoin(quote.promo_discount, quoteUnits)}
               </p>
               <p className="text-sm">
                 {quote.commission_source_label || "适用规则"} ·{" "}
@@ -393,47 +319,24 @@ export default function DispatchDialog({
                   : `参考抽成 ${quote.commission_rate ?? "—"}%`}
                 {quote.commission_locked ? "（该规则锁定抽成）" : ""}
               </p>
-              {form.provider_ids.length > 0 && (
-                <DataTable
-                  rows={form.provider_ids.map((id: number, index: number) => ({
-                    id,
-                    index,
-                    ...rates[id],
-                  }))}
-                  columns={[
-                    { key: "id", label: "陪玩账号" },
-                    { key: "source", label: "抽成来源" },
-                    {
-                      key: "commission_rate",
-                      label: fixed
-                        ? coinText("预计实得（浪花）")
-                        : "平台抽成（%）",
-                      render: (row) =>
-                        fixed ? (
-                          amountToXaCoin(
-                            quote.provider_shares?.[row.index]?.provider_income
-                          )
-                        ) : `${row.commission_rate ?? "—"}%`,
-                    },
-                  ]}
-                />
-              )}
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
                   className="mt-1 size-4 accent-blue-600"
                   checked={reviewed}
-                  disabled={unknown || invalidProviders || invalidRates}
+                  disabled={unknown}
                   onChange={(event) => setReviewed(event.target.checked)}
                 />
-                已核对老板、服务、数量、陪玩、抽成和本次扣款
+                已核对老板、服务、数量、抽成和本次扣款
               </label>
             </div>
           )}
         </FormSection>
       </div>
       {unknown && (
-        <Feedback message="提交结果未确认。请关闭后核对订单和老板扣款流水；本次请求可能已完成，避免重复派单。" />
+        <Feedback message={pending.current
+          ? "提交结果未确认。可核对原扣款请求，系统会用同一编号恢复已提交的结果。"
+          : "原扣款请求无法从此窗口恢复，请核对订单和钱包流水。"} />
       )}
     </MutationDialog>
   )

@@ -61,3 +61,49 @@ test("pending precise adjustment resumes only its original request in the origin
   assert.equal(transaction, 83)
   assert.deepEqual(pendingReviews(), [])
 })
+
+test("staff checkout can refresh a refused quote and recover the original debit after reopening", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { dispatchPath, isDispatchQuoteConflict, reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 41 } })
+
+  const old = { customer_id: 38, service_id: 21, expected_amount: 150, client_request_id: "original-dispatch" }
+  const precise = { ...old, expected_amount: 1500, coin_units_per_coin: 100 }
+  const receipt = { id: 571, customer: 38, service_item: 21, amount: 150,
+    payment: { amount: 1500, coin_units_per_coin: 100, transaction_id: 871 } }
+  const bodies: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  const json = (body: unknown) => new Response(JSON.stringify(body), {
+    status: 409, headers: { "Content-Type": "application/json" },
+  })
+  try {
+    globalThis.fetch = async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      if (bodies.length === 1)
+        return json({ code: 409, errorCode: "WALLET_UNIT_CHANGED", msg: "请刷新报价" })
+      if (bodies.length === 2) throw new TypeError("连接中断")
+      const data = bodies.length === 3 ? { ...receipt, service_item: 22 } : receipt
+      return json({ code: 409, errorCode: "FUND_ALREADY_PROCESSED", fundResult: { code: 0, data } })
+    }
+    await assert.rejects(reviewedFundRequest(dispatchPath, old, "capture"), isDispatchQuoteConflict)
+    assert.deepEqual(pendingReviews(), [])
+    await assert.rejects(reviewedFundRequest(dispatchPath, precise, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, precise)
+
+    await assert.rejects(reviewedFundRequest(dispatchPath, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(dispatchPath, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(pendingReviews(), [])
+    assert.deepEqual(bodies, [old, precise, precise, precise])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
