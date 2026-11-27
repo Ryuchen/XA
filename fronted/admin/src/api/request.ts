@@ -1,4 +1,4 @@
-import { createApiClient, fundRequest, requestId as sharedRequestId } from "@xa/shared"
+import { createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, requestId as sharedRequestId } from "@xa/shared"
 import { reviewDescriptor, trackReview } from "@/lib/reviews"
 
 export interface ApiResult<T = any> {
@@ -59,10 +59,18 @@ export function request<T = any>(config: RequestConfig): Promise<ApiResult<T>> {
 }
 export function reviewedFundRequest<T = any>(
   path: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  recovery?: "capture" | "resume"
 ) {
   const descriptor = reviewDescriptor(path)
-  const run = () => fundRequest<T>("admin", path, payload)
+  const walletId = recovery && Number(path.match(/^\/admin\/wallets\/(\d+)\/adjust\/$/)?.[1])
+  const run = () => fundRequest<T>("admin", path, payload, recovery ? {
+    acceptsResult: data => {
+      const receipt = data as Record<string, unknown> | null
+      return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+        Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
+    },
+  } : {})
   return descriptor
     ? trackReview(
         path,
@@ -70,7 +78,8 @@ export function reviewedFundRequest<T = any>(
         payload.client_request_id
           ? String(payload.client_request_id)
           : undefined,
-        run
+        run,
+        recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined
       )
     : run()
 }

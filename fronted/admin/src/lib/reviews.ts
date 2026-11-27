@@ -6,6 +6,8 @@ export interface PendingReview {
   path: string
   startedAt: string
   requestId?: string
+  originalPayload?: Record<string, unknown>
+  storeSlug?: string
 }
 const prefix = `xa:store:${getStoreSlug()}:xa:fronted:admin:review:`
 const active = new Set<string>()
@@ -14,6 +16,9 @@ function storageKey(key: string) {
   const user = getSession("admin").user
   if (!user) throw new Error("请先登录。")
   return `${prefix}${user.id}:${key}`
+}
+export function storeReviewKey(path: string) {
+  return `${getStoreSlug()}:${path}`
 }
 export function pendingReviews(): PendingReview[] {
   const user = getSession("admin").user
@@ -26,7 +31,7 @@ export function pendingReviews(): PendingReview[] {
       if (key?.startsWith(start)) {
         try {
           const value = JSON.parse(localStorage.getItem(key) || "null")
-          if (value?.key && value?.description) values.push(value)
+          if (value?.key && value?.description && (!value.storeSlug || value.storeSlug === getStoreSlug())) values.push(value)
         } catch {}
       }
     }
@@ -207,14 +212,22 @@ export async function trackReview<T>(
   key: string,
   descriptor: { description: string; path: string },
   requestId: string | undefined,
-  run: () => Promise<T>
+  run: () => Promise<T>,
+  recovery?: { originalPayload: Record<string, unknown>; resume: boolean }
 ): Promise<T> {
-  const storage = storageKey(key)
-  if (localStorage.getItem(storage))
+  const storeSlug = recovery ? getStoreSlug() : undefined
+  const reviewKey = recovery ? storeReviewKey(key) : key
+  const storage = storageKey(reviewKey)
+  const current = localStorage.getItem(storage)
+  const original = current && recovery?.resume ? pendingReviews().find(review => review.key === reviewKey) : undefined
+  const resume = !!original && !!requestId && original.requestId === requestId && !active.has(storage) &&
+    JSON.stringify(original.originalPayload) === JSON.stringify(recovery?.originalPayload)
+  if ((current && !resume) || (recovery?.resume && !resume))
     throw new Error(
       "同一项操作有一笔结果待核对，请先使用页面上方的处理记录核对并解除限制。"
     )
-  const saved = JSON.stringify({ key, ...descriptor, startedAt: new Date().toISOString(), requestId } satisfies PendingReview)
+  const saved = current ?? JSON.stringify({ key: reviewKey, ...descriptor, startedAt: new Date().toISOString(), requestId,
+    originalPayload: recovery?.originalPayload, storeSlug } satisfies PendingReview)
   localStorage.setItem(storage, saved)
   function clearOwnReview() {
     if (localStorage.getItem(storage) === saved) localStorage.removeItem(storage)
@@ -231,7 +244,7 @@ export async function trackReview<T>(
       Number.isInteger(status) &&
       status >= 400 &&
       status < 500 &&
-      ![408, 409, 429].includes(status)
+      ![408, 409, 429].includes(status) && !resume
     )
       clearOwnReview()
     throw cause
