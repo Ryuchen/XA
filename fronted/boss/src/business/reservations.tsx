@@ -1,4 +1,6 @@
 import {
+  COIN_UNIT,
+  HUNDREDTH_COIN_UNIT,
   coinText,
   coinUnit,
   createReservationRequest,
@@ -214,7 +216,8 @@ export function ReservationPage() {
       throw new Error("商品信息已变化，请重新获取报价")
     if (quoteScope.current === id) {
       setFundingEnabled(latest.funding_selection_enabled === true)
-      setDiscountOptions(latest.discount_options || [])
+      setDiscountOptions((latest.discount_options || []).map((item: Row) =>
+        ({ ...item, coin_units_per_coin: latest.coin_units_per_coin })))
       setDiscountSelection(latest.discount_selection_token || "")
       setQuote({ ...latest, serviceDisplay: service, selected })
     }
@@ -234,13 +237,20 @@ export function ReservationPage() {
       },
     }
     try {
-      const result = await submitIntent("reservation-convert-" + id, originalWithDecision)
+      const result = await submitIntent("reservation-convert-" + id, originalWithDecision,
+        original.payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? data =>
+          data?.reservation?.id === Number(id) && Number.isSafeInteger(data.order?.id) && data.order.id > 0 &&
+          data.payment?.amount === original.payload.expected_amount &&
+          data.payment?.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+          Number.isSafeInteger(data.payment?.transaction_id) && data.payment.transaction_id > 0 : undefined)
       setOperationNotice("")
       if (result.order?.id) navigate("/order-detail?id=" + result.order.id)
       else load.reload()
     } catch (error) {
       const notice = reservationRequestNotice(error)
-      if (notice.kind === "expired") storeIntent("reservation-convert-" + id, null)
+      if (notice.kind === "expired" || ["WALLET_UNIT_CHANGED", "PRICE_CHANGED", "SERVICE_CHANGED"]
+        .includes((error as { errorCode?: string })?.errorCode || ""))
+        storeIntent("reservation-convert-" + id, null)
       setOperationNotice(`${notice.title}：${notice.detail}`)
       throw error
     } finally {
@@ -293,7 +303,7 @@ export function ReservationPage() {
         <>
           <p>{approved.serviceDisplay.name}</p>
           <p>
-            将支付 {money(approved.amount)} {coinText(" 浪花，并立即指派给")}{" "}
+            将支付 {money(approved.amount, approved.coin_units_per_coin)} {coinText(" 浪花，并立即指派给")}{" "}
             <ProviderName value={reservation.provider?.nickname ||
               reservation.provider?.display_name || reservation.provider?.name} />
             。
@@ -306,6 +316,7 @@ export function ReservationPage() {
         const current = await api.get<any>(quoteUrl())
         if (
           current.amount !== approved.amount ||
+          current.coin_units_per_coin !== approved.coin_units_per_coin ||
           current.funding_selection_enabled !== approved.funding_selection_enabled ||
           current.discount_option_key !== approved.discount_option_key ||
           !current.balance_sufficient ||
@@ -321,6 +332,8 @@ export function ReservationPage() {
           path: `/orders/reservations/${id}/convert/`,
           payload: {
             expected_amount: approved.amount,
+            ...(approved.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+              ? {coin_units_per_coin: approved.coin_units_per_coin} : {}),
             expected_service: approved.service,
             decision_key: originalId,
             ...(approved.discount_selection_enabled ? {discount_selection_token: approved.discount_selection_token} : {}),
@@ -455,7 +468,7 @@ export function ReservationPage() {
                   <select autoComplete="off" name="优惠组合" aria-label="优惠组合" value={discountSelection} disabled={quoteLoading}
                     onChange={event => {setDiscountSelection(event.target.value); setQuote(null)}}>
                     {discountOptions.map((item, index) => <option key={item.key} value={item.selection_token}>
-                      {item.label} · 实付 {money(item.amount)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
+                      {item.label} · 实付 {money(item.amount, item.coin_units_per_coin)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
                     </option>)}
                   </select>
                 </label>}
@@ -490,7 +503,7 @@ export function ReservationPage() {
                             .filter(Boolean)
                             .join(" · "),
                         ],
-                        ["可用余额", money(quote.wallet_balance) + coinText(" 浪花")],
+                        ["可用余额", money(quote.wallet_balance, quote.coin_units_per_coin) + coinText(" 浪花")],
                         ...(quote.funding_selection_enabled ? [
                           ["本金余额", money(quote.prepaid_balance) + " " + coinUnit()],
                           ["赠送余额", money(quote.gift_balance) + " " + coinUnit()],
@@ -498,8 +511,8 @@ export function ReservationPage() {
                         ] as [string, string][] : []),
                       ]}
                     />
-                    <div className="boss-quote-total boss-reservation-quote-total"><span>当前应付</span><strong>{money(quote.amount)}<small>{coinUnit()}</small></strong></div>
-                    {quote.amount !== reservation.estimated_amount && (
+                    <div className="boss-quote-total boss-reservation-quote-total"><span>当前应付</span><strong>{money(quote.amount, quote.coin_units_per_coin)}<small>{coinUnit()}</small></strong></div>
+                    {quote.amount !== reservation.estimated_amount * ((quote.coin_units_per_coin ?? COIN_UNIT) / COIN_UNIT) && (
                       <p className="boss-reservation-quote-change" role="status">
                         当前报价与预约预估金额不同，请核对后确认。
                       </p>

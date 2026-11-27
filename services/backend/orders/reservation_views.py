@@ -41,10 +41,12 @@ from .reservation_services import (
     RESERVATION_CONVERT_SCOPE,
     ReservationConflictError,
     ReservationError,
+    ReservationQuoteChanged,
     convert_reservation_to_order,
     create_reservation,
     reservation_order_pricing,
     reservation_service_terms,
+    supports_precise_reservation,
 )
 from .reservation_state_machine import (
     IllegalReservationTransitionError,
@@ -866,7 +868,13 @@ class ReservationQuoteView(APIView):
                 return Response({'code': 400, 'msg': _first_error(getattr(exc, 'detail', str(exc)))}, status=400)
         funding_amount = (points_preview['estimated_payable_units'] if points_preview and points_preview.get('applicable')
                           else data['amount'])
-        funding = funding_quote(wallet, funding_amount, gift, compensation)
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+        precise = units != LEGACY_COIN_UNITS
+        if precise and not supports_precise_reservation(reservation, data, gift=gift, compensation=compensation,
+                                                        points=points_preview is not None):
+            return Response({'code': 409, 'msg': '该预约计价或资金来源的百分位结算待核对'}, status=409)
+        funding = funding_quote(wallet, funding_amount, gift, compensation, default_wallet_units=precise)
         from .reservation_clock import (
             ClockConflict, fingerprint_request, record_probe, require_before, validate_decision_key,
         )
@@ -887,10 +895,14 @@ class ReservationQuoteView(APIView):
             from .reservation_expiration import expire_reservation
             expire_reservation(reservation.pk)
         require_before(clock_probe)
+        amount_fields = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
+        if precise:
+            for item in [*options, *([recommended] if recommended else [])]:
+                item.update({key: convert_coin_units(item[key], LEGACY_COIN_UNITS, units) for key in amount_fields})
         return Response({'code': 0, 'data': {
-            'original_amount': data['original_amount'], 'boss_discount': data['boss_discount'],
-            'promo_discount': data['promo_discount'], 'coupon_discount': data['coupon_discount'],
-            'amount': data['amount'], 'payable_amount': funding_amount, 'wallet_balance': balance,
+            **{key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in amount_fields},
+            **({'coin_units_per_coin': units} if precise else {}),
+            'payable_amount': convert_coin_units(funding_amount, LEGACY_COIN_UNITS, units), 'wallet_balance': balance,
             **funding,
             'service': reservation_service_terms(data['service']),
             'discount_selection_enabled': discount_enabled,
@@ -981,9 +993,12 @@ class ReservationConvertView(APIView):
             confirmation = ''
 
         try:
+            from wallet.money import LEGACY_COIN_UNITS, submitted_coin_units
+            submitted_units = (submitted_coin_units(request.data['coin_units_per_coin'])
+                               if 'coin_units_per_coin' in request.data else None)
             expected_amount = (serializers.IntegerField(min_value=0).run_validation(request.data['expected_amount'])
                                if 'expected_amount' in request.data else None)
-        except serializers.ValidationError:
+        except (serializers.ValidationError, ValueError):
             return Response({'code': 400, 'msg': '确认金额无效，请刷新报价'})
         expected_service = None
         if 'expected_service' in request.data:
@@ -994,28 +1009,27 @@ class ReservationConvertView(APIView):
             expected_service = expected_serializer.validated_data
         from .serializers import OrderSerializer
 
-        def record_paid(order, converted, message):
+        def record_paid(order, converted, message, payment):
             context = {'request': request}
             return fund_success(request, RESERVATION_CONVERT_SCOPE, msg=message, data={
                 'order': OrderSerializer(order, context=context).data,
                 'reservation': ReservationSerializer(converted, context=context).data,
+                **({'payment': {'amount': -payment.amount, 'coin_units_per_coin': payment.coin_units_per_coin,
+                                'transaction_id': payment.pk}} if payment.coin_units_per_coin != LEGACY_COIN_UNITS else {}),
             })
 
-        code, msg, paid = convert_reservation_to_order(
-            request,
-            reservation.id,
-            record_paid=record_paid,
-            client_request_id=request.data.get('client_request_id'),
-            expected_amount=expected_amount,
-            expected_service=expected_service,
-            gift_balance_amount=gift,
-            compensation_balance_amount=compensation,
-            boss_confirmation=confirmation if _is_staff(account) else '',
-            game_fields=game_fields,
-            discount_selection_token=request.data.get('discount_selection_token'),
-            points_checkout_test_token=request.data.get('points_checkout_test_token'),
-            user_coupon_id=coupon_id,
-        )
+        try:
+            code, msg, paid = convert_reservation_to_order(
+                request, reservation.id, record_paid=record_paid,
+                client_request_id=request.data.get('client_request_id'), expected_amount=expected_amount,
+                submitted_units=submitted_units, expected_service=expected_service,
+                gift_balance_amount=gift, compensation_balance_amount=compensation,
+                boss_confirmation=confirmation if _is_staff(account) else '', game_fields=game_fields,
+                discount_selection_token=request.data.get('discount_selection_token'),
+                points_checkout_test_token=request.data.get('points_checkout_test_token'), user_coupon_id=coupon_id,
+            )
+        except ReservationQuoteChanged as exc:
+            return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
         if code != 0:
             return Response({'code': code, 'msg': msg})
         order, response = paid

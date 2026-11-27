@@ -570,7 +570,7 @@ export function storeIntent(scope: string, value: Intent | null) {
   if (value) localStorage.setItem(key, JSON.stringify(value))
   else localStorage.removeItem(key)
 }
-export async function submitIntent(scope: string, intent: Intent) {
+export async function submitIntent(scope: string, intent: Intent, acceptsResult?: (result: Row) => boolean) {
   const first = !intent.attempted
   intent.attempted = true
   storeIntent(scope, intent)
@@ -579,6 +579,7 @@ export async function submitIntent(scope: string, intent: Intent) {
       ...intent.payload,
       client_request_id: intent.id,
     })
+    if (acceptsResult && !acceptsResult(result)) throw new Error("原付款回执待核对，请保留请求编号。")
     storeIntent(scope, null)
     notifyChange()
     return result
@@ -587,6 +588,8 @@ export async function submitIntent(scope: string, intent: Intent) {
       error.errorCode === "FUND_ALREADY_PROCESSED" &&
       error.fundResult?.code === 0
     ) {
+      if (acceptsResult && !acceptsResult(error.fundResult.data))
+        throw new Error("原付款回执待核对，请保留请求编号。")
       storeIntent(scope, null)
       notifyChange()
       return error.fundResult.data

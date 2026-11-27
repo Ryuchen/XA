@@ -41,6 +41,7 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from common.logging_utils import log_money_event, new_trace_id
 from users.models import EscortProfile
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet, peek_fund_write
 
 from .models import Order, OrderStatusLog, Reservation, ReservationStatusLog
@@ -595,13 +596,37 @@ def reservation_service_terms(item):
             'allows_discount_coupons': item.allows_discount_coupons}
 
 
+class ReservationQuoteChanged(ReservationError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def supports_precise_reservation(reservation, data, *, gift=0, compensation=0, points=False):
+    """Select the default principal-only ledger for a regular hourly reservation."""
+    from engagement.service_funding_route import use_order_funding_allocation
+    from .purchase_benefits import is_experience
+    from .reservation_pricing import hourly_minutes
+
+    amount = data['amount']
+    return bool(reservation.required_provider_count == 1 and hourly_minutes(reservation) and not is_experience(data['service'])
+        and amount > 0 and amount == data['original_amount']
+        and not any((data['boss_discount'], data['promo_discount'], data['coupon_discount'],
+                    data.get('user_coupon'), data.get('promotion'), data.get('inviter_account'),
+                    data.get('inviter'), gift, compensation, points))
+        and data['commission_spec'].get('commission_type', 'PERCENT') == 'PERCENT'
+        and not use_order_funding_allocation(amount=amount,
+            funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)))
+
+
 def convert_reservation_to_order(
     request,
     reservation_id: int,
     *,
-    record_paid: Callable[[Order, Reservation, str], Response],
+    record_paid: Callable[[Order, Reservation, str, Transaction], Response],
     client_request_id: Optional[str] = None,
     expected_amount: Optional[int] = None,
+    submitted_units: Optional[int] = None,
     expected_service: Optional[dict] = None,
     gift_balance_amount: int = 0,
     compensation_balance_amount: int = 0,
@@ -642,6 +667,7 @@ def convert_reservation_to_order(
         'points_checkout_test_token': points_checkout_test_token,
         'user_coupon_id': user_coupon_id,
         'support_contact_id': request.data.get('support_contact_id'),
+        **({'coin_units_per_coin': submitted_units} if submitted_units is not None else {}),
     })
     if clock_decision_key:
         from .reservation_clock import get_receipt, assert_replay, validate_decision_key, ClockConflict
@@ -864,9 +890,7 @@ def convert_reservation_to_order(
             return 400, '三角洲本人抽成暂不支持零实付订单', None
         terms = reservation_service_terms(data['service'])
         if expected_service is not None and any(terms[key] != value for key, value in expected_service.items()):
-            return 409, '商品信息已变化，请刷新报价后重新确认', None
-        if expected_amount is not None and expected_amount != amount:
-            return 409, '价格或优惠已变化，请刷新报价后重新确认', None
+            raise ReservationQuoteChanged('SERVICE_CHANGED', '商品信息已变化，请刷新报价后重新确认')
         provider = data['provider']
         split = compute_split(amount, inviter_commission_rate=data['inviter_commission_rate'], **data['commission_spec'])
         selected_shares = None
@@ -884,12 +908,24 @@ def convert_reservation_to_order(
         wallet = get_wallet(
             account=buyer_account, user=buyer_user, for_update=True,
         )
+        units = wallet.coin_units_per_coin
+        precise = units != LEGACY_COIN_UNITS
+        if ((submitted_units if submitted_units is not None else LEGACY_COIN_UNITS) != units
+                or precise and expected_amount is None):
+            raise ReservationQuoteChanged('WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新预约报价后重新确认')
+        if precise and not supports_precise_reservation(reservation, data, gift=gift_balance_amount,
+                compensation=compensation_balance_amount, points=points_quote):
+            return 409, '该预约计价或资金来源的百分位结算待核对', None
+        debit_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+        if expected_amount is not None and expected_amount != debit_amount:
+            raise ReservationQuoteChanged('PRICE_CHANGED', '价格或优惠已变化，请刷新报价后重新确认')
         if not wallet.is_active:
             return 403, '钱包不可用', None
-        if wallet.balance < amount:
+        if wallet.balance < debit_amount:
             return 400, f'{current_currency_name()}不足，请联系企业微信客服充值', None
         from engagement.funding_wallet import funding_quote
-        funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount)
+        funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount,
+                                default_wallet_units=precise)
         if not funding['balance_sufficient']:
             return 400, '所选资金来源余额不足，请重新核对', None
 
@@ -1069,19 +1105,21 @@ def convert_reservation_to_order(
                                           points_checkout=bool(points_quote))
         else:
             from engagement.services import allocate_order_points
-            allocate_order_points(order, wallet, balance_before)
-        wallet.balance -= amount
+            allocate_order_points(order, wallet, balance_before, units=units, principal_only=precise)
+        wallet.balance -= debit_amount
         wallet.save(update_fields=['balance'])
         from wallet.notifier import notify_wallet_update
         transaction.on_commit(lambda: notify_wallet_update(wallet))
         payment = Transaction.objects.create(
             wallet=wallet,
             order=order,
-            amount=-amount,
+            amount=-debit_amount,
+            coin_units_per_coin=units,
             tx_type=Transaction.TxType.PAY,
             balance_before=balance_before,
             balance_after=wallet.balance,
             remark=f'预约转单支付：{order.order_no}',
+            **({'operator': request.legacy_user, 'operator_account': request.account} if precise else {}),
         )
         if funding_allocated:
             snapshot_service_funding_terms(order, paid_at=payment.created_at)
@@ -1098,7 +1136,8 @@ def convert_reservation_to_order(
             order_no=order.order_no,
             order_id=order.pk,
             tx_type=Transaction.TxType.PAY,
-            amount=-amount,
+            amount=-debit_amount,
+            coin_units_per_coin=units,
             balance_before=balance_before,
             balance_after=wallet.balance,
             trace_id=trace_id,
@@ -1151,6 +1190,10 @@ def convert_reservation_to_order(
                 'provider', 'provider_account', 'provider_name_snapshot',
             ],
         )
+        if precise:
+            from .precise_settlement import capture_selected_service
+            if not capture_selected_service(order, payment):
+                raise serializers.ValidationError('预约的原百分位分账待核对')
 
         def bind_order(r: Reservation) -> None:
             r.order = order
@@ -1168,7 +1211,7 @@ def convert_reservation_to_order(
             now=clock_now,
         )
         message = '预约转单成功'
-        response = record_paid(order, converted, message)
+        response = record_paid(order, converted, message, payment)
 
     return 0, message, (order, response)
 

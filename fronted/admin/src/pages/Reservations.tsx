@@ -1,6 +1,6 @@
 import { DataRegion, DataValue } from "@/components/page-data-state"
 import { RecordHeading as PageHeader, RecordNotice } from "./OrderRecordVisual"
-import { coinText, coinUnit } from "@xa/shared"
+import { HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
@@ -37,7 +37,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { request, reviewedFundRequest } from "@/api/request"
+import { request, requestId, reviewedFundRequest } from "@/api/request"
+import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
 import { amountToXaCoin } from "@/lib/format"
 
@@ -98,6 +99,13 @@ export default function ReservationsPage() {
   const [error, setError] = useState("")
   useLiveReload(() => Promise.all([list.reload(), ...(id ? [current.reload()] : [])]))
   const row = current.data
+  const conversionPath = `/orders/reservations/${id}/convert/`
+  const pending = id && pendingReviews().find(item => item.key === storeReviewKey(conversionPath))
+  const original = pending ? pending.originalPayload : undefined
+  const pendingConversion = original?.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+    original.client_request_id === (pending || undefined)?.requestId && Number.isSafeInteger(original.expected_amount)
+    ? original : null
+  const recoveringConversion = action === "convert" && pendingConversion !== null
   async function conversion() {
     if (quoteLoading) return
     setQuoteLoading(true)
@@ -447,6 +455,9 @@ export default function ReservationsPage() {
                           </Button>
                         )
                       })}
+                      {pendingConversion && auth.hasPerm("order:dispatch") && (
+                        <Button size="sm" variant="outline" onClick={() => setAction("convert")}>核对原预约成单</Button>
+                      )}
                       <Button
                         size="sm"
                         variant="ghost"
@@ -476,36 +487,58 @@ export default function ReservationsPage() {
               description={`${row.reservation_no} · ${row.customer?.name} · ${row.provider?.name} · ${beijing(row.start_time)}（北京时间）`}
               onClose={() => setAction(null)}
               disabled={
-                unknown ||
+                !recoveringConversion && (unknown ||
                 (action === "convert" &&
                   (!quote?.balance_sufficient || !reviewed || quoteLoading || fundingDirty ||
-                    ((quote?.funding_selection_enabled || quote?.discount_selection_enabled) && bossConfirmation.trim().length < 2)))
+                    ((quote?.funding_selection_enabled || quote?.discount_selection_enabled) && bossConfirmation.trim().length < 2))))
               }
-              submitText={action === "convert" ? "确认扣款并转单" : "确认处理"}
+              submitText={action === "convert" ? (pendingConversion ? "核对并恢复原付款" : "确认扣款并转单") : "确认处理"}
               submitVariant={
                 action === "reject" || action === "cancel"
                   ? "destructive"
                   : "default"
               }
               onSubmit={async () => {
+                if (action === "convert" && pendingConversion) {
+                  await reviewedFundRequest(conversionPath, pendingConversion, "resume")
+                  setUnknown(false)
+                  toast.success("已核对原预约付款")
+                  void current.reload()
+                  void list.reload()
+                  return
+                }
                 const latest = (await api(`${id}/`)).data
                 if (!latest.allowed_actions.includes(action))
                   throw new Error("预约状态已变化，请重新读取。")
+                const precise = action === "convert" && quote?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+                if (precise && quote) {
+                  const currentQuote = (await api(`${id}/quote/`, "GET", undefined,
+                    quote.discount_selection_enabled ? { discount_selection_token: quote.discount_selection_token } : {})).data
+                  if (currentQuote.amount !== quote.amount || currentQuote.coin_units_per_coin !== quote.coin_units_per_coin ||
+                      !currentQuote.balance_sufficient || JSON.stringify(currentQuote.service) !== JSON.stringify(quote.service)) {
+                    setQuote(currentQuote)
+                    setReviewed(false)
+                    throw new Error("预约报价已变化，请核对后重新确认。")
+                  }
+                }
                 try {
-                  if (action === "convert")
+                  if (action === "convert") {
                     await reviewedFundRequest(
-                      `/orders/reservations/${id}/convert/`,
+                      conversionPath,
                       {
                         expected_amount: quote!.amount,
                         expected_service: quote!.service,
+                        ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT,
+                          client_request_id: requestId("reservation") } : {}),
                         ...(quote!.discount_selection_enabled ? {discount_selection_token: quote!.discount_selection_token} : {}),
                         ...(quote!.funding_selection_enabled ? {gift_balance_amount: giftBalance * 10,
                           compensation_balance_amount: compensationBalance * 10} : {}),
                         ...((quote!.funding_selection_enabled || quote!.discount_selection_enabled)
                           ? {boss_confirmation: bossConfirmation.trim()} : {}),
-                      }
+                      },
+                      precise ? "capture" : undefined
                     )
-                  else
+                  } else
                     await api(`${id}/${action}/`, "POST", {
                       reason: reason.trim(),
                     })
@@ -520,7 +553,9 @@ export default function ReservationsPage() {
                 }
               }}
             >
-              {action === "convert" && quote ? (
+              {action === "convert" && pendingConversion ? (
+                <p role="status" className="text-sm text-muted-foreground">按原预约、金额和请求号核对付款流水。</p>
+              ) : action === "convert" && quote ? (
                 <div className="space-y-3 rounded-lg border bg-muted/40 p-4">
                   <p>
                     服务：{quote.service?.name} · 数量 {row.game_rounds}
@@ -528,13 +563,13 @@ export default function ReservationsPage() {
                   <p className="font-semibold">
                     {quote.amount === 0
                       ? coinText("本单应付 0 浪花，无需扣款")
-                      : `将扣老板余额 ${amountToXaCoin(quote.amount)} ${coinUnit()}`}
+                      : `将扣老板余额 ${amountToXaCoin(quote.amount, quote.coin_units_per_coin)} ${coinUnit()}`}
                   </p>
                   {quote.discount_selection_enabled && <label className="grid gap-2 text-sm">优惠组合
                     <select autoComplete="off" name="优惠组合" aria-label="优惠组合" className="min-h-10 rounded-md border bg-background px-3"
                       value={discountToken} disabled={quoteLoading} onChange={event => {setDiscountToken(event.target.value); setFundingDirty(true); setReviewed(false)}}>
                       {(quote.discount_options || []).map((item: Row, index: number) => <option key={item.key} value={item.selection_token}>
-                        {item.label} · 实付 {amountToXaCoin(item.amount)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
+                        {item.label} · 实付 {amountToXaCoin(item.amount, quote.coin_units_per_coin)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
                       </option>)}
                     </select>
                   </label>}

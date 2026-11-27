@@ -65,6 +65,113 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         self.assertEqual((order.original_amount, order.amount), (10100, 10100))
         self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 89900)
 
+    def test_precise_hourly_quote_and_payment_replay_keep_original_service_terms(self):
+        from engagement.default_funding_refunds import verified_sources
+        from engagement.models import DefaultPaymentPointsSnapshot
+
+        _, path = self.create_and_confirm(60)
+        old_quote = self.boss_client.get(path + 'quote/').data['data']
+        self.assertEqual(old_quote['amount'], 10100)
+        wallet = Wallet.objects.get(account=self.boss_account)
+        wallet.coin_units_per_coin, wallet.balance = 100, 1000000
+        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        response = self.boss_client.get(path + 'quote/')
+        self.assertEqual(response.data['code'], 0, response.data)
+        quote = response.data['data']
+        self.assertEqual((quote['coin_units_per_coin'], quote['amount'], quote['wallet_balance']),
+                         (100, 101000, 1000000))
+        self.assertEqual(quote['service'], old_quote['service'])
+        old = {'expected_amount': old_quote['amount'], 'expected_service': old_quote['service'],
+               'discount_selection_token': old_quote['discount_selection_token'], 'client_request_id': 'hourly-precise'}
+        rejected = self.boss_client.post(path + 'convert/', old, format='json')
+        self.assertEqual((rejected.status_code, rejected.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        self.assertFalse(Order.objects.exists())
+        payload = {**old, 'expected_amount': quote['amount'], 'coin_units_per_coin': quote['coin_units_per_coin'],
+                   'discount_selection_token': quote['discount_selection_token']}
+        obsolete_service = {**payload, 'expected_service': {**quote['service'], 'unit_price': 10000}}
+        obsolete_amount = {**payload, 'expected_amount': 100000}
+        for body, code in ((obsolete_service, 'SERVICE_CHANGED'), (obsolete_amount, 'PRICE_CHANGED')):
+            rejected = self.boss_client.post(path + 'convert/', body, format='json')
+            self.assertEqual((rejected.status_code, rejected.data.get('errorCode')), (409, code), rejected.data)
+            self.assertFalse(Order.objects.exists())
+        paid = self.boss_client.post(path + 'convert/', payload, format='json')
+        self.assertEqual(paid.data['code'], 0, paid.data)
+        data = paid.data['data']
+        order = Order.objects.get(pk=data['order']['id'])
+        debit = order.transactions.get(tx_type='PAY')
+        self.assertEqual((order.amount, debit.amount, debit.coin_units_per_coin, debit.balance_before, debit.balance_after),
+                         (10100, -101000, 100, 1000000, 899000))
+        self.assertEqual(data['payment'], {'transaction_id': debit.pk, 'amount': 101000, 'coin_units_per_coin': 100})
+        self.assertEqual(order.precise_settlement.payment_id, debit.pk)
+        snapshot = DefaultPaymentPointsSnapshot.objects.get(order=order)
+        self.assertEqual(snapshot.coin_units_per_coin, 100)
+        self.assertEqual(sum(row.amount for row in verified_sources(order, snapshot, lock=False)), 101000)
+        recovered = self.boss_client.post(path + 'convert/', payload, format='json')
+        self.assertEqual(recovered.data['fundResult']['data'], data)
+        self.assertEqual(order.transactions.filter(tx_type='PAY').count(), 1)
+
+    def test_hourly_experience_rejects_precise_quote_without_creating_order(self):
+        self.service.service_type = 'EXPERIENCE'
+        self.service.experience_kind = 'NEW_FIRST'
+        self.service.platform = 'PC'
+        self.service.save(update_fields=['service_type', 'experience_kind', 'platform'])
+        _, path = self.create_and_confirm(60)
+        old_quote = self.boss_client.get(path + 'quote/')
+        self.assertEqual(old_quote.data['code'], 0, old_quote.data)
+        Wallet.objects.filter(account=self.boss_account).update(coin_units_per_coin=100, balance=1000000)
+        quote = self.boss_client.get(path + 'quote/')
+        self.assertEqual(quote.status_code, 409, quote.data)
+        self.assertFalse(Order.objects.exists())
+
+    def test_staff_precise_hourly_payment_and_unstarted_full_refund_release_original_slot(self):
+        from engagement.default_funding_refunds import verified_sources
+        from engagement.models import DefaultPaymentPointsSnapshot
+
+        reservation, path = self.create_and_confirm(60)
+        wallet = Wallet.objects.get(account=self.boss_account)
+        wallet.coin_units_per_coin, wallet.balance = 100, 1000000
+        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        role = self.staff.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'order:refund']
+        role.save(update_fields=['permissions'])
+        staff = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.staff_account)[0])
+        response = staff.get(path + 'quote/')
+        self.assertEqual(response.data['code'], 0, response.data)
+        quote = response.data['data']
+        payload = {'client_request_id': 'hourly-staff-precise', 'expected_amount': quote['amount'],
+            'expected_service': quote['service'], 'coin_units_per_coin': quote['coin_units_per_coin'],
+            'discount_selection_token': quote['discount_selection_token'], 'boss_confirmation': '老板确认整小时预约'}
+        response = staff.post(path + 'convert/', payload, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        data = response.data['data']
+        order = Order.objects.get(pk=data['order']['id'])
+        debit = order.transactions.get(tx_type='PAY')
+        self.assertEqual((debit.wallet_id, debit.operator_account_id, debit.amount, debit.coin_units_per_coin),
+                         (wallet.pk, self.staff_account.pk, -101000, 100))
+        preview = staff.get(f'/api/admin/orders/{order.pk}/refund-preview/')
+        self.assertEqual(preview.data['code'], 0, preview.data)
+        refund_url = f'/api/admin/orders/{order.pk}/refund/'
+        refund_payload = {'plan_token': preview.data['data']['plan_token'], 'reason': '隔离开工前原路退回',
+                          'client_request_id': 'hourly-staff-precise-refund'}
+        returned = staff.post(refund_url, refund_payload, format='json')
+        self.assertEqual(returned.data['code'], 0, returned.data)
+        order.refresh_from_db()
+        wallet.refresh_from_db()
+        refund = order.refund_records.get()
+        credit = refund.customer_transaction
+        self.assertEqual((order.status, order.payment_status, wallet.balance), ('CANCELLED', 'REFUNDED', 1000000))
+        self.assertEqual((refund.amount, credit.amount, credit.coin_units_per_coin), (10100, 101000, 100))
+        snapshot = DefaultPaymentPointsSnapshot.objects.get(order=order)
+        self.assertEqual(sum(row.refunded_amount for row in verified_sources(order, snapshot, lock=False)), 101000)
+        self.assertEqual(staff.post(refund_url, refund_payload, format='json').data['code'], 0)
+        self.assertEqual(staff.post(path + 'convert/', payload, format='json').data['fundResult']['data'], data)
+        self.assertEqual(order.transactions.filter(tx_type='REFUND').count(), 1)
+        closed = self.boss_client.get(path).data['data']
+        self.assertEqual((closed['status'], closed['order']), ('CONVERTED', order.pk))
+        rebooked = self.boss_client.post(LIST_URL, self.create_payload(
+            start_time=reservation['start_time'], end_time=reservation['end_time']), format='json')
+        self.assertEqual(rebooked.data['code'], 0, rebooked.data)
+
     def test_two_hours_and_changed_duration_reject_stale_token(self):
         reservation, path = self.create_and_confirm(120, rounds=1)
         self.assertEqual(reservation['estimated_amount'], 20200)

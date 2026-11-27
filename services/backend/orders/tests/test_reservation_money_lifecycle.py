@@ -107,7 +107,31 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
                       [entry['account_id'] for entry in reservation['current_providers']])
 
     def test_booking_payment_notifies_wallet_then_actual_service_settles(self):
+        self.exercise_booking_lifecycle()
+
+    def test_precise_hourly_booking_notifies_wallet_and_settles_original_provider_share(self):
+        self.exercise_booking_lifecycle(precise=True)
+
+    def exercise_booking_lifecycle(self, *, precise=False):
         self.ok(self.recharge())
+        if precise:
+            from wallet.models import SystemConfig, get_platform_wallet
+            from wallet.services import get_wallet
+            from wallet.settlement_clocks import CONFIG_KEY
+
+            self.service.price_unit, self.service.price, self.service.commission_rate = '小时', 150, 7
+            self.service.save(update_fields=['price_unit', 'price', 'commission_rate'])
+            profile = self.provider.escort_profile
+            profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+            profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+            provider = get_wallet(account=profile.account, user=self.provider)
+            platform = get_platform_wallet()
+            Wallet.objects.filter(pk__in=(provider.pk, platform.pk)).update(coin_units_per_coin=100)
+            Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+                coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000)
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+            })
         self.login(self.boss)
         start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
         reservation = self.ok(self.client.post('/api/orders/reservations/', {
@@ -122,11 +146,13 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
         channel = async_to_sync(layer.new_channel)()
         async_to_sync(layer.group_add)(f'account_{self.accounts[self.boss.pk].pk}', channel)
         result = self.ok(self.client.post(f"/api/orders/reservations/{reservation['id']}/convert/", {
-            'client_request_id': 'reservation-wallet-event', 'expected_amount': quote['amount'],
+            'client_request_id': 'reservation-wallet-precise-event' if precise else 'reservation-wallet-event',
+            'expected_amount': quote['amount'],
             'expected_service': quote['service'],
+            **({'coin_units_per_coin': quote['coin_units_per_coin']} if precise else {}),
         }, format='json'))
         order = Order.objects.get(pk=result['order']['id'])
-        self.assertEqual(Wallet.objects.get(user=self.boss).balance, 11000)
+        self.assertEqual(Wallet.objects.get(user=self.boss).balance, 208500 if precise else 11000)
         expected_origin = {'id': reservation['id'], 'reservation_no': reservation['reservation_no']}
         for user, url in (
             (self.boss, f'/api/orders/orders/{order.pk}/'),
@@ -164,5 +190,8 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
         self.settle_after_window()
         order.refresh_from_db()
         self.assertIsNotNone(order.settled_at)
-        self.assertEqual(Wallet.objects.get(user=self.provider).balance, 8000)
+        self.assertEqual(Wallet.objects.get(user=self.provider).balance, 1395 if precise else 8000)
         self.assertEqual(sum(Transaction.objects.filter(order=order).values_list('amount', flat=True)), 0)
+        if precise:
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('amount', 'coin_units_per_coin')),
+                             [(-1500, 100), (1395, 100), (105, 100)])

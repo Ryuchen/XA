@@ -73,6 +73,7 @@ export function reviewedFundRequest<T = any>(
   const depositProfileId = recovery && Number(path.match(/^\/admin\/escorts\/(\d+)\/deposit-refund\/$/)?.[1])
   const disposeProfileId = Number(path.match(/^\/admin\/escorts\/(\d+)\/dispose\/$/)?.[1])
   const platformTopup = path === "/admin/wallets/platform-topup/"
+  const reservationId = recovery && Number(path.match(/^\/(?:admin\/)?orders\/reservations\/(\d+)\/convert\/$/)?.[1])
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
@@ -104,6 +105,15 @@ export function reviewedFundRequest<T = any>(
           receipt.reference === payload.reference && Number.isSafeInteger(receipt.wallet_id) && Number(receipt.wallet_id) > 0 &&
           Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
       }
+      if (reservationId) {
+        const record = receipt?.reservation as Record<string, unknown> | null
+        const order = receipt?.order as Record<string, unknown> | null
+        const payment = receipt?.payment as Record<string, unknown> | null
+        return !!record && record.id === reservationId && !!order && Number.isSafeInteger(order.id) &&
+          Number(order.id) > 0 && !!payment && payment.amount === payload.expected_amount &&
+          payment.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(payment.transaction_id) &&
+          Number(payment.transaction_id) > 0
+      }
       return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
     },
@@ -112,10 +122,11 @@ export function reviewedFundRequest<T = any>(
   const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
   const reviewed = trackReview(path, descriptor, requestId, run,
     recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
-  const resolvesKnownRefusal = disposeProfileId || (recovery && (path === dispatchPath || depositProfileId || platformTopup))
+  const resolvesKnownRefusal = disposeProfileId ||
+    (recovery && (path === dispatchPath || depositProfileId || platformTopup || reservationId))
   if (!resolvesKnownRefusal || !requestId) return reviewed
   return reviewed.catch(error => {
-    const refused = path === dispatchPath ? isDispatchQuoteConflict(error) :
+    const refused = path === dispatchPath || reservationId ? isDispatchQuoteConflict(error) :
       error instanceof ApiError && (disposeProfileId
         ? error.errorCode === "WALLET_UNIT_CHANGED" || error.errorCode === "DISPOSE_REFUSED"
         : platformTopup ? error.errorCode === "WALLET_UNIT_CHANGED" : error.errorCode === "DEPOSIT_REFUND_REFUSED")
