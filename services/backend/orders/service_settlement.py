@@ -296,7 +296,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             allow_legacy_wallet_conversion=allow_conversion)
         hold_provider_income(income, profile=profile, hold_hours=0,
             deposit_percent=order.service_deposit_percent, apply_without_hold=True,
-            allow_precise_earnings_deposit=bool(share and order.required_provider_count == 1))
+            allow_precise_earnings_deposit=share is not None)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
             share.income_transaction = income

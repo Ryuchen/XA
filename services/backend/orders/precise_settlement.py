@@ -184,7 +184,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
             raise SettlementError('百分位分账的原收益时限待核对')
         reports = {report.provider_id: report for report in order.provider_reports.filter(
             status=ProviderReport.Status.APPROVED, provider_id__in=[share.provider_id for share in posted])}
-    credits = set()
+    income_cycles = {}
     for row in assignments:
         share = shares[row.pk]
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
@@ -208,16 +208,17 @@ def verify_plan(order, plan, assignments, *, clock=None):
                     kind=Transaction.TxType.INCOME, units=units)
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
-            credits.add(tx.pk)
+            income_cycles[tx.pk] = share.provider_business_cycle
         elif tx:
             raise SettlementError('未入账或零额席位不应关联收益流水')
     from wallet.precise_earnings_deposit import verify_order_deposits
     try:
-        verify_order_deposits(order, income_ids=credits)
+        verify_order_deposits(order, income_cycles=income_cycles)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
     if sum(share.provider_income for share in shares.values()) + plan.shop_income != paid:
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
+    credits = set(income_cycles)
     tx = plan.shop_transaction
     if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
         raise SettlementError('百分位分账终态待核对')
@@ -254,7 +255,7 @@ def lock_recipients(plan, shares, profiles):
                 or RefundDepositDeficit.objects.filter(account_id=account.pk, remaining__gt=0).exists()):
             raise SettlementError('陪玩钱包、押金或业务周期待核对')
         if profile.deposit_mode == 'EARNINGS':
-            if len(shares) != 1 or RefundDepositRecoveryPermit.objects.filter(
+            if RefundDepositRecoveryPermit.objects.filter(
                     profile=profile, closed_at__isnull=True).exists():
                 raise SettlementError('收益抵扣押金的原席位或补差待核对')
         elif profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:

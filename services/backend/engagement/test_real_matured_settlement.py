@@ -82,7 +82,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNotNone(admin_detail['consumption_confirmed_at'])
         self.assertTrue(Transaction.objects.filter(order=order, tx_type='INCOME', amount=8000).exists())
 
-    def _selected_two_person_order(self, *, coin_units_per_coin=100):
+    def _selected_two_person_order(self, *, coin_units_per_coin=100, deposit_modes=('CASH', 'CASH')):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from orders.tests.factories import make_provider
         from wallet.models import get_platform_wallet
@@ -90,11 +90,11 @@ class MaturedSettlementRealTest(APITestCase):
 
         second = make_provider(deposit_mode='CASH', wechat_avatar_legacy_exempt=True)
         self.accounts[second.pk] = get_or_create_account_for_legacy_user(second)
-        for provider in (self.provider, second):
+        for provider, deposit_mode in zip((self.provider, second), deposit_modes, strict=True):
             profile = provider.escort_profile
             profile.account = self.accounts[provider.pk]
-            profile.deposit_mode = 'CASH'
-            profile.deposit_paid = profile.effective_deposit_required
+            profile.deposit_mode = deposit_mode
+            profile.deposit_paid = profile.effective_deposit_required if deposit_mode == 'CASH' else 0
             profile.save(update_fields=['account', 'deposit_mode', 'deposit_paid'])
             wallet = get_wallet(account=profile.account, user=provider)
             Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=coin_units_per_coin)
@@ -229,6 +229,85 @@ class MaturedSettlementRealTest(APITestCase):
                          [('PAY', -3000, 100), ('INCOME', 1395, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 210, 100)])
         shop.refresh_from_db()
         self.assertEqual(shop.balance, 210)
+
+    def test_precise_two_person_mixed_deposits_validate_original_cycle_before_last_share(self):
+        from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY
+        from wallet.deposit_amounts import deposit_pool_balance
+        from wallet.models import PreciseEarningsDeposit
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_TARGET_KEY, defaults={
+            'value': '{"cash_target": 40000, "earnings_target": 84, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_PERCENT_KEY, defaults={'value': '60'})
+        order, second, shop = self._selected_two_person_order(deposit_modes=('EARNINGS', 'CASH'))
+        self.assertEqual(order.service_deposit_percent, 60)
+        SystemConfig.objects.filter(key=DEPOSIT_PERCENT_KEY).update(value='1')
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                         [('PAY', -3000), ('INCOME', 1395), ('DEPOSIT', -837), ('DEPOSIT_INCOME', 837)])
+        self.assertEqual(Wallet.objects.get(user=self.provider).balance, 558)
+        self.assertEqual(Wallet.objects.get(user=second).balance, 0)
+        shop.refresh_from_db()
+        self.assertEqual(deposit_pool_balance(shop), 837)
+        deposit = PreciseEarningsDeposit.objects.get(income_transaction__order=order)
+        cycle = deposit.account_business_cycle
+        self.assertEqual((deposit.income_percent, deposit.paid_before, deposit.paid_after), (60, 0, 837))
+        movements = Transaction.objects.filter(pk__in=(deposit.provider_transaction_id, deposit.store_transaction_id))
+        markers = PreciseEarningsDeposit.objects.filter(pk=deposit.pk)
+        movements.update(deposit_business_cycle=cycle + 1)
+        markers.update(account_business_cycle=cycle + 1)
+        approved = self._approve_precise_report(order, second)
+        approved.refresh_from_db()
+        self.assertEqual(approved.status, ProviderReport.Status.APPROVED)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNone(order.settled_at)
+        self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+        self.assertEqual(Wallet.objects.get(user=second).balance, 0)
+        movements.update(deposit_business_cycle=cycle)
+        markers.update(account_business_cycle=cycle)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(Wallet.objects.get(user=second).balance, 1395)
+        shop.refresh_from_db()
+        self.assertEqual((shop.balance, deposit_pool_balance(shop)), (1047, 837))
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, 210)
+
+    def test_precise_two_earnings_deposits_share_one_store_pool(self):
+        from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY
+        from wallet.deposit_amounts import deposit_pool_balance
+        from wallet.models import PreciseEarningsDeposit
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_TARGET_KEY, defaults={
+            'value': '{"cash_target": 40000, "earnings_target": 84, "version": 1}',
+        })
+        SystemConfig.objects.update_or_create(key=DEPOSIT_PERCENT_KEY, defaults={'value': '60'})
+        order, second, shop = self._selected_two_person_order(deposit_modes=('EARNINGS', 'EARNINGS'))
+        for provider in (self.provider, second):
+            self._approve_precise_report(order, provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        postings = PreciseEarningsDeposit.objects.filter(income_transaction__order=order).order_by('profile_id')
+        self.assertEqual(list(postings.values_list('profile__account_id', 'paid_after', 'income_percent')),
+                         [(self.accounts[self.provider.pk].pk, 837, 60), (self.accounts[second.pk].pk, 837, 60)])
+        self.assertEqual(list(Wallet.objects.filter(user__in=(self.provider, second)).order_by('user_id')
+                              .values_list('balance', flat=True)), [558, 558])
+        shop.refresh_from_db()
+        self.assertEqual((shop.balance, deposit_pool_balance(shop)), (1884, 1674))
+        self.assertEqual(sum(order.transactions.values_list('amount', flat=True)), 0)
 
     def test_legacy_two_person_order_settles_after_recipient_unit_switch(self):
         from console.deposit_clearance import clearance_evidence

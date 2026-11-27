@@ -40,12 +40,12 @@ def verify_earnings_deposit(posting):
     return amount
 
 
-def verify_order_deposits(order, *, income_ids):
+def verify_order_deposits(order, *, income_cycles):
     postings = (PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
                 .select_related(*_POSTING_RELATIONS))
     movements = set()
     for posting in postings:
-        if posting.income_transaction_id not in income_ids:
+        if income_cycles.get(posting.income_transaction_id) != posting.account_business_cycle:
             raise ValueError('押金抵扣没有可核对的原席位收益')
         verify_earnings_deposit(posting)
         movements.update((posting.provider_transaction_id, posting.store_transaction_id))
