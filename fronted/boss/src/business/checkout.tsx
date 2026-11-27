@@ -763,11 +763,11 @@ export function CheckoutPage() {
                           "优惠券",
                           "−" + money(quote.coupon_discount) + coinText(" 浪花"),
                         ],
-                        ["可用余额", money(quote.wallet_balance) + coinText(" 浪花")],
+                        ["可用余额", money(quote.wallet_balance, quote.wallet_coin_units_per_coin) + coinText(" 浪花")],
                         ...(quote.funding_selection_enabled ? [
-                          ["本金余额", money(quote.prepaid_balance) + " " + coinUnit()],
-                          ["赠送余额", money(quote.gift_balance) + " " + coinUnit()],
-                          ["赔付余额", money(quote.compensation_balance) + " " + coinUnit()],
+                          ["本金余额", money(quote.prepaid_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
+                          ["赠送余额", money(quote.gift_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
+                          ["赔付余额", money(quote.compensation_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
                         ] as [string, string][] : []),
                         [
                           "待接单时限",
