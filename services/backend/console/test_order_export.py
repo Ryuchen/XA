@@ -32,9 +32,9 @@ class OrderExportTest(TestCase):
             'customer_nickname': '测试老板',
             'customer_phone': '13800138000',
             'providers': [{'name': '陪玩甲'}, {'name': '陪玩乙'}, {'name': '陪玩甲'}],
-            'original_amount': 1200,
-            'amount': 1000,
-            'refund_summary': {'amount': 510, 'remaining_amount': 490, 'refund_count': 2},
+            'original_amount': 1209,
+            'amount': 1009,
+            'refund_summary': {'amount': 513, 'remaining_amount': 496, 'refund_count': 2},
             'remark': '@SUM(1,2)',
             'cancel_reason': '',
         }
@@ -51,7 +51,9 @@ class OrderExportTest(TestCase):
 
     def test_store_coin_values_use_integer_units_and_keep_unknown_blank(self):
         self.assertEqual(store_coin_text(1250), '125')
-        self.assertEqual(store_coin_text(51), '5.1')
+        self.assertEqual(store_coin_text(51), '5')
+        self.assertEqual(store_coin_text(9), '0')
+        self.assertEqual(store_coin_text(-51), '-6')
         self.assertEqual(store_coin_text(0), '0')
         self.assertEqual(store_coin_text(None), '')
         for value in ('not-a-number', '1.5', 'NaN', 'Infinity', True, {}, []):

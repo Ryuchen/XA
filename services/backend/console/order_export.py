@@ -110,7 +110,7 @@ def store_coin_text(value):
         return ''
     if not amount.is_finite() or amount != amount.to_integral_value():
         return ''
-    return format(amount / Decimal('10'), 'f')
+    return str(int(amount) // 10)
 
 
 def _csv_text(value):

@@ -67,14 +67,14 @@ class StaffOrderExportViewTest(APITestCase):
         cls.service = make_service(name='导出回归服务', price=10000)
         cls.completed = make_completed_order(
             cls.customer_user, cls.provider_user, service=cls.service,
-            amount=1000, original_amount=1200, provider_income=800,
+            amount=1005, original_amount=1209, provider_income=800,
             payment_status=Order.PaymentStatus.PAID,
             customer_account=cls.customer, provider_account=cls.provider,
             remark='=HYPERLINK("https://example.invalid")',
         )
         OrderProvider.objects.create(
             order=cls.completed, provider=cls.provider_user, provider_account=cls.provider,
-            provider_name_snapshot='导出回归陪玩', settlement_base=1000, provider_income=800,
+            provider_name_snapshot='导出回归陪玩', settlement_base=1005, provider_income=800,
         )
         cls.in_service = make_order(
             cls.customer_user, provider=cls.provider_user, service=cls.service,
@@ -108,6 +108,8 @@ class StaffOrderExportViewTest(APITestCase):
         })
         self.assertEqual(listed.status_code, 200, listed.data)
         self.assertEqual([row['order_no'] for row in listed.data['data']['list']], [self.completed.order_no])
+        listed_order = listed.data['data']['list'][0]
+        self.assertEqual((listed_order['original_amount'], listed_order['amount']), (1209, 1005))
         audit = StoreOrderExportAudit.objects.get(status_code=200)
         self.assertEqual(audit.request_body['row_count'], 1)
         self.assertEqual(audit.request_body['filters']['customer_phone'], '***')
