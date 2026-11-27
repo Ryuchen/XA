@@ -98,7 +98,7 @@ def _prepare_errors(case, events):
     if (detail.get('account_id') != case.account_id
             or detail.get('business_cycle') != case.business_cycle
             or detail.get('principal_units') != case.principal_units
-            or detail.get('refund_fen') != case.principal_units
+            or detail.get('refund_fen') != case.principal_refund_fen
             or detail.get('freeze_transaction_id') != case.freeze_transaction_id):
         return ['PREPARE_EVENT_INVALID']
     if 'source_parts' in detail:
@@ -170,7 +170,8 @@ def _paid_errors(case, events):
             or payment.balance_after != payment.balance_before
             or payment.reversal_of_id is not None or payment.reversals.exists()):
         errors.append('PAYMENT_TRANSACTION_INVALID')
-    if (case.paid_fen != case.principal_units or not case.paid_at or timezone.is_naive(case.paid_at)
+    if (case.paid_fen != case.principal_refund_fen
+            or not case.paid_at or timezone.is_naive(case.paid_at)
             or not case.offline_occurred_at or timezone.is_naive(case.offline_occurred_at) or not case.paid_by):
         errors.append('PAYMENT_AMOUNT_INVALID')
     if (not SHA256.fullmatch(case.proof_sha256 or '') or not case.proof_ref
@@ -205,7 +206,7 @@ def _paid_errors(case, events):
     if (not isinstance(response, dict) or response.get('case_id') != str(case.pk)
             or response.get('business_cycle') != case.business_cycle
             or response.get('status') != 'PAID' or response.get('paid_fen') != case.paid_fen
-            or response.get('refund_fen') != case.principal_units
+            or response.get('refund_fen') != case.principal_refund_fen
             or response.get('principal_units') != case.principal_units
             or response.get('channel_status') != 'NOT_REQUESTED'):
         errors.append('PAYMENT_EVENT_INVALID')

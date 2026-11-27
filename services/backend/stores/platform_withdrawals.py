@@ -348,7 +348,8 @@ class PlatformWithdrawalActionView(APIView):
                 paid_amount_fen = request.data.get('paid_amount_fen')
                 if type(paid_amount_fen) is not int or not 0 < paid_amount_fen <= 2147483647:
                     return fail('请填写实际打款人民币金额，单位为分', 400, 'PAYOUT_AMOUNT_REQUIRED')
-                if paid_amount_fen != row.actual_amount:
+                expected_payout_fen = row.payout_fen
+                if paid_amount_fen != expected_payout_fen:
                     if previous == WithdrawRequest.Status.PAYMENT_UNKNOWN:
                         return fail('实际打款金额与申请快照不一致，请继续核对；冻结保持不变', 409, 'PAYOUT_AMOUNT_MISMATCH')
                     # This records the operator's report, not proof of payment.
@@ -356,7 +357,7 @@ class PlatformWithdrawalActionView(APIView):
                     row.status = WithdrawRequest.Status.PAYMENT_UNKNOWN
                     row.save(update_fields=['status', 'updated_at'])
                     mismatch_detail = {'source_action': 'paid', 'reason': '实际打款金额与申请快照不一致',
-                        'reported_paid_amount_fen': paid_amount_fen, 'expected_amount_fen': row.actual_amount,
+                        'reported_paid_amount_fen': paid_amount_fen, 'expected_amount_fen': expected_payout_fen,
                         'reported_payout_reference': reference, 'reported_paid_at': paid_at.isoformat()}
                     try:
                         with transaction.atomic():

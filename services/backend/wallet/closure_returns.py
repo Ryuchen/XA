@@ -30,6 +30,7 @@ from .models import (
     ClosureReturnCase, ClosureReturnEvent, ClosureReturnLot, ClosureReturnOutbox,
     Transaction, Wallet,
 )
+from .money import legacy_coin_units_to_fen
 
 MAX_UNITS = 2147483647
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
@@ -150,7 +151,7 @@ def _live_row(account, wallet, lots, points, case=None):
         'wallet_units': wallet.balance if wallet else None, 'principal_units': principal,
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'],
         'points_hundredths': points, 'frozen_units': wallet.frozen_amount if wallet else None,
-        'refund_fen': principal if ready and principal and principal > 0 else None,
+        'refund_fen': legacy_coin_units_to_fen(principal) if ready else None,
         'paid_fen': 0,
         'version': case.version if case else 0, 'blocking_reasons': reasons,
         'updated_at': _updated_at(account, wallet, case).isoformat(),
@@ -166,7 +167,7 @@ def _case_row(case, account, wallet, points):
         'wallet_units': wallet.balance if wallet else None, 'principal_units': case.principal_units,
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'], 'points_hundredths': points,
         'frozen_units': wallet.frozen_amount if wallet else None,
-        'refund_fen': case.principal_units if case.status in ('FROZEN', 'PAID') else None,
+        'refund_fen': case.principal_refund_fen if case.status in ('FROZEN', 'PAID') else None,
         'paid_fen': case.paid_fen if case.status == 'PAID' else 0,
         'version': case.version, 'blocking_reasons': blocking,
         'updated_at': case.updated_at.isoformat(),
@@ -215,7 +216,7 @@ def _frozen_row(case, account, wallet, lots, points):
         'principal_units': case.principal_units + principal if principal is not None else None,
         'gift_units': values['GIFT'], 'compensation_units': values['COMPENSATION'],
         'points_hundredths': points, 'frozen_units': wallet.frozen_amount if wallet else None,
-        'refund_fen': case.principal_units if status == 'FROZEN' else None,
+        'refund_fen': case.principal_refund_fen if status == 'FROZEN' else None,
         'paid_fen': 0, 'version': case.version, 'blocking_reasons': reasons,
         'updated_at': _updated_at(account, wallet, case).isoformat(),
     }, bool(not issues and current_complete and points is not None)
@@ -481,7 +482,7 @@ def prepare_return(actor, store, data):
             }
             event = _event(case, 'PREPARED', request_id, fingerprint, actor, 'READY_TO_PREPARE', 'FROZEN', {
                 'account_id': account.pk, 'business_cycle': cycle, 'principal_units': expected_principal,
-                'refund_fen': expected_principal, 'wallet_before': balance_before,
+                'refund_fen': case.principal_refund_fen, 'wallet_before': balance_before,
                 'wallet_after': wallet.balance, 'frozen_before': frozen_before,
                 'frozen_after': wallet.frozen_amount, 'lot_ids': [lot.source_lot_id for lot in snapshots],
                 'freeze_transaction_id': freeze.pk,
@@ -571,7 +572,7 @@ def record_payment(actor, store, case_id, data):
             case, account, wallet = _locked_case(case_id)
             if case.status != ClosureReturnCase.Status.FROZEN:
                 raise ClosureReturnError('仅冻结中的返还单可登记实付', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
-            if amount != case.principal_units:
+            if amount != case.principal_refund_fen:
                 raise ClosureReturnError('只允许登记与原冻结本金相等的全额实付', 409, 'CLOSURE_RETURN_AMOUNT_CONFLICT')
             _snapshots, _lots = _validate_frozen_sources(case, account, wallet)
             frozen_before = wallet.frozen_amount

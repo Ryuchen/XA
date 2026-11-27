@@ -74,7 +74,7 @@ def _verify_message_fact(row, event, platform_event=None):
             reason = detail.get('reason')
             mismatch = (detail.get('source_action') == 'paid'
                 and type(detail.get('reported_paid_amount_fen')) is int
-                and detail.get('expected_amount_fen') == row.actual_amount
+                and detail.get('expected_amount_fen') == row.payout_fen
                 and isinstance(detail.get('reported_payout_reference'), str)
                 and bool(detail['reported_payout_reference']))
             try:
@@ -97,9 +97,8 @@ def _verify_message_fact(row, event, platform_event=None):
                 and isinstance(detail.get('payout_reference'), str)
                 and bool(detail['payout_reference'].strip())
                 and row.payout_reference == detail['payout_reference'].strip()
-                and row.actual_amount > 0 and type(detail.get('paid_amount_fen')) is int
-                and detail.get('paid_amount_fen') > 0
-                and detail.get('paid_amount_fen') == row.actual_amount)
+                and type(detail.get('paid_amount_fen')) is int and detail['paid_amount_fen'] > 0
+                and detail['paid_amount_fen'] == row.payout_fen)
             return bool(receipt_valid and row.status == row.Status.PAID
                 and debit.status == Transaction.Status.SUCCESS
                 and not WithdrawalRelease.objects.filter(withdrawal=row).exists())

@@ -31,6 +31,7 @@ from .models import (
     get_platform_wallet,
     get_withdraw_tax_rate,
 )
+from .money import legacy_coin_units_to_fen
 from .serializers import ReportSerializer, WithdrawRequestSerializer
 from .services import claim_fund_write, get_wallet, peek_fund_write
 from .receipts import fund_success, recover_fund_result, recover_withdrawal_result
@@ -341,7 +342,7 @@ class WithdrawView(APIView):
             data['amount'] = amount
             data['tax_amount'] = tax_amount
             data['actual_amount'] = amount - tax_amount
-            data['payout_eligible'] = data['actual_amount'] > 0
+            data['payout_eligible'] = legacy_coin_units_to_fen(data['actual_amount']) > 0
 
         return Response({'code': 0, 'data': data})
 
@@ -435,13 +436,14 @@ class WithdrawView(APIView):
             # 与用户看到的试算不一致时不占幂等键、不冻结余额。
             min_amount = rules['min_amount']
             if amount < min_amount:
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': f'最低提现为 {min_amount / 10:g} {current_currency_name()}，请重新确认'})
+                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': f'最低提现为 {min_amount // 10} {current_currency_name()}，请重新确认'})
             tax_rate = rules['tax_rate']
             tax_amount = compute_withdraw_tax(amount, tax_rate)
             actual_amount = amount - tax_amount
             if expected_quote is not None and expected_quote != (tax_rate, tax_amount, actual_amount):
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
-            if actual_amount <= 0:
+            payout_fen = legacy_coin_units_to_fen(actual_amount)
+            if payout_fen == 0:
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_ZERO_PAYOUT',
                                  'msg': '预计实际打款为零，请调整金额或核对费率'})
 
@@ -483,8 +485,8 @@ class WithdrawView(APIView):
                 balance_after=wallet.balance,
                 status=Transaction.Status.PENDING,
                 remark=(
-                    f'提现申请（税前 {amount / 10:g}，代扣税 {tax_amount / 10:g}，'
-                    f'预计到账 {actual_amount / 10:g} {current_currency_name()}）'
+                    f'提现申请（税前 {amount // 10}，代扣税 {tax_amount // 10}，'
+                    f'预计到账 {actual_amount // 10} {current_currency_name()}）'
                     if tax_amount else '提现申请'
                 ),
             )
@@ -518,8 +520,8 @@ class WithdrawView(APIView):
             submit_msg = '提现申请已提交，等待审核'
             if tax_amount:
                 submit_msg += (
-                    f'；代扣税 {tax_rate}% 计 {tax_amount / 10:g} {current_currency_name()}，'
-                    f'预计打款人民币 ¥{actual_amount / 100:g}'
+                    f'，代扣税 {tax_rate}% 计 {tax_amount // 10} {current_currency_name()}，'
+                    f'预计打款人民币 ¥{payout_fen // 100}.{payout_fen % 100:02d}'
                 )
             result = fund_success(request, 'withdraw', msg=submit_msg, data={
                 'balance': wallet.balance, 'frozen_amount': wallet.frozen_amount,
@@ -1156,7 +1158,7 @@ class DepositView(APIView):
             if remaining <= 0:
                 return Response({'code': 400, 'msg': '押金已缴清，无需再缴'})
             if amount > remaining:
-                return Response({'code': 400, 'msg': f'缴纳金额超过应缴差额 {remaining / 10:g} {current_currency_name()}'})
+                return Response({'code': 400, 'msg': f'缴纳金额超过应缴差额 {remaining // 10} {current_currency_name()}'})
 
             from .deposit_cycle import deposit_cycle
             try:

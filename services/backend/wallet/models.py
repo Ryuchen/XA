@@ -6,6 +6,8 @@ from django.db import IntegrityError, models
 from stores.db import transaction
 from stores.context import current_currency_name
 
+from .money import legacy_coin_units_to_fen
+
 # 抽成率配置在 SystemConfig 中的键名
 COMMISSION_RATE_KEY = 'platform_commission_rate'
 # 最低提现金额配置在 SystemConfig 中的键名
@@ -48,10 +50,10 @@ class Wallet(models.Model):
         blank=True,
         related_name='wallet',
     )
-    balance = models.IntegerField(default=0)  # 余额，内部账务单位；10 单位 = 1 浪花
-    frozen_amount = models.PositiveIntegerField(default=0)
-    total_recharge = models.IntegerField(default=0)  # 累计充值浪花（内部账务单位）
-    total_gift = models.IntegerField(default=0)  # 累计赠送浪花（内部账务单位）
+    balance = models.BigIntegerField(default=0)  # 余额，内部账务单位；10 单位 = 1 浪花
+    frozen_amount = models.PositiveBigIntegerField(default=0)
+    total_recharge = models.BigIntegerField(default=0)  # 累计充值浪花（内部账务单位）
+    total_gift = models.BigIntegerField(default=0)  # 累计赠送浪花（内部账务单位）
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -149,10 +151,10 @@ class Transaction(models.Model):
         related_name='operated_transactions',
     )
     tx_no = models.CharField(max_length=32, unique=True, blank=True, default='', db_index=True)
-    amount = models.IntegerField()  # 正数代表增加，负数代表扣减
+    amount = models.BigIntegerField()  # 正数代表增加，负数代表扣减
     tx_type = models.CharField(max_length=20, choices=TxType.choices, db_index=True)
-    balance_before = models.IntegerField(default=0)
-    balance_after = models.IntegerField(default=0)
+    balance_before = models.BigIntegerField(default=0)
+    balance_after = models.BigIntegerField(default=0)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.SUCCESS, db_index=True)
     remark = models.CharField(max_length=255, blank=True, default='')
     external_tx_id = models.CharField(max_length=64, blank=True, default='')
@@ -383,6 +385,11 @@ class ClosureReturnCase(models.Model):
                            offline_occurred_at__isnull=True)
             ), name='closure_return_state_facts'),
         ]
+
+
+    @property
+    def principal_refund_fen(self):
+        return legacy_coin_units_to_fen(self.principal_units)
 
 
 class ClosureReturnImmutableQuerySet(models.QuerySet):
@@ -983,6 +990,10 @@ class WithdrawRequest(models.Model):
     def __str__(self):
         owner = self.account if self.account_id else self.user
         return f"提现#{self.pk} {owner.username if owner else ''} {self.amount / 10:g}{current_currency_name()} [{self.status}]"
+
+    @property
+    def payout_fen(self):
+        return legacy_coin_units_to_fen(self.actual_amount)
 
 
 class WithdrawalRelease(models.Model):
