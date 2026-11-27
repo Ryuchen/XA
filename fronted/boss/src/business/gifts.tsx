@@ -1,4 +1,4 @@
-import { coinText, coinUnit, useCurrentStore } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, useCurrentStore } from "@xa/shared"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { useState } from "react"
 import { Link } from "react-router"
@@ -87,6 +87,10 @@ export function GiftsPage() {
       ((orderId || providerId) && recipients.length === 1
         ? recipients[0]
         : null)
+  const units = context?.coin_units_per_coin ?? COIN_UNIT
+  const recognizedUnits = units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT
+  const debit = recognizedUnits ? total * (units / COIN_UNIT) : null
+  const balanceKnown = recognizedUnits && Number.isSafeInteger(context?.prepaid_balance)
   function refreshIntent() {
     setIntent(readIntent("gift"))
   }
@@ -133,7 +137,7 @@ export function GiftsPage() {
     }
     if (selected.length > 30) throw new Error("一次最多选择 30 款礼物")
     if (namingDays && !naming.trim()) throw new Error("请填写想展示的冠名")
-    if (!context.wallet_active || typeof context.prepaid_balance !== "number" || total > context.prepaid_balance)
+    if (!context.wallet_active || !balanceKnown || debit === null || debit > context.prepaid_balance)
       throw new Error("本金余额不足或暂不可用，礼物只能使用本金支付")
     const current = await api.get<any>(contextPath),
       currentRecipient = rows(current.recipients).find(
@@ -141,7 +145,11 @@ export function GiftsPage() {
       )
     if (!currentRecipient)
       throw new Error("收礼陪玩状态已变化，请刷新后重新选择")
-    if (!current.wallet_active || typeof current.prepaid_balance !== "number" || current.prepaid_balance < total)
+    if ((current.coin_units_per_coin ?? COIN_UNIT) !== units) {
+      load.reload()
+      throw new Error("钱包记账单位已变化，请刷新后重新确认")
+    }
+    if (!current.wallet_active || !Number.isSafeInteger(current.prepaid_balance) || current.prepaid_balance < debit)
       throw new Error("本金余额不足或暂不可用，请联系客服核对")
     if (
       selected.some((item) => {
@@ -162,7 +170,8 @@ export function GiftsPage() {
         quantity: item.quantity,
       })),
       provider_id: recipient.id,
-      expected_amount: total,
+      expected_amount: debit,
+      ...(units === HUNDREDTH_COIN_UNIT ? { coin_units_per_coin: units } : {}),
       naming_title: naming.trim(),
     }
     confirm({
@@ -220,7 +229,7 @@ export function GiftsPage() {
     !!recipient &&
     selected.length > 0 &&
     context?.wallet_active &&
-    typeof context.prepaid_balance === "number" && total <= context.prepaid_balance &&
+    balanceKnown && debit !== null && debit <= context.prepaid_balance &&
     !(namingDays > 0 && !naming.trim())
   return (
     <div className="boss-gifts-page">
@@ -251,7 +260,7 @@ export function GiftsPage() {
           </span>
           <h2>心意已送达</h2>
           <p className="boss-gift-receipt-amount">
-            {money(receipt.amount)}
+            {money(receipt.amount, receipt.coin_units_per_coin)}
             <small>{coinUnit()}</small>
           </p>
           {receipt.quantity != null && (
@@ -574,7 +583,7 @@ export function GiftsPage() {
                         <div>
                           <dt>可用于赠礼的本金</dt>
                           <dd>
-                            {typeof context.prepaid_balance === "number" ? `${money(context.prepaid_balance)} ${coinUnit()}` : "暂不可用"}
+                            {balanceKnown ? `${money(context.prepaid_balance, units)} ${coinUnit()}` : "暂不可用"}
                           </dd>
                         </div>
                         <div>
@@ -595,10 +604,10 @@ export function GiftsPage() {
                           </Button>
                         </div>
                       )}
-                      {typeof context.prepaid_balance !== "number" && (
+                      {!balanceKnown && (
                         <div className="boss-gift-error" role="alert"><p>本金余额暂不可用，请稍后重试或联系客服核对。</p></div>
                       )}
-                      {typeof context.prepaid_balance === "number" && total > context.prepaid_balance && (
+                      {balanceKnown && debit !== null && debit > context.prepaid_balance && (
                         <div className="boss-gift-error" role="alert">
                           <p>本金余额不足，礼物只能使用本金支付。已选礼物会保留。</p>
                           <Button asChild variant="ghost">

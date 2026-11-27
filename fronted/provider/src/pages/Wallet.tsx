@@ -139,10 +139,11 @@ type Benefits = {
     source_order_no?: string
     service_name: string
     customer_name: string
-    provider_income: number
-    received_income: number
+    provider_income: number | null
+    received_income: number | null
     settlement_status: string
-    frozen_income: number
+    frozen_income: number | null
+    coin_units_per_coin?: CoinUnitsPerCoin
     completed_at: string
   }[]
   pagination: {
@@ -591,7 +592,7 @@ export function WalletPage() {
                           {row.service_name}
                         </h2>
                         <strong className="shrink-0 text-right text-sm font-semibold whitespace-nowrap text-success tabular-nums">
-                          {money(giftBenefitPresentation(row).receivedIncome)}{" "}
+                          {money(giftBenefitPresentation(row).receivedIncome, row.coin_units_per_coin)}{" "}
                           {coinUnit()}</strong>
                       </div>
                       <p className="text-xs text-muted-foreground">
@@ -607,9 +608,9 @@ export function WalletPage() {
                       )}
                       <p className="text-xs text-muted-foreground">
                         {giftBenefitPresentation(row).settlementLabel ||
-                          `应得 ${money(row.provider_income)} ${coinUnit()}，请联系客服核对`}
+                          `应得 ${money(row.provider_income, row.coin_units_per_coin)} ${coinUnit()}，请联系客服核对`}
                       </p>
-      {row.frozen_income > 0 && <p className="text-xs text-muted-foreground">冻结 {money(row.frozen_income)} {coinUnit()}，到期后仍须等待未结售后处理。</p>}
+      {row.frozen_income != null && row.frozen_income > 0 && <p className="text-xs text-muted-foreground">冻结 {money(row.frozen_income, row.coin_units_per_coin)} {coinUnit()}，到期后仍须等待未结售后处理。</p>}
                       </div>
                     </div>
                   ))}

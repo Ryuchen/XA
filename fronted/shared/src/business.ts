@@ -781,6 +781,7 @@ export function giftBenefitPresentation(row: BusinessRecord) {
           PARTIALLY_REFUNDED: "部分退款，保留净实得",
           PARTIALLY_REFUNDED_FROZEN: "部分退款，剩余收益冻结中",
           PENDING: "待入账",
+          CHECK_REQUIRED: "收益待核对",
         } as Record<string, string>
       )[row.settlement_status] || "",
     sourceLabel:
