@@ -193,6 +193,76 @@ class ProviderRegistrationTests(APITestCase):
         self.assertEqual(progress.data['data']['recruitment_progress'], {'training': None, 'assessment': None})
         self.assertEqual(row.recruitment_results.count(), 2)
 
+    def test_recruitment_admission_requires_current_evidence_and_creates_one_account_cycle(self):
+        from console.models import AdminAuditLog
+        assessor = self.authenticate_admin(['recruitment:view', 'registration:view', 'recruitment:assess'])
+        self.client.credentials()
+        position = RecruitmentPosition.objects.create(code='coach-admission')
+        RecruitmentPositionRule.objects.create(position=position, version=1, title='游戏教练',
+            training_standard='训练规则', assessment_standard='考核规则', validity_days=10,
+            accepting=True, operator=assessor)
+        application = self.submit(position_code=position.code, expected_position_version=1,
+                                  client_request_id='admission-intake')
+        url = f'/api/admin/provider-registrations/{application.pk}/admit/'
+        body = {'revision': application.revision, 'level_id': self.level.pk, 'identity_confirmed': True,
+                'deposit_confirmed': True, 'deposit_paid': application.deposit_required,
+                'assessment_result_id': 1, 'client_request_id': 'admission-1'}
+        self.authenticate_admin()
+        self.assertEqual(self.client.post(url, body, format='json').status_code, 403)
+
+        self.authenticate_admin(['recruitment:view', 'registration:view', 'recruitment:assess'])
+        time = timezone.now()
+        evidence_url = f'/api/admin/recruitment/applications/{application.pk}/results/'
+        evidence = {'passed': True, 'revision': application.revision, 'occurred_at': time.isoformat()}
+        trained = self.client.post(evidence_url, {**evidence, 'stage': 'TRAINING',
+            'source_reference': 'training-actual-1', 'client_request_id': 'training-actual-1'}, format='json')
+        self.assertEqual(trained.status_code, 201, trained.data)
+        assessed = self.client.post(evidence_url, {**evidence, 'stage': 'ASSESSMENT',
+            'source_reference': 'exam-actual-2', 'client_request_id': 'exam-actual-2'}, format='json')
+        self.assertEqual(assessed.status_code, 201, assessed.data)
+        body['assessment_result_id'] = assessed.data['data']['id']
+
+        actor = self.authenticate_admin(['recruitment:view', 'registration:view', 'registration:audit', 'recruitment:admit'])
+        with patch('console.recruitment_admission.timezone.now', return_value=time + timedelta(days=10)):
+            expired = self.client.post(url, body, format='json')
+        self.assertEqual(expired.status_code, 409, expired.data)
+        self.assertFalse(ClubAccount.objects.filter(username=application.username).exists())
+        self.assertFalse(CashDepositTopup.objects.filter(source_registration=application).exists())
+        self.assertEqual(self.approve(application).status_code, 409)
+
+        from stores.db import transaction
+        with transaction.atomic():
+            ClubAccount.objects.create_account(username='opened_in_review', password='test-password-only',
+                account_type=ClubAccount.AccountType.PROVIDER, phone=application.phone)
+            collision = self.client.post(url, body, format='json')
+            self.assertEqual(collision.status_code, 409, collision.data)
+            self.assertFalse(ClubAccount.objects.filter(username=application.username).exists())
+            self.assertFalse(CashDepositTopup.objects.filter(source_registration=application).exists())
+            transaction.set_rollback(True)
+
+        accepted = self.client.post(url, body, format='json')
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+        account = ClubAccount.objects.get(username=application.username)
+        self.assertEqual(accepted.data['data']['account_id'], account.pk)
+        self.assertEqual(accepted.data['data']['business_cycle'], account.business_cycle)
+        self.assertEqual(accepted.data['data']['admitted_by_id'], actor.pk)
+        self.assertFalse(account.is_openid_bound)
+        deposit = CashDepositTopup.objects.get(source_registration=application)
+        self.assertEqual((deposit.account_id, deposit.account_business_cycle, deposit.amount),
+                         (account.pk, account.business_cycle, application.deposit_required))
+        self.assertEqual((deposit.platform_transaction.tx_type, deposit.platform_transaction.amount),
+                         (Transaction.TxType.DEPOSIT_INCOME, deposit.amount))
+        self.assertEqual(deposit.platform_transaction.balance_after - deposit.platform_transaction.balance_before,
+                         deposit.amount)
+        EscortLevel.objects.filter(pk=self.level.pk).update(is_active=False)
+        with patch('console.recruitment_admission.timezone.now', return_value=time + timedelta(days=10)):
+            replay = self.client.post(url, body, format='json')
+        self.assertEqual(replay.json(), accepted.json())
+        different = self.client.post(url, {**body, 'review_note': '改动原凭证'}, format='json')
+        self.assertEqual(different.status_code, 409)
+        self.assertEqual(AdminAuditLog.objects.filter(path=url, status_code=201).count(), 1)
+        self.assertEqual(CashDepositTopup.objects.filter(source_registration=application).count(), 1)
+
     def test_missing_corrupt_and_oversize_photos_and_invalid_identity_are_rejected(self):
         bad_identity = self.payload(id_number=self.identity()[:-1]+'A')
         missing = self.payload()

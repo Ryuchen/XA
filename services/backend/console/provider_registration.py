@@ -14,11 +14,15 @@ from common.compliance import (
 )
 from common.media import build_media_url
 from console.mixins import EnvelopeViewSetMixin
+from engagement.db_conflict import api_lock_conflict
 from stores.closure import closure_refusal_response
 from stores.context import current_store
-from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration
+from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration, RecruitmentAdmission
 from users.provider_registration import decrypt_identity, recruitment_summary
 from wallet.models import CashDepositTopup, Wallet, Transaction, get_platform_wallet
+
+from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
+from .recruitment_admission import admission_response, prepare_admission, record_admission
 
 
 class RegistrationAdminSerializer(EntityNumberModelSerializer):
@@ -90,12 +94,19 @@ class RegistrationRejectInput(RegistrationReviewInput):
     review_note = serializers.CharField(max_length=500, allow_blank=False)
 
 
+class RecruitmentAdmitInput(RegistrationApproveInput):
+    level_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    assessment_result_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    client_request_id = serializers.CharField(max_length=64)
+
+
 class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = RegistrationAdminSerializer
     default_perm = 'registration:view'
     required_perms = {
         'list': 'registration:view', 'retrieve': 'registration:view',
         'approve': ['registration:view', 'registration:audit'], 'reject': ['registration:view', 'registration:audit'],
+        'admit': ADMISSION_PERMISSIONS,
     }
     filterset_fields = ['status']
     search_fields = ['username', 'phone', 'real_name', 'display_name']
@@ -117,17 +128,26 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                            | Q(real_name__icontains=search) | Q(display_name__icontains=search))
         return queryset
 
-    def _review(self, request, approve):
-        serializer = RegistrationApproveInput(data=request.data) if approve else RegistrationRejectInput(data=request.data)
+    def _review(self, request, input_class, *, approve, admit=False):
+        serializer = input_class(data=request.data)
         if not serializer.is_valid():
             return Response({'code': 400, 'msg': '请检查审核信息', 'data': serializer.errors}, status=400)
         data = serializer.validated_data
         try:
             with transaction.atomic():
                 row = ProviderRegistration.objects.select_for_update().get(pk=self.get_object().pk)
+                attempt = None
+                if admit:
+                    attempt = prepare_admission(request, row, data)
+                    if isinstance(attempt, RecruitmentAdmission):
+                        return admission_response(attempt)
+                    level = EscortLevel.objects.filter(pk=data['level_id'], is_active=True).first()
+                    if level is None:
+                        return Response({'code': 409, 'msg': '录取档位已停用或不存在'}, status=409)
+                    data['level_id'] = level
                 if row.revision != data['revision']:
                     return Response({'code': 409, 'msg': '申请资料已更新，请重新打开后审核'}, status=409)
-                if approve and row.recruitment_rule_id:
+                if approve and row.recruitment_rule_id and not admit:
                     return Response({'code': 409, 'msg': '岗位申请须通过本店招聘考核和录取后开户'}, status=409)
                 if row.status == 'APPROVED' and approve:
                     return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
@@ -152,6 +172,11 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         if denied.status_code == 409:
                             denied.data['msg'] = '本店处于闭店公示或待结清阶段，暂不能审核新建陪玩账号'
                         return denied
+                    if attempt:
+                        from club_accounts.license_quota import lock_category
+                        lock_category(ClubAccount.AccountType.PROVIDER)
+                        if ClubAccount.objects.filter(account_type=ClubAccount.AccountType.PROVIDER, phone=row.phone).exists():
+                            return Response({'code': 409, 'msg': '该手机号已有本店陪玩账号，请核对开户或重入资料'}, status=409)
                     account = ClubAccount.objects.create(
                         username=row.username, password=row.password_hash, account_type='PROVIDER',
                         nickname=row.display_name, real_name=row.real_name, phone=row.phone,
@@ -209,16 +234,23 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     row.status = 'REJECTED'
                 row.review_note = data['review_note']
                 row.reviewer = request.account
-                row.reviewed_at = timezone.now()
+                row.reviewed_at = attempt.at if attempt else timezone.now()
                 row.save()
+                if attempt:
+                    return record_admission(request, row, row.account, attempt)
         except IntegrityError:
             return Response({'code': 409, 'msg': '申请或账号已被其他操作处理，请刷新后重试'}, status=409)
         return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        return self._review(request, True)
+        return self._review(request, RegistrationApproveInput, approve=True)
+
+    @action(detail=True, methods=['post'])
+    @api_lock_conflict
+    def admit(self, request, pk=None):
+        return self._review(request, RecruitmentAdmitInput, approve=True, admit=True)
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
-        return self._review(request, False)
+        return self._review(request, RegistrationRejectInput, approve=False)

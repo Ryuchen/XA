@@ -79,3 +79,21 @@ class RecruitmentResult(models.Model):
         return cls.objects.filter(application=application, application_revision=application.revision,
                                   position_rule_id=application.recruitment_rule_id,
                                   identity_hash=application.id_number_hash)
+
+
+class RecruitmentAdmission(models.Model):
+    """Initial admission and its original account cycle, written with account creation."""
+
+    application = models.OneToOneField('users.ProviderRegistration', on_delete=models.PROTECT,
+                                      related_name='recruitment_admission')
+    account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    assessment_result = models.ForeignKey(RecruitmentResult, on_delete=models.PROTECT, related_name='+')
+    admitted_by = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    admitted_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['account', 'business_cycle'], name='recruitment_admission_cycle'),
+            models.CheckConstraint(condition=Q(business_cycle__gt=0), name='recruitment_admission_cycle_positive'),
+        ]
