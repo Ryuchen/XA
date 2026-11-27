@@ -4,15 +4,15 @@ from unittest import skipUnless
 
 from django.test import LiveServerTestCase, override_settings
 from orders.models import AfterSale
-from orders.tests.test_staff_negotiation_case import StaffNegotiationCaseTests
+from orders.tests import test_staff_negotiation_case
 
 
 @skipUnless(os.environ.get('XA_STAFF_CASE_BROWSER') == '1', 'Requires isolated ASGI and local Vite')
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class StaffNegotiationCaseBrowserTest(LiveServerTestCase):
-    account = StaffNegotiationCaseTests.account
-    client_for = StaffNegotiationCaseTests.client_for
-    setUp = StaffNegotiationCaseTests.setUp
+    account = test_staff_negotiation_case.StaffNegotiationCaseTests.account
+    client_for = test_staff_negotiation_case.StaffNegotiationCaseTests.client_for
+    setUp = test_staff_negotiation_case.StaffNegotiationCaseTests.setUp
 
     def test_staff_opens_case_from_order_detail(self):
         opened = self.client_for(self.staff).post('/api/admin/aftersales/open-negotiation/', {

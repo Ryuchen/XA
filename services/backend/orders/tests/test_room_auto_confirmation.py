@@ -14,9 +14,10 @@ from stores.context import resolve_store, store_context
 from stores.tests_hosts import xinan_store
 from orders.room_auto_confirmation import process_due, process_one
 from orders.settlement import SettlementError
-from orders.tests.test_room_boss_confirmation import RoomBossConfirmationTests
-from orders.tests.test_release_flow import ReleaseFlowTest, screenshot
-from orders.tests.test_order_rooms import OrderRoomTests
+from orders.tests import test_room_boss_confirmation
+from orders.tests import test_release_flow
+from orders.tests.test_release_flow import screenshot
+from orders.tests import test_order_rooms
 from wallet.models import Transaction
 
 
@@ -24,7 +25,7 @@ from wallet.models import Transaction
                    ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', ROOM_COMPLETION_REVIEW_ENABLED=True,
                    ROOM_BOSS_CONFIRMATION_ENABLED=True, ROOM_AUTO_CONFIRMATION_ENABLED=True)
 class RoomAutoConfirmationTests(APITestCase):
-    setUp = RoomBossConfirmationTests.setUp
+    setUp = test_room_boss_confirmation.RoomBossConfirmationTests.setUp
 
     def expire(self):
         wait = OrderRoomConfirmation.objects.get(request_id=self.request_id)
@@ -61,8 +62,8 @@ class RoomAutoConfirmationTests(APITestCase):
     def test_validation_failure_does_not_starve_later_due_rooms(self):
         first = self.expire()
         Order.objects.filter(pk=self.order.pk).update(service_clock_version=None)
-        other = OrderRoomTests.order(self)
-        OrderRoomTests.assign(self, other, [(self.provider, self.provider_account)])
+        other = test_order_rooms.OrderRoomTests.order(self)
+        test_order_rooms.OrderRoomTests.assign(self, other, [(self.provider, self.provider_account)])
         from orders.state_machine import transition
         transition(other.pk, Order.Status.IN_SERVICE)
         response = self.provider_client.post(f'/api/orders/orders/{other.pk}/room/completion-requests/',
@@ -109,12 +110,12 @@ class RoomAutoConfirmationTests(APITestCase):
                    ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
                    ROOM_AUTO_CONFIRMATION_ENABLED=True)
 class RoomAutoConfirmationMoneyFlowTest(APITestCase):
-    setUp = ReleaseFlowTest.setUp
-    login = ReleaseFlowTest.login
-    ok = ReleaseFlowTest.ok
-    recharge = ReleaseFlowTest.recharge
-    new_order = ReleaseFlowTest.new_order
-    settle_after_window = ReleaseFlowTest.settle_after_window
+    setUp = test_release_flow.ReleaseFlowTest.setUp
+    login = test_release_flow.ReleaseFlowTest.login
+    ok = test_release_flow.ReleaseFlowTest.ok
+    recharge = test_release_flow.ReleaseFlowTest.recharge
+    new_order = test_release_flow.ReleaseFlowTest.new_order
+    settle_after_window = test_release_flow.ReleaseFlowTest.settle_after_window
 
     def test_auto_completion_does_not_release_income_until_report_and_clock(self):
         from wallet.models import SystemConfig, Wallet, ProviderReport

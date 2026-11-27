@@ -7,13 +7,13 @@ from django.test import skipUnlessDBFeature
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from console.models import AdminAuditLog
-from console.test_withdraw_claim_workflow import WithdrawClaimWorkflowTest
+from console import test_withdraw_claim_workflow
 from orders.tests.factories import make_console_user
 from wallet.models import WithdrawRequest
 
 
 @skipUnlessDBFeature('has_select_for_update')
-class WithdrawReleaseRaceTest(WithdrawClaimWorkflowTest):
+class WithdrawReleaseRaceTest(test_withdraw_claim_workflow.WithdrawClaimWorkflowTest):
     def test_release_and_approval_of_same_claim_have_one_winner(self):
         claimant = self.client_for(self.staff[0])
         claimed = self.ok(claimant.post(self.url + 'claim/'))

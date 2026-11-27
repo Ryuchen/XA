@@ -16,11 +16,11 @@ from engagement.confirmation import process_order
 from engagement.models import ConsumptionConfirmation
 from orders.models import OrderPointsFundingAllocation, OrderSegmentFinancialSnapshot
 from orders.tests.factories import make_console_user
-from orders.tests.test_grab_team_points_flow import GrabTeamPointsFlowTest
-from orders.tests.test_points_redemption_preview import PointsServiceQuoteTest
+from orders.tests import test_grab_team_points_flow
+from orders.tests import test_points_redemption_preview
 from orders.tests.test_release_flow import screenshot
 from stores.context import store_context
-from stores.test_platform_pass_repayment import PlatformPassRepaymentTests
+from stores import test_platform_pass_repayment
 from wallet.models import ProviderReport, Transaction
 
 
@@ -40,14 +40,14 @@ from wallet.models import ProviderReport, Transaction
 @skipUnless('store_b' in settings.DATABASES, 'Requires two isolated store databases')
 class SpecifiedPointsFundingTests(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    payload = PointsServiceQuoteTest.payload
-    prepare = GrabTeamPointsFlowTest.prepare
+    payload = test_points_redemption_preview.PointsServiceQuoteTest.payload
+    prepare = test_grab_team_points_flow.GrabTeamPointsFlowTest.prepare
 
     def setUp(self):
-        PlatformPassRepaymentTests.setUp(self)
+        test_platform_pass_repayment.PlatformPassRepaymentTests.setUp(self)
         self.platform_client = self.client
         with store_context(self.second):
-            PointsServiceQuoteTest.setUp(self)
+            test_points_redemption_preview.PointsServiceQuoteTest.setUp(self)
             self.client = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
 
@@ -175,11 +175,11 @@ class SpecifiedPointsFundingTests(TestCase):
                 order_id = self.order.pk
 
             self.client = self.platform_client
-            registered = PlatformPassRepaymentTests.post(self, 'xinan', {
+            registered = test_platform_pass_repayment.PlatformPassRepaymentTests.post(self, 'xinan', {
                 **self.data, 'request_id': str(uuid4()), 'external_reference': 'SPECIFIED-DOUBLE', 'amount': 4000})
             self.assertEqual(registered.status_code, 200, registered.data)
             claim = registered.data['data']['claim_id']
-            verified = PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
+            verified = test_platform_pass_repayment.PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
             self.assertEqual(verified.status_code, 200, verified.data)
             url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation'
             for index in range(2):
@@ -234,11 +234,11 @@ class SpecifiedPointsFundingTests(TestCase):
             admin = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
             order_id = self.order.pk
         self.client = self.platform_client
-        registered = PlatformPassRepaymentTests.post(self, 'xinan', {
+        registered = test_platform_pass_repayment.PlatformPassRepaymentTests.post(self, 'xinan', {
             **self.data, 'request_id': str(uuid4()), 'external_reference': 'BOTH-PRESTART', 'amount': 4000})
         self.assertEqual(registered.status_code, 200, registered.data)
         claim = registered.data['data']['claim_id']
-        verified = PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
+        verified = test_platform_pass_repayment.PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
         self.assertEqual(verified.status_code, 200, verified.data)
         url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation'
         response = self.client.post(url, {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 4000},
@@ -329,11 +329,11 @@ class SpecifiedPointsFundingTests(TestCase):
                 staff.admin_membership.save(update_fields=['account'])
                 admin = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
             self.client = self.platform_client
-            registered = PlatformPassRepaymentTests.post(self, 'xinan', {
+            registered = test_platform_pass_repayment.PlatformPassRepaymentTests.post(self, 'xinan', {
                 **self.data, 'request_id': str(uuid4()), 'external_reference': 'TWO-REFUNDS-PRESTART', 'amount': 4000})
             self.assertEqual(registered.status_code, 200, registered.data)
             claim = registered.data['data']['claim_id']
-            self.assertEqual(PlatformPassRepaymentTests.action(self, claim, 'verify',
+            self.assertEqual(test_platform_pass_repayment.PlatformPassRepaymentTests.action(self, claim, 'verify',
                 {'request_id': str(uuid4())}).status_code, 200)
             url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation'
             allocated = self.client.post(url, {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 4000},
@@ -462,11 +462,11 @@ class SpecifiedPointsFundingTests(TestCase):
                 admin = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
                 order_id = self.order.pk
             self.client = self.platform_client
-            registered = PlatformPassRepaymentTests.post(self, 'xinan', {
+            registered = test_platform_pass_repayment.PlatformPassRepaymentTests.post(self, 'xinan', {
                 **self.data, 'request_id': str(uuid4()), 'external_reference': 'SPECIFIED-PRESTART', 'amount': 4750})
             self.assertEqual(registered.status_code, 200, registered.data)
             claim = registered.data['data']['claim_id']
-            verified = PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
+            verified = test_platform_pass_repayment.PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
             self.assertEqual(verified.status_code, 200, verified.data)
             url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation'
             initial = self.client.post(url, {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 4000},

@@ -15,9 +15,10 @@ from club_accounts.tokens import issue_account_tokens
 from stores.context import resolve_store, store_context
 from stores.tests_hosts import xinan_store
 from orders.settlement import SettlementError
-from orders.tests.test_room_completion_review import RoomCompletionReviewTests
-from orders.tests.test_order_rooms import OrderRoomTests
-from orders.tests.test_release_flow import ReleaseFlowTest, screenshot
+from orders.tests import test_room_completion_review
+from orders.tests import test_order_rooms
+from orders.tests import test_release_flow
+from orders.tests.test_release_flow import screenshot
 from site_messages.models import RoomConfirmationNotice
 from wallet.models import ProviderReport, Transaction
 
@@ -27,7 +28,7 @@ from wallet.models import ProviderReport, Transaction
                    ROOM_BOSS_CONFIRMATION_ENABLED=True)
 class RoomBossConfirmationTests(APITestCase):
     def setUp(self):
-        RoomCompletionReviewTests.setUp(self)
+        test_room_completion_review.RoomCompletionReviewTests.setUp(self)
         result = self.provider_client.post(self.url, self.payload, format='json')
         self.assertEqual(result.status_code, 200, result.data)
         self.request_id = result.data['data']['id']
@@ -107,8 +108,8 @@ class RoomBossConfirmationTests(APITestCase):
     def test_boss_confirms_double_only_after_both_completion_screenshots(self):
         self.service.fulfillment_provider_count = 2
         self.service.save(update_fields=['fulfillment_provider_count'])
-        order = OrderRoomTests.order(self, escort_mode='DOUBLE', requires_boss_selection=True)
-        OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
+        order = test_order_rooms.OrderRoomTests.order(self, escort_mode='DOUBLE', requires_boss_selection=True)
+        test_order_rooms.OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
         from orders.state_machine import transition
         transition(order.pk, Order.Status.IN_SERVICE)
         request_path = f'/api/orders/orders/{order.pk}/room/completion-requests/'
@@ -152,12 +153,12 @@ class RoomBossConfirmationTests(APITestCase):
                    ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
                    ORIGINAL_ATTRIBUTION_ENABLED=False)
 class RoomBossConfirmationMoneyFlowTest(APITestCase):
-    setUp = ReleaseFlowTest.setUp
-    login = ReleaseFlowTest.login
-    ok = ReleaseFlowTest.ok
-    recharge = ReleaseFlowTest.recharge
-    new_order = ReleaseFlowTest.new_order
-    settle_after_window = ReleaseFlowTest.settle_after_window
+    setUp = test_release_flow.ReleaseFlowTest.setUp
+    login = test_release_flow.ReleaseFlowTest.login
+    ok = test_release_flow.ReleaseFlowTest.ok
+    recharge = test_release_flow.ReleaseFlowTest.recharge
+    new_order = test_release_flow.ReleaseFlowTest.new_order
+    settle_after_window = test_release_flow.ReleaseFlowTest.settle_after_window
 
     def test_real_order_waits_for_boss_then_report_approval_and_release(self):
         from wallet.models import SystemConfig, Wallet

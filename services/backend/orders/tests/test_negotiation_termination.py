@@ -12,7 +12,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from orders.models import NegotiationExecution, Order, OrderParticipationSegment
 from orders.negotiation_proposals import decide
 from orders.negotiation_termination import execute_and_terminate
-from orders.tests.test_negotiation_execution import NegotiationExecutionPostingTests
+from orders.tests import test_negotiation_execution
 from wallet.models import ProviderReport, Transaction
 from wallet.services import get_wallet
 
@@ -20,13 +20,13 @@ from wallet.services import get_wallet
 @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
                    LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class NegotiationTerminationTests(APITestCase):
-    account = NegotiationExecutionPostingTests.account
-    client_for = NegotiationExecutionPostingTests.client_for
-    case = NegotiationExecutionPostingTests.case
-    propose = NegotiationExecutionPostingTests.propose
+    account = test_negotiation_execution.NegotiationExecutionPostingTests.account
+    client_for = test_negotiation_execution.NegotiationExecutionPostingTests.client_for
+    case = test_negotiation_execution.NegotiationExecutionPostingTests.case
+    propose = test_negotiation_execution.NegotiationExecutionPostingTests.propose
 
     def setUp(self):
-        NegotiationExecutionPostingTests.setUp(self)
+        test_negotiation_execution.NegotiationExecutionPostingTests.setUp(self)
         self.media = TemporaryDirectory()
         self.addCleanup(self.media.cleanup)
         self.enterContext(override_settings(MEDIA_ROOT=self.media.name))
@@ -362,7 +362,7 @@ class NegotiationTerminationTests(APITestCase):
         from wallet.models import RefundDepositDeficit
         wallet = get_wallet(user=self.a, account=self.a_account)
         wallet.balance = 600; wallet.save(update_fields=['balance'])
-        profile, platform = NegotiationExecutionPostingTests.cash_deposit(self, 500)
+        profile, platform = test_negotiation_execution.NegotiationExecutionPostingTests.cash_deposit(self, 500)
         boss_wallet = get_wallet(user=self.boss, account=self.boss_account)
         before = boss_wallet.balance
         case, proposal = self.accepted(amount=5000)
@@ -429,7 +429,7 @@ class NegotiationTerminationTests(APITestCase):
     def test_disabled_deposit_accounting_rejects_before_any_refund(self):
         wallet = get_wallet(user=self.a, account=self.a_account)
         wallet.balance = 600; wallet.save(update_fields=['balance'])
-        profile, _ = NegotiationExecutionPostingTests.cash_deposit(self, 500)
+        profile, _ = test_negotiation_execution.NegotiationExecutionPostingTests.cash_deposit(self, 500)
         boss = get_wallet(user=self.boss, account=self.boss_account); before = boss.balance
         case, proposal = self.accepted(amount=5000)
         response = self.client_for(self.operator_account).post(

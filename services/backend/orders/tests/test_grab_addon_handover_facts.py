@@ -7,16 +7,16 @@ from django.utils import timezone
 
 from orders.grab_original_facts import original_amount_facts
 from orders.grab_ranking import SubmittedCandidate, SubmittedMember, build_rankable_candidates, decide
-from orders.tests.test_addon_handover import AddonHandoverTests
+from orders.tests import test_addon_handover
 
 
 @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_HANDOVER_INTERNAL_TESTING=True,
                    ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True, LEGACY_FORCE_AUTH_COMPAT=False,
                    ALLOWED_HOSTS=['*'])
 class GrabAddonHandoverFactsTest(TestCase):
-    setUp = AddonHandoverTests.setUp
-    create = AddonHandoverTests.create
-    agree = AddonHandoverTests.agree
+    setUp = test_addon_handover.AddonHandoverTests.setUp
+    create = test_addon_handover.AddonHandoverTests.create
+    agree = test_addon_handover.AddonHandoverTests.agree
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单池窗口决议/团队草稿/积分抢单/退款事实/分组恢复属正式契约深水区（18-盘点 抢单池/积分/陪玩生命周期待联调）；最终联调启用')
@@ -129,7 +129,7 @@ class GrabAddonHandoverFactsTest(TestCase):
         self.fixture.order.original_amount = 10000
         self.fixture.order.save(update_fields=['original_amount'])
         # Reuse the real endpoint flow: payment, agreed handover and two refunds.
-        AddonHandoverTests.test_repeated_small_refunds_do_not_reuse_original_burden_capacity(self)
+        test_addon_handover.AddonHandoverTests.test_repeated_small_refunds_do_not_reuse_original_burden_capacity(self)
         facts = original_amount_facts([self.fixture.provider.pk, self.second.pk], as_of=timezone.now())
         self.assertEqual((facts[self.fixture.provider.pk].amount, facts[self.second.pk].amount), (5000, 6470))
 

@@ -16,12 +16,12 @@ from orders.tests.factories import make_console_user
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import PlatformAuditEvent
-from stores.test_platform_store_payroll import PlatformStorePayrollTests
+from stores import test_platform_store_payroll
 
 
 @skipUnless(connection.vendor == 'mysql', 'Requires independently isolated MySQL')
 @override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True, PAYROLL_REFUND_ACCOUNTING_ENABLED=True)
-class PlatformStorePayrollConfirmMySQLTests(PlatformStorePayrollTests):
+class PlatformStorePayrollConfirmMySQLTests(test_platform_store_payroll.PlatformStorePayrollTests):
     test_scoped_read_configure_preview_and_audit = None
     test_platform_creates_plan_and_employee_assignment_with_idempotent_actor = None
     test_platform_confirm_closed_without_barrier_and_refund_accounting = None

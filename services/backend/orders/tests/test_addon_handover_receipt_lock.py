@@ -9,7 +9,7 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 
 from orders.models import OrderAddonHandover, OrderFinancialLock, OrderPointsFundingAllocation
-from orders.tests.test_addon_handover import AddonHandoverTests
+from orders.tests import test_addon_handover
 from stores.db import transaction
 from users.models import PassRefundRepaymentReceipt
 
@@ -19,9 +19,9 @@ from users.models import PassRefundRepaymentReceipt
 @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
                    ADDON_HANDOVER_INTERNAL_TESTING=True, LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
 class AddonHandoverReceiptLockMySQLTest(TransactionTestCase):
-    setUp = AddonHandoverTests.setUp
-    create = AddonHandoverTests.create
-    agree = AddonHandoverTests.agree
+    setUp = test_addon_handover.AddonHandoverTests.setUp
+    create = test_addon_handover.AddonHandoverTests.create
+    agree = test_addon_handover.AddonHandoverTests.agree
 
     def test_final_confirmation_waits_for_shared_receipt_before_source_lot(self):
         self.assertEqual(connection.vendor, 'mysql')

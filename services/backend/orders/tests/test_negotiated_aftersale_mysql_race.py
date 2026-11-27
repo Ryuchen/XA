@@ -12,7 +12,7 @@ from club_accounts.tokens import issue_account_tokens
 from orders.models import Order
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_provider
-from orders.tests.test_negotiated_transfer_refund import NegotiatedTransferRefundTest
+from orders.tests import test_negotiated_transfer_refund
 from wallet.models import Transaction, Wallet
 from common.mysql_test_support import mysql_locking_statements
 
@@ -27,7 +27,7 @@ class NegotiatedAfterSaleMySQLRaceTest(APITransactionTestCase):
     ok = flow.ReleaseFlowTest.ok
     recharge = flow.ReleaseFlowTest.recharge
     new_order = flow.ReleaseFlowTest.new_order
-    prepare_transfer = NegotiatedTransferRefundTest.prepare_transfer
+    prepare_transfer = test_negotiated_transfer_refund.NegotiatedTransferRefundTest.prepare_transfer
 
     def aftersale_waiting_for(self, order, operation):
         token = issue_account_tokens(self.accounts[self.boss.pk])[0]

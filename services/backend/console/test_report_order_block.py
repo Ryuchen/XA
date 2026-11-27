@@ -9,7 +9,8 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from config.asgi import application
 from orders.tests.factories import make_console_user
-from orders.tests.test_release_flow import ReleaseFlowTest, screenshot
+from orders.tests import test_release_flow
+from orders.tests.test_release_flow import screenshot
 from wallet.models import ProviderReport
 
 
@@ -18,12 +19,12 @@ from wallet.models import ProviderReport
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False,
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class RefundedReportWorkQueueTest(APITransactionTestCase):
-    setUp = ReleaseFlowTest.setUp
-    login = ReleaseFlowTest.login
-    ok = ReleaseFlowTest.ok
-    recharge = ReleaseFlowTest.recharge
-    new_order = ReleaseFlowTest.new_order
-    finish = ReleaseFlowTest.finish
+    setUp = test_release_flow.ReleaseFlowTest.setUp
+    login = test_release_flow.ReleaseFlowTest.login
+    ok = test_release_flow.ReleaseFlowTest.ok
+    recharge = test_release_flow.ReleaseFlowTest.recharge
+    new_order = test_release_flow.ReleaseFlowTest.new_order
+    finish = test_release_flow.ReleaseFlowTest.finish
 
     def prepare(self):
         role = self.admin.admin_membership.roles.first()

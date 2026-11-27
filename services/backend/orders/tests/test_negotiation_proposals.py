@@ -6,21 +6,21 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 
 from orders.models import AfterSale, NegotiationDecision, NegotiationProposal, Order
 from orders.negotiation_proposals import create, decide
-from orders.tests.test_staff_negotiation_case import StaffNegotiationCaseTests
+from orders.tests import test_staff_negotiation_case
 from wallet.models import Transaction, Wallet
 
 
 @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class NegotiationProposalTests(APITestCase):
-    account = StaffNegotiationCaseTests.account
-    client_for = StaffNegotiationCaseTests.client_for
+    account = test_staff_negotiation_case.StaffNegotiationCaseTests.account
+    client_for = test_staff_negotiation_case.StaffNegotiationCaseTests.client_for
 
     def setUp(self):
         from django.utils import timezone
         from orders.models import OrderOriginalAttribution, OrderParticipationSegment
         from wallet.services import get_wallet
-        StaffNegotiationCaseTests.setUp(self)
+        test_staff_negotiation_case.StaffNegotiationCaseTests.setUp(self)
         self.order.original_amount = 10000; self.order.provider_income = 8000; self.order.shop_income = 2000
         self.order.save(update_fields=['original_amount', 'provider_income', 'shop_income'])
         self.order.providers.update(commission_rate=20)

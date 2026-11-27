@@ -8,17 +8,17 @@ from rest_framework.test import APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from orders.tests.factories import make_console_user
-from wallet.test_withdraw_feedback_real import WithdrawalFeedbackRealTest as fixtures
+from wallet import test_withdraw_feedback_real
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
                    CELERY_TASK_ALWAYS_EAGER=False)
 class WithdrawProviderRealtimeBrowserTest(APITransactionTestCase):
-    setUp = fixtures.setUp
-    client_for = staticmethod(fixtures.client_for)
-    ok = fixtures.ok
-    bind = fixtures.bind
-    payload = fixtures.payload
+    setUp = test_withdraw_feedback_real.WithdrawalFeedbackRealTest.setUp
+    client_for = staticmethod(test_withdraw_feedback_real.WithdrawalFeedbackRealTest.client_for)
+    ok = test_withdraw_feedback_real.WithdrawalFeedbackRealTest.ok
+    bind = test_withdraw_feedback_real.WithdrawalFeedbackRealTest.bind
+    payload = test_withdraw_feedback_real.WithdrawalFeedbackRealTest.payload
 
     def test_claim_release_and_payout_refresh_visible_wallet(self):
         node, database, build = shutil.which('node'), os.environ.get('XA_ASGI_NETWORK_TEST_DB'), os.environ.get('XA_WITHDRAW_H5_ROOT')

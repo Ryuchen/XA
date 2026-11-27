@@ -6,7 +6,7 @@ from unittest.mock import patch
 from rest_framework.test import APITestCase
 
 from orders.models import Order, OrderRoom, OrderRoomConfirmation, OrderRoomCompletionRequest, OrderRoomObjection
-from orders.tests.test_negotiation_termination import NegotiationTerminationTests
+from orders.tests import test_negotiation_termination
 from orders.tests import test_negotiation_followup as followup_fixtures
 from orders.tests.test_provider_aftersale_status import image
 from wallet.models import SystemConfig, Transaction
@@ -17,18 +17,18 @@ from wallet.models import SystemConfig, Transaction
                    ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
                    ORIGINAL_ATTRIBUTION_ENABLED=False)
 class RoomNegotiationContinuationTest(APITestCase):
-    account = NegotiationTerminationTests.account
-    client_for = NegotiationTerminationTests.client_for
-    case = NegotiationTerminationTests.case
-    propose = NegotiationTerminationTests.propose
-    accepted = NegotiationTerminationTests.accepted
-    execute = NegotiationTerminationTests.execute
+    account = test_negotiation_termination.NegotiationTerminationTests.account
+    client_for = test_negotiation_termination.NegotiationTerminationTests.client_for
+    case = test_negotiation_termination.NegotiationTerminationTests.case
+    propose = test_negotiation_termination.NegotiationTerminationTests.propose
+    accepted = test_negotiation_termination.NegotiationTerminationTests.accepted
+    execute = test_negotiation_termination.NegotiationTerminationTests.execute
     followup_case = followup_fixtures.FollowupPreviewTests.followup_case
     accepted_followup = followup_fixtures.FollowupPreviewTests.accepted_followup
     test_room_followup_real_apis = followup_fixtures.FollowupPreviewTests.test_real_followup_apis_execute_and_recover_both_receipts
 
     def setUp(self):
-        NegotiationTerminationTests.setUp(self)
+        test_negotiation_termination.NegotiationTerminationTests.setUp(self)
         Order.objects.filter(pk=self.order.pk).update(room_required_snapshot=True, required_provider_count=2,
                                                        requires_boss_selection=True)
         self.order.refresh_from_db()

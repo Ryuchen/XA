@@ -5,7 +5,7 @@ from unittest import skipUnless
 from django.test import override_settings
 from channels.layers import get_channel_layer
 from channels_redis.core import RedisChannelLayer
-from wallet.test_recharge_live_workflow import RechargeLiveWorkflowTest
+from wallet import test_recharge_live_workflow
 
 REDIS_URL = os.environ.get('XA_GIFT_REDIS_URL', '')
 
@@ -15,7 +15,7 @@ REDIS_URL = os.environ.get('XA_GIFT_REDIS_URL', '')
     'BACKEND': 'channels_redis.core.RedisChannelLayer',
     'CONFIG': {'hosts': [REDIS_URL], 'prefix': 'xa_gift_integration'},
 }})
-class GiftRealtimeRedisTest(RechargeLiveWorkflowTest):
+class GiftRealtimeRedisTest(test_recharge_live_workflow.RechargeLiveWorkflowTest):
     def test_gift_basket_updates_boss_provider_and_wallet_reviewer(self):
         self.assertIsInstance(get_channel_layer(), RedisChannelLayer)
         super().test_gift_basket_updates_boss_provider_and_wallet_reviewer()

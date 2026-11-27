@@ -5,7 +5,8 @@ from unittest import skipUnless
 from django.test import LiveServerTestCase, override_settings
 from rest_framework.test import APIClient
 from orders.models import NegotiationDecision, NegotiationProposal, Order
-from orders.tests.test_provider_aftersale_status import ProviderAfterSaleStatusTest, image
+from orders.tests import test_provider_aftersale_status
+from orders.tests.test_provider_aftersale_status import image
 from wallet.models import Wallet
 
 
@@ -14,9 +15,9 @@ from wallet.models import Wallet
                    ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class NegotiationProposalBrowserTest(LiveServerTestCase):
-    setUp = ProviderAfterSaleStatusTest.setUp
-    login = ProviderAfterSaleStatusTest.login
-    ok = ProviderAfterSaleStatusTest.ok
+    setUp = test_provider_aftersale_status.ProviderAfterSaleStatusTest.setUp
+    login = test_provider_aftersale_status.ProviderAfterSaleStatusTest.login
+    ok = test_provider_aftersale_status.ProviderAfterSaleStatusTest.ok
 
     def test_three_roles_confirm_and_recover_lost_results(self):
         self.client = APIClient()

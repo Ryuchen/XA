@@ -15,8 +15,8 @@ from engagement.confirmation import process_order
 from engagement.models import ConsumptionConfirmation, PointLedger
 from orders.models import Order, OrderPointsSettlement, OrderPointsSettlementPerson, OrderProvider
 from orders.tests.factories import make_console_user
-from orders.tests.test_points_checkout_integration import PointsCheckoutIntegrationTests, PointsFundingPlatformRecoveryTests
-from orders.tests.test_points_redemption_preview import PointsServiceQuoteTest
+from orders.tests import test_points_checkout_integration
+from orders.tests import test_points_redemption_preview
 from orders.tests.test_release_flow import screenshot
 from stores import test_platform_pass_repayment as platform_tests
 from stores.context import store_context
@@ -38,18 +38,18 @@ from wallet.models import ProviderReport, Transaction
                    ROOM_AUTO_CONFIRMATION_ENABLED=True)
 class RoomPointsFundingTest(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    payload = PointsServiceQuoteTest.payload
-    quoted_payload = PointsCheckoutIntegrationTests.quoted_payload
-    setUp = PointsFundingPlatformRecoveryTests.setUp
-    fund = PointsFundingPlatformRecoveryTests.fund
-    verify = PointsFundingPlatformRecoveryTests.verify
+    payload = test_points_redemption_preview.PointsServiceQuoteTest.payload
+    quoted_payload = test_points_checkout_integration.PointsCheckoutIntegrationTests.quoted_payload
+    setUp = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.setUp
+    fund = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.fund
+    verify = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.verify
 
     def create_assigned_points_order(self):
         from console.room_confirmation_config import save_room_confirmation
         save_room_confirmation(30, 0, lambda *_: None)
         self.service.room_enabled = True
         self.service.save(update_fields=['room_enabled'])
-        return PointsCheckoutIntegrationTests.create_assigned_points_order(self)
+        return test_points_checkout_integration.PointsCheckoutIntegrationTests.create_assigned_points_order(self)
 
     def test_room_completion_waits_for_full_points_funding_before_income_and_vip(self):
         with TemporaryDirectory(prefix='xa-room-points-') as media, override_settings(MEDIA_ROOT=media):

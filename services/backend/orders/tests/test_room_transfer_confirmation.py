@@ -9,7 +9,7 @@ from orders.models import (Order, OrderParticipationSegment, OrderRoom, OrderRoo
                            OrderRoomConfirmation)
 from orders.tests import test_prestart_handoff as handoff_fixture
 from orders.tests import test_release_flow as flow
-from orders.tests.test_room_objections import RoomObjectionTests
+from orders.tests import test_room_objections
 from wallet.models import SystemConfig, Transaction
 
 
@@ -36,8 +36,8 @@ class RoomTransferConfirmationTest(APITransactionTestCase):
         self.old_account = self.accounts[self.provider.pk]
         replacement = self.replacement()
         self.new_account = self.accounts[replacement.pk]
-        self.dispatcher = RoomObjectionTests.staff_client.__get__(self)(['order:view', 'order:dispatch'])
-        self.staff_client = RoomObjectionTests.staff_client.__get__(self)(['order:view', 'support:edit'])
+        self.dispatcher = test_room_objections.RoomObjectionTests.staff_client.__get__(self)(['order:view', 'order:dispatch'])
+        self.staff_client = test_room_objections.RoomObjectionTests.staff_client.__get__(self)(['order:view', 'support:edit'])
         self.order = self.new_order()
         self.room = OrderRoom.objects.get(order=self.order)
         self.order_url = f'/api/orders/orders/{self.order.pk}/'

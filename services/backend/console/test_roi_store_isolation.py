@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient, APITransactionTestCase
 
 from console.roi_period import period_revenue
-from console.test_roi_payment_events import RoiPaymentEventsTest
+from console import test_roi_payment_events
 from orders.models import Order
 from stores.context import resolve_store, store_context
 from stores.tests_hosts import xinan_store
@@ -28,7 +28,7 @@ from stores.tests_hosts import xinan_store
                    CELERY_TASK_ALWAYS_EAGER=False)
 class RoiStoreIsolationTest(APITransactionTestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    ok = RoiPaymentEventsTest.ok
+    ok = test_roi_payment_events.RoiPaymentEventsTest.ok
 
     def login(self, user):
         self.client.defaults['HTTP_HOST'] = 'admin.esports.club' if user.pk == self.staff.pk else self.store_host
@@ -38,8 +38,8 @@ class RoiStoreIsolationTest(APITransactionTestCase):
         self.store_host = host
         with store_context(store):
             self.client = APIClient(HTTP_HOST=host)
-            RoiPaymentEventsTest.setUp(self)
-            RoiPaymentEventsTest.test_payment_and_negotiated_refund_are_reported_in_their_own_months(self)
+            test_roi_payment_events.RoiPaymentEventsTest.setUp(self)
+            test_roi_payment_events.RoiPaymentEventsTest.test_payment_and_negotiated_refund_are_reported_in_their_own_months(self)
             order_id = Order.objects.get().pk
             today = timezone.localdate()
             start = timezone.make_aware(datetime.combine(today, time.min))

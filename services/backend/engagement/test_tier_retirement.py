@@ -10,14 +10,14 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from console.models import AdminAuditLog
 from coupons.models import VipMonthlyCutover
 from engagement.models import ConsumptionConfirmation, VipTier
-from engagement.test_vip_disable_freeze import VipDisableFreezeTest
+from engagement import test_vip_disable_freeze
 from orders.tests.factories import make_boss_type, make_console_user, make_order
 from users.models import CustomUser
 
 
 @override_settings(VIP_TERMS_FREEZE_ENABLED=True, VIP_MONTHLY_DECISIONS_ENABLED=True,
                    DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True)
-class TierRetirementTest(VipDisableFreezeTest):
+class TierRetirementTest(test_vip_disable_freeze.VipDisableFreezeTest):
     def setUp(self):
         super().setUp()
         self.lower = VipTier.objects.create(level=2, boss_type=make_boss_type(), recharge_threshold=100)

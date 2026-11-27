@@ -2,10 +2,10 @@ from uuid import uuid4
 from django.utils import timezone
 
 from .models import PlatformSalaryAdjustmentWriteOff, PlatformSalaryConfirmation, PlatformSalarySeparation, PlatformSalarySupplement
-from .test_platform_salary_separation import PlatformSalarySeparationTests
+from . import test_platform_salary_separation
 
 
-class PlatformSalarySupplementTests(PlatformSalarySeparationTests):
+class PlatformSalarySupplementTests(test_platform_salary_separation.PlatformSalarySeparationTests):
     def test_late_supplement_is_separate_cost_and_never_implicitly_paid(self):
         self.salary(self.previous, 10000)
         self.assertEqual(self.adjustment('REFUND_COMMISSION').status_code, 200)

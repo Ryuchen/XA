@@ -16,8 +16,9 @@ from orders.pricing import club_provider_specs
 from orders.services import sync_single_provider_share
 from orders.settlement import build_provider_shares
 from orders.tests.factories import make_provider, make_service
-from orders.tests.test_release_flow import ReleaseFlowTest, screenshot
-from orders.tests.test_report_settlement_concurrency import ReportSettlementConcurrencyTest
+from orders.tests import test_release_flow
+from orders.tests.test_release_flow import screenshot
+from orders.tests import test_report_settlement_concurrency
 from users.models import EscortLevel
 from wallet.income import release_due_income
 from wallet.models import IncomeHold, ProviderReport, SystemConfig, Transaction, Wallet
@@ -27,15 +28,15 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
                    REQUIRE_RECHARGE_PROOF=True, LEGACY_FORCE_AUTH_COMPAT=False)
 class ConfirmedClubRulesTest(APITestCase):
-    login = ReleaseFlowTest.login
-    ok = ReleaseFlowTest.ok
-    recharge = ReleaseFlowTest.recharge
-    new_order = ReleaseFlowTest.new_order
-    finish = ReleaseFlowTest.finish
-    settle_after_window = ReleaseFlowTest.settle_after_window
+    login = test_release_flow.ReleaseFlowTest.login
+    ok = test_release_flow.ReleaseFlowTest.ok
+    recharge = test_release_flow.ReleaseFlowTest.recharge
+    new_order = test_release_flow.ReleaseFlowTest.new_order
+    finish = test_release_flow.ReleaseFlowTest.finish
+    settle_after_window = test_release_flow.ReleaseFlowTest.settle_after_window
 
     def setUp(self):
-        ReleaseFlowTest.setUp(self)
+        test_release_flow.ReleaseFlowTest.setUp(self)
         SystemConfig.objects.create(key='club_income_rules_enabled', value='1')
         from engagement.models import ClubOperationConfig
         ClubOperationConfig.objects.get_or_create(pk=1)
@@ -184,10 +185,10 @@ class ConfirmedClubRulesTest(APITestCase):
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
 @skipUnlessDBFeature('has_select_for_update')
 class ConfirmedClubConcurrencyTest(TransactionTestCase):
-    race = ReportSettlementConcurrencyTest.race
+    race = test_report_settlement_concurrency.ReportSettlementConcurrencyTest.race
 
     def setUp(self):
-        ReportSettlementConcurrencyTest.setUp(self)
+        test_report_settlement_concurrency.ReportSettlementConcurrencyTest.setUp(self)
         SystemConfig.objects.create(key='club_income_rules_enabled', value='1')
         profile = self.provider.escort_profile
         profile.deposit_mode = 'EARNINGS'

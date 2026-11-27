@@ -1,6 +1,6 @@
 import os
 from unittest import skipUnless
-from orders.tests.test_release_flow import ReleaseFlowTest
+from orders.tests import test_release_flow
 from copy import deepcopy
 from unittest.mock import patch
 
@@ -83,7 +83,7 @@ class GameplayFlowTest(APITestCase):
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/'))
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
-        ReleaseFlowTest.settle_after_window(self)
+        test_release_flow.ReleaseFlowTest.settle_after_window(self)
         order.refresh_from_db()
         self.assertEqual(order.roulette_result, frozen)
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 6400)

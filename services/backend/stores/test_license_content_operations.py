@@ -18,7 +18,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import issue_account_tokens
 from stores.context import store_context
 from stores.license_features import change_feature
-from stores.test_license_account_admission import LicenseAccountAdmissionTests
+from stores import test_license_account_admission
 from stores.tests_foundation import admin
 
 
@@ -27,7 +27,7 @@ from stores.tests_foundation import admin
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
 class ContentOperationsLicenseTest(TestCase):
     databases = {'default', 'store_b'}
-    setUp = LicenseAccountAdmissionTests.setUp
+    setUp = test_license_account_admission.LicenseAccountAdmissionTests.setUp
 
     def clients(self, store, host):
         with store_context(store):

@@ -1,12 +1,12 @@
 """Regression reproducer for authenticated quarantine and notification identity."""
 import json
-from integrations.test_wechatpay_test_callback import IsolatedCallbackTest
+from integrations import test_wechatpay_test_callback
 from integrations.wechatpay_test_callback import isolated_callback
 from orders.direct_callback_models import DirectCallbackQuarantine
 from orders.direct_payment_delivery_models import DirectPaymentInbox, DirectPaymentOutbox
 
 
-class CallbackQuarantineConflictAudit(IsolatedCallbackTest):
+class CallbackQuarantineConflictAudit(test_wechatpay_test_callback.IsolatedCallbackTest):
     def test_previously_quarantined_signed_event_id_cannot_later_activate_conflicting_event(self):
         # This signed envelope is durable but cannot be interpreted as a
         # supported event. Its id equals the later payment event's id.

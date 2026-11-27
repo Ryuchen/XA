@@ -14,7 +14,7 @@ from club_accounts.tokens import issue_account_tokens
 from engagement.models import ConsumptionConfirmation, LicenseConsumptionPointsDecision, PointLedger
 from engagement.services import award_order_points
 from orders.models import Order
-from orders.tests.test_service_funding_api import ServiceFundingApiTest
+from orders.tests import test_service_funding_api
 from stores.context import resolve_store, store_context
 from stores.db import transaction
 from stores.license_codes import _activate_after_verified_store_auth, issue
@@ -30,8 +30,8 @@ from stores.tests_hosts import xinan_store
     KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, ALLOWED_HOSTS=['*'])
 class LicenseConsumptionPointsTests(TestCase):
     databases = {'default', 'store_b'}
-    payload = ServiceFundingApiTest.payload
-    mature = ServiceFundingApiTest.mature
+    payload = test_service_funding_api.ServiceFundingApiTest.payload
+    mature = test_service_funding_api.ServiceFundingApiTest.mature
 
     def setUp(self):
         self.first, self.second = resolve_store(), xinan_store()
@@ -46,7 +46,7 @@ class LicenseConsumptionPointsTests(TestCase):
             starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=30), backdate_reason='隔离测试')
         _activate_after_verified_store_auth(store=self.second, actor_id=owner.pk, code=code)
         with store_context(self.second):
-            ServiceFundingApiTest.setUp(self)
+            test_service_funding_api.ServiceFundingApiTest.setUp(self)
             self.boss = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
 

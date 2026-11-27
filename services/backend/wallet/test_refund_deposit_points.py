@@ -14,14 +14,14 @@ from club_accounts.tokens import issue_account_tokens
 from orders.models import OrderPointsRefund, OrderProvider, OrderRefund
 from orders.points_service_refund import refund_assets_locked, verify_refund_history_locked
 from orders.tests.factories import make_provider
-from orders.tests.test_points_service_refund import ServicePointsRefundTests
+from orders.tests import test_points_service_refund
 from stores.db import transaction
 from stores.context import resolve_store, store_context
 from stores.tests_hosts import xinan_store
 from wallet.models import RefundDepositDeficit, Transaction, get_platform_wallet
 from wallet.refund_deposit import charge_refund_deposit
 from wallet.services import get_wallet
-from wallet.test_refund_deposit_direct import DirectRefundDepositTest
+from wallet import test_refund_deposit_direct
 
 
 @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
@@ -31,14 +31,14 @@ from wallet.test_refund_deposit_direct import DirectRefundDepositTest
                    BOSS_FUNDING_SELECTION_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=True,
                    SERVICE_POINTS_REFUND_DEPOSIT_TESTING=True)
 class PointsRefundDepositTest(APITestCase):
-    post = DirectRefundDepositTest.post
+    post = test_refund_deposit_direct.DirectRefundDepositTest.post
 
     def setUp(self):
-        DirectRefundDepositTest.setUp(self)
+        test_refund_deposit_direct.DirectRefundDepositTest.setUp(self)
         self.provider_profile = self.profile
         self.provider_wallet = self.wallet
         self.provider_account = self.profile.account
-        ServicePointsRefundTests.setUp(self)
+        test_points_service_refund.ServicePointsRefundTests.setUp(self)
         OrderProvider.objects.create(order=self.order, provider=self.provider, provider_account=self.provider_account,
                                      settlement_base=970, provider_income=776, commission_rate=20)
 
@@ -154,7 +154,7 @@ class PointsRefundDepositTwoStoreTest(TestCase):
                     'amount': 10000, 'reason': '隔离测试押金', 'reference': f'two-store-{index}',
                     'client_request_id': 'same-store-topup'}, format='multipart')
                 self.assertEqual(response.data['code'], 0, response.data)
-                ServicePointsRefundTests.setUp(self)
+                test_points_service_refund.ServicePointsRefundTests.setUp(self)
                 OrderProvider.objects.create(order=self.order, provider=provider, provider_account=provider_account,
                                              settlement_base=970, provider_income=776, commission_rate=20)
                 with transaction.atomic():

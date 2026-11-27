@@ -15,7 +15,7 @@ from stores.license_benefits import check_new_benefits
 from stores.license_codes import _activate_after_verified_store_auth, issue
 from stores.license_features import change_feature
 from stores.license_snapshot import business_status
-from stores.test_license_account_admission import LicenseAccountAdmissionTests
+from stores import test_license_account_admission
 
 
 @override_settings(LICENSE_SNAPSHOT_CACHE_ENABLED=True, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True,
@@ -23,7 +23,7 @@ from stores.test_license_account_admission import LicenseAccountAdmissionTests
                    PLATFORM_IDENTITY_ENABLED=True)
 class LicenseSnapshotTests(TestCase):
     databases = {'default', 'store_b'}
-    setUp = LicenseAccountAdmissionTests.setUp
+    setUp = test_license_account_admission.LicenseAccountAdmissionTests.setUp
 
     def refresh_snapshot(self):
         with self.captureOnCommitCallbacks(using='default', execute=True), self.captureOnCommitCallbacks(using='store_b', execute=True):

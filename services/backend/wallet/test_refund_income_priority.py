@@ -20,7 +20,8 @@ from orders.models import Order, OrderRefund
 from orders.tests.factories import make_completed_order, make_console_user
 from wallet.income import PRIORITY_GIFT_FREEZE_REMARK
 from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction, get_platform_wallet
-from wallet.test_gift_income_clocks import GiftIncomeClocksTest as GiftFixture, release_due_income
+from wallet import test_gift_income_clocks
+from wallet.test_gift_income_clocks import release_due_income
 from stores.context import current_store, resolve_store, store_context
 from stores.db import transaction
 from stores.tests_hosts import xinan_store
@@ -30,11 +31,11 @@ from stores.tests_hosts import xinan_store
                    REQUIRE_RECHARGE_PROOF=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
                    CELERY_TASK_ALWAYS_EAGER=False)
 class RefundIncomePriorityTest(TestCase):
-    send = GiftFixture.send
-    configure = GiftFixture.configure
+    send = test_gift_income_clocks.GiftIncomeClocksTest.send
+    configure = test_gift_income_clocks.GiftIncomeClocksTest.configure
 
     def setUp(self):
-        GiftFixture.setUp(self)
+        test_gift_income_clocks.GiftIncomeClocksTest.setUp(self)
         store = current_store()
         host = 'xa.esports.club' if store and store.slug == 'xinan' else 'sl.esports.club'
         self.clients[0].defaults['HTTP_HOST'] = host
@@ -267,8 +268,8 @@ class RefundIncomePriorityTest(TestCase):
                    CELERY_TASK_ALWAYS_EAGER=False, ALLOWED_HOSTS=['*'])
 class RefundIncomePriorityStoresTest(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    send = GiftFixture.send
-    configure = GiftFixture.configure
+    send = test_gift_income_clocks.GiftIncomeClocksTest.send
+    configure = test_gift_income_clocks.GiftIncomeClocksTest.configure
     gap = RefundIncomePriorityTest.gap
 
     def test_priority_is_reconciled_independently_in_both_stores(self):
@@ -293,8 +294,8 @@ class RefundIncomePriorityStoresTest(TestCase):
                    CELERY_TASK_ALWAYS_EAGER=False, ALLOWED_HOSTS=['*'])
 class RefundIncomePriorityMySQLTest(TransactionTestCase):
     setUp = RefundIncomePriorityTest.setUp
-    send = GiftFixture.send
-    configure = GiftFixture.configure
+    send = test_gift_income_clocks.GiftIncomeClocksTest.send
+    configure = test_gift_income_clocks.GiftIncomeClocksTest.configure
     gap = RefundIncomePriorityTest.gap
 
     def test_late_aftersale_does_not_starve_other_wallet(self):

@@ -4,7 +4,7 @@ from django.db import connection
 from django.test import TestCase, override_settings
 
 from club_accounts.services import get_or_create_account_for_legacy_user
-from console.test_payroll_late_activity import LateActivityPayrollTest
+from console import test_payroll_late_activity
 from orders.tests.factories import make_user
 from orders.tests.test_addon_configuration import staff_client
 from wallet.models import RechargeRecord, Transaction
@@ -16,7 +16,7 @@ from wallet.models import RechargeRecord, Transaction
                    PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
 class PayrollRechargeEvidenceTest(TestCase):
     def setUp(self):
-        self.salary = LateActivityPayrollTest(methodName='test_late_recharge_is_paid_once_at_original_rate_and_keeps_rounding')
+        self.salary = test_payroll_late_activity.LateActivityPayrollTest(methodName='test_late_recharge_is_paid_once_at_original_rate_and_keeps_rounding')
         self.salary.setUp()
         self.salary.plan.recharge_bps = 500
         self.salary.plan.save(update_fields=['recharge_bps'])

@@ -13,7 +13,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import issue_account_tokens
 from stores.context import store_context
 from stores.license_features import change_feature
-from stores.test_license_account_admission import LicenseAccountAdmissionTests
+from stores import test_license_account_admission
 
 
 @override_settings(LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True,
@@ -21,7 +21,7 @@ from stores.test_license_account_admission import LicenseAccountAdmissionTests
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
 class LicenseRankingTests(TestCase):
     databases = {'default', 'store_b'}
-    setUp = LicenseAccountAdmissionTests.setUp
+    setUp = test_license_account_admission.LicenseAccountAdmissionTests.setUp
 
     def client_for(self, store, host):
         with store_context(store):

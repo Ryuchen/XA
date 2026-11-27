@@ -14,7 +14,7 @@ from orders.models import (AfterSale, Order, OrderApplication, OrderPointsFundin
                            OrderPointsSettlement, OrderPointsSettlementFunding, OrderProvider, PointsNegotiationTerms)
 from orders.points_negotiation_preview import funding_after_refund, preview_locked
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user
-from orders.tests.test_points_checkout_integration import PointsFundingPlatformRecoveryTests
+from orders.tests import test_points_checkout_integration
 from orders.tests.test_release_flow import screenshot
 from stores.context import store_context
 from stores.db import transaction
@@ -193,12 +193,12 @@ class RefundFundingCalculationTests(TestCase):
 @skipUnless('store_b' in settings.DATABASES, 'Requires two isolated store databases')
 class PointsNegotiationPreviewTwoStoreTests(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    setUp = PointsFundingPlatformRecoveryTests.setUp
-    payload = PointsFundingPlatformRecoveryTests.payload
-    quoted_payload = PointsFundingPlatformRecoveryTests.quoted_payload
-    create_assigned_points_order = PointsFundingPlatformRecoveryTests.create_assigned_points_order
-    verify = PointsFundingPlatformRecoveryTests.verify
-    fund = PointsFundingPlatformRecoveryTests.fund
+    setUp = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.setUp
+    payload = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.payload
+    quoted_payload = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.quoted_payload
+    create_assigned_points_order = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.create_assigned_points_order
+    verify = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.verify
+    fund = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.fund
 
     def test_main_refund_funding_preview_includes_paid_addon_and_preserves_commission_basis(self):
         self._main_refund_with_addon(preallocated=True)

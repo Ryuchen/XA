@@ -1,4 +1,4 @@
-from orders.tests.test_release_flow import ReleaseFlowTest
+from orders.tests import test_release_flow
 """Cross-entry regressions for the boss → dispatch → fulfillment → report flow."""
 from datetime import timedelta
 import tempfile
@@ -94,7 +94,7 @@ class OrderClosureAuditTest(APITestCase):
         self.assertEqual(self.client.post(f"/api/wallet/reports/{draft['id']}/submit/").data['code'], 400)
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
-        ReleaseFlowTest.settle_after_window(self)
+        test_release_flow.ReleaseFlowTest.settle_after_window(self)
         self.assertEqual(Wallet.objects.get(user=self.first).balance, 0)
         self.assertEqual(Wallet.objects.get(user=self.second).balance, 8000)
         self.assertEqual(sum(Transaction.objects.filter(order=order).values_list('amount', flat=True)), 0)

@@ -10,13 +10,13 @@ from stores.db import transaction
 from orders.negotiation_execution import prepare_locked
 from orders.negotiation_proposals import decide
 from orders.tests.factories import make_console_user
-from orders.tests.test_negotiation_proposals import NegotiationProposalTests
+from orders.tests import test_negotiation_proposals
 from wallet.models import Transaction, Wallet
 from wallet.services import get_wallet
 
 
 @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True)
-class NegotiationExecutionPreparationTests(NegotiationProposalTests):
+class NegotiationExecutionPreparationTests(test_negotiation_proposals.NegotiationProposalTests):
     def accepted(self, refund=5000):
         case = self.case()
         proposal = self.propose(case, refund=refund)
@@ -49,13 +49,13 @@ class NegotiationExecutionPreparationTests(NegotiationProposalTests):
 @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
                    LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class NegotiationExecutionPostingTests(APITestCase):
-    account = NegotiationProposalTests.account
-    client_for = NegotiationProposalTests.client_for
-    case = NegotiationProposalTests.case
-    propose = NegotiationProposalTests.propose
+    account = test_negotiation_proposals.NegotiationProposalTests.account
+    client_for = test_negotiation_proposals.NegotiationProposalTests.client_for
+    case = test_negotiation_proposals.NegotiationProposalTests.case
+    propose = test_negotiation_proposals.NegotiationProposalTests.propose
 
     def setUp(self):
-        NegotiationProposalTests.setUp(self)
+        test_negotiation_proposals.NegotiationProposalTests.setUp(self)
         self.operator = make_console_user(['order:view', 'order:refund'])
         self.operator_account = self.account(self.operator)
 

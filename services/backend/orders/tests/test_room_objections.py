@@ -11,7 +11,7 @@ from console.models import AdminAuditLog
 from orders.models import Order, OrderProvider, OrderRoomObjection
 from orders.state_machine import IllegalTransitionError, transition
 from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user
-from orders.tests.test_order_rooms import OrderRoomTests
+from orders.tests import test_order_rooms
 from site_messages.models import Message
 from stores.context import resolve_store, store_context
 from stores.tests_hosts import xinan_store
@@ -21,9 +21,9 @@ from wallet.models import Transaction
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], ORIGINAL_ATTRIBUTION_ENABLED=False)
 class RoomObjectionTests(APITestCase):
     def setUp(self):
-        OrderRoomTests.setUp(self)
-        self.order = OrderRoomTests.order(self)
-        OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
+        test_order_rooms.OrderRoomTests.setUp(self)
+        self.order = test_order_rooms.OrderRoomTests.order(self)
+        test_order_rooms.OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
         self.staff = self.staff_client(['order:view', 'support:edit'])
         self.limited = self.staff_client(['order:view'])
         self.url = f'/api/orders/orders/{self.order.pk}/room/objections/'

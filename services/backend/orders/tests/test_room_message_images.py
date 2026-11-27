@@ -21,7 +21,7 @@ from club_accounts.tokens import issue_account_tokens
 from orders.models import Order, OrderProvider, OrderRoomMessage, OrderRoomMessageImage, OrderRoomImageUploadIntent
 from orders.state_machine import transition
 from orders.tests.factories import make_order, make_provider, make_service, make_user
-from orders.tests.test_order_rooms import OrderRoomTests
+from orders.tests import test_order_rooms
 from stores.context import resolve_store, store_context
 from stores.db import transaction
 from stores.tests_hosts import xinan_store
@@ -36,9 +36,9 @@ def upload(color='red'):
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], ORIGINAL_ATTRIBUTION_ENABLED=False)
 class RoomMessageImageTests(APITransactionTestCase):
     def setUp(self):
-        OrderRoomTests.setUp(self)
-        self.order = OrderRoomTests.order(self)
-        OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
+        test_order_rooms.OrderRoomTests.setUp(self)
+        self.order = test_order_rooms.OrderRoomTests.order(self)
+        test_order_rooms.OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
         self.url = f'/api/orders/orders/{self.order.pk}/room/messages/image/'
         self.list_url = f'/api/orders/orders/{self.order.pk}/room/messages/'
 

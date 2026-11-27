@@ -9,10 +9,10 @@ from django.conf import settings
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_provider
-from wallet.test_provider_vue_withdraw_receipt_http import ProviderVueWithdrawReceiptHTTPTest
+from wallet import test_provider_vue_withdraw_receipt_http
 
 
-class ProviderVueWithdrawNoticeHTTPTest(ProviderVueWithdrawReceiptHTTPTest):
+class ProviderVueWithdrawNoticeHTTPTest(test_provider_vue_withdraw_receipt_http.ProviderVueWithdrawReceiptHTTPTest):
     def run_browser(self, root, ids):
         empty_provider = make_provider()
         empty_account = get_or_create_account_for_legacy_user(empty_provider)

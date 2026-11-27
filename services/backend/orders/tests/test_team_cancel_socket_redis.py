@@ -10,7 +10,7 @@ from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.tokens import issue_account_tokens
 from config.asgi import application
-from orders.tests.test_team_invitation_detail import TeamInvitationDetailTest
+from orders.tests import test_team_invitation_detail
 
 
 REDIS_URL = os.environ.get('XA_TEAM_CANCEL_REDIS_URL', '')
@@ -24,11 +24,11 @@ REDIS_URL = os.environ.get('XA_TEAM_CANCEL_REDIS_URL', '')
                        'CONFIG': {'hosts': [REDIS_URL], 'prefix': 'xa_team_cancel_integration'},
                    }})
 class TeamCancelSocketRedisTest(APITransactionTestCase):
-    setUp = TeamInvitationDetailTest.setUp
-    login = TeamInvitationDetailTest.login
-    ok = TeamInvitationDetailTest.ok
-    recharge = TeamInvitationDetailTest.recharge
-    invite = TeamInvitationDetailTest.invite
+    setUp = test_team_invitation_detail.TeamInvitationDetailTest.setUp
+    login = test_team_invitation_detail.TeamInvitationDetailTest.login
+    ok = test_team_invitation_detail.TeamInvitationDetailTest.ok
+    recharge = test_team_invitation_detail.TeamInvitationDetailTest.recharge
+    invite = test_team_invitation_detail.TeamInvitationDetailTest.invite
 
     def test_both_members_receive_cancel_and_can_reload_the_outcome(self):
         self.invite()

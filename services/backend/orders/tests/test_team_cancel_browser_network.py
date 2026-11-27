@@ -11,7 +11,7 @@ from rest_framework.test import APITransactionTestCase
 
 from club_accounts.tokens import issue_account_tokens
 from config.asgi import application
-from orders.tests.test_team_invitation_detail import TeamInvitationDetailTest
+from orders.tests import test_team_invitation_detail
 
 
 @skipUnless(os.environ.get('XA_TEAM_CANCEL_BROWSER_NETWORK') == '1', 'Requires isolated ASGI and H5 build')
@@ -19,11 +19,11 @@ from orders.tests.test_team_invitation_detail import TeamInvitationDetailTest
                    LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
                    CELERY_TASK_ALWAYS_EAGER=False)
 class TeamCancelBrowserNetworkTest(APITransactionTestCase):
-    setUp = TeamInvitationDetailTest.setUp
-    login = TeamInvitationDetailTest.login
-    ok = TeamInvitationDetailTest.ok
-    recharge = TeamInvitationDetailTest.recharge
-    invite = TeamInvitationDetailTest.invite
+    setUp = test_team_invitation_detail.TeamInvitationDetailTest.setUp
+    login = test_team_invitation_detail.TeamInvitationDetailTest.login
+    ok = test_team_invitation_detail.TeamInvitationDetailTest.ok
+    recharge = test_team_invitation_detail.TeamInvitationDetailTest.recharge
+    invite = test_team_invitation_detail.TeamInvitationDetailTest.invite
 
     def test_open_team_pages_update_after_boss_cancels(self):
         self.run_scenario('confirm_cancel')

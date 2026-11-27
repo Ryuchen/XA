@@ -11,8 +11,8 @@ from rest_framework.test import APITestCase
 from console.models import AdminAuditLog
 from orders.models import Order, OrderProvider, OrderRoomCompletionRequest, OrderRoomConfirmation
 from orders.state_machine import IllegalTransitionError, transition
-from orders.tests.test_order_rooms import OrderRoomTests
-from orders.tests.test_room_objections import RoomObjectionTests
+from orders.tests import test_order_rooms
+from orders.tests import test_room_objections
 from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
@@ -26,10 +26,10 @@ from wallet.models import Transaction, SystemConfig
                    ROOM_COMPLETION_REVIEW_ENABLED=True)
 class RoomCompletionReviewTests(APITestCase):
     def setUp(self):
-        OrderRoomTests.setUp(self)
-        self.order = OrderRoomTests.order(self)
-        OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
-        self.staff_client = RoomObjectionTests.staff_client.__get__(self)
+        test_order_rooms.OrderRoomTests.setUp(self)
+        self.order = test_order_rooms.OrderRoomTests.order(self)
+        test_order_rooms.OrderRoomTests.assign(self, self.order, [(self.provider, self.provider_account)])
+        self.staff_client = test_room_objections.RoomObjectionTests.staff_client.__get__(self)
         self.staff = self.staff_client(['order:view', 'support:edit'])
         self.limited = self.staff_client(['order:view'])
         self.url = f'/api/orders/orders/{self.order.pk}/room/completion-requests/'
@@ -99,8 +99,8 @@ class RoomCompletionReviewTests(APITestCase):
         self.service.billing_provider_count = 2
         self.service.fulfillment_provider_count = 2
         self.service.save(update_fields=['billing_provider_count', 'fulfillment_provider_count'])
-        order = OrderRoomTests.order(self, escort_mode='DOUBLE')
-        OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
+        order = test_order_rooms.OrderRoomTests.order(self, escort_mode='DOUBLE')
+        test_order_rooms.OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
         transition(order.pk, Order.Status.IN_SERVICE)
         result = self.other_client.post(f'/api/orders/orders/{order.pk}/room/completion-requests/',
                                         self.payload, format='json')
@@ -134,8 +134,8 @@ class RoomCompletionReviewTests(APITestCase):
         self.service.billing_provider_count = 2
         self.service.fulfillment_provider_count = 2
         self.service.save(update_fields=['billing_provider_count', 'fulfillment_provider_count'])
-        order = OrderRoomTests.order(self, escort_mode='DOUBLE', requires_boss_selection=True)
-        OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
+        order = test_order_rooms.OrderRoomTests.order(self, escort_mode='DOUBLE', requires_boss_selection=True)
+        test_order_rooms.OrderRoomTests.assign(self, order, [(self.provider, self.provider_account), (self.other, self.other_account)])
         transition(order.pk, Order.Status.IN_SERVICE)
         path = f'/api/orders/orders/{order.pk}/complete/'
         request_path = f'/api/orders/orders/{order.pk}/room/completion-requests/'

@@ -4,12 +4,13 @@ from django.test import override_settings
 
 from orders.tests.factories import make_completed_order
 from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction, get_platform_wallet
-from wallet.test_gift_income_clocks import GiftIncomeClocksTest, release_due_income
-from wallet.test_refund_deposit_deficit import RefundDepositDeficitTest
+from wallet import test_gift_income_clocks
+from wallet.test_gift_income_clocks import release_due_income
+from wallet import test_refund_deposit_deficit
 
 
 @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
-class RefundDepositGiftTest(GiftIncomeClocksTest):
+class RefundDepositGiftTest(test_gift_income_clocks.GiftIncomeClocksTest):
     def setUp(self):
         super().setUp()
         self.account = self.accounts[1]
@@ -25,7 +26,7 @@ class RefundDepositGiftTest(GiftIncomeClocksTest):
             provider_account=self.account, payment_status='PAID')
 
     def test_zero_clock_gift_replenishes_deficit_in_real_send_flow(self):
-        deficit = RefundDepositDeficitTest.deficit(self, 200)
+        deficit = test_refund_deposit_deficit.RefundDepositDeficitTest.deficit(self, 200)
         self.configure(0, 0)
         gift = self.send('gift-refund-deficit-zero')
         deficit.refresh_from_db(); self.provider_wallet.refresh_from_db(); self.profile.refresh_from_db()
@@ -34,7 +35,7 @@ class RefundDepositGiftTest(GiftIncomeClocksTest):
         self.assertEqual(RefundDepositIncomeApplication.objects.get(source_transaction=source).applied_amount, 200)
 
     def test_gift_replenishes_only_after_both_clocks(self):
-        deficit = RefundDepositDeficitTest.deficit(self, 200)
+        deficit = test_refund_deposit_deficit.RefundDepositDeficitTest.deficit(self, 200)
         self.configure(1, 2)
         gift = self.send('gift-refund-deficit-delayed')
         self.assertEqual(release_due_income(now=gift.completed_at + timedelta(hours=1)), 0)
@@ -45,7 +46,7 @@ class RefundDepositGiftTest(GiftIncomeClocksTest):
 
     def test_legacy_hold_waiting_for_reconciliation_does_not_starve_due_gift(self):
         from django.utils import timezone
-        deficit = RefundDepositDeficitTest.deficit(self, 200)
+        deficit = test_refund_deposit_deficit.RefundDepositDeficitTest.deficit(self, 200)
         source = Transaction.objects.create(wallet=self.provider_wallet, order=self.order,
             tx_type='INCOME', amount=100, balance_before=0, balance_after=100, remark='订单收入：历史')
         self.provider_wallet.frozen_amount = 100
@@ -65,7 +66,7 @@ class RefundDepositGiftTest(GiftIncomeClocksTest):
         from orders.services import ensure_provider_dispatch_locks, lock_provider_dispatch
         from orders.tests.factories import make_order
         from wallet.refund_recovery_order import reserve
-        deficit = RefundDepositDeficitTest.deficit(self, 200)
+        deficit = test_refund_deposit_deficit.RefundDepositDeficitTest.deficit(self, 200)
         recovery = make_order(self.boss, provider=self.provider, provider_account=self.account,
                               status='GRABBED', payment_status='PAID')
         ensure_provider_dispatch_locks([self.account.pk])
