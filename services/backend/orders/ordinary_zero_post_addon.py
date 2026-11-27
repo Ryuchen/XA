@@ -177,7 +177,7 @@ def verify_addon_refunds_before(order, first, boundary, *, witness_receipt_id=No
                     or max(at for _, _, _, at in decisions) != proposal.accepted_at
                     or (refund.created_at >= first.termination_processed_at
                         and {person.account_id for person in people} != {continuing[0]})
-                    or not tx or tx.wallet.account_id != order.customer_account_id or tx.amount != refund.amount
+                    or not tx or tx.wallet.account_id != order.customer_account_id or not refund.matches_buyer_credit_amount()
                     or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS' or tx.reversal_of_id or tx.reversals.exists()
                     or tx.balance_after != tx.balance_before + tx.amount
                     or tx.operator_account_id != refund.operator_id or tx.operator_id != refund.legacy_operator_id):

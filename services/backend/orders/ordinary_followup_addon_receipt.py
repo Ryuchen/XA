@@ -276,7 +276,7 @@ def verify(run, witness_receipt_id):
             raise ValidationError('加购退款逐段主单收益承担异常')
         after_main[person.pk] = remaining - main_amount
     tx = refund.buyer_transaction
-    if (not tx or tx.wallet.account_id != order.customer_account_id or tx.amount != refund.amount
+    if (not tx or tx.wallet.account_id != order.customer_account_id or not refund.matches_buyer_credit_amount()
             or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
         raise ValidationError('加购退款老板流水异常')

@@ -39,7 +39,7 @@ def addon_segment_facts(payment, as_of):
                 or proposal.amount != refund.amount or not people
                 or refund.buyer_transaction.tx_type != 'REFUND'
                 or refund.buyer_transaction.status != 'SUCCESS'
-                or refund.buyer_transaction.amount != refund.amount
+                or not refund.matches_buyer_credit_amount()
                 or refund.buyer_transaction.wallet_id != payment.buyer_transaction.wallet_id
                 or sum(person.burden for person in people) != refund.amount + refund.rounding_surplus):
             return None

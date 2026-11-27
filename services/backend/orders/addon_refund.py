@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS
 from .aftersale_scope import applies_to, normalize_scope
 from .points_business_access import scoped_addon_refund_action
 from .addon_refund_lifecycle import protect_addon_refund
@@ -252,19 +253,22 @@ def _execution_receipt(proposal, refund):
             or proposal.case.order_id != intent.order_id or refund.amount != proposal.amount or refund.amount <= 0
             or intent.buyer_id != intent.order.customer_account_id or credit.wallet.account_id != intent.buyer_id
             or debit.order_id is not None or debit.wallet.account_id != intent.buyer_id
-            or debit.tx_type != 'PAY' or debit.status != 'SUCCESS' or debit.amount != -intent.amount
+            or debit.tx_type != 'PAY' or debit.status != 'SUCCESS' or debit.coin_units_per_coin != LEGACY_COIN_UNITS
+            or debit.amount != -intent.amount
             or debit.balance_after != debit.balance_before + debit.amount
             or debit.reversal_of_id or debit.reversals.exists()
             or debit.operator_account_id != payment.operator_id
             or credit.wallet_id != debit.wallet_id or credit.order_id is not None
-            or credit.tx_type != 'REFUND' or credit.status != 'SUCCESS' or credit.amount != refund.amount
+            or credit.tx_type != 'REFUND' or credit.status != 'SUCCESS' or not refund.matches_buyer_credit_amount()
             or credit.balance_after != credit.balance_before + credit.amount
             or credit.operator_account_id != refund.operator_id or credit.operator_id != refund.legacy_operator_id
             or not debit.created_at <= credit.created_at <= refund.created_at
             or credit.reversal_of_id or credit.reversals.exists()):
         return None
     return {'refund_id': refund.pk, 'buyer_transaction_id': credit.pk,
-            'amount_raw': refund.amount, 'executed_at': refund.created_at}
+            'amount_raw': refund.amount, 'executed_at': refund.created_at,
+            **({'wallet_amount': credit.amount, 'wallet_coin_units_per_coin': credit.coin_units_per_coin}
+               if credit.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
 
 
 def _data(proposal, *, account=None, execution_income=None, include_execution_receipt=False):

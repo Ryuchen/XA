@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from wallet.money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, convert_coin_units
 
 
 class OrderAddonRefundProposal(models.Model):
@@ -75,13 +76,21 @@ class OrderAddonRefund(models.Model):
     rounding_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                                  related_name='+', null=True, blank=True)
     buyer_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
+    buyer_coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     provider_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                                  related_name='+', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    def matches_buyer_credit_amount(self):
+        tx = self.buyer_transaction
+        units = self.buyer_coin_units_per_coin
+        return tx.coin_units_per_coin == units and tx.amount == convert_coin_units(self.amount, LEGACY_COIN_UNITS, units)
+
     class Meta:
         constraints = [
             models.CheckConstraint(condition=models.Q(amount__gt=0), name='addon_refund_amount_positive'),
+            models.CheckConstraint(condition=models.Q(buyer_coin_units_per_coin__in=(10, 100)),
+                                   name='addon_refund_buyer_coin_units_valid'),
             models.CheckConstraint(condition=models.Q(amount=models.F('addon_pending_deduction') +
                 models.F('main_pending_deduction') + models.F('wallet_deduction') + models.F('deposit_deduction') -
                 models.F('rounding_surplus')),

@@ -81,7 +81,7 @@ def _verified_addon_costs(addons, start, end):
                 tx = refund.buyer_transaction
                 if (refund.proposal.payment_id != addon.pk or refund.proposal.amount != refund.amount
                         or tx.order_id is not None or tx.wallet_id != addon.buyer_transaction.wallet_id
-                        or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS' or tx.amount != refund.amount
+                        or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS' or not refund.matches_buyer_credit_amount()
                         or tx.operator_id != refund.legacy_operator_id or tx.operator_account_id != refund.operator_id
                         or tx.created_at < paid_at or tx.reversal_of_id or tx.reversals.exists()
                         or tx.balance_after != tx.balance_before + tx.amount):
@@ -187,14 +187,14 @@ def period_revenue(start, end):
     for row in related_addons.values():
         tx = row.buyer_transaction
         if (row.paid_at > tx.created_at or tx.order_id is not None or tx.wallet.account_id != row.intent.buyer_id or tx.tx_type != 'PAY'
-                or tx.status != 'SUCCESS' or tx.amount != -row.intent.amount
+                or tx.status != 'SUCCESS' or tx.coin_units_per_coin != LEGACY_COIN_UNITS or tx.amount != -row.intent.amount
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.intent.order_id)
     for row in addon_refunds:
         tx = row.buyer_transaction
         if (row.payment.intent.order_id != row.order_id or row.payment.buyer_transaction.created_at > row.created_at or tx.order_id is not None
                 or tx.wallet_id != row.payment.buyer_transaction.wallet_id or tx.tx_type != 'REFUND'
-                or tx.status != 'SUCCESS' or tx.amount != row.amount
+                or tx.status != 'SUCCESS' or not row.matches_buyer_credit_amount()
                 or not (start <= tx.created_at < end)
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.order_id)

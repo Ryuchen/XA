@@ -92,6 +92,20 @@ class AddonPaymentTests(TestCase):
                 self.assertFalse(item['payment_available'])
         self.assertFalse(Transaction.objects.filter(tx_type='INCOME').exists())
 
+    def test_legacy_intent_never_debits_a_precise_wallet(self):
+        self.wallet.balance = 30000
+        self.wallet.coin_units_per_coin = 100
+        self.wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        from django.db.models import F
+        lots = PointFundingLot.objects.filter(account=self.fixture.boss)
+        lots.update(remaining=F('remaining') * 10, coin_units_per_coin=100)
+        with self.assertRaisesMessage(ValidationError, '加购付款的原报价与钱包单位待核对'):
+            addon_payment.pay(self.intent_id, actor=self.fixture.boss)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 30000)
+        self.assertFalse(OrderAddonPayment.objects.exists())
+        self.assertFalse(Transaction.objects.filter(wallet=self.wallet, tx_type='PAY').exists())
+
     def test_missing_migrated_payment_table_never_allows_settlement(self):
         from stores.db import transaction
         connection = transaction.get_connection()
@@ -245,17 +259,19 @@ class AddonPaymentRaceTests(TransactionTestCase):
     def test_concurrent_payment_debits_once(self):
         fixture = intent_fixture.AddonIntentTests(methodName='test_boss_intent_records_sources_snapshot_and_idempotency_without_payment')
         intent_id, wallet = prepare(fixture)
+        store = resolve_store()
         barrier = Barrier(2)
 
         def pay(_):
             from club_accounts.models import ClubAccount
             close_old_connections()
-            actor = ClubAccount.objects.get(pk=fixture.boss.pk)
-            barrier.wait(timeout=10)
-            result = addon_payment.pay(intent_id, actor=actor)
-            pk = result.pk
-            close_old_connections()
-            return pk
+            try:
+                with store_context(store):
+                    actor = ClubAccount.objects.get(pk=fixture.boss.pk)
+                    barrier.wait(timeout=10)
+                    return addon_payment.pay(intent_id, actor=actor).pk
+            finally:
+                close_old_connections()
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(pay, range(2)))

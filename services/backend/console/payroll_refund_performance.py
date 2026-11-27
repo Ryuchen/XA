@@ -31,8 +31,10 @@ def refund_event_time(refund):
 def addon_payment_time(payment):
     """Verify the debit and return the persisted add-on payment time."""
     from django.utils import timezone
+    from wallet.money import LEGACY_COIN_UNITS
     tx = payment.buyer_transaction
     if (tx.status != 'SUCCESS' or tx.tx_type != 'PAY' or tx.order_id is not None
+            or tx.coin_units_per_coin != LEGACY_COIN_UNITS
             or tx.amount != -payment.intent.amount or tx.wallet.account_id != payment.intent.buyer_id
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id
             or tx.reversals.exists() or not payment.paid_at or timezone.is_naive(payment.paid_at)
@@ -101,7 +103,7 @@ def verify_addon_refund_wallet_event(refund):
     if (paid_at > refund.created_at or refund.payment.buyer_transaction.created_at > refund.created_at
             or refund.payment.intent.order_id != refund.order_id
             or refund.proposal.payment_id != refund.payment_id or refund.proposal.amount != refund.amount
-            or tx.status != 'SUCCESS' or tx.tx_type != 'REFUND' or tx.amount != refund.amount
+            or tx.status != 'SUCCESS' or tx.tx_type != 'REFUND' or not refund.matches_buyer_credit_amount()
             or tx.wallet_id != refund.payment.buyer_transaction.wallet_id or tx.order_id is not None
             or tx.operator_account_id != refund.operator_id or tx.operator_id != refund.legacy_operator_id
             or paid_at > tx.created_at

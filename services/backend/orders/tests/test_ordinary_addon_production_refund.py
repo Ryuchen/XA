@@ -316,7 +316,9 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             self.exercise_paid_addon_without_refund(addon_refund=1000, prefunded=True, gift_funded=True)
         self.assertEqual((Order.objects.using('default').count(), Transaction.objects.using('default').count()), before)
 
-    def exercise_paid_addon_without_refund(self, *, single=False, addon_refund=0, prefunded=False, concurrent_refund=False, deposit_case=False, gift_funded=False):
+    def exercise_paid_addon_without_refund(self, *, single=False, addon_refund=0, prefunded=False,
+                                         concurrent_refund=False, deposit_case=False, gift_funded=False,
+                                         precise_buyer_refund=False):
         from datetime import timedelta
         from unittest.mock import patch
         from django.utils import timezone
@@ -388,7 +390,8 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
         path = f'/api/orders/orders/{order_id}/addons/intents/'
         intent = self.ok(self.client.post(path, {'addon_id': extra.pk, 'unit': 'HOUR', 'quantity': 1,
             'configuration_version': 1, 'provider_account_id': second_account.pk, 'request_id': 'plain-addon',
-            'expected_amount': 1000, 'gift_balance_amount': 500 if gift_funded == 'mixed' else (0 if prefunded and not gift_funded else 1000),
+            'expected_amount': 1000, 'gift_balance_amount': 500 if gift_funded == 'mixed' else (
+                0 if precise_buyer_refund or prefunded and not gift_funded else 1000),
             'compensation_balance_amount': 0}, format='json'))
         self.assertTrue(intent['payment_available'])
         payment_id = self.ok(self.client.post(path + str(intent['id']) + '/pay/', {}, format='json'))['payment_id']
@@ -452,6 +455,59 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
                 self.login(user)
                 self.ok(self.client.post(decision, {'accepted': True}, format='json'))
             self.login(self.admin)
+            if precise_buyer_refund:
+                from console.payroll_refund_performance import verify_addon_refund_wallet_event
+                from console.roi_period import period_revenue
+                from orders.models import OrderAddonPayment
+                from wallet.models import Transaction
+
+                buyer = get_wallet(user=self.boss, account=self.accounts[self.boss.pk])
+                wallet_fields = ('balance', 'frozen_amount', 'total_gift', 'total_recharge')
+                for field in wallet_fields:
+                    setattr(buyer, field, getattr(buyer, field) * 10)
+                buyer.coin_units_per_coin = 100
+                buyer.save(update_fields=['coin_units_per_coin', *wallet_fields])
+                before_balance = buyer.balance
+                payment = OrderAddonPayment.objects.get(pk=payment_id)
+                allocation = payment.allocations.select_related('lot').get()
+                old_remaining, old_gift = allocation.lot.remaining, allocation.lot.gift_remaining
+                self.assertEqual((allocation.kind, allocation.amount, payment.buyer_transaction.coin_units_per_coin),
+                                 ('PREPAID', 1000, 10))
+                result = self.ok(self.client.post(execute, {}, format='json'))
+                refund = OrderAddonRefund.objects.get(payment=payment)
+                self.assertEqual((refund.amount, refund.addon_pending_deduction, refund.main_pending_deduction,
+                                  refund.wallet_deduction, refund.deposit_deduction), (1000, 800, 200, 0, 0))
+                credit = refund.buyer_transaction
+                self.assertEqual((credit.amount, credit.coin_units_per_coin, credit.balance_before, credit.balance_after),
+                                 (10000, 100, before_balance, before_balance + 10000))
+                allocation.refresh_from_db()
+                self.assertEqual((allocation.refunded_amount, allocation.lot.coin_units_per_coin, allocation.lot.remaining,
+                                  allocation.lot.gift_remaining), (1000, 100, old_remaining * 10 + 10000, old_gift * 10))
+                self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'],
+                                 result['execution_receipt'])
+                self.assertEqual(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
+                                 ['execution_receipt'], result['execution_receipt'])
+                self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/',
+                    {'resolution': '加购退款完成'}, format='json'))
+                self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'],
+                                 result['execution_receipt'])
+                refund_time = credit.created_at
+                revenue = period_revenue(refund_time, refund_time + timedelta(seconds=1))
+                self.assertEqual(revenue['refunded_units'], 1000)
+                self.assertEqual(verify_addon_refund_wallet_event(refund).pk, credit.pk)
+                Transaction.objects.filter(pk=payment.buyer_transaction_id).update(coin_units_per_coin=100)
+                revenue = period_revenue(refund_time, refund_time + timedelta(seconds=1))
+                self.assertIsNone(revenue['refunded_units'])
+                self.assertIn(order_id, revenue['invalid_order_ids'])
+                self.assertNotEqual(self.client.post(execute, {}, format='json').status_code, 200)
+                Transaction.objects.filter(pk=payment.buyer_transaction_id).update(coin_units_per_coin=10)
+                Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+                self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
+                                  ['execution_receipt'])
+                self.assertNotEqual(self.client.post(execute, {}, format='json').status_code, 200)
+                buyer.refresh_from_db()
+                self.assertEqual(buyer.balance, before_balance + 10000)
+                return
             if deposit_case:
                 from wallet.models import RefundDepositDeficit
                 with patch('wallet.refund_deposit.RefundDepositDeficit.objects.create', side_effect=RuntimeError('deposit write failed')):
@@ -769,6 +825,22 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             self.login = bound_login
             self.exercise_paid_addon_without_refund(single=True, addon_refund=500, prefunded=True)
         self.assertEqual((Order.objects.using('default').count(), Transaction.objects.using('default').count()), before)
+
+
+@override_settings(**prior.OrdinaryRefundWithoutAddonFundingTest._overridden_settings)
+class PreciseAddonRefundTest(APITestCase):
+    setUp = flow.ReleaseFlowTest.setUp
+    login = flow.ReleaseFlowTest.login
+    ok = flow.ReleaseFlowTest.ok
+    recharge = flow.ReleaseFlowTest.recharge
+    exercise_paid_addon_without_refund = OrdinaryAddonProductionRefundTest.exercise_paid_addon_without_refund
+
+    @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
+        SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
+        ADDON_PAYMENT_INTERNAL_TESTING=False, ADDON_ORDER_FUNDING_INTERNAL_TESTING=False,
+        ADDON_SETTLEMENT_INTERNAL_TESTING=False, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=False)
+    def test_legacy_principal_addon_refunds_to_upgraded_buyer_wallet(self):
+        self.exercise_paid_addon_without_refund(single=True, addon_refund=1000, precise_buyer_refund=True)
 
 
 @override_settings(**prior.OrdinaryRefundWithoutAddonFundingTest._overridden_settings)

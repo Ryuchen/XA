@@ -7,6 +7,7 @@ from stores.db import transaction
 from engagement.models import PointFundingLot
 from users.models import EscortProfile
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from .addon_refund import _locked, _source_plan
 from .financial_lock import lock_order_money
@@ -322,6 +323,26 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if not order:
         raise ValidationError('订单不存在')
     lock_order_money()
+    receipts = OrderAddonRefund.objects.filter(order=order, payment_id=payment_id, proposal_id=proposal_id)
+    precise_receipt = receipts.exclude(buyer_coin_units_per_coin=LEGACY_COIN_UNITS,
+                                     buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
+    if precise_receipt:
+        from .addon_payment import verify_receipt
+        from .addon_refund import _execution_receipt
+        from .models import OrderPointsFundingAllocation
+        if not _execution_receipt(precise_receipt.proposal, precise_receipt):
+            raise ValidationError('原加购退款钱包凭证待核对')
+        if OrderPointsFundingAllocation.objects.filter(service_order=order,
+                created_at__lte=precise_receipt.created_at).exists():
+            raise ValidationError('原加购退款的补资凭证待核对')
+        verify_receipt(precise_receipt.payment)
+        from .addon_refund_share_allocation import verify as verify_share_allocations
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        try:
+            verify_share_allocations(precise_receipt)
+        except DjangoValidationError as exc:
+            raise ValidationError('原加购退款的逐份额凭证待核对') from exc
+        return precise_receipt
     from .points_addon_receipt_usage import prelock as prelock_addon_receipts
     usage_receipts = prelock_addon_receipts(order, payment_id=payment_id)
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
@@ -332,8 +353,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     transferred_addon = ordinary_transfer_permits(order, allow_addon_refund=True, allow_addon_handover=True)
     if not (enabled() or production_addon or transferred_addon):
         raise ValidationError('加购退款和整单结算尚未开放')
-    previous = (OrderAddonRefund.objects.select_for_update().filter(
-        order=order, payment_id=payment_id, proposal_id=proposal_id).first())
+    previous = receipts.select_for_update().first()
     if replay_only and not previous:
         raise ValidationError('原加购退款凭证缺失')
     if previous:
@@ -731,6 +751,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         if not profile:
             raise ValidationError('陪玩资料不存在')
         provider_wallet = get_wallet(account_id=person.account_id, user_id=profile.user_id, for_update=True, create=False)
+        if outstanding and provider_wallet and provider_wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+            raise ValidationError('加购退款的陪玩扣款单位待核对')
         available_wallet = provider_wallet.balance if provider_wallet and provider_wallet.is_active else 0
         wallet_deduction = min(outstanding, available_wallet)
         outstanding -= wallet_deduction
@@ -836,6 +858,19 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     buyer = get_wallet(account_id=payment.intent.buyer_id, user_id=order.customer_id, for_update=True, create=False)
     if not buyer or not buyer.is_active:
         raise ValidationError('老板钱包不可用')
+    buyer_units = buyer.coin_units_per_coin
+    wallet_amount = convert_coin_units(proposal.amount, LEGACY_COIN_UNITS, buyer_units)
+    from .models import OrderPointsFundingAllocation
+    if buyer_units != LEGACY_COIN_UNITS and (
+            not production_addon or transferred_addon or needs_integrated_processing(order)
+            or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
+            or proposal.amount != payment.intent.amount or payment.refund_records.exists() or payment.handovers.exists()
+            or usage_receipts or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
+            or any(wallet_deduction or deposit_deduction for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
+            or payment.allocations.exclude(kind='PREPAID').exists()
+            or buyer.pk != payment.buyer_transaction.wallet_id
+            or buyer.balance + wallet_amount > coin_amount_limit(buyer_units)):
+        raise ValidationError('加购退款的本金或钱包单位待核对')
     from engagement.refunds import lock_refund_vip_operation
     vip_operation = lock_refund_vip_operation()
     allocations = {row.pk: row for row in payment.allocations.select_for_update().order_by('pk')}
@@ -843,21 +878,25 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         pk__in={item.lot_id for item in allocations.values()}, account_id=payment.intent.buyer_id).order_by('pk')}
     if len(lots) != len({item.lot_id for item in allocations.values()}):
         raise ValidationError('原付款资金来源不存在')
+    from engagement.services import funding_lot_in_units
     for part in proposal.source_plan:
         allocation = allocations[part['allocation_id']]
         lot, amount = lots[allocation.lot_id], part['amount_raw']
-        lot.remaining += amount
-        fields = ['remaining']
+        if buyer_units != LEGACY_COIN_UNITS and lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None:
+            raise ValidationError('原充值批次赠送余额待核对')
+        fields = {'remaining', *funding_lot_in_units(lot, buyer_units)}
+        restored = convert_coin_units(amount, LEGACY_COIN_UNITS, buyer_units)
+        lot.remaining += restored
         if lot.kind == PointFundingLot.Kind.RECHARGE and allocation.kind == 'GIFT':
-            lot.gift_remaining += amount
-            fields.append('gift_remaining')
+            lot.gift_remaining += restored
+            fields.add('gift_remaining')
         lot.save(update_fields=fields)
         allocation.refunded_amount += amount
         allocation.save(update_fields=['refunded_amount'])
     before = buyer.balance
-    buyer.balance += proposal.amount
+    buyer.balance += wallet_amount
     buyer.save(update_fields=['balance', 'updated_at'])
-    buyer_tx = Transaction.objects.create(wallet=buyer, amount=proposal.amount, tx_type='REFUND',
+    buyer_tx = Transaction.objects.create(wallet=buyer, amount=wallet_amount, tx_type='REFUND', coin_units_per_coin=buyer_units,
         balance_before=before, balance_after=buyer.balance, operator=legacy_operator, operator_account=operator,
         remark=f'订单 {order.order_no} 加购退款')
     for person, profile, provider_wallet, deductions, main_pending, wallet_deduction, deposit_deduction in plans:
@@ -883,7 +922,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         wallet_deduction=sum(row.wallet_deduction for row in participants),
         deposit_deduction=sum(row.deposit_deduction for row in participants),
         rounding_surplus=sum(row.burden for row in participants) - proposal.amount,
-        buyer_transaction=buyer_tx, provider_transaction=participants[0].provider_transaction if len(participants) == 1 else None)
+        buyer_transaction=buyer_tx, buyer_coin_units_per_coin=buyer_units,
+        provider_transaction=participants[0].provider_transaction if len(participants) == 1 else None)
     if zero_wallet_states:
         from .models import AddonRefundZeroWalletEvidence, AddonRefundParticipantZeroWalletEvidence
         if len(participants) == 1:

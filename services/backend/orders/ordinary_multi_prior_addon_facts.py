@@ -34,7 +34,7 @@ def verify(order, boundary):
             raise ValidationError('普通主单前加购付款或退款流水异常') from exc
         buyer_tx = refund.buyer_transaction
         if (not buyer_tx or buyer_tx.wallet.account_id != order.customer_account_id
-                or buyer_tx.amount != refund.amount or buyer_tx.tx_type != 'REFUND' or buyer_tx.status != 'SUCCESS'
+                or not refund.matches_buyer_credit_amount() or buyer_tx.tx_type != 'REFUND' or buyer_tx.status != 'SUCCESS'
                 or buyer_tx.balance_after != buyer_tx.balance_before + buyer_tx.amount
                 or buyer_tx.operator_account_id != refund.operator_id or buyer_tx.operator_id != refund.legacy_operator_id
                 or buyer_tx.reversal_of_id or buyer_tx.reversals.exists()):

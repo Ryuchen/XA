@@ -18,6 +18,7 @@ from engagement.models import PointFundingLot
 from engagement.services import _funding_lot_parts
 from stores.db import transaction
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.services import get_wallet
 
 from .addon_intents import _commission, _hash
@@ -205,7 +206,8 @@ def verify_receipt(payment):
     """Reconcile a posted debit without using today's catalogue price."""
     intent, tx = payment.intent, payment.buyer_transaction
     if (tx.order_id is not None or tx.wallet.account_id != intent.buyer_id or tx.tx_type != 'PAY'
-            or tx.status != 'SUCCESS' or tx.amount != -intent.amount or tx.reversal_of_id
+            or tx.status != 'SUCCESS' or tx.coin_units_per_coin != LEGACY_COIN_UNITS
+            or tx.amount != -intent.amount or tx.reversal_of_id
             or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount
             or tx.operator_account_id != payment.operator_id or payment.principal != intent.principal
             or not isinstance(payment.benefit_terms, dict)):
@@ -233,7 +235,7 @@ def verify_receipt(payment):
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk
                 or refund.proposal.status != 'ACCEPTED'
                 or customer_tx.wallet_id != tx.wallet_id or customer_tx.tx_type != 'REFUND'
-                or customer_tx.order_id is not None or customer_tx.status != 'SUCCESS' or customer_tx.amount != refund.amount
+                or customer_tx.order_id is not None or customer_tx.status != 'SUCCESS' or not refund.matches_buyer_credit_amount()
                 or customer_tx.balance_after != customer_tx.balance_before + customer_tx.amount):
             raise ValidationError('加购退款流水待核对')
         people = list(refund.proposal.participants.select_related('provider_transaction__wallet'))
@@ -309,6 +311,8 @@ def _validate_unpaid(order, intent, wallet, *, lock):
     if any(applies_to(case, intent.provider_id) for case in order.aftersales.filter(status='OPEN')):
         raise ValidationError('该陪玩的售后尚未处理，请先核对')
     fee, plan = _commission_plan(intent, 0)
+    if wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ValidationError('加购付款的原报价与钱包单位待核对')
     if not wallet or not wallet.is_active or wallet.balance < intent.amount:
         raise ValidationError('钱包不可用或余额不足')
     lots, allocations = _plan_lots(wallet, intent, lock=lock)
