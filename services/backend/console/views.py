@@ -3564,10 +3564,9 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def recharge_quote(self, request):
         from engagement.recharge_pricing import recharge_quote
         from rest_framework import serializers
-        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
-        from wallet.recharge_receipts import recharge_units
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         try:
-            units = recharge_units(request.query_params.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            units = submitted_coin_units(request.query_params.get('coin_units_per_coin', LEGACY_COIN_UNITS))
             amount = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(units)).run_validation(
                 request.query_params.get('amount'))
             quote = recharge_quote(amount, units)
@@ -3614,9 +3613,14 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'])
     def adjust(self, request, pk=None):
         from rest_framework import serializers
+        from wallet.adjustment_receipts import (AdjustmentReceiptError, SCOPE, adjustment_fingerprint,
+                                                find_adjustment_receipt, save_adjustment_receipt)
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         try:
-            amount = serializers.IntegerField(min_value=-2147483647, max_value=2147483647).run_validation(request.data.get('amount'))
-        except serializers.ValidationError:
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            limit = coin_amount_limit(units)
+            amount = serializers.IntegerField(min_value=-limit, max_value=limit).run_validation(request.data.get('amount'))
+        except (serializers.ValidationError, ValueError):
             return Response({'code': 400, 'msg': f'请输入合法的{current_currency_name()}调账金额'})
         if amount == 0:
             return Response({'code': 400, 'msg': '调账金额不能为 0'})
@@ -3629,6 +3633,28 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if balance_kind not in valid_kinds:
             return Response({'code': 400, 'msg': '请选择有效的资金类型'}, status=400)
 
+        key = request.data.get('client_request_id')
+        precise = units != LEGACY_COIN_UNITS
+        fingerprint = adjustment_fingerprint(pk, amount, balance_kind, remark, units) if precise else None
+
+        def replay(*, lock=False):
+            if precise:
+                try:
+                    result = find_adjustment_receipt(request.account, key, fingerprint, pk, amount, remark, lock=lock)
+                except AdjustmentReceiptError as exc:
+                    return Response({'code': 409, 'msg': str(exc)}, status=409)
+                if result is not None:
+                    return Response({'code': 0, 'data': result, 'replayed': True, 'msg': '已恢复原调账回执'})
+            else:
+                used, reason = peek_fund_write(account=request.account, request_id=key)
+                if used:
+                    return Response({'code': 409, 'msg': reason}, status=409)
+            return None
+
+        if precise:
+            recovered = replay()
+            if recovered is not None:
+                return recovered
         lifecycle_provider = None
         wallet_identity = None
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
@@ -3636,9 +3662,10 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 'account_id', 'account__account_type', 'user__role').first()
             if wallet_identity and (wallet_identity['account__account_type'] == ClubAccount.AccountType.PROVIDER
                                     or (not wallet_identity['account_id'] and wallet_identity['user__role'] == User.Role.PROVIDER)):
-                replayed, reason = peek_fund_write(account=request.account, request_id=request.data.get('client_request_id'))
-                if replayed:
-                    return Response({'code': 409, 'msg': reason}, status=409)
+                if not precise:
+                    recovered = replay()
+                    if recovered is not None:
+                        return recovered
                 lifecycle_provider = ClubAccount.objects.filter(pk=wallet_identity['account_id'],
                     account_type=ClubAccount.AccountType.PROVIDER).first()
                 if not lifecycle_provider:
@@ -3667,9 +3694,12 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': '钱包归属已变化，请刷新后重试'}, status=409)
             if is_provider and balance_kind != PointFundingLot.Kind.PREPAID:
                 return Response({'code': 400, 'msg': '陪玩钱包调账不支持老板资金类型'}, status=400)
-            replayed, reason = peek_fund_write(account=request.account, request_id=request.data.get('client_request_id'))
-            if replayed:
-                return Response({'code': 409, 'msg': reason}, status=409)
+            recovered = replay(lock=True)
+            if recovered is not None:
+                return recovered
+            if wallet.coin_units_per_coin != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_COIN_UNITS_CHANGED',
+                                 'msg': '钱包记账单位已变化，请刷新后核对调账金额'}, status=409)
             if lifecycle_provider and (wallet.account_id != lifecycle_provider.pk
                                        or not provider_membership_current(lifecycle_provider)):
                 return Response({'code': 409, 'msg': '陪玩账号或钱包归属已变化，请刷新后重试'}, status=409)
@@ -3677,13 +3707,12 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 403, 'msg': '该钱包已停用，无法调账'}, status=403)
             if wallet.balance + amount < 0:
                 return Response({'code': 400, 'msg': '调账后余额不能为负'})
-            if wallet.balance + amount > 2147483647:
+            if wallet.balance + amount > limit:
                 return Response({'code': 400, 'msg': '调账后余额超过系统范围'}, status=400)
             if amount > 0 and not wallet.account_id and balance_kind != PointFundingLot.Kind.PREPAID:
                 return Response({'code': 400, 'msg': '该旧账号尚未关联门店账户，暂不能登记赠送或赔款'}, status=400)
             allowed, reason = claim_fund_write(
-                account=request.account, request_id=request.data.get('client_request_id'),
-                scope='admin.adjust', fingerprint=f'{wallet.pk}:{amount}:{balance_kind}:{remark}',
+                account=request.account, request_id=key, scope=SCOPE,
             )
             if not allowed:
                 return Response({'code': 409, 'msg': reason}, status=409)
@@ -3693,6 +3722,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             tx = Transaction.objects.create(
                 wallet=wallet,
                 amount=amount,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.ADJUST,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
@@ -3703,9 +3733,11 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if not is_provider:
                 from engagement.services import record_wallet_adjustment
                 record_wallet_adjustment(wallet=wallet, tx=tx, kind=balance_kind)
+            result = (save_adjustment_receipt(request.account, key, fingerprint, wallet, tx)
+                      if precise else self.get_serializer(wallet).data)
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda: notify_wallet_update(wallet))
-        return Response({'code': 0, 'data': self.get_serializer(wallet).data, 'msg': '调账成功'})
+        return Response({'code': 0, 'data': result, 'msg': '调账成功'})
 
     @action(detail=False, methods=['post'])
     def recharge(self, request):
@@ -3717,11 +3749,11 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """
         from wallet.recharge_receipts import (
             RechargeReplayError, find as find_recharge, fingerprints as recharge_fingerprints,
-            receipt_key, recharge_units, restore_by_receipt, save as save_recharge_receipt,
+            receipt_key, restore_by_receipt, save as save_recharge_receipt,
         )
-        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         try:
-            units = recharge_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
         except ValueError as exc:
             return Response({'code': 400, 'msg': str(exc)}, status=400)
         limit = coin_amount_limit(units)

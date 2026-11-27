@@ -234,13 +234,28 @@ def _funding_lot_parts(lot, recharge_gifts):
     return parts
 
 
-def _decrease_funding_lot(lot, amount):
+def funding_lot_in_units(lot, units):
+    """Rescale a locked live balance without touching original allocation or closure facts."""
+    if lot.coin_units_per_coin > units:
+        raise ValidationError('资金批次单位高于当前钱包，请先核对')
+    if lot.coin_units_per_coin == units:
+        return []
+    lot.remaining = convert_coin_units(lot.remaining, lot.coin_units_per_coin, units)
+    fields = ['remaining', 'coin_units_per_coin']
+    if lot.gift_remaining is not None:
+        lot.gift_remaining = convert_coin_units(lot.gift_remaining, lot.coin_units_per_coin, units)
+        fields.append('gift_remaining')
+    lot.coin_units_per_coin = units
+    return fields
+
+
+def _decrease_funding_lot(lot, amount, *, units=None):
     """Legacy FIFO consumes principal before gift on an initialized lot."""
-    fields = ['remaining']
+    fields = {'remaining', *funding_lot_in_units(lot, units or lot.coin_units_per_coin)}
     if lot.gift_remaining is not None:
         gift_used = max(0, amount - (lot.remaining - lot.gift_remaining))
         lot.gift_remaining -= gift_used
-        fields.append('gift_remaining')
+        fields.add('gift_remaining')
     lot.remaining -= amount
     lot.save(update_fields=fields)
 
@@ -325,8 +340,10 @@ def record_wallet_adjustment(*, wallet, tx, kind):
         account_id=wallet.account_id, remaining__gt=0,
     ).order_by('id')
     for lot in lots:
-        removed = min(left, lot.remaining)
-        _decrease_funding_lot(lot, removed)
+        if lot.coin_units_per_coin > tx.coin_units_per_coin:
+            raise ValidationError('资金批次单位高于当前钱包，请先核对')
+        removed = min(left, convert_coin_units(lot.remaining, lot.coin_units_per_coin, tx.coin_units_per_coin))
+        _decrease_funding_lot(lot, removed, units=tx.coin_units_per_coin)
         left -= removed
         if not left:
             break

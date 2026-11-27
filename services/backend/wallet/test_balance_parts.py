@@ -4,6 +4,7 @@ import os
 from tempfile import TemporaryDirectory
 from unittest import skipUnless
 
+from django.db import connection
 from django.test import TransactionTestCase, override_settings
 from PIL import Image
 from rest_framework.test import APIClient
@@ -13,6 +14,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from engagement.models import PointFundingLot, RechargePackage
 from orders.tests.factories import make_console_user, make_provider, make_service
+from wallet.models import IdempotencyKey, RechargeRecord, Transaction, Wallet
 from wallet.services import get_wallet
 
 
@@ -145,3 +147,85 @@ class WalletBalancePartsTest(TransactionTestCase):
         self.adjust(300, PointFundingLot.Kind.COMPENSATION)
         self.adjust(-250, PointFundingLot.Kind.PREPAID)
         self.assertParts(1150, 750, 100, 300)
+
+    def test_hundredths_adjustment_debits_a_legacy_lot_and_recovers_the_original_receipt(self):
+        self.recharge()
+        original = RechargeRecord.objects.get(account=self.boss)
+        lot = PointFundingLot.objects.get(account=self.boss, source_key=f'recharge:{original.pk}')
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=11000,
+                                                         total_recharge=10000, total_gift=1000)
+        endpoint = f'/api/admin/wallets/{self.wallet.pk}/adjust/'
+        intent = {'amount': -1, 'balance_kind': 'PREPAID', 'remark': '核对旧批次差额',
+                  'client_request_id': self.next_id('hundredths-adjust')}
+
+        mismatch = self.operator.post(endpoint, intent, format='json')
+        self.assertEqual(mismatch.status_code, 409, mismatch.data)
+        self.assertFalse(IdempotencyKey.objects.filter(request_id=intent['client_request_id']).exists())
+        intent['coin_units_per_coin'] = 100
+        response = self.operator.post(endpoint, intent, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        receipt = response.data['data']
+        self.assertEqual((receipt['balance'], receipt['coin_units_per_coin']), (10999, 100))
+        self.assertParts(10999, 9999, 1000, 0)
+        lot.refresh_from_db()
+        self.assertEqual((lot.remaining, lot.gift_remaining, lot.coin_units_per_coin), (10999, 1000, 100))
+        self.assertEqual((original.recharge_tx.amount, original.recharge_tx.coin_units_per_coin), (1000, 10))
+
+        credit = {**intent, 'amount': 7, 'balance_kind': 'COMPENSATION', 'client_request_id': self.next_id('credit-tail')}
+        posted = self.operator.post(endpoint, credit, format='json')
+        self.assertEqual(posted.data['code'], 0, posted.data)
+        self.assertParts(11006, 9999, 1000, 7)
+        compensating = PointFundingLot.objects.get(account=self.boss, kind=PointFundingLot.Kind.COMPENSATION)
+        self.assertEqual((compensating.remaining, compensating.coin_units_per_coin), (7, 100))
+        exact_retry = self.operator.post(endpoint, intent, format='json')
+        self.assertTrue(exact_retry.data['replayed'], exact_retry.data)
+        self.assertEqual(exact_retry.data['data'], receipt)
+        duplicate = self.operator.post(endpoint, {**intent, 'amount': -2}, format='json')
+        self.assertEqual(duplicate.status_code, 409, duplicate.data)
+        self.assertEqual(list(Transaction.objects.filter(wallet=self.wallet, tx_type='ADJUST').order_by('pk').values_list(
+            'amount', 'balance_before', 'balance_after', 'coin_units_per_coin')), [(-1, 11000, 10999, 100), (7, 10999, 11006, 100)])
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
+    def test_concurrent_hundredths_adjustment_recovers_one_posting(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+        from django.db import close_old_connections
+        from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+        from stores.db import transaction
+
+        require_disposable_mysql(connection)
+        self.recharge()
+        wallet_id = self.wallet.pk
+        Wallet.objects.filter(pk=wallet_id).update(coin_units_per_coin=100, balance=11000,
+                                                   total_recharge=10000, total_gift=1000)
+        token = issue_account_tokens(self.staff_account)[0]
+        path = f'/api/admin/wallets/{wallet_id}/adjust/'
+        payload = {'amount': -1, 'coin_units_per_coin': 100, 'remark': '核对并发调账',
+                   'client_request_id': self.next_id('concurrent-adjust')}
+
+        def submit():
+            close_old_connections()
+            try:
+                response = APIClient(HTTP_AUTHORIZATION='Bearer ' + token).post(path, payload, format='json')
+                return response.status_code, response.data
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with transaction.atomic():
+                Wallet.objects.select_for_update().get(pk=wallet_id)
+                attempts = [pool.submit(submit) for _ in range(2)]
+                deadline = monotonic() + 8
+                while monotonic() < deadline and not any(attempt.done() for attempt in attempts):
+                    if len(mysql_locking_sessions(connection, Wallet._meta.db_table)) == 2:
+                        break
+                    sleep(0.05)
+                else:
+                    self.fail('两个调账请求都应等待同一个钱包锁')
+            results = [attempt.result(timeout=15) for attempt in attempts]
+
+        self.assertEqual([status for status, _ in results], [200, 200])
+        self.assertEqual(sum(data.get('replayed', False) for _, data in results), 1)
+        self.assertEqual(results[0][1]['data'], results[1][1]['data'])
+        self.assertEqual(Transaction.objects.filter(wallet_id=wallet_id, tx_type='ADJUST').count(), 1)
+        self.assertParts(10999, 9999, 1000, 0)

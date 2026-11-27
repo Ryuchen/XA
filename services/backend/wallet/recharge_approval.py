@@ -58,10 +58,12 @@ def _verify_completed(record, approval, wallet):
             or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin < record.coin_units_per_coin
             or tx.amount != convert_coin_units(amount, record.coin_units_per_coin, tx.coin_units_per_coin)
             or tx.operator_account_id != approval.decided_by_id
-            or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()
-            or not PointFundingLot.objects.filter(account_id=record.account_id,
-                source_key=f'wallet-adjust:{tx.pk}', kind=PointFundingLot.Kind.GIFT,
-                coin_units_per_coin=tx.coin_units_per_coin).exists()):
+            or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
+        raise RechargeApprovalError('审批赠送流水或资金来源待核对')
+    lot = PointFundingLot.objects.filter(account_id=record.account_id, source_key=f'wallet-adjust:{tx.pk}',
+                                        kind=PointFundingLot.Kind.GIFT).first()
+    if (not lot or lot.coin_units_per_coin < tx.coin_units_per_coin
+            or lot.remaining > convert_coin_units(tx.amount, tx.coin_units_per_coin, lot.coin_units_per_coin)):
         raise RechargeApprovalError('审批赠送流水或资金来源待核对')
 
 

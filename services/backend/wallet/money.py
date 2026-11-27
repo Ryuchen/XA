@@ -9,6 +9,12 @@ COIN_UNIT_CHOICES = ((LEGACY_COIN_UNITS, '十分位'), (COIN_HUNDREDTHS, '百分
 LEGACY_AMOUNT_LIMIT = 2_147_483_647
 
 
+def submitted_coin_units(value):
+    if type(value) in (int, str) and str(value) in (str(LEGACY_COIN_UNITS), str(COIN_HUNDREDTHS)):
+        return int(value)
+    raise ValueError('店币金额单位无效，请重新载入钱包')
+
+
 def convert_coin_units(amount, source_units, target_units):
     """Convert signed amounts exactly between the supported ledger units."""
     if (type(amount) is not int

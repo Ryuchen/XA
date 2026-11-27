@@ -19,12 +19,6 @@ class RechargeReplayError(ValueError):
     pass
 
 
-def recharge_units(value):
-    if type(value) in (int, str) and str(value) in (str(LEGACY_COIN_UNITS), str(COIN_HUNDREDTHS)):
-        return int(value)
-    raise ValueError('充值金额单位无效，请重新载入钱包')
-
-
 def _fingerprint(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=False).encode()).hexdigest()

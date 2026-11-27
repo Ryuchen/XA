@@ -144,6 +144,33 @@ class RechargePricingTest(APITestCase):
         self.assertEqual(wallet_funding_parts(wallet), {'prepaid_balance': 1050, 'gift_balance': 80, 'compensation_balance': 0})
         self.assertTrue(self.client.post(path, payload, format='json').data['data']['replayed'])
 
+    def test_legacy_approved_gift_remains_provable_after_lot_precision_change(self):
+        from engagement.models import PointFundingLot
+
+        path = '/api/admin/wallets/recharge/'
+        payment = {'account_id': self.boss.pk, 'amount': 105, 'gift_amount': 8,
+                   'trade_no': 'approved-legacy-gift', 'client_request_id': 'approved-legacy-gift'}
+        posted = self.client.post(path, payment, format='json')
+        self.assertTrue(posted.data['data']['gift_approval_pending'], posted.data)
+        record = RechargeRecord.objects.get()
+        approval_path = f'/api/admin/recharge-records/{record.pk}/gift-decision/'
+        decision = {'decision': 'APPROVED', 'reason': '核对原赠送'}
+        self.assertEqual(self.manager.post(approval_path, decision, format='json').status_code, 200)
+        wallet = record.recharge_tx.wallet
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=1130, total_recharge=1050, total_gift=80)
+        adjusted = self.client.post(f'/api/admin/wallets/{wallet.pk}/adjust/', {
+            'amount': -1051, 'coin_units_per_coin': 100, 'remark': '核对已记账余额', 'client_request_id': 'adjust-legacy-gift',
+        }, format='json')
+        self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+        self.assertEqual(adjusted.data['data']['balance'], 79)
+        record.refresh_from_db()
+        lot = PointFundingLot.objects.get(source_key=f'wallet-adjust:{record.gift_tx_id}')
+        self.assertEqual((lot.remaining, lot.coin_units_per_coin), (79, 100))
+        self.assertEqual((record.gift_tx.amount, record.gift_tx.coin_units_per_coin), (8, 10))
+        self.assertEqual(self.manager.post(approval_path, decision, format='json').status_code, 200)
+        replay = self.client.post(path, payment, format='json')
+        self.assertTrue(replay.data['data']['replayed'], replay.data)
+
     @override_settings(RECHARGE_RECEIPT_NOTICE_RECOVERY_ENABLED=True, RECHARGE_GIFT_DECISION_NOTICE_RECOVERY_ENABLED=True)
     def test_hundredths_gift_approval_records_sub_tenth_and_cash_evidence(self):
         from console.payroll_calculation import eligible_recharges
