@@ -11,6 +11,7 @@ from club_accounts.models import LegacyAccountMap
 from orders.direct_payment_models import DirectPaymentIntent
 from orders.models import OrderProvider, OrderRefund
 from .models import Transaction
+from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 REVIEW = 'REVIEW'
 WAITING = 'WAITING'
@@ -82,7 +83,8 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                     has_reversal=Exists(reversals),
                     is_referral=Case(When(Q(remark__startswith='推荐分佣：') | Q(remark__startswith='礼物推荐分佣：'), then=Value(True)),
                                      default=Value(False), output_field=BooleanField())).values('order_id', 'wallet__user_id',
-                    'wallet__account_id', 'tx_type', 'is_referral', 'order__precise_settlement__id').annotate(total=Sum('amount'), count=Count('id'),
+                    'wallet__account_id', 'tx_type', 'is_referral', 'coin_units_per_coin',
+                    'order__precise_settlement__id').annotate(total=Sum('amount'), count=Count('id'),
                                                                bad=Count('id', filter=bad)):
                 entries[row['order_id']].append(row)
             detailed_orders = [order for order in chunk if order.pk in detailed_ids]
@@ -253,7 +255,8 @@ def _order_settlement_status(order):
             return REVIEW
         return WAITING
     payments = [entry for entry in order._display_entries if entry['tx_type'] == 'PAY']
-    if (len(payments) != 1 or payments[0]['count'] != 1 or payments[0]['total'] != -order.amount
+    if (len(payments) != 1 or payments[0]['count'] != 1 or payments[0]['coin_units_per_coin'] != LEGACY_COIN_UNITS
+            or payments[0]['total'] != -order.amount
             or (order.customer_id and payments[0]['wallet__user_id'] != order.customer_id)
             or (order.customer_id and order.customer_account_id and order._display_legacy_accounts.get(order.customer_id) != order.customer_account_id)
             or (order.customer_account_id and order.customer_account_id != (
@@ -316,10 +319,26 @@ def _order_settlement_status(order):
         if amount == 0:
             if credits:
                 return REVIEW
-        elif (len(credits) != 1 or credits[0]['total'] != amount
+        elif (len(credits) != 1 or credits[0]['count'] != 1 or credits[0]['total'] != convert_coin_units(
+                amount, LEGACY_COIN_UNITS, credits[0]['coin_units_per_coin'])
               or (account_id and account_id != (credits[0]['wallet__account_id']
                                                 or order._display_legacy_accounts.get(user_id)))):
             return REVIEW
+    if any(entry['coin_units_per_coin'] == COIN_HUNDREDTHS and entry['tx_type'] in ('INCOME', 'SHOP_INCOME')
+           for entry in order._display_entries):
+        from orders.precise_settlement import legacy_wallet_conversion_supported
+        if not legacy_wallet_conversion_supported(order, active):
+            return REVIEW
+        shops = list(order.transactions.filter(tx_type=Transaction.TxType.SHOP_INCOME).select_related('wallet__user')[:2])
+        if len(shops) != (1 if order.shop_income else 0):
+            return REVIEW
+        if shops:
+            shop = shops[0]
+            if (shop.status != Transaction.Status.SUCCESS or shop.reversal_of_id or shop.reversals.exists()
+                    or not shop.wallet.user_id or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
+                    or shop.wallet.account_id or shop.balance_before + shop.amount != shop.balance_after
+                    or shop.amount != convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, shop.coin_units_per_coin)):
+                return REVIEW
     return SETTLED
 
 
@@ -380,8 +399,13 @@ def report_settlement_status(report):
             income_amount = subsidy_amount if has_subsidy else share.provider_income
             if income_amount == 0:
                 return SETTLED if not credits else REVIEW
+            if any(entry['coin_units_per_coin'] != LEGACY_COIN_UNITS for entry in credits):
+                from orders.precise_settlement import legacy_wallet_conversion_supported
+                if has_subsidy or not legacy_wallet_conversion_supported(order, order._display_shares):
+                    return REVIEW
             if (len(credits) == 1 and credits[0]['count'] == 1 and credits[0]['bad'] == 0
-                    and credits[0]['total'] == income_amount
+                    and credits[0]['total'] == convert_coin_units(
+                        income_amount, LEGACY_COIN_UNITS, credits[0]['coin_units_per_coin'])
                     and (not share.provider_account_id or credits[0]['wallet__account_id'] == share.provider_account_id)):
                 return SETTLED
             return REVIEW

@@ -614,11 +614,13 @@ class PayrollWorkflowTest(APITestCase):
         wallet = get_platform_wallet()
         original = Transaction.objects.create(wallet=wallet, order=order, amount=2000, tx_type='SHOP_INCOME')
         reversal = Transaction.objects.create(wallet=wallet, order=order, amount=-400, tx_type='SHOP_INCOME', reversal_of=original)
+        precise = [Transaction.objects.create(wallet=wallet, order=order, amount=105, tx_type='SHOP_INCOME',
+                                             coin_units_per_coin=100) for _ in range(2)]
         ignored = Transaction.objects.create(wallet=wallet, amount=999999, tx_type='DEPOSIT_INCOME')
-        for row in (original, reversal, ignored):
+        for row in (original, reversal, ignored, *precise):
             Transaction.objects.filter(pk=row.pk).update(created_at=moment())
         self.ok(self.cost(0))
-        self.assertEqual(self.roi()['operating']['realized_shop_income_fen'], 1600)
+        self.assertEqual(self.roi()['operating']['realized_shop_income_fen'], 1621)
 
     def test_invalid_month_range_rates_and_night_window_are_rejected(self):
         self.assertEqual(self.client.get('/api/admin/payroll/preview/', {'month': '2026-13'}).status_code, 400)

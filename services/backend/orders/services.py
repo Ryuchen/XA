@@ -448,6 +448,7 @@ def _credit_wallet(
     platform=False,
     log_after_commit=False,
     coin_units_per_coin=None,
+    allow_legacy_wallet_conversion=False,
 ):
     """给某个主体的钱包入账并落流水 + 结构化日志。
 
@@ -462,6 +463,7 @@ def _credit_wallet(
         platform: 为 True 时收款方是平台系统钱包。
         log_after_commit: 事务提交后才写入资金日志，回滚时不记录成功入账。
         coin_units_per_coin: 结算凭证的单位。历史调用默认十分位。
+        allow_legacy_wallet_conversion: 仅已核对的原十分位主单可按收款钱包当前单位实际入账。
 
     Returns:
         Transaction | None: 金额为 0 时不落流水，返回 None。
@@ -475,10 +477,14 @@ def _credit_wallet(
     else:
         wallet = get_wallet(user_id=user_id, account_id=account_id, for_update=True)
 
-    from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
     units = coin_units_per_coin if coin_units_per_coin is not None else LEGACY_COIN_UNITS
+    if allow_legacy_wallet_conversion and units == LEGACY_COIN_UNITS and wallet.coin_units_per_coin == COIN_HUNDREDTHS:
+        amount = convert_coin_units(amount, units, wallet.coin_units_per_coin)
+        units = wallet.coin_units_per_coin
+        log_after_commit = True
     if wallet.coin_units_per_coin != units or (units != LEGACY_COIN_UNITS
-            and wallet.balance + amount > coin_amount_limit(units)):
+            and (not wallet.is_active or wallet.balance + amount > coin_amount_limit(units))):
         raise SettlementError('收益金额单位与收款钱包不一致或超过余额范围')
     balance_before = wallet.balance
     wallet.balance += amount

@@ -11,6 +11,8 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
 
 @dataclass(frozen=True)
 class ClearanceEvidence:
@@ -190,7 +192,10 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
     from orders.aftersale_scope import applies_to
     from orders.models import (AfterSale, Order, OrderPlatformSubsidyShare, OrderProvider,
                                OrderRefund, OrderSegmentPersonSettlement)
+    from orders.precise_settlement import legacy_wallet_conversion_supported
+    from orders.precise_settlement_models import OrderPreciseSettlement
     from wallet.models import IncomeHold, ProviderReport, Transaction
+    from wallet.settlement_display import precise_provider_income
 
     now = now or timezone.now()
     account_id, user_id = profile.account_id, profile.user_id
@@ -285,6 +290,7 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
     orders = list(Order.objects.filter(order_owner).distinct())
     order_ids = [order.pk for order in orders]
     order_created_at = {order.pk: order.created_at for order in orders}
+    precise_order_ids = set(OrderPreciseSettlement.objects.filter(order_id__in=order_ids).values_list('order_id', flat=True))
     orders_with_shares = set(OrderProvider.objects.filter(order_id__in=order_ids).values_list('order_id', flat=True))
     shares = list(OrderProvider.objects.filter(owner, order_id__in=order_ids).select_related('order'))
     own_share_orders = {share.order_id for share in shares}
@@ -299,7 +305,7 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
                 status=Transaction.Status.SUCCESS).exclude(
                     pk__in=addon_evidence['income_transaction_ids']).annotate(
                     has_reversal=Exists(Transaction.objects.filter(reversal_of_id=OuterRef('pk')))).iterator():
-            incomes.setdefault((income.order_id, income.amount, income.tx_type), []).append(income)
+            incomes.setdefault((income.order_id, income.tx_type), []).append(income)
     for order in orders:
         has_business = True
         if (user_id is not None and ((order.provider_id == user_id and order.provider_account_id not in (None, account_id))
@@ -329,7 +335,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             record(order.settled_at)
             if order.provider_income:
                 kind = Transaction.TxType.GIFT if order.is_gift_snapshot else Transaction.TxType.INCOME
-                income = incomes.get((order.pk, order.provider_income, kind), [])
+                income = [row for row in incomes.get((order.pk, kind), [])
+                          if row.amount == order.provider_income and row.coin_units_per_coin == LEGACY_COIN_UNITS]
                 if (len(income) != 1 or income[0].balance_after != income[0].balance_before + income[0].amount
                         or income[0].reversal_of_id or income[0].has_reversal):
                     invalid = True
@@ -426,8 +433,27 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             continue
         if share.settled_at:
             record(share.settled_at, no_earlier_than=share.created_at)
-            if share.provider_income:
-                income = incomes.get((share.order_id, share.provider_income, Transaction.TxType.INCOME), [])
+            amount = share.provider_income
+            units = LEGACY_COIN_UNITS
+            if share.order_id in precise_order_ids:
+                precise = precise_provider_income(share.order, account_id, share.provider_id)
+                if not precise or precise['posted_income'] is None or precise['posted_at'] != share.settled_at:
+                    invalid = True
+                    continue
+                amount, units = precise['posted_income'], precise['coin_units_per_coin']
+            entries = incomes.get((share.order_id, Transaction.TxType.INCOME), [])
+            cross_unit = any(row.coin_units_per_coin == COIN_HUNDREDTHS for row in entries)
+            if cross_unit and units == LEGACY_COIN_UNITS:
+                if not legacy_wallet_conversion_supported(share.order, list(share.order.providers.all())):
+                    invalid = True
+                    continue
+            if cross_unit or units == COIN_HUNDREDTHS:
+                if len(entries) != (1 if amount else 0):
+                    invalid = True
+                    continue
+            if amount:
+                income = [row for row in entries if row.amount == convert_coin_units(
+                    amount, units, row.coin_units_per_coin)]
                 if (len(income) != 1 or income[0].balance_after != income[0].balance_before + income[0].amount
                         or income[0].reversal_of_id or income[0].has_reversal):
                     invalid = True

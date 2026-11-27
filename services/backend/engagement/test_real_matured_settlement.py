@@ -82,7 +82,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNotNone(admin_detail['consumption_confirmed_at'])
         self.assertTrue(Transaction.objects.filter(order=order, tx_type='INCOME', amount=8000).exists())
 
-    def _precise_two_person_order(self):
+    def _selected_two_person_order(self, *, coin_units_per_coin=100):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from orders.tests.factories import make_provider
         from wallet.models import get_platform_wallet
@@ -97,16 +97,17 @@ class MaturedSettlementRealTest(APITestCase):
             profile.deposit_paid = profile.effective_deposit_required
             profile.save(update_fields=['account', 'deposit_mode', 'deposit_paid'])
             wallet = get_wallet(account=profile.account, user=provider)
-            Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100)
+            Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=coin_units_per_coin)
         shop = get_platform_wallet()
-        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=coin_units_per_coin)
         self.service.billing_provider_count = self.service.fulfillment_provider_count = 2
         self.service.price, self.service.commission_rate = 150, 7
         self.service.save(update_fields=['billing_provider_count', 'fulfillment_provider_count', 'price', 'commission_rate'])
         self.ok(self.recharge())
-        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
-            coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
-        )
+        if coin_units_per_coin == 100:
+            Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+                coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+            )
         self.login(self.boss)
         data = self.ok(self.client.post('/api/orders/create/', {
             'service_id': self.service.pk, 'provider_ids': [self.accounts[self.provider.pk].pk, self.accounts[second.pk].pk],
@@ -139,7 +140,7 @@ class MaturedSettlementRealTest(APITestCase):
         from orders.precise_settlement_models import OrderPreciseSettlementShare
         from orders.refunds import RefundError, build_refund_plan
 
-        order, second, shop = self._precise_two_person_order()
+        order, second, shop = self._selected_two_person_order()
         reports = [self._approve_precise_report(order, provider) for provider in (self.provider, second)]
 
         self.make_historical(order, reports[0])
@@ -215,7 +216,7 @@ class MaturedSettlementRealTest(APITestCase):
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
             'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
         })
-        order, second, shop = self._precise_two_person_order()
+        order, second, shop = self._selected_two_person_order()
         self.assertEqual((order.service_aftersale_hours, order.service_freeze_hours, order.service_clock_version), (0, 0, 1))
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()
@@ -228,6 +229,63 @@ class MaturedSettlementRealTest(APITestCase):
                          [('PAY', -3000, 100), ('INCOME', 1395, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 210, 100)])
         shop.refresh_from_db()
         self.assertEqual(shop.balance, 210)
+
+    def test_legacy_two_person_order_settles_after_recipient_unit_switch(self):
+        from console.deposit_clearance import clearance_evidence
+        from orders.refunds import RefundError, build_refund_plan
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, second, shop = self._selected_two_person_order(coin_units_per_coin=10)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        first = order.transactions.get(tx_type='INCOME')
+        self.assertEqual((first.amount, first.coin_units_per_coin), (140, 10))
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+
+        wallets = Wallet.objects.filter(user__in=(self.provider, second)).values_list('pk', 'balance')
+        for wallet_id, balance in list(wallets):
+            Wallet.objects.filter(pk=wallet_id).update(coin_units_per_coin=100, balance=balance * 10)
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
+        Transaction.objects.filter(pk=first.pk).update(balance_after=first.balance_after + 1)
+        self._approve_precise_report(order, second)
+        confirm_due_consumption()
+        self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        Transaction.objects.filter(pk=first.pk).update(balance_after=first.balance_after)
+        payment = order.transactions.get(tx_type='PAY')
+        unrelated = Transaction.objects.get(wallet_id=payment.wallet_id, tx_type='TOPUP')
+        Transaction.objects.filter(pk=unrelated.pk).update(reversal_of_id=payment.pk)
+        confirm_due_consumption()
+        self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        Transaction.objects.filter(pk=unrelated.pk).update(reversal_of_id=None)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -300, 10), ('INCOME', 140, 10), ('INCOME', 1400, 100), ('SHOP_INCOME', 200, 100)])
+        for provider in (self.provider, second):
+            wallet = Wallet.objects.get(user=provider)
+            self.assertEqual(wallet.balance, 1400)
+            clearance = clearance_evidence(provider.escort_profile, wallet)
+            self.assertTrue(clearance.has_business)
+            self.assertFalse(clearance.needs_review)
+        with self.assertRaisesMessage(RefundError, '已入账的百分位收益须按原分账凭证核对退款'):
+            build_refund_plan(order)
+        self.login(second)
+        breakdown = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
+        self.assertEqual(breakdown['totals']['posted_income_raw'], 140)
+        self.assertEqual(breakdown['transaction_refs'][0]['coin_units_per_coin'], 100)
+        report_data = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['order_id'] == order.pk)
+        self.assertEqual((report_data['settlement_status'], report_data['expected_income']), ('SETTLED', 140))
+        self.login(self.boss)
+        self.assertEqual(self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))['settlement_status'], 'SETTLED')
+        shop_entry = order.transactions.get(tx_type='SHOP_INCOME')
+        recipient_wallet = Wallet.objects.get(user=second)
+        Transaction.objects.filter(pk=shop_entry.pk).update(tx_type='INCOME', wallet=recipient_wallet)
+        self.assertTrue(clearance_evidence(second.escort_profile, recipient_wallet).needs_review)
 
     def test_precise_selected_single_pays_original_commission_on_maturity(self):
         from wallet.models import get_platform_wallet

@@ -14,7 +14,7 @@ from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
 from wallet.models import IncomeHold, Transaction, Wallet
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.notifier import owner_account_id
 from .models import Order, OrderRefund, RefundRecoveryLine
 from .settlement import SettlementError
@@ -38,7 +38,9 @@ def posted_settlement(order):
 
 def reject_precise_settlement_refund(order):
     from .precise_settlement_models import OrderPreciseSettlementShare
-    if OrderPreciseSettlementShare.objects.filter(settlement__order=order, posted_at__isnull=False).exists():
+    if (OrderPreciseSettlementShare.objects.filter(settlement__order=order, posted_at__isnull=False).exists()
+            or order.transactions.filter(tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME],
+                status=Transaction.Status.SUCCESS, coin_units_per_coin=COIN_HUNDREDTHS, amount__gt=0).exists()):
         raise RefundError('已入账的百分位收益须按原分账凭证核对退款', code='REFUND_LEDGER_INCOMPLETE')
 
 def refunded_amount(order):

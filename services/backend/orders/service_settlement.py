@@ -184,7 +184,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                                                reversal_of__isnull=True).order_by('pk'))
     if (len(payments) != 1 or payments[0].wallet_id != customer_wallet.pk
             or payments[0].amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
-            or payments[0].balance_after != payments[0].balance_before + payments[0].amount):
+            or payments[0].balance_after != payments[0].balance_before + payments[0].amount
+            or payments[0].reversals.exists()):
         raise SettlementError('订单付款流水不完整，请先核对')
     if order.refund_records.exists():
         raise SettlementError('退款后的服务收益须先核对，暂不能自动结算')
@@ -204,6 +205,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     precision = OrderPreciseSettlement.objects.select_for_update().filter(order=order).first()
     units = payments[0].coin_units_per_coin
     precise_shares = {}
+    legacy_wallet_conversion = False
     if precision or units != LEGACY_COIN_UNITS:
         if not precision or precision.payment_id != payments[0].pk or precision.coin_units_per_coin != units:
             raise SettlementError('订单缺少原百分位分账凭证，请先核对')
@@ -218,6 +220,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
             raise SettlementError('百分位分账缺少完整原本金来源')
         precise_shares = verify_plan(order, precision, rows, clock=clock)
+    else:
+        from .precise_settlement import legacy_wallet_conversion_supported
+        legacy_wallet_conversion = legacy_wallet_conversion_supported(order, rows)
 
     planned = [item[3] for item in participants]
     if sum(planned) != order.provider_income or (rows and sum(item[0].settlement_base for item in participants) != order.amount):
@@ -248,11 +253,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                     raise SettlementError('已结算陪玩账号归属待核对')
                 credits = credits.filter(wallet__account_id=account_id)
             posted_amount = precise_shares[row.pk].provider_income if precision else amount
-            if (posted_amount > 0 and (credits.count() != 1 or not credits.filter(
-                    amount=posted_amount, coin_units_per_coin=units).exists())) or (posted_amount == 0 and credits.exists()):
+            credits = list(credits[:2])
+            if len(credits) != (1 if posted_amount else 0):
                 raise SettlementError('已结算陪玩收益流水待核对')
             for credit in credits:
-                if credit.balance_after != credit.balance_before + credit.amount or credit.reversals.exists():
+                credit_units = credit.coin_units_per_coin
+                if ((credit_units != units and not legacy_wallet_conversion)
+                        or credit.amount != convert_coin_units(posted_amount, units, credit_units)
+                        or credit.balance_after != credit.balance_before + credit.amount or credit.reversals.exists()):
                     raise SettlementError('已结算陪玩收益流水待核对')
             continue
         if any(applies_to(case, account_id) for case in open_cases):
@@ -279,10 +287,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     for row, user_id, account_id, amount in eligible:
         share = precise_shares.get(row.pk) if row else None
         posted_amount = share.provider_income if share else amount
+        profile = profiles.get(user_id)
+        allow_conversion = bool(legacy_wallet_conversion and profile and profile.account_id == account_id
+                                and profile.deposit_mode == 'CASH' and profile.deposit_paid >= profile.effective_deposit_required)
         income = _credit_wallet(order=order, amount=posted_amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id=trace_id,
-            user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision))
-        hold_provider_income(income, profile=profiles.get(user_id), hold_hours=0,
+            user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision),
+            allow_legacy_wallet_conversion=allow_conversion)
+        hold_provider_income(income, profile=profile, hold_hours=0,
             deposit_percent=order.service_deposit_percent, apply_without_hold=True)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
@@ -323,7 +335,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         shop = _credit_wallet(order=order, amount=precision.shop_income if precision else order.shop_income,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
-            log_after_commit=bool(precision))
+            log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
         if precision:
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop

@@ -21,6 +21,19 @@ def _ordinary_service(order):
         and not order.source_order_id and order.funding_terms is None)
 
 
+def legacy_wallet_conversion_supported(order, assignments):
+    """Use the frozen old split for a service with its originally assigned seats."""
+    if not _ordinary_service(order) or len(assignments) != order.required_provider_count:
+        return False
+    if any(not row.provider_id or not row.provider_account_id or row.released_at or not row.provider_business_cycle
+           for row in assignments):
+        return False
+    from .models import OrderPrestartHandoff, OrderStatusLog
+    return not (order.addon_intents.filter(payment__isnull=False).exists()
+        or OrderPrestartHandoff.objects.filter(order=order).exists()
+        or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists())
+
+
 def capture_selected_service(order, payment):
     """The order, owner payment and selected assignments share one transaction."""
     count = order.required_provider_count

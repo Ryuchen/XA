@@ -16,7 +16,7 @@ from rest_framework import serializers
 from orders.models import AfterSale, Order, OrderPlatformSubsidyShare, OrderStatusLog
 from orders.refunds import PAID_STATES, with_net_amount
 from wallet.models import RechargeRecord, Transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.recharge_receipts import recharges_with_posted_principal
 from .payroll_models import OperatingCost, PayrollConfig, PayrollRun, SalaryActivity, SalaryAssignment
 
@@ -857,9 +857,12 @@ def operating_roi(first, last):
             else:
                 invalid_salary.append({'month': month.strftime('%Y-%m'), 'warnings': preview['warnings']})
         month = month + timedelta(days=calendar.monthrange(month.year, month.month)[1])
-    shop_income = raw_to_fen(Transaction.objects.filter(
+    shop_totals = Transaction.objects.filter(
         wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, tx_type='SHOP_INCOME', status='SUCCESS',
-        order__direct_payment__isnull=True, created_at__gte=start, created_at__lt=end).aggregate(v=Sum('amount'))['v'] or 0)
+        order__direct_payment__isnull=True, created_at__gte=start, created_at__lt=end
+    ).order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
+    shop_income = sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
+                      for row in shop_totals) // COIN_HUNDREDTHS_PER_FEN
     ad_days = {row.day for row in costs if row.category.code == 'AD_SPEND'}
     missing_ad_dates = []
     cursor = first

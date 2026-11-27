@@ -19,7 +19,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.context import current_store
 from wallet.income import valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
 from .addon_payment_models import OrderAddonPayment
@@ -501,13 +501,14 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
 
 
 def _ordinary_main(order, account, segments, legacy_user, unknowns):
-    assignments = [row for row in order.providers.select_related('provider', 'provider_account').all()
-                   if _identity_matches(row, account, legacy_user)]
+    participants = list(order.providers.select_related('provider', 'provider_account').all())
+    assignments = [row for row in participants if _identity_matches(row, account, legacy_user)]
     if len(assignments) != 1:
         unknowns.append(_unknown('ORDINARY_ASSIGNMENT_INVALID', '本人普通订单履约记录缺失或重复'))
     assignment = assignments[0] if len(assignments) == 1 else None
     from wallet.settlement_display import precise_provider_income
     precise = precise_provider_income(order, account.pk, assignment.provider_id if assignment else None)
+    units = precise['coin_units_per_coin'] if precise is not None else LEGACY_COIN_UNITS
     paid_addons = OrderAddonPayment.objects.filter(intent__order=order, intent__provider=account,
         paid_at__isnull=False).exists()
     unsupported = bool(order.refund_records.exists() or paid_addons or order.is_gift_snapshot
@@ -528,8 +529,8 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
             status=Transaction.Status.SUCCESS, reversal_of__isnull=True))
         if amount == 0 and not incomes:
             posted = 0
-        elif amount is not None and len(incomes) == 1 and _valid_income_tx(
-                incomes[0], order=order, account_id=account.pk, amount=amount):
+        elif amount is not None and len(incomes) == 1 and _ordinary_income_matches(
+                incomes[0], order, account.pk, amount, units, participants):
             tx = incomes[0]
             posted = amount
         else:
@@ -553,6 +554,12 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     net = amount if posted is not None and not unsupported else None
     pending = net - posted if net is not None and posted is not None else None
     frozen, hold_refs, hold_unknowns = _hold_facts(tx, order=order, account_id=account.pk)
+    if frozen is not None and tx and tx.coin_units_per_coin != units:
+        try:
+            frozen = convert_coin_units(frozen, tx.coin_units_per_coin, units)
+        except ValueError:
+            frozen = None
+            hold_unknowns.append(_unknown('INCOME_HOLD_AMOUNT_INVALID', '收益冻结金额与原分账单位待核对'))
     unknowns.extend(hold_unknowns)
     refs = ([_transaction_ref(tx, 'MAIN')] if tx else []) + hold_refs
     line_segments = segments or [None]
@@ -575,8 +582,17 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
         lines.append(line)
         unknowns.extend(line['unknown_items'])
     return {'main_net': net, 'pending': pending, 'frozen': frozen, 'posted': posted,
-            'coin_units_per_coin': precise['coin_units_per_coin'] if precise is not None else LEGACY_COIN_UNITS,
+            'coin_units_per_coin': units,
             'transactions': refs, 'lines': lines}
+
+
+def _ordinary_income_matches(tx, order, account_id, amount, units, participants):
+    if tx.coin_units_per_coin != units:
+        from .precise_settlement import legacy_wallet_conversion_supported
+        if units != LEGACY_COIN_UNITS or not legacy_wallet_conversion_supported(order, participants):
+            return False
+    return _valid_income_tx(tx, order=order, account_id=account_id,
+        amount=convert_coin_units(amount, units, tx.coin_units_per_coin))
 
 
 def _reconcile_income_references(order, account, main, addons, unknowns):

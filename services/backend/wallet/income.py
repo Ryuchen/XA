@@ -211,6 +211,9 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
             raise ValueError('收益抵扣押金的记账单位待核对')
         deposit = min((income_tx.amount - deficit_repayment) * percent // 100, remaining)
     if deposit:
+        platform = get_platform_wallet(for_update=True)
+        if platform.coin_units_per_coin != units:
+            raise ValueError('陪玩押金和门店钱包记账单位待核对')
         from .deposit_cycle import deposit_cycle
         deposit_cycle(profile, increase=True)
         before = wallet.balance
@@ -222,7 +225,6 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                                    tx_type=Transaction.TxType.DEPOSIT,
                                    balance_before=before, balance_after=wallet.balance,
                                    remark=f'订单净收益抵扣押金（{percent}%，应缴{profile.effective_deposit_required / 100:g}元）')
-        platform = get_platform_wallet(for_update=True)
         before_platform = platform.balance
         platform.balance += deposit
         platform.save(update_fields=['balance'])
