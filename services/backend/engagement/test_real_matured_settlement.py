@@ -551,6 +551,140 @@ class MaturedSettlementRealTest(APITestCase):
         customer = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))
         self.assertEqual(customer['settlement_status'], 'SETTLED')
 
+    def _buy_precise_mixed_service(self):
+        from engagement.models import PointFundingLot
+        from engagement.services import config
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        self.service.price, self.service.commission_rate = 300, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        operation = config()
+        operation.vip_enabled, operation.points_enabled, operation.base_points_rate = True, True, 100
+        operation.save(update_fields=['vip_enabled', 'points_enabled', 'base_points_rate'])
+        account = self.accounts[self.boss.pk]
+        buyer = get_wallet(account=account, user=self.boss)
+        Wallet.objects.filter(pk=buyer.pk).update(coin_units_per_coin=100, balance=3100)
+        for source, kind, amount in [('tail', 'PREPAID', 1), ('principal', 'PREPAID', 2799),
+                                     ('gift', 'GIFT', 200), ('compensation', 'COMPENSATION', 100)]:
+            PointFundingLot.objects.create(account=account, source_key=f'mixed-precise-{source}',
+                                           kind=kind, remaining=amount, coin_units_per_coin=100)
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        provider = get_wallet(account=profile.account, user=self.provider)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(provider.pk, shop.pk)).update(coin_units_per_coin=100)
+        self.login(self.boss)
+        payload = {'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+                   'support_contact_id': self.card.pk, 'coin_units_per_coin': 100,
+                   'gift_balance_amount': 100, 'compensation_balance_amount': 100}
+        quote = self.ok(self.client.post('/api/orders/quote/', payload, format='json'))
+        self.assertEqual((quote['amount'], quote['coin_units_per_coin'], quote['balance_sufficient']), (3000, 100, True))
+        payload.update(client_request_id='precise-selected-mixed-principal', expected_amount=3000)
+        rejected = self.client.post('/api/orders/create/', {**payload, 'gift_balance_amount': 200}, format='json')
+        self.assertEqual((rejected.status_code, rejected.data['errorCode']), (409, 'WALLET_PAYMENT_UNAVAILABLE'))
+        self.assertFalse(Order.objects.exists())
+        type(profile).objects.filter(pk=profile.pk).update(deposit_mode='EARNINGS')
+        rejected = self.client.post('/api/orders/create/', payload, format='json')
+        self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+        self.assertFalse(Order.objects.exists())
+        type(profile).objects.filter(pk=profile.pk).update(deposit_mode='CASH')
+        result = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+        order = Order.objects.get(pk=result['id'])
+        self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount')),
+                         [('PREPAID', 1), ('PREPAID', 2799), ('GIFT', 100), ('COMPENSATION', 100)])
+        self.assertEqual(result['payment']['amount'], 3000)
+        self.assertEqual(result['payment']['coin_units_per_coin'], 100)
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, 100)
+        repeated = self.client.post('/api/orders/create/', payload, format='json')
+        self.assertEqual(repeated.data['fundResult']['data'], result)
+        return order, buyer, provider, shop
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_precise_single_mixed_payment_posts_only_verified_principal_as_earnings(self):
+        from console.roi_period import period_revenue
+        from engagement.license_points_review import _principal, _verify_award_sources
+        from engagement.models import OrderFundingAllocation, PointLedger
+        from types import SimpleNamespace
+
+        order, _, provider, shop = self._buy_precise_mixed_service()
+        self.finish(order)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        provider.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((provider.balance, shop.balance), (2790, 10))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -3000, 100), ('INCOME', 2790, 100), ('SHOP_INCOME', 10, 100)])
+        self.assertEqual(PointLedger.objects.get(event_key=f'order:{order.pk}:points').amount, 280)
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        _verify_award_sources(order)
+        self.assertEqual(_principal(order, SimpleNamespace(points_amount=280)), (280, 0, 100))
+        end = timezone.now() + timedelta(seconds=1)
+        self.assertEqual(period_revenue(order.precise_settlement.payment.created_at, end)['paid_units'], 300)
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'roi:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        day = timezone.localdate().isoformat()
+        roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
+        self.assertEqual((roi['provider_cost_fen'], roi['realized_shop_income_fen'], roi['gift_compensation_cost_fen'],
+                          roi['unknown_cost_order_ids']), (279, 1, 20, []))
+        self.login(self.provider)
+        detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((detail['settlement_status'], detail['precise_income']['posted_income']), ('SETTLED', 2790))
+        sources = list(order.funding_allocations.filter(kind='PREPAID').order_by('pk'))
+        OrderFundingAllocation.objects.filter(pk=sources[0].pk).update(amount=2)
+        OrderFundingAllocation.objects.filter(pk=sources[1].pk).update(amount=2798)
+        detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((detail['settlement_status'], detail['precise_income']['posted_income']), ('REVIEW', None))
+        self.assertIn(order.pk, period_revenue(order.precise_settlement.payment.created_at, end)['invalid_order_ids'])
+        for source in sources:
+            OrderFundingAllocation.objects.filter(pk=source.pk).update(amount=source.amount)
+        Order.objects.filter(pk=order.pk).update(funding_terms={**order.funding_terms, 'coin_units_per_coin': 10})
+        self.assertIn(order.pk, period_revenue(order.precise_settlement.payment.created_at, end)['invalid_order_ids'])
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_precise_single_mixed_payment_full_prestart_refund_restores_every_lot(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from engagement.models import PointLedger
+
+        order, buyer, provider, shop = self._buy_precise_mixed_service()
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}'
+        quote = self.ok(self.client.get(f'{path}/refund-preview/'))
+        self.assertEqual((quote['wallet_credit_amount'], quote['wallet_coin_units_per_coin']), (3000, 100))
+        payload = {'reason': '原混合资金未开工全退', 'plan_token': quote['plan_token'],
+                   'client_request_id': 'precise-mixed-first-refund'}
+        refund = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        record = order.refund_records.get()
+        actual = {'amount': 3000, 'coin_units_per_coin': 100, 'transaction_id': record.customer_transaction_id}
+        self.assertEqual(refund['refund_summary']['records'][0]['wallet_credit'], actual)
+        recovered = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        self.assertEqual(recovered['refund_summary']['records'][0]['wallet_credit'], actual)
+        self.assertEqual(verify_refund_wallet_event(record).pk, record.customer_transaction_id)
+        self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
+                         [(1, 1), (2799, 2799), (100, 200), (100, 100)])
+        for wallet in (buyer, provider, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((buyer.balance, provider.balance, shop.balance), (3100, 0, 0))
+        self.assertEqual(order.transactions.count(), 2)
+        self.assertFalse(PointLedger.objects.filter(order=order).exists())
+        start = order.precise_settlement.payment.created_at
+        self.assertEqual(period_revenue(start, timezone.now() + timedelta(seconds=1))['net_units'], 0)
+
     def _buy_precise_addon(self):
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.tests.factories import make_service

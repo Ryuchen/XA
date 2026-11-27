@@ -3,7 +3,8 @@ from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from .selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
 from .models import (LicenseConsumptionPointsDecision, LicenseConsumptionPointsReview,
                      OrderFundingAllocation, PointLedger)
 
@@ -38,6 +39,8 @@ def _principal(order, decision):
         baseline = order.funding_award_refunded_principal
         if not order.funding_benefits_resolved_at or baseline is None:
             raise ValidationError('原订单实销快照不完整')
+        if uses_precise_funding(order):
+            paid, refunded, baseline = (_order_units(value, COIN_HUNDREDTHS) for value in (paid, refunded, baseline))
     elif not order.is_gift_snapshot:
         from .models import DefaultPaymentPointsSnapshot
         from .default_funding_refunds import verified_sources
@@ -84,6 +87,9 @@ def _verify_award_sources(order):
         from .funding_wallet import validate_order_funding_sources
         sources = list(OrderFundingAllocation.objects.select_for_update().filter(order=order).select_related('lot'))
         validate_order_funding_sources(order, sources)
+        if uses_precise_funding(order):
+            source_units = COIN_HUNDREDTHS
+            verify_selected_sources(order, payments[0])
     elif order.is_gift_snapshot:
         from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_history
         source_units = gift_wallet_units(order)
@@ -151,6 +157,9 @@ def _original_decision_baseline(order, decision):
         if not order.funding_benefits_resolved_at or decision.decided_at < order.funding_benefits_resolved_at:
             raise ValidationError('原订单实销时点待核对')
         baseline = order.funding_award_refunded_principal
+        if uses_precise_funding(order):
+            payment_units = COIN_HUNDREDTHS
+            baseline = _order_units(baseline, payment_units)
     else:
         from .models import DefaultPaymentPointsSnapshot
         snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order).first()

@@ -939,7 +939,22 @@ class CreateOrderView(APIView):
             if expected_quote is not None and any(
                     convert_coin_units(data[key], LEGACY_COIN_UNITS, units) != value for key, value in expected_quote.items()):
                 return Response({'code': 400, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
-            if units != LEGACY_COIN_UNITS and (funding_allocated or points_quote):
+            precise_provider = None
+            if units != LEGACY_COIN_UNITS and funding_allocated and not points_quote:
+                from engagement.selected_funding_precision import provider_entitlement
+                if len(provider_accounts) == 1:
+                    profiles = list(EscortProfile.objects.select_for_update().filter(account=provider_accounts[0]))
+                    precise_provider = provider_entitlement(data, payer=request.account, profiles=profiles)
+                if precise_provider is not None:
+                    if expected_amount is None or submitted_units != units:
+                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                         'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
+                    principal = convert_coin_units(amount - gift_balance_amount - compensation_balance_amount,
+                                                   LEGACY_COIN_UNITS, units)
+                    if principal < precise_provider:
+                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                         'msg': '本单本金不足以覆盖陪玩收益'}, status=409)
+            if units != LEGACY_COIN_UNITS and (points_quote or funding_allocated and precise_provider is None):
                 return Response({'code': 409, 'msg': '该付款方式的钱包记账单位待核对'}, status=409)
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             if wallet.balance < wallet_amount:
@@ -1074,7 +1089,7 @@ class CreateOrderView(APIView):
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
-                                              points_checkout=bool(points_quote))
+                                              points_checkout=bool(points_quote), precise_provider=precise_provider)
             else:
                 from engagement.services import allocate_order_points
                 allocate_order_points(order, wallet, balance_before, units=units)
@@ -1091,7 +1106,8 @@ class CreateOrderView(APIView):
                 remark=f'订单支付：{order.order_no}',
             )
             if funding_allocated:
-                snapshot_service_funding_terms(order, paid_at=payment.created_at)
+                snapshot_service_funding_terms(order, paid_at=payment.created_at,
+                    precise_payment=payment if precise_provider is not None else None)
             if points_quote:
                 from .points_service_payment import record_locked
                 record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
@@ -1193,7 +1209,9 @@ class CreateOrderView(APIView):
 
             if units != LEGACY_COIN_UNITS:
                 from .precise_settlement import capture_selected_service
-                capture_selected_service(order, payment)
+                plan = capture_selected_service(order, payment)
+                if precise_provider is not None and plan is None:
+                    raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
             if units != LEGACY_COIN_UNITS:
                 result_data['payment'] = {'amount': -payment.amount, 'coin_units_per_coin': units,
@@ -1364,7 +1382,15 @@ class OrderQuoteView(APIView):
         from engagement.service_funding_route import use_order_funding_allocation
         default_wallet_units = not preview_requested and not use_order_funding_allocation(
             amount=amount, funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
-        funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units)
+        precise_provider = None
+        if wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not preview_requested and not default_wallet_units:
+            from engagement.selected_funding_precision import provider_entitlement
+            if data.get('coin_units_per_coin', LEGACY_COIN_UNITS) != wallet.coin_units_per_coin and (gift or compensation):
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                 'msg': '请按当前钱包记账单位选择赠送和赔付余额'}, status=409)
+            precise_provider = provider_entitlement(data, payer=request.account)
+        funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
+                                precise_provider=precise_provider)
         from .timeout import current_timeout_config
         recommended = None
         from .purchase_benefits import is_experience

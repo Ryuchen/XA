@@ -266,15 +266,17 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
     if order.funding_terms is not None and order.amount:
         from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
         from engagement.funding_wallet import validate_order_funding_sources
+        from engagement.selected_funding_precision import uses_precise_funding
         from rest_framework.exceptions import ValidationError
+        units = COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS
         allocations = list(order.funding_allocations.select_related('lot').order_by('pk'))
-        if (not allocations or sum(row.amount for row in allocations) != order.amount
-                or sum(row.refunded_amount for row in allocations) != prior):
+        if (not allocations or sum(row.amount for row in allocations) != convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+                or sum(row.refunded_amount for row in allocations) != convert_coin_units(prior, LEGACY_COIN_UNITS, units)):
             raise RefundError('订单资金来源或历史退款不完整，请先核对', code='REFUND_LEDGER_INCOMPLETE')
         try:
             validate_order_funding_sources(order, allocations)
             plan_refund([RefundablePart(row.pk, row.kind, row.amount, row.refunded_amount)
-                         for row in allocations], amount)
+                         for row in allocations], convert_coin_units(amount, LEGACY_COIN_UNITS, units), units=units)
         except (FundingPlanError, ValidationError) as exc:
             raise RefundError('订单资金来源或历史退款不一致，请先核对', code='REFUND_LEDGER_INCOMPLETE') from exc
     customer = _customer_wallet(order)
@@ -486,8 +488,8 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
     fingerprint = hashlib.sha256(json.dumps(facts,sort_keys=True,default=str).encode()).hexdigest()
     signed = {'order_id': order.pk, 'refund_amount': amount, 'fingerprint': fingerprint}
     if legacy_return:
-        from .legacy_funding_refunds import EVIDENCE_KEY
-        signed[EVIDENCE_KEY] = legacy_return
+        from .legacy_funding_refunds import evidence_key
+        signed[evidence_key(legacy_return)] = legacy_return
     public = {'order_id':order.pk,'is_settled':settled,'eligible':bool(valid and not shortfalls),
               'original_amount':order.amount,'refunded_amount':prior,'remaining_amount':order.amount-prior,
               'refund_amount':amount,'remaining_after_refund':order.amount-prior-amount,'full_refund':prior+amount == order.amount,

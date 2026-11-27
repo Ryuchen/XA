@@ -575,6 +575,10 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
             or order.service_aftersale_hours is None or order.service_freeze_hours is None
             or order.service_deposit_percent is None):
         return []
+    from engagement.selected_funding_precision import uses_precise_funding
+    if uses_precise_funding(order):
+        from .service_settlement import settle_due_service_shares
+        return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     from .segment_settlement import completion_transfer_order_eligible
     if (order.settlement_mode == order.SettlementMode.COMPLETION and completion_transfer_order_eligible(order)):
         from .models import OrderOriginalShareTransfer
@@ -1428,7 +1432,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if order.funding_terms is not None and amount:
         from engagement.funding_wallet import refund_locked_order_funding
         refund_locked_order_funding(order, customer_wallet, amount,
-                                    legacy_funding_into_precise_wallet=legacy_return is not None)
+                                    verified_precise_wallet=legacy_return is not None)
     if order.funding_terms is None and amount and not order.is_gift_snapshot:
         from engagement.default_funding_refunds import refund_default_sources
         refund_default_sources(order, amount, wallet_units=units)
@@ -1460,8 +1464,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if units != LEGACY_COIN_UNITS:
         refund.benefit_effects['wallet_coin_units_per_coin'] = units
     if legacy_return:
-        from .legacy_funding_refunds import EVIDENCE_KEY
-        refund.benefit_effects[EVIDENCE_KEY] = legacy_return
+        from .legacy_funding_refunds import evidence_key
+        refund.benefit_effects[evidence_key(legacy_return)] = legacy_return
     if coupon_results:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])

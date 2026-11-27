@@ -37,19 +37,19 @@ class RefundablePart:
     refunded: int = 0
 
 
-def _whole_coin(value, name):
-    if type(value) is not int or value < 0 or value % COIN_UNIT:
+def _whole_coin(value, name, units):
+    if type(value) is not int or value < 0 or value % units:
         raise FundingPlanError(f'{name}须为非负整数店币')
 
 
-def plan_payment(parts, amount, *, gift=0, compensation=0):
+def plan_payment(parts, amount, *, gift=0, compensation=0, units=COIN_UNIT):
     """Allocate explicit gift/compensation first, then principal for the rest.
 
     Parts are in stable funding-lot order. A mixed historical recharge may
     yield two parts with the same lot ID, but never two of the same kind.
     """
     for value, name in ((amount, '支付金额'), (gift, '赠送余额'), (compensation, '赔付余额')):
-        _whole_coin(value, name)
+        _whole_coin(value, name, units)
     if gift + compensation > amount:
         raise FundingPlanError('赠送和赔付不能超过应付金额')
     seen = set()
@@ -76,7 +76,7 @@ def plan_payment(parts, amount, *, gift=0, compensation=0):
     return result
 
 
-def plan_refund(parts, additional_amount):
+def plan_refund(parts, additional_amount, *, units=COIN_UNIT):
     """Return per-allocation deltas: principal, gift, then compensation.
 
     Each refund is an integer number of store coins. Original allocations may
@@ -84,7 +84,7 @@ def plan_refund(parts, additional_amount):
     at an internal-unit boundary. Cumulative targets make retries and multiple
     partial refunds independent of the number of requests.
     """
-    _whole_coin(additional_amount, '退款金额')
+    _whole_coin(additional_amount, '退款金额', units)
     seen = set()
     for part in parts:
         if (type(part.allocation_id) is not int or part.allocation_id <= 0

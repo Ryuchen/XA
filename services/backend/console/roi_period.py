@@ -173,6 +173,8 @@ def period_revenue(start, end):
             if row.created_at >= start:
                 actual_period[row.order_id][(amount, row.operator_id, row.operator_account_id)] += 1
     orders = Order.objects.filter(pk__in=ids).in_bulk()
+    from engagement.selected_funding_precision import needs_precise_source_proof, verify_sources as verify_selected_sources
+    from rest_framework.exceptions import ValidationError
     for order_id in ids:
         rows = original[order_id]
         order = orders[order_id]
@@ -187,6 +189,11 @@ def period_revenue(start, end):
         if (payment_invalid or expected[order_id] != actual[order_id]
                 or expected_period[order_id] != actual_period[order_id]):
             invalid.add(order_id)
+        elif rows and not expected[order_id] and needs_precise_source_proof(order, rows[0]):
+            try:
+                verify_selected_sources(order, rows[0])
+            except ValidationError:
+                invalid.add(order_id)
         elif order.is_gift_snapshot:
             from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
             if gift_uses_precise_wallet(order) and precise_gift_history(order) is None:
@@ -466,6 +473,7 @@ def _precise_service_payment_cost(order_id, start, end):
     from django.conf import settings
     from rest_framework.exceptions import ValidationError
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
     from orders.financial_lock import lock_order_money
     from orders.precise_settlement import verify_plan
     from orders.precise_settlement_models import OrderPreciseSettlement
@@ -483,10 +491,17 @@ def _precise_service_payment_cost(order_id, start, end):
             if not plan:
                 return None
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
-            original = verify_default_principal_posting(order, plan.payment.wallet)
-            sources = verified_sources(order, original)
-            if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
-                return None
+            gift_compensation = 0
+            if uses_precise_funding(order):
+                original = verify_selected_sources(order, plan.payment)
+                if start <= plan.payment.created_at < end:
+                    gift_compensation = convert_coin_units(original['GIFT'] + original['COMPENSATION'],
+                                                          plan.coin_units_per_coin, LEGACY_COIN_UNITS)
+            else:
+                original = verify_default_principal_posting(order, plan.payment.wallet)
+                sources = verified_sources(order, original)
+                if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                    return None
             addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                           .select_related('intent', 'buyer_transaction__wallet'))
             costs = _verified_addon_costs(addons, start, end)
@@ -495,7 +510,8 @@ def _precise_service_payment_cost(order_id, start, end):
             units = plan.coin_units_per_coin
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
             return {'provider': main + convert_coin_units(costs['provider'], LEGACY_COIN_UNITS, units),
-                    'coin_units_per_coin': units, 'referral': 0, 'gift_compensation': costs['gift_compensation']}
+                    'coin_units_per_coin': units, 'referral': 0,
+                    'gift_compensation': gift_compensation + costs['gift_compensation']}
     except (SettlementError, ValidationError, ValueError):
         return None
 

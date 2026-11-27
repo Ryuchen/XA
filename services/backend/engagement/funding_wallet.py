@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import RechargeRecord, Wallet
 from .funding_plan import (AvailablePart, FundingPlanError, RefundablePart,
                            plan_payment, plan_refund)
@@ -31,12 +31,12 @@ def parse_funding_selection(data):
     return tuple(values)
 
 
-def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False):
+def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None):
     if gift + compensation > amount:
         raise ValidationError('赠送和赔付不能超过应付金额')
     enabled = bool(getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False) and amount > 0)
     units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
-    if units != LEGACY_COIN_UNITS and (not default_wallet_units or enabled):
+    if units != LEGACY_COIN_UNITS and precise_provider is None and (not default_wallet_units or enabled):
         raise ValidationError('该付款方式的钱包记账单位待核对')
     if enabled and amount % LEGACY_COIN_UNITS:
         raise ValidationError('订单金额不是整数店币，请联系门店核对价格')
@@ -53,9 +53,14 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
         'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
     gift, compensation = (gift, compensation) if enabled else (0, 0)
     principal = convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
+    gift = convert_coin_units(gift, LEGACY_COIN_UNITS, units)
+    compensation = convert_coin_units(compensation, LEGACY_COIN_UNITS, units)
     sufficient = bool(wallet and wallet.is_active and balances['gift_balance'] >= gift
-                      and balances['compensation_balance'] >= compensation and balances['prepaid_balance'] >= principal)
-    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances}
+                      and balances['compensation_balance'] >= compensation and balances['prepaid_balance'] >= principal
+                      and (precise_provider is None or principal >= precise_provider))
+    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances,
+            **({'funding_error': '本单本金不足以覆盖陪玩收益，请调低赠送或赔付使用量'}
+               if precise_provider is not None and principal < precise_provider else {})}
 
 
 def _in_transaction():
@@ -120,16 +125,20 @@ def snapshot_payment_funding_terms(account_id, paid_at):
         'points_rate': rate, 'birthday_multiplier': birthday_multiplier}
 
 
-def snapshot_service_funding_terms(order, *, paid_at):
+def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None):
     """Freeze membership terms using the actual payment event's time."""
     _in_transaction()
     if not order.funding_allocations.exists():
         raise ValidationError('订单未记录资金来源')
     order.funding_terms = snapshot_payment_funding_terms(order.customer_account_id, paid_at)
+    if precise_payment is not None:
+        from .selected_funding_precision import fingerprint_rows, source_facts
+        order.funding_terms.update(coin_units_per_coin=COIN_HUNDREDTHS, payment_id=precise_payment.pk, deposit_mode='CASH',
+                                    sources=fingerprint_rows(source_facts(order)))
     order.save(update_fields=['funding_terms'])
 
 
-def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False):
+def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False, precise_provider=None):
     """Record and deduct sources while the caller holds the enclosing txn.
 
     Wallet remains unchanged: the caller must debit it before committing.
@@ -150,12 +159,25 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
             raise ValidationError('订单资金结算尚未开放，请联系门店')
     with transaction.atomic():
         wallet = _owned_wallet(order, wallet)
-        if not wallet.is_active or order.amount <= 0 or wallet.balance < order.amount:
+        units = wallet.coin_units_per_coin
+        if units != LEGACY_COIN_UNITS and (precise_provider is None or points_checkout):
+            raise ValidationError('订单资金来源的付款单位待核对')
+        amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+        gift = convert_coin_units(gift, LEGACY_COIN_UNITS, units)
+        compensation = convert_coin_units(compensation, LEGACY_COIN_UNITS, units)
+        if precise_provider is not None and amount - gift - compensation < precise_provider:
+            raise ValidationError('本单本金不足以覆盖陪玩收益')
+        if not wallet.is_active or amount <= 0 or wallet.balance < amount:
             raise ValidationError('钱包不可用或余额不足')
         if order.funding_allocations.exists() or order.point_allocations.exists():
             raise ValidationError('订单资金来源已记录，请勿重复扣款')
         lots = list(PointFundingLot.objects.select_for_update().filter(
             account_id=order.customer_account_id, remaining__gt=0).order_by('id'))
+        if units != LEGACY_COIN_UNITS and any(row.kind == PointFundingLot.Kind.RECHARGE and row.gift_remaining is None
+                                              for row in lots):
+            raise ValidationError('充值资金来源缺少赠送快照，请先核对')
+        from .services import funding_lot_in_units
+        updated_fields = {lot.pk: funding_lot_in_units(lot, units) for lot in lots}
         tracked = sum(lot.remaining for lot in lots)
         if tracked != wallet.balance:
             raise ValidationError('钱包余额与资金来源不一致，请先核对')
@@ -165,7 +187,7 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
         parts = [AvailablePart(lot.pk, kind, balances[lot.pk][key]) for lot in lots
                  for kind, key in by_key.items() if balances[lot.pk][key]]
         try:
-            plan = plan_payment(parts, order.amount, gift=gift, compensation=compensation)
+            plan = plan_payment(parts, amount, gift=gift, compensation=compensation, units=units)
         except FundingPlanError as exc:
             raise ValidationError(str(exc)) from exc
         selected = {}
@@ -178,10 +200,10 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
             amounts = selected.get(lot.pk)
             if not amounts:
                 continue
-            fields = ['remaining']
+            fields = {'remaining', *updated_fields[lot.pk]}
             if lot.kind == PointFundingLot.Kind.RECHARGE:
                 lot.gift_remaining = balances[lot.pk]['gift_balance'] - amounts['gift']
-                fields.append('gift_remaining')
+                fields.add('gift_remaining')
             lot.remaining -= amounts['total']
             lot.save(update_fields=fields)
         OrderFundingAllocation.objects.bulk_create([
@@ -191,22 +213,25 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
         return plan
 
 
-def refund_locked_order_funding(order, wallet, amount, *, legacy_funding_into_precise_wallet=False):
+def refund_locked_order_funding(order, wallet, amount, *, verified_precise_wallet=False):
     """Restore this order's original source lots; caller credits the wallet."""
     _in_transaction()
     with transaction.atomic():
         wallet = _owned_wallet(order, wallet)
-        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        from .selected_funding_precision import uses_precise_funding
+        source_units = COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS
         if (wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not (
-                legacy_funding_into_precise_wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS
+                verified_precise_wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS
                 and amount == order.amount)):
             raise ValidationError('订单资金来源的退款单位待核对')
+        if source_units > wallet.coin_units_per_coin:
+            raise ValidationError('原付款单位高于当前钱包，请先核对')
         rows = list(order.funding_allocations.select_for_update().order_by('id'))
-        if not rows or sum(row.amount for row in rows) != order.amount:
+        if not rows or sum(row.amount for row in rows) != convert_coin_units(order.amount, LEGACY_COIN_UNITS, source_units):
             raise ValidationError('订单资金来源不完整，请先核对')
         try:
             targets = plan_refund([RefundablePart(row.pk, row.kind, row.amount, row.refunded_amount)
-                                   for row in rows], amount)
+                                   for row in rows], convert_coin_units(amount, LEGACY_COIN_UNITS, source_units), units=source_units)
         except FundingPlanError as exc:
             raise ValidationError(str(exc)) from exc
         lots = {lot.pk: lot for lot in PointFundingLot.objects.select_for_update().filter(
@@ -226,7 +251,7 @@ def refund_locked_order_funding(order, wallet, amount, *, legacy_funding_into_pr
             lot = lots[row.lot_id]
             from .services import funding_lot_in_units
             fields = {'remaining', *funding_lot_in_units(lot, wallet.coin_units_per_coin)}
-            wallet_delta = convert_coin_units(delta, LEGACY_COIN_UNITS, wallet.coin_units_per_coin)
+            wallet_delta = convert_coin_units(delta, source_units, wallet.coin_units_per_coin)
             if lot.kind == PointFundingLot.Kind.RECHARGE:
                 if lot.gift_remaining is None:
                     raise ValidationError('历史混合资金来源缺少快照，请先核对')

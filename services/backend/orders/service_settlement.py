@@ -34,7 +34,8 @@ def supports_partial_service_settlement(order):
 
 def legacy_report_clock_chain_enabled(order):
     """Only the ordinary versioned service path uses legacy report receipts."""
-    if (not supports_partial_service_settlement(order) or order.funding_terms is not None
+    from engagement.selected_funding_precision import uses_precise_funding
+    if (not supports_partial_service_settlement(order) or (order.funding_terms is not None and not uses_precise_funding(order))
             or order.source_order_id or order.refund_records.exists()):
         return False
     from .models import OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentSettlementManifest
@@ -213,13 +214,17 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
         from rest_framework.exceptions import ValidationError
         from .precise_settlement import verify_plan
+        from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
         try:
-            snapshot = verify_default_principal_posting(order, customer_wallet)
-            sources = verified_sources(order, snapshot)
+            if uses_precise_funding(order):
+                verify_selected_sources(order, payments[0], lock=True)
+            else:
+                snapshot = verify_default_principal_posting(order, customer_wallet)
+                sources = verified_sources(order, snapshot)
+                if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                    raise ValidationError('百分位分账缺少完整原本金来源')
         except ValidationError as exc:
             raise SettlementError('百分位分账的原付款资金来源待核对') from exc
-        if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
-            raise SettlementError('百分位分账缺少完整原本金来源')
         precise_shares = verify_plan(order, precision, rows, clock=clock)
         from .precise_addon import amounts_for_order
         addon = amounts_for_order(order, precision)

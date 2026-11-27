@@ -403,6 +403,14 @@ def _process_order(order_id, *, lifecycle=None):
         from orders.addon_consumption import confirm_addon_consumption
         confirm_addon_consumption(order)
     if order.funding_terms is not None:
+        from .selected_funding_precision import uses_precise_funding
+        if uses_precise_funding(order):
+            from orders.precise_settlement import verify_plan
+            from orders.precise_settlement_models import OrderPreciseSettlement
+            plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at__isnull=False).first()
+            if not plan:
+                return False
+            verify_plan(order, plan, list(order.providers.order_by('pk')), clock=service_clock)
         if order.funding_benefits_resolved_at:
             notify_changed_order()
             return False
@@ -492,7 +500,8 @@ def _process_order(order_id, *, lifecycle=None):
                     paid=Sum('amount'), returned=Sum('refunded_amount'))
                 net_principal = (principal['paid'] or 0) - (principal['returned'] or 0)
                 record_deferred_points(order, decision, principal=net_principal,
-                    terms=order.funding_terms, points_enabled=operation.points_enabled)
+                    terms=order.funding_terms, points_enabled=operation.points_enabled,
+                    coin_units_per_coin=COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS)
             notify_changed_order()
             return False
         award_order_points(order, service_confirmed=True, operation=operation)

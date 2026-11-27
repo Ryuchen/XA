@@ -1357,10 +1357,15 @@ class CreateOrderSerializer(serializers.Serializer):
         from django.conf import settings
         gift_amount = attrs['gift_balance_amount']
         compensation_amount = attrs['compensation_balance_amount']
-        if gift_amount % 10 or compensation_amount % 10:
+        funding_units = attrs.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        if gift_amount % funding_units or compensation_amount % funding_units:
             raise serializers.ValidationError('赠送和赔付金额须为整数店币')
         if (gift_amount or compensation_amount) and not getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False):
             raise serializers.ValidationError('赠送和赔付余额选择暂未开放')
+        if funding_units != LEGACY_COIN_UNITS:
+            from wallet.money import convert_coin_units
+            attrs['gift_balance_amount'] = convert_coin_units(gift_amount, funding_units, LEGACY_COIN_UNITS)
+            attrs['compensation_balance_amount'] = convert_coin_units(compensation_amount, funding_units, LEGACY_COIN_UNITS)
         account = request.account
         user = request.legacy_user
         if account.account_type not in (

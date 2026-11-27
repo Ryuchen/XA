@@ -4,6 +4,7 @@ from stores.db import transaction
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import LicenseRefundVipDecision, LicenseRefundVipReview
+from .selected_funding_precision import uses_precise_funding
 
 
 def record_locked(order, *, paid_units, refunded_units, payment_vip, confirmation_vip, decided_at):
@@ -229,6 +230,21 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 raise ValidationError('积分服务结算凭证待核对')
         if not verify_order_funding(order.pk, allow_finalized=True).fully_funded:
             raise ValidationError('积分转单到账凭证待核对')
+    elif uses_precise_funding(order):
+        from orders.financial_lock import lock_order_money
+        from orders.precise_settlement import verify_plan
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.settlement import SettlementError
+        lock_order_money()
+        plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at=order.settled_at).first()
+        if (not plan or not order.settled_at or order.refund_records.exists() or decision.refunded_units
+                or decision.paid_units != order.amount or order.funding_benefits_resolved_at != decision.decided_at
+                or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
+            raise ValidationError('百分位订单会员授权凭证待核对')
+        try:
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
+        except SettlementError as exc:
+            raise ValidationError('百分位订单分账凭证待核对') from exc
     elif order.funding_terms is not None:
         # Ordinary wallet payment with one closed, verified negotiation.
         from orders.financial_lock import lock_order_money

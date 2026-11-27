@@ -196,7 +196,9 @@ def require_order_funding_access(order):
 
 
 def ordinary_settlement_order(order):
-    return bool(ordinary_settlement_enabled() and order and not order.is_gift_snapshot and not order.source_order_id)
+    from engagement.selected_funding_precision import uses_precise_funding
+    return bool(ordinary_settlement_enabled() and order and not order.is_gift_snapshot and not order.source_order_id
+                and not uses_precise_funding(order))
 
 
 def points_consumption_enabled():

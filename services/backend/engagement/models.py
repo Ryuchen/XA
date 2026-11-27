@@ -285,8 +285,8 @@ class OrderFundingAllocation(models.Model):
     order = models.ForeignKey('orders.Order', on_delete=models.PROTECT, related_name='funding_allocations')
     lot = models.ForeignKey(PointFundingLot, on_delete=models.PROTECT)
     kind = models.CharField(max_length=16, choices=Kind.choices)
-    amount = models.PositiveIntegerField()
-    refunded_amount = models.PositiveIntegerField(default=0)
+    amount = models.PositiveBigIntegerField()
+    refunded_amount = models.PositiveBigIntegerField(default=0)
 
     class Meta:
         constraints = [

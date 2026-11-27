@@ -1,25 +1,31 @@
-"""Proof for keeping original funded-order units when a wallet is upgraded."""
+"""Proof of each funded-order source when refunding into a hundredth wallet."""
 from rest_framework.exceptions import ValidationError
 from django.core import signing
 
 from engagement.funding_wallet import validate_order_funding_sources
+from engagement.selected_funding_precision import uses_precise_funding, verify_sources
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import Transaction
 
 
 EVIDENCE_KEY = 'legacy_funding_full_return'
+PRECISE_EVIDENCE_KEY = 'precise_funding_full_return'
+
+
+def evidence_key(basis):
+    return PRECISE_EVIDENCE_KEY if basis['coin_units_per_coin'] == COIN_HUNDREDTHS else EVIDENCE_KEY
 
 
 def requires_proof(refund, order=None):
     order = order or refund.order
     effects = refund.benefit_effects if isinstance(refund.benefit_effects, dict) else {}
-    return (EVIDENCE_KEY in effects or order.funding_terms is not None and (
+    return (EVIDENCE_KEY in effects or PRECISE_EVIDENCE_KEY in effects or order.funding_terms is not None and (
         effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS
         or refund.customer_transaction_id and refund.customer_transaction.coin_units_per_coin == COIN_HUNDREDTHS))
 
 
 def basis_for(order, wallet, amount, *, lock=False, refund=None):
-    """Verify the narrow unstarted, single-provider legacy funding refund."""
+    """Verify the first full refund of an unstarted, funded single-provider order."""
     from .models import OrderPlatformSubsidy, OrderPointsFundingAllocation, OrderPrestartHandoff
     from .refunds import RefundError, posted_settlement
 
@@ -38,25 +44,29 @@ def basis_for(order, wallet, amount, *, lock=False, refund=None):
         raise RefundError('该退款方式的钱包记账单位待核对')
     entries = order.transactions.filter(status=Transaction.Status.SUCCESS, tx_type=Transaction.TxType.PAY)
     payments = list((entries.select_for_update() if lock else entries).order_by('pk')[:2])
+    units = COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS
+    original_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
     if (len(payments) != 1 or payments[0].wallet_id != wallet.pk or wallet.user_id != order.customer_id
             or wallet.account_id != order.customer_account_id or payments[0].reversal_of_id
-            or payments[0].reversals.exists() or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS
-            or payments[0].amount != -order.amount
+            or payments[0].reversals.exists() or payments[0].coin_units_per_coin != units
+            or payments[0].amount != -original_amount
             or payments[0].balance_before + payments[0].amount != payments[0].balance_after):
         raise RefundError('原付款钱包或记账单位待核对', code='REFUND_LEDGER_INCOMPLETE')
     allocations = order.funding_allocations.select_related('lot').order_by('pk')
     rows = list(allocations.select_for_update() if lock else allocations)
     try:
         validate_order_funding_sources(order, rows)
+        if units == COIN_HUNDREDTHS:
+            verify_sources(order, payments[0], fully_refunded=bool(refund))
     except ValidationError as exc:
         raise RefundError('原付款批次待核对', code='REFUND_LEDGER_INCOMPLETE') from exc
-    if (not rows or sum(row.amount for row in rows) != amount
+    if (not rows or sum(row.amount for row in rows) != original_amount
             or any(row.refunded_amount != (row.amount if refund else 0) for row in rows)):
         raise RefundError('原付款批次与累计退额待核对', code='REFUND_LEDGER_INCOMPLETE')
     payment = payments[0]
     if refund and (payment.created_at > refund.created_at or payment.created_at > refund.customer_transaction.created_at):
         raise RefundError('原付款与退款的发生次序待核对', code='REFUND_RECEIPT_REVIEW')
-    return {'payment_id': payment.pk, 'wallet_id': wallet.pk, 'coin_units_per_coin': LEGACY_COIN_UNITS,
+    return {'payment_id': payment.pk, 'wallet_id': wallet.pk, 'coin_units_per_coin': units,
             'sources': [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
 
 
@@ -70,7 +80,7 @@ def verify_confirmed_plan(order, amount, basis, token):
     except signing.BadSignature:
         confirmed = None
     if (not isinstance(confirmed, dict) or confirmed.get('order_id') != order.pk
-            or confirmed.get('refund_amount') != amount or confirmed.get(EVIDENCE_KEY) != basis):
+            or confirmed.get('refund_amount') != amount or confirmed.get(evidence_key(basis)) != basis):
         raise RefundError('退款试算已变化或过期，请重新试算确认', code='REFUND_PLAN_CHANGED')
 
 
@@ -97,6 +107,6 @@ def verify_posted(refund):
         basis = basis_for(order, tx.wallet, refund.amount, refund=refund)
     except RefundError as exc:
         raise RefundError('原混合资金退款批次待核对', code='REFUND_RECEIPT_REVIEW') from exc
-    if refund.benefit_effects.get(EVIDENCE_KEY) != basis:
+    if refund.benefit_effects.get(evidence_key(basis)) != basis:
         raise RefundError('原混合资金退款批次待核对', code='REFUND_RECEIPT_REVIEW')
     return tx

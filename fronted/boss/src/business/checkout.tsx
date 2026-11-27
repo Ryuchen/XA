@@ -1,4 +1,4 @@
-import { COIN_UNIT, coinText, coinUnit, useCurrentStore } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, useCurrentStore, type CoinUnitsPerCoin } from "@xa/shared"
 import { getStoreSlug } from "@xa/shared"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
@@ -101,6 +101,7 @@ export function CheckoutPage() {
     ),
     [quote, setQuote] = useState<Row | null>(null),
     [fundingEnabled, setFundingEnabled] = useState(false),
+    [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(COIN_UNIT),
     [discountState, setDiscountState] = useState<"loading" | "legacy" | "ready" | "error">("loading"),
     [discountOptions, setDiscountOptions] = useState<Row[]>([]),
     [discountKey, setDiscountKey] = useState(""),
@@ -174,11 +175,12 @@ export function CheckoutPage() {
       else if (discountState !== "ready" && Number(form.coupon)) result.user_coupon_id = Number(form.coupon)
       if (Number(form.contact)) result.support_contact_id = Number(form.contact)
       if (fundingEnabled) {
-        result.gift_balance_amount = Number(form.giftBalance || 0) * 10
-        result.compensation_balance_amount = Number(form.compensationBalance || 0) * 10
+        result.gift_balance_amount = Number(form.giftBalance || 0) * fundingUnits
+        result.compensation_balance_amount = Number(form.compensationBalance || 0) * fundingUnits
+        if (fundingUnits === HUNDREDTH_COIN_UNIT) result.coin_units_per_coin = fundingUnits
       }
       return result
-    }, [form, ids, serviceId, service, limit, fundingEnabled, discountState, discountOptions, discountKey])
+    }, [form, ids, serviceId, service, limit, fundingEnabled, fundingUnits, discountState, discountOptions, discountKey])
   const shortcuts = useLoad(
     () =>
       serviceId
@@ -292,15 +294,22 @@ export function CheckoutPage() {
         if (load.data?.providers.some((item) => !item.can_order))
           throw new Error("所选陪玩当前不可接单，请重新选择")
         if (fundingEnabled && [form.giftBalance, form.compensationBalance].some((value) =>
-          !/^\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value || 0) * 10) || Number(value || 0) * 10 > 2147483647))
+          !/^\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value || 0) * fundingUnits) ||
+          Number(value || 0) * fundingUnits > 2147483647 * (fundingUnits / COIN_UNIT)))
           throw new Error("赠送和赔付余额须填写非负整数店币")
         const result = await api.post<any>("/orders/quote/", payload)
-        if (seq === quoteSeq.current) setFundingEnabled(result.funding_selection_enabled === true)
+        if (seq === quoteSeq.current) {
+          setFundingUnits(result.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? HUNDREDTH_COIN_UNIT : COIN_UNIT)
+          setFundingEnabled(result.funding_selection_enabled === true)
+        }
         if (!ids.length && !validTimeout(result.pending_timeout_minutes))
           throw new Error("待接单时限无法确认，请刷新报价")
         if (seq === quoteSeq.current) setQuote(result)
       } catch (error: any) {
-        if (seq === quoteSeq.current) setQuoteError(error.message)
+        if (seq === quoteSeq.current) {
+          if (error?.errorCode === "WALLET_UNIT_CHANGED" && fundingEnabled) setFundingEnabled(false)
+          setQuoteError(error.message)
+        }
       } finally {
         if (seq === quoteSeq.current) setQuoting(false)
       }
@@ -325,13 +334,27 @@ export function CheckoutPage() {
   }
   async function send(original: Intent) {
     try {
-      const result = await submitIntent("order", original)
+      const result = await submitIntent("order", original, data => checkoutReceiptMatches(original, data))
       if (!result?.id) throw new Error("已收到下单响应，请在订单列表核对结果")
       sessionStorage.removeItem(draftKey)
       navigate("/order-detail?id=" + result.id, { replace: true })
+    } catch (error) {
+      if (["WALLET_UNIT_CHANGED", "WALLET_PAYMENT_UNAVAILABLE"].includes((error as {errorCode?: string})?.errorCode || "")) {
+        storeIntent("order", null)
+        setQuote(null)
+        load.reload()
+      }
+      throw error
     } finally {
       syncIntent()
     }
+  }
+  function checkoutReceiptMatches(original: Intent, result: Row | null | undefined) {
+    if (!Number.isSafeInteger(result?.id) || Number(result?.id) <= 0) return false
+    if (original.payload.coin_units_per_coin !== HUNDREDTH_COIN_UNIT) return true
+    const payment = result?.payment
+    return payment?.coin_units_per_coin === HUNDREDTH_COIN_UNIT && payment.amount === original.payload.expected_amount &&
+      Number.isSafeInteger(payment.transaction_id) && payment.transaction_id > 0
   }
   async function resolve() {
     if (!intent) return
@@ -342,7 +365,7 @@ export function CheckoutPage() {
     if (
       result.status === "COMMITTED" &&
       result.fundResult?.code === 0 &&
-      result.fundResult.data?.id
+      checkoutReceiptMatches(intent, result.fundResult.data)
     ) {
       storeIntent("order", null)
       syncIntent()
@@ -389,7 +412,7 @@ export function CheckoutPage() {
       fields.some((key) => latest[key] !== quote[key])
     )
       throw new Error("价格或优惠已变化，请刷新报价后重新确认")
-    if (!latest.balance_sufficient) throw new Error("余额不足，请联系客服充值")
+    if (!latest.balance_sufficient) throw new Error(latest.funding_error || "余额不足，请联系客服充值")
     if (
       !ids.length &&
       (!validTimeout(latest.pending_timeout_minutes) ||
@@ -748,6 +771,7 @@ export function CheckoutPage() {
                 <Field label={`使用赠送（${coinUnit()}）`} value={form.giftBalance} onChange={(value) => update("giftBalance", value)} inputMode="numeric" />
                 <Field label={`使用赔付（${coinUnit()}）`} value={form.compensationBalance} onChange={(value) => update("compensationBalance", value)} inputMode="numeric" />
               </div>
+              {quote?.funding_error && <p role="status" className="text-sm">{quote.funding_error}</p>}
             </Panel>}
             <Panel icon={Ticket} title="本次报价" className="boss-checkout-quote">
               <State compact loading={quoting} error={quoteError} reload={load.reload}>
