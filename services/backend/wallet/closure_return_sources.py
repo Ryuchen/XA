@@ -19,7 +19,7 @@ def _reason(code):
     return None, code
 
 
-def _record_for_lot(account, lot):
+def _record_for_lot(account, lot, business_cycle):
     match = RECHARGE_KEY.fullmatch(lot.source_key or '')
     if match is None:
         return _reason('CASH_SOURCE_UNVERIFIED')
@@ -28,7 +28,7 @@ def _record_for_lot(account, lot):
     ).filter(pk=int(match.group(1)), account=account).first()
     if record is None:
         return _reason('CASH_SOURCE_UNVERIFIED')
-    if record.account_business_cycle != account.business_cycle:
+    if record.account_business_cycle != business_cycle:
         return _reason('CASH_CYCLE_MISMATCH')
     trade_no = (record.trade_no or '').strip()
     expected_receipt = hashlib.sha256(trade_no.casefold().encode('utf-8')).hexdigest() if trade_no else ''
@@ -86,12 +86,15 @@ def _record_for_lot(account, lot):
     return (record, approval), None
 
 
-def verified_source_balances(account, lots):
-    """Return known current source amounts and independent blocking reasons.
+def verified_source_balances(account, lots, *, business_cycle=None, snapshot_principal=None):
+    """Return known source amounts and independent blocking reasons.
 
     Any unproved positive source makes all cash-source totals unknown. Dedicated
     gift/compensation lots remain non-cash facts, never inferred cash principal.
     """
+    if business_cycle is None:
+        business_cycle = account.business_cycle
+    snapshot_principal = snapshot_principal or {}
     values = {'PREPAID': 0, 'GIFT': 0, 'COMPENSATION': 0}
     reasons = []
     unknown = False
@@ -112,7 +115,7 @@ def verified_source_balances(account, lots):
             unknown = True
             reasons.append('UNRECOGNIZED_FUNDING_SOURCE')
             continue
-        evidence, error = _record_for_lot(account, lot)
+        evidence, error = _record_for_lot(account, lot, business_cycle)
         if error:
             unknown = True
             reasons.append(error)
@@ -131,7 +134,8 @@ def verified_source_balances(account, lots):
             unknown = True
             reasons.append('CASH_LOT_KIND_MISMATCH')
             continue
-        if gift > record.gift_amount or principal + returned_or_frozen.get(lot.pk, 0) > record.amount:
+        principal_required = max(snapshot_principal.get(lot.pk, 0), principal + returned_or_frozen.get(lot.pk, 0))
+        if gift > record.gift_amount or principal_required > record.amount:
             unknown = True
             reasons.append('CASH_LOT_AMOUNT_INVALID')
             continue

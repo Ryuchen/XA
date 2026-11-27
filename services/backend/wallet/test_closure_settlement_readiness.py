@@ -239,6 +239,31 @@ class ClosureSettlementReadinessTests(TransactionTestCase):
         with store_context(self.first):
             self.assertEqual(ClosureReturnCase.objects.get(pk=case_id).status, 'PAID')
 
+    def test_paid_history_rechecks_original_receipt_when_wallet_is_empty(self):
+        account = self.funded_account(self.first, 910001, 100)
+        self.enter_settlement(self.first)
+        self.paid(self.first, account, 100, 'paid-original-proof')
+        self.assertEqual(self.readiness(self.first)['status'], 'CLEAR')
+        with store_context(self.first):
+            RechargeRecord.objects.filter(account=account).update(amount=99)
+            self.assertEqual(Wallet.objects.get(account=account).balance, 0)
+        result = self.readiness(self.first)
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertIn('FROZEN_SNAPSHOT_INVALID', self.codes(result))
+
+    def test_paid_history_uses_the_original_account_cycle(self):
+        account = self.funded_account(self.first, 910001, 100)
+        self.enter_settlement(self.first)
+        case_id = self.paid(self.first, account, 100, 'paid-original-cycle')
+        with store_context(self.first):
+            ClubAccount.objects.filter(pk=account.pk).update(business_cycle=account.business_cycle + 1)
+        self.assertEqual(self.readiness(self.first)['status'], 'CLEAR')
+        with store_context(self.first):
+            ClosureReturnCase.objects.filter(pk=case_id).update(business_cycle=account.business_cycle + 1)
+        result = self.readiness(self.first)
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertIn('FROZEN_SNAPSHOT_INVALID', self.codes(result))
+
     def test_release_with_balance_blocks_and_true_zero_requires_original_reversal(self):
         account = self.funded_account(self.first, 910001, 100)
         self.enter_settlement(self.first)

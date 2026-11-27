@@ -15,7 +15,7 @@ from stores.db import transaction
 from stores.models import PlatformAuditEvent
 
 from .closure_return_audit import _matches as audit_matches, read_event
-from .closure_return_sources import CASH_LOT_KINDS
+from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
 from .closure_returns import ClosureReturnError, _payment_fee, closure_return_list
 from .models import ClosureReturnCase, ClosureReturnOutbox
 
@@ -73,14 +73,19 @@ def _common_case_errors(case):
         errors.append('FREEZE_TRANSACTION_INVALID')
     snapshots = list(case.lots.select_related('source_lot').order_by('id'))
     if (not snapshots or sum(row.principal_units for row in snapshots) != case.principal_units
-            or any(row.gift_units != 0 or row.principal_units != row.remaining_units for row in snapshots)):
+            or any(row.principal_units <= 0 or row.gift_units != 0
+                   or row.principal_units != row.remaining_units
+                   or row.source_lot.account_id != case.account_id
+                   or row.source_lot.source_key != row.source_key
+                   or row.source_lot.kind not in CASH_LOT_KINDS
+                   or row.source_lot.kind != row.source_kind for row in snapshots)):
+        return errors + ['FROZEN_SNAPSHOT_INVALID']
+    _, verified, reasons = verified_source_balances(
+        case.account, [row.source_lot for row in snapshots], business_cycle=case.business_cycle,
+        snapshot_principal={row.source_lot_id: row.principal_units for row in snapshots},
+    )
+    if not verified or reasons:
         errors.append('FROZEN_SNAPSHOT_INVALID')
-    for row in snapshots:
-        lot = row.source_lot
-        if (lot.account_id != case.account_id or lot.source_key != row.source_key
-                or lot.kind not in CASH_LOT_KINDS or lot.kind != row.source_kind):
-            errors.append('FROZEN_SNAPSHOT_INVALID')
-            break
     return errors
 
 
@@ -155,7 +160,7 @@ def _audit_errors(store, case):
 
 
 def _paid_errors(case, events):
-    errors = _common_case_errors(case) + _prepare_errors(case, events)
+    errors = _prepare_errors(case, events)
     if len(events) != 2 or set(events) != {'PREPARED', 'PAYMENT_RECORDED'}:
         errors.append('PAYMENT_EVENT_INVALID')
     event = events.get('PAYMENT_RECORDED')
@@ -208,7 +213,7 @@ def _paid_errors(case, events):
 
 
 def _release_errors(case, events):
-    errors = _common_case_errors(case) + _prepare_errors(case, events)
+    errors = _prepare_errors(case, events)
     if len(events) != 2 or set(events) != {'PREPARED', 'RELEASED'}:
         errors.append('RELEASE_EVENT_INVALID')
     release = case.release_transaction
@@ -306,7 +311,7 @@ def _build_funds(store):
         complete = False
 
     cases = list(ClosureReturnCase.objects.select_related(
-        'wallet', 'freeze_transaction', 'payment_transaction', 'release_transaction',
+        'account', 'wallet', 'freeze_transaction', 'payment_transaction', 'release_transaction',
     ).order_by('account_id', 'business_cycle', 'created_at', 'id'))
     valid_paid, valid_released = set(), set()
     case_facts = []
