@@ -55,8 +55,7 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
     principal = convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
     sufficient = bool(wallet and wallet.is_active and balances['gift_balance'] >= gift
                       and balances['compensation_balance'] >= compensation and balances['prepaid_balance'] >= principal)
-    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances,
-            **({'wallet_coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}
+    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances}
 
 
 def _in_transaction():

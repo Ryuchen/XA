@@ -14,6 +14,7 @@ from club_accounts.services import (
     get_or_create_account_for_legacy_user,
     link_legacy_relations,
 )
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .models import Evaluation, Order, OrderStatusLog, ServiceFavorite, ServiceItem
 from .catalog import visible_service_q
 
@@ -1145,7 +1146,6 @@ class OrderSerializer(EntityNumberModelSerializer):
                     or not self._income_identity_matches(obj.provider_id, obj.provider_account_id)):
                 return None
             from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
-            from wallet.money import COIN_HUNDREDTHS
             if not gift_uses_precise_wallet(obj):
                 return None
             proof = precise_gift_posting(obj)
@@ -1339,6 +1339,7 @@ class CreateOrderSerializer(serializers.Serializer):
     discount_selection_token = serializers.CharField(required=False, max_length=8192, allow_blank=False)
     points_checkout_test_token = serializers.CharField(required=False, max_length=8192, allow_blank=False)
     game_rounds = serializers.IntegerField(required=False, min_value=1, default=1)
+    coin_units_per_coin = serializers.ChoiceField(choices=[LEGACY_COIN_UNITS, COIN_HUNDREDTHS], required=False)
     expected_amount = serializers.IntegerField(required=False, min_value=0)
     gift_balance_amount = serializers.IntegerField(required=False, min_value=0, default=0)
     compensation_balance_amount = serializers.IntegerField(required=False, min_value=0, default=0)

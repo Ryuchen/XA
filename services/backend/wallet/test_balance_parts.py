@@ -211,8 +211,13 @@ class WalletBalancePartsTest(TransactionTestCase):
         quote = self.owner.post('/api/orders/quote/', purchase, format='json')
         self.assertEqual(quote.data['code'], 0, quote.data)
         quoted = quote.data['data']
-        self.assertEqual((quoted['amount'], quoted['wallet_balance'], quoted['wallet_coin_units_per_coin'],
-                          quoted['balance_sufficient']), (10, 101, 100, True))
+        self.assertEqual((quoted['amount'], quoted['original_amount'], quoted['wallet_balance'],
+                          quoted['coin_units_per_coin'], quoted['balance_sufficient']), (100, 100, 101, 100, True))
+        purchase.update(coin_units_per_coin=quoted['coin_units_per_coin'], expected_amount=quoted['amount'],
+            expected_quote={field: quoted[field] for field in ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount')})
+        changed = {**purchase, 'expected_quote': {**purchase['expected_quote'], 'boss_discount': 1}}
+        stale_breakdown = self.owner.post('/api/orders/create/', changed, format='json')
+        self.assertEqual(stale_breakdown.data['errorCode'], 'PRICE_CHANGED', stale_breakdown.data)
         paid = self.owner.post('/api/orders/create/', purchase, format='json')
         self.assertEqual(paid.data['code'], 0, paid.data)
         order_id = paid.data['data']['id']
@@ -233,6 +238,10 @@ class WalletBalancePartsTest(TransactionTestCase):
                          [(old_lot.pk, 1, 0), (second_lot.pk, 99, 0)])
         self.assertEqual(list(order.point_allocations.order_by('lot_id').values_list('points_amount', flat=True)), [0, 10])
         payment = Transaction.objects.get(wallet=self.wallet, order_id=order_id, tx_type='PAY')
+        self.assertEqual(paid.data['data']['payment'],
+                         {'amount': 100, 'coin_units_per_coin': 100, 'transaction_id': payment.pk})
+        conflict = self.owner.post('/api/orders/create/', {**purchase, 'coin_units_per_coin': 10}, format='json')
+        self.assertEqual(conflict.data['errorCode'], 'REQUEST_ID_CONFLICT', conflict.data)
         self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.balance_before, payment.balance_after),
                          (-100, 100, 101, 1))
         preview_path = f'/api/admin/orders/{order_id}/refund-preview/'
@@ -260,6 +269,81 @@ class WalletBalancePartsTest(TransactionTestCase):
         invalid = self.operator.post(refund_path, request, format='json')
         self.assertEqual(invalid.status_code, 409, invalid.data)
         self.assertParts(101, 101, 0, 0)
+
+    def test_default_payment_wallet_unit_change_refuses_old_quote_and_recovers_a_committed_request(self):
+        from orders.models import Order
+
+        self.recharge(amount=100, gift=0)
+        service = make_service(name='原单位订单核对', price=10)
+        path = '/api/orders/create/'
+        submitted = {'service_id': service.pk, 'provider_id': self.provider_account.pk,
+                     'expected_amount': 10, 'client_request_id': self.next_id('unit-10-paid')}
+        old = self.owner.post(path, submitted, format='json')
+        self.assertEqual(old.data['code'], 0, old.data)
+        future = {**submitted, 'client_request_id': self.next_id('unit-10-quote')}
+        quote = self.owner.post('/api/orders/quote/', future, format='json')
+        self.assertEqual(quote.data['data']['amount'], 10)
+
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=900, total_recharge=1000)
+        denied = self.owner.post(path, future, format='json')
+        self.assertEqual((denied.status_code, denied.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'), denied.data)
+        self.assertFalse(IdempotencyKey.objects.filter(account=self.boss, request_id=future['client_request_id']).exists())
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(Wallet.objects.get(pk=self.wallet.pk).balance, 900)
+
+        replay = self.owner.post(path, submitted, format='json')
+        self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED', replay.data)
+        self.assertEqual(replay.data['fundResult'], old.data)
+        fresh = self.owner.post(path, {**future, 'coin_units_per_coin': 100, 'expected_amount': 100}, format='json')
+        self.assertEqual(fresh.data['code'], 0, fresh.data)
+        self.assertEqual(list(Transaction.objects.filter(wallet=self.wallet, tx_type='PAY').order_by('pk')
+            .values_list('amount', 'coin_units_per_coin')), [(-10, 10), (-100, 100)])
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
+    def test_default_payment_rechecks_quote_after_waiting_for_wallet_unit_change(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+        from django.db import close_old_connections
+        from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+        from orders.models import Order
+        from stores.db import transaction
+
+        require_disposable_mysql(connection)
+        self.recharge(amount=100, gift=0)
+        service = make_service(name='核对锁内钱包单位', price=10)
+        path = '/api/orders/create/'
+        body = {'service_id': service.pk, 'provider_id': self.provider_account.pk,
+                'client_request_id': self.next_id('wallet-units-competing-checkout')}
+        quote = self.owner.post('/api/orders/quote/', body, format='json')
+        body['expected_amount'] = quote.data['data']['amount']
+        token = issue_account_tokens(self.boss)[0]
+
+        def submit():
+            close_old_connections()
+            try:
+                return APIClient(HTTP_AUTHORIZATION='Bearer ' + token).post(path, body, format='json')
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with transaction.atomic():
+                wallet = Wallet.objects.select_for_update().get(pk=self.wallet.pk)
+                attempt = worker.submit(submit)
+                deadline = monotonic() + 8
+                while monotonic() < deadline and not attempt.done():
+                    if mysql_locking_sessions(connection, Wallet._meta.db_table):
+                        break
+                    sleep(0.05)
+                else:
+                    self.fail('下单应等待钱包锁')
+                wallet.coin_units_per_coin, wallet.balance, wallet.total_recharge = 100, 1000, 1000
+                wallet.save(update_fields=['coin_units_per_coin', 'balance', 'total_recharge'])
+            denied = attempt.result(timeout=15)
+        self.assertEqual((denied.status_code, denied.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'), denied.data)
+        self.assertFalse(IdempotencyKey.objects.filter(account=self.boss, request_id=body['client_request_id']).exists())
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(wallet=self.wallet, tx_type='PAY').exists())
+        self.assertParts(1000, 1000, 0, 0)
 
     def test_original_tenths_payment_refunds_into_promoted_lot(self):
         from engagement.models import DefaultPaymentSource

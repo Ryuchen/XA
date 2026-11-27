@@ -689,10 +689,6 @@ class CreateOrderView(APIView):
         compensation_balance_amount = serializer.validated_data['compensation_balance_amount']
         if gift_balance_amount + compensation_balance_amount > amount:
             return Response({'code': 400, 'msg': '赠送和赔付不能超过应付金额'})
-        expected_amount = serializer.validated_data.get('expected_amount')
-        if expected_amount is not None and expected_amount != amount:
-            return Response({'code': 409, 'msg': '价格或优惠已变化，请刷新报价后重新确认',
-                             'errorCode': 'PRICE_CHANGED'})
         provider = serializer.validated_data.get('provider')
         providers = serializer.validated_data['providers']
         provider_accounts = serializer.validated_data['provider_accounts']
@@ -863,11 +859,6 @@ class CreateOrderView(APIView):
                 # Keep the same service -> provider -> game rule lock order as
                 # reservation conversion and staff dispatch.
                 ServiceItem.objects.select_for_update().get(pk=service.pk)
-            expected_quote = serializer.validated_data.get('expected_quote')
-            if expected_quote is not None and any(
-                    serializer.validated_data[key] != value for key, value in expected_quote.items()):
-                return Response({'code': 400, 'msg': '价格或优惠已变化，请刷新报价后重新确认',
-                                 'errorCode': 'PRICE_CHANGED'})
             if provider_accounts:
                 lock_provider_dispatch([account.pk for account in provider_accounts])
             locked_personal_profiles = {}
@@ -935,6 +926,19 @@ class CreateOrderView(APIView):
             funding_allocated = use_order_funding_allocation(amount=amount,
                     funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
             units = wallet.coin_units_per_coin
+            expected_amount = data.get('expected_amount')
+            expected_quote = data.get('expected_quote')
+            submitted_units = data.get('coin_units_per_coin')
+            if submitted_units is None and (expected_amount is not None or expected_quote is not None):
+                submitted_units = LEGACY_COIN_UNITS
+            if submitted_units is not None and submitted_units != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+            if expected_amount is not None and expected_amount != convert_coin_units(data['amount'], LEGACY_COIN_UNITS, units):
+                return Response({'code': 409, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
+            if expected_quote is not None and any(
+                    convert_coin_units(data[key], LEGACY_COIN_UNITS, units) != value for key, value in expected_quote.items()):
+                return Response({'code': 400, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
             if units != LEGACY_COIN_UNITS and (funding_allocated or points_quote):
                 return Response({'code': 409, 'msg': '该付款方式的钱包记账单位待核对'}, status=409)
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
@@ -1190,8 +1194,11 @@ class CreateOrderView(APIView):
             if units != LEGACY_COIN_UNITS:
                 from .precise_settlement import capture_selected_service
                 capture_selected_service(order, payment)
-            result = fund_success(request, 'order.create', msg='下单成功',
-                                  data=OrderSerializer(order, context={'request': request}).data)
+            result_data = OrderSerializer(order, context={'request': request}).data
+            if units != LEGACY_COIN_UNITS:
+                result_data['payment'] = {'amount': -payment.amount, 'coin_units_per_coin': units,
+                                          'transaction_id': payment.pk}
+            result = fund_success(request, 'order.create', msg='下单成功', data=result_data)
 
         if provider is None:
             _schedule_auto_cancel(order)
@@ -1367,12 +1374,15 @@ class OrderQuoteView(APIView):
             from dataclasses import asdict
             from .discount_recommendation import service_discount_options
             recommended = asdict(service_discount_options(request.account, service, data['game_rounds'])[0])
+        units = wallet.coin_units_per_coin
+        amount_fields = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
+        quoted_amounts = {key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in amount_fields}
+        if recommended and units != LEGACY_COIN_UNITS:
+            recommended.update({key: convert_coin_units(recommended[key], LEGACY_COIN_UNITS, units)
+                                for key in amount_fields})
         return Response({'code': 0, 'data': {
-            'original_amount': data['original_amount'],
-            'boss_discount': data['boss_discount'],
-            'promo_discount': data['promo_discount'],
-            'coupon_discount': data['coupon_discount'],
-            'amount': amount,
+            **quoted_amounts,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             'pending_timeout_minutes': current_timeout_config().minutes,
             'promotion': ({'id': promotion.id, 'title': promotion.title} if promotion else None),
             'user_coupon_id': data['user_coupon'].pk if data.get('user_coupon') else None,
