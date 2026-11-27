@@ -106,11 +106,9 @@ def transition_reservation(
         Reservation.DoesNotExist: 预约不存在。
         IllegalReservationTransitionError: 转换不在白名单内。
     """
-    reservation = (
-        Reservation.objects.select_for_update()
-        .select_related('customer', 'provider', 'provider_account', 'service')
-        .get(id=reservation_id)
-    )
+    # Hold only the reservation here. Confirmation locks the provider account
+    # first, so a cancellation must not lock it through a join in reverse order.
+    reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
 
     from_status = reservation.status
     if not can_transition_reservation(from_status, to_status):

@@ -291,8 +291,8 @@ def decide(booking_id, actor, *, accept, reason='', decision_key=None):
                     raise ReservationError('陪玩门店身份已变化，请重新确认')
             except ProviderLifecycleError as exc:
                 raise ReservationError('陪玩状态暂不可核验，请稍后重试') from exc
-        from club_accounts.models import ClubAccount
-        current_actor = ClubAccount.objects.select_for_update().filter(pk=actor.pk, account_type='PROVIDER').first()
+        from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
+        current_actor = lock_provider_accounts_for_read([actor.pk]).get(actor.pk)
         if (not current_actor or not current_actor.is_active or not current_actor.can_login
                 or not current_actor.license_membership_active or current_actor.business_cycle != actor.business_cycle):
             raise ReservationError('陪玩门店身份已变化，请重新登录')

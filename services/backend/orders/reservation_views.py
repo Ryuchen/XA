@@ -463,13 +463,15 @@ class _ReservationTransitionView(APIView):
 
         update_fields = []
         confirmation_rules = None
-        decision_cycle = None
+        current_provider = None
 
         def ensure_current(r: Reservation) -> None:
             nonlocal confirmation_rules
             if not _is_staff(account):
                 from .reservation_cycle import viewer_cycle_status
-                current_actor = ClubAccount.objects.select_for_update().filter(pk=account.pk).first()
+                current_actor = current_provider
+                if current_actor is None:
+                    current_actor = ClubAccount.objects.select_for_update().filter(pk=account.pk).first()
                 if (not current_actor or not current_actor.is_active or not current_actor.can_login
                         or current_actor.business_cycle != account.business_cycle
                         or viewer_cycle_status(r, current_actor) != 'CURRENT'
@@ -479,7 +481,7 @@ class _ReservationTransitionView(APIView):
             if due(r, now=r._reservation_clock_now):
                 raise IllegalReservationTransitionError('预约已过期，请重新预约', current_status=Reservation.Status.EXPIRED)
             if self.target_status in (Reservation.Status.CONFIRMED, Reservation.Status.REJECTED):
-                if r.provider_account_id != account.pk or r.provider_business_cycle != decision_cycle:
+                if r.provider_account_id != account.pk or r.provider_business_cycle != account.business_cycle:
                     raise ReservationError('预约邀请属于此前入店周期，请联系老板重新预约')
             if self.target_status == Reservation.Status.CONFIRMED:
                 if r.provider_account_id != account.pk:
@@ -531,13 +533,14 @@ class _ReservationTransitionView(APIView):
                     except ProviderLifecycleError as exc:
                         raise ReservationError('陪玩状态暂不可核验，请稍后重试') from exc
                 if account.account_type == ClubAccount.AccountType.PROVIDER:
-                    current_actor = ClubAccount.objects.select_for_update().filter(
-                        pk=account.pk, account_type=ClubAccount.AccountType.PROVIDER).first()
-                    if (not current_actor or not current_actor.is_active or not current_actor.can_login
-                            or not current_actor.license_membership_active
-                            or current_actor.business_cycle != account.business_cycle):
+                    from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
+                    # Updating a reservation's status index takes a shared
+                    # FK lock on this account, even when the provider is unchanged.
+                    current_provider = lock_provider_accounts_for_read([account.pk]).get(account.pk)
+                    if (not current_provider or not current_provider.is_active or not current_provider.can_login
+                            or not current_provider.license_membership_active
+                            or current_provider.business_cycle != account.business_cycle):
                         raise ReservationError('陪玩门店身份已变化，请重新登录')
-                    decision_cycle = current_actor.business_cycle
                 if self.target_status == Reservation.Status.CONFIRMED:
                     # Match reservation creation's provider -> reservation
                     # lock order before checking and persisting confirmation.

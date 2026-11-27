@@ -12,11 +12,12 @@ from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import mysql_locking_statements, require_disposable_mysql
+from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
 from console.capacity_config import save_capacity
 from engagement.models import PointFundingLot
+from orders.account_fields import lock_guard
 from orders.models import Order, OrderFinancialLock, Reservation
-from orders.services import count_capacity_orders
+from orders.services import count_capacity_orders, ensure_provider_dispatch_locks
 from orders.tests.factories import make_provider, make_service, make_user, make_wallet
 from users.models import EscortProfile
 from wallet.models import Transaction, Wallet
@@ -74,6 +75,21 @@ class ReservationMySQLConcurrencyTest(TransactionTestCase):
         client.credentials(HTTP_AUTHORIZATION='Bearer ' + self.tokens[account_id])
         return client.post(path, data, format='json').data
 
+    def post_from_thread(self, account_id, path, data):
+        close_old_connections()
+        try:
+            return self.post(account_id, path, data)
+        finally:
+            close_old_connections()
+
+    def assert_waiting_for_lock(self, observer, future, table, *, row_id=None):
+        deadline = monotonic() + 4
+        while monotonic() < deadline and not future.done():
+            if mysql_locking_sessions(observer, table, row_id=row_id):
+                return
+            sleep(.05)
+        self.fail(f'Expected the other MySQL session to wait on {table}')
+
     def race(self, requests):
         barrier = Barrier(len(requests))
         def worker(args):
@@ -90,6 +106,30 @@ class ReservationMySQLConcurrencyTest(TransactionTestCase):
         response = self.post(self.boss_account.pk, URL, self.payload)
         self.assertEqual(response['code'], 0, response)
         return response['data']['id']
+
+    def assert_cancel_releases_slot_without_charge(self, reservation_id, *, was_confirmed, payload=None):
+        reservation = Reservation.objects.get(pk=reservation_id)
+        self.assertEqual(reservation.status, Reservation.Status.CANCELLED)
+        self.assertEqual(reservation.confirmed_at is not None, was_confirmed)
+        self.assertIsNotNone(reservation.cancelled_at)
+        self.assertIsNone(reservation.order_id)
+        expected = [('CREATE', 'PENDING', 'PENDING', self.boss_account.pk)]
+        if was_confirmed:
+            expected.append(('CONFIRM', 'PENDING', 'CONFIRMED', self.provider_account.pk))
+        expected.append(('CANCEL', 'CONFIRMED' if was_confirmed else 'PENDING', 'CANCELLED', self.boss_account.pk))
+        self.assertEqual(list(reservation.status_logs.order_by('pk').values_list(
+            'action', 'from_status', 'to_status', 'operator_account_id')), expected)
+
+        rebooked = self.post(self.other_account.pk, URL, payload if payload is not None else self.payload)
+        self.assertEqual(rebooked['code'], 0, rebooked)
+        replacement = Reservation.objects.get(pk=rebooked['data']['id'])
+        self.assertEqual((replacement.status, replacement.provider_account_id, replacement.start_time, replacement.end_time),
+                         ('PENDING', reservation.provider_account_id, reservation.start_time, reservation.end_time))
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(wallet__in=[self.wallet, self.other_wallet]).exists())
+        for wallet in (self.wallet, self.other_wallet):
+            wallet.refresh_from_db()
+            self.assertEqual(wallet.balance, 100000)
 
     def test_concurrent_customers_cannot_reserve_same_provider_slot(self):
         results = self.race([(account.pk, URL, self.payload) for account in (self.boss_account, self.other_account)])
@@ -140,82 +180,67 @@ class ReservationMySQLConcurrencyTest(TransactionTestCase):
             (self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {}),
             (self.boss_account.pk, f'{URL}{reservation_id}/cancel/', {'reason': '时间变更'}),
         ])
-        # Cancel may legitimately follow confirmation; either terminal result
-        # must be consistent with both successful operations and state logs.
-        reservation = Reservation.objects.get(pk=reservation_id)
-        self.assertEqual(reservation.status, 'CANCELLED')
-        self.assertTrue(any(result['code'] == 0 for result in results), results)
-        if all(result['code'] == 0 for result in results):
-            self.assertTrue(reservation.confirmed_at)
-        self.assertTrue(reservation.cancelled_at)
-        self.assertIsNone(reservation.order_id)
-        self.assertEqual(Wallet.objects.get(pk=self.wallet.pk).balance, 100000)
+        confirmed, cancelled = results
+        self.assertEqual(cancelled['code'], 0, cancelled)
+        self.assertIn(confirmed['code'], (0, 409), confirmed)
+        self.assert_cancel_releases_slot_without_charge(reservation_id, was_confirmed=confirmed['code'] == 0)
 
     def test_confirmation_error_uses_the_locked_current_state_after_cancel(self):
         reservation_id = self.create()
-        def confirm():
-            close_old_connections()
-            try:
-                return self.post(self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {})
-            finally:
-                close_old_connections()
-
-        observer = connection.copy()
-        pool = ThreadPoolExecutor(max_workers=1)
-        try:
-            with transaction.atomic():
-                Reservation.objects.select_for_update().get(pk=reservation_id)
-                future = pool.submit(confirm)
-                deadline = monotonic() + 4
-                waiting = False
-                while monotonic() < deadline:
-                    waiting = bool(mysql_locking_statements(observer, 'orders_reservation'))
-                    if waiting or future.done():
-                        break
-                    sleep(.05)
-                self.assertTrue(waiting, 'Confirmation must wait on the real reservation row lock')
-                cancelled = self.post(self.boss_account.pk, f'{URL}{reservation_id}/cancel/', {'reason': '时间变更'})
-                self.assertEqual(cancelled['code'], 0, cancelled)
-            rejected = future.result(timeout=20)
-        finally:
-            observer.close()
-            pool.shutdown(wait=True)
+        rejected = self.cancel_while_confirmation_waits(reservation_id)
         self.assertEqual(rejected['code'], 409, rejected)
         self.assertIn('已取消', rejected['msg'])
         self.assertNotIn('待确认', rejected['msg'])
-        self.assertEqual(Reservation.objects.get(pk=reservation_id).status, Reservation.Status.CANCELLED)
+        self.assert_cancel_releases_slot_without_charge(reservation_id, was_confirmed=False)
+
+    def test_team_cancellation_releases_both_seats_while_primary_confirmation_waits(self):
+        second = make_provider(deposit_mode='EARNINGS')
+        second_account = self.bind(second)
+        EscortProfile.objects.filter(user=second).update(account=second_account)
+        team_service = make_service(price=1000, billing_provider_count=2, fulfillment_provider_count=2, price_unit='份')
+        payload = {**self.payload, 'service_id': team_service.pk, 'game_rounds': 1,
+                   'provider_account_ids': [self.provider_account.pk, second_account.pk]}
+        created = self.post(self.boss_account.pk, URL, payload)
+        self.assertEqual(created['code'], 0, created)
+        reservation_id = created['data']['id']
+        self.assertEqual(Reservation.objects.get(pk=reservation_id).provider_account_id, self.provider_account.pk)
+
+        rejected = self.cancel_while_confirmation_waits(reservation_id)
+
+        self.assertEqual((rejected['code'], rejected['msg']), (400, '预约当前不可确认或拒绝'), rejected)
+        self.assert_cancel_releases_slot_without_charge(reservation_id, was_confirmed=False, payload=payload)
+        self.assertEqual(list(Reservation.objects.get(pk=reservation_id).seats.order_by('number')
+                              .values_list('status', 'confirmed_at')), [('PENDING', None), ('PENDING', None)])
+
+    def cancel_while_confirmation_waits(self, reservation_id):
+        observer = connection.copy()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic():
+                    Reservation.objects.select_for_update().get(pk=reservation_id)
+                    future = pool.submit(self.post_from_thread, self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {})
+                    self.assert_waiting_for_lock(observer, future, 'orders_reservation', row_id=reservation_id)
+                    cancelled = self.post(self.boss_account.pk, f'{URL}{reservation_id}/cancel/', {'reason': '时间变更'})
+                    self.assertEqual(cancelled['code'], 0, cancelled)
+                return future.result(timeout=20)
+        finally:
+            observer.close()
 
     def test_confirmation_rechecks_deadline_after_waiting_for_provider_lock(self):
         reservation_id = self.create()
-        def confirm():
-            close_old_connections()
-            try:
-                return self.post(self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {})
-            finally:
-                close_old_connections()
-
         observer = connection.copy()
-        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            with transaction.atomic():
-                EscortProfile.objects.select_for_update().get(account=self.provider_account)
-                future = pool.submit(confirm)
-                deadline = monotonic() + 4
-                waiting = False
-                while monotonic() < deadline:
-                    waiting = bool(mysql_locking_statements(observer, 'users_escortprofile'))
-                    if waiting or future.done():
-                        break
-                    sleep(.05)
-                self.assertTrue(waiting, 'Confirmation must wait on the provider row')
-                # Simulate the passage of the configured deadline while the
-                # request is blocked, without sleeping for the whole window.
-                Reservation.objects.filter(pk=reservation_id).update(
-                    confirmation_deadline=timezone.now()-timedelta(seconds=1))
-            result = future.result(timeout=20)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic():
+                    EscortProfile.objects.select_for_update().get(account=self.provider_account)
+                    future = pool.submit(self.post_from_thread, self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {})
+                    self.assert_waiting_for_lock(observer, future, 'users_escortprofile')
+                    # Move the deadline while the actual confirmation is blocked.
+                    Reservation.objects.filter(pk=reservation_id).update(
+                        confirmation_deadline=timezone.now()-timedelta(seconds=1))
+                result = future.result(timeout=20)
         finally:
             observer.close()
-            pool.shutdown(wait=True)
         self.assertEqual(result['code'], 409, result)
         booking = Reservation.objects.get(pk=reservation_id)
         self.assertEqual((booking.status, booking.confirmed_at, booking.payment_deadline), ('EXPIRED', None, None))
@@ -258,22 +283,52 @@ class ReservationMySQLConcurrencyTest(TransactionTestCase):
         response = self.post(self.provider_account.pk, f'{URL}{reservation_id}/confirm/', {})
         self.assertEqual(response['code'], 0, response)
 
-        converted, direct = self.race([
-            (self.boss_account.pk, f'{URL}{reservation_id}/convert/', {'client_request_id': 'reservation-payment'}),
-            (self.other_account.pk, '/api/orders/create/', {
-                'service_id': direct_service.pk, 'provider_ids': [self.provider_account.pk],
-                'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'direct-order-payment',
-            }),
-        ])
+        ensure_provider_dispatch_locks([self.provider_account.pk])
+        convert_url = f'{URL}{reservation_id}/convert/'
+        convert_payload = {'client_request_id': 'reservation-payment'}
+        direct_url = '/api/orders/create/'
+        direct_payload = {'service_id': direct_service.pk, 'provider_ids': [self.provider_account.pk],
+                          'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'direct-order-payment'}
+        observer = connection.copy()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic():
+                    guard = lock_guard()
+                    future = pool.submit(self.post_from_thread, self.boss_account.pk, convert_url, convert_payload)
+                    self.assert_waiting_for_lock(observer, future, 'wallet_systemconfig', row_id=guard.pk)
+                    # A real ordinary order must still be able to acquire the
+                    # provider's dispatch lock while the conversion waits.
+                    direct = self.post(self.other_account.pk, direct_url, direct_payload)
+                    self.assertEqual(direct['code'], 0, direct)
+                converted = future.result(timeout=20)
+        finally:
+            observer.close()
 
-        self.assertEqual([converted['code'], direct['code']], [0, 0], (converted['msg'], direct['msg']))
-        booked_order = Reservation.objects.get(pk=reservation_id, status='CONVERTED').order
+        self.assertEqual(converted['code'], 0, converted)
+        reservation = Reservation.objects.get(pk=reservation_id, status='CONVERTED')
+        booked_order = reservation.order
         self.assertEqual(booked_order.pk, converted['data']['order']['id'])
+        self.assertEqual(booked_order.provider_account_id, self.provider_account.pk)
         live_order = Order.objects.get(pk=direct['data']['id'], provider_account=self.provider_account)
         self.assertEqual(live_order.status, Order.Status.GRABBED)
         self.assertEqual(count_capacity_orders(self.provider_account), 1)
-        self.assertCountEqual(Transaction.objects.filter(tx_type='PAY').values_list('order_id', 'wallet_id', 'amount'),
-                              [(booked_order.pk, self.wallet.pk, -2000), (live_order.pk, self.other_wallet.pk, -1200)])
+        self.assertEqual(list(reservation.status_logs.order_by('pk').values_list('action', flat=True)),
+                         ['CREATE', 'CONFIRM', 'CONVERT'])
+        overlapping = self.post(self.other_account.pk, URL, self.payload)
+        self.assertEqual(overlapping['code'], 409, overlapping)
+        self.assertIn('已有预约', overlapping['msg'])
+        self.assertEqual(Reservation.objects.count(), 1)
+        for account, url, payload, original in (
+                (self.boss_account, convert_url, convert_payload, converted),
+                (self.other_account, direct_url, direct_payload, direct)):
+            replay = self.post(account.pk, url, payload)
+            self.assertEqual((replay['code'], replay['errorCode']), (409, 'FUND_ALREADY_PROCESSED'), replay)
+            self.assertEqual(replay['fundResult'], original)
+        self.assertEqual(Order.objects.count(), 2)
+        self.assertCountEqual(Transaction.objects.filter(wallet__in=[self.wallet, self.other_wallet]).values_list(
+            'order_id', 'wallet_id', 'tx_type', 'status', 'amount', 'balance_before', 'balance_after'),
+            [(booked_order.pk, self.wallet.pk, 'PAY', 'SUCCESS', -2000, 100000, 98000),
+             (live_order.pk, self.other_wallet.pk, 'PAY', 'SUCCESS', -1200, 100000, 98800)])
         self.wallet.refresh_from_db()
         self.other_wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.other_wallet.balance), (98000, 98800))

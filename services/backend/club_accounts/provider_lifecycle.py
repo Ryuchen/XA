@@ -40,7 +40,7 @@ def lock_provider_accounts_for_read(account_ids):
         table = connection.ops.quote_name(ClubAccount._meta.db_table)
         placeholders = ', '.join(['%s'] * len(ids))
         accounts = providers.raw(
-            f'SELECT id, account_type, business_cycle, is_active, can_login FROM {table} '
+            f'SELECT id, account_type, business_cycle, is_active, can_login, license_membership_active FROM {table} '
             f'WHERE id IN ({placeholders}) AND account_type = %s ORDER BY id LOCK IN SHARE MODE',
             [*ids, ClubAccount.AccountType.PROVIDER],
         )

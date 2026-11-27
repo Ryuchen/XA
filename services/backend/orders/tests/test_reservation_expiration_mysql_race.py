@@ -11,6 +11,8 @@ from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from console.reservation_deadlines import save_deadlines
+from engagement.models import PointFundingLot
 from orders.models import Reservation
 from orders.tests.factories import make_provider, make_service, make_user, make_wallet
 from wallet.models import IdempotencyKey, Transaction, Wallet
@@ -21,7 +23,8 @@ from common.mysql_test_support import mysql_locking_statements
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class ReservationExpirationMySQLRaceTest(TransactionTestCase):
     def test_confirm_and_convert_waiting_on_lock_expire_without_debit(self):
-        boss, provider = make_user(), make_provider()
+        save_deadlines(30, 60, 0, lambda *_: None)
+        boss, provider = make_user(), make_provider(deposit_mode='EARNINGS')
         boss_account, provider_account = (get_or_create_account_for_legacy_user(user) for user in (boss, provider))
         for user, account in ((boss, boss_account), (provider, provider_account)):
             link_legacy_relations(user, account)
@@ -30,6 +33,8 @@ class ReservationExpirationMySQLRaceTest(TransactionTestCase):
         wallet = make_wallet(boss, balance=50000)
         wallet.account = boss_account
         wallet.save(update_fields=['account'])
+        PointFundingLot.objects.create(account=boss_account, source_key='reservation-expiration-race',
+                                       kind=PointFundingLot.Kind.PREPAID, remaining=wallet.balance)
         service = make_service(price=10000)
         clients = []
         tokens = [issue_account_tokens(account)[0] for account in (boss_account, provider_account)]
@@ -65,10 +70,10 @@ class ReservationExpirationMySQLRaceTest(TransactionTestCase):
                     with transaction.atomic():
                         reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
                         deadline = timezone.now() + timedelta(seconds=2)
-                        reservation.start_time = deadline - timedelta(hours=1)
-                        reservation.end_time = deadline
-                        reservation.save(update_fields=['start_time', 'end_time'])
-                        # Commit the new time before locking again, so the waiting
+                        field = 'confirmation_deadline' if reservation.status == 'PENDING' else 'payment_deadline'
+                        setattr(reservation, field, deadline)
+                        reservation.save(update_fields=[field])
+                        # Commit the deadline before locking again, so the waiting
                         # request sees the same real deadline as the lock holder.
                     with transaction.atomic():
                         Reservation.objects.select_for_update().get(pk=reservation_id)
@@ -105,8 +110,7 @@ class ReservationExpirationMySQLRaceTest(TransactionTestCase):
         # Two readers can both first observe an expired ACTIVE row. The loser
         # of the expiry lock must re-read the winner's committed state.
         read_id = make_appointment(4)
-        Reservation.objects.filter(pk=read_id).update(start_time=timezone.now() - timedelta(hours=2),
-                                                      end_time=timezone.now() - timedelta(hours=1))
+        Reservation.objects.filter(pk=read_id).update(confirmation_deadline=timezone.now() - timedelta(seconds=1))
         def read(token):
             close_old_connections()
             try:
@@ -140,7 +144,7 @@ class ReservationExpirationMySQLRaceTest(TransactionTestCase):
         late_id = make_appointment(6)
         self.assertEqual(clients[1].post(f'/api/orders/reservations/{late_id}/confirm/', {}, format='json').data['code'], 0)
         deadline = timezone.now() + timedelta(seconds=2)
-        Reservation.objects.filter(pk=late_id).update(start_time=deadline - timedelta(hours=1), end_time=deadline)
+        Reservation.objects.filter(pk=late_id).update(payment_deadline=deadline)
         observer = connections['default'].copy()
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:

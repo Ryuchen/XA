@@ -706,8 +706,7 @@ def convert_reservation_to_order(
         if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
             from console.payroll_event_barrier import lock_payment_refund_events
             lock_payment_refund_events()
-        # Reservation creation and replacement take service before the
-        # provider and reservation rows; use the same order when paying.
+        from .account_fields import FIELDS, lock_guard, validate as validate_account_fields
         from .models import ServiceItem
         if booking_info is None:
             return 404, '预约不存在', None
@@ -715,17 +714,19 @@ def convert_reservation_to_order(
         # Serialize first, before locking the service, providers, or wallet.
         from .financial_lock import lock_order_money
         lock_order_money()
-        ServiceItem.objects.select_for_update().get(pk=booking_info['service_id'])
-        # Decisions bind the invitation's original membership cycle. Take the
-        # same account-before-profile order as confirmation before spending.
-        locked_providers = {item.pk: item for item in ClubAccount.objects.select_for_update().filter(
-            pk__in=provider_account_ids, account_type=ClubAccount.AccountType.PROVIDER).order_by('pk')}
-        if len(locked_providers) != len(set(provider_account_ids)):
-            return 409, '预约陪玩账号已变化，请重新预约', None
-        # Match ordinary dispatch (dispatch mutex before profile) and booking
-        # confirmation (profile before reservation); lock stable account order.
+        locked_service = ServiceItem.objects.select_for_update().get(pk=booking_info['service_id'])
+        # Ordinary orders and staff dispatch lock the rules before the
+        # dispatch mutex. Hold the guard now and validate from current reads
+        # after locking the reservation and applying the submitted game data.
+        lock_guard()
         from .services import lock_provider_dispatch
         lock_provider_dispatch(provider_account_ids)
+        # Decisions bind the invitation's original membership cycle. Take the
+        # same account-before-profile order as confirmation before spending.
+        from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
+        locked_providers = lock_provider_accounts_for_read([pk for pk in provider_account_ids if pk])
+        if len(locked_providers) != len(set(provider_account_ids)):
+            return 409, '预约陪玩账号已变化，请重新预约', None
         from users.models import EscortProfile
         for account_id in sorted(set(provider_account_ids)):
             if not EscortProfile.objects.select_for_update().filter(account_id=account_id).exists():
@@ -789,19 +790,13 @@ def convert_reservation_to_order(
         # 等级是否够、活动/折扣/抽成率怎么算，一处维护。
         # provider_id 的取值口径与 C 端下单一致：兼容模式下传 legacy 用户 ID，
         # 生产模式下传 ClubAccount ID。
-        # Hold the service row until the price check and debit complete.
-        locked_service = ServiceItem.objects.select_for_update().get(pk=reservation.service_id)
-        from .account_fields import FIELDS, lock_and_validate
         for field in FIELDS:
             if field in (game_fields or {}):
                 setattr(reservation, field, game_fields[field])
         try:
-            lock_and_validate(locked_service, {field: getattr(reservation, field) for field in FIELDS})
+            validate_account_fields(locked_service, {field: getattr(reservation, field) for field in FIELDS}, lock=True)
         except serializers.ValidationError as exc:
             return 400, _first_error(exc.detail), None
-        # Compete for the same provider capacity as ordinary orders and repeat
-        # validation while holding that lock. Lock only the reservation above:
-        # locking joined account rows here reverses the ordinary dispatch order.
         try:
             data = reservation_order_pricing(reservation, discount_selection_token, gift_balance_amount,
                                              compensation_balance_amount, user_coupon_id=user_coupon_id)

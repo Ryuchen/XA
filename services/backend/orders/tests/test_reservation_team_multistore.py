@@ -12,6 +12,7 @@ from console.reservation_deadlines import save_deadlines
 from orders.models import Reservation
 from orders.tests.factories import make_provider, make_service, make_user
 from stores.context import resolve_store, store_context
+from stores.models import Store
 from stores.tests_hosts import xinan_store
 from users.models import EscortProfile
 
@@ -21,12 +22,19 @@ from users.models import EscortProfile
                    ALLOWED_HOSTS=['*'], CELERY_TASK_ALWAYS_EAGER=False)
 class TeamReservationStoreTest(TransactionTestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    if settings.ISOLATED_CONTROL_PLANE:
+        databases.add('store_a')
     reset_sequences = True
 
     def test_same_ids_and_confirmation_remain_store_scoped(self):
         start = (timezone.now() + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
         rows = []
-        for store, host in ((resolve_store(), 'sl.esports.club'), (xinan_store(), 'xa.esports.club')):
+        if settings.ISOLATED_CONTROL_PLANE:
+            Store.objects.create(slug='shenglang', name='声浪电竞', database_alias='store_a',
+                status=Store.Status.ACTIVE, initialized_at=timezone.now(),
+                boss_url='http://sl.esports.club/boss', provider_url='http://sl.esports.club/player')
+        second_store = xinan_store()
+        for store, host in ((resolve_store(), 'sl.esports.club'), (second_store, 'xa.esports.club')):
             with store_context(store):
                 save_deadlines(30, 60, 0, lambda *_: None)
                 boss = make_user()
