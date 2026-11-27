@@ -119,6 +119,21 @@ class WithdrawPreviewApiTest(APITestCase):
         self.client.force_authenticate(make_user())
         self.assertEqual(self.client.get(URL).data['code'], 403)
 
+    def test_hundredth_withdrawal_columns_hold_the_previous_maximum_value_in_coins(self):
+        amount = 21_474_836_470
+        Wallet.objects.filter(user=self.provider).update(coin_units_per_coin=100, balance=amount + 1)
+        SystemConfig.objects.create(key=WITHDRAW_TAX_RATE_KEY, value='0')
+        data = self.client.get(URL, {'amount': amount, 'coin_units_per_coin': 100}).data['data']
+        self.assertEqual((data['payout_fen'], data['retained_hundredths']), (2_147_483_647, 0))
+        response = self._post(amount, client_request_id='large-precision-withdraw', coin_units_per_coin=100,
+                              expected_config_version=data['config_version'])
+        self.assertEqual(response.data['code'], 0, response.data)
+        wallet = Wallet.objects.get(user=self.provider)
+        row = WithdrawRequest.objects.select_related('transaction').get(user=self.provider)
+        self.assertEqual((wallet.balance, wallet.frozen_amount), (1, amount))
+        self.assertEqual((row.amount, row.transaction.amount, row.transaction.coin_units_per_coin),
+                         (amount, -amount, 100))
+
     # ------------------------------------------------------------------
     # 核心断言：试算 == 落库
     # ------------------------------------------------------------------

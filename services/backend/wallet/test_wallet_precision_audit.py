@@ -120,3 +120,20 @@ class WalletPrecisionAuditTests(TestCase):
         self.assertEqual(report['review'], [
             {'kind': 'TRANSACTION', 'id': 50002, 'reason': 'REVERSAL_TOTAL'},
         ])
+
+    def test_reversal_of_legacy_transaction_normalizes_each_posting_before_summing(self):
+        store, _ = self.make_stores()
+        wallet, lot = self.seed(store, legacy_balance=81)
+        with store_context(store):
+            original = Transaction.objects.get(pk=50001)
+            Transaction.objects.create(pk=50003, wallet=wallet, tx_type=Transaction.TxType.TOPUP,
+                coin_units_per_coin=100, amount=-780, balance_before=780, balance_after=0, reversal_of=original)
+            Wallet.objects.filter(pk=wallet.pk).update(balance=0, coin_units_per_coin=100)
+            PointFundingLot.objects.filter(pk=lot.pk).update(remaining=0, gift_remaining=0)
+
+        report = self.report(store, include_review_ids=True)
+        self.assertEqual(report['source_unit'], 'MIXED')
+        self.assertEqual(report['transactions']['success_inflow_coin_hundredths'], 810)
+        self.assertEqual(report['transactions']['success_outflow_coin_hundredths'], 810)
+        self.assertEqual(report['transactions']['success_net_coin_hundredths'], 0)
+        self.assertEqual(report['review'], [])

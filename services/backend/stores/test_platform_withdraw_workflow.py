@@ -3,6 +3,7 @@ from datetime import timedelta, timezone as fixed_timezone
 from unittest import skipUnless
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import DatabaseError, InterfaceError, OperationalError, connections
 from django.db import transaction as directory_transaction
 from django.test import TestCase, TransactionTestCase, override_settings
@@ -15,7 +16,7 @@ from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_console_user, make_provider
 from stores.context import resolve_store, store_context
 from stores.db import transaction
-from stores.models import PlatformAccount, PlatformRoleGrant
+from stores.models import PlatformAccount, PlatformRoleGrant, Store
 from stores.platform_auth import issue_tokens
 from stores.tests_hosts import xinan_store
 from wallet.models import (IdempotencyKey, SystemConfig, Transaction, WithdrawalPlatformEvent, WithdrawalRelease,
@@ -27,9 +28,21 @@ from site_messages.models import Message
 @override_settings(ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False, LOGIN_OTP_REQUIRED=False, PLATFORM_IDENTITY_ENABLED=True)
 class PlatformWithdrawalWorkflowTest(TestCase):
     databases = {'default', 'store_b'}
+    if settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES:
+        databases.add('store_a')
 
     def setUp(self):
-        self.first, self.second = resolve_store(), xinan_store()
+        if settings.ISOLATED_CONTROL_PLANE and 'store_a' in self.databases:
+            self.first, self.second = [
+                Store.objects.update_or_create(slug=slug, defaults={
+                    'database_alias': alias, 'name': name, 'status': Store.Status.ACTIVE,
+                    'initialized_at': timezone.now(),
+                })[0] for slug, alias, name in (
+                    ('shenglang', 'store_a', '声浪电竞'), ('xinan', 'store_b', '兴安电竞'),
+                )
+            ]
+        else:
+            self.first, self.second = resolve_store(), xinan_store()
         self.finance = PlatformAccount(username='qa-finance', phone='13800001111', is_phone_verified=True)
         self.finance.set_password('test-only-password'); self.finance.save()
         PlatformRoleGrant.objects.create(account=self.finance, role='FINANCE', scope_slug='xinan')
@@ -65,6 +78,119 @@ class PlatformWithdrawalWorkflowTest(TestCase):
 
     def action(self, pk, action, **data):
         return self.f.post(f'/api/admin/platform/withdrawals/xinan/{pk}/{action}', data, format='json')
+
+    def test_hundredth_ledger_pays_to_fen_and_restores_one_tail(self):
+        gross = 105_273
+        with store_context(self.second):
+            self.wallet.balance = gross
+            self.wallet.coin_units_per_coin = 100
+            self.wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+            SystemConfig.objects.filter(key='min_withdraw_amount').update(value='0')
+            shop = get_platform_wallet()
+            shop.coin_units_per_coin = 100
+            shop.save(update_fields=['coin_units_per_coin'])
+        url = '/api/wallet/withdraw/'
+        quote = self.p.get(url, {'coin_units_per_coin': 100, 'amount': gross}).data['data']
+        self.assertEqual((quote['actual_amount'], quote['tax_amount'], quote['payout_fen'], quote['retained_hundredths']),
+                         (100_009, 5_264, 10_000, 9))
+        self.assertEqual(quote['coin_units_per_coin'], 100)
+        request = {'amount': gross, 'coin_units_per_coin': 100, 'payee_method': 'WECHAT',
+                   'payee_name': '测试收款人', 'payee_account': 'qa-only', 'client_request_id': 'precision-withdraw',
+                   'expected_config_version': quote['config_version'],
+                   'expected_tax_rate': quote['tax_rate'], 'expected_tax_amount': quote['tax_amount'],
+                   'expected_actual_amount': quote['actual_amount'], 'expected_payout_fen': quote['payout_fen'],
+                   'expected_retained_hundredths': quote['retained_hundredths']}
+        self.assertEqual(self.p.post(url, {**request, 'coin_units_per_coin': 10}, format='json').data['errorCode'],
+                         'WITHDRAW_QUOTE_CHANGED')
+        too_small = {**request, 'amount': 9, 'expected_tax_amount': 0, 'expected_actual_amount': 9,
+                     'expected_payout_fen': 0,
+                     'client_request_id': 'precision-zero-payout'}
+        self.assertEqual(self.p.post(url, too_small, format='json').data['errorCode'], 'WITHDRAW_ZERO_PAYOUT')
+        self.assertEqual(self.p.post(url, {**request, 'expected_retained_hundredths': 8}, format='json').data['errorCode'],
+                         'WITHDRAW_QUOTE_CHANGED')
+        with store_context(self.second):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='precision-zero-payout').exists())
+            self.wallet.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (gross, 0))
+        original = self.p.post(url, request, format='json').data
+        self.assertEqual(original['code'], 0, original)
+        pk = original['data']['request']['id']
+        with store_context(self.second):
+            self.wallet.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (0, gross))
+        self.initial(pk)
+        self.assertEqual(self.action(pk, 'approve', client_request_id='precision-approval').data['code'], 0)
+        payment = {'client_request_id': 'precision-paid', 'payout_reference': 'QA-PRECISION',
+                   'paid_amount_fen': 10_000, 'paid_at': timezone.now().isoformat()}
+        mismatch = self.action(pk, 'paid', **{**payment, 'client_request_id': 'precision-mismatch', 'paid_amount_fen': 10_001})
+        self.assertEqual(mismatch.data['data']['status'], 'PAYMENT_UNKNOWN')
+        with store_context(self.second):
+            self.wallet.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (0, gross))
+            self.assertFalse(self.wallet.transactions.filter(tx_type='WITHDRAW_TAIL').exists())
+        self.assertEqual(self.action(pk, 'paid', **payment).data['code'], 0)
+        self.assertTrue(self.action(pk, 'paid', **payment).data['data']['replayed'])
+        self.assertEqual(self.p.post(url, request, format='json').data['fundResult'], original)
+        with store_context(self.second):
+            row = WithdrawRequest.objects.select_related('transaction', 'tail_return_transaction').get(pk=pk)
+            self.wallet.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (9, 0))
+            self.assertEqual((row.coin_units_per_coin, row.amount, row.payout_fen, row.retained_hundredths),
+                             (100, gross, 10_000, 9))
+            self.assertEqual((row.transaction.amount, row.transaction.coin_units_per_coin), (-gross, 100))
+            tail = row.tail_return_transaction
+            self.assertEqual((tail.wallet_id, tail.amount, tail.balance_before, tail.balance_after, tail.coin_units_per_coin),
+                             (self.wallet.pk, 9, 0, 9, 100))
+            self.assertEqual(self.wallet.transactions.filter(tx_type='WITHDRAW_TAIL').count(), 1)
+            shop.refresh_from_db()
+            fee = shop.transactions.get(tx_type=Transaction.TxType.WITHDRAW_TAX)
+            self.assertEqual((shop.balance, fee.amount, fee.coin_units_per_coin), (5_264, 5_264, 100))
+            self.assertEqual(-row.transaction.amount, 10 * row.payout_fen + fee.amount + tail.amount)
+            from stores.platform_dashboard import _paid_withdrawal_summary
+            self.assertEqual(_paid_withdrawal_summary()['actual_amount_fen'], 10_000)
+            self.assertEqual(WithdrawalPlatformEvent.objects.get(withdrawal=row, action='paid').detail['retained_hundredths'], 9)
+
+    def test_open_legacy_withdrawal_keeps_its_receipt_after_wallet_units_change(self):
+        url = '/api/wallet/withdraw/'
+        request = {'amount': 20_000, 'payee_method': 'WECHAT', 'payee_name': '测试收款人',
+                   'payee_account': 'qa-only', 'client_request_id': 'previous-unit-withdraw'}
+        original = self.p.post(url, request, format='json').data
+        self.assertEqual(original['code'], 0, original)
+        pk = original['data']['request']['id']
+        pending_cancel = self.apply('previous-unit-cancel-original')
+        with store_context(self.second):
+            self.wallet.refresh_from_db()
+            self.wallet.balance *= 10
+            self.wallet.frozen_amount *= 10
+            self.wallet.coin_units_per_coin = 100
+            self.wallet.save(update_fields=['balance', 'frozen_amount', 'coin_units_per_coin'])
+            shop = get_platform_wallet()
+            shop.coin_units_per_coin = 100
+            shop.save(update_fields=['coin_units_per_coin'])
+        self.assertEqual(self.p.post(url, request, format='json').data['fundResult'], original)
+        self.initial(pk)
+        self.assertEqual(self.action(pk, 'approve', client_request_id='previous-unit-approve').data['code'], 0)
+        payment = self.action(pk, 'paid', client_request_id='previous-unit-paid', payout_reference='QA-PREVIOUS',
+                              paid_amount_fen=19_000, paid_at=timezone.now().isoformat())
+        self.assertEqual(payment.data['code'], 0, payment.data)
+        cancel_url = f'{url}{pending_cancel}/cancel/'
+        cancellation = {'client_request_id': 'previous-unit-cancel'}
+        cancelled = self.p.post(cancel_url, cancellation, format='json').data
+        self.assertEqual(cancelled['code'], 0, cancelled)
+        self.assertEqual(self.p.post(cancel_url, cancellation, format='json').data['fundResult'], cancelled)
+        with store_context(self.second):
+            row = WithdrawRequest.objects.get(pk=pk)
+            self.assertEqual((row.amount, row.coin_units_per_coin, row.payout_fen), (20_000, 10, 19_000))
+            self.assertEqual((row.transaction.amount, row.transaction.coin_units_per_coin), (-20_000, 10))
+            self.assertIsNone(row.tail_return_transaction_id)
+            self.wallet.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (800_000, 0))
+            fee = Transaction.objects.get(wallet=shop, tx_type='WITHDRAW_TAX')
+            self.assertEqual((fee.amount, fee.coin_units_per_coin), (10_000, 100))
+            released = WithdrawalRelease.objects.select_related('original_transaction').get(withdrawal_id=pending_cancel)
+            self.assertEqual((released.amount, released.coin_units_per_coin), (200_000, 100))
+            self.assertEqual((released.original_transaction.amount, released.original_transaction.coin_units_per_coin),
+                             (-20_000, 10))
 
     def test_platform_payment_reconciles_net_and_tax_once(self):
         for rate, tax in ((0, 0), (5, 1000)):

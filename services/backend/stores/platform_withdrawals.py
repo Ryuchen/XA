@@ -18,7 +18,9 @@ from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from stores.platform_permissions import platform_may, platform_stores_for
 from stores.platform_views import admin_origin, fail
 from wallet.models import SystemConfig, Transaction, WithdrawalPlatformEvent, WithdrawRequest, get_platform_wallet
+from wallet.money import COIN_HUNDREDTHS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
+from wallet.withdraw_release import frozen_withdrawal_locked, release_locked
 
 OPEN = (WithdrawRequest.Status.STORE_APPROVED, WithdrawRequest.Status.PLATFORM_APPROVED,
         WithdrawRequest.Status.PAYMENT_UNKNOWN)
@@ -46,7 +48,9 @@ def _legacy_ledger(row):
         'transaction_present': True, 'transaction_no': tx.tx_no,
         'transaction_status': tx.status, 'transaction_status_display': tx.get_status_display(),
         'transaction_type': tx.tx_type, 'transaction_amount': tx.amount,
+        'transaction_coin_units_per_coin': tx.coin_units_per_coin,
         'wallet_frozen_total': wallet.frozen_amount,
+        'wallet_coin_units_per_coin': wallet.coin_units_per_coin,
         'owner_match': bool(comparable) and all(left == right for left, right in comparable),
     }
 
@@ -140,6 +144,8 @@ class PlatformWithdrawalListView(APIView):
                 total = qs.count()
                 rows = list(qs[(page - 1) * 30:page * 30])
                 data = [{'id': row.pk, 'amount': row.amount, 'actual_amount': row.actual_amount,
+                         'coin_units_per_coin': row.coin_units_per_coin, 'payout_fen': row.payout_fen,
+                         'retained_hundredths': row.retained_hundredths,
                          'tax_amount': row.tax_amount, 'status': row.status, 'status_display': row.get_status_display(),
                          'provider_account_id': row.account_id,
                          'provider_name': (row.account.nickname or row.account.username) if row.account else None,
@@ -318,9 +324,6 @@ class PlatformWithdrawalActionView(APIView):
                 if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
                     return fail('请填写处理原因', 400)
                 wallet = get_wallet(account_id=row.account_id, user_id=row.user_id, for_update=True, create=False)
-                if not _valid_frozen(row, wallet) or wallet.balance + row.amount > 2147483647:
-                    return fail('冻结资金状态异常，请核对', 409)
-                from wallet.withdraw_release import release_locked
                 try:
                     release = release_locked(row, wallet, actor_kind='PLATFORM', platform_actor_id=actor.pk,
                                              reason=reason.strip())
@@ -384,27 +387,50 @@ class PlatformWithdrawalActionView(APIView):
                 if duplicate and request.data.get('acknowledge_duplicate_reference') is not True:
                     return fail('该凭据编号曾用于其他提现，请核对是否属于同一批次', 409, 'DUPLICATE_PAYOUT_REFERENCE')
                 wallet = get_wallet(account_id=row.account_id, user_id=row.user_id, for_update=True, create=False)
-                if not _valid_frozen(row, wallet):
-                    return fail('冻结资金状态异常，请核对', 409)
-                shop = get_platform_wallet(for_update=True) if row.tax_amount else None
-                if shop and shop.balance + row.tax_amount > 2147483647:
-                    return fail('门店费用账户金额超限', 409)
-                wallet.frozen_amount -= row.amount
-                wallet.save(update_fields=['frozen_amount'])
-                Transaction.objects.filter(pk=row.transaction_id).update(status=Transaction.Status.SUCCESS, remark='平台财务登记线下提现打款')
+                try:
+                    debit, frozen = frozen_withdrawal_locked(row, wallet)
+                    units = wallet.coin_units_per_coin
+                    tail = convert_coin_units(row.retained_hundredths, COIN_HUNDREDTHS, units)
+                    tax = convert_coin_units(row.tax_amount, row.coin_units_per_coin, units)
+                except ValueError as exc:
+                    return fail(str(exc), 409)
+                shop = get_platform_wallet(for_update=True) if tax else None
+                limit = coin_amount_limit(units)
+                if shop and (shop.coin_units_per_coin != units or shop.balance + tax > limit):
+                    return fail('门店费用账户金额或单位待核对', 409)
+                if wallet.balance + tail > limit:
+                    return fail('提现尾额无法退回，钱包余额待核对', 409)
+                before = wallet.balance
+                wallet.frozen_amount -= frozen
+                wallet.balance += tail
+                wallet.save(update_fields=['balance', 'frozen_amount'])
+                debit.status, debit.remark = Transaction.Status.SUCCESS, '平台财务登记线下提现打款'
+                debit.save(update_fields=['status', 'remark', 'updated_at'])
+                if tail:
+                    row.tail_return_transaction = Transaction.objects.create(
+                        wallet=wallet, tx_type=Transaction.TxType.WITHDRAW_TAIL, coin_units_per_coin=units,
+                        amount=tail, balance_before=before, balance_after=wallet.balance,
+                        remark=f'实付取整尾额退回：申请 #{row.pk}',
+                    )
                 if shop:
                     before = shop.balance
-                    shop.balance += row.tax_amount
+                    shop.balance += tax
                     shop.save(update_fields=['balance'])
-                    Transaction.objects.create(wallet=shop, tx_type=Transaction.TxType.WITHDRAW_TAX, amount=row.tax_amount,
+                    Transaction.objects.create(wallet=shop, tx_type=Transaction.TxType.WITHDRAW_TAX, amount=tax,
+                        coin_units_per_coin=units,
                         balance_before=before, balance_after=shop.balance, remark=f'提现费用：申请 #{row.pk}')
                 row.status, row.payout_reference, row.paid_at = WithdrawRequest.Status.PAID, reference, paid_at
                 row.platform_payer_id, row.payout_recorded_at = actor.pk, timezone.now()
                 detail = {'payout_reference': reference, 'paid_at': paid_at.isoformat(),
                           'paid_amount_fen': paid_amount_fen,
                           'duplicate_reference_acknowledged': bool(duplicate)}
+                if row.coin_units_per_coin == COIN_HUNDREDTHS:
+                    detail.update(coin_units_per_coin=row.coin_units_per_coin,
+                                  retained_hundredths=row.retained_hundredths,
+                                  tail_return_transaction_id=row.tail_return_transaction_id)
             row.save(update_fields=['status', 'platform_reviewer_id', 'platform_reviewed_at', 'platform_payer_id',
-                                    'payout_recorded_at', 'payout_reference', 'paid_at', 'audit_remark', 'updated_at'])
+                                    'payout_recorded_at', 'payout_reference', 'paid_at', 'audit_remark',
+                                    'tail_return_transaction', 'updated_at'])
             try:
                 with transaction.atomic():
                     event = WithdrawalPlatformEvent.objects.create(withdrawal=row, platform_actor_id=actor.pk, actor_name=actor.username,
@@ -468,9 +494,3 @@ class PlatformWithdrawalActionView(APIView):
             return fail(str(exc), 409, 'AUDIT_REVIEW_REQUIRED')
         except (DatabaseError, InterfaceError):
             return fail('审计结果暂不可核验，请稍后以原事件重试', 503, 'AUDIT_UNAVAILABLE')
-
-
-def _valid_frozen(row, wallet):
-    return bool(wallet and wallet.frozen_amount >= row.amount and row.transaction_id and Transaction.objects.filter(
-        pk=row.transaction_id, wallet=wallet, tx_type=Transaction.TxType.WITHDRAW,
-        status=Transaction.Status.PENDING, amount=-row.amount).exists())

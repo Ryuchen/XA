@@ -31,7 +31,7 @@ from .models import (
     get_platform_wallet,
     get_withdraw_tax_rate,
 )
-from .money import legacy_coin_units_to_fen
+from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from .serializers import ReportSerializer, WithdrawRequestSerializer
 from .services import claim_fund_write, get_wallet, peek_fund_write
 from .receipts import fund_success, recover_fund_result, recover_withdrawal_result
@@ -61,8 +61,17 @@ def _wallet_overview(wallet):
     return {
         'balance': wallet.balance,
         'frozen_amount': wallet.frozen_amount,
+        'coin_units_per_coin': wallet.coin_units_per_coin,
         **wallet_funding_parts(wallet),
     }
+
+
+def _income_total(wallet):
+    totals = wallet.transactions.filter(
+        tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
+    ).order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
+    return sum(convert_coin_units(row['total'], row['coin_units_per_coin'], wallet.coin_units_per_coin)
+               for row in totals)
 
 
 class WalletInfoView(APIView):
@@ -91,13 +100,14 @@ class IncomeRecordsView(APIView):
     def get(self, request):
         wallet, _ = _get_wallet(request)
         transactions = wallet.transactions.filter(
-            tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.WITHDRAW]
+            tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.WITHDRAW, Transaction.TxType.WITHDRAW_TAIL]
         ).order_by('-created_at')[:50]
 
         data = [{
             'id': t.id,
             'tx_no': t.tx_no,
             'amount': t.amount,
+            'coin_units_per_coin': t.coin_units_per_coin,
             'tx_type': t.tx_type,
             'reversal_of':t.reversal_of_id, 'is_reversal':bool(t.reversal_of_id),
             'balance_before': t.balance_before,
@@ -107,15 +117,12 @@ class IncomeRecordsView(APIView):
             'created_at': t.created_at.isoformat(),
         } for t in transactions]
 
-        total_income = wallet.transactions.filter(
-            tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS
-        ).aggregate(total=Sum('amount'))['total'] or 0
-
         return Response({
             'code': 0,
             'data': {
                 'transactions': data,
-                'total_income': total_income,
+                'total_income': _income_total(wallet),
+                'coin_units_per_coin': wallet.coin_units_per_coin,
             }
         })
 
@@ -262,12 +269,25 @@ def _withdraw_integer(value, *, minimum=1, maximum=2147483647):
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise ValueError('金额非法')
     raw = str(value).strip()
-    if not raw.isascii() or not raw.isdigit() or len(raw) > 10:
+    if not raw.isascii() or not raw.isdigit() or len(raw) > len(str(maximum)):
         raise ValueError('金额非法')
     parsed = int(raw)
     if not minimum <= parsed <= maximum:
         raise ValueError('金额非法')
     return parsed
+
+
+def _withdraw_quote(amount, tax_rate, units):
+    tax_amount = compute_withdraw_tax(amount, tax_rate)
+    actual_amount = amount - tax_amount
+    payout_fen, retained_hundredths = coin_cash_parts(actual_amount, units)
+    return {'amount': amount, 'tax_amount': tax_amount, 'actual_amount': actual_amount,
+            'payout_fen': payout_fen, 'retained_hundredths': retained_hundredths, 'payout_eligible': payout_fen > 0}
+
+
+def _withdraw_unit_changed():
+    return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED',
+                     'msg': '提现店币单位已变化，请更新页面并重新试算'})
 
 
 class WithdrawView(APIView):
@@ -302,8 +322,9 @@ class WithdrawView(APIView):
             requests_qs = requests_qs[start:start + page_size]
             page_info = {'page': page, 'page_size': page_size, 'total': total}
         serializer = WithdrawRequestSerializer(requests_qs, many=True)
-        from .withdraw_rules import withdraw_rule_snapshot
-        rules = withdraw_rule_snapshot()
+        from .withdraw_rules import withdraw_rule_snapshot, withdraw_rules_in_units
+        units = wallet.coin_units_per_coin
+        rules = withdraw_rules_in_units(withdraw_rule_snapshot(), units)
         tax_rate = rules['tax_rate']
         data = {
             'balance': wallet.balance,
@@ -313,6 +334,8 @@ class WithdrawView(APIView):
             'config_version': rules['version'],
             'requests': serializer.data,
         }
+        if units != LEGACY_COIN_UNITS:
+            data['coin_units_per_coin'] = units
         if 'request_id' in request.query_params:
             try:
                 request_id = _withdraw_integer(request.query_params['request_id'])
@@ -329,8 +352,10 @@ class WithdrawView(APIView):
 
         raw_amount = request.query_params.get('amount')
         if raw_amount is not None and str(raw_amount).strip() != '':
+            if request.query_params.get('coin_units_per_coin', str(LEGACY_COIN_UNITS)) != str(units):
+                return _withdraw_unit_changed()
             try:
-                amount = _withdraw_integer(raw_amount)
+                amount = _withdraw_integer(raw_amount, maximum=coin_amount_limit(units))
             except (TypeError, ValueError):
                 # 与订单状态白名单同口径：参数不合法就明确拒绝，不做静默兜底。
                 # 静默返回一个「不带试算的正常响应」会让前端以为拿到了估值，
@@ -338,11 +363,7 @@ class WithdrawView(APIView):
                 return Response({'code': 400, 'msg': '金额非法'})
             # 关键：必须复用 POST 落库那一个实现，不许在此另写一遍算法，
             # 否则只是把「前后端两份」换成了「同后端两份」，问题原样保留。
-            tax_amount = compute_withdraw_tax(amount, tax_rate)
-            data['amount'] = amount
-            data['tax_amount'] = tax_amount
-            data['actual_amount'] = amount - tax_amount
-            data['payout_eligible'] = legacy_coin_units_to_fen(data['actual_amount']) > 0
+            data.update(_withdraw_quote(amount, tax_rate, units))
 
         return Response({'code': 0, 'data': data})
 
@@ -351,8 +372,12 @@ class WithdrawView(APIView):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可申请提现'})
 
+        submitted_units = request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        if type(submitted_units) is not int or submitted_units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+            return _withdraw_unit_changed()
+        maximum = coin_amount_limit(submitted_units)
         try:
-            amount = _withdraw_integer(request.data.get('amount'))
+            amount = _withdraw_integer(request.data.get('amount'), maximum=maximum)
         except (TypeError, ValueError):
             return Response({'code': 400, 'msg': '金额非法'})
         if amount <= 0:
@@ -379,9 +404,19 @@ class WithdrawView(APIView):
         expected_quote = None
         if any(field in request.data for field in quote_fields):
             try:
-                expected_quote = tuple(_withdraw_integer(request.data.get(field), minimum=0) for field in quote_fields)
+                expected_quote = tuple(_withdraw_integer(request.data.get(field), minimum=0, maximum=maximum)
+                                       for field in quote_fields)
             except (TypeError, ValueError):
                 return Response({'code': 400, 'msg': '提现试算参数不完整或无效，请重新试算'})
+        expected_cash = None
+        if 'expected_payout_fen' in request.data or 'expected_retained_hundredths' in request.data:
+            try:
+                expected_cash = (
+                    _withdraw_integer(request.data.get('expected_payout_fen'), minimum=0),
+                    _withdraw_integer(request.data.get('expected_retained_hundredths'), minimum=0, maximum=9),
+                )
+            except (TypeError, ValueError):
+                return Response({'code': 400, 'msg': '提现实付或尾额试算参数无效，请重新试算'})
 
         trace_id = new_trace_id()
         # 先只读探测重放：上一笔已成功时，余额已被扣走，重放会先撞上
@@ -413,15 +448,19 @@ class WithdrawView(APIView):
                     return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请联系客服'}, status=503)
                 if not active:
                     return Response({'code': 409, 'msg': '陪玩账号状态已变化，请重新登录'}, status=409)
-            from .withdraw_rules import lock_withdraw_rules, withdraw_rule_snapshot
+            from .withdraw_rules import lock_withdraw_rules, withdraw_rule_snapshot, withdraw_rules_in_units
             lock_withdraw_rules()
             rules = withdraw_rule_snapshot(lock=True)
+            wallet, _ = _get_wallet(request, for_update=True)
+            units = wallet.coin_units_per_coin
+            if submitted_units != units:
+                return _withdraw_unit_changed()
+            rules = withdraw_rules_in_units(rules, units)
             if expected_version is not None and expected_version != rules['version']:
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
-            wallet, _ = _get_wallet(request, for_update=True)
             threshold = rules['balance_threshold']
             if threshold is not None and wallet.balance <= threshold:
-                return Response({'code': 400, 'msg': f'可用余额须大于人民币 {threshold / 100:g} 元才可提现'})
+                return Response({'code': 400, 'msg': f'可用余额须大于 {threshold // units} {current_currency_name()}才可提现'})
             if wallet.balance < amount:
                 return Response({'code': 400, 'msg': f'{current_currency_name()}余额不足'})
 
@@ -436,13 +475,14 @@ class WithdrawView(APIView):
             # 与用户看到的试算不一致时不占幂等键、不冻结余额。
             min_amount = rules['min_amount']
             if amount < min_amount:
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': f'最低提现为 {min_amount // 10} {current_currency_name()}，请重新确认'})
+                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': f'最低提现为 {min_amount // units} {current_currency_name()}，请重新确认'})
             tax_rate = rules['tax_rate']
-            tax_amount = compute_withdraw_tax(amount, tax_rate)
-            actual_amount = amount - tax_amount
+            quote = _withdraw_quote(amount, tax_rate, units)
+            tax_amount, actual_amount, payout_fen = quote['tax_amount'], quote['actual_amount'], quote['payout_fen']
             if expected_quote is not None and expected_quote != (tax_rate, tax_amount, actual_amount):
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
-            payout_fen = legacy_coin_units_to_fen(actual_amount)
+            if expected_cash is not None and expected_cash != (payout_fen, quote['retained_hundredths']):
+                return _withdraw_unit_changed()
             if payout_fen == 0:
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_ZERO_PAYOUT',
                                  'msg': '预计实际打款为零，请调整金额或核对费率'})
@@ -479,14 +519,15 @@ class WithdrawView(APIView):
 
             tx = Transaction.objects.create(
                 wallet=wallet,
+                coin_units_per_coin=units,
                 amount=-amount,
                 tx_type=Transaction.TxType.WITHDRAW,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
                 status=Transaction.Status.PENDING,
                 remark=(
-                    f'提现申请（税前 {amount // 10}，代扣税 {tax_amount // 10}，'
-                    f'预计到账 {actual_amount // 10} {current_currency_name()}）'
+                    f'提现申请（税前 {amount // units}，代扣税 {tax_amount // units}，'
+                    f'预计到账 {actual_amount // units} {current_currency_name()}）'
                     if tax_amount else '提现申请'
                 ),
             )
@@ -495,6 +536,7 @@ class WithdrawView(APIView):
                 account=request.account,
                 account_business_cycle=request.account.business_cycle,
                 workflow_version=2,
+                coin_units_per_coin=units,
                 amount=amount,
                 tax_rate=tax_rate,
                 tax_amount=tax_amount,
@@ -520,13 +562,16 @@ class WithdrawView(APIView):
             submit_msg = '提现申请已提交，等待审核'
             if tax_amount:
                 submit_msg += (
-                    f'，代扣税 {tax_rate}% 计 {tax_amount // 10} {current_currency_name()}，'
+                    f'，代扣税 {tax_rate}% 计 {tax_amount // units} {current_currency_name()}，'
                     f'预计打款人民币 ¥{payout_fen // 100}.{payout_fen % 100:02d}'
                 )
-            result = fund_success(request, 'withdraw', msg=submit_msg, data={
+            result_data = {
                 'balance': wallet.balance, 'frozen_amount': wallet.frozen_amount,
                 'request': WithdrawRequestSerializer(withdraw).data,
-            })
+            }
+            if units != LEGACY_COIN_UNITS:
+                result_data['coin_units_per_coin'] = units
+            result = fund_success(request, 'withdraw', msg=submit_msg, data=result_data)
             from .withdraw_notifications import withdrawal_message
             withdrawal_message(withdraw, 'submitted')
             from .notifier import notify_wallet_update, notify_withdraw_update
@@ -578,6 +623,7 @@ class TransactionsView(APIView):
             'id': t.id,
             'tx_no': t.tx_no,
             'amount': t.amount,
+            'coin_units_per_coin': t.coin_units_per_coin,
             'tx_type': t.tx_type,
             'gift_source': gift_source(t),
             'reversal_of':t.reversal_of_id, 'is_reversal':bool(t.reversal_of_id),
@@ -599,9 +645,7 @@ class TransactionsView(APIView):
             'code': 0,
             'data': {
                 'transactions': data,
-                'total_income': wallet.transactions.filter(
-                    tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
-                ).aggregate(total=Sum('amount'))['total'] or 0,
+                'total_income': _income_total(wallet),
                 'total': total,
                 'page': page,
                 'page_size': page_size,

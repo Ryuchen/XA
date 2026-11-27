@@ -4607,18 +4607,13 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
             if wallet is None:
                 return Response({'code': 400, 'msg': '申请人钱包不存在，无法驳回'})
-            if (wallet.frozen_amount < withdraw.amount or wallet.balance + withdraw.amount > 2147483647
-                    or not withdraw.transaction_id or not Transaction.objects.filter(
-                        pk=withdraw.transaction_id, wallet=wallet, tx_type=Transaction.TxType.WITHDRAW,
-                        status=Transaction.Status.PENDING, amount=-withdraw.amount).exists()):
-                return Response({'code': 400, 'msg': '冻结金额异常，无法驳回'})
             from wallet.withdraw_release import release_locked
             try:
                 release_locked(withdraw, wallet, actor_kind='STORE', actor_account=request.account,
                                reason=audit_remark)
-            except ValueError as exc:
+            except ValueError:
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return Response({'code': 400, 'msg': '冻结金额异常，无法驳回'})
 
             withdraw.status = WithdrawRequest.Status.REJECTED
             withdraw.audit_remark = audit_remark

@@ -1,7 +1,7 @@
 """Project a bounded page of existing wallet records into coin hundredths."""
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Count, Q, Sum
@@ -11,7 +11,7 @@ from club_accounts.models import ClubAccount
 from engagement.models import PointFundingLot
 from stores.context import StoreNotFound, StoreUnavailable, resolve_store, store_context
 from wallet.models import Transaction, Wallet
-from wallet.money import legacy_coin_units_to_hundredths
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
 
 
 WALLET_AMOUNTS = ('balance', 'frozen_amount', 'total_recharge', 'total_gift')
@@ -56,7 +56,7 @@ class Command(BaseCommand):
 
         with store_context(store):
             wallet_page = list(Wallet.objects.filter(pk__gt=wallet_after_id).order_by('pk').values(
-                'id', 'account_id', 'account__account_type', *WALLET_AMOUNTS)[:limit + 1])
+                'id', 'account_id', 'account__account_type', 'coin_units_per_coin', *WALLET_AMOUNTS)[:limit + 1])
             wallet_rows = wallet_page[:limit]
             customer_rows = [row for row in wallet_rows
                              if row['account__account_type'] == ClubAccount.AccountType.BOSS]
@@ -73,23 +73,30 @@ class Command(BaseCommand):
                 batch = by_account.get(row['account_id'])
                 if batch is None and row['balance']:
                     flag('WALLET', row, 'MISSING_FUNDING_LOTS')
-                if batch is not None and row['balance'] != batch['balance']:
+                balance = convert_coin_units(row['balance'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
+                if batch is not None and balance != legacy_coin_units_to_hundredths(batch['balance']):
                     flag('WALLET', row, 'FUNDING_LOT_BALANCE')
 
             transaction_page = list(Transaction.objects.filter(pk__gt=transaction_after_id).order_by('pk').values(
-                'id', 'wallet_id', 'status', 'amount', 'balance_before', 'balance_after',
+                'id', 'wallet_id', 'status', 'amount', 'balance_before', 'balance_after', 'coin_units_per_coin',
                 'reversal_of_id', 'reversal_of__wallet_id', 'reversal_of__status', 'reversal_of__amount',
+                'reversal_of__coin_units_per_coin',
             )[:limit + 1])
             transaction_rows = transaction_page[:limit]
             reversal_sources = {row['reversal_of_id'] for row in transaction_rows
                                 if row['status'] == Transaction.Status.SUCCESS and row['reversal_of_id'] is not None}
-            reversal_totals = dict(Transaction.objects.filter(
+            reversal_totals = defaultdict(int)
+            reversals = Transaction.objects.filter(
                 status=Transaction.Status.SUCCESS, reversal_of_id__in=reversal_sources,
-            ).order_by().values('reversal_of_id').annotate(total=Sum(Abs('amount'))).values_list('reversal_of_id', 'total'))
+            ).order_by().values('reversal_of_id', 'coin_units_per_coin').annotate(total=Sum(Abs('amount')))
+            for row in reversals:
+                reversal_totals[row['reversal_of_id']] += convert_coin_units(
+                    row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS,
+                )
 
         wallet_report = page_info(wallet_rows, len(wallet_page) > limit)
-        wallet_report.update({f'{field}_coin_hundredths': legacy_coin_units_to_hundredths(
-            sum(row[field] for row in wallet_rows)) for field in WALLET_AMOUNTS})
+        wallet_report.update({f'{field}_coin_hundredths': sum(convert_coin_units(
+            row[field], row['coin_units_per_coin'], COIN_HUNDREDTHS) for row in wallet_rows) for field in WALLET_AMOUNTS})
         wallet_report.update({
             'customer_wallets_with_funding_lots': len(by_account),
             'unlinked_wallets': sum(row['account_id'] is None for row in wallet_rows),
@@ -102,39 +109,48 @@ class Command(BaseCommand):
         for row in transaction_rows:
             if row['status'] != Transaction.Status.SUCCESS:
                 continue
-            amount = row['amount']
+            amount = convert_coin_units(row['amount'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
             success += 1
             inflow += max(amount, 0)
             outflow -= min(amount, 0)
-            if row['balance_before'] + amount != row['balance_after']:
+            if row['balance_before'] + row['amount'] != row['balance_after']:
                 flag('TRANSACTION', row, 'BALANCE_DELTA')
             source_id = row['reversal_of_id']
             if source_id is None:
                 continue
+            source_amount = convert_coin_units(
+                row['reversal_of__amount'], row['reversal_of__coin_units_per_coin'], COIN_HUNDREDTHS,
+            )
             if (
                 row['wallet_id'] != row['reversal_of__wallet_id']
                 or row['reversal_of__status'] != Transaction.Status.SUCCESS
-                or amount * row['reversal_of__amount'] >= 0
-                or abs(amount) > abs(row['reversal_of__amount'])
+                or amount * source_amount >= 0
+                or abs(amount) > abs(source_amount)
             ):
                 flag('TRANSACTION', row, 'REVERSAL_SOURCE')
             total_reversed = reversal_totals.get(source_id)
             if total_reversed is None:
                 flag('TRANSACTION', row, 'REVERSAL_TOTAL_UNAVAILABLE')
-            elif total_reversed > abs(row['reversal_of__amount']):
+            elif total_reversed > abs(source_amount):
                 flag('TRANSACTION', row, 'REVERSAL_TOTAL')
 
         transaction_report = page_info(transaction_rows, len(transaction_page) > limit)
         transaction_report.update({
             'success_count': success,
-            'success_inflow_coin_hundredths': legacy_coin_units_to_hundredths(inflow),
-            'success_outflow_coin_hundredths': legacy_coin_units_to_hundredths(outflow),
-            'success_net_coin_hundredths': legacy_coin_units_to_hundredths(inflow - outflow),
+            'success_inflow_coin_hundredths': inflow,
+            'success_outflow_coin_hundredths': outflow,
+            'success_net_coin_hundredths': inflow - outflow,
         })
+        units = {row['coin_units_per_coin'] for row in (*wallet_rows, *transaction_rows)}
+        source_unit = 'MIXED'
+        if units == {COIN_HUNDREDTHS}:
+            source_unit = 'COIN_HUNDREDTHS'
+        elif units == {LEGACY_COIN_UNITS} or not units:
+            source_unit = 'COIN_TENTHS'
         result = {
             'notice': '两组游标独立，逐批只读，不具备一致性快照。待复核原因可能重叠。',
             'store': store.slug,
-            'source_unit': 'COIN_TENTHS',
+            'source_unit': source_unit,
             'wallets': wallet_report,
             'transactions': transaction_report,
             'review_reasons': dict(reasons),

@@ -1419,6 +1419,7 @@ class AdminWithdrawSerializer(EntityNumberModelSerializer):
         fields = [
             'id', 'user', 'user_name', 'provider_username', 'provider_nickname',
             'amount', 'tax_rate', 'tax_amount', 'actual_amount',
+            'coin_units_per_coin', 'payout_fen', 'retained_hundredths',
             'payee_method', 'payee_method_display',
             'payee_account', 'payee_name', 'status', 'status_display', 'remark',
             'audit_remark', 'payout_reference', 'paid_at',

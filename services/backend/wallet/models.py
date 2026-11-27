@@ -6,7 +6,7 @@ from django.db import IntegrityError, models
 from stores.db import transaction
 from stores.context import current_currency_name
 
-from .money import legacy_coin_units_to_fen
+from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units, legacy_coin_units_to_fen
 
 # 抽成率配置在 SystemConfig 中的键名
 COMMISSION_RATE_KEY = 'platform_commission_rate'
@@ -50,7 +50,8 @@ class Wallet(models.Model):
         blank=True,
         related_name='wallet',
     )
-    balance = models.BigIntegerField(default=0)  # 余额，内部账务单位；10 单位 = 1 浪花
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
+    balance = models.BigIntegerField(default=0)
     frozen_amount = models.PositiveBigIntegerField(default=0)
     total_recharge = models.BigIntegerField(default=0)  # 累计充值浪花（内部账务单位）
     total_gift = models.BigIntegerField(default=0)  # 累计赠送浪花（内部账务单位）
@@ -62,6 +63,7 @@ class Wallet(models.Model):
         verbose_name = 'Wallet'
         verbose_name_plural = 'Wallets'
         constraints = [
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]), name='wallet_coin_unit_valid'),
             models.CheckConstraint(condition=models.Q(user__isnull=False) | models.Q(account__isnull=False), name='wallet_has_owner'),
             models.CheckConstraint(
                 condition=models.Q(balance__gte=0),
@@ -79,7 +81,7 @@ class Wallet(models.Model):
 
     def __str__(self):
         owner = self.account if self.account_id else self.user
-        return f"{owner.username} - 余额: {self.balance / 10:g}{current_currency_name()}"
+        return f"{owner.username} - 余额: {self.balance // self.coin_units_per_coin}{current_currency_name()}"
 
 
 class Transaction(models.Model):
@@ -117,6 +119,7 @@ class Transaction(models.Model):
         PASS_INCOME = 'PASS_INCOME', '通行证收入'
         # 提现代扣税费：记在平台钱包侧，与陪玩侧的 WITHDRAW 流水配对，保证税额不脱账。
         WITHDRAW_TAX = 'WITHDRAW_TAX', '提现税费'
+        WITHDRAW_TAIL = 'WITHDRAW_TAIL', '提现尾额退回'
         # 后台人工调账：金额正负即调增/调减，原因见 remark；不再借用 REWARD/WITHDRAW 语义。
         ADJUST = 'ADJUST', '后台调账'
         SUBSIDY_EXPENSE = 'SUBSIDY_EXPENSE', '平台补贴支出'
@@ -151,6 +154,7 @@ class Transaction(models.Model):
         related_name='operated_transactions',
     )
     tx_no = models.CharField(max_length=32, unique=True, blank=True, default='', db_index=True)
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     amount = models.BigIntegerField()  # 正数代表增加，负数代表扣减
     tx_type = models.CharField(max_length=20, choices=TxType.choices, db_index=True)
     balance_before = models.BigIntegerField(default=0)
@@ -183,12 +187,13 @@ class Transaction(models.Model):
             ),
         ]
         constraints = [
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]), name='transaction_coin_unit_valid'),
             models.CheckConstraint(
                 condition=models.Q(
                     tx_type__in=[
                         'TOPUP', 'PAY', 'INCOME', 'WITHDRAW', 'REWARD', 'GIFT',
                         'PENALTY', 'DEPOSIT', 'DEPOSIT_INCOME', 'SHOP_INCOME',
-                        'REFUND', 'PASS_PURCHASE', 'PASS_INCOME', 'WITHDRAW_TAX', 'ADJUST',
+                        'REFUND', 'PASS_PURCHASE', 'PASS_INCOME', 'WITHDRAW_TAX', 'WITHDRAW_TAIL', 'ADJUST',
                         'EARNINGS_FREEZE', 'EARNINGS_RELEASE', 'SUBSIDY_EXPENSE',
                         'CLOSURE_FREEZE', 'CLOSURE_PAYMENT', 'CLOSURE_RELEASE',
                     ]
@@ -878,15 +883,16 @@ class WithdrawRequest(models.Model):
         related_name='withdraw_requests',
     )
     account_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
-    amount = models.PositiveIntegerField()  # 提现浪花（内部账务单位）
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
+    amount = models.PositiveBigIntegerField()  # 提现浪花（本笔申请的账务单位）
     tax_rate = models.PositiveIntegerField(
         default=0, help_text='申请时快照的提现税率（百分比，0-100）',
     )
-    tax_amount = models.PositiveIntegerField(
+    tax_amount = models.PositiveBigIntegerField(
         default=0, help_text='按税率计算的税额（内部账务单位）',
     )
-    actual_amount = models.PositiveIntegerField(
-        default=0, help_text='扣税后实际打款给陪玩的金额（内部账务单位）',
+    actual_amount = models.PositiveBigIntegerField(
+        default=0, help_text='扣费后净额，包含不足人民币一分的余额（本笔申请的账务单位）',
     )
     payee_method = models.CharField(max_length=20, choices=PayeeMethod.choices)
     payee_account = models.CharField(max_length=100)  # 收款账号
@@ -926,6 +932,9 @@ class WithdrawRequest(models.Model):
     transaction = models.ForeignKey(
         Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
+    tail_return_transaction = models.OneToOneField(
+        Transaction, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     audited_at = models.DateTimeField(null=True, blank=True)
@@ -945,6 +954,7 @@ class WithdrawRequest(models.Model):
             ),
         ]
         constraints = [
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]), name='withdraw_coin_unit_valid'),
             models.CheckConstraint(
                 condition=models.Q(user__isnull=False) | models.Q(account__isnull=False),
                 name='withdraw_has_owner',
@@ -989,11 +999,18 @@ class WithdrawRequest(models.Model):
 
     def __str__(self):
         owner = self.account if self.account_id else self.user
-        return f"提现#{self.pk} {owner.username if owner else ''} {self.amount / 10:g}{current_currency_name()} [{self.status}]"
+        return f"提现#{self.pk} {owner.username if owner else ''} {self.amount // self.coin_units_per_coin}{current_currency_name()} [{self.status}]"
 
     @property
     def payout_fen(self):
-        return legacy_coin_units_to_fen(self.actual_amount)
+        return coin_cash_parts(self.actual_amount, self.coin_units_per_coin)[0]
+
+    @property
+    def retained_hundredths(self):
+        return coin_cash_parts(self.actual_amount, self.coin_units_per_coin)[1]
+
+    def frozen_amount_in(self, wallet_units):
+        return convert_coin_units(self.amount, self.coin_units_per_coin, wallet_units)
 
 
 class WithdrawalRelease(models.Model):
@@ -1001,11 +1018,12 @@ class WithdrawalRelease(models.Model):
     withdrawal = models.OneToOneField(WithdrawRequest, on_delete=models.PROTECT, related_name='release')
     wallet = models.ForeignKey(Wallet, on_delete=models.PROTECT, related_name='+')
     original_transaction = models.OneToOneField(Transaction, on_delete=models.PROTECT, related_name='+')
-    amount = models.PositiveIntegerField()
-    balance_before = models.IntegerField()
-    balance_after = models.IntegerField()
-    frozen_before = models.IntegerField()
-    frozen_after = models.IntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
+    amount = models.PositiveBigIntegerField()
+    balance_before = models.BigIntegerField()
+    balance_after = models.BigIntegerField()
+    frozen_before = models.BigIntegerField()
+    frozen_after = models.BigIntegerField()
     actor_kind = models.CharField(max_length=12, choices=[('OWNER', '本人'), ('STORE', '门店'), ('PLATFORM', '平台')])
     actor_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT,
                                       null=True, blank=True, related_name='+')
@@ -1015,6 +1033,7 @@ class WithdrawalRelease(models.Model):
 
     class Meta:
         constraints = [
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]), name='withdraw_release_coin_unit_valid'),
             models.CheckConstraint(condition=models.Q(amount__gt=0), name='withdraw_release_amount_positive'),
             models.CheckConstraint(condition=models.Q(balance_after=models.F('balance_before') + models.F('amount')),
                                    name='withdraw_release_balance_valid'),

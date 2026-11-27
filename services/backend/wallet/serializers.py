@@ -246,19 +246,20 @@ class WithdrawRequestSerializer(EntityNumberModelSerializer):
         row = WithdrawalRelease.objects.filter(withdrawal=obj).first()
         if row is None:
             return None
-        return {'amount': row.amount, 'actor_kind': row.actor_kind,
+        return {'amount': row.amount, 'coin_units_per_coin': row.coin_units_per_coin, 'actor_kind': row.actor_kind,
                 'reason': row.reason, 'created_at': row.created_at}
 
     class Meta:
         model = WithdrawRequest
         fields = [
             'id', 'amount', 'tax_rate', 'tax_amount', 'actual_amount',
+            'coin_units_per_coin', 'payout_fen', 'retained_hundredths',
             'payee_method', 'payee_method_display', 'payee_account',
             'payee_name', 'status', 'status_display', 'remark', 'audit_remark',
             'payout_reference', 'paid_at', 'created_at', 'audited_at', 'processing', 'can_cancel', 'workflow_version', 'release',
         ]
         read_only_fields = [
-            'tax_rate', 'tax_amount', 'actual_amount',
+            'tax_rate', 'tax_amount', 'actual_amount', 'coin_units_per_coin',
             'status', 'audit_remark', 'payout_reference', 'paid_at', 'audited_at',
         ]
 

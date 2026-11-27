@@ -25,10 +25,13 @@ OWNER_REVIEW_REASON = '提现原始申请或解冻凭证待核对'
 def _verify_message_fact(row, event, platform_event=None):
     """Verify the original debit and the money fact asserted by the notice."""
     from .models import Transaction, WithdrawalPlatformEvent, WithdrawalRelease, WithdrawRequest
+    from .money import COIN_HUNDREDTHS
+    from .withdraw_release import matches_paid_tail
     debit = Transaction.objects.select_related('wallet').filter(pk=row.transaction_id).first()
     if (row.workflow_version != 2 or not row.account_id or not row.account_business_cycle or not debit
             or debit.wallet.account_id != row.account_id or (row.user_id and debit.wallet.user_id != row.user_id)
             or debit.tx_type != Transaction.TxType.WITHDRAW or debit.amount != -row.amount
+            or debit.coin_units_per_coin != row.coin_units_per_coin
             or debit.balance_after != debit.balance_before + debit.amount or debit.reversal_of_id
             or debit.reversals.exists()
             or WithdrawRequest.objects.filter(transaction_id=debit.pk).exclude(pk=row.pk).exists()):
@@ -99,7 +102,16 @@ def _verify_message_fact(row, event, platform_event=None):
                 and row.payout_reference == detail['payout_reference'].strip()
                 and type(detail.get('paid_amount_fen')) is int and detail['paid_amount_fen'] > 0
                 and detail['paid_amount_fen'] == row.payout_fen)
-            return bool(receipt_valid and row.status == row.Status.PAID
+            tail = row.tail_return_transaction
+            tail_valid = tail is None or (
+                tail.wallet_id == debit.wallet_id and tail.tx_type == Transaction.TxType.WITHDRAW_TAIL
+                and tail.status == Transaction.Status.SUCCESS and tail.coin_units_per_coin == COIN_HUNDREDTHS
+                and tail.balance_after == tail.balance_before + tail.amount
+                and not tail.reversal_of_id and not tail.reversals.exists())
+            return bool(receipt_valid and tail_valid
+                and matches_paid_tail(detail, row.coin_units_per_coin, row.retained_hundredths,
+                                      row.tail_return_transaction_id, tail.amount if tail else None)
+                and row.status == row.Status.PAID
                 and debit.status == Transaction.Status.SUCCESS
                 and not WithdrawalRelease.objects.filter(withdrawal=row).exists())
         release = WithdrawalRelease.objects.filter(withdrawal=row).first()
@@ -108,8 +120,9 @@ def _verify_message_fact(row, event, platform_event=None):
             and type(detail.get('release_id')) is int and detail.get('release_id') == release.pk
             and isinstance(reason, str) and bool(reason.strip())
             and release.wallet_id == debit.wallet_id and release.original_transaction_id == debit.pk
-            and release.amount == row.amount and release.balance_after == release.balance_before + row.amount
-            and release.frozen_before == release.frozen_after + row.amount
+            and release.amount == row.frozen_amount_in(release.coin_units_per_coin)
+            and release.balance_after == release.balance_before + release.amount
+            and release.frozen_before == release.frozen_after + release.amount
             and debit.status == Transaction.Status.FAILED and release.actor_kind == 'PLATFORM'
             and not release.actor_account_id and release.platform_actor_id == platform_event.platform_actor_id
             and not WithdrawalPlatformEvent.objects.filter(withdrawal=row, action='paid').exists())
@@ -117,8 +130,9 @@ def _verify_message_fact(row, event, platform_event=None):
         return False
     release = WithdrawalRelease.objects.filter(withdrawal=row).first()
     if (not release or release.wallet_id != debit.wallet_id or release.original_transaction_id != debit.pk
-            or release.amount != row.amount or release.balance_after != release.balance_before + row.amount
-            or release.frozen_before != release.frozen_after + row.amount
+            or release.amount != row.frozen_amount_in(release.coin_units_per_coin)
+            or release.balance_after != release.balance_before + release.amount
+            or release.frozen_before != release.frozen_after + release.amount
             or debit.status != Transaction.Status.FAILED):
         return False
     if event == 'owner_cancelled':

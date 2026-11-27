@@ -49,20 +49,15 @@ def store_approve(view, request, pk):
         # Freeze is shared by other pending withdrawals and income holds, so
         # verify this application's own pending debit while accepting a larger
         # aggregate frozen balance. Initial review never moves wallet funds.
-        from wallet.models import Wallet, Transaction, compute_withdraw_tax
+        from wallet.models import Wallet, compute_withdraw_tax
+        from wallet.withdraw_release import frozen_withdrawal_locked
         wallet = Wallet.objects.select_for_update().filter(account_id=row.account_id).first()
-        debit = (Transaction.objects.filter(pk=row.transaction_id, wallet=wallet).first()
-                 if wallet and row.transaction_id else None)
-        if (not wallet or wallet.account_id != row.account_id
-                or (row.user_id is not None and wallet.user_id != row.user_id)
-                or row.amount <= 0 or wallet.frozen_amount < row.amount
-                or not 0 <= row.tax_rate <= 100 or row.tax_amount != compute_withdraw_tax(row.amount, row.tax_rate)
-                or row.actual_amount != row.amount - row.tax_amount or row.actual_amount <= 0
-                or not debit or debit.tx_type != Transaction.TxType.WITHDRAW
-                or debit.status != Transaction.Status.PENDING or debit.amount != -row.amount
-                or debit.balance_after != debit.balance_before + debit.amount
-                or debit.reversal_of_id or debit.reversals.exists()
-                or WithdrawRequest.objects.filter(transaction_id=row.transaction_id).exclude(pk=row.pk).exists()):
+        try:
+            frozen_withdrawal_locked(row, wallet)
+        except ValueError:
+            return Response({'code': 409, 'msg': '提现冻结或申请流水待核对，暂不能初审'}, status=409)
+        if (not 0 <= row.tax_rate <= 100 or row.tax_amount != compute_withdraw_tax(row.amount, row.tax_rate)
+                or row.actual_amount != row.amount - row.tax_amount or row.payout_fen <= 0):
             return Response({'code': 409, 'msg': '提现冻结或申请流水待核对，暂不能初审'}, status=409)
         row.status = WithdrawRequest.Status.STORE_APPROVED
         row.auditor, row.auditor_account, row.audited_at = request.legacy_user, request.account, timezone.now()

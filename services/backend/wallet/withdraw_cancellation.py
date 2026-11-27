@@ -5,7 +5,8 @@ from django.conf import settings
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
-from .models import Transaction, WithdrawRequest
+from .models import WithdrawRequest
+from .money import LEGACY_COIN_UNITS
 from .receipts import fund_success, recover_withdrawal_result
 from .services import claim_fund_write, get_wallet
 
@@ -47,10 +48,6 @@ class WithdrawCancelView(APIView):
             if row.status != WithdrawRequest.Status.PENDING:
                 return Response({'code': 409, 'msg': '已进入审核或已处理，请联系工作人员核实'})
             wallet = get_wallet(account_id=row.account_id, user_id=row.user_id, for_update=True, create=False)
-            if (wallet is None or wallet.frozen_amount < row.amount or wallet.balance + row.amount > 2147483647
-                    or not row.transaction_id or not Transaction.objects.filter(pk=row.transaction_id, wallet=wallet,
-                        tx_type=Transaction.TxType.WITHDRAW, status=Transaction.Status.PENDING, amount=-row.amount).exists()):
-                return Response({'code': 409, 'msg': '提现资金状态异常，请联系客服核对'})
             allowed, reason = claim_fund_write(account=request.account, request_id=key,
                 scope='withdraw.cancel', fingerprint=str(row.pk))
             if not allowed:
@@ -63,8 +60,10 @@ class WithdrawCancelView(APIView):
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             row.status = WithdrawRequest.Status.CANCELLED
             row.save(update_fields=['status', 'updated_at'])
-            result = fund_success(request, 'withdraw.cancel', msg='提现已取消，余额已解冻',
-                                  data={'id': row.pk, 'status': row.status, 'balance': wallet.balance})
+            result_data = {'id': row.pk, 'status': row.status, 'balance': wallet.balance}
+            if wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+                result_data['coin_units_per_coin'] = wallet.coin_units_per_coin
+            result = fund_success(request, 'withdraw.cancel', msg='提现已取消，余额已解冻', data=result_data)
             from .withdraw_notifications import withdrawal_message
             withdrawal_message(row, 'owner_cancelled')
             from .notifier import notify_wallet_update, notify_withdraw_update

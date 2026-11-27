@@ -6,6 +6,7 @@ from django.conf import settings
 from stores.db import transaction
 
 from .models import MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, SystemConfig
+from .money import LEGACY_COIN_UNITS, convert_coin_units
 
 BALANCE_THRESHOLD_KEY = 'withdraw_balance_threshold'
 LOCK_KEY = 'withdraw_config_lock'
@@ -50,6 +51,20 @@ def withdraw_rule_snapshot(*, lock=False):
     values = {'min_amount': minimum, 'balance_threshold': threshold, 'tax_rate': rate}
     values['version'] = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return values
+
+
+def withdraw_rules_in_units(rules, units):
+    if units == LEGACY_COIN_UNITS:
+        return rules
+    # The configuration uses tenths until its write contract moves with the
+    # wallet. A different version prevents using a quote issued in old units.
+    return {
+        'min_amount': convert_coin_units(rules['min_amount'], LEGACY_COIN_UNITS, units),
+        'balance_threshold': (convert_coin_units(rules['balance_threshold'], LEGACY_COIN_UNITS, units)
+                              if rules['balance_threshold'] is not None else None),
+        'tax_rate': rules['tax_rate'],
+        'version': hashlib.sha256(f"{rules['version']}:{units}".encode()).hexdigest(),
+    }
 
 
 def withdraw_config_fingerprint(*, lock=False):
