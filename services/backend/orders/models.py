@@ -793,6 +793,47 @@ class OrderProvider(models.Model):
         return f"OrderProvider<order={self.order_id} provider={self.provider_id}>"
 
 
+class OrderCommissionRule(models.Model):
+    """Versioned order-specific rule approved in the order's own store."""
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name='commission_rules')
+    version = models.PositiveIntegerField()
+    commission_type = models.CharField(max_length=10, choices=OrderProvider.CommissionType.choices)
+    value = models.PositiveIntegerField()
+    operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['order', 'version'], name='order_commission_rule_version'),
+            models.CheckConstraint(condition=models.Q(version__gt=0), name='order_commission_rule_positive'),
+            models.CheckConstraint(
+                condition=models.Q(commission_type='FIXED') | models.Q(commission_type='PERCENT', value__lte=100),
+                name='order_commission_rule_value',
+            ),
+        ]
+
+
+class OrderCommissionApplication(models.Model):
+    """The rule used for a confirmed single-provider grab round."""
+
+    rule = models.ForeignKey(OrderCommissionRule, on_delete=models.PROTECT, related_name='applications')
+    round = models.OneToOneField('OrderGrabRound', on_delete=models.PROTECT, related_name='commission_application')
+    provider_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    original_share_units = models.PositiveIntegerField()
+    fee_units = models.PositiveIntegerField()
+    provider_income_units = models.PositiveIntegerField()
+    applied_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(
+                original_share_units=models.F('fee_units') + models.F('provider_income_units'),
+            ), name='order_commission_app_conserved'),
+        ]
+
+
 class OrderPaidServiceScope(models.Model):
     """Service eligibility at payment; absent means historical facts are unknown."""
     order = models.OneToOneField(Order, on_delete=models.PROTECT, related_name='paid_service_scope')

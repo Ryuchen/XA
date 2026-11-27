@@ -175,7 +175,8 @@ def _cancel_order(order, state, *, receipt=None):
 
 
 def _assign(order, state, admission):
-    from .services import lock_provider_dispatch, mark_escort_busy, sync_single_provider_share
+    from .services import lock_provider_dispatch, mark_escort_busy
+    from .order_commission_override import assign_single_grab
     from .state_machine import transition
     from .grab_admission import check_candidate, GrabAdmissionError
     from users.models import EscortProfile
@@ -185,7 +186,7 @@ def _assign(order, state, admission):
     def assign(locked):
         locked.provider, locked.provider_account = profile.user, profile.account
         locked.provider_name_snapshot = profile.display_name or profile.account.nickname or profile.user.nickname or profile.user.username
-        sync_single_provider_share(locked)
+        assign_single_grab(locked, state.round)
         from wallet.refund_recovery_order import enabled as recovery_enabled, reserve, RecoveryIneligible
         if recovery_enabled():
             try:

@@ -290,6 +290,69 @@ class GrabSingleFlowTest(APITransactionTestCase):
         receipt = order.grab_pool_snapshot.rounds.get().receipt_probes.get(kind='BOSS_CANCEL')
         self.assertEqual((receipt.round_phase, receipt.state), ('PARKED', 'BEFORE'))
 
+    @skipUnless(connection.vendor == 'mysql', 'Requires the real single-provider grab admission clock and locks')
+    @override_settings(ORDER_COMMISSION_OVERRIDE_ENABLED=True)
+    def test_authorized_order_commission_is_applied_on_single_grab(self):
+        from orders.tests.factories import make_console_user
+        from wallet.models import Transaction
+
+        self.prepare()
+        self.service.price = 1000
+        self.service.save(update_fields=['price'])
+        self.auth(self.boss_account)
+        created = self.create(dispatch_mode='AUTO_GRAB')
+        self.assertEqual(created.data['code'], 0, created.data)
+        order = Order.objects.get(pk=created.data['data']['id'])
+        self.assertEqual((order.amount, order.original_amount), (1000, 1000))
+        rule_url = f'/api/admin/orders/{order.pk}/commission-rule/'
+        body = {'commission_type': 'FIXED', 'value': 150, 'expected_version': 0,
+                'client_request_id': 'approved-single-commission'}
+
+        def authenticate_staff(perms):
+            user = make_console_user(perms)
+            account = self.link(user)
+            user.admin_membership.account = account
+            user.admin_membership.save(update_fields=['account'])
+            self.auth(account)
+            return account
+
+        authenticate_staff(['order:view', 'order:dispatch'])
+        denied = self.client.put(rule_url, body, format='json')
+        self.assertEqual(denied.status_code, 403, denied.content)
+        approver = authenticate_staff(['order:view', 'order:commission_config'])
+        with self.settings(ORDER_COMMISSION_OVERRIDE_ENABLED=False):
+            self.assertEqual(self.client.put(rule_url, body, format='json').status_code, 409)
+        configured = self.client.put(rule_url, body, format='json')
+        self.assertEqual(configured.status_code, 200, configured.content)
+        self.assertEqual(configured.data['data']['version'], 1)
+        self.auth(self.accounts[0])
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'PARKED')
+        result = self.client.post(f'/api/orders/orders/{order.pk}/grab/',
+            {'team_size': 1, 'client_request_id': 'single-approved-rule-candidate'}, format='json')
+        self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
+        self.assertEqual(result.data['data']['status'], 'WON', result.data)
+        order.refresh_from_db()
+        person = order.providers.get()
+        self.assertEqual((person.settlement_base, person.commission_fixed, person.provider_income), (1000, 150, 850))
+        self.assertEqual((order.shop_income, order.provider_income), (150, 850))
+        self.auth(approver)
+        readback = self.client.get(rule_url)
+        saved = readback.data['data']['applications']
+        self.assertEqual(len(saved), 1)
+        self.assertEqual((saved[0]['version'], saved[0]['original_share_units'], saved[0]['provider_income_units']),
+                         (1, 1000, 850))
+        with self.settings(ORDER_COMMISSION_OVERRIDE_ENABLED=False):
+            replay = self.client.put(rule_url, body, format='json')
+        self.assertTrue(replay.data['data']['replayed'], replay.data)
+        conflict = self.client.put(rule_url, {**body, 'value': 300}, format='json')
+        self.assertEqual(conflict.status_code, 409)
+        after_assignment = self.client.put(rule_url, {**body, 'client_request_id': 'late-rule', 'expected_version': 1},
+                                           format='json')
+        self.assertEqual(after_assignment.status_code, 409)
+        self.assertEqual(list(Transaction.objects.filter(order=order).values_list('tx_type', 'amount')),
+                         [('PAY', -1000)])
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单单流程陪玩生命周期核验/窗口决议/双陪自动派单/玩法报价/双小时CONSULT定价属正式契约深水区（18-盘点 抢单池/陪玩生命周期/CONSULT待联调）；最终联调启用')
     @skipUnless(connection.vendor == 'mysql', '陪玩声明须使用真实 MySQL 生命周期锁')
