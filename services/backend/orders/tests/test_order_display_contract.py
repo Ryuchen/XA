@@ -15,12 +15,31 @@ class QuantitySerializer(OrderSerializer):
         fields = ['quantity_unit']
 
 
+class OrderDiscountSerializer(OrderSerializer):
+    class Meta(OrderSerializer.Meta):
+        fields = ['original_amount', 'boss_discount', 'promo_discount', 'coupon_discount']
+
+
 class ReportTimeSerializer(AdminProviderReportSerializer):
     class Meta(AdminProviderReportSerializer.Meta):
         fields = ['created_at', 'submitted_at']
 
 
 class OrderDisplayContractTest(SimpleTestCase):
+    def test_order_discount_amounts_require_the_buyer_or_authorized_staff_delivery(self):
+        from orders.models import Order
+
+        order = Order(customer_account_id=7, original_amount=1000, boss_discount=100,
+                      promo_discount=0, coupon_discount=100)
+        details = {'original_amount': 1000, 'boss_discount': 100, 'promo_discount': 0, 'coupon_discount': 100}
+        for account in (None, SimpleNamespace(pk=7, account_type='PROVIDER'),
+                        SimpleNamespace(pk=8, account_type='BOSS')):
+            context = {'request': SimpleNamespace(account=account)}
+            self.assertEqual(OrderDiscountSerializer(order, context=context).data, {'original_amount': 1000})
+        buyer = SimpleNamespace(account=SimpleNamespace(pk=7, account_type='BOSS'))
+        self.assertEqual(OrderDiscountSerializer(order, context={'request': buyer}).data, details)
+        self.assertEqual(OrderDiscountSerializer(order, context={'_staff_order_view': True}).data, details)
+
     def test_quantity_unit_uses_sale_snapshot_after_catalog_change(self):
         order = SimpleNamespace(
             gameplay_snapshot={'price_unit': '小时'},

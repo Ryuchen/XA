@@ -424,6 +424,7 @@ class OrderListView(APIView):
             if 'order:view' not in get_account_permissions(account):
                 return Response({'code': 403, 'msg': '无订单查看权限'}, status=403)
             orders = Order.objects.all()
+            context['_staff_order_view'] = True
         else:
             ownership = Q(customer_account=account)
             if request.legacy_user:
@@ -556,6 +557,8 @@ class OrderDetailView(APIView):
             'service__service_category', 'support_contact',
         ).prefetch_related('evaluations').filter(pk=order_id).first()
         context = {'request': request, 'validate_application_readiness': True, 'verify_segment_report_detail': True}
+        if account.account_type == ClubAccount.AccountType.STAFF:
+            context['_staff_order_view'] = True
         if order is None and account.account_type == ClubAccount.AccountType.PROVIDER:
             # Deep links must show exactly the same public facts as the pool;
             # never turn knowledge of an ID into access to an invisible order.

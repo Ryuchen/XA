@@ -286,6 +286,20 @@ class OrderSerializer(EntityNumberModelSerializer):
     payment_display = serializers.SerializerMethodField()
     points_payment = serializers.SerializerMethodField()
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        account = getattr(request, 'account', None)
+        from .ownership import owns_order_party
+        visible = self.context.get('_staff_order_view') or (
+            account and account.account_type == ClubAccount.AccountType.BOSS
+            and owns_order_party(instance, request, 'customer')
+        )
+        if not visible:
+            for field in ('boss_discount', 'promo_discount', 'coupon_discount'):
+                data.pop(field, None)
+        return data
+
     def _has_points_evidence(self, obj):
         from .points_service_payment import MARKER, display_has_points
         if isinstance(obj.funding_terms, dict) and MARKER in obj.funding_terms:

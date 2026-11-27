@@ -93,9 +93,8 @@ def _notify_order_update(order, *, refresh_providers=False, refresh_pool=False):
                 if row.provider_account_id == request.account.pk or (
                     row.provider_account_id is None and request.legacy_user is not None
                     and row.provider_id == request.legacy_user.pk)]
-        return json.loads(JSONRenderer().render(OrderSerializer(
-            instance, context={'request': request},
-        ).data))
+        context = {'request': request} if request is not None else {'_staff_order_view': True}
+        return json.loads(JSONRenderer().render(OrderSerializer(instance, context=context).data))
 
     def send(group, data, *, recipient_id=None, recipient_cycle=None):
         try:

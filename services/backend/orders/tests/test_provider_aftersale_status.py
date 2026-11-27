@@ -109,6 +109,47 @@ class ProviderAfterSaleStatusTest(APITransactionTestCase):
         with patch('django.utils.timezone.now', return_value=timezone.now() + timedelta(hours=73)):
             self.assertTrue(process_order(order_id))
 
+    def test_discount_breakdown_is_shared_with_buyer_and_authorized_staff_only(self):
+        from orders.models import Order
+        from orders.notifier import notify_order_update
+
+        order_id, _ = self.prepare()
+        order = Order.objects.get(pk=order_id)
+        discounts = {'boss_discount': 150, 'promo_discount': 0, 'coupon_discount': 200}
+        order.original_amount = order.amount + sum(discounts.values())
+        for key, value in discounts.items():
+            setattr(order, key, value)
+        order.save(update_fields=['original_amount', *discounts])
+        detail = f'/api/orders/orders/{order.pk}/'
+        for user, allowed in ((self.boss, True), (self.provider, False), (self.staff, True)):
+            self.login(user)
+            captures = (self.ok(self.client.get(detail)),
+                        next(row for row in self.ok(self.client.get('/api/orders/orders/')) if row['id'] == order.pk))
+            for data in captures:
+                self.assertEqual(data['original_amount'], order.original_amount)
+                self.assertEqual({key: data[key] for key in discounts if key in data}, discounts if allowed else {})
+
+        async def notifications():
+            listeners = [WebsocketCommunicator(application, f'/ws/orders/?token={self.tokens[user.pk]}',
+                         headers=[(b'host', host)]) for user, host in (
+                             (self.boss, b'sl.esports.club'), (self.provider, b'sl.esports.club'),
+                             (self.staff, b'admin.esports.club'))]
+            for listener in listeners:
+                self.assertTrue((await listener.connect())[0])
+            try:
+                await database_sync_to_async(notify_order_update)(order)
+                for listener, allowed in zip(listeners, (True, False, True)):
+                    event = await listener.receive_json_from(timeout=3)
+                    self.assertEqual(event['type'], 'order_status_update')
+                    data = event['data']
+                    self.assertEqual(data['original_amount'], order.original_amount)
+                    self.assertEqual({key: data[key] for key in discounts if key in data}, discounts if allowed else {})
+            finally:
+                for listener in listeners:
+                    await listener.disconnect()
+
+        async_to_sync(notifications)()
+
     def test_open_resolve_and_settled_reopen_reach_provider(self):
         order_id, report_id = self.prepare()
 
