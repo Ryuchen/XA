@@ -197,7 +197,8 @@ def award_order_points(order, *, service_confirmed=False, operation=None):
         sources = verified_sources(order, snapshot)
         principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
         refunded = sum(row.refunded_amount for row in sources if row.kind == 'PREPAID')
-        points = (principal - refunded) * snapshot.points_rate * snapshot.birthday_multiplier // 100
+        points = ((principal - refunded) * snapshot.points_rate * snapshot.birthday_multiplier
+                  // (10 * snapshot.coin_units_per_coin))
         if not snapshot.points_enabled:
             points = 0
         snapshot.awarded_refunded_principal = refunded
@@ -349,10 +350,13 @@ def record_wallet_adjustment(*, wallet, tx, kind):
             break
 
 
-def allocate_order_points(order, wallet, balance_before, *, principal_only=False):
+def allocate_order_points(order, wallet, balance_before, *, principal_only=False, units=LEGACY_COIN_UNITS):
     """调用时已锁钱包。FIFO 记录消费来源，只有履约完成才真正发积分。"""
     if not order.customer_account_id or order.point_allocations.exists() or order.amount <= 0:
         return
+    if units != wallet.coin_units_per_coin or (order.is_gift_snapshot and units != LEGACY_COIN_UNITS):
+        raise ValidationError('订单付款与钱包单位不一致，请先核对')
+    order_units = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     # In the default checkout the buyer has not selected gift or compensation.
     # Those balances must not be silently consumed with the principal.
     if not order.is_gift_snapshot:
@@ -364,7 +368,9 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
     gift_account = customer if order.is_gift_snapshot and principal_only and order.gift_vip_enabled_snapshot is not None else None
     profile = locked_profile(order.customer_account)
     lots = list(PointFundingLot.objects.select_for_update().filter(account_id=order.customer_account_id, remaining__gt=0).order_by('id'))
-    tracked = sum(lot.remaining for lot in lots)
+    if any(lot.coin_units_per_coin > units for lot in lots):
+        raise ValidationError('资金批次单位高于当前钱包，请先核对')
+    tracked = sum(convert_coin_units(lot.remaining, lot.coin_units_per_coin, units) for lot in lots)
     if not order.is_gift_snapshot and tracked != balance_before:
         raise ValidationError('钱包余额与资金来源不一致，请先核对')
     if not order.is_gift_snapshot and any(lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None for lot in lots):
@@ -423,19 +429,21 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
         from .models import DefaultPaymentPointsSnapshot
         snapshot = DefaultPaymentPointsSnapshot.objects.create(order=order, points_rate=rate,
             birthday_multiplier=multiplier, points_enabled=operation.points_enabled,
-            vip_enabled=operation.vip_enabled, vip_tier_id_snapshot=tier.pk if tier else None,
+            coin_units_per_coin=units, vip_enabled=operation.vip_enabled, vip_tier_id_snapshot=tier.pk if tier else None,
             vip_level_snapshot=tier.level if tier else None)
-    left = order.amount
+    left = order_units
     allocated, previous_points = 0, 0
     for lot in lots:
-        principal_available = _funding_lot_parts(lot, recharge_gifts)['prepaid_balance']
-        available = principal_available if principal_only else lot.remaining
+        principal_available = convert_coin_units(_funding_lot_parts(lot, recharge_gifts)['prepaid_balance'],
+                                                 lot.coin_units_per_coin, units)
+        remaining = convert_coin_units(lot.remaining, lot.coin_units_per_coin, units)
+        available = principal_available if principal_only else remaining
         amount = min(left, available)
         if amount:
             allocated += min(amount, principal_available)
-            cumulative_points = allocated * rate * multiplier // 100
+            cumulative_points = allocated * rate * multiplier // (10 * units)
             points, previous_points = cumulative_points - previous_points, cumulative_points
-            known_gift = (max(0, amount - (lot.remaining - lot.gift_remaining))
+            known_gift = (max(0, amount - principal_available)
                           if lot.gift_remaining is not None else None)
             allocation = OrderPointAllocation.objects.create(order=order, lot=lot, amount=amount,
                 points_amount=points, source_gift_amount=known_gift)
@@ -450,7 +458,7 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
                     kind = 'COMPENSATION' if lot.kind == PointFundingLot.Kind.COMPENSATION else 'GIFT'
                     DefaultPaymentSource.objects.create(snapshot=snapshot, allocation=allocation,
                         kind=kind, amount=remainder)
-            _decrease_funding_lot(lot, amount)
+            _decrease_funding_lot(lot, amount, units=units)
             left -= amount
         if not left:
             break
@@ -521,8 +529,9 @@ def reverse_order_points(order,*,refund=None):
                 if baseline is None or not 0 <= baseline <= refunded <= principal:
                     raise ValidationError('订单积分退款依据不完整，请先核对')
                 factor = snapshot.points_rate * snapshot.birthday_multiplier
-                target = min(original.amount, (principal - baseline) * factor // 100
-                             - (principal - refunded) * factor // 100)
+                denominator = 10 * snapshot.coin_units_per_coin
+                target = min(original.amount, (principal - baseline) * factor // denominator
+                             - (principal - refunded) * factor // denominator)
             elif order.is_gift_snapshot and order.gift_points_snapshot:
                 terms = order.gift_points_snapshot
                 factor = terms['points_rate'] * terms['birthday_multiplier']

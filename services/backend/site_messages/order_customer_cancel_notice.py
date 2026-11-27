@@ -1,12 +1,20 @@
 """Project paid customer cancellation notices from the committed refund."""
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 def enabled():
     return (getattr(settings, 'CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED', False)
             and getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False))
+
+
+def _posting_amount(amount):
+    return (Q(coin_units_per_coin=LEGACY_COIN_UNITS, amount=amount)
+            | Q(coin_units_per_coin=COIN_HUNDREDTHS,
+                amount=convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)))
 
 
 def prepare(order, *, refund, receipt=None, review_audit=None):
@@ -23,8 +31,8 @@ def prepare(order, *, refund, receipt=None, review_audit=None):
     if review_audit and not points:
         wallet_tx_id = refund.customer_transaction_id
     elif not points and wallet_units and order.refund_records.count() == 1:
-        matches = list(Transaction.objects.filter(order=order, wallet__account_id=order.customer_account_id,
-            tx_type='REFUND', status='SUCCESS', amount=wallet_units).values_list('pk', flat=True)[:2])
+        matches = list(Transaction.objects.filter(_posting_amount(wallet_units), order=order,
+            wallet__account_id=order.customer_account_id, tx_type='REFUND', status='SUCCESS').values_list('pk', flat=True)[:2])
         if len(matches) == 1:
             wallet_tx_id = matches[0]
     preview = ('订单已取消，退款已退回' + current_currency_name() + '余额。' if wallet_units else '订单已取消。')
@@ -110,8 +118,8 @@ def deliver(intent_id):
         wallet_units = points.coin_units if points else (refund.amount if refund else 0)
         points_units = points.points_hundredths if points else 0
         wallet_valid = (not wallet_units and intent.wallet_transaction_id is None) or bool(wallet_units and
-            Transaction.objects.filter(pk=intent.wallet_transaction_id, order=order, wallet__account_id=intent.account_id,
-                tx_type='REFUND', status='SUCCESS', amount=wallet_units, reversal_of__isnull=True,
+            Transaction.objects.filter(_posting_amount(wallet_units), pk=intent.wallet_transaction_id,
+                order=order, wallet__account_id=intent.account_id, tx_type='REFUND', status='SUCCESS', reversal_of__isnull=True,
                 balance_after=F('balance_before') + F('amount'), reversals__isnull=True).exists()
             and (points.coin_transaction_id == intent.wallet_transaction_id if points
                  else order.refund_records.count() == 1))

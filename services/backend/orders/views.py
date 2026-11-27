@@ -21,6 +21,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated, resolve_club_a
 from console.permissions import HasConsolePerm, get_account_permissions
 from users.models import EscortProfile, EscortSchedule
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, get_platform_wallet
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.receipts import fingerprint_for, fund_success, recover_fund_result
 from wallet.services import (
     WalletAddressingError,
@@ -929,7 +930,14 @@ class CreateOrderView(APIView):
             )
             if not wallet.is_active:
                 return Response({'code': 403, 'msg': '钱包不可用'})
-            if wallet.balance < amount:
+            from engagement.service_funding_route import use_order_funding_allocation
+            funding_allocated = use_order_funding_allocation(amount=amount,
+                    funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
+            units = wallet.coin_units_per_coin
+            if units != LEGACY_COIN_UNITS and (funding_allocated or points_quote):
+                return Response({'code': 409, 'msg': '该付款方式的钱包记账单位待核对'}, status=409)
+            wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+            if wallet.balance < wallet_amount:
                 return Response({'code': 400, 'msg': f'{current_currency_name()}不足，请联系企业微信客服充值'})
 
             from .timeout import current_timeout_config
@@ -1058,22 +1066,20 @@ class CreateOrderView(APIView):
                     subsidy = OrderPlatformSubsidy.objects.create(order=order, coupon_id_snapshot=locked_coupon.pk, basis=basis)
                     from .segment_financial_capture import register_subsidy
                     register_subsidy(order, subsidy)
-            from engagement.service_funding_route import use_order_funding_allocation
-            funding_allocated = use_order_funding_allocation(amount=amount,
-                    funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
                                               points_checkout=bool(points_quote))
             else:
                 from engagement.services import allocate_order_points
-                allocate_order_points(order, wallet, balance_before)
-            wallet.balance -= amount
+                allocate_order_points(order, wallet, balance_before, units=units)
+            wallet.balance -= wallet_amount
             wallet.save(update_fields=['balance'])
             payment = Transaction.objects.create(
                 wallet=wallet,
                 order=order,
-                amount=-amount,
+                amount=-wallet_amount,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.PAY,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
@@ -1101,7 +1107,8 @@ class CreateOrderView(APIView):
                 order_no=order.order_no,
                 order_id=order.pk,
                 tx_type=Transaction.TxType.PAY,
-                amount=-amount,
+                amount=-wallet_amount,
+                coin_units_per_coin=units,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
                 trace_id=trace_id,
@@ -1343,7 +1350,10 @@ class OrderQuoteView(APIView):
         gift = data['gift_balance_amount']
         compensation = data['compensation_balance_amount']
         from engagement.funding_wallet import funding_quote
-        funding = funding_quote(wallet, amount, gift, compensation)
+        from engagement.service_funding_route import use_order_funding_allocation
+        default_wallet_units = not preview_requested and not use_order_funding_allocation(
+            amount=amount, funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
+        funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units)
         from .timeout import current_timeout_config
         recommended = None
         from .purchase_benefits import is_experience

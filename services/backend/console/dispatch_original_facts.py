@@ -12,6 +12,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .payroll_models import SalaryActivity
 
 
@@ -78,7 +79,8 @@ def main_order_original_net(order, *, as_of):
         if len(payments) != 1:
             return None
         tx = payments[0]
-        if (tx.amount != -order.amount or tx.wallet.account_id != order.customer_account_id
+        if (tx.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+                or tx.wallet.account_id != order.customer_account_id
                 or tx.wallet.user_id != order.customer_id or tx.created_at > as_of or tx.reversal_of_id
                 or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount):
             return None

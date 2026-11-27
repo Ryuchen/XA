@@ -185,6 +185,112 @@ class WalletBalancePartsTest(TransactionTestCase):
         self.assertEqual(list(Transaction.objects.filter(wallet=self.wallet, tx_type='ADJUST').order_by('pk').values_list(
             'amount', 'balance_before', 'balance_after', 'coin_units_per_coin')), [(-1, 11000, 10999, 100), (7, 10999, 11006, 100)])
 
+    def test_hundredths_default_payment_and_refund_restore_each_original_lot(self):
+        from django.utils import timezone
+        from console.dispatch_original_facts import main_order_original_net
+        from engagement.models import ClubOperationConfig, DefaultPaymentPointsSnapshot, DefaultPaymentSource
+        from orders.models import Order, OrderRefund
+
+        self.recharge(amount=1, gift=0)
+        self.recharge(amount=10, gift=0)
+        old_lot, second_lot = list(PointFundingLot.objects.filter(account=self.boss).order_by('pk'))
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=110, total_recharge=110)
+        adjusted = self.operator.post(f'/api/admin/wallets/{self.wallet.pk}/adjust/', {
+            'amount': -9, 'coin_units_per_coin': 100, 'remark': '隔离核对旧批次零头', 'client_request_id': self.next_id('trim'),
+        }, format='json')
+        self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+
+        ClubOperationConfig.objects.update_or_create(pk=1, defaults={'points_enabled': True, 'base_points_rate': 100})
+        service = make_service(name='核对百分位默认付款', price=10)
+        purchase = {'service_id': service.pk, 'provider_id': self.provider_account.pk,
+                    'client_request_id': self.next_id('hundredths-order')}
+        PointFundingLot.objects.filter(pk=second_lot.pk).update(gift_remaining=None)
+        unknown = self.owner.post('/api/orders/quote/', purchase, format='json')
+        self.assertEqual(unknown.status_code, 400, unknown.data)
+        PointFundingLot.objects.filter(pk=second_lot.pk).update(gift_remaining=0)
+        quote = self.owner.post('/api/orders/quote/', purchase, format='json')
+        self.assertEqual(quote.data['code'], 0, quote.data)
+        quoted = quote.data['data']
+        self.assertEqual((quoted['amount'], quoted['wallet_balance'], quoted['wallet_coin_units_per_coin'],
+                          quoted['balance_sufficient']), (10, 101, 100, True))
+        paid = self.owner.post('/api/orders/create/', purchase, format='json')
+        self.assertEqual(paid.data['code'], 0, paid.data)
+        order_id = paid.data['data']['id']
+        replay = self.owner.post('/api/orders/create/', purchase, format='json')
+        self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED', replay.data)
+        self.assertEqual(replay.data['fundResult'], paid.data)
+        lookup = self.owner.post('/api/orders/create/resolve/', {
+            'client_request_id': purchase['client_request_id'], 'payload': purchase,
+        }, format='json')
+        self.assertEqual(lookup.data['data']['fundResult'], paid.data)
+        order = Order.objects.get(pk=order_id)
+        self.assertEqual((order.original_amount, order.amount), (10, 10))
+        self.assertParts(1, 1, 0, 0)
+        snapshot = DefaultPaymentPointsSnapshot.objects.get(order_id=order_id)
+        self.assertEqual(snapshot.coin_units_per_coin, 100)
+        sources = DefaultPaymentSource.objects.filter(snapshot=snapshot).order_by('allocation__lot_id')
+        self.assertEqual(list(sources.values_list('allocation__lot_id', 'amount', 'refunded_amount')),
+                         [(old_lot.pk, 1, 0), (second_lot.pk, 99, 0)])
+        self.assertEqual(list(order.point_allocations.order_by('lot_id').values_list('points_amount', flat=True)), [0, 10])
+        payment = Transaction.objects.get(wallet=self.wallet, order_id=order_id, tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.balance_before, payment.balance_after),
+                         (-100, 100, 101, 1))
+        preview_path = f'/api/admin/orders/{order_id}/refund-preview/'
+        preview = self.operator.get(preview_path)
+        self.assertEqual(preview.data['code'], 0, preview.data)
+        refund_path = f'/api/admin/orders/{order_id}/refund/'
+        request = {'reason': '隔离核对百分位原批次退款', 'plan_token': preview.data['data']['plan_token'],
+                   'client_request_id': self.next_id('refund-hundredths')}
+        for _ in range(2):
+            returned = self.operator.post(refund_path, request, format='json')
+            self.assertEqual(returned.data['code'], 0, returned.data)
+        self.assertParts(101, 101, 0, 0)
+        self.assertEqual(list(sources.values_list('allocation__lot_id', 'refunded_amount')),
+                         [(old_lot.pk, 1), (second_lot.pk, 99)])
+        self.assertEqual(list(PointFundingLot.objects.filter(pk__in=(old_lot.pk, second_lot.pk))
+            .order_by('pk').values_list('remaining', 'coin_units_per_coin')), [(1, 100), (100, 100)])
+        refund = Transaction.objects.get(wallet=self.wallet, order_id=order_id, tx_type='REFUND')
+        self.assertEqual(OrderRefund.objects.get(order_id=order_id).amount, 10)
+        self.assertEqual((refund.amount, refund.coin_units_per_coin, refund.balance_before, refund.balance_after),
+                         (100, 100, 1, 101))
+        order.refresh_from_db()
+        fact = main_order_original_net(order, as_of=timezone.now())
+        self.assertEqual((fact.original_units, fact.refunded_equivalent_units, fact.net_units), (10, 10, 0))
+        Transaction.objects.filter(pk=refund.pk).update(coin_units_per_coin=10)
+        invalid = self.operator.post(refund_path, request, format='json')
+        self.assertEqual(invalid.status_code, 409, invalid.data)
+        self.assertParts(101, 101, 0, 0)
+
+    def test_original_tenths_payment_refunds_into_promoted_lot(self):
+        from engagement.models import DefaultPaymentSource
+        from orders.models import OrderRefund
+
+        self.recharge(amount=100, gift=0)
+        order_id = self.pay(10)
+        source = DefaultPaymentSource.objects.get(snapshot__order_id=order_id)
+        original = Transaction.objects.get(order_id=order_id, tx_type='PAY')
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=900, total_recharge=1000)
+        adjusted = self.operator.post(f'/api/admin/wallets/{self.wallet.pk}/adjust/', {
+            'amount': -1, 'coin_units_per_coin': 100, 'remark': '隔离核对批次精度', 'client_request_id': self.next_id('promote'),
+        }, format='json')
+        self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+        preview = self.operator.get(f'/api/admin/orders/{order_id}/refund-preview/')
+        self.assertEqual(preview.data['code'], 0, preview.data)
+        payload = {'reason': '隔离核对旧付款退款', 'plan_token': preview.data['data']['plan_token'],
+                   'client_request_id': self.next_id('refund-old-source')}
+        for _ in range(2):
+            returned = self.operator.post(f'/api/admin/orders/{order_id}/refund/', payload, format='json')
+            self.assertEqual(returned.data['code'], 0, returned.data)
+        self.assertParts(999, 999, 0, 0)
+        source.refresh_from_db()
+        lot = source.allocation.lot
+        original.refresh_from_db()
+        receipt = OrderRefund.objects.get(order_id=order_id)
+        self.assertEqual((original.amount, original.coin_units_per_coin), (-10, 10))
+        self.assertEqual((source.snapshot.coin_units_per_coin, source.amount, source.refunded_amount), (10, 10, 10))
+        self.assertEqual((receipt.amount, receipt.customer_transaction.amount, receipt.customer_transaction.coin_units_per_coin), (10, 100, 100))
+        self.assertEqual((lot.remaining, lot.coin_units_per_coin), (999, 100))
+
     @skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
     def test_concurrent_hundredths_adjustment_recovers_one_posting(self):
         from concurrent.futures import ThreadPoolExecutor

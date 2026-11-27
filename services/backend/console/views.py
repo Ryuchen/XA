@@ -3131,7 +3131,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 client_request_id=request.data.get('client_request_id'),
             )
         except RefundError as exc:
-            if exc.code in ('GRAB_ROUND_REVIEW', 'GRAB_CANCEL_REVIEW_PENDING'):
+            if exc.code in ('GRAB_ROUND_REVIEW', 'GRAB_CANCEL_REVIEW_PENDING', 'REFUND_RECEIPT_REVIEW'):
                 return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
             return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
                              'errorCode':exc.code,'msg':str(exc),'data':exc.data})

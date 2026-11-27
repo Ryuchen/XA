@@ -2,6 +2,7 @@
 from django.conf import settings
 from django.utils import timezone
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 
 def enabled():
@@ -72,7 +73,8 @@ def deliver(intent_id):
             and log.to_status == 'GRABBED' and log.reason == '老板指定陪玩'
             and log.operator_account_id == order.customer_account_id and payment
             and payment.wallet.account_id == order.customer_account_id and payment.tx_type == 'PAY'
-            and payment.status == 'SUCCESS' and payment.amount == -order.amount
+            and payment.status == 'SUCCESS'
+            and payment.amount == -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
             and payment.balance_after == payment.balance_before + payment.amount
             and not payment.reversal_of_id and not payment.reversals.exists())
         if intent.account_type == 'BOSS':

@@ -103,6 +103,7 @@ def log_money_event(
     amount: Optional[int] = None,
     balance_before: Optional[int] = None,
     balance_after: Optional[int] = None,
+    coin_units_per_coin: Optional[int] = None,
     trace_id: str = '',
     idempotent_hit: Optional[bool] = None,
     operator_id: Optional[int] = None,
@@ -111,8 +112,7 @@ def log_money_event(
 ) -> None:
     """记录一条结构化资金事件。
 
-    所有金额参数一律为**内部账务单位整数**（10 = 1 浪花），与后端全链路口径一致；
-    这里绝不做 ÷10 换算，避免日志与流水对不上账。
+    金额按流水原账务单位记录。百分位调用传入 ``coin_units_per_coin``，历史调用默认十分位。
 
     Args:
         event: 事件名，如 ``withdraw.submit`` / ``order.settle``。
@@ -125,6 +125,7 @@ def log_money_event(
         amount: 本次变动金额（正数入账 / 负数出账）。
         balance_before: 变动前余额。
         balance_after: 变动后余额。
+        coin_units_per_coin: 该笔流水每店币使用的内部单位数。
         trace_id: 同一笔业务的追踪 ID。
         idempotent_hit: 是否命中幂等（True 表示重复请求被拦下）。
         operator_id: 人工操作人（后台调账等）。
@@ -144,6 +145,7 @@ def log_money_event(
         'amount': amount,
         'balance_before': balance_before,
         'balance_after': balance_after,
+        'coin_units_per_coin': coin_units_per_coin,
         'trace_id': trace_id or None,
         'idempotent_hit': idempotent_hit,
         'operator_id': operator_id,

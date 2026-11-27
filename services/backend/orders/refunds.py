@@ -14,6 +14,7 @@ from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
 from wallet.models import IncomeHold, Transaction, Wallet
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.notifier import owner_account_id
 from .models import Order, OrderRefund, RefundRecoveryLine
 from .settlement import SettlementError
@@ -90,11 +91,25 @@ def replay_refund(order,request_id,amount,reason,allocation=None):
         return None
     if not isinstance(request_id,str) or not 1 <= len(request_id) <= 64:
         raise RefundError('退款操作凭证须为1至64字字符串',code='REFUND_INVALID_REQUEST')
-    existing = OrderRefund.objects.filter(order=order,client_request_id=request_id).first()
+    existing = OrderRefund.objects.filter(order=order,client_request_id=request_id).select_related(
+        'customer_transaction__wallet').first()
     if existing:
         intended = parse_refund_amount(amount,order.amount) if amount is not None else existing.amount
         if existing.request_fingerprint != request_fingerprint(intended,reason,allocation):
             raise RefundError('同一操作凭证不能用于不同退款意图',code='REFUND_REQUEST_CONFLICT')
+        effects = existing.benefit_effects
+        marker = (effects.get('wallet_coin_units_per_coin', LEGACY_COIN_UNITS)
+                  if isinstance(effects, dict) else LEGACY_COIN_UNITS)
+        posting = existing.customer_transaction
+        units = posting.coin_units_per_coin if posting else LEGACY_COIN_UNITS
+        if (marker != LEGACY_COIN_UNITS or units != LEGACY_COIN_UNITS) and (
+                not posting or units != marker or posting.order_id != order.pk
+                or posting.wallet.account_id != order.customer_account_id
+                or posting.tx_type != Transaction.TxType.REFUND or posting.status != Transaction.Status.SUCCESS
+                or posting.amount != convert_coin_units(existing.amount, LEGACY_COIN_UNITS, units)
+                or posting.balance_after != posting.balance_before + posting.amount
+                or posting.reversal_of_id or posting.reversals.exists()):
+            raise RefundError('原退款回执与钱包流水不一致，请先核对', code='REFUND_RECEIPT_REVIEW')
     return existing
 
 def is_partially_settled_transfer(order):

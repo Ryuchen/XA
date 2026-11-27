@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import RechargeRecord, Wallet
 from .funding_plan import (AvailablePart, FundingPlanError, RefundablePart,
                            plan_payment, plan_refund)
@@ -30,33 +31,32 @@ def parse_funding_selection(data):
     return tuple(values)
 
 
-def funding_quote(wallet, amount, gift, compensation):
+def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False):
     if gift + compensation > amount:
         raise ValidationError('赠送和赔付不能超过应付金额')
     enabled = bool(getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False) and amount > 0)
-    if enabled:
-        if amount % 10:
-            raise ValidationError('订单金额不是整数店币，请联系门店核对价格')
-        if wallet:
-            tracked = sum(PointFundingLot.objects.filter(account_id=wallet.account_id,
-                          remaining__gt=0).values_list('remaining', flat=True))
-            if not wallet.account_id or tracked != wallet.balance:
-                raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
-        balances = wallet_funding_parts(wallet) if wallet else {
-            'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
-        sufficient = bool(wallet and wallet.is_active and balances['gift_balance'] >= gift
-                          and balances['compensation_balance'] >= compensation
-                          and balances['prepaid_balance'] >= amount - gift - compensation)
-    else:
-        if wallet:
-            tracked = sum(PointFundingLot.objects.filter(account_id=wallet.account_id,
-                          remaining__gt=0).values_list('remaining', flat=True))
-            if not wallet.account_id or tracked != wallet.balance:
-                raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
-        balances = wallet_funding_parts(wallet) if wallet else {
-            'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
-        sufficient = bool(wallet and wallet.is_active and balances['prepaid_balance'] >= amount)
-    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances}
+    units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+    if units != LEGACY_COIN_UNITS and (not default_wallet_units or enabled):
+        raise ValidationError('该付款方式的钱包记账单位待核对')
+    if enabled and amount % LEGACY_COIN_UNITS:
+        raise ValidationError('订单金额不是整数店币，请联系门店核对价格')
+    if wallet:
+        rows = list(PointFundingLot.objects.filter(account_id=wallet.account_id, remaining__gt=0)
+                    .values('remaining', 'coin_units_per_coin', 'kind', 'gift_remaining'))
+        if (not wallet.account_id or any(row['coin_units_per_coin'] > units for row in rows)
+                or sum(convert_coin_units(row['remaining'], row['coin_units_per_coin'], units) for row in rows) != wallet.balance):
+            raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
+        if units != LEGACY_COIN_UNITS and any(row['kind'] == PointFundingLot.Kind.RECHARGE
+                                             and row['gift_remaining'] is None for row in rows):
+            raise ValidationError('充值资金来源缺少赠送快照，请先核对')
+    balances = wallet_funding_parts(wallet) if wallet else {
+        'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
+    gift, compensation = (gift, compensation) if enabled else (0, 0)
+    principal = convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
+    sufficient = bool(wallet and wallet.is_active and balances['gift_balance'] >= gift
+                      and balances['compensation_balance'] >= compensation and balances['prepaid_balance'] >= principal)
+    return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances,
+            **({'wallet_coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}
 
 
 def _in_transaction():

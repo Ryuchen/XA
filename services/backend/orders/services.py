@@ -1343,6 +1343,20 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         raise RefundError('推荐佣金退款到账凭据待核对', code='REFUND_REFERRAL_STORE_FUNDING_REQUIRED') from exc
     trace_id = trace_id or new_trace_id()
     customer_wallet = get_wallet(user_id=order.customer_id,account_id=order.customer_account_id,for_update=True) if amount else None
+    from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+    units = customer_wallet.coin_units_per_coin if customer_wallet else LEGACY_COIN_UNITS
+    if units != LEGACY_COIN_UNITS and (settled or order.is_gift_snapshot or order.funding_terms is not None):
+        raise SettlementError('该退款方式的钱包记账单位待核对')
+    if units != LEGACY_COIN_UNITS:
+        from rest_framework.exceptions import ValidationError
+        from engagement.default_funding_refunds import verify_default_principal_posting
+        try:
+            verify_default_principal_posting(order, customer_wallet)
+        except ValidationError as exc:
+            raise RefundError('订单原付款流水或资金来源待核对', code='REFUND_LEDGER_INCOMPLETE') from exc
+    wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+    if units != LEGACY_COIN_UNITS and customer_wallet.balance + wallet_amount > coin_amount_limit(units):
+        raise SettlementError('退款后钱包余额超过系统范围，请先核对')
     # Refunds may downgrade VIP even when the optional transition switch is
     # off. Keep the existing wallet -> configuration -> coupon lock order so
     # current earned coupon terms can be preserved before the grade changes.
@@ -1362,16 +1376,18 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         customer_wallet.refresh_from_db()
     if customer_wallet:
         before = customer_wallet.balance
-        customer_wallet.balance += amount
+        customer_wallet.balance += wallet_amount
         customer_wallet.save(update_fields=['balance'])
-        customer_transaction = Transaction.objects.create(wallet=customer_wallet,order=order,amount=amount,tx_type=Transaction.TxType.REFUND,
+        customer_transaction = Transaction.objects.create(wallet=customer_wallet,order=order,amount=wallet_amount,
+            coin_units_per_coin=units,tx_type=Transaction.TxType.REFUND,
             balance_before=before,balance_after=customer_wallet.balance,remark=f'{reason}：{order.order_no}',
             operator=operator,operator_account=operator_account)
         refund.customer_transaction = customer_transaction
         refund.save(update_fields=['customer_transaction'])
         log_fields = dict(account_id=order.customer_account_id, user_id=order.customer_id,
-            order_no=order.order_no, order_id=order.pk, tx_type=Transaction.TxType.REFUND, amount=amount,
-            balance_before=before, balance_after=customer_wallet.balance, trace_id=trace_id, reason=reason)
+            order_no=order.order_no, order_id=order.pk, tx_type=Transaction.TxType.REFUND, amount=wallet_amount,
+            coin_units_per_coin=units, balance_before=before, balance_after=customer_wallet.balance,
+            trace_id=trace_id, reason=reason)
         transaction.on_commit(lambda: log_money_event('order.refund', **log_fields), robust=True)
     order.payment_status = Order.PaymentStatus.REFUNDED if full else Order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = timezone.now()
@@ -1381,7 +1397,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         refund_locked_order_funding(order, customer_wallet, amount)
     if order.funding_terms is None and amount and not order.is_gift_snapshot:
         from engagement.default_funding_refunds import refund_default_sources
-        refund_default_sources(order, amount)
+        refund_default_sources(order, amount, wallet_units=units)
     reverse_order_points(order,refund=refund if amount else None)
     if order.funding_terms is None and (not amount or order.is_gift_snapshot):
         release_order_allocations(order,refund=refund if amount else None)
@@ -1407,6 +1423,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         coupon_results = [{'name': row.coupon.name, 'outcome': 'NOT_RETURNED'} for row in used_coupons]
     from engagement.refunds import reverse_refund_benefits
     refund.benefit_effects = reverse_refund_benefits(order,refund,operator_account, vip_operation=vip_operation)
+    if units != LEGACY_COIN_UNITS:
+        refund.benefit_effects['wallet_coin_units_per_coin'] = units
     if coupon_results:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])

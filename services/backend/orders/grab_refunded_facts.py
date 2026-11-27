@@ -12,6 +12,7 @@ from django.db import DatabaseError
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .direct_payment_models import DirectPaymentIntent
 from .models import OrderRefund
 from .points_service_payment import needs_integrated_processing
@@ -101,7 +102,8 @@ def verified_coin_refund(order, *, as_of):
         wallet = payment.wallet
         if ((order.customer_account_id and wallet.account_id != order.customer_account_id)
                 or (order.customer_id and wallet.user_id != order.customer_id)
-                or payment.amount != -order.amount or payment.reversal_of_id
+                or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
+                or payment.reversal_of_id
                 or payment.balance_after != payment.balance_before + payment.amount
                 or payment.created_at > as_of or payment.reversals.filter(status='SUCCESS').exists()):
             return None
@@ -124,7 +126,8 @@ def verified_coin_refund(order, *, as_of):
                     or row.balance_after != row.balance_before + row.amount
                     or row.reversals.filter(status='SUCCESS').exists()):
                 return None
-            actual[(row.amount, row.operator_id, row.operator_account_id)].append(row.created_at)
+            original_units = convert_coin_units(row.amount, row.coin_units_per_coin, LEGACY_COIN_UNITS)
+            actual[(original_units, row.operator_id, row.operator_account_id)].append(row.created_at)
         if set(expected) != set(actual):
             return None
         for key, created in expected.items():
@@ -132,7 +135,7 @@ def verified_coin_refund(order, *, as_of):
             if len(created) != len(posted) or any(left > right for left, right in zip(sorted(created), sorted(posted))):
                 return None
         return VerifiedCoinRefund(total, total == order.amount, tuple(row.pk for row in refunds))
-    except DatabaseError:
+    except (DatabaseError, ValueError):
         # A missing evidence table is not proof of an ordinary refund.
         return None
 

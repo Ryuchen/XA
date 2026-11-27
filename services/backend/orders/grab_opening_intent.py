@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import DatabaseError
 from stores.db import connection, transaction
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import Order, OrderGrabPoolOpeningIntent, OrderGrabPoolSnapshot, OrderGrabRoundOpeningEvidence, Reservation
 from .grab_receipt_probe import _db_clock
@@ -145,9 +146,10 @@ def _order_and_payment(order_id, payment_id):
             or order.is_gift_snapshot or order.source_order_id or order.required_provider_count not in (1, 2)
             or Reservation.objects.filter(order_id=order_id).exists()
             or order.amount < 0 or payment.tx_type != Transaction.TxType.PAY
-            or payment.status != Transaction.Status.SUCCESS or payment.amount != -order.amount
+            or payment.status != Transaction.Status.SUCCESS
+            or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
             or payment.wallet.account_id != order.customer_account_id or not order.customer_account_id
-            or payment.balance_before - payment.balance_after != order.amount):
+            or payment.balance_after != payment.balance_before + payment.amount):
         raise ValueError('订单或付款凭据不符合待开池条件')
     if order.amount == 0:
         _verify_zero_payment(order, payment)

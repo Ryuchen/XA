@@ -220,13 +220,13 @@ class PointFundingLot(models.Model):
 class OrderPointAllocation(models.Model):
     order = models.ForeignKey('orders.Order', on_delete=models.PROTECT, related_name='point_allocations')
     lot = models.ForeignKey(PointFundingLot, on_delete=models.PROTECT)
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()
     points_amount = models.PositiveBigIntegerField()
     released = models.BooleanField(default=False)
-    refunded_amount = models.PositiveIntegerField(default=0)
+    refunded_amount = models.PositiveBigIntegerField(default=0)
     # Populated only when a mixed lot already had a reliable explicit split.
     # NULL means older records whose original source cannot be reconstructed.
-    source_gift_amount = models.PositiveIntegerField(null=True, blank=True)
+    source_gift_amount = models.PositiveBigIntegerField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -240,21 +240,26 @@ class OrderPointAllocation(models.Model):
 class DefaultPaymentPointsSnapshot(models.Model):
     """First-release source and points terms for the default wallet checkout."""
     order = models.OneToOneField('orders.Order', on_delete=models.PROTECT, related_name='default_points_snapshot')
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     points_rate = models.PositiveSmallIntegerField()
     birthday_multiplier = models.PositiveSmallIntegerField()
     points_enabled = models.BooleanField()
     vip_enabled = models.BooleanField(default=False)
     vip_tier_id_snapshot = models.PositiveBigIntegerField(null=True, blank=True)
     vip_level_snapshot = models.PositiveIntegerField(null=True, blank=True)
-    awarded_refunded_principal = models.PositiveIntegerField(null=True, blank=True)
+    awarded_refunded_principal = models.PositiveBigIntegerField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=[10, 100]),
+                                              name='default_payment_coin_unit_valid')]
 
 
 class DefaultPaymentSource(models.Model):
     snapshot = models.ForeignKey(DefaultPaymentPointsSnapshot, on_delete=models.PROTECT, related_name='sources')
     allocation = models.ForeignKey(OrderPointAllocation, on_delete=models.PROTECT, related_name='default_sources')
     kind = models.CharField(max_length=16, choices=[('PREPAID', '本金'), ('GIFT', '赠送'), ('COMPENSATION', '赔付')])
-    amount = models.PositiveIntegerField()
-    refunded_amount = models.PositiveIntegerField(default=0)
+    amount = models.PositiveBigIntegerField()
+    refunded_amount = models.PositiveBigIntegerField(default=0)
 
     class Meta:
         constraints = [
