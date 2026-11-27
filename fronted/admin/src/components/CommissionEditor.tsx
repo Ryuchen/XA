@@ -18,7 +18,7 @@ import {
   type Row,
 } from "@/components/business"
 import { request } from "@/api/request"
-import { amountToXaCoin, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, xaCoinToAmount } from "@/lib/format"
 
 export default function DefaultCommission({
   onClose,
@@ -39,13 +39,13 @@ export default function DefaultCommission({
       setForm({
         commission_type: result.data.commission_type,
         rate: result.data.rate,
-        fixed: Number(amountToXaCoin(result.data.commission_fixed)),
+        fixed: amountToCoinNumber(result.data.commission_fixed),
       })
       setBlocked(false)
     }
   }, [result.data])
   const auth = useAdminAuth(), locked = !result.data || result.loading || !!result.error || blocked || !auth.hasPerm("report:audit")
-  const dirty = !!result.data && (form.commission_type !== result.data.commission_type || Number(form.rate) !== Number(result.data.rate) || (form.commission_type === "FIXED" && Number(form.fixed) !== Number(amountToXaCoin(result.data.commission_fixed))))
+  const dirty = !!result.data && (form.commission_type !== result.data.commission_type || Number(form.rate) !== Number(result.data.rate) || (form.commission_type === "FIXED" && Number(form.fixed) !== amountToCoinNumber(result.data.commission_fixed)))
   return (
     <MutationDialog
       contentClassName="fin-commission-dialog sm:max-w-5xl"
@@ -67,7 +67,7 @@ export default function DefaultCommission({
           form.commission_type === "FIXED" &&
           (!Number.isSafeInteger(fixed) ||
             fixed < 0 ||
-            Math.abs(Number(amountToXaCoin(fixed)) - Number(form.fixed)) > 1e-7)
+            Math.abs(amountToCoinNumber(fixed) - Number(form.fixed)) > 1e-7)
         )
           throw new Error(coinText("固定抽成须为非负浪花，最多一位小数。"))
         try {

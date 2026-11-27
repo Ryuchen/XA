@@ -385,16 +385,16 @@ export function MinePage() {
                   <div>
                     <p className="text-xs text-muted-foreground">目标</p>
                     <strong>
-                      {(presentation.deposit!.required / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} {coinText(" 浪花")}</strong>
+                      {money(presentation.deposit!.required)} {coinText(" 浪花")}</strong>
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground">已缴</p>
-                    <strong>{(presentation.deposit!.paid / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} {coinText(" 浪花")}</strong>
+                    <strong>{money(presentation.deposit!.paid)} {coinText(" 浪花")}</strong>
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground">待缴</p>
                     <strong>
-                      {(presentation.deposit!.remaining / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} {coinText(" 浪花")}</strong>
+                      {money(presentation.deposit!.remaining)} {coinText(" 浪花")}</strong>
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -490,7 +490,9 @@ export function MinePage() {
         onClose={() => setDepositOpen(false)}
         onConfirm={() => void payDeposit()}
       >
-        <p>本次缴纳 {((deposit?.deposit_remaining ?? 0) / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} {coinText(" 浪花")}</p>
+        <p>本次缴纳 {deposit && deposit.deposit_remaining > 0 && money(deposit.deposit_remaining) === "0"
+          ? coinText("少于 1 浪花")
+          : `${money(deposit?.deposit_remaining ?? 0)} ${coinText("浪花")}`}</p>
         <Notice error>{issue}</Notice>
         {issue && (
           <Button

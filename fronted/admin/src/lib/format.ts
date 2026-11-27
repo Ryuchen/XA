@@ -1,5 +1,6 @@
-import { formatMoney, formatDateTime, toRawAmount } from "@xa/shared"
+import { formatMoney, formatDateTime, toCoin, toRawAmount } from "@xa/shared"
 export const amountToXaCoin = formatMoney
+export const amountToCoinNumber = toCoin
 export const xaCoinToAmount = toRawAmount
 export { formatDateTime }
 export const numberText = (value: unknown) =>

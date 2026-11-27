@@ -503,8 +503,7 @@ def schedule_refund_notices(order, amount, *, partial):
     """Tell offline parties about a committed balance refund once per operation."""
     from .services import push_message_safe
 
-    whole, fraction = divmod(amount, 10)
-    amount_text = f'{whole}.{fraction}' if fraction else str(whole)
+    amount_text = amount // 10
     title = '订单部分退款' if partial else '订单已退款'
     terminated = partial and order.status == Order.Status.CANCELLED
     customer_prefix = '已终止，' if terminated else ''

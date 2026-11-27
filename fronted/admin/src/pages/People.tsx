@@ -61,9 +61,9 @@ import QualificationFilters from "@/components/QualificationFilters"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 
-const depositCoins = (value: number) => (Number(value) / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })
+const depositCoins = amountToXaCoin
 
 const qualificationText = (value: unknown) =>
   ({
@@ -1416,7 +1416,7 @@ function EscortEditor({
     service_items: [],
     qualifications: [],
     ...row,
-    price_per_hour_input: row ? Number(amountToXaCoin(row.price_per_hour)) : 0,
+    price_per_hour_input: row ? amountToCoinNumber(row.price_per_hour) : 0,
   })
   const [files, setFiles] = useState<Record<string, File>>({})
   function set(key: string, value: any) {

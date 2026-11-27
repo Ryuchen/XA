@@ -54,6 +54,7 @@ import { errorMessage, request, requestId } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
 import { downloadOrderExport } from "@/lib/order-export"
 import {
+  amountToCoinNumber,
   amountToXaCoin,
   formatDateTime,
   providerNames,
@@ -1513,7 +1514,7 @@ function TransferDialog({
                 row.split_value > 100
               : !Number.isFinite(Number(row.split_value)) ||
                 row.split_value < 0 ||
-                Number(amountToXaCoin(xaCoinToAmount(row.split_value))) !==
+                amountToCoinNumber(xaCoinToAmount(row.split_value)) !==
                   Number(row.split_value)
           )
         )
@@ -1527,7 +1528,7 @@ function TransferDialog({
             (row) =>
               !Number.isFinite(Number(row.penalty)) ||
               row.penalty < 0 ||
-              Number(amountToXaCoin(xaCoinToAmount(row.penalty))) !==
+              amountToCoinNumber(xaCoinToAmount(row.penalty)) !==
                 Number(row.penalty)
           )
         )
@@ -1542,7 +1543,7 @@ function TransferDialog({
         if (needsOriginalAgreement && selected.some((row) => {
           const retained = Number(row.original_retained), transferred = Number(row.original_transferred)
           return !Number.isFinite(retained) || !Number.isFinite(transferred) || retained < 0 || transferred < 0 ||
-            Number(amountToXaCoin(xaCoinToAmount(retained))) !== retained || Number(amountToXaCoin(xaCoinToAmount(transferred))) !== transferred ||
+            amountToCoinNumber(xaCoinToAmount(retained)) !== retained || amountToCoinNumber(xaCoinToAmount(transferred)) !== transferred ||
             xaCoinToAmount(retained) + xaCoinToAmount(transferred) !== row.original_segment.original_share
         })) throw new Error("双方原价份额须为非负数，最多一位小数，且合计等于原份额。")
         if (

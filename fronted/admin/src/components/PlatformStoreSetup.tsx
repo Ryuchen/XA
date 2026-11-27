@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { MutationDialog, Status } from "@/components/business"
+import { amountToXaCoin, xaCoinToAmount } from "@/lib/format"
 import { platformRequest } from "@/lib/platform-session"
 import { canCheckSetupItem, nextSetupStep, setupStatusLabels, setupStatusSummary, type SetupItem } from "@/lib/setup-checklist"
 import PlatformPointsSetup, { type PointsTerms, type PointsUsage } from "@/components/PlatformPointsSetup"
@@ -126,11 +127,11 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
       try { await platformRequest(`store-management/${store.id}/setup/clocks`, { method: "PUT", data: { aftersale_hours: Number(aftersale), income_freeze_hours: Number(freeze), expected_version: clocks.version } }); setRevision(value => value + 1) }
       catch (cause) { setBlocked(true); throw cause }
     }} />}
-    {confirmingDeposit && deposit && <MutationDialog title={confirmingDeposit === "targets" ? "确认押金目标" : "确认单抵比例"} description={confirmingDeposit === "targets" ? `现金押金 ${deposit.targets.cash_target / 10} → ${cash} ${data?.store.currency_name}；单抵押金 ${deposit.targets.earnings_target / 10} → ${earnings} ${data?.store.currency_name}。已缴押金保留，接单资格按新目标核对。` : `单抵比例${deposit.percent_state === "VALID" ? ` ${deposit.targets.deposit_percent}%` : `配置${deposit.percent_state === "MISSING" ? "尚未保存" : "无效"}，当前业务使用默认 ${deposit.targets.deposit_percent}%`} → ${percent}%。已付款订单按原比例快照执行。`} disabled={blocked || loading} onClose={() => setConfirmingDeposit(null)} onSubmit={async () => {
+    {confirmingDeposit && deposit && <MutationDialog title={confirmingDeposit === "targets" ? "确认押金目标" : "确认单抵比例"} description={confirmingDeposit === "targets" ? `现金押金 ${amountToXaCoin(deposit.targets.cash_target)} → ${amountToXaCoin(xaCoinToAmount(cash))} ${data?.store.currency_name}，单抵押金 ${amountToXaCoin(deposit.targets.earnings_target)} → ${amountToXaCoin(xaCoinToAmount(earnings))} ${data?.store.currency_name}。以表单填写的金额保存，接单资格按新目标核对。` : `单抵比例${deposit.percent_state === "VALID" ? ` ${deposit.targets.deposit_percent}%` : `配置${deposit.percent_state === "MISSING" ? "尚未保存" : "无效"}，当前业务使用默认 ${deposit.targets.deposit_percent}%`} → ${percent}%。已付款订单按原比例快照执行。`} disabled={blocked || loading} onClose={() => setConfirmingDeposit(null)} onSubmit={async () => {
       try { await platformRequest(`store-management/${store.id}/setup/deposit/${confirmingDeposit}`, { method: "PUT", data: confirmingDeposit === "targets" ? { cash_target: Math.round(Number(cash) * 10), earnings_target: Math.round(Number(earnings) * 10), expected_version: deposit.targets.version } : { deposit_percent: Number(percent), fingerprint: deposit.percent_fingerprint } }); setRevision(value => value + 1) }
       catch (cause) { setBlocked(true); throw cause }
     }} />}
-    {confirmingWithdraw && withdrawal && <MutationDialog title="确认提现规则" description={`单笔最低 ${withdrawMin} ${data?.store.currency_name}，可用余额须严格大于 ${withdrawThreshold} ${data?.store.currency_name}，费率 ${withdrawRate}%。`} disabled={blocked || loading} onClose={() => setConfirmingWithdraw(false)} onSubmit={async () => {
+    {confirmingWithdraw && withdrawal && <MutationDialog title="确认提现规则" description={`单笔最低 ${amountToXaCoin(xaCoinToAmount(withdrawMin))} ${data?.store.currency_name}，可用余额须严格大于 ${amountToXaCoin(xaCoinToAmount(withdrawThreshold))} ${data?.store.currency_name}，费率 ${withdrawRate}%。以表单填写的金额保存。`} disabled={blocked || loading} onClose={() => setConfirmingWithdraw(false)} onSubmit={async () => {
       try { await platformRequest(`store-management/${store.id}/setup/withdraw`, { method: "PUT", data: { min_amount: Math.round(Number(withdrawMin) * 10), balance_threshold: Math.round(Number(withdrawThreshold) * 10), tax_rate: Number(withdrawRate), fingerprint: withdrawal.fingerprint } }); setRevision(value => value + 1) }
       catch (cause) { setBlocked(true); throw cause }
     }} />}

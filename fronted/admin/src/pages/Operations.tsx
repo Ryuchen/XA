@@ -70,7 +70,7 @@ import {
 } from "@/pages/Catalog"
 import { errorMessage, request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToXaCoin, formatDateTime } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime } from "@/lib/format"
 import { enumLabel } from "@/lib/labels"
 import OperationConfigFields from "@/components/OperationConfigFields"
 import PointsRedemptionConfig from "@/components/PointsRedemptionConfig"
@@ -1427,9 +1427,7 @@ function TierEditor({
 }) {
   const [form, setForm] = useState<Row>({
     ...row,
-    threshold: Number(
-      amountToXaCoin(row.consumption_threshold ?? row.recharge_threshold ?? 0)
-    ),
+    threshold: amountToCoinNumber(row.consumption_threshold ?? row.recharge_threshold ?? 0),
     upgrade_rewards: [...(row.upgrade_rewards || [])],
   })
   const [initialDraft] = useState(() => JSON.stringify(form))
@@ -3268,9 +3266,7 @@ function OperationConfig() {
     if (result.data) {
       setForm({
         ...result.data,
-        vip_min_single_recharge: Number(
-          amountToXaCoin(result.data.vip_min_single_recharge)
-        ),
+        vip_min_single_recharge: amountToCoinNumber(result.data.vip_min_single_recharge),
       })
       setSaveBlocked(false)
     }
@@ -3472,9 +3468,7 @@ function OperationConfig() {
                   result.data &&
                   setForm({
                     ...result.data,
-                    vip_min_single_recharge: Number(
-                      amountToXaCoin(result.data.vip_min_single_recharge)
-                    ),
+                    vip_min_single_recharge: amountToCoinNumber(result.data.vip_min_single_recharge),
                   })
                 }
                 sections={[

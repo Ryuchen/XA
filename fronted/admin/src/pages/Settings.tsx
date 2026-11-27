@@ -47,7 +47,7 @@ import {
 import { request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, DataValue, PageDataContext, ReadErrorNotice } from "@/components/page-data-state"
-import { amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 
 export function MembersPage() {
   const auth = useAdminAuth()
@@ -707,7 +707,7 @@ export function AuditPage() {
 }
 
 export function DepositRulesPage() {
-  const showTarget = (amount: number) => (amount / 10).toLocaleString("zh-CN", { maximumFractionDigits: 1 })
+  const showTarget = amountToXaCoin
   const auth = useAdminAuth()
   const result = useLoad(
     async () => (await request({ url: "/config/deposit-rules" })).data
@@ -818,7 +818,7 @@ export function DepositRulesPage() {
           <GiftSettlementClocks />
           {targetsConfirming && result.data && (
             <MutationDialog title="确认押金目标" readOnly={locked}
-              description={coinText(`现金押金 ${showTarget(result.data.cash_target)} → ${cashTarget} 浪花；单抵押金 ${showTarget(result.data.earnings_target)} → ${earningsTarget} 浪花。`)}
+              description={coinText(`现金押金 ${showTarget(result.data.cash_target)} → ${amountToXaCoin(xaCoinToAmount(cashTarget))} 浪花，单抵押金 ${showTarget(result.data.earnings_target)} → ${amountToXaCoin(xaCoinToAmount(earningsTarget))} 浪花。以表单填写的金额保存。`)}
               onClose={() => setTargetsConfirming(false)} onSubmit={async () => {
                 const cash = xaCoinToAmount(cashTarget), earnings = xaCoinToAmount(earningsTarget)
                 if (!/^\d+(?:\.\d)?$/.test(cashTarget) || !/^\d+(?:\.\d)?$/.test(earningsTarget) ||
@@ -920,7 +920,7 @@ export function PassesPage() {
         ...config.data,
         products: config.data.products.map((item: Row) => ({
           ...item,
-          price_input: Number(amountToXaCoin(item.daily_price)),
+          price_input: amountToCoinNumber(item.daily_price),
         })),
       })
     }

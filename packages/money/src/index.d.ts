@@ -29,6 +29,6 @@ export declare function toRawAmount(coins: number | string | null | undefined): 
 
 /**
  * 内部账务单位 → 浪花展示字符串。
- * 保留最多一位店币小数并使用千分位（如 13206 → "1,320.6"）。
+ * 向下取整到整数店币并使用千分位（如 13206 → "1,320"）。
  */
 export declare function formatXaCoin(amount: number | null | undefined): string;

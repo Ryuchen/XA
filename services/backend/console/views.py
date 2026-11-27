@@ -3727,7 +3727,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'msg': '已恢复原充值结果，本次未重复入账', 'data': {
                 'wallet': self.get_serializer(record.recharge_tx.wallet).data,
                 'record': AdminRechargeRecordSerializer(record).data,
-                'credited_coins': record.total_amount / 10, 'exchange_rate': 10,
+                'credited_coins': record.total_amount // 10, 'exchange_rate': 10,
                 'gift_approval_pending': bool(approval and approval.status == RechargeGiftApproval.Status.PENDING),
                 'replayed': True}})
 
@@ -3934,8 +3934,8 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 recharge_currency = current_currency_name()
                 transaction.on_commit(lambda: _push_message_safe(
                     recipient_id=legacy_user_id, recipient_account_id=wallet.account_id, title='充值已到账',
-                    preview=(f'客服确认收款，本金到账 {amount / 10:g} {recharge_currency}，赠送待审批' if pending_gift
-                             else f'客服确认收款，到账 {(amount + gift_amount) / 10:g} {recharge_currency}'),
+                    preview=(f'客服确认收款，本金到账 {amount // 10} {recharge_currency}，赠送待审批' if pending_gift
+                             else f'客服确认收款，到账 {(amount + gift_amount) // 10} {recharge_currency}'),
                     recipient_business_cycle=recharge_cycle, require_cycle=bool(wallet.account_id),
                 ))
 
@@ -3945,7 +3945,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             'data': {
                 'wallet': self.get_serializer(wallet).data,
                 'record': AdminRechargeRecordSerializer(record).data,
-                'credited_coins': (amount + gift_amount) / 10,
+                'credited_coins': (amount + gift_amount) // 10,
                 'exchange_rate': 10,
                 'gift_approval_pending': pending_gift,
             },
@@ -4256,7 +4256,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             recipient_id=report.provider_id,
             recipient_account_id=report.provider_account_id,
             title='报单审核通过',
-            preview=f'{report.game_name} 报单已通过，入账 {payout / 10:g} {current_currency_name()}',
+            preview=f'{report.game_name} 报单已通过，入账 {payout // 10} {current_currency_name()}',
             detail=(
                 f'报单金额 {report.amount / 10:g} {current_currency_name()}，'
                 f'平台抽成 {rate}%（{source_label}），实际入账 {payout / 10:g} {current_currency_name()}。'

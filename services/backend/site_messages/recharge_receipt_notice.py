@@ -57,9 +57,7 @@ def deliver(notice_id):
             notice.status, notice.note = 'SKIPPED', '原账号业务周期已变化'
         else:
             from stores.context import current_currency_name
-            total = recharge.amount + notice.gift_units
-            whole, fraction = divmod(total, 10)
-            amount = f'{whole}.{fraction}' if fraction else str(whole)
+            amount = (recharge.amount + notice.gift_units) // 10
             preview = f'客服确认收款，到账 {amount} {current_currency_name()}'
             if notice.gift_pending:
                 preview += '；充值时赠送待审批，请查看当前审批状态'

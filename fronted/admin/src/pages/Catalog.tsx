@@ -98,7 +98,7 @@ import { request } from "@/api/request"
 import QualificationFilters from "@/components/QualificationFilters"
 import RichTextEditor from "@/components/RichTextEditor"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 
 export interface ResourceField extends FormField {
   file?: string
@@ -998,7 +998,7 @@ export function ResourcePage({
   function open(row: Row = {}) {
     const initial = spec.resource === "boss-types" && row.id != null ? { ...row } : { ...spec.defaults, ...row }
     for (const key of spec.money || [])
-      initial[key] = Number(amountToXaCoin(initial[key]))
+      initial[key] = amountToCoinNumber(initial[key])
     for (const field of spec.fields)
       if (field.type === "datetime-local" && initial[field.key]) {
         const date = new Date(initial[field.key])
@@ -1010,7 +1010,7 @@ export function ResourcePage({
             .slice(0, 16)
       }
     if (spec.resource === "achievements" && initial.metric === "amount")
-      initial.target = Number(amountToXaCoin(row.target))
+      initial.target = amountToCoinNumber(row.target)
     setEditor(initial)
   }
   async function deleteItem(row: Row) {
@@ -3247,8 +3247,8 @@ function ServiceEditor({
     sort_order: 0,
     is_active: true,
     ...row,
-    price_input: row.id ? Number(amountToXaCoin(row.price)) : "",
-    fixed_input: Number(amountToXaCoin(row.commission_fixed || 0)),
+    price_input: row.id ? amountToCoinNumber(row.price) : "",
+    fixed_input: amountToCoinNumber(row.commission_fixed || 0),
   })
   const [initialDraft] = useState(() => JSON.stringify(form))
   const [tab, setTab] = useState("main")

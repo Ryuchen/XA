@@ -56,8 +56,7 @@ def deliver(notice_id):
             notice.status, notice.note = 'SKIPPED', '原账号业务周期已变化'
         else:
             from stores.context import current_currency_name
-            whole, fraction = divmod(notice.amount, 10)
-            amount = f'{whole}.{fraction}' if fraction else str(whole)
+            amount = notice.amount // 10
             preview = (f'赠送 {amount} {current_currency_name()}已按审批结果到账' if notice.amount
                        else '审批结果已生效，本次无赠送金额')
             notice.message = Message.objects.create(recipient_account=account, recipient_business_cycle=cycle,

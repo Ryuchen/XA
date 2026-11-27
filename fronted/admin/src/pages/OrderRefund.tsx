@@ -14,7 +14,7 @@ import {
   type Row,
 } from "@/components/business"
 import { request, requestId } from "@/api/request"
-import { amountToXaCoin, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, xaCoinToAmount } from "@/lib/format"
 
 function parseAmount(value: string, positive = false) {
   if (!/^\d+(?:\.\d)?$/.test(value.trim()))
@@ -119,7 +119,7 @@ export default function RefundDialog({
       )
         throw new Error("试算金额与输入不一致，请重新试算。")
       if (initialize && response.refund_amount != null)
-        setAmount(amountToXaCoin(response.refund_amount))
+        setAmount(String(amountToCoinNumber(response.refund_amount)))
       setQuote(response)
     } catch (cause: any) {
       if (!current(id)) return
@@ -133,7 +133,7 @@ export default function RefundDialog({
           if (Number(data.order_id) !== Number(order.id) || data.refund_amount !== raw)
             throw new Error("核对结果与订单不一致，请重新读取。")
           setSegmentMode(true); setSegmentCandidates(data.candidates || []); setAffected(data.scope || [])
-          setScopeLocked(!!data.scope_locked); setAmount(String(raw / 10)); setQuote(data)
+          setScopeLocked(!!data.scope_locked); setAmount(String(amountToCoinNumber(raw))); setQuote(data)
           setError("")
         } catch (nested: any) { if (current(id)) setError(nested.message || "逐段退款核对暂不可用。") }
       } else
@@ -155,7 +155,7 @@ export default function RefundDialog({
               ...data,
               shares: data.shares.map((row: Row) => ({
                 ...row,
-                input: amountToXaCoin(row.expected_income),
+                input: String(amountToCoinNumber(row.expected_income)),
               })),
             })
             setError("请按已协商结果填写各陪玩保留报酬，再试算终止方案。")

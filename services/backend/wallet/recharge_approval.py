@@ -130,7 +130,7 @@ def resolve_recharge_gift(recharge_id, decision, reason, actor, legacy_user):
             currency = current_store().currency_name if current_store() else '店币'
             from django.conf import settings
             guarded = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
-            preview = (f'赠送 {amount / 10:g} {currency}已按审批结果到账' if amount
+            preview = (f'赠送 {amount // 10} {currency}已按审批结果到账' if amount
                        else '审批结果已生效，本次无赠送金额')
             transaction.on_commit(lambda: push_message_safe(recipient_id=record.user_id, recipient_account_id=record.account_id,
                 title='充值赠送审批完成', preview=preview, msg_type='SYSTEM',

@@ -41,6 +41,29 @@ class RechargePricingTest(APITestCase):
             self.assertEqual((result['gift_amount'], result['remaining']), (bonus, remaining))
             self.assertEqual([row['count'] for row in result['matches']], counts)
 
+    def test_recharge_notice_floors_total_after_adding_principal_and_gift(self):
+        from site_messages.models import Message
+
+        RechargePackage.objects.create(amount=105, gift_amount=8, active=True)
+        for recovery_enabled in (False, True):
+            with self.subTest(recovery_enabled=recovery_enabled), override_settings(
+                RECHARGE_RECEIPT_NOTICE_RECOVERY_ENABLED=recovery_enabled,
+            ):
+                key = f'isolated-recharge-display-{recovery_enabled}'
+                notices = Message.objects.filter(recipient_account=self.boss, title='充值已到账')
+                count_before = notices.count()
+                with self.captureOnCommitCallbacks(execute=True):
+                    result = self.client.post('/api/admin/wallets/recharge/', {
+                        'account_id': self.boss.pk, 'amount': 105, 'gift_amount': 8,
+                        'trade_no': key, 'client_request_id': key,
+                    }, format='json')
+                self.assertEqual(result.status_code, 200, result.data)
+                self.assertEqual(result.data['data']['credited_coins'], 11)
+                self.assertEqual(notices.count(), count_before + 1)
+                self.assertIn('到账 11 ', notices.latest('id').preview)
+                record = RechargeRecord.objects.get(trade_no=key)
+                self.assertEqual((record.amount, record.gift_amount, record.total_amount), (105, 8, 113))
+
     def test_real_recharge_preserves_snapshot_and_rejects_stale_bonus(self):
         quote = self.quote(900000)
         payload = {'account_id': self.boss.pk, 'amount': 900000, 'gift_amount': 35000,

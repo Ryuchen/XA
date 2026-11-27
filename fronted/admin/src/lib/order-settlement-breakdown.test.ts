@@ -131,7 +131,7 @@ test("内部单位只在展示边界换算，不把未知或畸形金额变成�
   assert.equal(settlementAmount("1250"), 1250)
   assert.equal(settlementMoney(null), "—")
   assert.equal(settlementMoney(1250), "125")
-  assert.equal(settlementMoney(1255), "125.5")
+  assert.equal(settlementMoney(1255), "125")
 
   const changed = payload()
   changed.main_segments = [{ ...mainLine, net_income_raw: null, pending_income_raw: 250, frozen_income_raw: undefined, posted_income_raw: 500 }]

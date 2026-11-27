@@ -48,7 +48,7 @@ import DefaultCommission from "@/components/CommissionEditor"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 import { PAYEE_METHOD, TX_TYPE } from "@/lib/dict"
 import { reportPayoutDisplay, reportSettlementLabel } from "@/lib/reports"
 
@@ -923,8 +923,8 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     if (result.data)
       setForm({
-        min_amount: Number(amountToXaCoin(result.data.min_amount)),
-        balance_threshold: result.data.balance_threshold == null ? "" : Number(amountToXaCoin(result.data.balance_threshold)),
+        min_amount: amountToCoinNumber(result.data.min_amount),
+        balance_threshold: result.data.balance_threshold == null ? "" : amountToCoinNumber(result.data.balance_threshold),
         tax_rate: result.data.tax_rate,
       })
   }, [result.data])
@@ -1555,7 +1555,13 @@ export function RecordsPage({
     { key: "operator", label: "经办记录", className: "max-w-72 whitespace-normal", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p>{row.remark && <p className="mt-2 text-xs leading-5 text-muted-foreground">{row.remark}</p>}{auth.hasPerm("salary:edit") && <Button variant="ghost" size="sm" asChild><Link to={`/salary-activities?kind=RECHARGE&source_id=${row.id}`}>核实充值业绩</Link></Button>}</div> },
   ] : [
     { key: "identity", label: "陪玩 / 账号", render: row => <div><p className="font-medium">{row.nickname || "陪玩待核对"}</p><p className="mt-1 text-xs text-muted-foreground">{row.username || "未记录"}</p></div> },
-    { key: "amount", label: "类型 / 金额", align: "right", render: row => <div><Status value={row.dispose_type} label={row.dispose_type_display} tone={row.dispose_type === "REWARD" ? "success" : row.dispose_type === "PENALTY" ? "destructive" : "muted"} /><p className={"fin-row-amount mt-2 " + (row.dispose_type === "REWARD" ? "text-success" : row.dispose_type === "PENALTY" ? "text-destructive" : "")}>{hasMoneyAmount(row.amount) ? row.dispose_type === "REWARD" ? "+" : row.dispose_type === "PENALTY" ? "−" : "" : ""}{displayCoin(row.amount)} <small>{coinUnit()}</small></p></div> },
+    { key: "amount", label: "类型 / 金额", align: "right", render: row => {
+      const known = hasMoneyAmount(row.amount)
+      const penalty = row.dispose_type === "PENALTY"
+      const reward = row.dispose_type === "REWARD"
+      const amount = known && penalty ? -Number(row.amount) : row.amount
+      return <div><Status value={row.dispose_type} label={row.dispose_type_display} tone={reward ? "success" : penalty ? "destructive" : "muted"} /><p className={"fin-row-amount mt-2 " + (reward ? "text-success" : penalty ? "text-destructive" : "")}>{known && reward ? "+" : ""}{displayCoin(amount)} <small>{coinUnit()}</small></p></div>
+    } },
     { key: "reason", label: "奖惩原因", className: "max-w-96 whitespace-normal" },
     { key: "operator", label: "经办记录", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p></div> },
     { key: "actions", label: "详情", render: row => <Button variant="outline" size="sm" onClick={() => setDisposeDetail(row)}>查看详情</Button> },
@@ -1568,8 +1574,8 @@ export function RecordsPage({
   const statistics = kind === "transactions" ? [
     { label: "本页记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
     { label: "本页成功流入", value: amountSnapshot("+" + displayCoin(income)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowUpRight, tone: "text-success" },
-    { label: "本页成功流出", value: amountSnapshot("−" + displayCoin(expense)), unit: coinUnit(), note: "按金额绝对值汇总", icon: ArrowDownLeft },
-    { label: "本页净变动", value: amountSnapshot((income - expense >= 0 ? "+" : "−") + displayCoin(Math.abs(income - expense))), unit: coinUnit(), note: "不等于平台经营收入", icon: ArrowLeftRight },
+    { label: "本页成功流出", value: amountSnapshot(displayCoin(-expense)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowDownLeft },
+    { label: "本页净变动", value: amountSnapshot((income >= expense ? "+" : "") + displayCoin(income - expense)), unit: coinUnit(), note: "不等于平台经营收入", icon: ArrowLeftRight },
   ] : kind === "recharge-records" ? [
     { label: "本页充值记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
     { label: "本页实收人民币", value: amountSnapshot(financialRmb(totalFor("amount"))), note: "实际收款与虚拟币分开核对", icon: Banknote },
@@ -1578,8 +1584,8 @@ export function RecordsPage({
   ] : [
     { label: "本页奖惩记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
     { label: "本页奖励", value: amountSnapshot("+" + displayCoin(reward)), unit: coinUnit(), note: "正向钱包记账", icon: Medal, tone: "text-success" },
-    { label: "本页处罚", value: amountSnapshot("−" + displayCoin(penalty)), unit: coinUnit(), note: "负向钱包记账", icon: CircleMinus, tone: "text-destructive" },
-    { label: "本页净变动", value: amountSnapshot((reward - penalty >= 0 ? "+" : "−") + displayCoin(Math.abs(reward - penalty))), unit: coinUnit(), note: "仅为本页记录合计", icon: ArrowLeftRight },
+    { label: "本页处罚", value: amountSnapshot(displayCoin(-penalty)), unit: coinUnit(), note: "负向钱包记账", icon: CircleMinus, tone: "text-destructive" },
+    { label: "本页净变动", value: amountSnapshot((reward >= penalty ? "+" : "") + displayCoin(reward - penalty)), unit: coinUnit(), note: "仅为本页记录合计", icon: ArrowLeftRight },
   ]
   const title =
     kind === "transactions"

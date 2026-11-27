@@ -16,7 +16,7 @@
  *
  * 调用方约定：
  * - 从后端拿到 / 传给后端的金额一律是「内部账务单位」整数。
- * - 仅在给用户看的时候用 formatXaCoin / toCoin 转成浪花。
+ * - 页面展示用 formatXaCoin，表单从原账务单位精确回填时用 toCoin。
  * - 仅在读取用户输入（浪花）时用 toRawAmount 转回内部账务单位。
  * - 微信手续费接口另用人民币分；仅用 parseRmbFen / formatRmbFen 处理，
  *   不通过浪花或内部账务单位的汇率换算。
@@ -83,12 +83,12 @@ export function toRawAmount(coins) {
 
 /**
  * 内部账务单位 → 浪花展示字符串。
- * 保留最多一位店币小数并使用千分位（如 13206 → "1,320.6"）。
+ * 向下取整到整数店币并使用千分位（如 13206 → "1,320"）。
  *
  * @param {number | null | undefined} amount 内部账务单位整数。
  * @returns {string} 用于展示的浪花字符串。
  */
 export function formatXaCoin(amount) {
-  const coins = toCoin(amount);
-  return coins.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  const wholeCoins = Math.floor(toCoin(amount));
+  return (wholeCoins || 0).toLocaleString('en-US');
 }

@@ -10,8 +10,7 @@ def enabled():
 
 def _amount(value):
     from stores.context import current_currency_name
-    whole, fraction = divmod(value, 10)
-    return f'{whole}.{fraction} {current_currency_name()}' if fraction else f'{whole} {current_currency_name()}'
+    return f'{value // 10} {current_currency_name()}'
 
 
 def record_topup(topup):

@@ -29,8 +29,7 @@ def record_all(refund):
     from stores.context import current_currency_name
     from .order_cycle import recipient_cycle
     order, payment = refund.order, refund.payment
-    whole, fraction = divmod(refund.amount, 10)
-    amount = f'{whole}.{fraction}' if fraction else str(whole)
+    amount = refund.amount // 10
     buyer_id = payment.intent.buyer_id
     _record(refund, buyer_id, 'BOSS', order.business_cycle if buyer_id == order.customer_account_id else None,
         '加购退款已处理', f'加购退款已退回 {amount} {current_currency_name()}至余额，请查看钱包流水。')
