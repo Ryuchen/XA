@@ -390,7 +390,7 @@ class DisposeRecordsIdSpaceTest(APITestCase):
         self.assertEqual((detail['total_reward'], detail['total_penalty'], detail['dispose_coin_units_per_coin']),
                          (101, 1, 100))
         dashboard = staff_client.get('/api/admin/dashboard/player').data['data']['secondary']
-        self.assertEqual((dashboard['total_reward'], dashboard['total_penalty'], dashboard['dispose_coin_units_per_coin']),
+        self.assertEqual((dashboard['total_reward'], dashboard['total_penalty'], dashboard['coin_units_per_coin']),
                          (101, 1, 100))
         history = staff_client.get('/api/admin/dispose-records/', {'account_id': self.account.pk}).data['data']['list']
         self.assertEqual({(row['amount'], row.get('coin_units_per_coin', 10)) for row in history},

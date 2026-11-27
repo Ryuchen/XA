@@ -571,6 +571,41 @@ class PlayerDashboardTest(APITestCase):
         self.assertEqual(sec['frozen_amount'], 5000)
         self.assertEqual(sec['settled_salary'], 7000)
 
+    def test_secondary_financial_values_are_normalized_across_wallet_and_request_units(self):
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+
+        actor = make_console_user(['player_dashboard:view'])
+        account = get_or_create_account_for_legacy_user(actor)
+        actor.admin_membership.account = account
+        actor.admin_membership.save(update_fields=['account'])
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+        make_wallet(self.male, balance=200, frozen_amount=50)
+        wallet = make_wallet(self.female, balance=1395, frozen_amount=5)
+        wallet.coin_units_per_coin = 100
+        wallet.save(update_fields=['coin_units_per_coin'])
+        EscortProfile.objects.filter(pk=self.male.escort_profile.pk).update(deposit_paid=20, total_reward=3)
+        EscortProfile.objects.filter(pk=self.female.escort_profile.pk).update(
+            deposit_paid=84, deposit_paid_tail_hundredths=7, total_penalty=1, total_penalty_tail_hundredths=9)
+        rows = (
+            (self.male, 70, 10, 1, WithdrawRequest.Status.APPROVED),
+            (self.female, 301, 100, 2, WithdrawRequest.Status.PLATFORM_APPROVED),
+            (self.female, 89, 100, 2, WithdrawRequest.Status.PAYMENT_UNKNOWN),
+            (self.female, 10000, 100, 2, WithdrawRequest.Status.STORE_APPROVED),
+            (self.female, 10000, 100, 2, WithdrawRequest.Status.CANCELLED),
+        )
+        for provider, amount, units, version, status in rows:
+            WithdrawRequest.objects.create(user=provider, amount=amount, coin_units_per_coin=units,
+                workflow_version=version,
+                payee_method=WithdrawRequest.PayeeMethod.WECHAT, payee_account='dashboard-test-payee',
+                payee_name='隔离验证账号', status=status)
+        response = self.client.get(self.URL)
+        self.assertEqual(response.status_code, 200, response.data)
+        second = response.data['data']['secondary']
+        self.assertEqual(second, {'coin_units_per_coin': 100, 'total_deposit': 1047,
+            'total_penalty': 19, 'total_reward': 30, 'total_wallet': 3900, 'frozen_amount': 505,
+            'settled_salary': 1090})
+
     def test_requires_permission(self):
         user = make_console_user(perms=['dashboard:view'])
         self.client.force_authenticate(user)

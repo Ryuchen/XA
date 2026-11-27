@@ -417,35 +417,37 @@ class PlayerDashboardView(APIView):
 
     @staticmethod
     def _build_secondary():
-        from wallet.money import COIN_HUNDREDTHS, legacy_coin_units_to_hundredths
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
         escort_agg = EscortProfile.objects.aggregate(
             total_deposit=Sum('deposit_paid'),
             total_penalty=Sum('total_penalty'),
             total_reward=Sum('total_reward'),
+            deposit_tail=Sum('deposit_paid_tail_hundredths'),
             penalty_tail=Sum('total_penalty_tail_hundredths'),
             reward_tail=Sum('total_reward_tail_hundredths'),
         )
-        wallet_agg = Wallet.objects.filter(
+        wallets = list(Wallet.objects.filter(
             Q(account__account_type=ClubAccount.AccountType.PROVIDER)
             | Q(account__isnull=True, user__role=User.Role.PROVIDER),
-        ).aggregate(balance=Sum('balance'), frozen=Sum('frozen_amount'), max_units=Max('coin_units_per_coin'))
-        balance = wallet_agg['balance'] or 0
-        frozen = wallet_agg['frozen'] or 0
-        settled = WithdrawRequest.objects.filter(
-            status=WithdrawRequest.Status.APPROVED,
-        ).aggregate(total=Sum('amount'))['total'] or 0
-        penalty, reward = escort_agg['total_penalty'] or 0, escort_agg['total_reward'] or 0
-        penalty_tail, reward_tail = escort_agg['penalty_tail'] or 0, escort_agg['reward_tail'] or 0
-        precise_dispose = bool(penalty_tail or reward_tail or wallet_agg['max_units'] == COIN_HUNDREDTHS)
-        if precise_dispose:
-            penalty = legacy_coin_units_to_hundredths(penalty) + penalty_tail
-            reward = legacy_coin_units_to_hundredths(reward) + reward_tail
+        ).order_by().values('coin_units_per_coin').annotate(balance=Sum('balance'), frozen=Sum('frozen_amount')))
+        withdrawals = list(WithdrawRequest.objects.filter(
+            Q(workflow_version=1, status=WithdrawRequest.Status.APPROVED)
+            | Q(workflow_version=2, status__in=(WithdrawRequest.Status.PLATFORM_APPROVED,
+                WithdrawRequest.Status.PAYMENT_UNKNOWN, WithdrawRequest.Status.PAID)),
+        ).order_by().values('coin_units_per_coin').annotate(amount=Sum('amount')))
+        fields = ('deposit', 'penalty', 'reward')
+        precise = (any(escort_agg[f'{key}_tail'] for key in fields)
+                   or any(row['coin_units_per_coin'] == COIN_HUNDREDTHS for row in wallets + withdrawals))
+        units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
+        totals = {f'total_{key}': convert_coin_units(escort_agg[f'total_{key}'] or 0, LEGACY_COIN_UNITS, units)
+                  + (escort_agg[f'{key}_tail'] or 0) for key in fields}
+        balance = sum(convert_coin_units(row['balance'], row['coin_units_per_coin'], units) for row in wallets)
+        frozen = sum(convert_coin_units(row['frozen'], row['coin_units_per_coin'], units) for row in wallets)
+        settled = sum(convert_coin_units(row['amount'], row['coin_units_per_coin'], units) for row in withdrawals)
         return {
-            'total_deposit': escort_agg['total_deposit'] or 0,
-            'total_penalty': penalty,
-            'total_reward': reward,
-            **({'dispose_coin_units_per_coin': COIN_HUNDREDTHS} if precise_dispose else {}),
+            **totals,
+            **({'coin_units_per_coin': units} if precise else {}),
             'total_wallet': balance + frozen,
             'frozen_amount': frozen,
             'settled_salary': settled,

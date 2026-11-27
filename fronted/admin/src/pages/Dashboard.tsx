@@ -250,7 +250,7 @@ export function PlayerDashboardPage() {
           <p className="flex items-center justify-between gap-2 text-xs text-muted-foreground">{label}<Icon size={16} className="shrink-0 text-primary" /></p>
           <p className="mt-3 text-xl font-semibold tabular-nums">
             <DataValue known={source?.[key] != null} loading={result.loading}>
-              {amountToXaCoin(source?.[key], key === "total_reward" || key === "total_penalty" ? source?.dispose_coin_units_per_coin : undefined)}
+              {amountToXaCoin(source?.[key], source?.coin_units_per_coin)}
             </DataValue>
             <small className="ml-1 text-xs font-normal">{coinUnit()}</small>
           </p>
