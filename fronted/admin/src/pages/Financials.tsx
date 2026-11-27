@@ -1,14 +1,13 @@
 import { AdminFilters } from "@/components/AdminFilters"
 import { PendingResult } from "@/components/PayrollFields"
 import { DataValue, PageDataContext } from "@/components/page-data-state"
-import { coinText, coinUnit, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, parseCoinAmount, parseRmbFen, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { FileCheck2, WalletCards, FileText } from "@/components/ui/icons"
 import { ReceiptText, Banknote, BanknoteArrowDown, Gift, LockKeyhole, ArrowLeftRight, ArrowDownLeft, ArrowUpRight, ShieldCheck, Medal, CircleMinus, type LucideIcon } from "@/components/ui/icons"
 import type { ReactNode } from "react"
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useSearchParams } from "react-router"
-import { rmbToRawAmount } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -55,6 +54,9 @@ import { reportPayoutDisplay, reportSettlementLabel } from "@/lib/reports"
 // Missing money fields are unknown, including within an otherwise readable row.
 const displayCoin = (value: unknown, units?: CoinUnitsPerCoin) => hasMoneyAmount(value) ? amountToXaCoin(Number(value), units) : "—"
 const readAmountTotal = (rows: Row[], key: string) => rows.every(row => hasMoneyAmount(row[key])) ? rows.reduce((sum, row) => sum + Number(row[key]), 0) : undefined
+const coinHundredthsTotal = (rows: Row[], key: string) => rows.every(row => hasMoneyAmount(row[key]))
+  ? rows.reduce((sum, row) => sum + Number(row[key]) * (HUNDREDTH_COIN_UNIT / (row.coin_units_per_coin ?? COIN_UNIT)), 0)
+  : undefined
 
 function FilterFields({ fields, value, onChange }: { fields: FormField[]; value: Row; onChange: (value: Row) => void }) {
   return <>{fields.map(field => <Field key={field.key} field={field} value={value[field.key]} onChange={next => onChange({ ...value, [field.key]: next })} />)}</>
@@ -1060,10 +1062,10 @@ export function WalletsPage() {
             {platform.data?.enabled && auth.hasPerm("wallet:adjust") && <Button variant="outline" disabled={fundsLocked} onClick={() => setOperation({ kind: "platform" })}>平台线下补入</Button>}
           </PageHeader></PageDataContext.Provider>
           <FinancialStats wallet snapshotAvailable={!!list.data} items={[
-            { label: `${query.account_type === "PROVIDER" ? "陪玩" : "老板"}本页钱包余额`, value: list.data ? displayCoin(readAmountTotal(list.rows, "balance")) : "—", unit: coinUnit(), note: `本页 ${list.data ? list.rows.length : "—"} 个钱包 · 不含冻结`, icon: WalletCards },
-            { label: "本页冻结金额", value: list.data ? displayCoin(readAmountTotal(list.rows, "frozen_amount")) : "—", unit: coinUnit(), note: "订单或提现处理中", icon: LockKeyhole },
-            { label: "本页累计实充", value: list.data ? displayCoin(readAmountTotal(list.rows, "total_recharge")) : "—", unit: coinUnit(), note: "仅客服实充，不含赠送", icon: BanknoteArrowDown },
-            { label: "本页累计赠送", value: list.data ? displayCoin(readAmountTotal(list.rows, "total_gift")) : "—", unit: coinUnit(), note: "与实充分开记账", icon: Gift },
+            { label: `${query.account_type === "PROVIDER" ? "陪玩" : "老板"}本页钱包余额`, value: list.data ? displayCoin(coinHundredthsTotal(list.rows, "balance"), HUNDREDTH_COIN_UNIT) : "—", unit: coinUnit(), note: `本页 ${list.data ? list.rows.length : "—"} 个钱包 · 不含冻结`, icon: WalletCards },
+            { label: "本页冻结金额", value: list.data ? displayCoin(coinHundredthsTotal(list.rows, "frozen_amount"), HUNDREDTH_COIN_UNIT) : "—", unit: coinUnit(), note: "订单或提现处理中", icon: LockKeyhole },
+            { label: "本页累计实充", value: list.data ? displayCoin(coinHundredthsTotal(list.rows, "total_recharge"), HUNDREDTH_COIN_UNIT) : "—", unit: coinUnit(), note: "仅客服实充，不含赠送", icon: BanknoteArrowDown },
+            { label: "本页累计赠送", value: list.data ? displayCoin(coinHundredthsTotal(list.rows, "total_gift"), HUNDREDTH_COIN_UNIT) : "—", unit: coinUnit(), note: "与实充分开记账", icon: Gift },
           ]} />
           <section className="fin-policy"><ShieldCheck size={16} /><div><h2>平台资金与陪玩押金分口径展示</h2><p>可用于补贴金额不包含陪玩押金；待结算金额与订单单独核对。调账、充值和线下补入均需确认并保留凭据。</p></div></section>
           <Feedback message={walletReadError} retry={() => { if (list.error) void list.reload(); if (platform.error) void platform.reload() }} />
@@ -1163,24 +1165,24 @@ export function WalletsPage() {
               {
                 key: "balance",
                 label: "可用余额",
-                render: (row) => `${displayCoin(row.balance)} ${coinUnit()}`,
+                render: (row) => `${displayCoin(row.balance, row.coin_units_per_coin)} ${coinUnit()}`,
               },
               {
                 key: "frozen_amount",
                 label: "冻结金额",
-                render: (row) => `${displayCoin(row.frozen_amount)} ${coinUnit()}`,
+                render: (row) => `${displayCoin(row.frozen_amount, row.coin_units_per_coin)} ${coinUnit()}`,
               },
               {
                 align: "right",
                 key: "total_recharge",
                 label: "累计实充",
-                render: (row) => `${displayCoin(row.total_recharge)} ${coinUnit()}`,
+                render: (row) => `${displayCoin(row.total_recharge, row.coin_units_per_coin)} ${coinUnit()}`,
               },
               {
                 align: "right",
                 key: "total_gift",
                 label: "累计赠送",
-                render: (row) => `${displayCoin(row.total_gift)} ${coinUnit()}`,
+                render: (row) => `${displayCoin(row.total_gift, row.coin_units_per_coin)} ${coinUnit()}`,
               },
               {
                 key: "is_active",
@@ -1300,20 +1302,28 @@ function WalletMutation({
   const [confirmed, setConfirmed] = useState(false)
   const [unknown, setUnknown] = useState(false)
   const [intent] = useState(() => requestId(kind))
+  const units: CoinUnitsPerCoin = wallet?.coin_units_per_coin ?? COIN_UNIT
+  const unitsPerFen = units / COIN_UNIT
+  const enteredAmount = parseRmbFen(amount) * unitsPerFen
+  const hasValidAmount = Number.isSafeInteger(enteredAmount) && enteredAmount > 0 && enteredAmount <= 2147483647 * unitsPerFen
+  const giftUnits = parseCoinAmount(gift, units)
   useEffect(() => {
     if (kind !== "recharge") return
     setBonusQuote(null); setQuoteError("")
-    if (!/^\d+(?:\.\d{1,2})?$/.test(amount)) return
-    const raw = rmbToRawAmount(amount)
-    if (!Number.isSafeInteger(raw) || raw <= 0 || raw > 2147483647) return
+    if (!hasValidAmount) return
     let active = true
-    request({ url: "/wallets/recharge-quote/", params: { amount: raw } }).then(result => {
-      if (active) { setBonusQuote(result.data); setGift(String(result.data.gift_amount / 10)) }
+    request({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
+      ...(units === COIN_UNIT ? {} : { coin_units_per_coin: units }) } }).then(result => {
+      if (!active) return
+      if ((result.data.coin_units_per_coin ?? COIN_UNIT) !== units) {
+        setQuoteError("试算单位与钱包不一致，请重新打开充值窗口。")
+        return
+      }
+      setBonusQuote(result.data)
+      setGift(String(amountToCoinNumber(result.data.gift_amount, units)))
     }).catch(() => { if (active) setQuoteError("预存试算暂不可用，请检查后台版本和门店档位后重试。") })
     return () => { active = false }
-  }, [amount, kind])
-  const enteredAmount = /^\d+(?:\.\d{1,2})?$/.test(amount) ? rmbToRawAmount(amount) : 0
-  const hasValidAmount = Number.isSafeInteger(enteredAmount) && enteredAmount > 0 && enteredAmount <= 2147483647
+  }, [enteredAmount, hasValidAmount, kind, units])
   const currentQuote = hasValidAmount && bonusQuote?.amount === enteredAmount && hasMoneyAmount(bonusQuote.gift_amount) ? bonusQuote : null
   const title =
     kind === "recharge"
@@ -1337,24 +1347,23 @@ function WalletMutation({
         !amount ||
         (kind !== "adjust" && !reference.trim()) ||
         (kind === "recharge" && !file) ||
-        (kind === "recharge" && !bonusQuote) ||
+        (kind === "recharge" && !currentQuote) ||
         (kind === "adjust" && !remark.trim())
       }
       submitText="确认入账"
       onSubmit={async () => {
         if (kind === "recharge") {
-          const raw = rmbToRawAmount(amount),
-            giftRaw = xaCoinToAmount(gift)
-          if (!(raw > 0) || !/^\d+(?:\.\d)?$/.test(gift) || !Number.isSafeInteger(giftRaw) || giftRaw < 0 || !file)
+          if (!currentQuote || (giftUnits === 0 && !/^0(?:\.0{1,2})?$/.test(gift)) || !file)
             throw new Error(coinText("请检查实收金额、赠送浪花及凭证。"))
           const data = new FormData()
           data.append(
             wallet?.account_id ? "account_id" : "user_id",
             String(wallet?.account_id || wallet?.user)
           )
-          data.append("amount", String(raw))
-          data.append("gift_amount", String(giftRaw))
-          data.append("bonus_version", bonusQuote!.version)
+          data.append("amount", String(enteredAmount))
+          data.append("gift_amount", String(giftUnits))
+          data.append("bonus_version", currentQuote.version)
+          if (units !== COIN_UNIT) data.append("coin_units_per_coin", String(units))
           data.append("remark", remark)
           data.append("trade_no", reference.trim())
           data.append("client_request_id", intent)
@@ -1437,12 +1446,12 @@ function WalletMutation({
               id="wallet-gift"
               type="number"
               min="0"
-              step=".1"
+              step={units === HUNDREDTH_COIN_UNIT ? ".01" : ".1"}
               value={gift}
               onChange={event => { setGift(event.target.value); setConfirmed(false) }}
             />
             <p className="text-xs text-muted-foreground">标准赠送按本店档位从高到低组合；修改后本金先到账，赠送待门店管理员审批。</p>
-            {bonusQuote && <p className="text-xs text-muted-foreground">{bonusQuote.matches.length ? bonusQuote.matches.map(item => `${amountToXaCoin(item.amount)} × ${item.count}`).join(" + ") : "未匹配充值档位"}</p>}
+            {currentQuote && <p className="text-xs text-muted-foreground">{currentQuote.matches.length ? currentQuote.matches.map(item => `${amountToXaCoin(item.amount, units)} × ${item.count}`).join(" + ") : "未匹配充值档位"}</p>}
             {quoteError && <p role="alert" className="text-xs text-destructive">{quoteError}</p>}
           </div>
         )}
@@ -1498,9 +1507,9 @@ function WalletMutation({
       )}
       {kind === "recharge" && (
         <p className="rounded-lg border bg-muted/40 p-4 text-sm">
-          {currentQuote && xaCoinToAmount(gift || 0) !== currentQuote.gift_amount ? "先到账本金：" : "预计到账："}
+          {currentQuote && giftUnits !== currentQuote.gift_amount ? "先到账本金：" : "预计到账："}
           {currentQuote
-            ? `${amountToXaCoin(enteredAmount + (xaCoinToAmount(gift || 0) === currentQuote.gift_amount ? currentQuote.gift_amount : 0))} ${coinUnit()}`
+            ? `${amountToXaCoin(enteredAmount + (giftUnits === currentQuote.gift_amount ? currentQuote.gift_amount : 0), units)} ${coinUnit()}`
             : <Status readState={quoteError ? "error" : hasValidAmount && !bonusQuote ? "loading" : "unread"} />}{" "}
           {coinText("1 元 = 10 浪花。")}</p>
       )}
@@ -1548,12 +1557,12 @@ export function RecordsPage({
   const [giftDecisionUnknown, setGiftDecisionUnknown] = useState(false)
   const columns: Column[] = kind === "transactions" ? [
     { key: "identity", label: "流水 / 账户", render: row => <div><div className="flex items-center gap-2"><strong>{row.tx_type_display || row.tx_type}</strong><Status value={row.status} label={row.status_display} /></div><p className="mt-1 text-xs text-muted-foreground">{row.tx_no}</p><p className="mt-1 text-xs text-muted-foreground">{row.username} · 钱包 #{row.wallet}</p>{["EARNINGS_FREEZE", "EARNINGS_UNFREEZE"].includes(row.tx_type) && <p className="mt-2 rounded-md bg-primary/5 p-2 text-xs leading-5 text-muted-foreground">{row.tx_type === "EARNINGS_FREEZE" ? "余额转入冻结资金" : "冻结资金转回余额"}</p>}</div> },
-    { key: "amount", label: "金额 / 余额", align: "right", render: row => <div><p className={"fin-row-amount " + (Number(row.amount) > 0 && row.status === "SUCCESS" ? "text-success" : "")}>{Number(row.amount) > 0 ? "+" : ""}{displayCoin(row.amount)} <small>{coinUnit()}</small></p><p className="mt-1 text-xs text-muted-foreground">变动前 {displayCoin(row.balance_before)}</p><p className="mt-1 text-xs text-muted-foreground">变动后 {displayCoin(row.balance_after)} {coinUnit()}</p></div> },
+    { key: "amount", label: "金额 / 余额", align: "right", render: row => <div><p className={"fin-row-amount " + (Number(row.amount) > 0 && row.status === "SUCCESS" ? "text-success" : "")}>{Number(row.amount) > 0 ? "+" : ""}{displayCoin(row.amount, row.coin_units_per_coin)} <small>{coinUnit()}</small></p><p className="mt-1 text-xs text-muted-foreground">变动前 {displayCoin(row.balance_before, row.coin_units_per_coin)}</p><p className="mt-1 text-xs text-muted-foreground">变动后 {displayCoin(row.balance_after, row.coin_units_per_coin)} {coinUnit()}</p></div> },
     { key: "reference", label: "关联订单与冲正", className: "max-w-96 whitespace-normal", render: row => <div>{row.order_no ? auth.hasPerm("order:view") ? <Link className="inline-flex min-h-6 items-center text-primary hover:underline" to={`/orders?keyword=${encodeURIComponent(row.order_no)}`}>{row.order_no}</Link> : <span>{row.order_no}</span> : <span className="text-muted-foreground">未关联订单</span>}{row.is_reversal && <Button variant="link" size="sm" className="block" onClick={() => setOriginal(row.reversal_of)}>查看原流水 #{row.reversal_of}</Button>}{row.remark && <p className="mt-2 text-xs leading-5 text-muted-foreground">{row.remark}</p>}</div> },
     { key: "operator", label: "经办记录", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p></div> },
   ] : kind === "recharge-records" ? [
     { key: "identity", label: "收款账户", render: row => <div className="fin-identity"><span className="fin-avatar">{(row.nickname || row.username || "账户").slice(0, 1)}</span><div><p className="font-medium">{row.nickname || row.username}</p><small>{row.user_role === "PROVIDER" ? "陪玩" : "老板"} · {row.boss_no || "未记录编号"}</small><small>{row.username}{row.phone ? ` · ${row.phone}` : ""}</small></div></div> },
-    { key: "amount", label: "到账明细", align: "right", render: row => <div><p className="font-semibold">实收 {financialRmb(row.amount)}</p><p className="mt-1 text-xs text-muted-foreground">实充 {displayCoin(row.amount)} {coinUnit()}</p><p className="mt-1 text-xs text-muted-foreground">赠送 {displayCoin(row.gift_amount)} {coinUnit()}</p><p className="mt-2 font-semibold text-success">合计 +{displayCoin(row.total_amount)} {coinUnit()}</p>{row.gift_approval && <p className="mt-2 text-xs">赠送审批 <Status value={row.gift_approval.status} label={({ PENDING: "待审批", APPROVED: "已通过", REJECTED: "已驳回并发放标准赠送" } as Record<string, string>)[row.gift_approval.status]} /></p>}{row.gift_approval?.status === "PENDING" && auth.hasPerm("recharge:gift_approve") && <div className="mt-2 flex flex-wrap gap-2"><Button actionTone="approve" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "APPROVED" }) }}>通过</Button><Button actionTone="reject" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "REJECTED" }) }}>驳回</Button></div>}</div> },
+    { key: "amount", label: "到账明细", align: "right", render: row => <div><p className="font-semibold">实收 {financialRmb(row.paid_fen)}</p><p className="mt-1 text-xs text-muted-foreground">实充 {displayCoin(row.amount, row.coin_units_per_coin)} {coinUnit()}</p><p className="mt-1 text-xs text-muted-foreground">赠送 {displayCoin(row.gift_amount, row.coin_units_per_coin)} {coinUnit()}</p><p className="mt-2 font-semibold text-success">合计 +{displayCoin(row.total_amount, row.coin_units_per_coin)} {coinUnit()}</p>{row.gift_approval && <p className="mt-2 text-xs">赠送审批 <Status value={row.gift_approval.status} label={({ PENDING: "待审批", APPROVED: "已通过", REJECTED: "已驳回并发放标准赠送" } as Record<string, string>)[row.gift_approval.status]} /></p>}{row.gift_approval?.status === "PENDING" && auth.hasPerm("recharge:gift_approve") && <div className="mt-2 flex flex-wrap gap-2"><Button actionTone="approve" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "APPROVED" }) }}>通过</Button><Button actionTone="reject" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "REJECTED" }) }}>驳回</Button></div>}</div> },
     { key: "proof", label: "流水与凭证", className: "max-w-80 whitespace-normal", render: row => <div><p>{row.trade_no || "未记录收款流水号"}</p><PrivateImage label="收款凭证" urls={[row.proof_image_url]} previewSkeleton={<AdminPageSkeleton page="recharge-proof" />} /></div> },
     { key: "operator", label: "经办记录", className: "max-w-72 whitespace-normal", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p>{row.remark && <p className="mt-2 text-xs leading-5 text-muted-foreground">{row.remark}</p>}{auth.hasPerm("salary:edit") && <Button variant="ghost" size="sm" asChild><Link to={`/salary-activities?kind=RECHARGE&source_id=${row.id}`}>核实充值业绩</Link></Button>}</div> },
   ] : [
@@ -1570,20 +1579,22 @@ export function RecordsPage({
     { key: "actions", label: "详情", render: row => <Button variant="outline" size="sm" onClick={() => setDisposeDetail(row)}>查看详情</Button> },
   ]
   const totalFor = (key: string, predicate: (row: Row) => boolean = () => true) => result.rows.filter(predicate).reduce((sum, row) => sum + Number(row[key] || 0), 0)
-  const income = totalFor("amount", row => row.status === "SUCCESS" && Number(row.amount) > 0), expense = -totalFor("amount", row => row.status === "SUCCESS" && Number(row.amount) < 0)
+  const successful = result.rows.filter(row => row.status === "SUCCESS")
+  const income = coinHundredthsTotal(successful.filter(row => Number(row.amount) > 0), "amount") ?? 0
+  const expense = -(coinHundredthsTotal(successful.filter(row => Number(row.amount) < 0), "amount") ?? 0)
   const reward = totalFor("amount", row => row.dispose_type === "REWARD"), penalty = totalFor("amount", row => row.dispose_type === "PENALTY")
   const snapshot = (value: ReactNode) => result.data ? value : "—"
   const amountSnapshot = (value: ReactNode, key = "amount") => result.data && readAmountTotal(result.rows, key) != null ? value : "—"
   const statistics = kind === "transactions" ? [
     { label: "本页记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
-    { label: "本页成功流入", value: amountSnapshot("+" + displayCoin(income)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowUpRight, tone: "text-success" },
-    { label: "本页成功流出", value: amountSnapshot(displayCoin(-expense)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowDownLeft },
-    { label: "本页净变动", value: amountSnapshot((income >= expense ? "+" : "") + displayCoin(income - expense)), unit: coinUnit(), note: "不等于平台经营收入", icon: ArrowLeftRight },
+    { label: "本页成功流入", value: amountSnapshot("+" + displayCoin(income, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowUpRight, tone: "text-success" },
+    { label: "本页成功流出", value: amountSnapshot(displayCoin(-expense, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "仅本页成功记录", icon: ArrowDownLeft },
+    { label: "本页净变动", value: amountSnapshot((income >= expense ? "+" : "") + displayCoin(income - expense, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "不等于平台经营收入", icon: ArrowLeftRight },
   ] : kind === "recharge-records" ? [
     { label: "本页充值记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
-    { label: "本页实收人民币", value: amountSnapshot(financialRmb(totalFor("amount"))), note: "实际收款与虚拟币分开核对", icon: Banknote },
-    { label: "本页充值赠送", value: amountSnapshot(displayCoin(totalFor("gift_amount")), "gift_amount"), unit: coinUnit(), note: "独立关联赠送流水", icon: Gift },
-    { label: "本页合计到账", value: amountSnapshot("+" + displayCoin(totalFor("total_amount")), "total_amount"), unit: coinUnit(), note: "实充与赠送的内部账务合计", icon: WalletCards, tone: "text-success" },
+    { label: "本页实收人民币", value: snapshot(financialRmb(readAmountTotal(result.rows, "paid_fen"))), note: "实际收款与虚拟币分开核对", icon: Banknote },
+    { label: "本页充值赠送", value: snapshot(displayCoin(coinHundredthsTotal(result.rows, "gift_amount"), HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "独立关联赠送流水", icon: Gift },
+    { label: "本页合计到账", value: amountSnapshot("+" + displayCoin(coinHundredthsTotal(result.rows, "total_amount"), HUNDREDTH_COIN_UNIT), "total_amount"), unit: coinUnit(), note: "实充与赠送的内部账务合计", icon: WalletCards, tone: "text-success" },
   ] : [
     { label: "本页奖惩记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
     { label: "本页奖励", value: amountSnapshot("+" + displayCoin(reward)), unit: coinUnit(), note: "正向钱包记账", icon: Medal, tone: "text-success" },
@@ -1723,7 +1734,7 @@ export function RecordsPage({
             onPageSizeChange={result.setPageSize}
           />
           <Dialog open={!!disposeDetail} onOpenChange={open => { if (!open) setDisposeDetail(null) }}><DialogContent className="sm:max-w-xl"><DialogHeader><DialogTitle>奖惩记录 #{disposeDetail?.id}</DialogTitle><DialogDescription>已发生记账的只读审计快照。</DialogDescription></DialogHeader>{disposeDetail && <div className="space-y-4"><div className="fin-money-summary"><p>{disposeDetail.nickname || disposeDetail.username}</p><strong className={disposeDetail.dispose_type === "REWARD" ? "text-success" : "text-destructive"}>{disposeDetail.dispose_type === "REWARD" ? "+" : "−"}{displayCoin(disposeDetail.amount)} {coinUnit()}</strong></div><Details data={disposeDetail} fields={[["username", "陪玩账号"], ["dispose_type_display", "奖惩类型"], ["reason", "奖惩原因"], ["operator_name", "操作人"], ["created_at", "记账时间"]]} /></div>}</DialogContent></Dialog>
-          {giftDecision && <MutationDialog title={giftDecision.decision === "APPROVED" ? "通过赠送调整" : "驳回赠送调整"} description={`充值 #${giftDecision.row.id} · ${giftDecision.row.nickname || giftDecision.row.username}。标准赠送 ${amountToXaCoin(giftDecision.row.gift_approval.standard_amount)} ${coinUnit()}，申请赠送 ${amountToXaCoin(giftDecision.row.gift_approval.requested_amount)} ${coinUnit()}；${giftDecision.decision === "APPROVED" ? "通过后发放申请金额" : "驳回后发放标准金额"}。`} disabled={giftDecisionUnknown} onClose={() => setGiftDecision(null)} onSubmit={async () => {
+          {giftDecision && <MutationDialog title={giftDecision.decision === "APPROVED" ? "通过赠送调整" : "驳回赠送调整"} description={`充值 #${giftDecision.row.id} · ${giftDecision.row.nickname || giftDecision.row.username}。标准赠送 ${amountToXaCoin(giftDecision.row.gift_approval.standard_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}，申请赠送 ${amountToXaCoin(giftDecision.row.gift_approval.requested_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}；${giftDecision.decision === "APPROVED" ? "通过后发放申请金额" : "驳回后发放标准金额"}。`} disabled={giftDecisionUnknown} onClose={() => setGiftDecision(null)} onSubmit={async () => {
             try { await request({ url: `/recharge-records/${giftDecision.row.id}/gift-decision/`, method: "POST", data: { decision: giftDecision.decision } }); result.reload(); toast.success("审批完成，赠送已按结果入账") }
             catch (cause: any) { if (!cause.status || cause.status >= 500 || cause.status === 409) setGiftDecisionUnknown(true); throw cause }
           }}>{giftDecisionUnknown && <PendingResult>请关闭并刷新充值记录后核对赠送审批。</PendingResult>}</MutationDialog>}
@@ -1749,7 +1760,7 @@ export function RecordsPage({
                 <AdminPageSkeleton page="transaction-original" />
               ) : (
                 source.data && (
-                  <div className="space-y-4"><section className="fin-money-summary"><p>原流水金额</p><strong className={Number(source.data.amount) > 0 && source.data.status === "SUCCESS" ? "text-success" : undefined}>{Number(source.data.amount) > 0 ? "+" : ""}{displayCoin(source.data.amount)} {coinUnit()}</strong><p className="mt-2 text-xs text-muted-foreground">{source.data.tx_type_display} · {source.data.tx_no}</p></section><div className="grid grid-cols-2 gap-3 rounded-xl border p-4 text-sm"><div><p className="text-xs text-muted-foreground">变动前余额</p><strong>{displayCoin(source.data.balance_before)} {coinUnit()}</strong></div><div><p className="text-xs text-muted-foreground">变动后余额</p><strong>{displayCoin(source.data.balance_after)} {coinUnit()}</strong></div></div><Details
+                  <div className="space-y-4"><section className="fin-money-summary"><p>原流水金额</p><strong className={Number(source.data.amount) > 0 && source.data.status === "SUCCESS" ? "text-success" : undefined}>{Number(source.data.amount) > 0 ? "+" : ""}{displayCoin(source.data.amount, source.data.coin_units_per_coin)} {coinUnit()}</strong><p className="mt-2 text-xs text-muted-foreground">{source.data.tx_type_display} · {source.data.tx_no}</p></section><div className="grid grid-cols-2 gap-3 rounded-xl border p-4 text-sm"><div><p className="text-xs text-muted-foreground">变动前余额</p><strong>{displayCoin(source.data.balance_before, source.data.coin_units_per_coin)} {coinUnit()}</strong></div><div><p className="text-xs text-muted-foreground">变动后余额</p><strong>{displayCoin(source.data.balance_after, source.data.coin_units_per_coin)} {coinUnit()}</strong></div></div><Details
                     data={source.data}
                     fields={[
                       ["tx_no", "流水号"],

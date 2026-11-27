@@ -485,7 +485,7 @@ export function MinePage() {
             </section>
             <Link to="/wallet" className="boss-wallet-summary">
               <span><span><Wallet size={16} />本店可用余额</span><span>查看账单<ChevronRight size={16} /></span></span>
-              <strong>{guest ? "—" : <>{money(data.wallet.balance)}<small>{coinUnit()}</small></>}</strong>
+              <strong>{guest ? "—" : <>{money(data.wallet.balance, data.wallet.coin_units_per_coin)}<small>{coinUnit()}</small></>}</strong>
               <span className="boss-wallet-foot">{guest ? "登录后核对充值、支付与退款明细" : "充值、支付与退款明细均在本店钱包核对"}</span>
             </Link>
             <StoreGuaranteeCard />
@@ -753,14 +753,14 @@ export function WalletPage() {
           <div className="boss-wallet-layout">
             <Panel className="boss-wallet-balance">
               <div className="boss-wallet-balance-main">
-                <div className="boss-wallet-available"><p>可用余额</p><strong>{money(load.data.balance)}<small>{coinUnit()}</small></strong></div>
-                <div className="boss-wallet-frozen"><div><span><LockKeyhole size={16} />冻结金额</span><strong>{money(load.data.frozen_amount)}<small>{coinUnit()}</small></strong></div><p>可用与冻结金额分别展示，资金变动以最新流水为准。</p></div>
+                <div className="boss-wallet-available"><p>可用余额</p><strong>{money(load.data.balance, load.data.coin_units_per_coin)}<small>{coinUnit()}</small></strong></div>
+                <div className="boss-wallet-frozen"><div><span><LockKeyhole size={16} />冻结金额</span><strong>{money(load.data.frozen_amount, load.data.coin_units_per_coin)}<small>{coinUnit()}</small></strong></div><p>可用与冻结金额分别展示，资金变动以最新流水为准。</p></div>
               </div>
               <div className="boss-wallet-balance-parts" aria-label="余额构成">{[
                 { title: "预存", key: "prepaid_balance" },
                 { title: "赠送", key: "gift_balance" },
                 { title: "赔款", key: "compensation_balance" },
-              ].map(item => <div key={item.key}><span>{item.title}</span><strong>{load.data[item.key] == null ? "—" : <>{money(load.data[item.key])}<small>{coinUnit()}</small></>}</strong></div>)}</div>
+              ].map(item => <div key={item.key}><span>{item.title}</span><strong>{load.data[item.key] == null ? "—" : <>{money(load.data[item.key], load.data.coin_units_per_coin)}<small>{coinUnit()}</small></>}</strong></div>)}</div>
             </Panel>
             <Panel className="boss-wallet-transactions">
               <div className="boss-wallet-transactions-header"><div className="boss-wallet-transactions-title"><div><h2>资金流水</h2><p>变动金额、业务备注与变动后余额</p></div><span>{load.data.total} 笔</span></div>
@@ -790,10 +790,10 @@ export function WalletPage() {
                       </h3><p>{date(item.created_at)}</p></div>
                       <strong className={Number(item.amount) > 0 ? "income" : undefined}>
                         {item.amount > 0 ? "+" : ""}
-                        {money(item.amount)}<small>{coinUnit()}</small>
+                        {money(item.amount, item.coin_units_per_coin)}<small>{coinUnit()}</small>
                       </strong></div>
                       {item.remark && <p className="boss-transaction-remark">{item.remark}</p>}
-                      <div className="boss-transaction-balance"><span><ReceiptText size={14} />变动后余额</span><strong>{money(item.balance_after)} {coinText(" 浪花")}</strong></div>
+                      <div className="boss-transaction-balance"><span><ReceiptText size={14} />变动后余额</span><strong>{money(item.balance_after, item.coin_units_per_coin)} {coinText(" 浪花")}</strong></div>
                       <small className="boss-transaction-number">流水编号 {item.tx_no}</small>
                     </div>
                   </article>

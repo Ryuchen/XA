@@ -201,6 +201,7 @@ export function WalletPage() {
         transactions: Transaction[]
         total: number
         total_income: number
+        coin_units_per_coin?: CoinUnitsPerCoin
         page: number
       }>(
         `/wallet/transactions/?page=${tab === "transactions" ? page : 1}&page_size=20`
@@ -487,7 +488,7 @@ export function WalletPage() {
             <div className="min-w-0 p-4">
               <p className="text-xs text-slate-400">服务及推荐净收益</p>
               <p className="mt-1 text-lg font-semibold tabular-nums">
-                {formatXaCoin(data.data?.transactions.total_income, units)}
+                {formatXaCoin(data.data?.transactions.total_income, data.data?.transactions.coin_units_per_coin)}
                 <span className="ml-1 text-xs font-normal text-slate-300">
                   {coinUnit()}</span>
               </p>

@@ -19,6 +19,7 @@ import {
   getSession,
   formatMoney,
   formatDateTime,
+  type CoinUnitsPerCoin,
 } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { EmptySurface, PageSkeleton, pageLabel } from "./visual-states"
@@ -51,10 +52,10 @@ export function useGuestData() {
 export type Row = Record<string, any>
 export { requestId } from "@xa/shared"
 export const api = createApiClient("boss")
-export function money(value: unknown) {
+export function money(value: unknown, units?: CoinUnitsPerCoin) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return "—"
   const amount = Number(value)
-  return Number.isFinite(amount) ? formatMoney(amount) : "—"
+  return Number.isFinite(amount) ? formatMoney(amount, units) : "—"
 }
 export const date = (value: unknown) =>
   value ? formatDateTime(String(value)) : "—"
