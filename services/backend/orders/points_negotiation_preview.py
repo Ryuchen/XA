@@ -26,7 +26,10 @@ from .points_funding_allocation import PointsFundingAllocationError, plan_releas
 from .points_funding_evidence import verify_order_funding
 from .points_funding_plan import PointsFundingPlanError, plan_verified_order
 from .points_service_refund import _plan as payment_refund_plan
-from .refund_math import RefundCalculationError, provider_refund_burden
+from .refund_math import RefundCalculationError, paid_coin_refund_burden, provider_refund_burden
+
+
+PAID_COINS_V1 = 'PAID_COINS_V1'
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,8 @@ def asset_terms(calculated):
             'compensation_units': calculated['returned_compensation_units'], 'is_final': calculated['is_final']}
     if calculated.get('prior_refund_id'):
         values['prior_refund_id'] = calculated['prior_refund_id']
+    if calculated.get('provider_burden_basis') is not None:
+        values['provider_burden_basis'] = calculated['provider_burden_basis']
     if calculated.get('segment_pending_plan') is not None:
         values['segment_pending_plan'] = calculated['segment_pending_plan']
     if calculated.get('addon_pending_plan') is not None:
@@ -92,6 +97,12 @@ def asset_digest(proposal, values):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def provider_burden_base(refund_units, verified_assets):
+    if verified_assets and verified_assets.get('provider_burden_basis') == PAID_COINS_V1:
+        return verified_assets['coin_units']
+    return refund_units
+
+
 def verified_asset_terms(proposal):
     try:
         row = PointsNegotiationTerms.objects.select_related('redemption', 'prior_refund__refund').filter(proposal=proposal).first()
@@ -108,6 +119,13 @@ def verified_asset_terms(proposal):
         values['addon_pending_plan'] = row.addon_pending_plan
     if row.round_context is not None:
         values['round_context'] = row.round_context
+    if row.provider_burden_basis is not None:
+        terms = proposal.provider_terms
+        if (row.provider_burden_basis != PAID_COINS_V1 or row.prior_refund_id or row.is_final
+                or not isinstance(terms, list) or len(terms) != 1 or not isinstance(terms[0], dict)
+                or terms[0].get('burden_units') != row.coin_units):
+            raise ValidationError('积分协商退款承担基数凭证不一致')
+        values['provider_burden_basis'] = row.provider_burden_basis
     prior_equivalent = 0
     if row.prior_refund_id:
         prior = row.prior_refund
@@ -341,8 +359,15 @@ def preview_locked(case_id, *, refund_equivalent_units):
             or sum(row.segment.original_share for row in snapshots) != attribution.original_amount + attribution.rounding_surplus):
         raise ValidationError('陪玩原价份额待核对')
     weights = {pk: by_account[pk].segment.original_share for pk in scope}
+    from .addon_settlement import has_paid_addons
+    includes_paid_addons = has_paid_addons(order)
+    uses_paid_coins = order.required_provider_count == 1 and not assets.is_final and not includes_paid_addons
     try:
-        burden = provider_refund_burden(refund_equivalent_units=refund_equivalent_units, original_price_weights=weights)
+        if uses_paid_coins:
+            burden = paid_coin_refund_burden(coin_units=assets.coin_units, original_price_weights=weights)
+        else:
+            burden = provider_refund_burden(refund_equivalent_units=refund_equivalent_units,
+                                            original_price_weights=weights)
     except RefundCalculationError as exc:
         raise ValidationError(str(exc)) from exc
     from .addon_main_deduction import deductions_at
@@ -366,8 +391,7 @@ def preview_locked(case_id, *, refund_equivalent_units):
         provider_external_units=external, inviter_rate=rate, allocated_units=funding.allocated,
         rounding_reserved_units=burden.rounding_to_store_units)
     combined_post = None
-    from .addon_settlement import has_paid_addons
-    if has_paid_addons(order):
+    if includes_paid_addons:
         from .addon_funding import include_paid_addons
         from .refunded_addon_funding import combine_refunded_funding
         try:
@@ -389,6 +413,7 @@ def preview_locked(case_id, *, refund_equivalent_units):
             'coin_units': assets.coin_units, 'points_hundredths': assets.point_hundredths,
             'returned_prepaid_units': sources.prepaid_units, 'returned_gift_units': sources.gift_units,
             'returned_compensation_units': sources.compensation_units, 'is_final': assets.is_final,
+            'provider_burden_basis': PAID_COINS_V1 if uses_paid_coins else None,
             'provider_terms': terms, 'rounding_to_store_units': burden.rounding_to_store_units,
             'original_required_units': funding.required, 'conditional_funding_if_recovered': post,
             'conditional_release_parts': releases, 'conditional_combined_funding': combined_post}

@@ -324,7 +324,9 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     points_refund = not addon and needs_integrated_processing(order)
     if points_refund:
         from rest_framework.exceptions import ValidationError as RestValidationError
+        from orders.models import PointsNegotiationPosting
         from orders.points_checkout_test import require_isolated_checkout
+        from orders.points_negotiation_preview import provider_burden_base, verified_asset_terms
         from orders.points_service_refund import verify_refund_history_locked
         from orders.points_business_access import permits
         formal = (permits(order, phase='refund', kind='service') or permits(order, phase='refund', kind='addon')
@@ -335,11 +337,13 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
             if not formal:
                 require_isolated_checkout()
             proof = verify_refund_history_locked(refund.pk)
-            if formal:
-                from orders.models import PointsNegotiationPosting
+            allowed_amount = proof.equivalent_units
+            posting = PointsNegotiationPosting.objects.select_for_update().select_related(
+                'proposal__case').filter(points_refund=proof).first()
+            points_terms = getattr(posting.proposal, 'points_terms', None) if posting else None
+            uses_paid_coins = points_terms is not None and points_terms.provider_burden_basis is not None
+            if formal or uses_paid_coins:
                 from orders.negotiation_proposals import _verified, _decisions
-                posting = PointsNegotiationPosting.objects.select_for_update().select_related(
-                    'proposal__case').filter(points_refund=proof).first()
                 if not posting or posting.proposal.status != 'ACCEPTED':
                     raise ValueError('积分退款协商凭证缺失')
                 _verified(posting.proposal.case, posting.proposal)
@@ -347,9 +351,13 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
                 terms = [row for row in posting.proposal.provider_terms if row.get('account_id') == profile.account_id]
                 if len(terms) != 1 or amount > terms[0].get('additional_units', 0):
                     raise ValueError('积分退款协商押金承担不一致')
+                if uses_paid_coins:
+                    assets = verified_asset_terms(posting.proposal)
+                    if assets['coin_units'] != proof.coin_units:
+                        raise ValueError('积分退款店币凭证与协商方案不一致')
+                    allowed_amount = provider_burden_base(proof.equivalent_units, assets)
         except RestValidationError as exc:
             raise ValueError('积分退款凭证不完整，请先核对') from exc
-        allowed_amount = proof.equivalent_units
     refund_account_id = refund.operator_id if addon else refund.operator_account_id
     refund_legacy_id = refund.legacy_operator_id if addon else refund.operator_id
     if (refund_account_id != operator_account.pk or refund_legacy_id != getattr(operator, 'pk', None)

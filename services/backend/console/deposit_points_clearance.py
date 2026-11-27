@@ -7,6 +7,8 @@ from copy import copy
 
 from rest_framework.exceptions import ValidationError
 
+from orders.points_negotiation_preview import provider_burden_base
+
 
 def _followup_assets_without_locks(proposal, proof):
     """Reconstruct the second refund from its original, already-posted payment."""
@@ -135,7 +137,8 @@ def verified_unaffected_points_refund(refund, account_id):
                     term['original_income_units'], term['burden_units'], term['retained_units'])
                 and share.burden == share.pending_deduction + share.wallet_deduction + share.deposit_deduction
                 for share, term in zip(shares, terms))
-            and posting.rounding_to_store_units == sum(share.burden for share in shares) - proposal.refund_units
+            and posting.rounding_to_store_units ==
+                sum(share.burden for share in shares) - provider_burden_base(proposal.refund_units, assets)
             and refund.recovered_amount == sum(share.wallet_deduction + share.deposit_deduction for share in shares))
     except (ValidationError, SettlementError, ObjectDoesNotExist,
             TypeError, ValueError, AttributeError, KeyError):
@@ -399,7 +402,8 @@ def verified_refunded_person(order, assignment):
                         or source.operator_account_id != posting.operator_id or source.operator_id != refund.operator_id
                         or source.reversal_of_id or source.reversals.exists()):
                     return True, None
-        if (posting.rounding_to_store_units != sum(share.burden for share in shares) - proposal.refund_units
+        if (posting.rounding_to_store_units !=
+                sum(share.burden for share in shares) - provider_burden_base(proposal.refund_units, assets)
                 or refund.recovered_amount != sum(share.wallet_deduction + share.deposit_deduction for share in shares)):
             return True, None
         people = list(OrderPointsRefundSettlementPerson.objects.filter(

@@ -949,14 +949,18 @@ class PointsFundingPlatformRecoveryTests(TestCase):
     quoted_payload = PointsCheckoutIntegrationTests.quoted_payload
     create_assigned_points_order = PointsCheckoutIntegrationTests.create_assigned_points_order
 
-    def setUp(self):
+    def setUp(self, *, principal=None, gift=0, commission_rate=None):
         from stores import test_platform_pass_repayment as platform_tests
         from uuid import uuid4
         platform_tests.PlatformPassRepaymentTests.setUp(self)
         self.platform_client = self.client
         with store_context(self.second):
             quote_tests.PointsServiceQuoteTest.setUp(self)
-            quote_tests.seed_recharge(self.wallet)
+            quote_tests.seed_recharge(self.wallet, principal=principal, gift=gift)
+            if commission_rate is not None:
+                self.service.commission_override = True
+                self.service.commission_rate = commission_rate
+                self.service.save(update_fields=['commission_override', 'commission_rate'])
             self.client = APIClient(HTTP_HOST='xa.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
             self.order, _ = self.create_assigned_points_order()
         self.client = self.platform_client

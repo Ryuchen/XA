@@ -1,6 +1,9 @@
 from django.test import SimpleTestCase
 
-from orders.refund_math import RefundCalculationError, payment_refund, provider_refund_burden, wallet_source_refund
+from orders.refund_math import (
+    RefundCalculationError, paid_coin_refund_burden, payment_refund, provider_refund_burden,
+    wallet_source_refund,
+)
 
 
 class RefundPaymentMathTests(SimpleTestCase):
@@ -41,6 +44,15 @@ class RefundPaymentMathTests(SimpleTestCase):
 
 
 class RefundProviderBurdenMathTests(SimpleTestCase):
+    def test_points_paid_order_charges_only_the_returned_coins(self):
+        for equivalent, coins, points in [(500, 400, 10000), (10, 0, 200)]:
+            with self.subTest(equivalent=equivalent):
+                assets = payment_refund(paid_coin_units=800, paid_point_hundredths=20000,
+                                        point_value_units=200, refund_equivalent_units=equivalent)
+                self.assertEqual((assets.coin_units, assets.point_hundredths), (coins, points))
+                burden = paid_coin_refund_burden(coin_units=assets.coin_units, original_price_weights={1: 1000})
+                self.assertEqual((burden.amounts, burden.rounding_to_store_units), ({1: coins}, 0))
+
     def test_two_equal_providers_each_round_up_and_store_receives_difference(self):
         result = provider_refund_burden(refund_equivalent_units=510, original_price_weights={1: 500, 2: 500})
         self.assertEqual(result.amounts, {1: 260, 2: 260})

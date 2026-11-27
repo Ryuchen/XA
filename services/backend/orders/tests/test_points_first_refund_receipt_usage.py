@@ -36,11 +36,13 @@ from users.receipt_usage_sources import verify_allocations_locked
 @skipUnless('store_b' in settings.DATABASES, 'requires two isolated stores')
 class FirstNegotiationReceiptUsageTest(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
-    setUp = base.PointsRealRechargeClosureTest.setUp
     payload = base.PointsRealRechargeClosureTest.payload
     quoted_payload = base.PointsRealRechargeClosureTest.quoted_payload
     fund = base.PointsRealRechargeClosureTest.fund
     verify = base.PointsRealRechargeClosureTest.verify
+
+    def setUp(self):
+        base.PointsRealRechargeClosureTest.setUp(self, recharge_gift=2300, commission_rate=65)
 
     def test_shared_receipt_first_refund_release_is_atomic_and_replayable(self):
         pass_refund = platform_tests.PlatformPassRepaymentTests.setup_refunds(self)[0]
@@ -160,10 +162,10 @@ class FirstNegotiationReceiptUsageTest(TestCase):
                     self.assertFalse(short['executable'])
                     self.assertFalse(short['read_only_points'])
                     with transaction.atomic(), override_settings(REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False):
-                        EscortProfile.objects.filter(account_id=assignment.provider_account_id).update(deposit_paid=1000)
+                        EscortProfile.objects.filter(account_id=assignment.provider_account_id).update(deposit_paid=1760)
                         deposit = manager.get(case_url + 'negotiation-funding/', high_amount).data['data']
                         self.assertTrue(deposit['book_amounts_sufficient'])
-                        self.assertEqual(deposit['providers'][0]['deposit_units'], 1000)
+                        self.assertEqual(deposit['providers'][0]['deposit_units'], 1760)
                         self.assertFalse(deposit['executable'])
                         transaction.set_rollback(True)
                     viewer_preview = support_only.get(case_url + 'negotiation-preview/', amount).data['data']
@@ -181,7 +183,7 @@ class FirstNegotiationReceiptUsageTest(TestCase):
                     self.assertFalse(order.refund_records.exists())
                 proposal = manager.post(case_url + 'negotiation-proposal/', {
                     'request_id': 'receipt-main-proposal', 'expected_version': 0, 'refund_units': 3000,
-                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 1800}],
+                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 100}],
                     'explanation': '双方确认部分退款'}, format='json')
                 self.assertEqual(proposal.data['code'], 0, proposal.data)
                 proposal_id = proposal.data['data']['id']
@@ -233,6 +235,7 @@ class FirstNegotiationReceiptUsageTest(TestCase):
                     self.assertGreater(state.released_units, 0)
                     self.assertEqual(state.pass_units, 100)
                     release = OrderPointsFundingRelease.objects.get()
+                    self.assertEqual(release.amount, 200)
                     self.assertEqual(state.released_units, 100 + release.amount)
                     with transaction.atomic():
                         AfterSale.objects.filter(pk=case_id).update(

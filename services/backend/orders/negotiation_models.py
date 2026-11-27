@@ -60,6 +60,7 @@ class PointsNegotiationTerms(models.Model):
     gift_units = models.PositiveIntegerField()
     compensation_units = models.PositiveIntegerField()
     is_final = models.BooleanField(default=False)
+    provider_burden_basis = models.CharField(max_length=16, null=True, blank=True, editable=False)
     segment_pending_plan = models.JSONField(null=True, blank=True)
     addon_pending_plan = models.JSONField(null=True, blank=True)
     round_context = models.JSONField(null=True, blank=True)

@@ -50,6 +50,7 @@ def finish_preapproved_unpaid(test, *, order, case_id, buyer, account, accounts,
     order.refresh_from_db()
     test.assertEqual((order.status, order.payment_status), ('COMPLETED', 'PARTIALLY_REFUNDED'))
     test.assertFalse(order.providers.filter(settled_at__isnull=False).exists())
+    test._exercise_preapproved_unpaid[0] += timedelta(seconds=1)
     # A's scope is closed. A low-star review of B opens B's independent case.
     low = boss.post('/api/orders/evaluate/', {'order_id': order.pk, 'provider_account_id': accounts[1].pk,
         'score': 1, 'skill_score': 5, 'attitude_score': 5, 'communication_score': 5}, format='json')
@@ -78,6 +79,7 @@ def finish_preapproved_unpaid(test, *, order, case_id, buyer, account, accounts,
             accepted = actor.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
                                   {'proposal_id': proposal_id, 'accepted': True}, format='json')
             test.assertEqual(accepted.data['code'], 0, accepted.data)
+        test._exercise_preapproved_unpaid[0] += timedelta(seconds=1)
         result = client.post(execution_url, {'proposal_id': proposal_id,
             'client_request_id': 'preapproved-unpaid-refund'}, format='json')
         test.assertEqual(result.data['code'], 0, result.data)

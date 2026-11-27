@@ -40,7 +40,7 @@ class PointsRealRechargeClosureTest(TestCase):
     fund = integration.PointsFundingPlatformRecoveryTests.fund
     verify = integration.PointsFundingPlatformRecoveryTests.verify
 
-    def setUp(self):
+    def setUp(self, *, recharge_gift=0, commission_rate=None):
         platform_tests.PlatformPassRepaymentTests.setUp(self)
         self.platform_client = self.client
         with store_context(self.second):
@@ -49,6 +49,13 @@ class PointsRealRechargeClosureTest(TestCase):
             # a real, isolated staff recharge before any order is submitted.
             self.wallet.balance = 0
             self.wallet.save(update_fields=['balance'])
+            if recharge_gift:
+                from engagement.models import RechargePackage
+                RechargePackage.objects.create(amount=8000, gift_amount=recharge_gift, active=True)
+            if commission_rate is not None:
+                self.service.commission_override = True
+                self.service.commission_rate = commission_rate
+                self.service.save(update_fields=['commission_override', 'commission_rate'])
             self.profile.points_balance = 0
             self.profile.save(update_fields=['points_balance'])
             change_points(self.profile, 15000, 'isolated-points-closure:award',
@@ -62,7 +69,7 @@ class PointsRealRechargeClosureTest(TestCase):
             quote = admin.get('/api/admin/wallets/recharge-quote/', {'amount': 8000})
             self.assertEqual(quote.status_code, 200, quote.data)
             result = admin.post('/api/admin/wallets/recharge/', {
-                'account_id': self.account.pk, 'amount': 8000, 'gift_amount': 0,
+                'account_id': self.account.pk, 'amount': 8000, 'gift_amount': recharge_gift,
                 'trade_no': 'isolated-points-closure', 'client_request_id': 'isolated-points-closure',
                 'bonus_version': quote.data['data']['version'],
             }, format='json')
@@ -80,6 +87,8 @@ class PointsRealRechargeClosureTest(TestCase):
             get_wallet(account=provider_account, user=provider)
             payload = {**self.payload(), 'dispatch_mode': 'BOSS_SELECT', 'dispatch_route': 'PUBLIC',
                        'provider_ids': [provider_account.pk]}
+            if recharge_gift:
+                payload['gift_balance_amount'] = recharge_gift
             quote = self.client.post('/api/orders/quote/', payload, format='json')
             self.assertEqual(quote.status_code, 200, quote.data)
             self.assertEqual(quote.data['code'], 0, quote.data)

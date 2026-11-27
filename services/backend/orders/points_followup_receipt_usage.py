@@ -16,7 +16,7 @@ def facts(row):
     from .points_followup_revision import FIELDS, _facts, revision_hash_matches
     from .points_funding_revision import plan_unpaid_funding_revision, plan_funding_revision
     from .points_negotiation_execution import participant_digest
-    from .points_negotiation_preview import asset_digest, funding_after_refund
+    from .points_negotiation_preview import asset_digest, funding_after_refund, verified_asset_terms
     from .negotiation_proposals import _digest as proposal_digest, _snapshot_terms
     from .refunds import request_fingerprint
     from copy import copy
@@ -56,16 +56,26 @@ def facts(row):
     if not initial:
         raise ValidationError('原退款补资分配不存在')
     first_terms = first.proposal.points_terms
-    first_assets = {'redemption_id': first_terms.redemption_id, 'coin_units': first_terms.coin_units,
+    first_assets = {
+        'redemption_id': first_terms.redemption_id, 'coin_units': first_terms.coin_units,
         'points_hundredths': first_terms.points_hundredths, 'prepaid_units': first_terms.prepaid_units,
         'gift_units': first_terms.gift_units, 'compensation_units': first_terms.compensation_units,
-        'is_final': first_terms.is_final}
-    if (first_terms.prior_refund_id or first_terms.evidence_hash != asset_digest(first.proposal, first_assets)
+        'is_final': first_terms.is_final,
+    }
+    if (first_terms.prior_refund_id
             or (first_terms.redemption_id, first_terms.coin_units, first_terms.points_hundredths,
                 first_terms.prepaid_units, first_terms.gift_units, first_terms.compensation_units, first_terms.is_final)
             != (prior.redemption_id, prior.coin_units, prior.points_hundredths, prior.prepaid_units,
                 prior.gift_units, prior.compensation_units, prior.is_final)):
         raise ValidationError('首次退款构成凭证不一致')
+    if first_terms.provider_burden_basis is None:
+        if first_terms.evidence_hash != asset_digest(first.proposal, first_assets):
+            raise ValidationError('首次退款构成凭证不一致')
+    else:
+        try:
+            verified_asset_terms(first.proposal)
+        except RestValidationError as exc:
+            raise ValidationError('首次退款构成凭证不一致') from exc
     first_fact = first_negotiation_release_facts(SimpleNamespace(
         posting=first, allocation=initial, pk=0, amount=0, read_receipt_id=allocation.receipt_id))
     # New purchases are distinct post-main events even when they release zero.

@@ -3,9 +3,11 @@ from copy import copy
 from datetime import datetime
 
 from django.db import DatabaseError
+from rest_framework.exceptions import ValidationError
 
 from .grab_refunded_facts import VerifiedCoinRefund
 from .models import OrderPointsRedemption, OrderPointsRefund, OrderRefund, PointsNegotiationPosting
+from .points_negotiation_preview import provider_burden_base, verified_asset_terms
 from .refund_math import RefundCalculationError, payment_refund
 
 
@@ -77,13 +79,23 @@ def points_burdens(order, refund_ids, members):
     allowed = set(members)
     totals, ended = {account_id: 0 for account_id in allowed}, {}
     postings = list(PointsNegotiationPosting.objects.filter(points_refund__refund_id__in=refund_ids)
-                    .select_related('proposal__case', 'points_refund__refund').prefetch_related('shares__assignment', 'proposal__decisions'))
+                    .select_related('proposal__case', 'proposal__points_terms', 'points_refund__refund')
+                    .prefetch_related('shares__assignment', 'proposal__decisions'))
     if len(postings) != len(refund_ids):
         return None
     for posting in postings:
         from .negotiation_proposals import _digest
         from .points_negotiation_execution import participant_digest
         proposal, proof = posting.proposal, posting.points_refund
+        assets = None
+        terms_evidence = getattr(proposal, 'points_terms', None)
+        if terms_evidence and terms_evidence.provider_burden_basis is not None:
+            try:
+                assets = verified_asset_terms(proposal)
+            except ValidationError:
+                return None
+            if assets['coin_units'] != proof.coin_units:
+                return None
         shares, decisions = list(posting.shares.all()), list(proposal.decisions.all())
         episode = copy(proposal.case)
         episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
@@ -104,7 +116,8 @@ def points_burdens(order, refund_ids, members):
                           (terms[row.account_id].get('original_income_units'), terms[row.account_id].get('burden_units'),
                            terms[row.account_id].get('retained_units'))
                        for row in shares)
-                or sum(row.burden for row in shares) != proof.equivalent_units + posting.rounding_to_store_units
+                or sum(row.burden for row in shares) !=
+                    provider_burden_base(proof.equivalent_units, assets) + posting.rounding_to_store_units
                 or {(row.account_id, row.role) for row in decisions if row.accepted} !=
                    {(order.customer_account_id, 'BOSS')} | {(row.account_id, 'PROVIDER') for row in shares}
                 or any(row.accepted is not True for row in decisions)):

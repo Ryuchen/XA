@@ -364,6 +364,8 @@ def first_negotiation_release_facts(row):
     from orders.models import OrderPointsFundingReleaseEvidence, PointsFirstRefundPaidPersonEvidence
     from orders.points_funding_release import first_release_hash_matches
     from orders.points_negotiation_execution import participant_digest
+    from orders.points_negotiation_preview import verified_asset_terms
+    from rest_framework.exceptions import ValidationError as RestValidationError
     from orders.points_funding_allocation import plan_release, PointsFundingAllocationError
     posting, allocation = row.posting, row.allocation
     read_receipt_id = getattr(row, 'read_receipt_id', allocation.receipt_id)
@@ -388,6 +390,12 @@ def first_negotiation_release_facts(row):
                 proof.prepaid_units, proof.gift_units, proof.compensation_units, proof.is_final)
             or not first_release_hash_matches(evidence, posting)):
         raise ValidationError('首次积分退款释放来源凭证异常')
+    uses_paid_coins = terms.provider_burden_basis is not None
+    if uses_paid_coins:
+        try:
+            verified_asset_terms(proposal)
+        except RestValidationError as exc:
+            raise ValidationError('首次积分退款承担凭证异常') from exc
     from orders.models import OrderPointsSettlement
     original = OrderPointsSettlement.objects.filter(order_id=redemption.order_id,
         pk=evidence.original_settlement_id).first() if evidence.original_settlement_id else None
@@ -401,7 +409,6 @@ def first_negotiation_release_facts(row):
     if OrderOriginalShareTransfer.objects.filter(
             previous_segment__attribution__order_id=redemption.order_id).exists():
         from orders.points_pretransfer_refund_source import verify_participants_locked
-        from rest_framework.exceptions import ValidationError as RestValidationError
         try:
             verify_participants_locked(posting,
                 receipt_id=read_receipt_id)
@@ -461,6 +468,11 @@ def first_negotiation_release_facts(row):
         tx = share.wallet_transaction
         deficit = share.deposit_deficit
         deposit_tx = deficit.source_store_transaction if deficit else None
+        if uses_paid_coins and (len(shares) != 1 or share.burden != proof.coin_units
+                or share.burden != share.pending_deduction + share.wallet_deduction + share.deposit_deduction
+                or posting.rounding_to_store_units
+                or bool(tx) != bool(share.wallet_deduction) or bool(deficit) != bool(share.deposit_deduction)):
+            raise ValidationError('首次积分退款承担流水异常')
         if share.wallet_deduction and (not tx or tx.order_id != redemption.order_id
                 or tx.wallet.account_id != share.account_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
                 or tx.amount != -share.wallet_deduction or tx.balance_before != share.wallet_available_before

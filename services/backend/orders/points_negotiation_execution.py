@@ -19,7 +19,9 @@ from .financial_lock import lock_order_money
 from .models import NegotiationProposal
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
 from .points_checkout_test import require_isolated_checkout
-from .points_negotiation_preview import asset_terms, combined_funding_sufficient, preview_locked, verified_asset_terms
+from .points_negotiation_preview import (
+    asset_terms, combined_funding_sufficient, preview_locked, provider_burden_base, verified_asset_terms,
+)
 from .refunds import authorized_refund
 
 
@@ -267,7 +269,9 @@ def _verify_posting_core_locked(posting):
                 or row.burden != row.pending_deduction + row.wallet_deduction + row.deposit_deduction):
             raise ValidationError('陪玩退款承担与已确认方案不一致')
         tx = row.wallet_transaction
-        if row.wallet_deduction and (not tx or tx.wallet.account_id != row.account_id
+        if bool(tx) != bool(row.wallet_deduction):
+            raise ValidationError('陪玩钱包扣款流水异常')
+        if tx and (tx.wallet.account_id != row.account_id
                 or tx.wallet.user_id != row.assignment.provider_id or tx.order_id != case.order_id
                 or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS' or tx.amount != -row.wallet_deduction
                 or tx.balance_before != row.wallet_available_before
@@ -275,9 +279,11 @@ def _verify_posting_core_locked(posting):
                 or tx.operator_id != refund.operator_id or tx.reversal_of_id or tx.reversals.exists()):
             raise ValidationError('陪玩钱包扣款流水异常')
         deficit = row.deposit_deficit
-        if row.deposit_deduction:
+        if bool(deficit) != bool(row.deposit_deduction):
+            raise ValidationError('陪玩退款押金凭证异常')
+        if deficit:
             from wallet.refund_deposit import _verify_direct_deficit
-            if (not deficit or deficit.refund_id != refund.pk or deficit.account_id != row.account_id
+            if (deficit.refund_id != refund.pk or deficit.account_id != row.account_id
                     or deficit.amount != row.deposit_deduction
                     or deficit.profile.user_id != row.assignment.provider_id
                     or deficit.source_store_transaction.operator_account_id != posting.operator_id
@@ -299,7 +305,8 @@ def _verify_posting_core_locked(posting):
     if (segment_plan is not None and not isinstance(segment_plan, list)) or (
             sorted(segments, key=key) != sorted(segment_plan or [], key=key)):
         raise ValidationError('积分协商逐段承担与确认方案不一致')
-    if (posting.rounding_to_store_units != sum(row.burden for row in rows) - proposal.refund_units
+    if (posting.rounding_to_store_units != sum(row.burden for row in rows)
+            - provider_burden_base(proposal.refund_units, assets)
             or refund.recovered_amount != sum(row.wallet_deduction + row.deposit_deduction for row in rows)):
         raise ValidationError('积分协商退款承担合计异常')
     return posting

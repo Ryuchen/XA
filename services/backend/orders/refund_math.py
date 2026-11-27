@@ -121,6 +121,16 @@ def provider_refund_burden(*, refund_equivalent_units, original_price_weights: M
     participants or original shares from later payments or today's catalog.
     """
     requested = _whole_coin(refund_equivalent_units, '退款等值', positive=True)
+    return _allocate_provider_burden(requested, original_price_weights)
+
+
+def paid_coin_refund_burden(*, coin_units, original_price_weights: Mapping[int, int]):
+    """Allocate the store coins actually returned, including a points-only refund."""
+    requested = _whole_coin(coin_units, '本次退回店币')
+    return _allocate_provider_burden(requested, original_price_weights)
+
+
+def _allocate_provider_burden(requested, original_price_weights):
     if not isinstance(original_price_weights, Mapping) or not original_price_weights:
         raise RefundCalculationError('缺少可核验的陪玩原价份额')
     for key, weight in original_price_weights.items():

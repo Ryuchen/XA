@@ -539,7 +539,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             case_id = opened.data['data']['id']
             proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
                 'request_id': 'refund-funding-proposal', 'expected_version': 0, 'refund_units': 1000,
-                'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 3800}],
+                'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 4140}],
                 'explanation': '保留服务并按构成退款'}, format='json')
             self.assertEqual(proposal.data['code'], 0, proposal.data)
             proposal_id = proposal.data['data']['id']
@@ -552,16 +552,13 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertEqual(posted.data['code'], 0, posted.data)
             result = verify_order_funding(order.pk)
             self.assertEqual((result.required, result.allocated, result.remaining, result.fully_funded),
-                             (460, initial, 460 - initial, False))
+                             (800, initial, 800 - initial, False))
         if not finish_funding:
             return order.pk, player
-        allocation = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 460 - initial}
-        response = self.fund(allocation)
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(self.fund(allocation).data, response.data)
+        self._fund_refund_shortfall(order.pk, required=800, allocated=initial)
         with store_context(self.second), transaction.atomic():
             result = verify_order_funding(self.order.pk)
-            self.assertEqual((result.required, result.allocated, result.remaining, result.fully_funded), (460, 460, 0, True))
+            self.assertEqual((result.required, result.allocated, result.remaining, result.fully_funded), (800, 800, 0, True))
             from orders.models import OrderPointsFundingReleaseEvidence
             from orders.points_funding_plan import PointsFundingPlanError
             with override_settings(SERVICE_POINTS_REFUNDED_FUNDING_TESTING=False):
@@ -579,6 +576,27 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             HTTP_AUTHORIZATION='Bearer ' + self.token)
         self.assertEqual(crossed.status_code, 404)
         return order.pk, player
+
+    def _fund_refund_shortfall(self, order_id, *, required, allocated):
+        from uuid import uuid4
+        from stores import test_platform_pass_repayment as platform_tests
+
+        allocation = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 500 - allocated}
+        response = self.fund(allocation)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.fund(allocation).data, response.data)
+        extra = platform_tests.PlatformPassRepaymentTests.post(self, 'xinan', {
+            **self.data, 'request_id': str(uuid4()), 'external_reference': f'REFUND-FUNDING-{order_id}',
+            'amount': required - 500,
+        })
+        self.assertEqual(extra.status_code, 200, extra.data)
+        claim = extra.data['data']['claim_id']
+        checked = platform_tests.PlatformPassRepaymentTests.action(self, claim, 'verify', {'request_id': str(uuid4())})
+        self.assertEqual(checked.status_code, 200, checked.data)
+        result = self.client.post(f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation',
+            {'request_id': str(uuid4()), 'order_id': order_id, 'amount': required - 500}, format='json',
+            HTTP_AUTHORIZATION='Bearer ' + self.token)
+        self.assertEqual(result.status_code, 200, result.data)
 
     @override_settings(SERVICE_POINTS_NEGOTIATION_AGREEMENT_TESTING=True,
                        SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
@@ -636,7 +654,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(reviewer_account)[0])
             audited = reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
             self.assertEqual(audited.data['code'], 0, audited.data)
-            report.refresh_from_db(); self.assertEqual(report.payout_amount, 3800)
+            report.refresh_from_db(); self.assertEqual(report.payout_amount, 4140)
             assignment = OrderProvider.objects.get(order=order)
             profile = assignment.provider.escort_profile
             profile.deposit_mode = 'CASH'; profile.deposit_paid = 0; profile.deposit_required = 10000
@@ -671,8 +689,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                     self.assertFalse(process_order(order_id))
                     self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
             self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())
-        funded = self.fund({'request_id': str(uuid4()), 'order_id': order_id, 'amount': 160})
-        self.assertEqual(funded.status_code, 200, funded.data)
+        self._fund_refund_shortfall(order_id, required=800, allocated=300)
         with store_context(self.second), patch('django.utils.timezone.now', return_value=report.submitted_at + timedelta(hours=71)):
             with transaction.atomic():
                 self.assertEqual(settle_order(Order.objects.select_for_update().get(pk=order_id)), [])
@@ -695,7 +712,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             order.refresh_from_db()
             self.assertEqual(order.settled_at, now)
             person = OrderPointsRefundSettlementPerson.objects.get()
-            self.assertEqual((person.amount, person.income_transaction.amount), (3800, 3800))
+            self.assertEqual((person.amount, person.income_transaction.amount), (4140, 4140))
             deficit.refresh_from_db(); permit.refresh_from_db()
             application = RefundDepositIncomeApplication.objects.get(source_transaction=person.income_transaction)
             self.assertEqual((deficit.remaining, application.applied_amount, permit.close_reason), (0, 200, 'GAP_PAID'))
@@ -752,31 +769,33 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                     self.assertEqual(evidence.awarded_points, 0)
                     self.assertEqual((evidence.net_paid_units, evidence.net_principal_units), (3340, 3340))
                     transaction.set_rollback(True)
-                from engagement.models import LicenseConsumptionPointsDecision
+                from engagement.models import LicenseConsumptionPointsDecision, LicenseRefundVipDecision
                 for unavailable in (False, True):
                     from contextlib import nullcontext
                     from django.db import DatabaseError
                     failure = (patch('stores.license_status.status_for_store', side_effect=DatabaseError('offline'))
                                if unavailable else nullcontext())
                     with transaction.atomic(), override_settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True), failure:
-                        self.assertTrue(process_order(order.pk))
+                        self.assertFalse(process_order(order.pk))
                         evidence = RefundedPointsConsumptionEvidence.objects.get(settlement__posting__proposal__case__order=order)
-                        self.assertTrue(evidence.vip_eligible)
+                        self.assertFalse(evidence.vip_eligible)
                         self.assertFalse(evidence.points_eligible)
                         self.assertEqual(evidence.awarded_points, 0)
-                        decision = LicenseConsumptionPointsDecision.objects.get(order=order)
-                        self.assertEqual(decision.outcome, 'UNKNOWN' if unavailable else 'DENY')
+                        self.assertIsNone(evidence.confirmation_id)
+                        vip_decision = LicenseRefundVipDecision.objects.get(order=order)
+                        self.assertEqual(vip_decision.outcome, 'UNKNOWN' if unavailable else 'DENY')
                         self.assertEqual((evidence.net_paid_units, evidence.net_principal_units), (3340, 3340))
                         self.assertFalse(PointLedger.objects.filter(order=order, kind='CONSUMPTION').exists())
                         if unavailable:
                             from uuid import uuid4
                             from engagement.license_points_review import resolve_locked
-                            from engagement.refunded_points_confirmation import verify_evidence_locked
-                            review = resolve_locked(decision.pk, request_id=uuid4(), actor_id=uuid4(),
-                                outcome='ALLOW', reason='已核对实销时有效授权')
-                            self.assertEqual(review.awarded_points, 3340)
-                            self.assertEqual(verify_evidence_locked(evidence).pk, evidence.pk)
-                            self.assertFalse(process_order(order.pk))
+                            decision = LicenseConsumptionPointsDecision.objects.get(order=order)
+                            self.assertEqual(decision.outcome, 'UNKNOWN')
+                            with self.assertRaises(ValidationError):
+                                resolve_locked(decision.pk, request_id=uuid4(), actor_id=uuid4(),
+                                    outcome='ALLOW', reason='缺少授权下的实销复核')
+                        else:
+                            self.assertFalse(LicenseConsumptionPointsDecision.objects.filter(order=order).exists())
                         transaction.set_rollback(True)
                 with patch.object(RefundedPointsConsumptionEvidence, 'save', side_effect=RuntimeError('模拟会员凭证失败')):
                     with self.assertRaisesMessage(RuntimeError, '模拟会员凭证失败'):
@@ -814,6 +833,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
         from orders.models import OrderPointsRefundSettlement
         from orders.services import settle_order
         from orders.tests.factories import make_boss_type
+        from orders.tests.test_points_redemption_preview import seed_recharge
         from wallet.models import ProviderReport
         with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second):
             Transaction.objects.filter(order_id=self.order.pk, tx_type='PAY').update(created_at=timezone.now() - timedelta(days=2))
@@ -824,6 +844,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             buyer_account.save(update_fields=['boss_type', 'inviter', 'inviter_commission_rate'])
             buyer_wallet = get_wallet(user=buyer, account=buyer_account)
             buyer_wallet.balance = 8000; buyer_wallet.save(update_fields=['balance'])
+            seed_recharge(buyer_wallet)
             MemberProfile.objects.create(account=buyer_account, points_balance=15000)
             service = make_service(price=10000)
             coupon = Coupon.objects.create(name='推荐退款测试券', discount_type='DIRECT', amount=3000)
@@ -834,7 +855,8 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertEqual(options.data['code'], 0, options.data)
             payload = {'service_id': service.pk, 'preview_points_hundredths': 15000,
                 'discount_selection_token': options.data['data']['options'][0]['selection_token'],
-                'client_request_id': 'points-referral-order'}
+                'client_request_id': 'points-referral-order', 'dispatch_mode': 'BOSS_SELECT',
+                'dispatch_route': 'PUBLIC'}
             quote = boss.post('/api/orders/quote/', payload, format='json')
             self.assertEqual(quote.data['code'], 0, quote.data)
             payload.pop('preview_points_hundredths')
@@ -850,7 +872,9 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             provider.escort_profile.account = provider_account; provider.escort_profile.save(update_fields=['account'])
             player = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(provider_account)[0])
-            grabbed = player.post(f'/api/orders/orders/{order.pk}/grab/', {}, format='json')
+            from orders.tests.test_points_checkout_integration import upload_recording
+            grabbed = player.post(f'/api/orders/orders/{order.pk}/grab/',
+                                  {'recording_id': upload_recording(player)}, format='json')
             self.assertEqual(grabbed.data['code'], 0, grabbed.data)
             application = OrderApplication.objects.get(order=order, applicant=provider_account)
             chosen = boss.post(f'/api/orders/orders/{order.pk}/applications/{application.pk}/select/', {}, format='json')
@@ -868,7 +892,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             case_id = opened.data['data']['id']
             proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
                 'request_id': 'points-referral-proposal', 'expected_version': 0, 'refund_units': 3000,
-                'provider_terms': [{'account_id': provider_account.pk, 'retained_units': 1800}],
+                'provider_terms': [{'account_id': provider_account.pk, 'retained_units': 2800}],
                 'explanation': '双方确认部分退款'}, format='json')
             self.assertEqual(proposal.data['code'], 0, proposal.data)
             proposal_id = proposal.data['data']['id']
@@ -889,7 +913,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             prior_cost = points_negotiation_cost(order, paid_at, refunded_at)
             refund_cost = points_negotiation_cost(order, refunded_at, timezone.now() + timedelta(seconds=1))
             self.assertEqual(prior_cost, {'provider': 4800, 'referral': 400, 'gift_compensation': 0})
-            self.assertEqual(refund_cost, {'provider': -3000, 'referral': -200, 'gift_compensation': 0})
+            self.assertEqual(refund_cost, {'provider': -2000, 'referral': -200, 'gift_compensation': 0})
             day = timezone.localdate().isoformat()
             params = {'start_date': day, 'end_date': day}
             roi = client.get('/api/admin/operating-roi/', params)
@@ -897,7 +921,9 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             operating = roi.data['data']['operating']
             self.assertEqual((operating['net_consumption_fen'], operating['provider_cost_fen'],
                               operating['referral_cost_fen'], operating['refunded_points_value_fen']),
-                             (2000, 1800, 200, 1000), roi.data)
+                             (2000, 2800, 200, 1000), roi.data)
+            self.assertEqual(self.verify().status_code, 200)
+            self._fund_refund_shortfall(order.pk, required=1000, allocated=0)
             report = ProviderReport.objects.get(order=order, provider_account=provider_account)
             for kind in ('COMPLETION', 'RESULT'):
                 response = player.post(f'/api/wallet/reports/{report.pk}/images/',
@@ -918,7 +944,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 self.assertEqual(settle_order(Order.objects.select_for_update().get(pk=order.pk)), [])
                 settlement = OrderPointsRefundSettlement.objects.get(posting__proposal__case_id=case_id)
                 self.assertEqual((settlement.paid_units, settlement.provider_units, settlement.inviter_units,
-                                  settlement.store_units), (2000, 1800, 200, 0))
+                                  settlement.store_units), (2000, 2800, 200, 0))
                 self.assertEqual(settlement.inviter_transaction.wallet.account_id, inviter_account.pk)
                 self.assertEqual(settlement.inviter_transaction.amount, 200)
                 self.assertEqual(PointFundingLot.objects.get(account=inviter_account,
@@ -926,7 +952,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 self.assertEqual(Transaction.objects.filter(order=order, remark=f'推荐分佣：{order.order_no}').count(), 1)
             roi = client.get('/api/admin/operating-roi/', params)
             self.assertEqual((roi.data['data']['operating']['provider_cost_fen'],
-                              roi.data['data']['operating']['referral_cost_fen']), (1800, 200), roi.data)
+                              roi.data['data']['operating']['referral_cost_fen']), (2800, 200), roi.data)
 
     @override_settings(SERVICE_POINTS_NEGOTIATION_AGREEMENT_TESTING=True,
                        SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
@@ -956,8 +982,8 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
             recharge = client.post('/api/admin/wallets/recharge/', {
                 'account_id': account.pk, 'amount': 25000, 'gift_amount': 0,
-                'trade_no': 'points-double-recharge', 'proof_image': screenshot(),
-                'client_request_id': 'points-double-recharge',
+                'trade_no': f'points-double-recharge-{account.pk}', 'proof_image': screenshot(),
+                'client_request_id': f'points-double-recharge-{account.pk}',
             }, format='multipart')
             self.assertEqual(recharge.data['code'], 0, recharge.data)
             MemberProfile.objects.create(account=account, points_balance=15000)
@@ -2359,6 +2385,9 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
 
     def test_two_followup_refunds_share_one_platform_receipt(self):
         """Both orders use real checkout, approvals, payout and receipt APIs."""
+        from datetime import timedelta
+        from itertools import count
+        from django.utils import timezone
         from orders.models import OrderPointsFundingRelease
         from orders.points_funding_release import receipt_points_used_locked
 
@@ -2367,12 +2396,16 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
         def after_post(posting, revision, receipt):
             if not seen:
                 seen.append((posting.pk, revision.pk, receipt.pk))
+                started = timezone.now() + timedelta(seconds=1)
+                ticks = count()
                 # The outer invocation already enabled the decorator's test
                 # switches; re-enter the underlying method without reusing the
-                # same override_settings context manager instance.
-                with override_settings(SERVICE_POINTS_FOLLOWUP_AGREEMENT_TESTING=False,
-                                       SERVICE_POINTS_FOLLOWUP_EXECUTION_TESTING=False,
-                                       SERVICE_POINTS_FOLLOWUP_POSTING_TESTING=False):
+                # same settings context or freezing the new order's refund times.
+                with (override_settings(SERVICE_POINTS_FOLLOWUP_AGREEMENT_TESTING=False,
+                                        SERVICE_POINTS_FOLLOWUP_EXECUTION_TESTING=False,
+                                        SERVICE_POINTS_FOLLOWUP_POSTING_TESTING=False),
+                      patch('django.utils.timezone.now',
+                            side_effect=lambda: started + timedelta(microseconds=next(ticks)))):
                     with transaction.atomic():
                         self.test_double_order_requires_only_boss_and_affected_provider.__wrapped__(self)
                         transaction.set_rollback(True)
@@ -2423,6 +2456,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             preview = client.get(f'/api/admin/aftersales/{case_id}/negotiation-preview/', {'refund_units': 1000})
             self.assertTrue(preview.data['data']['agreement_available'])
             self.assertFalse(preview.data['data']['execution_available'])
+            self.assertEqual(preview.data['data']['provider_terms'][0]['burden_units'], 660)
             proposal_url = f'/api/admin/aftersales/{case_id}/negotiation-proposal/'
             full_body = {'request_id': 'points-agreement-full', 'expected_version': 0, 'refund_units': 6000,
                          'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 0}],
@@ -2438,8 +2472,9 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertEqual((full.data['data']['refund_coin_units'], full.data['data']['refund_points_hundredths'],
                               full.data['data']['refund_is_final']), (4000, 10000, True))
             full_id = full.data['data']['id']
+            self.assertIsNone(PointsNegotiationTerms.objects.get(proposal_id=full_id).provider_burden_basis)
             body = {'request_id': 'points-agreement-1', 'expected_version': 1, 'refund_units': 1000,
-                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 3800}],
+                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 4140}],
                     'explanation': '积分和店币按原构成退回'}
             counts_before = (Transaction.objects.count(), PointLedger.objects.count())
             result = client.post(proposal_url, body, format='json')
@@ -2448,8 +2483,10 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertEqual((proposal['refund_units'], proposal['refund_coin_units'],
                               proposal['refund_points_hundredths'], proposal['points_execution_available']),
                              (1000, 660, 1666, False))
+            self.assertEqual(proposal['rounding_to_store_units'], 0)
             terms = PointsNegotiationTerms.objects.get(proposal_id=proposal_id)
             self.assertEqual((terms.coin_units, terms.prepaid_units, terms.points_hundredths), (660, 660, 1666))
+            self.assertEqual(terms.provider_burden_basis, 'PAID_COINS_V1')
             self.assertEqual(client.post(proposal_url, body, format='json').data['data']['id'], proposal_id)
             user_url = f'/api/orders/orders/{order.pk}/negotiation-proposal/'
             stale = boss.post(user_url, {'proposal_id': full_id, 'accepted': True}, format='json')
@@ -2488,7 +2525,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             with override_settings(SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True), transaction.atomic():
                 prepared = prepare_locked(case_id, proposal_id, operator=staff)
                 item = prepared['providers'][0]
-                self.assertEqual((item['pending_units'], item['wallet_units'], item['deposit_units']), (1000, 0, 0))
+                self.assertEqual((item['pending_units'], item['wallet_units'], item['deposit_units']), (660, 0, 0))
                 self.assertEqual(prepared['calculation']['coin_units'], 660)
                 self.assertEqual(prepared['calculation']['points_hundredths'], 1666)
                 with self.assertRaises(ValidationError):
@@ -2507,24 +2544,49 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertNotEqual(denied.data.get('code', 400), 0, denied.data)
             self.assertEqual((Transaction.objects.count(), PointLedger.objects.count()), counts_before)
             self.assertFalse(order.refund_records.exists())
+            from orders.points_negotiation_termination import execute_and_terminate
+            with override_settings(SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
+                                   SERVICE_POINTS_NEGOTIATION_POSTING_TESTING=True,
+                                   SERVICE_POINTS_NEGOTIATION_TERMINATION_TESTING=True), transaction.atomic():
+                execution = dict(operator=staff, legacy_operator=admin, request_id='cash-burden-post')
+                posted = execute_and_terminate(case_id, proposal_id, **execution)
+                proof = posted.points_refund
+                share = posted.shares.get()
+                self.assertEqual((proof.coin_units, proof.coin_transaction.amount, proof.points_ledger.amount),
+                                 (660, 660, 1666))
+                self.assertEqual((share.burden, share.pending_deduction, share.retained_income), (660, 660, 4140))
+                self.assertEqual(execute_and_terminate(case_id, proposal_id, **execution).pk, posted.pk)
+                self.assertEqual(order.refund_records.count(), 1)
+                transaction.set_rollback(True)
             # An indivisible one-coin refund can return points but no coins.
             # Test it in a rolled-back savepoint to keep this flow independent.
             with override_settings(SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
-                                   SERVICE_POINTS_NEGOTIATION_POSTING_TESTING=True), transaction.atomic():
+                                   SERVICE_POINTS_NEGOTIATION_POSTING_TESTING=True,
+                                   SERVICE_POINTS_NEGOTIATION_TERMINATION_TESTING=True), transaction.atomic():
                 revised = client.post(proposal_url, {'request_id': 'points-only-proposal', 'expected_version': 2,
                     'refund_units': 10, 'provider_terms': [{'account_id': assignment.provider_account_id,
-                        'retained_units': 4790}], 'explanation': '仅退积分测试'}, format='json')
+                        'retained_units': 4800}], 'explanation': '仅退积分测试'}, format='json')
                 self.assertEqual(revised.data['code'], 0, revised.data)
                 revised_id = revised.data['data']['id']
                 for actor in (boss, player):
                     confirmed = actor.post(user_url, {'proposal_id': revised_id, 'accepted': True}, format='json')
                     self.assertEqual(confirmed.data['code'], 0, confirmed.data)
-                from orders.points_negotiation_execution import post_locked
-                posted = post_locked(case_id, revised_id, operator=staff, legacy_operator=admin,
-                                     request_id='points-only-post')
+                execution = dict(operator=staff, legacy_operator=admin, request_id='points-only-post')
+                posted = execute_and_terminate(case_id, revised_id, **execution)
                 self.assertEqual((posted.points_refund.coin_units, posted.points_refund.points_hundredths), (0, 16))
                 self.assertIsNone(posted.points_refund.coin_transaction_id)
-                self.assertEqual(posted.shares.get().pending_deduction, 10)
+                share = posted.shares.get()
+                self.assertEqual((share.burden, share.pending_deduction, share.wallet_deduction, share.deposit_deduction),
+                                 (0, 0, 0, 0))
+                self.assertIsNone(share.wallet_transaction_id)
+                self.assertIsNone(share.deposit_deficit_id)
+                from orders.grab_points_refunded_facts import points_burdens
+                self.assertEqual(points_burdens(order, [posted.points_refund.refund_id], [share.account_id])[0],
+                                 {share.account_id: 0})
+                before_replay = (order.refund_records.count(), Transaction.objects.count(), PointLedger.objects.count())
+                self.assertEqual(execute_and_terminate(case_id, revised_id, **execution).pk, posted.pk)
+                self.assertEqual((order.refund_records.count(), Transaction.objects.count(), PointLedger.objects.count()),
+                                 before_replay)
                 transaction.set_rollback(True)
             self.assertEqual((Transaction.objects.count(), PointLedger.objects.count()), counts_before)
 
@@ -2623,177 +2685,6 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
             self.assertEqual((customer.balance, member.points_balance, wallet.balance, profile.deposit_paid),
                              (state[0] + 4000, state[1] + 10000, 0, 0))
             self.assertEqual(order.refund_records.count(), 1)
-
-    @override_settings(SERVICE_POINTS_NEGOTIATION_AGREEMENT_TESTING=True,
-                       SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
-                       SERVICE_POINTS_NEGOTIATION_POSTING_TESTING=True,
-                       SERVICE_POINTS_FUNDING_RELEASE_TESTING=True, SERVICE_ORDINARY_FUNDING_TESTING=True,
-                       SERVICE_POINTS_NEGOTIATION_TERMINATION_TESTING=True,
-                       SERVICE_POINTS_REFUNDED_FUNDING_TESTING=True)
-    def test_timely_completed_case_can_preview_funding_reserved_without_any_payout(self):
-        import tempfile
-        from datetime import timedelta
-        from uuid import uuid4
-        from django.utils import timezone
-        from engagement.confirmation import aftersale_deadline, process_order
-        from stores import test_platform_pass_repayment as platform_tests
-        with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
-            with store_context(self.second):
-                assignment = OrderProvider.objects.get(order_id=self.order.pk)
-                player = APIClient(HTTP_HOST='xa.esports.club',
-                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
-                for action, key in (('start', 'entry_image'), ('complete', 'completion_image')):
-                    response = player.post(f'/api/orders/orders/{self.order.pk}/{action}/',
-                                           {key: screenshot()}, format='multipart')
-                    self.assertEqual(response.data['code'], 0, response.data)
-                order = Order.objects.get(pk=self.order.pk)
-                boss = APIClient(HTTP_HOST='xa.esports.club',
-                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(order.customer_account)[0])
-                response = boss.post(f'/api/orders/orders/{order.pk}/aftersale/', {
-                    'reason': '订单完成后申请售后', 'affected_provider_account_ids': [assignment.provider_account_id],
-                    'client_request_id': 'timely-points-aftersale'}, format='json')
-                self.assertEqual(response.data['code'], 0, response.data)
-                case_id = response.data['data']['id']
-            self.assertEqual(self.verify().status_code, 200)
-            self.assertEqual(self.fund().status_code, 200)
-            self.assertEqual(self.fund({'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 200}).status_code, 200)
-            extra = platform_tests.PlatformPassRepaymentTests.post(self, 'xinan',
-                {**self.data, 'request_id': str(uuid4()), 'external_reference': 'TIMELY-CASE-FUND', 'amount': 300})
-            self.assertEqual(extra.status_code, 200, extra.data)
-            claim = extra.data['data']['claim_id']
-            self.assertEqual(platform_tests.PlatformPassRepaymentTests.action(self, claim, 'verify',
-                             {'request_id': str(uuid4())}).status_code, 200)
-            result = self.client.post(f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation',
-                {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 300},
-                format='json', HTTP_AUTHORIZATION='Bearer ' + self.token)
-            self.assertEqual(result.status_code, 200, result.data)
-            with store_context(self.second), patch('django.utils.timezone.now', return_value=order.completed_at + timedelta(hours=73)):
-                self.assertFalse(process_order(order.pk))
-                settlement = OrderPointsSettlement.objects.get(order_id=order.pk)
-                self.assertFalse(settlement.persons.exists())
-                self.assertFalse(Transaction.objects.filter(order_id=order.pk, tx_type='INCOME').exists())
-                with transaction.atomic():
-                    result = preview_locked(case_id, refund_equivalent_units=1000)
-                    self.assertEqual((result['conditional_funding_if_recovered'].allocated_units,
-                                      result['conditional_funding_if_recovered'].release_units), (800, 340))
-                    self.assertEqual([part.amount for part in result['conditional_release_parts']], [300, 40])
-                    first_use = settlement.funding_uses.order_by('pk').first()
-                    OrderPointsSettlementFunding.objects.filter(pk=first_use.pk).update(amount=first_use.amount - 1)
-                    with self.assertRaises(ValidationError):
-                        preview_locked(case_id, refund_equivalent_units=1000)
-                    transaction.set_rollback(True)
-                with transaction.atomic():
-                    case = AfterSale.objects.get(pk=case_id)
-                    case.created_at = aftersale_deadline(Order.objects.get(pk=order.pk)); case.save(update_fields=['created_at'])
-                    with self.assertRaises(ValidationError):
-                        preview_locked(case_id, refund_equivalent_units=1000)
-                    transaction.set_rollback(True)
-                admin = make_console_user(['order:view', 'support:edit', 'order:refund'])
-                staff = get_or_create_account_for_legacy_user(admin)
-                admin.admin_membership.account = staff; admin.admin_membership.save(update_fields=['account'])
-                client = APIClient(HTTP_HOST='admin.esports.club',
-                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
-                proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
-                    'request_id': 'reserved-funding-refund', 'expected_version': 0, 'refund_units': 1000,
-                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 3800}],
-                    'explanation': '已预留资金的部分退款'}, format='json')
-                self.assertEqual(proposal.data['code'], 0, proposal.data)
-                proposal_id = proposal.data['data']['id']
-                url = f'/api/orders/orders/{order.pk}/negotiation-proposal/'
-                for actor in (boss, player):
-                    confirmed = actor.post(url, {'proposal_id': proposal_id, 'accepted': True}, format='json')
-                    self.assertEqual(confirmed.data['code'], 0, confirmed.data)
-                from orders.points_negotiation_termination import execute_and_terminate
-                from orders.points_funding_release import receipt_points_used_locked
-                from orders.models import OrderPointsFundingRelease, OrderPointsFundingReleaseEvidence
-                from users.models import PassRefundRepaymentReceipt
-                with transaction.atomic():
-                    with patch.object(OrderPointsFundingRelease.objects, 'bulk_create', side_effect=RuntimeError('释放凭证写入失败')):
-                        with self.assertRaisesMessage(RuntimeError, '释放凭证写入失败'):
-                            execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
-                                                  request_id='reserved-funding-post')
-                    self.assertFalse(Order.objects.get(pk=order.pk).refund_records.exists())
-                    self.assertFalse(OrderPointsFundingReleaseEvidence.objects.exists())
-                    posting = execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
-                                                    request_id='reserved-funding-post')
-                    self.assertFalse(posting.termination_in_service)
-                    self.assertEqual(execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
-                                                           request_id='reserved-funding-post').pk, posting.pk)
-                    self.assertEqual(posting.funding_release_evidence.expected_release, 340)
-                    self.assertEqual(list(posting.funding_releases.order_by('-allocation_id')
-                        .values_list('amount', flat=True)), [300, 40])
-                    original_receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(pk=self.receipt_id)
-                    latest_receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(
-                        pk=extra.data['data']['receipt_id'])
-                    self.assertEqual((receipt_points_used_locked(original_receipt),
-                                      receipt_points_used_locked(latest_receipt)), (460, 0))
-                    from orders.points_funding_evidence import verify_order_funding
-                    funding = verify_order_funding(order.pk)
-                    self.assertEqual((funding.required, funding.allocated, funding.remaining, funding.fully_funded),
-                                     (460, 460, 0, True))
-                    with transaction.atomic():
-                        posting.funding_releases.order_by('-allocation_id').first().delete()
-                        with self.assertRaises(ValidationError):
-                            receipt_points_used_locked(latest_receipt)
-                        transaction.set_rollback(True)
-                # The original reservation remains auditable even though
-                # its unused portion is returned to the same receipt.
-                self.assertEqual(sum(settlement.funding_uses.values_list('amount', flat=True)), 800)
-                from stores.test_platform_pass_refunds import PlatformPassRefundTests
-                shortfall = PlatformPassRefundTests.create_shortfall(self, 300)
-            with store_context(self.first):
-                self.assertFalse(OrderPointsFundingRelease.objects.exists())
-                self.assertFalse(OrderPointsFundingReleaseEvidence.objects.exists())
-            allocated = platform_tests.PlatformPassRepaymentTests.action(self, claim, 'allocate',
-                {'request_id': str(uuid4()), 'refund_id': shortfall.pk, 'amount': 150})
-            self.assertEqual(allocated.status_code, 200, allocated.data)
-            over = platform_tests.PlatformPassRepaymentTests.action(self, claim, 'allocate',
-                {'request_id': str(uuid4()), 'refund_id': shortfall.pk, 'amount': 151})
-            self.assertNotEqual(over.status_code, 200)
-            report = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
-            self.assertEqual(report.status_code, 200, report.data)
-            self.assertEqual(report.data['data']['status'], 'OK', report.data)
-            receipt_rows = {row['receipt']['id']: row['receipt'] for row in report.data['data']['claims']}
-            self.assertEqual((receipt_rows[self.receipt_id]['allocated_amount'],
-                              receipt_rows[self.receipt_id]['unallocated_amount']), (460, 40))
-            second_receipt = extra.data['data']['receipt_id']
-            self.assertEqual((receipt_rows[second_receipt]['allocated_amount'],
-                              receipt_rows[second_receipt]['unallocated_amount']), (150, 150))
-            # Split the released receipt between the pass refund and a
-            # different service order, using the same receipt mutex.
-            from orders.tests.test_service_funding_api import ServiceFundingApiTest
-            with store_context(self.second):
-                ServiceFundingApiTest.setUp(self)
-                new_boss = APIClient(HTTP_HOST='xa.esports.club',
-                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
-                options = new_boss.post('/api/orders/discount-options-preview/',
-                                        {'service_id': self.service.pk}, format='json')
-                self.assertEqual(options.data['code'], 0, options.data)
-                payload = ServiceFundingApiTest.payload(self, gift_balance_amount=400,
-                    discount_selection_token=options.data['data']['options'][0]['selection_token'])
-                created = new_boss.post('/api/orders/create/', payload, format='json')
-                self.assertEqual(created.data['code'], 0, created.data)
-                other_order = created.data['data']['id']
-            reused = self.client.post(f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation',
-                {'request_id': str(uuid4()), 'order_id': other_order, 'amount': 150}, format='json',
-                HTTP_AUTHORIZATION='Bearer ' + self.token)
-            self.assertEqual(reused.status_code, 200, reused.data)
-            report = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
-            self.assertEqual(report.data['data']['status'], 'OK', report.data)
-            receipt_rows = {row['receipt']['id']: row['receipt'] for row in report.data['data']['claims']}
-            self.assertEqual((receipt_rows[second_receipt]['allocated_amount'],
-                              receipt_rows[second_receipt]['unallocated_amount']), (300, 0))
-            self.assertEqual((receipt_rows[self.receipt_id]['allocated_amount'],
-                              receipt_rows[self.receipt_id]['unallocated_amount']), (460, 40))
-            with store_context(self.second):
-                from stores.db import connection
-                tables = [name for name in connection.introspection.table_names()
-                          if name != OrderPointsFundingRelease._meta.db_table]
-                with patch.object(connection.introspection, 'table_names', return_value=tables):
-                    hidden = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
-                self.assertEqual(hidden.data['data']['status'], 'REVIEW', hidden.data)
-                self.assertTrue(all(row['receipt']['unallocated_amount'] is None
-                                    for row in hidden.data['data']['claims']))
 
     @override_settings(SERVICE_POINTS_NEGOTIATION_AGREEMENT_TESTING=True,
                        SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
@@ -2965,13 +2856,11 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 self.assertEqual((result['coin_units'], result['points_hundredths'], result['is_final']),
                                  (660, 1666, False))
                 self.assertEqual(result['provider_terms'], [{'account_id': assignment.provider_account_id,
-                    'original_income_units': 4800, 'burden_units': 1000, 'retained_units': 3800, 'additional_units': 0}])
+                    'original_income_units': 4800, 'burden_units': 660, 'retained_units': 4140, 'additional_units': 0}])
                 self.assertEqual((result['original_required_units'], funding.allocated_units,
                                   funding.required_units, funding.release_units, funding.remaining_units),
-                                 (800, 500, 460, 40, 0))
-                latest = OrderPointsFundingAllocation.objects.filter(redemption__order_id=self.order.pk).order_by('-pk').first()
-                self.assertEqual([(row.allocation_id, row.amount) for row in result['conditional_release_parts']],
-                                 [(latest.pk, 40)])
+                                 (800, 500, 800, 0, 300))
+                self.assertEqual(list(result['conditional_release_parts']), [])
                 full = preview_locked(case_id, refund_equivalent_units=6000)
                 self.assertEqual((full['coin_units'], full['points_hundredths'], full['is_final']), (4000, 10000, True))
                 self.assertEqual((full['provider_terms'][0]['retained_units'],
@@ -2990,7 +2879,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 self.assertEqual((breakdown.data['data']['providers'][0]['pending_income_units'],
                                   breakdown.data['data']['providers'][0]['shortfall_units'],
                                   breakdown.data['data']['executable'], breakdown.data['data']['read_only_points']),
-                                 (1000, 0, False, True))
+                                 (660, 0, False, True))
                 viewer = make_console_user(['order:view', 'support:edit'])
                 viewer_account = get_or_create_account_for_legacy_user(viewer)
                 viewer.admin_membership.account = viewer_account; viewer.admin_membership.save(update_fields=['account'])
@@ -3010,7 +2899,7 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                 self.assertFalse(state['execution_enabled'])
                 proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
                     'request_id': 'points-plan-protection', 'expected_version': 0, 'refund_units': 1000,
-                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 3800}],
+                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 4140}],
                     'explanation': '测试协商退款'}, format='json')
                 self.assertNotEqual(proposal.data.get('code', 400), 0, proposal.data)
                 from orders.models import NegotiationProposal
@@ -3033,3 +2922,192 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
                     HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(other_staff)[0])
                 inaccessible = other.get(f'/api/admin/aftersales/{case_id}/negotiation-preview/', {'refund_units': 1000})
                 self.assertEqual(inaccessible.status_code, 404)
+
+@override_settings(**PointsNegotiationPreviewTwoStoreTests._overridden_settings)
+@skipUnless('store_b' in settings.DATABASES, 'Requires two isolated store databases')
+class PointsNegotiationMixedFundingReleaseTests(TestCase):
+    databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    quoted_payload = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.quoted_payload
+    create_assigned_points_order = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.create_assigned_points_order
+    verify = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.verify
+    fund = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.fund
+
+    def setUp(self):
+        test_points_checkout_integration.PointsFundingPlatformRecoveryTests.setUp(
+            self, principal=4340, gift=3660, commission_rate=81,
+        )
+
+    def payload(self):
+        payload = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.payload(self)
+        return {**payload, 'gift_balance_amount': 3660}
+
+    @override_settings(SERVICE_POINTS_NEGOTIATION_AGREEMENT_TESTING=True,
+                       SERVICE_POINTS_NEGOTIATION_EXECUTION_TESTING=True,
+                       SERVICE_POINTS_NEGOTIATION_POSTING_TESTING=True,
+                       SERVICE_POINTS_FUNDING_RELEASE_TESTING=True, SERVICE_ORDINARY_FUNDING_TESTING=True,
+                       SERVICE_POINTS_NEGOTIATION_TERMINATION_TESTING=True,
+                       SERVICE_POINTS_REFUNDED_FUNDING_TESTING=True)
+    def test_timely_completed_case_can_preview_funding_reserved_without_any_payout(self):
+        import tempfile
+        from datetime import timedelta
+        from uuid import uuid4
+        from django.utils import timezone
+        from engagement.confirmation import aftersale_deadline, process_order
+        from stores import test_platform_pass_repayment as platform_tests
+        with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            with store_context(self.second):
+                assignment = OrderProvider.objects.get(order_id=self.order.pk)
+                player = APIClient(HTTP_HOST='xa.esports.club',
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
+                for action, key in (('start', 'entry_image'), ('complete', 'completion_image')):
+                    response = player.post(f'/api/orders/orders/{self.order.pk}/{action}/',
+                                           {key: screenshot()}, format='multipart')
+                    self.assertEqual(response.data['code'], 0, response.data)
+                order = Order.objects.get(pk=self.order.pk)
+                boss = APIClient(HTTP_HOST='xa.esports.club',
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(order.customer_account)[0])
+                response = boss.post(f'/api/orders/orders/{order.pk}/aftersale/', {
+                    'reason': '订单完成后申请售后', 'affected_provider_account_ids': [assignment.provider_account_id],
+                    'client_request_id': 'timely-points-aftersale'}, format='json')
+                self.assertEqual(response.data['code'], 0, response.data)
+                case_id = response.data['data']['id']
+            self.assertEqual(self.verify().status_code, 200)
+            self.assertEqual(self.fund().status_code, 200)
+            self.assertEqual(self.fund({'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 200}).status_code, 200)
+            extra = platform_tests.PlatformPassRepaymentTests.post(self, 'xinan',
+                {**self.data, 'request_id': str(uuid4()), 'external_reference': 'TIMELY-CASE-FUND', 'amount': 300})
+            self.assertEqual(extra.status_code, 200, extra.data)
+            claim = extra.data['data']['claim_id']
+            self.assertEqual(platform_tests.PlatformPassRepaymentTests.action(self, claim, 'verify',
+                             {'request_id': str(uuid4())}).status_code, 200)
+            result = self.client.post(f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/points-allocation',
+                {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 300},
+                format='json', HTTP_AUTHORIZATION='Bearer ' + self.token)
+            self.assertEqual(result.status_code, 200, result.data)
+            with store_context(self.second), patch('django.utils.timezone.now', return_value=order.completed_at + timedelta(hours=73)):
+                self.assertFalse(process_order(order.pk))
+                settlement = OrderPointsSettlement.objects.get(order_id=order.pk)
+                self.assertFalse(settlement.persons.exists())
+                self.assertFalse(Transaction.objects.filter(order_id=order.pk, tx_type='INCOME').exists())
+                with transaction.atomic():
+                    result = preview_locked(case_id, refund_equivalent_units=1000)
+                    self.assertEqual((result['conditional_funding_if_recovered'].allocated_units,
+                                      result['conditional_funding_if_recovered'].release_units), (800, 320))
+                    self.assertEqual([part.amount for part in result['conditional_release_parts']], [300, 20])
+                    first_use = settlement.funding_uses.order_by('pk').first()
+                    OrderPointsSettlementFunding.objects.filter(pk=first_use.pk).update(amount=first_use.amount - 1)
+                    with self.assertRaises(ValidationError):
+                        preview_locked(case_id, refund_equivalent_units=1000)
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    case = AfterSale.objects.get(pk=case_id)
+                    case.created_at = aftersale_deadline(Order.objects.get(pk=order.pk)); case.save(update_fields=['created_at'])
+                    with self.assertRaises(ValidationError):
+                        preview_locked(case_id, refund_equivalent_units=1000)
+                    transaction.set_rollback(True)
+                admin = make_console_user(['order:view', 'support:edit', 'order:refund'])
+                staff = get_or_create_account_for_legacy_user(admin)
+                admin.admin_membership.account = staff; admin.admin_membership.save(update_fields=['account'])
+                client = APIClient(HTTP_HOST='admin.esports.club',
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
+                proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
+                    'request_id': 'reserved-funding-refund', 'expected_version': 0, 'refund_units': 1000,
+                    'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 480}],
+                    'explanation': '已预留资金的部分退款'}, format='json')
+                self.assertEqual(proposal.data['code'], 0, proposal.data)
+                proposal_id = proposal.data['data']['id']
+                url = f'/api/orders/orders/{order.pk}/negotiation-proposal/'
+                for actor in (boss, player):
+                    confirmed = actor.post(url, {'proposal_id': proposal_id, 'accepted': True}, format='json')
+                    self.assertEqual(confirmed.data['code'], 0, confirmed.data)
+                from orders.points_negotiation_termination import execute_and_terminate
+                from orders.points_funding_release import receipt_points_used_locked
+                from orders.models import OrderPointsFundingRelease, OrderPointsFundingReleaseEvidence
+                from users.models import PassRefundRepaymentReceipt
+                with transaction.atomic():
+                    with patch.object(OrderPointsFundingRelease.objects, 'bulk_create', side_effect=RuntimeError('释放凭证写入失败')):
+                        with self.assertRaisesMessage(RuntimeError, '释放凭证写入失败'):
+                            execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
+                                                  request_id='reserved-funding-post')
+                    self.assertFalse(Order.objects.get(pk=order.pk).refund_records.exists())
+                    self.assertFalse(OrderPointsFundingReleaseEvidence.objects.exists())
+                    posting = execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
+                                                    request_id='reserved-funding-post')
+                    self.assertFalse(posting.termination_in_service)
+                    self.assertEqual(execute_and_terminate(case_id, proposal_id, operator=staff, legacy_operator=admin,
+                                                           request_id='reserved-funding-post').pk, posting.pk)
+                    self.assertEqual(posting.funding_release_evidence.expected_release, 320)
+                    self.assertEqual(list(posting.funding_releases.order_by('-allocation_id')
+                        .values_list('amount', flat=True)), [300, 20])
+                    original_receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(pk=self.receipt_id)
+                    latest_receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(
+                        pk=extra.data['data']['receipt_id'])
+                    self.assertEqual((receipt_points_used_locked(original_receipt),
+                                      receipt_points_used_locked(latest_receipt)), (480, 0))
+                    from orders.points_funding_evidence import verify_order_funding
+                    funding = verify_order_funding(order.pk)
+                    self.assertEqual((funding.required, funding.allocated, funding.remaining, funding.fully_funded),
+                                     (480, 480, 0, True))
+                    with transaction.atomic():
+                        posting.funding_releases.order_by('-allocation_id').first().delete()
+                        with self.assertRaises(ValidationError):
+                            receipt_points_used_locked(latest_receipt)
+                        transaction.set_rollback(True)
+                # The original reservation remains auditable even though
+                # its unused portion is returned to the same receipt.
+                self.assertEqual(sum(settlement.funding_uses.values_list('amount', flat=True)), 800)
+                from stores.test_platform_pass_refunds import PlatformPassRefundTests
+                shortfall = PlatformPassRefundTests.create_shortfall(self, 300)
+            with store_context(self.first):
+                self.assertFalse(OrderPointsFundingRelease.objects.exists())
+                self.assertFalse(OrderPointsFundingReleaseEvidence.objects.exists())
+            allocated = platform_tests.PlatformPassRepaymentTests.action(self, claim, 'allocate',
+                {'request_id': str(uuid4()), 'refund_id': shortfall.pk, 'amount': 150})
+            self.assertEqual(allocated.status_code, 200, allocated.data)
+            over = platform_tests.PlatformPassRepaymentTests.action(self, claim, 'allocate',
+                {'request_id': str(uuid4()), 'refund_id': shortfall.pk, 'amount': 151})
+            self.assertNotEqual(over.status_code, 200)
+            report = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
+            self.assertEqual(report.status_code, 200, report.data)
+            self.assertEqual(report.data['data']['status'], 'OK', report.data)
+            receipt_rows = {row['receipt']['id']: row['receipt'] for row in report.data['data']['claims']}
+            self.assertEqual((receipt_rows[self.receipt_id]['allocated_amount'],
+                              receipt_rows[self.receipt_id]['unallocated_amount']), (480, 20))
+            second_receipt = extra.data['data']['receipt_id']
+            self.assertEqual((receipt_rows[second_receipt]['allocated_amount'],
+                              receipt_rows[second_receipt]['unallocated_amount']), (150, 150))
+            # Split the released receipt between the pass refund and a
+            # different service order, using the same receipt mutex.
+            from orders.tests.test_service_funding_api import ServiceFundingApiTest
+            with store_context(self.second):
+                ServiceFundingApiTest.setUp(self)
+                new_boss = APIClient(HTTP_HOST='xa.esports.club',
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+                options = new_boss.post('/api/orders/discount-options-preview/',
+                                        {'service_id': self.service.pk}, format='json')
+                self.assertEqual(options.data['code'], 0, options.data)
+                payload = ServiceFundingApiTest.payload(self, gift_balance_amount=400,
+                    discount_selection_token=options.data['data']['options'][0]['selection_token'])
+                created = new_boss.post('/api/orders/create/', payload, format='json')
+                self.assertEqual(created.data['code'], 0, created.data)
+                other_order = created.data['data']['id']
+            reused = self.client.post(f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation',
+                {'request_id': str(uuid4()), 'order_id': other_order, 'amount': 150}, format='json',
+                HTTP_AUTHORIZATION='Bearer ' + self.token)
+            self.assertEqual(reused.status_code, 200, reused.data)
+            report = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
+            self.assertEqual(report.data['data']['status'], 'OK', report.data)
+            receipt_rows = {row['receipt']['id']: row['receipt'] for row in report.data['data']['claims']}
+            self.assertEqual((receipt_rows[second_receipt]['allocated_amount'],
+                              receipt_rows[second_receipt]['unallocated_amount']), (300, 0))
+            self.assertEqual((receipt_rows[self.receipt_id]['allocated_amount'],
+                              receipt_rows[self.receipt_id]['unallocated_amount']), (480, 20))
+            with store_context(self.second):
+                from stores.db import connection
+                tables = [name for name in connection.introspection.table_names()
+                          if name != OrderPointsFundingRelease._meta.db_table]
+                with patch.object(connection.introspection, 'table_names', return_value=tables):
+                    hidden = platform_tests.PlatformPassRepaymentTests.reconciliation(self)
+                self.assertEqual(hidden.data['data']['status'], 'REVIEW', hidden.data)
+                self.assertTrue(all(row['receipt']['unallocated_amount'] is None
+                                    for row in hidden.data['data']['claims']))
