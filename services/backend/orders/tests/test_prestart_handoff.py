@@ -84,6 +84,117 @@ class PrestartHandoffTest(APITransactionTestCase):
         self.assertEqual(OrderPrestartHandoff.objects.filter(order=order).order_by('pk').first().old_snapshot['commission_rate'], 20)
         self.assertEqual(Transaction.objects.filter(order=order).count(), before[3])
 
+    @override_settings(PRESTART_HANDOFF_NOTICE_RECOVERY_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)
+    def test_precise_reassignment_preserves_payment_and_pays_only_the_final_confirmed_seat(self):
+        self.exercise_precise_prestart_handoff()
+
+    def test_precise_reassignment_can_return_to_original_provider_without_rewriting_the_original_split(self):
+        self.exercise_precise_prestart_handoff(return_initial=True)
+
+    def exercise_precise_prestart_handoff(self, *, return_initial=False):
+        from console.roi_period import service_payment_cost
+        from django.conf import settings
+        from engagement.default_funding_refunds import verified_sources
+        from engagement.tasks import confirm_due_consumption
+        from wallet.models import ProviderReport, SystemConfig, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        replacement = self.replacement()
+        wallets = []
+        for provider in (self.provider, replacement):
+            profile = provider.escort_profile
+            profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+            profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+            wallets.append(get_wallet(account=self.accounts[provider.pk], user=provider))
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=[wallet.pk for wallet in [*wallets, shop]]).update(coin_units_per_coin=100)
+        self.service.price, self.service.commission_rate, self.service.commission_override = 150, 7, True
+        self.service.save(update_fields=['price', 'commission_rate', 'commission_override'])
+        self.ok(self.recharge())
+        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+            coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+        )
+        self.login(self.boss)
+        data = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+            'support_contact_id': self.card.pk, 'client_request_id': 'precise-prestart-purchase',
+        }, format='json'))
+        order = Order.objects.get(pk=data['id'])
+        original = order.precise_settlement.shares.get()
+        payment = order.precise_settlement.payment
+        sources = [(row.pk, row.amount) for row in verified_sources(order, order.default_points_snapshot, lock=False)]
+        self.assertEqual((original.provider_income, payment.amount), (1395, -1500))
+        self.service.commission_rate = 19
+        self.service.save(update_fields=['commission_rate'])
+        self.login(self.admin)
+        first_path = f'/api/admin/orders/{order.pk}/transfer/'
+        first_payload = {'reason': '更新开工前安排', 'prestart_handoff': True, 'coin_units_per_coin': 100,
+                         'client_request_id': 'precise-prestart-handoff', 'transfers': [{
+            'old_provider_id': self.accounts[self.provider.pk].pk, 'new_provider_id': self.accounts[replacement.pk].pk,
+            'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
+        }]}
+        result = self.ok(self.client.post(first_path, first_payload, format='json'))
+        first_receipt = result['prestart_handoff_receipt']
+        self.assertEqual((first_receipt['provider_income'], first_receipt['shop_income']), (1215, 285))
+        self.assertEqual(order.prestart_handoffs.count(), 1)
+        from orders.precise_prestart_handoff import HandoffRequestConflict
+        from orders.prestart_handoff import reassign
+        with self.assertRaises(HandoffRequestConflict):
+            reassign(order.pk, {**first_payload, 'coin_units_per_coin': 10},
+                     operator=self.accounts[self.admin.pk], operator_user=self.admin)
+        active = replacement
+        wallets_expected = [0, 1215, 285]
+        handoffs = 1
+        if return_initial:
+            self.service.commission_rate = 25
+            self.service.save(update_fields=['commission_rate'])
+            back = {**first_payload, 'client_request_id': 'precise-prestart-return', 'transfers': [{
+                **first_payload['transfers'][0], 'old_provider_id': self.accounts[replacement.pk].pk,
+                'new_provider_id': self.accounts[self.provider.pk].pk,
+            }]}
+            second = self.ok(self.client.post(first_path, back, format='json'))['prestart_handoff_receipt']
+            self.assertEqual((second['provider_income'], second['shop_income']), (1125, 375))
+            denied = self.client.post(first_path, {**first_payload, 'client_request_id': 'precise-prestart-third'}, format='json')
+            self.assertNotEqual(denied.data['code'], 0, denied.data)
+            active, wallets_expected, handoffs = self.provider, [1125, 0, 375], 2
+        self.login(active)
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/{action}/',
+                                     {field: flow.screenshot()}, format='multipart'))
+        report = ProviderReport.objects.get(order=order, provider=active)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                 {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        confirm_due_consumption()
+        recovered = self.ok(self.client.post(first_path, first_payload, format='json'))
+        self.assertEqual(recovered['prestart_handoff_receipt'], first_receipt)
+        conflict = self.client.post(first_path, {**first_payload, 'reason': '改用了另一份原因'}, format='json')
+        self.assertEqual((conflict.status_code, conflict.data['errorCode']), (409, 'PRESTART_HANDOFF_REQUEST_CONFLICT'))
+        original.refresh_from_db()
+        self.assertEqual((original.provider_income, original.income_transaction_id), (1395, None))
+        self.assertEqual(order.prestart_handoffs.count(), handoffs)
+        if settings.PRESTART_HANDOFF_NOTICE_RECOVERY_ENABLED:
+            from site_messages.models import PrestartHandoffNotice
+            notices = PrestartHandoffNotice.objects.filter(status_log__order=order)
+            self.assertEqual(notices.count(), handoffs * 3)
+            self.assertFalse(notices.filter(message__isnull=True).exists())
+        for wallet in [*wallets, shop]:
+            wallet.refresh_from_db()
+        self.assertEqual([wallet.balance for wallet in [*wallets, shop]], wallets_expected)
+        credited = max(wallets_expected[:2])
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1500, 100), ('INCOME', credited, 100), ('SHOP_INCOME', wallets_expected[2], 100)])
+        self.assertEqual(recovered['precise_income'], {'coin_units_per_coin': 100,
+                         'provider_income': credited, 'shop_income': wallets_expected[2]})
+        self.assertEqual(service_payment_cost(order, payment.created_at, timezone.now() + timedelta(seconds=1))['provider'], credited)
+        self.assertEqual([(row.pk, row.amount) for row in verified_sources(order, order.default_points_snapshot, lock=False)], sources)
+
     def test_appointment_conflict_keeps_original_then_handoff_moves_slot(self):
         new = self.replacement()
         self.ok(self.recharge())
@@ -180,10 +291,14 @@ class PrestartHandoffTest(APITransactionTestCase):
         self.assertEqual(OrderPrestartHandoff.objects.filter(order=order).count(), 1)
 
     def test_replacement_can_fulfill_report_and_settle_without_old_report(self):
-        from unittest.mock import patch
         from engagement.confirmation import process_order
         from orders.services import required_report_providers
-        from wallet.models import ProviderReport
+        from wallet.models import ProviderReport, SystemConfig
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
         new = self.replacement(); order = self.new_order()
         self.ok(self.transfer(order.pk, self.provider, new))
         order.refresh_from_db()
@@ -196,10 +311,11 @@ class PrestartHandoffTest(APITransactionTestCase):
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
-        with patch('django.utils.timezone.now', return_value=timezone.now()+timedelta(hours=73)):
-            self.assertTrue(process_order(order.pk))
+        process_order(order.pk)
         order.refresh_from_db()
         self.assertIsNotNone(order.settled_at)
+        self.assertIsNotNone(order.consumption_confirmed_at)
+        self.assertFalse(process_order(order.pk))
         self.assertEqual(Transaction.objects.get(order=order, wallet__account=self.accounts[new.pk], tx_type='INCOME').amount, 8000)
         self.assertEqual(Wallet.objects.get(account=self.accounts[new.pk]).balance, 3200)
         new.escort_profile.refresh_from_db()

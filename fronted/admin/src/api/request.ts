@@ -74,6 +74,8 @@ export function reviewedFundRequest<T = any>(
   const disposeProfileId = Number(path.match(/^\/admin\/escorts\/(\d+)\/dispose\/$/)?.[1])
   const platformTopup = path === "/admin/wallets/platform-topup/"
   const reservationId = recovery && Number(path.match(/^\/(?:admin\/)?orders\/reservations\/(\d+)\/convert\/$/)?.[1])
+  const handoffOrderId = recovery && payload.prestart_handoff === true &&
+    Number(path.match(/^\/admin\/orders\/(\d+)\/transfer\/$/)?.[1])
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
@@ -114,6 +116,15 @@ export function reviewedFundRequest<T = any>(
           payment.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(payment.transaction_id) &&
           Number(payment.transaction_id) > 0
       }
+      if (handoffOrderId) {
+        const handoff = receipt?.prestart_handoff_receipt as Record<string, unknown> | null
+        const move = Array.isArray(payload.transfers) && payload.transfers.length === 1 ? payload.transfers[0] : null
+        return receipt?.id === handoffOrderId && !!handoff && !!move && handoff.order_id === handoffOrderId &&
+          handoff.client_request_id === payload.client_request_id && handoff.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+          handoff.old_provider_account_id === move.old_provider_id && handoff.new_provider_account_id === move.new_provider_id &&
+          Number.isSafeInteger(handoff.id) && Number(handoff.id) > 0 &&
+          Number.isSafeInteger(handoff.payment_id) && Number(handoff.payment_id) > 0
+      }
       return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
     },
@@ -123,11 +134,11 @@ export function reviewedFundRequest<T = any>(
   const reviewed = trackReview(path, descriptor, requestId, run,
     recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
   const resolvesKnownRefusal = disposeProfileId ||
-    (recovery && (path === dispatchPath || depositProfileId || platformTopup || reservationId))
+    (recovery && (path === dispatchPath || depositProfileId || platformTopup || reservationId || handoffOrderId))
   if (!resolvesKnownRefusal || !requestId) return reviewed
   return reviewed.catch(error => {
     const refused = path === dispatchPath || reservationId ? isDispatchQuoteConflict(error) :
-      error instanceof ApiError && (disposeProfileId
+      error instanceof ApiError && (handoffOrderId ? error.errorCode === "PRESTART_HANDOFF_STATE_CHANGED" : disposeProfileId
         ? error.errorCode === "WALLET_UNIT_CHANGED" || error.errorCode === "DISPOSE_REFUSED"
         : platformTopup ? error.errorCode === "WALLET_UNIT_CHANGED" : error.errorCode === "DEPOSIT_REFUND_REFUSED")
     if (refused) clearReview(recovery ? storeReviewKey(path) : path, requestId)

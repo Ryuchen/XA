@@ -539,13 +539,14 @@ def service_payment_cost(order, start, end):
     if (order.is_gift_snapshot or not order.amount or order.refund_records.exists()
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or NegotiationExecution.objects.filter(zero_order=order).exists()
-            or OrderPrestartHandoff.objects.filter(order=order).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or OrderAddonHandover.objects.filter(payment__in=addons, status='ACCEPTED').exists()):
         return None
     payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', amount__lt=0).select_related('wallet'))
     if len(payments) == 1 and payments[0].coin_units_per_coin == COIN_HUNDREDTHS:
         return _precise_service_payment_cost(order.pk, start, end)
+    if OrderPrestartHandoff.objects.filter(order=order).exists():
+        return None
     assignments = list(order.providers.all())
     sources = list(OrderFundingAllocation.objects.filter(order=order).select_related('lot'))
     if (len(payments) != 1 or not _valid_assignments(order, assignments) or not sources

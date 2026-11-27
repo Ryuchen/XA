@@ -13,22 +13,28 @@ class OrderPreciseSettlement(models.Model):
     shop_income = models.PositiveBigIntegerField()
     shop_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                             null=True, blank=True, related_name='+')
+    finalized_handoff = models.OneToOneField('orders.OrderPrestartHandoff', on_delete=models.PROTECT,
+                                             null=True, editable=False, related_name='+')
     finalized_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
             models.CheckConstraint(condition=models.Q(coin_units_per_coin=COIN_HUNDREDTHS, paid_amount__gt=0)
                                    & models.Q(shop_income__lte=models.F('paid_amount')), name='precise_settlement_amount_shape'),
-            models.CheckConstraint(condition=models.Q(finalized_at__isnull=True, shop_transaction__isnull=True)
-                | models.Q(finalized_at__isnull=False, shop_income=0, shop_transaction__isnull=True)
-                | models.Q(finalized_at__isnull=False, shop_income__gt=0, shop_transaction__isnull=False),
+            models.CheckConstraint(condition=models.Q(finalized_at__isnull=True, shop_transaction__isnull=True, finalized_handoff__isnull=True)
+                | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=False)
+                | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income=0, shop_transaction__isnull=True)
+                | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income__gt=0, shop_transaction__isnull=False),
                 name='precise_settlement_shop_posting'),
         ]
 
 
 class OrderPreciseSettlementShare(models.Model):
     settlement = models.ForeignKey(OrderPreciseSettlement, on_delete=models.PROTECT, related_name='shares')
-    assignment = models.OneToOneField('orders.OrderProvider', on_delete=models.PROTECT, related_name='precise_share')
+    assignment = models.ForeignKey('orders.OrderProvider', on_delete=models.PROTECT, related_name='precise_shares')
+    handoff = models.OneToOneField('orders.OrderPrestartHandoff', on_delete=models.PROTECT, null=True, editable=False, related_name='+')
+    transfer_event = models.OneToOneField('orders.OrderTransferSeatEvent', on_delete=models.PROTECT, null=True, editable=False, related_name='+')
+    version = models.PositiveSmallIntegerField(default=0, editable=False)
     provider = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
     provider_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     provider_business_cycle = models.PositiveIntegerField()
@@ -41,7 +47,10 @@ class OrderPreciseSettlementShare(models.Model):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=['settlement', 'provider_account'], name='precise_settlement_unique_provider'),
+            models.UniqueConstraint(fields=['settlement', 'provider_account', 'version'], name='precise_settlement_version_provider'),
+            models.UniqueConstraint(fields=['assignment', 'version'], name='precise_settlement_version_assignment'),
+            models.CheckConstraint(condition=models.Q(version=0, handoff__isnull=True, transfer_event__isnull=True)
+                | models.Q(version__in=(1, 2), handoff__isnull=False, transfer_event__isnull=False), name='precise_settlement_handoff_version'),
             models.CheckConstraint(condition=models.Q(settlement_base__gt=0, commission_rate__lte=100,
                 provider_business_cycle__gt=0, provider_income__lte=models.F('settlement_base')),
                 name='precise_settlement_share_amount_shape'),

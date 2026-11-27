@@ -3,7 +3,7 @@ import {
   RecordSection as FormSection,
   RecordHeading as PageHeader,
 } from "./OrderRecordVisual"
-import { coinText, coinUnit, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import PrivateImage from "@/components/PrivateImage"
 import RoomCompletionRequests from "@/components/RoomCompletionRequests"
@@ -50,7 +50,8 @@ import {
   useLoad,
   type Row,
 } from "@/components/business"
-import { errorMessage, request, requestId } from "@/api/request"
+import { errorMessage, request, requestId, reviewedFundRequest } from "@/api/request"
+import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
 import { downloadOrderExport } from "@/lib/order-export"
 import {
@@ -1186,6 +1187,9 @@ function OrderDetail({
                             转单
                           </Button>
                         )}
+                      {auth.hasPerm("order:dispatch") && pendingPrestartHandoff(row.id) && (
+                        <Button size="sm" variant="outline" onClick={() => onOperation("transfer", row)}>核对原改派</Button>
+                      )}
                       {auth.hasPerm("order:dispatch") &&
                         row.status === "GRABBED" && (
                           <Button
@@ -1438,6 +1442,17 @@ function OrderAction({
     </MutationDialog>
   )
 }
+function prestartHandoffPath(orderId: number) {
+  return `/admin/orders/${orderId}/transfer/`
+}
+
+function pendingPrestartHandoff(orderId: number) {
+  const pending = pendingReviews().find(item => item.key === storeReviewKey(prestartHandoffPath(orderId)))
+  const payload = pending?.originalPayload
+  return payload?.prestart_handoff === true && payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+    payload.client_request_id === pending?.requestId ? payload : null
+}
+
 function TransferDialog({
   order,
   onClose,
@@ -1489,6 +1504,7 @@ function TransferDialog({
   const segmentCapture = !beforeStart && (!!order.original_attribution?.financial_capture || order.provider_income == null)
   const [reviewed, setReviewed] = useState(false)
   const [unknown, setUnknown] = useState(false)
+  const [pendingHandoff, setPendingHandoff] = useState(() => pendingPrestartHandoff(order.id))
   const selected = rows.filter((row) => row.enabled)
   function change(index: number, patch: Row) {
     setRows((previous) =>
@@ -1496,6 +1512,18 @@ function TransferDialog({
     )
     setReviewed(false)
   }
+  if (pendingHandoff) return <MutationDialog title="核对原改派" onClose={onClose} submitText="重试原请求"
+    description="按原订单、接替人员和原因核对同一次改派。"
+    onSubmit={async () => {
+      try {
+        await reviewedFundRequest(prestartHandoffPath(order.id), pendingHandoff, "resume")
+        toast.success("原改派已核对")
+        onSaved()
+      } catch (error) {
+        setPendingHandoff(pendingPrestartHandoff(order.id))
+        throw error
+      }
+    }}><p role="status">原改派结果待核对。</p></MutationDialog>
   return (
     <MutationDialog
       contentClassName="sm:max-w-4xl"
@@ -1591,37 +1619,38 @@ function TransferDialog({
           throw new Error(
             "陪玩人员或可分配收益已变化，请重新打开转单窗口核对。"
           )
+        const preciseHandoff = beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+        const base = {
+          reason: reason.trim(),
+          ...(needsMinimumReview ? { legacy_minimum_review: {
+            choice: minimumChoice,
+            level_id: minimumChoice === "LEVEL" ? Number(minimumLevel) : null,
+            original_requirement: originalRequirement.trim(),
+            evidence: minimumEvidence.trim(),
+          } } : {}),
+          transfers: selected.map((row) => ({
+            old_provider_id: row.provider,
+            new_provider_id: row.new_provider_id,
+            split_type: row.split_type,
+            split_value: row.split_type === "FIXED" ? xaCoinToAmount(row.split_value) : row.split_value,
+            penalty_amount: xaCoinToAmount(row.penalty),
+            ...(needsOriginalAgreement ? {original_share: {
+              retained: xaCoinToAmount(row.original_retained), transferred: xaCoinToAmount(row.original_transferred),
+              agreement: row.original_agreement.trim(),
+            }} : {}),
+          })),
+        }
         try {
-          await request({
-            url: `/orders/${order.id}/transfer/`,
-            method: "POST",
-            data: {
-              reason: reason.trim(),
-              ...(needsMinimumReview ? { legacy_minimum_review: {
-                choice: minimumChoice,
-                level_id: minimumChoice === "LEVEL" ? Number(minimumLevel) : null,
-                original_requirement: originalRequirement.trim(),
-                evidence: minimumEvidence.trim(),
-              } } : {}),
-              transfers: selected.map((row) => ({
-                old_provider_id: row.provider,
-                new_provider_id: row.new_provider_id,
-                split_type: row.split_type,
-                split_value:
-                  row.split_type === "FIXED"
-                    ? xaCoinToAmount(row.split_value)
-                    : row.split_value,
-                penalty_amount: xaCoinToAmount(row.penalty),
-                ...(needsOriginalAgreement ? {original_share: {
-                  retained: xaCoinToAmount(row.original_retained), transferred: xaCoinToAmount(row.original_transferred),
-                  agreement: row.original_agreement.trim(),
-                }} : {}),
-              })),
-            },
-          })
+          if (preciseHandoff) {
+            await reviewedFundRequest(prestartHandoffPath(order.id), {...base, prestart_handoff: true,
+              coin_units_per_coin: HUNDREDTH_COIN_UNIT, client_request_id: requestId("prestart-handoff")}, "capture")
+          } else {
+            await request({url: `/orders/${order.id}/transfer/`, method: "POST", data: base})
+          }
           toast.success("转单已完成")
           onSaved()
         } catch (cause: any) {
+          if (preciseHandoff) setPendingHandoff(pendingPrestartHandoff(order.id))
           if (!cause.status || cause.status >= 500) setUnknown(true)
           throw cause
         }

@@ -13,6 +13,41 @@ function storage() {
   }
 }
 
+test("pre-service reassignment keeps its original request until participants and payment are verified", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const { pendingReviews } = await import("./reviews.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 38 } })
+  const path = "/admin/orders/111/transfer/"
+  const intent = { reason: "开工前改派", prestart_handoff: true, coin_units_per_coin: 100,
+    client_request_id: "original-prestart-handoff", transfers: [{old_provider_id: 21, new_provider_id: 34}] }
+  const original = {id: 17, order_id: 111, payment_id: 83, coin_units_per_coin: 100,
+    client_request_id: intent.client_request_id, old_provider_account_id: 21, new_provider_account_id: 34}
+  const submitted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      submitted.push(JSON.parse(String(init?.body)))
+      const data = {id: 111, prestart_handoff_receipt: submitted.length === 1 ? {...original, new_provider_account_id: 35} : original}
+      return new Response(JSON.stringify({code: 0, data}), {status: 200, headers: {"Content-Type": "application/json"}})
+    }
+    await assert.rejects(reviewedFundRequest(path, intent, "capture"), /暂不可核对/)
+    const pending = pendingReviews()[0]
+    assert.deepEqual(pending.originalPayload, intent)
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), {id: 111, prestart_handoff_receipt: original})
+    assert.deepEqual(pendingReviews(), [])
+    assert.deepEqual(submitted, [intent, intent])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("a mixed refund retains its original request until the wallet credit is verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

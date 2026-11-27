@@ -215,8 +215,9 @@ def precise_order_income(order):
     if projection is None:
         return None
     plan, shares, addon = projection
+    from orders.precise_settlement import shop_amount
     provider_total = sum(row.provider_income for row in shares.values()) if shares else None
-    shop_total = plan.shop_income if shares else None
+    shop_total = shop_amount(plan, shares) if shares else None
     if addon:
         provider_total += addon.provider - addon.main_deduction
         shop_total += addon.shop + addon.main_deduction

@@ -221,6 +221,7 @@ def reassign(order_id, data, *, operator, operator_user=None):
     from .team_rules import required_team_size
 
     commands, reason = _commands(data)
+    request_id = data.get('client_request_id')
     new_ids = [new for _, new in commands]
     from .transfer_lifecycle import capture as capture_transfer_lifecycle, lock as lock_transfer_lifecycle
     lifecycle = capture_transfer_lifecycle(commands)
@@ -230,11 +231,20 @@ def reassign(order_id, data, *, operator, operator_user=None):
         lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
                             if lifecycle is not None else None)
         order = Order.objects.select_for_update().get(pk=order_id)
+        from .precise_prestart_handoff import replay as replay_precise
+        recovered = replay_precise(order, data, commands, reason, operator)
+        if recovered:
+            order._precise_handoff_receipt = recovered
+            return order, []
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
             raise IllegalTransitionError('订单已开始、取消或付款状态变化，请刷新后核对')
         from .precise_settlement_models import OrderPreciseSettlement
-        if OrderPreciseSettlement.objects.filter(order=order).exists():
-            raise IllegalTransitionError('订单已有百分位分账，改派前须核对原陪玩份额')
+        precise = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
+        if precise:
+            from .precise_prestart_handoff import confirms_precise_handoff, request_id_value
+            request_id = request_id_value(request_id)
+            if not confirms_precise_handoff(data) or len(commands) != 1:
+                raise IllegalTransitionError('当前百分位改派仅适用于普通单陪')
         if order.is_gift_snapshot or order.settled_at or DirectPaymentIntent.objects.filter(order=order).exists():
             raise IllegalTransitionError('该订单暂不支持开始前改派，请先核对')
         from .points_service_payment import needs_integrated_processing
@@ -316,6 +326,10 @@ def reassign(order_id, data, *, operator, operator_user=None):
                     .filter(account_id__in=all_ids).order_by('account_id')}
         if any(pk not in profiles for pk in new_ids):
             raise IllegalTransitionError('接替陪玩资料不存在')
+        if precise:
+            from .precise_prestart_handoff import check_new_handoff
+            sources = check_new_handoff(order, precise, assignments, profiles[new_ids[0]])
+            previous = precise.shares.order_by('-version').first()
         from django.db.models import Q
         changed_ids = {old for old, _ in commands} | set(new_ids)
         changed_user_ids = {profiles[pk].user_id for pk in changed_ids if pk in profiles}
@@ -394,7 +408,7 @@ def reassign(order_id, data, *, operator, operator_user=None):
         if subsidy and required_team_size(order) != 1:
             raise IllegalTransitionError('多人补贴订单的分摊基数需先核对')
         from .transfer_limit import record_locked
-        record_locked(order, commands)
+        seat_events = record_locked(order, commands)
         from wallet.refund_recovery_order import sample_unstarted_clock
         handoff_clock = sample_unstarted_clock(order, account_ids=[old for old, _ in commands])
         now = handoff_clock.at if handoff_clock is not None else timezone.now()
@@ -435,6 +449,9 @@ def reassign(order_id, data, *, operator, operator_user=None):
             old_snapshot = _snapshot(old)
             if handoff_notice_enabled():
                 old_snapshot['provider_business_cycle'] = old.provider_business_cycle
+            if precise:
+                old_snapshot.update(assignment_id=old.pk, provider_id=old.provider_id,
+                                    provider_business_cycle=old.provider_business_cycle)
             if plan['commission_type'] == 'FIXED' and required_team_size(order) > 1 and order.amount:
                 plan['commission_fixed'] = _fixed_for_assignment(order, active, old, plan['commission_fixed'])
             elif points_order and plan['commission_type'] == 'FIXED':
@@ -472,8 +489,16 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 new_snapshot['legacy_minimum_review'] = legacy_minimum_review
             if subsidy:
                 new_snapshot['subsidy_amount'] = funded
+            if precise:
+                from .precise_prestart_handoff import fingerprint, record_version, receipt
+                new_snapshot.update(assignment_id=incoming.pk, provider_id=incoming.provider_id,
+                                    provider_business_cycle=incoming.provider_business_cycle)
             handoff = OrderPrestartHandoff.objects.create(order=order, old_provider_id=old_id, new_provider_id=new_id,
-                operator=operator, old_snapshot=old_snapshot, new_snapshot=new_snapshot, reason=reason)
+                operator=operator, old_snapshot=old_snapshot, new_snapshot=new_snapshot, reason=reason,
+                **({'client_request_id': request_id, 'request_fingerprint': fingerprint(operator.pk, commands, reason)} if precise else {}))
+            if precise:
+                revised = record_version(precise, previous, incoming, handoff, seat_events[0], sources)
+                order._precise_handoff_receipt = receipt(precise, revised)
             notice_handoffs.append(handoff)
             from .original_attribution import prestart_reassigned
             prestart_reassigned(order, old_id, new_id, at=now, commission_plan=plan)

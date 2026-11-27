@@ -162,6 +162,11 @@ def _valid_credit(tx, *, order_id, amount, kind, units):
         and tx.balance_before + tx.amount == tx.balance_after and not tx.reversals.exists())
 
 
+def shop_amount(plan, shares):
+    current = next((share for share in shares.values() if share.handoff_id), None)
+    return plan.paid_amount - current.provider_income if current else plan.shop_income
+
+
 def verify_plan(order, plan, assignments, *, clock=None):
     """Verify ownership, original terms and every issued credit before paying another seat."""
     units = plan.coin_units_per_coin
@@ -178,8 +183,17 @@ def verify_plan(order, plan, assignments, *, clock=None):
     if order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
             Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
-    shares = {row.assignment_id: row for row in plan.shares.select_related(
-        'income_transaction__wallet', 'provider_account').order_by('assignment_id')}
+    from .precise_prestart_handoff import verified_versions
+    all_shares = list(plan.shares.select_related('income_transaction__wallet', 'provider_account', 'handoff',
+                                                'transfer_event').order_by('assignment_id', 'version'))
+    revisions = verified_versions(order, plan, assignments, all_shares)
+    if revisions:
+        current = revisions[-1]
+        all_shares = [current]
+        assignments = [row for row in assignments if row.pk == current.assignment_id]
+    shares = {row.assignment_id: row for row in all_shares}
+    if len(shares) != len(all_shares):
+        raise SettlementError('百分位分账的原陪玩席位不能重复')
     if len(shares) != count or len(assignments) != count or set(shares) != {row.pk for row in assignments}:
         raise SettlementError('百分位分账的原陪玩席位待核对')
     if count == 1 and (order.provider_id, order.provider_account_id) != (
@@ -188,7 +202,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     from .precise_addon import amounts_for_order, verified_credits
     addon = amounts_for_order(order, plan)
     main_deduction = addon.main_deduction if addon else 0
-    shop_income = plan.shop_income + main_deduction
+    shop_income = shop_amount(plan, shares) + main_deduction
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:
         clock = require_clock(clock)
@@ -236,12 +250,14 @@ def verify_plan(order, plan, assignments, *, clock=None):
         verify_order_deposits(order, income_cycles=income_cycles)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
-    if sum(share.provider_income for share in shares.values()) + plan.shop_income != _principal_available(order, payment, paid):
+    if sum(share.provider_income for share in shares.values()) + shop_amount(plan, shares) != _principal_available(order, payment, paid):
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
     credits = set(income_cycles)
     tx = plan.shop_transaction
     if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
         raise SettlementError('百分位分账终态待核对')
+    if plan.finalized_handoff_id != (revisions[-1].handoff_id if revisions and plan.finalized_at else None):
+        raise SettlementError('百分位最终分账的改派版本待核对')
     if plan.finalized_at:
         if plan.finalized_at < max(row.posted_at for row in posted):
             raise SettlementError('百分位整单分账时间早于逐席入账')
@@ -288,5 +304,5 @@ def lock_recipients(plan, shares, profiles):
                 or wallet.balance + share.provider_income > limit):
             raise SettlementError('陪玩钱包单位或余额范围待核对')
     shop = get_platform_wallet(for_update=True)
-    if not shop.is_active or shop.coin_units_per_coin != plan.coin_units_per_coin or shop.balance + plan.shop_income > limit:
+    if not shop.is_active or shop.coin_units_per_coin != plan.coin_units_per_coin or shop.balance + shop_amount(plan, shares) > limit:
         raise SettlementError('门店钱包单位或余额范围待核对')

@@ -1064,7 +1064,12 @@ class OrderPrestartHandoff(models.Model):
     old_snapshot = models.JSONField(default=dict)
     new_snapshot = models.JSONField(default=dict)
     reason = models.CharField(max_length=255)
+    client_request_id = models.CharField(max_length=64, null=True, blank=True, editable=False)
+    request_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=('order', 'client_request_id'), name='prestart_handoff_original_request')]
 
 
 class OrderPlatformSubsidy(models.Model):

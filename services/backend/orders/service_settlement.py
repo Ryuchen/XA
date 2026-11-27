@@ -213,7 +213,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             raise SettlementError('订单缺少原百分位分账凭证，请先核对')
         from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
         from rest_framework.exceptions import ValidationError
-        from .precise_settlement import verify_plan
+        from .precise_settlement import shop_amount, verify_plan
         from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
         try:
             if uses_precise_funding(order):
@@ -346,7 +346,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 from .referral_evidence import record_referral_principal
                 record_referral_principal(inviter)
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
-        shop = _credit_wallet(order=order, amount=precision.shop_income + main_deduction if precision else order.shop_income,
+        shop = _credit_wallet(order=order, amount=shop_amount(precision, precise_shares) + main_deduction if precision else order.shop_income,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
@@ -354,7 +354,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop
             precision.finalized_at = now
-            precision.save(update_fields=['shop_transaction', 'finalized_at'])
+            precision.finalized_handoff_id = next((share.handoff_id for share in precise_shares.values() if share.handoff_id), None)
+            precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff'])
         if addon:
             from .precise_addon import post_addon
             post_addon(order, precision, addon, reports[order.provider_id], trace_id)

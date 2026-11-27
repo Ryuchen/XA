@@ -1613,22 +1613,54 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         整笔转单失败并回滚。旧打手状态恢复可接单，新打手置忙碌。
         """
         order = self.get_object()
+        from orders.precise_prestart_handoff import HandoffReceiptReview, HandoffRequestConflict
+        requested_handoff = request.data.get('prestart_handoff') is True
+        original_id = request.data.get('client_request_id')
+        if isinstance(original_id, str) and original_id and order.prestart_handoffs.filter(client_request_id=original_id).exists():
+            from orders.prestart_handoff import _commands
+            from orders.precise_prestart_handoff import replay
+            try:
+                commands, reason = _commands(request.data)
+                with transaction.atomic():
+                    order = Order.objects.select_for_update().get(pk=order.pk)
+                    original = replay(order, request.data, commands, reason, request.account)
+                    if original is None:
+                        raise HandoffReceiptReview('原改派回执待核对')
+                    data = {**self.get_serializer(order).data, 'prestart_handoff_receipt': original}
+            except HandoffRequestConflict as exc:
+                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
+            except IllegalTransitionError as exc:
+                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+            return Response({'code': 0, 'data': data, 'msg': '原改派已核对'})
+        if requested_handoff and order.status != Order.Status.GRABBED:
+            return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_STATE_CHANGED',
+                             'msg': '订单当前已不可开工前改派，请重新读取'}, status=409)
         if order.status == Order.Status.GRABBED:
             if not getattr(settings, 'PRESTART_HANDOFF_ENABLED', False):
                 return Response({'code': 400, 'msg': '服务开始前的改派尚未开放'})
             from orders.prestart_handoff import reassign
             try:
                 order, changes = reassign(order.pk, request.data, operator=request.account, operator_user=request.legacy_user)
+            except HandoffRequestConflict as exc:
+                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
+            except HandoffReceiptReview as exc:
+                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
             except IllegalTransitionError as exc:
                 return Response({'code': 400, 'msg': str(exc)})
-            for old_id, new_id in changes:
+            from site_messages.prestart_handoff_notice import enabled as durable_handoff_notice
+            send_immediate = changes if not (hasattr(order, '_precise_handoff_receipt') and durable_handoff_notice()) else []
+            for old_id, new_id in send_immediate:
                 _push_message_safe(recipient_account_id=old_id, title='订单服务安排已调整',
                     preview=f'「{order.service_name_snapshot}」已由其他陪玩接替，无需提交本单报单', msg_type='ORDER', related_order_id=order.pk)
                 _push_message_safe(recipient_account_id=new_id, title='客服为你安排订单',
                     preview=f'请查看「{order.service_name_snapshot}」并按约定开始服务', msg_type='ORDER', assignment_alert=True, related_order_id=order.pk)
-            _push_message_safe(recipient_id=order.customer_id, recipient_account_id=order.customer_account_id,
-                title='订单服务安排已调整', preview=f'「{order.service_name_snapshot}」已更换陪玩', msg_type='ORDER', related_order_id=order.pk)
-            return Response({'code': 0, 'data': self.get_serializer(order).data, 'msg': '改派成功'})
+            if send_immediate:
+                _push_message_safe(recipient_id=order.customer_id, recipient_account_id=order.customer_account_id,
+                    title='订单服务安排已调整', preview=f'「{order.service_name_snapshot}」已更换陪玩', msg_type='ORDER', related_order_id=order.pk)
+            data = self.get_serializer(order).data
+            if hasattr(order, '_precise_handoff_receipt'):
+                data['prestart_handoff_receipt'] = order._precise_handoff_receipt
+            return Response({'code': 0, 'data': data, 'msg': '改派成功'})
         from orders.segment_financial_capture import enabled as segment_capture_enabled
         game_transfer_enabled = bool(getattr(settings, 'SEGMENT_GAME_TRANSFER_ENABLED', False) and segment_capture_enabled())
         standard_transfer_enabled = bool(getattr(settings, 'SEGMENT_STANDARD_TRANSFER_ENABLED', False) and segment_capture_enabled())
