@@ -3594,6 +3594,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             return Response({'code': 0, 'data': {'enabled': False}})
         from orders.subsidies import pending_subsidy_shares, subsidy_funds
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         unpaid = pending_subsidy_shares()
         totals = unpaid.aggregate(orders=Count('subsidy__order_id', distinct=True), amount=Sum('amount'))
         raw_page = request.query_params.get('pending_page', '1')
@@ -3615,18 +3616,32 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': None,
                 'funds_status': 'NOT_INITIALIZED', 'balance': None, 'deposits': None,
                 'available': None, 'pending': pending}})
+        units = wallet.coin_units_per_coin
+        if units != LEGACY_COIN_UNITS:
+            pending['amount'] = convert_coin_units(pending['amount'], LEGACY_COIN_UNITS, units)
+            for row in pending['orders']:
+                row['amount'] = convert_coin_units(row['amount'], LEGACY_COIN_UNITS, units)
         return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': wallet.pk,
-            'funds_status': 'AVAILABLE', **subsidy_funds(wallet), 'pending': pending}})
+            'funds_status': 'AVAILABLE', **subsidy_funds(wallet), 'pending': pending,
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}})
 
     @action(detail=False, methods=['post'], url_path='platform-topup')
     def platform_topup(self, request):
         if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             return Response({'code': 400, 'msg': '平台补贴功能尚未开放'})
         from rest_framework import serializers
+        from wallet.models import IdempotencyKey
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, submitted_coin_units
+        from wallet.services import normalize_request_id
         try:
-            amount = serializers.IntegerField(min_value=1, max_value=2147483647).run_validation(request.data.get('amount'))
-        except serializers.ValidationError:
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            limit = coin_amount_limit(units)
+            amount = serializers.IntegerField(min_value=1, max_value=limit).run_validation(request.data.get('amount'))
+        except (serializers.ValidationError, ValueError):
             return Response({'code': 400, 'msg': '请输入合法的补入金额'})
+        _, tail = coin_cash_parts(amount, units)
+        if tail:
+            return Response({'code': 400, 'msg': '线下实收人民币须精确到分'}, status=400)
         reference = request.data.get('reference')
         if not isinstance(reference, str) or not 1 <= len(reference.strip()) <= 64:
             return Response({'code': 400, 'msg': '请填写1至64字线下资金凭据编号'})
@@ -3634,32 +3649,63 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         request_id = request.data.get('client_request_id')
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
             return Response({'code': 400, 'msg': '缺少入账操作凭证'})
+        scope = 'admin.platform_topup'
+        precise = units == COIN_HUNDREDTHS
+        fingerprint = f'{units}:{amount}:{reference}' if precise else f'{amount}:{reference}'
         with transaction.atomic():
             from orders.financial_lock import lock_order_money
             lock_order_money()
             wallet = get_platform_wallet(for_update=True)
+            if precise:
+                prior = IdempotencyKey.objects.select_for_update().filter(account=request.account,
+                    request_id=normalize_request_id(request_id)).first()
+                if prior:
+                    result = prior.response
+                    if prior.scope != scope or prior.request_fingerprint != fingerprint:
+                        return Response({'code': 409, 'msg': '该请求编号已使用或原补入内容不同'}, status=409)
+                    if (not isinstance(result, dict) or result.get('coin_units_per_coin') != units
+                            or result.get('wallet_id') != wallet.pk or type(result.get('transaction_id')) is not int
+                            or result.get('amount') != amount or result.get('reference') != reference
+                            or type(result.get('balance')) is not int or not 0 <= result['balance'] <= limit):
+                        return Response({'code': 409, 'msg': '原补入回执待核对'}, status=409)
+                    credit = Transaction.objects.filter(pk=result['transaction_id'], wallet=wallet, external_tx_id=reference,
+                        coin_units_per_coin=units, operator_account=request.account, amount=amount, reversal_of__isnull=True,
+                        tx_type=Transaction.TxType.ADJUST, status=Transaction.Status.SUCCESS).first()
+                    if (not credit or credit.balance_after != result['balance']
+                            or credit.balance_before + credit.amount != credit.balance_after):
+                        return Response({'code': 409, 'msg': '原补入流水待核对'}, status=409)
+                    return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
+            if wallet.coin_units_per_coin != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                    'msg': '店币金额单位已变化，请刷新平台资金'}, status=409)
             replayed, reason = peek_fund_write(account=request.account, request_id=request_id)
             if replayed:
                 return Response({'code': 409, 'msg': reason}, status=409)
             if Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.ADJUST,
                                           external_tx_id=reference, status=Transaction.Status.SUCCESS).exists():
                 return Response({'code': 409, 'msg': '该线下凭据已登记，请核对平台流水'}, status=409)
-            if wallet.balance + amount > 2147483647:
+            if not wallet.is_active or wallet.balance + amount > limit:
                 return Response({'code': 400, 'msg': '入账后平台余额超过系统范围'})
             allowed, reason = claim_fund_write(account=request.account, request_id=request_id,
-                scope='admin.platform_topup', fingerprint=f'{amount}:{reference}')
+                scope=scope, fingerprint=fingerprint)
             if not allowed:
                 return Response({'code': 409, 'msg': reason}, status=409)
             before = wallet.balance
             wallet.balance += amount
             wallet.save(update_fields=['balance'])
-            tx = Transaction.objects.create(wallet=wallet, amount=amount, tx_type=Transaction.TxType.ADJUST,
+            tx = Transaction.objects.create(wallet=wallet, amount=amount, coin_units_per_coin=units, tx_type=Transaction.TxType.ADJUST,
                 balance_before=before, balance_after=wallet.balance, external_tx_id=reference,
                 remark=f'平台线下补入：{reference}', operator=request.legacy_user, operator_account=request.account)
+            result = {'wallet_id': wallet.pk, 'transaction_id': tx.pk, 'balance': wallet.balance}
+            if precise:
+                result.update(coin_units_per_coin=units, amount=amount, reference=reference)
+                changed = IdempotencyKey.objects.filter(account=request.account, request_id=normalize_request_id(request_id),
+                    scope=scope, response__isnull=True).update(request_fingerprint=fingerprint, response=result)
+                if changed != 1:
+                    raise serializers.ValidationError('补入请求和入账回执待核对')
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda: notify_wallet_update(wallet))
-        return Response({'code': 0, 'data': {'wallet_id': wallet.pk, 'transaction_id': tx.pk, 'balance': wallet.balance},
-                         'msg': '平台资金已登记入账'})
+        return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
 
     @action(detail=False, methods=['get'], url_path='recharge-packages')
     def recharge_packages(self, request):

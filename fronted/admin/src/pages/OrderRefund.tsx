@@ -471,7 +471,8 @@ export default function RefundDialog({
                     <p className="mt-1 font-semibold tabular-nums">
                       {quote[key] == null
                         ? "待核对"
-                        : `${amountToXaCoin(quote[key], quote.coin_units_per_coin)} ${coinUnit()}`}
+                        : `${amountToXaCoin(quote[key], key === "platform_available"
+                            ? quote.platform_coin_units_per_coin : quote.coin_units_per_coin)} ${coinUnit()}`}
                     </p>
                   </div>
                 ))}

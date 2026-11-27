@@ -199,9 +199,8 @@ def _verify_direct_clock_history(order, subsidy, shares, clock):
 
 def subsidy_funds(platform):
     """Exclude refundable provider deposits from platform-owned funds."""
-    deposits = (Transaction.objects.filter(wallet=platform, tx_type=Transaction.TxType.DEPOSIT_INCOME,
-        status=Transaction.Status.SUCCESS).aggregate(total=Sum('amount'))['total'] or 0)
-    reserved = max(0, deposits)
+    from wallet.deposit_amounts import deposit_pool_balance
+    reserved = max(0, deposit_pool_balance(platform))
     return {'balance': platform.balance, 'deposits': reserved, 'available': max(0, platform.balance - reserved)}
 
 
@@ -364,8 +363,10 @@ def settle_due_subsidy_order(order):
     with clock_scope(clock):
         _verify_direct_clock_history(order, subsidy, shares, clock)
         outstanding=sum(row.amount for row in shares if not row.paid_at)
-        if outstanding and subsidy_funds(get_platform_wallet(for_update=True))['available'] < outstanding:
-            return []
+        if outstanding:
+            platform = get_platform_wallet(for_update=True)
+            if platform.coin_units_per_coin != LEGACY_COIN_UNITS or subsidy_funds(platform)['available'] < outstanding:
+                return []
         paid=[]
         for share in shares:
             if share.paid_at:

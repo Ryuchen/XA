@@ -276,9 +276,11 @@ def report_platform_funding_insufficient(report, context):
         return False
     if '_subsidy_available' not in context:
         from .models import Wallet
+        from .money import LEGACY_COIN_UNITS
         from orders.subsidies import subsidy_funds
         platform = Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
-        context['_subsidy_available'] = subsidy_funds(platform)['available'] if platform else None
+        context['_subsidy_available'] = (subsidy_funds(platform)['available']
+            if platform and platform.coin_units_per_coin == LEGACY_COIN_UNITS else None)
     available = context['_subsidy_available']
     return None if available is None else available < needed
 

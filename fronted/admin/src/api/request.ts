@@ -72,6 +72,7 @@ export function reviewedFundRequest<T = any>(
   const walletId = recovery && Number(path.match(/^\/admin\/wallets\/(\d+)\/adjust\/$/)?.[1])
   const depositProfileId = recovery && Number(path.match(/^\/admin\/escorts\/(\d+)\/deposit-refund\/$/)?.[1])
   const disposeProfileId = Number(path.match(/^\/admin\/escorts\/(\d+)\/dispose\/$/)?.[1])
+  const platformTopup = path === "/admin/wallets/platform-topup/"
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
@@ -98,6 +99,11 @@ export function reviewedFundRequest<T = any>(
           record.amount === payload.amount && record.dispose_type === payload.dispose_type &&
           Number.isSafeInteger(record.transaction_id) && Number(record.transaction_id) > 0 && Number.isSafeInteger(receipt.balance_after)
       }
+      if (platformTopup) {
+        return !!receipt && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT && receipt.amount === payload.amount &&
+          receipt.reference === payload.reference && Number.isSafeInteger(receipt.wallet_id) && Number(receipt.wallet_id) > 0 &&
+          Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
+      }
       return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
     },
@@ -106,13 +112,13 @@ export function reviewedFundRequest<T = any>(
   const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
   const reviewed = trackReview(path, descriptor, requestId, run,
     recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
-  const resolvesKnownRefusal = disposeProfileId || (recovery && (path === dispatchPath || depositProfileId))
+  const resolvesKnownRefusal = disposeProfileId || (recovery && (path === dispatchPath || depositProfileId || platformTopup))
   if (!resolvesKnownRefusal || !requestId) return reviewed
   return reviewed.catch(error => {
     const refused = path === dispatchPath ? isDispatchQuoteConflict(error) :
       error instanceof ApiError && (disposeProfileId
         ? error.errorCode === "WALLET_UNIT_CHANGED" || error.errorCode === "DISPOSE_REFUSED"
-        : error.errorCode === "DEPOSIT_REFUND_REFUSED")
+        : platformTopup ? error.errorCode === "WALLET_UNIT_CHANGED" : error.errorCode === "DEPOSIT_REFUND_REFUSED")
     if (refused) clearReview(recovery ? storeReviewKey(path) : path, requestId)
     throw error
   })

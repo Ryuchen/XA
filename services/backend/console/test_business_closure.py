@@ -205,6 +205,43 @@ class BusinessClosureTest(APITestCase):
         self.assertEqual(wallet.balance, 4000)
         self.assertEqual(tx.count(), 1)
 
+    @override_settings(VIP_SAFE_BOX_SUBSIDY_ENABLED=True, REQUIRE_CLIENT_REQUEST_ID=True)
+    def test_platform_cash_topup_posts_whole_fen_to_precise_funds_and_keeps_deposits_reserved(self):
+        from wallet.models import get_platform_wallet
+
+        wallet = get_platform_wallet()
+        Transaction.objects.create(wallet=wallet, amount=20, tx_type='DEPOSIT_INCOME',
+                                   balance_before=0, balance_after=20)
+        wallet.coin_units_per_coin, wallet.balance = 100, 203
+        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        Transaction.objects.create(wallet=wallet, amount=3, coin_units_per_coin=100, tx_type='DEPOSIT_INCOME',
+                                   balance_before=200, balance_after=203)
+        get_url, post_url = '/api/admin/wallets/platform-funds/', '/api/admin/wallets/platform-topup/'
+        funds = self.ok(self.client.get(get_url))
+        self.assertEqual((funds['coin_units_per_coin'], funds['balance'], funds['deposits'], funds['available']),
+                         (100, 203, 203, 0))
+        payload = {'reference': 'isolated-shop-cash-001', 'client_request_id': 'precise-platform-topup-1'}
+        stale = self.client.post(post_url, {**payload, 'amount': 1}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        fraction = self.client.post(post_url, {**payload, 'amount': 9, 'coin_units_per_coin': 100}, format='json')
+        self.assertNotEqual(fraction.data['code'], 0)
+        self.assertFalse(wallet.transactions.filter(tx_type='ADJUST').exists())
+        current = {**payload, 'amount': 10, 'coin_units_per_coin': 100}
+        result = self.ok(self.client.post(post_url, current, format='json'))
+        self.assertEqual((result['balance'], result['coin_units_per_coin']), (213, 100))
+        credit = Transaction.objects.get(pk=result['transaction_id'])
+        self.assertEqual((credit.amount, credit.balance_before, credit.balance_after, credit.coin_units_per_coin),
+                         (10, 203, 213, 100))
+        self.assertEqual(self.ok(self.client.post(post_url, current, format='json')), result)
+        self.assertEqual(self.client.post(post_url, {**current, 'amount': 20}, format='json').status_code, 409)
+        self.assertEqual(self.client.post(post_url, {**current, 'client_request_id': 'platform-topup-duplicate'},
+                                          format='json').status_code, 409)
+        funds = self.ok(self.client.get(get_url))
+        self.assertEqual((funds['balance'], funds['deposits'], funds['available']), (213, 203, 10))
+        Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+        self.assertEqual(self.client.post(post_url, current, format='json').status_code, 409)
+        self.assertEqual(wallet.transactions.filter(tx_type='ADJUST').count(), 1)
+
     def test_adjust_uses_linked_business_role_when_legacy_role_differs(self):
         boss_wallet = make_wallet(self.boss, balance=5000)
         boss_wallet.account = self.accounts[self.boss.pk]

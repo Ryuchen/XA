@@ -60,8 +60,9 @@ def calculate(proposal_id):
         raise ValidationError('安全箱协商补贴合计不一致')
     required = sum(row['retained_income_units'] for row in people)
     platform = Wallet.objects.select_for_update().filter(user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
-    if not platform:
-        raise ValidationError('平台补贴账户尚未就绪')
+    from wallet.money import LEGACY_COIN_UNITS
+    if not platform or platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ValidationError('平台补贴账户或其结算单位待核对')
     available = subsidy_funds(platform)['available']
     return {'proposal_id':proposal.pk, 'segment_id':terms.segment_id, 'account_id':terms.account_id,
             'segments':segments, 'people':people, 'negotiated_reduction_units':reduction,

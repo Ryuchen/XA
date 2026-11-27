@@ -1,7 +1,7 @@
 import { AdminFilters } from "@/components/AdminFilters"
 import { PendingResult } from "@/components/PayrollFields"
 import { DataValue, PageDataContext } from "@/components/page-data-state"
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, parseCoinAmount, parseRmbFen, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, formatRmbFen, parseCoinAmount, parseRmbFen, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { FileCheck2, WalletCards, FileText } from "@/components/ui/icons"
 import { ReceiptText, Banknote, BanknoteArrowDown, Gift, LockKeyhole, ArrowLeftRight, ArrowDownLeft, ArrowUpRight, ShieldCheck, Medal, CircleMinus, type LucideIcon } from "@/components/ui/icons"
@@ -1052,7 +1052,8 @@ export function WalletsPage() {
                     value: <DataValue known={typeof (key === "pending" ? platform.data?.pending?.amount : platform.data?.[key]) === "number"} loading={platform.loading}>{amountToXaCoin(
                       key === "pending"
                         ? platform.data?.pending?.amount
-                        : platform.data?.[key]
+                        : platform.data?.[key],
+                      platform.data?.coin_units_per_coin
                     )}</DataValue>,
                   }))
                 : undefined
@@ -1087,7 +1088,7 @@ export function WalletsPage() {
                   {
                     key: "amount",
                     label: "报酬",
-                    render: (row) => `${displayCoin(row.amount)} ${coinUnit()}`,
+                    render: (row) => `${displayCoin(row.amount, pendingLedger.data?.coin_units_per_coin)} ${coinUnit()}`,
                   },
                   {
                     key: "status",
@@ -1269,6 +1270,7 @@ export function WalletsPage() {
               kind={operation.kind}
               locked={fundsLocked}
               wallet={operation.row}
+              platformUnits={platform.data?.coin_units_per_coin}
               onClose={() => setOperation(null)}
               onSaved={() => {
                 void list.reload()
@@ -1285,34 +1287,47 @@ function WalletMutation({
   kind,
   locked = false,
   wallet,
+  platformUnits,
   onClose,
   onSaved,
 }: {
   kind: string
   locked?: boolean
   wallet?: Row
+  platformUnits?: CoinUnitsPerCoin
   onClose: () => void
   onSaved: () => void
 }) {
-  const units: CoinUnitsPerCoin = wallet?.coin_units_per_coin ?? COIN_UNIT
+  const units: CoinUnitsPerCoin = (kind === "platform" ? platformUnits : wallet?.coin_units_per_coin) ?? COIN_UNIT
   const preciseAdjustment = kind === "adjust" && units === HUNDREDTH_COIN_UNIT
+  const preciseTopup = kind === "platform" && units === HUNDREDTH_COIN_UNIT
+  const recoverable = preciseAdjustment || preciseTopup
   const adjustmentPath = `/admin/wallets/${wallet?.id}/adjust/`
-  const adjustmentReview = storeReviewKey(adjustmentPath)
-  const [pendingAdjustment, setPendingAdjustment] = useState(() => {
-    if (!preciseAdjustment) return null
-    const review = pendingReviews().find(item => item.key === adjustmentReview)
+  const writePath = kind === "platform" ? "/admin/wallets/platform-topup/" : adjustmentPath
+  const reviewKey = storeReviewKey(writePath)
+  const [pendingWrite, setPendingWrite] = useState(() => {
+    if (!recoverable) return null
+    const review = pendingReviews().find(item => item.key === reviewKey)
     const payload = review?.originalPayload
-    return review?.requestId && payload?.client_request_id === review.requestId && payload.coin_units_per_coin === units &&
-      Number.isSafeInteger(payload.amount) && Number(payload.amount) !== 0 && typeof payload.remark === "string" &&
+    if (!review?.requestId || payload?.client_request_id !== review.requestId ||
+        payload.coin_units_per_coin !== units || !Number.isSafeInteger(payload.amount)) return null
+    if (preciseTopup) {
+      return Number(payload.amount) > 0 && Number(payload.amount) % (units / COIN_UNIT) === 0 &&
+        typeof payload.reference === "string" && payload.reference.trim().length > 0 ? payload : null
+    }
+    return Number(payload.amount) !== 0 && typeof payload.remark === "string" &&
       ["PREPAID", "GIFT", "COMPENSATION"].includes(String(payload.balance_kind)) ? payload : null
   })
-  const [amount, setAmount] = useState(() => pendingAdjustment ? String(amountToCoinNumber(Number(pendingAdjustment.amount), units)) : "")
-  const [balanceKind, setBalanceKind] = useState(() => String(pendingAdjustment?.balance_kind ?? "PREPAID"))
+  const [amount, setAmount] = useState(() => pendingWrite
+    ? kind === "platform" ? formatRmbFen(Number(pendingWrite.amount) / (units / COIN_UNIT))
+      : String(amountToCoinNumber(Number(pendingWrite.amount), units))
+    : "")
+  const [balanceKind, setBalanceKind] = useState(() => String(pendingWrite?.balance_kind ?? "PREPAID"))
   const [gift, setGift] = useState("0")
   const [bonusQuote, setBonusQuote] = useState<{ amount: number; gift_amount: number; version: string; matches: Array<{ amount: number; count: number; gift_total: number }> } | null>(null)
   const [quoteError, setQuoteError] = useState("")
-  const [reference, setReference] = useState("")
-  const [remark, setRemark] = useState(() => String(pendingAdjustment?.remark ?? ""))
+  const [reference, setReference] = useState(() => String(pendingWrite?.reference ?? ""))
+  const [remark, setRemark] = useState(() => String(pendingWrite?.remark ?? ""))
   const [file, setFile] = useState<File | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const [unknown, setUnknown] = useState(false)
@@ -1355,20 +1370,21 @@ function WalletMutation({
           : "确认已经核实线下资金与凭据后登记。"
       }
       onClose={onClose}
-      disabled={!pendingAdjustment && (
+      disabled={!pendingWrite && (
         !confirmed ||
         unknown ||
         !amount ||
         (kind !== "adjust" && !reference.trim()) ||
+        (kind === "platform" && !hasValidAmount) ||
         (kind === "recharge" && !file) ||
         (kind === "recharge" && !currentQuote) ||
         (kind === "adjust" && !remark.trim())
       )}
-      submitText={pendingAdjustment ? "重试原调账" : "确认入账"}
+      submitText={pendingWrite ? (preciseTopup ? "重试原补入" : "重试原调账") : "确认入账"}
       onSubmit={async () => {
-        if (pendingAdjustment) {
-          await reviewedFundRequest(adjustmentPath, pendingAdjustment, "resume")
-          toast.success("已恢复原调账回执，请核对流水")
+        if (pendingWrite) {
+          await reviewedFundRequest(writePath, pendingWrite, "resume")
+          toast.success("已恢复原入账回执，请核对流水")
           onSaved()
           return
         }
@@ -1397,7 +1413,7 @@ function WalletMutation({
           }
         } else {
           const negative = amount.startsWith("-")
-          const raw = preciseAdjustment
+          const raw = kind === "platform" ? enteredAmount : preciseAdjustment
             ? parseCoinAmount(negative ? amount.slice(1) : amount, units) * (negative ? -1 : 1)
             : xaCoinToAmount(amount)
           if (
@@ -1405,24 +1421,20 @@ function WalletMutation({
             raw === 0 ||
             (kind === "platform" && raw < 0)
           )
-            throw new Error(coinText(`请输入有效金额，浪花最多${preciseAdjustment ? "两" : "一"}位小数。`))
+            throw new Error(kind === "platform" ? "请输入精确到分的实收人民币金额。"
+              : coinText(`请输入有效金额，浪花最多${preciseAdjustment ? "两" : "一"}位小数。`))
           const data = kind === "platform"
-            ? { amount: raw, reference: reference.trim(), client_request_id: intent }
+            ? { amount: raw, reference: reference.trim(), client_request_id: intent,
+                ...(preciseTopup ? { coin_units_per_coin: units } : {}) }
             : { amount: raw, balance_kind: balanceKind, remark: remark.trim(), client_request_id: intent,
                 ...(preciseAdjustment ? { coin_units_per_coin: units } : {}) }
           try {
-            await reviewedFundRequest(
-              kind === "platform"
-                ? "/admin/wallets/platform-topup/"
-                : adjustmentPath,
-              data,
-              preciseAdjustment ? "capture" : undefined
-            )
+            await reviewedFundRequest(writePath, data, recoverable ? "capture" : undefined)
           } catch (cause: any) {
             if (!cause.status || cause.status >= 500) {
               setUnknown(true)
-              if (preciseAdjustment && pendingReviews().some(item => item.key === adjustmentReview && item.requestId === intent))
-                setPendingAdjustment(data)
+              if (recoverable && pendingReviews().some(item => item.key === reviewKey && item.requestId === intent))
+                setPendingWrite(data)
             }
             throw cause
           }
@@ -1434,13 +1446,13 @@ function WalletMutation({
       <div className="grid grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label htmlFor="wallet-amount">
-            {kind === "recharge" ? "实收人民币（元）" : coinText("变动金额（浪花）")}
+            {kind !== "adjust" ? "实收人民币（元）" : coinText("变动金额（浪花）")}
           </Label>
           <Input
             id="wallet-amount"
             type="number"
-            step={kind === "recharge" || preciseAdjustment ? ".01" : ".1"}
-            disabled={!!pendingAdjustment}
+            step={kind !== "adjust" || preciseAdjustment ? ".01" : ".1"}
+            disabled={!!pendingWrite}
             value={amount}
             onChange={(event) => {
               setAmount(event.target.value)
@@ -1451,7 +1463,7 @@ function WalletMutation({
         {kind === "adjust" && wallet?.user_role !== "PROVIDER" && (
           <div className="space-y-2">
             <Label htmlFor="wallet-balance-kind">正向入账资金类型</Label>
-            <Select autoComplete="off" name="balance_kind" value={balanceKind} disabled={!!pendingAdjustment} onValueChange={value => { setBalanceKind(value); setConfirmed(false) }}>
+            <Select autoComplete="off" name="balance_kind" value={balanceKind} disabled={!!pendingWrite} onValueChange={value => { setBalanceKind(value); setConfirmed(false) }}>
               <SelectTrigger id="wallet-balance-kind" className="w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="PREPAID">预存</SelectItem>
@@ -1485,6 +1497,7 @@ function WalletMutation({
             <Input
               id="wallet-reference"
               value={reference}
+              disabled={!!pendingWrite}
               onChange={(event) => {
                 setReference(event.target.value)
                 setConfirmed(false)
@@ -1519,7 +1532,7 @@ function WalletMutation({
               setConfirmed(false)
             }}
             maxLength={255}
-            disabled={!!pendingAdjustment}
+            disabled={!!pendingWrite}
           />
         </div>
       </div>
@@ -1540,13 +1553,13 @@ function WalletMutation({
         <Checkbox name="已核对账户身份、金额、收款凭据与备注"
           className="mt-1 shrink-0"
           checked={confirmed}
-          disabled={!!pendingAdjustment}
+          disabled={!!pendingWrite}
           onCheckedChange={(checked) => setConfirmed(checked === true)}
         />
         已核对账户身份、金额、收款凭据与备注
       </label>
-      {(unknown || pendingAdjustment) && (
-        <PendingResult>{pendingAdjustment ? "可按原金额和请求号重试，系统会核对原调账流水。" : "请核对钱包余额、充值记录和资金流水，避免重复入账。"}</PendingResult>
+      {(unknown || pendingWrite) && (
+        <PendingResult>{pendingWrite ? "可按原金额和请求号重试，系统会核对原入账流水。" : "请核对钱包余额和资金流水，避免重复入账。"}</PendingResult>
       )}
     </MutationDialog>
   )

@@ -110,9 +110,12 @@ def preview(order, allocation, *, lock=False, with_recovery=False):
     ).first()
     if platform:
         from .subsidies import subsidy_funds
+        from wallet.money import LEGACY_COIN_UNITS
         funds = subsidy_funds(platform)
         data['platform_balance'], data['platform_available'], data['platform_deposits'] = (
             funds['balance'], funds['available'], funds['deposits'])
+        if platform.coin_units_per_coin != LEGACY_COIN_UNITS:
+            data['platform_coin_units_per_coin'] = platform.coin_units_per_coin
     else:
         data.update(platform_balance=None, platform_available=None, platform_deposits=None)
     # The legacy subsidy calculation does not prove that the boss and each

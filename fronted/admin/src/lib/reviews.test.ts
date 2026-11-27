@@ -178,3 +178,36 @@ test("precise escort disposal recovers only the original amount and operation", 
     globalThis.fetch = fetchBefore
   }
 })
+
+test("precise store top-up recovers the original verified receipt", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 47 } })
+  const path = "/admin/wallets/platform-topup/"
+  const original = { amount: 10, coin_units_per_coin: 100, reference: "isolated-receipt",
+    client_request_id: "precise-shop-topup" }
+  const receipt = { wallet_id: 90, transaction_id: 194, balance: 213, amount: 10, reference: original.reference,
+    coin_units_per_coin: 100 }
+  const seen: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      seen.push(JSON.parse(String(init?.body)))
+      if (seen.length === 1) throw new TypeError("连接中断")
+      const data = seen.length === 2 ? { ...receipt, reference: "another-receipt" } : receipt
+      return new Response(JSON.stringify({ code: 0, data }),
+        { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, original)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(seen, [original, original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
