@@ -417,24 +417,35 @@ class PlayerDashboardView(APIView):
 
     @staticmethod
     def _build_secondary():
+        from wallet.money import COIN_HUNDREDTHS, legacy_coin_units_to_hundredths
+
         escort_agg = EscortProfile.objects.aggregate(
             total_deposit=Sum('deposit_paid'),
             total_penalty=Sum('total_penalty'),
             total_reward=Sum('total_reward'),
+            penalty_tail=Sum('total_penalty_tail_hundredths'),
+            reward_tail=Sum('total_reward_tail_hundredths'),
         )
         wallet_agg = Wallet.objects.filter(
             Q(account__account_type=ClubAccount.AccountType.PROVIDER)
             | Q(account__isnull=True, user__role=User.Role.PROVIDER),
-        ).aggregate(balance=Sum('balance'), frozen=Sum('frozen_amount'))
+        ).aggregate(balance=Sum('balance'), frozen=Sum('frozen_amount'), max_units=Max('coin_units_per_coin'))
         balance = wallet_agg['balance'] or 0
         frozen = wallet_agg['frozen'] or 0
         settled = WithdrawRequest.objects.filter(
             status=WithdrawRequest.Status.APPROVED,
         ).aggregate(total=Sum('amount'))['total'] or 0
+        penalty, reward = escort_agg['total_penalty'] or 0, escort_agg['total_reward'] or 0
+        penalty_tail, reward_tail = escort_agg['penalty_tail'] or 0, escort_agg['reward_tail'] or 0
+        precise_dispose = bool(penalty_tail or reward_tail or wallet_agg['max_units'] == COIN_HUNDREDTHS)
+        if precise_dispose:
+            penalty = legacy_coin_units_to_hundredths(penalty) + penalty_tail
+            reward = legacy_coin_units_to_hundredths(reward) + reward_tail
         return {
             'total_deposit': escort_agg['total_deposit'] or 0,
-            'total_penalty': escort_agg['total_penalty'] or 0,
-            'total_reward': escort_agg['total_reward'] or 0,
+            'total_penalty': penalty,
+            'total_reward': reward,
+            **({'dispose_coin_units_per_coin': COIN_HUNDREDTHS} if precise_dispose else {}),
             'total_wallet': balance + frozen,
             'frozen_amount': frozen,
             'settled_salary': settled,
@@ -900,7 +911,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
     def get_queryset(self):
         qs = EscortProfile.objects.select_related(
-            'account', 'user',
+            'account__wallet', 'user__wallet',
         ).prefetch_related('game_categories', 'service_items','qualifications__game_category').order_by('-created_at')
         from users.qualifications import filtered_qualifications
         qualification_filter=filtered_qualifications(self.request.query_params,minimum=False)
@@ -1020,24 +1031,38 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
         profile.save(update_fields=['is_verified'])
         return Response({'code': 0, 'data': self.get_serializer(profile).data})
 
-    @action(detail=True, methods=['post'])
+    @action(detail=True, methods=['get', 'post'])
     @recover_fund_result('admin.dispose')
     def dispose(self, request, pk=None):
         """奖励或罚款：直接影响陪玩钱包余额，落流水 + 累加统计 + 记录。"""
+        from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
+                                  coin_amount_limit, convert_coin_units, submitted_coin_units)
+
         profile = self.get_object()
+        if request.method == 'GET':
+            try:
+                wallet = get_wallet(user_id=profile.user_id, account_id=profile.account_id,
+                                    create=False, bind_missing=False)
+            except WalletAddressingError:
+                return Response({'code': 409, 'msg': '陪玩钱包归属待核对'}, status=409)
+            return Response({'code': 0, 'data': {'profile_id': profile.pk,
+                'coin_units_per_coin': wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS}})
         dispose_type = request.data.get('dispose_type')
         dispose_type = dispose_type.strip().upper() if isinstance(dispose_type, str) else ''
         if dispose_type not in DisposeRecord.DisposeType.values:
-            return Response({'code': 400, 'msg': '请选择奖励或罚款'})
+            return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '请选择奖励或罚款'})
         try:
-            amount = rest_serializers.IntegerField(min_value=1, max_value=2147483647).run_validation(request.data.get('amount'))
-        except rest_serializers.ValidationError:
-            return Response({'code': 400, 'msg': f'请输入合法的{current_currency_name()}金额'})
-        if amount <= 0:
-            return Response({'code': 400, 'msg': '金额必须大于 0'})
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            raw = request.data.get('amount')
+            if units == COIN_HUNDREDTHS and type(raw) is not int and not (
+                    isinstance(raw, str) and raw.isascii() and raw.isdigit()):
+                raise ValueError('百分位金额须为整数')
+            amount = rest_serializers.IntegerField(min_value=1, max_value=coin_amount_limit(units)).run_validation(raw)
+        except (rest_serializers.ValidationError, ValueError):
+            return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': f'请输入合法的{current_currency_name()}金额'})
         reason = request.data.get('reason', '')
         if not isinstance(reason, str) or len(reason.strip()) > 255:
-            return Response({'code': 400, 'msg': '原因须为255字以内的文本'})
+            return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '原因须为255字以内的文本'})
         reason = reason.strip()
 
         is_reward = dispose_type == DisposeRecord.DisposeType.REWARD
@@ -1066,25 +1091,30 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
                         account_type=ClubAccount.AccountType.PROVIDER, license_membership_active=True,
                         business_cycle=lifecycle_provider.business_cycle).exists():
                     return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新核对'}, status=409)
+            locked_profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
+            if (locked_profile.account_id, locked_profile.user_id) != (profile.account_id, profile.user_id):
+                return Response({'code': 409, 'msg': '陪玩档案归属已变化，请重新核对'}, status=409)
             wallet = get_wallet(
-                user_id=profile.user_id,
-                account_id=profile.account_id,
+                user_id=locked_profile.user_id,
+                account_id=locked_profile.account_id,
                 for_update=True,
             )
             replayed, duplicate_reason = peek_fund_write(account=request.account, request_id=request.data.get('client_request_id'))
             if replayed:
                 return Response({'code': 409, 'msg': duplicate_reason}, status=409)
+            if wallet.coin_units_per_coin != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
             if wallet.balance + signed < 0:
-                return Response({'code': 400, 'msg': '罚款后余额不能为负'})
-            if wallet.balance + signed > 2147483647:
-                return Response({'code': 400, 'msg': '奖励后余额超过系统范围'})
-            locked_profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
-            if lifecycle_provider is not None and (locked_profile.account_id != lifecycle_provider.pk
-                    or locked_profile.user_id != profile.user_id):
-                return Response({'code': 409, 'msg': '陪玩档案归属已变化，请重新核对'}, status=409)
-            total = locked_profile.total_reward if is_reward else locked_profile.total_penalty
-            if total + amount > 2147483647:
-                return Response({'code': 400, 'msg': '奖罚累计超过系统范围'})
+                return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '罚款后余额不能为负'})
+            if wallet.balance + signed > coin_amount_limit(units):
+                return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '奖励后余额超过系统范围'})
+            total_field = 'total_reward' if is_reward else 'total_penalty'
+            tail_field = f'{total_field}_tail_hundredths'
+            total = convert_coin_units(getattr(locked_profile, total_field), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            total += getattr(locked_profile, tail_field) + convert_coin_units(amount, units, COIN_HUNDREDTHS)
+            if total > coin_amount_limit(COIN_HUNDREDTHS):
+                return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '奖罚累计超过系统范围'})
             allowed, duplicate_reason = claim_fund_write(
                 account=request.account, request_id=request.data.get('client_request_id'),
                 scope='admin.dispose', fingerprint=f'{profile.pk}:{dispose_type}:{amount}:{reason}',
@@ -1098,6 +1128,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             tx = Transaction.objects.create(
                 wallet=wallet,
                 amount=signed,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.REWARD if is_reward else Transaction.TxType.PENALTY,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
@@ -1106,18 +1137,17 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
                 operator_account=request.account,
             )
 
-            if is_reward:
-                locked_profile.total_reward += amount
-                locked_profile.save(update_fields=['total_reward'])
-            else:
-                locked_profile.total_penalty += amount
-                locked_profile.save(update_fields=['total_penalty'])
+            whole, tail = divmod(total, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+            setattr(locked_profile, total_field, whole)
+            setattr(locked_profile, tail_field, tail)
+            locked_profile.save(update_fields=[total_field, tail_field])
 
             record = DisposeRecord.objects.create(
                 user_id=profile.user_id,
                 account_id=wallet.account_id,
                 dispose_type=dispose_type,
                 amount=amount,
+                coin_units_per_coin=units,
                 reason=reason,
                 operator=request.legacy_user,
                 operator_account=request.account,
@@ -1128,6 +1158,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             return fund_success(request, 'admin.dispose', data={
                 'record': AdminDisposeRecordSerializer(record).data,
                 'balance_after': wallet.balance,
+                **({'coin_units_per_coin': units, 'profile_id': profile.pk} if units != LEGACY_COIN_UNITS else {}),
             }, msg='奖罚已记账')
 
 
@@ -2023,7 +2054,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         account_id=old_row.provider_account_id,
                         for_update=True,
                     )
-                    if old_income and locked_order.settlement_mode == Order.SettlementMode.COMPLETION and not completion_transfer_test:
+                    post_old_income = (old_income and locked_order.settlement_mode == Order.SettlementMode.COMPLETION
+                                       and not completion_transfer_test)
+                    from wallet.money import LEGACY_COIN_UNITS
+                    if old_wallet.coin_units_per_coin != LEGACY_COIN_UNITS and (post_old_income or cmd['penalty']):
+                        raise IllegalTransitionError('原陪玩收益或罚款的记账单位待核对')
+                    if post_old_income:
                         before = old_wallet.balance
                         old_wallet.balance += old_income
                         old_wallet.save(update_fields=['balance'])

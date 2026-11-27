@@ -26,6 +26,7 @@ from .models import (
     ProviderReportImage,
     RechargeRecord,
     Transaction,
+    Wallet,
     WithdrawRequest,
     WithdrawalAccount,
     compute_withdraw_tax,
@@ -151,11 +152,21 @@ class ProviderBenefitRecordsView(APIView):
             # wallet remains authoritative if a legacy mapping later changes.
             dispose_owner |= Q(account__isnull=True, user=request.legacy_user, user__wallet__account__isnull=True)
         dispose_qs = DisposeRecord.objects.filter(dispose_owner).order_by('-created_at', '-id')
+        normalized = Case(
+            When(coin_units_per_coin=LEGACY_COIN_UNITS, then=F('amount') * (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)),
+            default=F('amount'), output_field=BigIntegerField(),
+        )
         dispose_totals = dispose_qs.aggregate(
             total=Count('id'),
-            reward=Sum('amount', filter=Q(dispose_type=DisposeRecord.DisposeType.REWARD)),
-            penalty=Sum('amount', filter=Q(dispose_type=DisposeRecord.DisposeType.PENALTY)),
+            max_units=Max('coin_units_per_coin'),
+            reward=Sum(normalized, filter=Q(dispose_type=DisposeRecord.DisposeType.REWARD)),
+            penalty=Sum(normalized, filter=Q(dispose_type=DisposeRecord.DisposeType.PENALTY)),
         )
+        wallet_owner = Q(account=request.account)
+        if request.legacy_user:
+            wallet_owner |= Q(account__isnull=True, user=request.legacy_user)
+        wallet_units = Wallet.objects.filter(wallet_owner).aggregate(units=Max('coin_units_per_coin'))['units']
+        dispose_units = max(wallet_units or LEGACY_COIN_UNITS, dispose_totals['max_units'] or LEGACY_COIN_UNITS)
         dispose_start = (dispose_page - 1) * page_size
         dispose_records = [{
             'id': item.id,
@@ -163,6 +174,7 @@ class ProviderBenefitRecordsView(APIView):
             'type_display': item.get_dispose_type_display(),
             'amount': item.amount,
             'signed_amount': item.amount if item.dispose_type == DisposeRecord.DisposeType.REWARD else -item.amount,
+            **({'coin_units_per_coin': item.coin_units_per_coin} if item.coin_units_per_coin != LEGACY_COIN_UNITS else {}),
             'reason': item.reason,
             'created_at': item.created_at.isoformat(),
         } for item in dispose_qs[dispose_start:dispose_start + page_size]]
@@ -185,10 +197,6 @@ class ProviderBenefitRecordsView(APIView):
             Q(remark__startswith='推荐分佣：') | Q(remark__startswith='礼物推荐分佣：') |
             Q(reversal_of__remark__startswith='推荐分佣：') | Q(reversal_of__remark__startswith='礼物推荐分佣：')
         ).order_by()
-        normalized_credit = Case(
-            When(coin_units_per_coin=LEGACY_COIN_UNITS, then=F('amount') * (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)),
-            default=F('amount'), output_field=BigIntegerField(),
-        )
         from orders.gift_wallet_evidence import gift_has_precise_flow, precise_gift_history, with_gift_ledger_evidence
         precise_gifts = Q(has_precise_gift=True) | Q(gift_points_snapshot__has_key='coin_units_per_coin')
         # 有成员分账时以成员为准；旧订单才回退订单头。实得只来自成功入账流水。
@@ -209,7 +217,7 @@ class ProviderBenefitRecordsView(APIView):
                 Value(0), output_field=BigIntegerField(),
             ),
             received_hundredths=Coalesce(
-                Subquery(credits.values('order_id').annotate(total=Sum(normalized_credit)).values('total')[:1]),
+                Subquery(credits.values('order_id').annotate(total=Sum(normalized)).values('total')[:1]),
                 Value(0), output_field=BigIntegerField(),
             ),
             has_credit=Exists(credits),
@@ -318,8 +326,9 @@ class ProviderBenefitRecordsView(APIView):
         gift_units = COIN_HUNDREDTHS if gift_totals['precise_count'] or page_precise_ids else LEGACY_COIN_UNITS
         return Response({'code': 0, 'data': {
             'summary': {
-                'total_reward': dispose_totals['reward'] or 0,
-                'total_penalty': dispose_totals['penalty'] or 0,
+                'total_reward': convert_coin_units(dispose_totals['reward'] or 0, COIN_HUNDREDTHS, dispose_units),
+                'total_penalty': convert_coin_units(dispose_totals['penalty'] or 0, COIN_HUNDREDTHS, dispose_units),
+                **({'dispose_coin_units_per_coin': dispose_units} if dispose_units != LEGACY_COIN_UNITS else {}),
                 'total_gift_amount': None if invalid_precise else convert_coin_units(
                     gift_totals['amount'] or 0, LEGACY_COIN_UNITS, gift_units),
                 'total_gift_income': None if invalid_precise else (

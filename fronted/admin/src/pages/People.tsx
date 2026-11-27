@@ -1,4 +1,4 @@
-import { COIN_UNIT, formatRmb, parseCoinAmount, parseRmbFen, type CoinUnitsPerCoin } from "@xa/shared"
+import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, formatRmb, parseCoinAmount, parseRmbFen, type CoinUnitsPerCoin } from "@xa/shared"
 import { Link } from "react-router"
 import {
   Search,
@@ -1341,13 +1341,13 @@ function EscortDetail({
                       <div>
                         <dt>累计奖励</dt>
                         <dd className="text-success">
-                          <DataValue known={row.total_reward != null}>+{amountToXaCoin(row.total_reward)} {coinUnit()}</DataValue>
+                          <DataValue known={row.total_reward != null}>+{amountToXaCoin(row.total_reward, row.dispose_coin_units_per_coin)} {coinUnit()}</DataValue>
                         </dd>
                       </div>
                       <div>
                         <dt>累计罚款</dt>
                         <dd className="text-destructive">
-                          <DataValue known={row.total_penalty != null}>−{amountToXaCoin(row.total_penalty)} {coinUnit()}</DataValue>
+                          <DataValue known={row.total_penalty != null}>{amountToXaCoin(-Number(row.total_penalty), row.dispose_coin_units_per_coin)} {coinUnit()}</DataValue>
                         </dd>
                       </div>
                     </dl>
@@ -1965,16 +1965,23 @@ function EscortMutation({
   const [confirmed, setConfirmed] = useState(false)
   const [intent] = useState(() => requestId(kind))
   const actionPath = `/admin/escorts/${row.id}/${kind}/`
-  const loadPendingRefund = () => kind === "deposit-refund" ? pendingDepositRefund(row.id) : undefined
-  const [pendingRefund, setPendingRefund] = useState(loadPendingRefund)
+  const loadPendingFund = () => kind === "verify" ? undefined :
+    pendingReviews().find(item => item.key === storeReviewKey(actionPath))?.originalPayload
+  const [pendingFund, setPendingFund] = useState(loadPendingFund)
   const eligibility = useLoad<{
     can_refund: boolean; reasons: string[]; deposit_paid: number | null; coin_units_per_coin?: CoinUnitsPerCoin
   } | null>(
     async () => kind === "deposit-refund" ? (await request({ url: `/escorts/${row.id}/deposit-refund/` })).data : null,
     [kind, row.id]
   )
+  const disposal = useLoad<{ profile_id: number; coin_units_per_coin: CoinUnitsPerCoin } | null>(
+    async () => kind === "dispose" ? (await request({ url: actionPath })).data : null,
+    [actionPath]
+  )
   const depositPaid = eligibility.data?.deposit_paid
   const depositUnits = eligibility.data?.coin_units_per_coin ?? COIN_UNIT
+  const units = kind === "dispose" ? disposal.data?.coin_units_per_coin ?? COIN_UNIT : depositUnits
+  const disposalReady = disposal.data?.profile_id === row.id && !disposal.loading && !disposal.error
   const title =
     kind === "verify"
       ? row.is_verified
@@ -1988,17 +1995,18 @@ function EscortMutation({
       title={title}
       description={`${row.display_name} · ${row.escort_no} · ${row.username}`}
       onClose={onClose}
-      submitText={pendingRefund ? "核对原退押金请求" : undefined}
+      submitText={pendingFund ? "核对原请求" : undefined}
       disabled={
-        !pendingRefund && kind !== "verify" && (!confirmed || !form.reason.trim() || (!form.amount && !form.refund_all) ||
-          (kind === "deposit-refund" && (eligibility.loading || !!eligibility.error || !eligibility.data?.can_refund)))
+        !pendingFund && kind !== "verify" && (!confirmed || !form.reason.trim() || (!form.amount && !form.refund_all) ||
+          (kind === "deposit-refund" && (eligibility.loading || !!eligibility.error || !eligibility.data?.can_refund)) ||
+          (kind === "dispose" && !disposalReady))
       }
       onSubmit={async () => {
-        if (pendingRefund) {
+        if (pendingFund) {
           try {
-            await reviewedFundRequest(actionPath, pendingRefund, "resume")
+            await reviewedFundRequest(actionPath, pendingFund, "resume")
           } finally {
-            setPendingRefund(loadPendingRefund())
+            setPendingFund(loadPendingFund())
           }
         } else if (kind === "verify")
           await request({
@@ -2007,34 +2015,42 @@ function EscortMutation({
             data: { is_verified: !row.is_verified },
           })
         else {
-          const amount = kind === "deposit-refund"
-            ? form.refund_all ? depositPaid : parseCoinAmount(String(form.amount), depositUnits)
-            : xaCoinToAmount(form.amount)
+          if (kind === "dispose" && !disposalReady) throw new Error("请刷新并核对陪玩钱包。")
+          if (kind === "dispose" && units === HUNDREDTH_COIN_UNIT && !/^[1-9]\d*$/.test(String(form.amount)))
+            throw new Error(`请输入整数${coinUnit()}。`)
+          const amount = kind === "deposit-refund" && form.refund_all ? depositPaid :
+            units === COIN_UNIT && kind === "dispose" ? xaCoinToAmount(form.amount) : parseCoinAmount(String(form.amount), units)
           if (
             amount == null || amount <= 0 ||
             (kind === "deposit-refund" && (depositPaid == null || amount > depositPaid))
           )
-            throw new Error("请检查金额，退还不得超过已缴押金。")
-          const precise = kind === "deposit-refund" && depositUnits !== COIN_UNIT
+            throw new Error(kind === "deposit-refund" ? "请检查金额，退还不得超过已缴押金。" : "请填写有效的奖罚金额。")
+          const precise = units !== COIN_UNIT
           const payload = {
             amount,
             reason: form.reason.trim(),
             client_request_id: intent,
             ...(kind === "dispose" ? { dispose_type: form.dispose_type } : {}),
-            ...(precise ? {coin_units_per_coin: depositUnits} : {}),
+            ...(precise ? {coin_units_per_coin: units} : {}),
           }
           try {
             await reviewedFundRequest<Row>(actionPath, payload, precise ? "capture" : undefined)
+          } catch (cause) {
+            if (kind === "dispose" && cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") {
+              setConfirmed(false)
+              void disposal.reload().catch(() => {})
+            }
+            throw cause
           } finally {
-            if (precise) setPendingRefund(loadPendingRefund())
+            if (precise) setPendingFund(loadPendingFund())
           }
         }
         toast.success("已完成处理")
         onSaved()
       }}
     >
-      {pendingRefund && <Feedback message="原退押金结果待核对，系统将用同一编号恢复原回执。" />}
-      {kind !== "verify" && !pendingRefund && (
+      {pendingFund && <Feedback message="原请求结果待核对，系统将用同一编号恢复原回执。" />}
+      {kind !== "verify" && !pendingFund && (
         <>
           {kind === "deposit-refund" && <div className="space-y-2 rounded-md border p-3 text-sm">
             {eligibility.loading && <p>正在核对订单、售后和收益…</p>}
@@ -2044,6 +2060,8 @@ function EscortMutation({
               : <><p>暂不能退还押金：</p><ul className="list-disc pl-5">{eligibility.data.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul><Button type="button" variant="outline" size="sm" onClick={() => void eligibility.reload()}>重新核对</Button></>)}
           </div>}
           {kind === "dispose" && (
+            <>{disposal.loading && <p role="status" className="text-sm">正在核对陪玩钱包…</p>}
+            <Feedback message={disposal.error} retry={disposal.reload} />
             <Field
               field={{
                 key: "dispose_type",
@@ -2055,10 +2073,12 @@ function EscortMutation({
                 ],
               }}
               value={form.dispose_type}
-              onChange={(value) =>
+              onChange={(value) => {
                 setForm((old) => ({ ...old, dispose_type: value }))
-              }
+                setConfirmed(false)
+              }}
             />
+            </>
           )}
           {kind === "deposit-refund" && depositPaid != null && depositPaid > 0 && (
             <label className="flex items-center gap-2 text-sm">
@@ -2074,8 +2094,8 @@ function EscortMutation({
               key: "escort-amount",
               label: coinText("金额（浪花）"),
               type: "number",
-              min: kind === "deposit-refund" ? 1 : 0.1,
-              step: kind === "deposit-refund" ? 1 : 0.1,
+              min: kind === "deposit-refund" || units === HUNDREDTH_COIN_UNIT ? 1 : 0.1,
+              step: kind === "deposit-refund" || units === HUNDREDTH_COIN_UNIT ? 1 : 0.1,
             }}
             value={form.amount}
             onChange={(value) => {

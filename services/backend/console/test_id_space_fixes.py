@@ -333,6 +333,69 @@ class DisposeRecordsIdSpaceTest(APITestCase):
             DisposeRecord.objects.get().user_id, self.provider.id
         )
 
+    @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
+    def test_precise_disposal_posts_once_and_retains_mixed_history(self):
+        from club_accounts.tokens import issue_account_tokens
+        from rest_framework.test import APIClient
+
+        staff = make_console_user(['escort:view', 'escort:dispose', 'dispose:view', 'player_dashboard:view'])
+        actor = _ensure_account(staff)
+        staff.admin_membership.account = actor
+        staff.admin_membership.save(update_fields=['account'])
+        profile = self.provider.escort_profile
+        profile.account = self.account
+        profile.save(update_fields=['account'])
+        wallet = Wallet.objects.get(user=self.provider)
+        wallet.account = self.account
+        wallet.save(update_fields=['account'])
+        staff_client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+        provider_client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+        path = f'/api/admin/escorts/{profile.pk}/dispose/'
+        old = {'dispose_type': 'REWARD', 'amount': 9, 'reason': '原十分位奖励',
+               'client_request_id': 'legacy-dispose-before-upgrade'}
+        earlier = staff_client.post(path, old, format='json')
+        self.assertEqual(earlier.data['code'], 0, earlier.data)
+        wallet.refresh_from_db()
+        wallet.coin_units_per_coin = 100
+        wallet.balance *= 10
+        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        self.assertEqual(staff_client.post(path, old, format='json').data['fundResult']['data'], earlier.data['data'])
+        self.assertEqual(staff_client.get(path).data['data']['coin_units_per_coin'], 100)
+        self.assertEqual(provider_client.get(path).status_code, 403)
+        reward = {'dispose_type': 'REWARD', 'amount': 11, 'reason': '百分位奖励',
+                  'client_request_id': 'precise-dispose-normal'}
+        stale = staff_client.post(path, reward, format='json')
+        self.assertEqual(stale.data['errorCode'], 'WALLET_UNIT_CHANGED')
+        reward['coin_units_per_coin'] = 100
+        result = staff_client.post(path, reward, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.assertEqual(staff_client.post(path, reward, format='json').data['fundResult']['data'], result.data['data'])
+        changed = staff_client.post(path, {**reward, 'amount': 12}, format='json')
+        self.assertEqual(changed.data['errorCode'], 'REQUEST_ID_CONFLICT')
+        penalty = {**reward, 'client_request_id': 'precise-penalty-normal',
+                   'dispose_type': 'PENALTY', 'amount': 100102}
+        self.assertEqual(staff_client.post(path, penalty, format='json').data['code'], 400)
+        penalty['amount'] = 1
+        self.assertEqual(staff_client.post(path, penalty, format='json').data['code'], 0)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 100100)
+        self.assertEqual(list(wallet.transactions.order_by('pk').values_list('amount', 'coin_units_per_coin')),
+                         [(9, 10), (11, 100), (-1, 100)])
+        self.assertEqual(DisposeRecord.objects.count(), 3)
+
+        benefits = provider_client.get('/api/wallet/provider-benefits/').data['data']
+        self.assertEqual((benefits['summary']['total_reward'], benefits['summary']['total_penalty'],
+                          benefits['summary']['dispose_coin_units_per_coin']), (101, 1, 100))
+        detail = staff_client.get(f'/api/admin/escorts/{profile.pk}/').data['data']
+        self.assertEqual((detail['total_reward'], detail['total_penalty'], detail['dispose_coin_units_per_coin']),
+                         (101, 1, 100))
+        dashboard = staff_client.get('/api/admin/dashboard/player').data['data']['secondary']
+        self.assertEqual((dashboard['total_reward'], dashboard['total_penalty'], dashboard['dispose_coin_units_per_coin']),
+                         (101, 1, 100))
+        history = staff_client.get('/api/admin/dispose-records/', {'account_id': self.account.pk}).data['data']['list']
+        self.assertEqual({(row['amount'], row.get('coin_units_per_coin', 10)) for row in history},
+                         {(9, 10), (11, 100), (1, 100)})
+
     def test_current_account_identity_and_historical_fallback(self):
         escort_id = EscortProfile.objects.get(user=self.provider).id
         self.client.force_authenticate(self.admin)

@@ -140,3 +140,41 @@ test("a pending one-hundredth deposit refund requires the matching original rece
     globalThis.fetch = fetchBefore
   }
 })
+
+test("precise escort disposal recovers only the original amount and operation", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 47 } })
+  const path = "/admin/escorts/83/dispose/"
+  const original = { amount: 11, coin_units_per_coin: 100, dispose_type: "REWARD", reason: "原奖励",
+    client_request_id: "precise-escort-reward" }
+  const old = { amount: 11, dispose_type: "REWARD", reason: "确认原价", client_request_id: "stale-dispose-unit" }
+  const record = { amount: 11, coin_units_per_coin: 100, dispose_type: "REWARD", transaction_id: 942 }
+  const receipt = { profile_id: 83, coin_units_per_coin: 100, balance_after: 101, record }
+  const seen: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      seen.push(JSON.parse(String(init?.body)))
+      if (seen.length === 1) return new Response(JSON.stringify({ code: 409, errorCode: "WALLET_UNIT_CHANGED" }),
+        { status: 409, headers: { "Content-Type": "application/json" } })
+      if (seen.length === 2) throw new TypeError("连接中断")
+      const data = seen.length === 3 ? { ...receipt, record: { ...record, dispose_type: "PENALTY" } } : receipt
+      return new Response(JSON.stringify({ code: 409, errorCode: "FUND_ALREADY_PROCESSED", fundResult: { code: 0, data } }),
+        { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, old))
+    assert.deepEqual(pendingReviews(), [])
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, original)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(seen, [old, original, original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})

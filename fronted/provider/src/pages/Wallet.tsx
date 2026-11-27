@@ -124,12 +124,14 @@ type Benefits = {
   summary: {
     total_reward: number
     total_penalty: number
+    dispose_coin_units_per_coin?: CoinUnitsPerCoin
     total_gift_income: number
   }
   dispose_records: {
     id: number
     type_display: string
     signed_amount: number
+    coin_units_per_coin?: CoinUnitsPerCoin
     reason: string
     created_at: string
   }[]
@@ -576,7 +578,7 @@ export function WalletPage() {
                       </div>
                       <strong className={`shrink-0 text-right text-sm font-semibold whitespace-nowrap tabular-nums ${row.signed_amount > 0 ? "text-success" : ""}`}>
                         {row.signed_amount > 0 ? "+" : ""}
-                        {money(row.signed_amount)} {coinText(" 浪花")}</strong>
+                        {money(row.signed_amount, row.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                     </div>
                   ))}
                 {tab === "gift" &&

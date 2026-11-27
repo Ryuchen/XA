@@ -283,7 +283,9 @@ class EscortProfile(models.Model):
         max_length=10, default='CASH', choices=[('CASH', '现金缴纳'), ('EARNINGS', '打单抵扣')],
     )
     total_reward = models.PositiveIntegerField(default=0)  # 累计奖励浪花（内部账务单位）
+    total_reward_tail_hundredths = models.PositiveSmallIntegerField(default=0, editable=False)
     total_penalty = models.PositiveIntegerField(default=0)  # 累计罚款浪花（内部账务单位）
+    total_penalty_tail_hundredths = models.PositiveSmallIntegerField(default=0, editable=False)
     rating_avg = models.DecimalField(
         max_digits=3,
         decimal_places=2,
@@ -318,6 +320,10 @@ class EscortProfile(models.Model):
             models.CheckConstraint(
                 condition=models.Q(deposit_paid_tail_hundredths__range=(0, 9)),
                 name='escort_deposit_paid_tail_valid',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_reward_tail_hundredths__range=(0, 9), total_penalty_tail_hundredths__range=(0, 9)),
+                name='escort_dispose_tails_valid',
             ),
             models.CheckConstraint(
                 condition=models.Q(win_rate__range=(0, 100)),

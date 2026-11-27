@@ -51,6 +51,7 @@ from wallet.models import (
     WithdrawRequest,
     get_commission_rate,
 )
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, legacy_coin_units_to_hundredths
 from common.media import build_media_url
 
 from .models import AccountBan, AdminAuditLog, AdminMembership, AdminRole
@@ -259,6 +260,18 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
 
     def get_has_paid_deposit(self, obj):
         return obj.deposit_paid_hundredths > 0
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        wallet = getattr(instance.account, 'wallet', None) or getattr(instance.user, 'wallet', None)
+        if (instance.total_reward_tail_hundredths or instance.total_penalty_tail_hundredths
+                or (wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS)):
+            data.update(
+                total_reward=legacy_coin_units_to_hundredths(instance.total_reward) + instance.total_reward_tail_hundredths,
+                total_penalty=legacy_coin_units_to_hundredths(instance.total_penalty) + instance.total_penalty_tail_hundredths,
+                dispose_coin_units_per_coin=COIN_HUNDREDTHS,
+            )
+        return data
 
     class Meta:
         model = EscortProfile
@@ -1127,6 +1140,12 @@ class AdminDisposeRecordSerializer(EntityNumberModelSerializer):
         model = DisposeRecord
         fields = ['id', 'user', 'username', 'nickname', 'dispose_type', 'dispose_type_display',
                   'amount', 'reason', 'operator', 'operator_name', 'created_at']
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.coin_units_per_coin != LEGACY_COIN_UNITS:
+            data.update(coin_units_per_coin=instance.coin_units_per_coin, transaction_id=instance.transaction_id)
+        return data
 
     def get_username(self, obj):
         return (obj.account if obj.account_id else obj.user).username

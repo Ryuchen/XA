@@ -1596,17 +1596,17 @@ export function RecordsPage({
       const penalty = row.dispose_type === "PENALTY"
       const reward = row.dispose_type === "REWARD"
       const amount = known && penalty ? -Number(row.amount) : row.amount
-      return <div><Status value={row.dispose_type} label={row.dispose_type_display} tone={reward ? "success" : penalty ? "destructive" : "muted"} /><p className={"fin-row-amount mt-2 " + (reward ? "text-success" : penalty ? "text-destructive" : "")}>{known && reward ? "+" : ""}{displayCoin(amount)} <small>{coinUnit()}</small></p></div>
+      return <div><Status value={row.dispose_type} label={row.dispose_type_display} tone={reward ? "success" : penalty ? "destructive" : "muted"} /><p className={"fin-row-amount mt-2 " + (reward ? "text-success" : penalty ? "text-destructive" : "")}>{known && reward ? "+" : ""}{displayCoin(amount, row.coin_units_per_coin)} <small>{coinUnit()}</small></p></div>
     } },
     { key: "reason", label: "奖惩原因", className: "max-w-96 whitespace-normal" },
     { key: "operator", label: "经办记录", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p></div> },
     { key: "actions", label: "详情", render: row => <Button variant="outline" size="sm" onClick={() => setDisposeDetail(row)}>查看详情</Button> },
   ]
-  const totalFor = (key: string, predicate: (row: Row) => boolean = () => true) => result.rows.filter(predicate).reduce((sum, row) => sum + Number(row[key] || 0), 0)
   const successful = result.rows.filter(row => row.status === "SUCCESS")
   const income = coinHundredthsTotal(successful.filter(row => Number(row.amount) > 0), "amount") ?? 0
   const expense = -(coinHundredthsTotal(successful.filter(row => Number(row.amount) < 0), "amount") ?? 0)
-  const reward = totalFor("amount", row => row.dispose_type === "REWARD"), penalty = totalFor("amount", row => row.dispose_type === "PENALTY")
+  const reward = coinHundredthsTotal(result.rows.filter(row => row.dispose_type === "REWARD"), "amount") ?? 0
+  const penalty = coinHundredthsTotal(result.rows.filter(row => row.dispose_type === "PENALTY"), "amount") ?? 0
   const snapshot = (value: ReactNode) => result.data ? value : "—"
   const amountSnapshot = (value: ReactNode, key = "amount") => result.data && readAmountTotal(result.rows, key) != null ? value : "—"
   const statistics = kind === "transactions" ? [
@@ -1621,9 +1621,9 @@ export function RecordsPage({
     { label: "本页合计到账", value: amountSnapshot("+" + displayCoin(coinHundredthsTotal(result.rows, "total_amount"), HUNDREDTH_COIN_UNIT), "total_amount"), unit: coinUnit(), note: "实充与赠送的内部账务合计", icon: WalletCards, tone: "text-success" },
   ] : [
     { label: "本页奖惩记录", value: snapshot(result.rows.length), unit: "笔", note: `符合条件共 ${result.data ? result.total : "—"} 笔`, icon: ReceiptText },
-    { label: "本页奖励", value: amountSnapshot("+" + displayCoin(reward)), unit: coinUnit(), note: "正向钱包记账", icon: Medal, tone: "text-success" },
-    { label: "本页处罚", value: amountSnapshot(displayCoin(-penalty)), unit: coinUnit(), note: "负向钱包记账", icon: CircleMinus, tone: "text-destructive" },
-    { label: "本页净变动", value: amountSnapshot((reward >= penalty ? "+" : "") + displayCoin(reward - penalty)), unit: coinUnit(), note: "仅为本页记录合计", icon: ArrowLeftRight },
+    { label: "本页奖励", value: amountSnapshot("+" + displayCoin(reward, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "正向钱包记账", icon: Medal, tone: "text-success" },
+    { label: "本页处罚", value: amountSnapshot(displayCoin(-penalty, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "负向钱包记账", icon: CircleMinus, tone: "text-destructive" },
+    { label: "本页净变动", value: amountSnapshot((reward >= penalty ? "+" : "") + displayCoin(reward - penalty, HUNDREDTH_COIN_UNIT)), unit: coinUnit(), note: "仅为本页记录合计", icon: ArrowLeftRight },
   ]
   const title =
     kind === "transactions"
@@ -1757,7 +1757,7 @@ export function RecordsPage({
             pageSize={result.pageSize}
             onPageSizeChange={result.setPageSize}
           />
-          <Dialog open={!!disposeDetail} onOpenChange={open => { if (!open) setDisposeDetail(null) }}><DialogContent className="sm:max-w-xl"><DialogHeader><DialogTitle>奖惩记录 #{disposeDetail?.id}</DialogTitle><DialogDescription>已发生记账的只读审计快照。</DialogDescription></DialogHeader>{disposeDetail && <div className="space-y-4"><div className="fin-money-summary"><p>{disposeDetail.nickname || disposeDetail.username}</p><strong className={disposeDetail.dispose_type === "REWARD" ? "text-success" : "text-destructive"}>{disposeDetail.dispose_type === "REWARD" ? "+" : "−"}{displayCoin(disposeDetail.amount)} {coinUnit()}</strong></div><Details data={disposeDetail} fields={[["username", "陪玩账号"], ["dispose_type_display", "奖惩类型"], ["reason", "奖惩原因"], ["operator_name", "操作人"], ["created_at", "记账时间"]]} /></div>}</DialogContent></Dialog>
+          <Dialog open={!!disposeDetail} onOpenChange={open => { if (!open) setDisposeDetail(null) }}><DialogContent className="sm:max-w-xl"><DialogHeader><DialogTitle>奖惩记录 #{disposeDetail?.id}</DialogTitle><DialogDescription>已发生记账的只读审计快照。</DialogDescription></DialogHeader>{disposeDetail && <div className="space-y-4"><div className="fin-money-summary"><p>{disposeDetail.nickname || disposeDetail.username}</p><strong className={disposeDetail.dispose_type === "REWARD" ? "text-success" : "text-destructive"}>{disposeDetail.dispose_type === "REWARD" ? "+" : ""}{displayCoin(disposeDetail.dispose_type === "PENALTY" && hasMoneyAmount(disposeDetail.amount) ? -Number(disposeDetail.amount) : disposeDetail.amount, disposeDetail.coin_units_per_coin)} {coinUnit()}</strong></div><Details data={disposeDetail} fields={[["username", "陪玩账号"], ["dispose_type_display", "奖惩类型"], ["reason", "奖惩原因"], ["operator_name", "操作人"], ["created_at", "记账时间"]]} /></div>}</DialogContent></Dialog>
           {giftDecision && <MutationDialog title={giftDecision.decision === "APPROVED" ? "通过赠送调整" : "驳回赠送调整"} description={`充值 #${giftDecision.row.id} · ${giftDecision.row.nickname || giftDecision.row.username}。标准赠送 ${amountToXaCoin(giftDecision.row.gift_approval.standard_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}，申请赠送 ${amountToXaCoin(giftDecision.row.gift_approval.requested_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}；${giftDecision.decision === "APPROVED" ? "通过后发放申请金额" : "驳回后发放标准金额"}。`} disabled={giftDecisionUnknown} onClose={() => setGiftDecision(null)} onSubmit={async () => {
             try { await request({ url: `/recharge-records/${giftDecision.row.id}/gift-decision/`, method: "POST", data: { decision: giftDecision.decision } }); result.reload(); toast.success("审批完成，赠送已按结果入账") }
             catch (cause: any) { if (!cause.status || cause.status >= 500 || cause.status === 409) setGiftDecisionUnknown(true); throw cause }

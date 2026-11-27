@@ -1251,7 +1251,8 @@ class DisposeRecord(models.Model):
     dispose_type = models.CharField(
         max_length=16, choices=DisposeType.choices, db_index=True
     )
-    amount = models.PositiveIntegerField()  # 奖励/罚款浪花（内部账务单位）
+    amount = models.PositiveBigIntegerField()  # 奖励或罚款金额，保留原流水单位
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     reason = models.CharField(max_length=255, blank=True, default='')
     operator = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
@@ -1288,10 +1289,14 @@ class DisposeRecord(models.Model):
                 condition=models.Q(dispose_type__in=['REWARD', 'PENALTY']),
                 name='dispose_type_valid',
             ),
+            models.CheckConstraint(
+                condition=models.Q(coin_units_per_coin=10) | models.Q(coin_units_per_coin=100, transaction__isnull=False),
+                name='dispose_coin_unit_valid',
+            ),
         ]
 
     def __str__(self):
-        return f"{self.get_dispose_type_display()}#{self.pk} {self.user.username} {self.amount / 10:g}{current_currency_name()}"
+        return f"{self.get_dispose_type_display()}#{self.pk} {self.user.username} {self.amount // self.coin_units_per_coin}{current_currency_name()}"
 
 
 from .cash_deposit_models import CashDepositTopup  # noqa: E402,F401
