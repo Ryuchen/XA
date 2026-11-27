@@ -115,6 +115,7 @@ PERMISSION_GROUPS = [
             ('order:export', '导出授权门店订单明细'),
             ('order:dispatch', '代派单'),
             ('order:commission_config', '配置待派单订单抽成'),
+            ('order:platform_fee_view', '查看本店平台订单服务费'),
             ('order:settle', '订单结算'),
             ('order:refund', '订单退款'),
             ('order:cancel', '订单取消'),

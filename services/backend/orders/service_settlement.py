@@ -288,6 +288,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
         _credit_wallet(order=order, amount=order.shop_income, tx_type=Transaction.TxType.SHOP_INCOME,
             remark=f'平台收入：{order.order_no}', event='order.settle.platform', trace_id=trace_id, platform=True)
+        from .platform_service_fee import record_at_settlement
+        record_at_settlement(order, payments[0], clock)
         order.settled_at = now
         order.save(update_fields=['settled_at'])
         from engagement.services import award_order_points

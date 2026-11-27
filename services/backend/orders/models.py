@@ -1787,3 +1787,4 @@ from .points_followup_paid_handover_models import (PointsPaidHandoverEvidence,
 from .points_refund_round_models import PointsRefundRoundEvidence  # noqa: E402,F401
 from .ordinary_addon_paid_models import OrdinaryAddonPaidRefundEvidence, OrdinaryRefundedAddonPaidRevision  # noqa: E402,F401
 from .early_completion_models import EarlyCompletionRoundsConfirmation  # noqa: E402,F401
+from .platform_service_fee_models import PlatformServiceFeeAccrual  # noqa: E402,F401
