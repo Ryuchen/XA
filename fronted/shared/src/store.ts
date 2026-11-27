@@ -3,6 +3,11 @@ export const STORE_HOSTS: Record<string, string> = {
   "sl.esports.club": "shenglang",
   "xa.esports.club": "xinan",
 };
+const LOCAL_STORE_HOSTS: Record<string, string> = {
+  "sl.xa.localhost": "shenglang",
+  "xa.xa.localhost": "xinan",
+};
+const ADMIN_HOSTS = new Set(["admin.esports.club", "admin.xa.localhost"]);
 const storeBrandNames: Partial<Record<string, string>> = { shenglang: "声浪电竞", xinan: "兴安电竞" };
 const ADMIN_STORE_KEY = "xa:fronted:admin:active-store:v1";
 /** The platform console chooses its tenant only after account authentication. */
@@ -10,7 +15,7 @@ export function isAdminEntry(): boolean {
   if (typeof location === "undefined") return false;
   const hostname = (location.hostname || location.host || "").toLowerCase().split(":")[0].replace(/\.$/, "");
   const port = location.port || (location.host || "").split(":")[1] || "";
-  return hostname === "admin.esports.club" ||
+  return ADMIN_HOSTS.has(hostname) ||
     (["localhost", "127.0.0.1", "[::1]"].includes(hostname) && port === "14103");
 }
 export function bindAdminStore(slug: string): void {
@@ -29,9 +34,11 @@ function adminStoreSlug(): string {
 }
 export function hostStoreSlug(host: string): string | undefined {
   const hostname = host.toLowerCase().split(":")[0].replace(/\.$/, "");
-  if (hostname in STORE_HOSTS) return STORE_HOSTS[hostname];
+  if (Object.hasOwn(STORE_HOSTS, hostname)) return STORE_HOSTS[hostname];
+  if (Object.hasOwn(LOCAL_STORE_HOSTS, hostname)) return LOCAL_STORE_HOSTS[hostname];
   // An unknown tenant domain must never fall back to the default business DB.
-  if (hostname === "esports.club" || hostname.endsWith(".esports.club")) return "";
+  if (hostname === "esports.club" || hostname.endsWith(".esports.club") ||
+      hostname === "xa.localhost" || hostname.endsWith(".xa.localhost")) return "";
   return undefined;
 }
 export function hostStoreBrandName(host: string): string | undefined {
@@ -72,7 +79,7 @@ export function storeStorageKey(key: string, slug = getStoreSlug()): string {
 
 export function storeUrl(url: string, slug = getStoreSlug()): string {
   const target = new URL(url, typeof location === "undefined" ? "http://localhost" : location.href);
-  if (target.hostname.toLowerCase() === "admin.esports.club" ||
+  if (ADMIN_HOSTS.has(target.hostname.toLowerCase()) ||
       (["localhost", "127.0.0.1"].includes(target.hostname) && target.port === "14103")) {
     target.searchParams.delete("store");
     return target.href;
@@ -94,7 +101,9 @@ export function switchStore(slug: string): void {
   const bound = hostStoreSlug(target.hostname);
   if (bound !== undefined) {
     if (/^\/(boss|player)(\/|$)/.test(target.pathname)) throw new Error("请通过所属门店的专属入口登录");
-    const hostname = Object.keys(STORE_HOSTS).find(host => STORE_HOSTS[host] === slug);
+    const hosts = target.hostname.endsWith(".localhost") || target.hostname === "xa.localhost"
+      ? LOCAL_STORE_HOSTS : STORE_HOSTS;
+    const hostname = Object.keys(hosts).find(host => hosts[host] === slug);
     if (!hostname) throw new Error("该门店尚未配置专属域名");
     target.hostname = hostname;
     target.searchParams.delete("store");

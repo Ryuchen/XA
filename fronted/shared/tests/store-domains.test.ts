@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getStoreSlug, hostStoreSlug, storeUrl, switchStore, canonicalizeStoreUrl } from "../src/store.ts";
+import { getStoreSlug, hostStoreSlug, isAdminEntry, storeUrl, switchStore, canonicalizeStoreUrl } from "../src/store.ts";
 
 test("a bound store domain ignores attempts to switch via root or hash parameters", () => {
   for (const [host, slug] of [["sl.esports.club", "shenglang"], ["xa.esports.club", "xinan"]]) {
@@ -30,4 +30,17 @@ test("canonical tenant entry removes store selectors but preserves the route and
   });
   canonicalizeStoreUrl();
   assert.equal(result, "http://xa.esports.club/boss/#/login?next=%2Forders");
+});
+
+test("Docker loopback domains bind the same stores and keep admin login neutral", () => {
+  for (const [host, slug] of [["sl.xa.localhost", "shenglang"], ["xa.xa.localhost", "xinan"]]) {
+    Object.assign(globalThis, { location: { hostname: host, search: "?store=foreign", hash: "" } });
+    assert.equal(getStoreSlug(), slug);
+    assert.equal(storeUrl(`http://${host}:18080/boss/?store=foreign`, slug), `http://${host}:18080/boss/`);
+  }
+  assert.equal(hostStoreSlug("unknown.xa.localhost"), "");
+  Object.assign(globalThis, { location: { hostname: "admin.xa.localhost", port: "18080", search: "?store=xinan" } });
+  assert.equal(isAdminEntry(), true);
+  assert.equal(getStoreSlug(), "");
+  assert.equal(storeUrl("http://admin.xa.localhost:18080/?store=xinan"), "http://admin.xa.localhost:18080/");
 });

@@ -1,5 +1,5 @@
 # 开发用镜像：安装依赖后由 docker-compose 挂载源码并启动 daphne / celery。
-FROM python:3.13-slim
+FROM python:3.13-slim AS backend
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -26,3 +26,10 @@ EXPOSE 8000
 
 # 默认以 daphne 提供 HTTP + WebSocket；worker / beat 在 compose 中覆盖 command。
 CMD ["python", "-m", "config.serve", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]
+
+# The local test runner also executes the Node/React contract probes.
+FROM node:22-bookworm-slim AS node
+FROM backend AS local-test
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+FROM backend AS runtime

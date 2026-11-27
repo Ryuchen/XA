@@ -1,6 +1,6 @@
 # XA 电竞门店管理系统开发指南
 
-2026-11-18 更新，适用于本仓库的开发、评审和交付。
+2026-11-27 更新，适用于本仓库的开发、评审和交付。
 
 XA 是供第三方电竞陪玩门店入驻经营的多租户 SaaS，覆盖开店、日常经营和闭店结清。“老板”指购买陪玩服务的客户。平台管理门店目录、域名和授权，各店经营自己的客户、陪玩、订单和账。声浪、兴安是开发验证门店，新门店走同一套接入流程。
 
@@ -56,21 +56,21 @@ XA 是供第三方电竞陪玩门店入驻经营的多租户 SaaS，覆盖开店
 
 ## 本机验证与交接
 
-从仓库根目录使用 PowerShell 7 和项目 `.venv`（Python 3.13+）。Node 22.12+，根工具用 pnpm 9，`fronted/` 用独立的 npm 锁文件。本机服务统一由 `deploy/dev.ps1` 管理，绑定 `XA-Ubuntu-24.04` 和 `xa-esports-local`，复用登记的 MySQL、Redis 和受控后端。禁止另起 Windows Vite 或 `.tools` 临时服务。[本机环境](deploy/README.md)
+本机开发与联调使用 macOS 的专用 Colima context `colima-xa-local` 和 Compose 项目 `xa-docker-local`。从仓库根目录使用 `deploy/dev.sh`。容器统一提供 Python 3.13、Node 22、隔离 MySQL、Redis、Django、Celery、三端 Vite 和 Playwright。根工具用 pnpm 9，`fronted/` 使用独立 npm 锁文件。[本机环境](deploy/README.md)
 
 | 用途 | 按需执行的命令 |
 | --- | --- |
-| 安装根工具、三端依赖 | `pnpm install --frozen-lockfile`、`npm --prefix fronted ci` |
-| 看状态、启动、检查五入口 | `./deploy/dev.ps1 Status`、`./deploy/dev.ps1 Up`、`./deploy/dev.ps1 Verify` |
-| 后端代码或代理配置生效 | `./deploy/dev.ps1 RestartBackend`、`./deploy/dev.ps1 Reload` |
-| Django 检查 | `./.venv/Scripts/python.exe services/backend/manage.py check --settings=config.test_settings` |
-| 隔离单测示例 | `./.venv/Scripts/python.exe services/backend/manage.py test orders.tests.test_settlement --settings=config.test_settings` |
-| 检查模型与迁移是否一致 | `./.venv/Scripts/python.exe services/backend/manage.py makemigrations --check --dry-run --settings=config.migration_test_settings` |
-| 前端类型、共享测试、三端构建 | `pnpm run verify:frontend` |
+| 看状态、启动、检查五入口 | `./deploy/dev.sh Status`、`./deploy/dev.sh Up`、`./deploy/dev.sh Verify --hmr` |
+| 后端代码或代理配置生效 | `./deploy/dev.sh RestartBackend`、`./deploy/dev.sh Reload` |
+| Django 检查 | `./deploy/dev.sh Manage check` |
+| 隔离单测示例 | `./deploy/dev.sh TestSQLite orders.tests.test_settlement` |
+| 检查模型与迁移是否一致 | `./deploy/dev.sh Manage makemigrations --check --dry-run` |
+| 单库 MySQL 和双店回归 | `./deploy/dev.sh TestMySQL [测试路径]`、`./deploy/dev.sh TestMulti [测试路径]` |
+| 前端类型、共享测试、三端构建 | `./deploy/dev.sh TestFrontend` |
 
 - **按风险选验证层。** 纯文档改动核对决定出处、相对链接、命令入口和 `git diff --check`。业务切片用 SQLite 验规则，迁移测试验结构。用 `config.mysql_test_settings` 验行锁和并发，双店专项用 `config.multitenant_mysql_test_settings` 验同一数字 ID 在两家店的隔离。场景脚本由对应 Django 测试驱动，再用真实接口或浏览器留录。三端分别登记读取（R）、写入（W）、权限与异常（E）、隔离与资金（F）。微信、短信及线下渠道另列实测记录。[测试矩阵](docs/development/10-测试发布与回滚.md) · [CI](.github/workflows/ci.yml) · [场景入口](scripts/README.md) · [三端验收矩阵](fronted/verification-matrix.md)
 - **只用登记的隔离资源。** MySQL 登记库名须以 `xa_test_` 开头，同时核对 Django 派生的 `test_xa_test_…` 测试库及其归属。使用真实业务代码、接口和数据库，外部依赖可用隔离替身并标明替代范围。禁止伪造授权、验证码、收付款成功，禁止触及生产资金、真实客户和真实消息接收人。保护本机既有开发库、共享 Redis 和其他 WSL 项目，禁止清空、重建或全局停机。
-- **交付可复查的记录。** 写清环境、命令、结果、门店、角色、对象、请求号、前后状态与证据位置。资金附余额与流水对账，未验项标“待联调”。进度记在[开发进度](docs/development/16-开发进度.md)、[剩余任务](docs/development/18-后端剩余任务盘点.md)和[决策实现状态](docs/development/19-产品决策实现状态.md)。改动 D/G/T 映射时运行 `./.venv/Scripts/python.exe docs/development/generate_trace.py`，复核重生成的[追踪表](docs/development/11-需求与验收追踪.md)。
+- **交付可复查的记录。** 写清环境、命令、结果、门店、角色、对象、请求号、前后状态与证据位置。资金附余额与流水对账，未验项标“待联调”。进度记在[开发进度](docs/development/16-开发进度.md)、[剩余任务](docs/development/18-后端剩余任务盘点.md)和[决策实现状态](docs/development/19-产品决策实现状态.md)。改动 D/G/T 映射时运行 `python3 docs/development/generate_trace.py`，复核重生成的[追踪表](docs/development/11-需求与验收追踪.md)。
 - **守住操作权限。** 删除文件或分支、清库、强推、对外渠道提审、部署和生产数据操作须获用户明确批准。清理前核对真实调用方。密钥、`.env`、数据库、上传、日志、虚拟环境和构建产物禁止提交，授权码仅展示一次，摘要入库，禁止写入明文日志。提交遵循 Conventional Commits，说明行为变化、验证结果和未覆盖范围。同一阻塞连续三轮无进展，带证据上报。[发布清单](docs/ops/deployment/RELEASE_READINESS.md)
 
 根指南只维护跨任务的约定。改业务规则时更新对应 PRD，改协作约定须经用户确认。文档用平实中文写结论、依据和待办，润色时遵循用户的 `shuorenhua` 规则。专题与证据按文档中心归档，被覆盖的决定保留供追溯。[文档中心](docs/README.md) · [研发专题索引](docs/development/topics/README.md) · [历史归档](docs/history/README.md)

@@ -28,7 +28,7 @@
 - **后端**：Django + DRF + Channels + Celery 的模块化单体，17 个平铺领域 app；ASGI（Daphne）同时承载 HTTP 与 WebSocket。
 - **数据**：MySQL 平台控制库（`default`）+ 各门店独立业务库（`tenant_<slug>`）；Redis 承担缓存、Celery broker/结果、Channels 实时通道四类职责。
 - **多租户**：`stores/middleware.py` 在认证前解析门店上下文，`stores/router.py` + `stores/context.py` 决定每次数据库访问的别名；接口、令牌、缓存、文件、WebSocket 与异步任务都必须携带门店上下文。
-- **部署**：本机开发用 PowerShell + WSL2 + Docker Compose + Nginx；发布用 Compose + Caddy。
+- **部署**：本机开发用 macOS + Colima + Docker Compose + Nginx；发布用 Compose + Caddy。
 
 ```mermaid
 graph TB
@@ -78,56 +78,30 @@ graph TB
 
 ## 开始开发
 
-### 环境要求
+安装 Colima、Docker CLI、Compose 和 Buildx 后，从仓库根目录启动。容器统一提供 Node 22、Python 3.13、MySQL、Redis、Django、Celery 和三端 Vite。首次准备、私有账号及卷管理见[本机部署](deploy/README.md)。
 
-| 工具或资源 | 要求 |
-| --- | --- |
-| 操作系统 | Windows、PowerShell 7、已配置的 WSL2 与 Docker Engine |
-| Node.js | 22.12 或更高版本 |
-| 包管理器 | 根目录 pnpm 9.0.0；`fronted/` 使用 npm |
-| Python | 3.13 或更高版本，项目独立虚拟环境 |
-| 数据服务 | 项目登记的隔离 MySQL 与 Redis 开发资源 |
-
-首次准备前阅读 [deploy/README.md](deploy/README.md)。标准开发脚本复用已登记的隔离数据库，不自动清空或重建业务数据。[`.env.example`](.env.example) 与 [`deploy/esports-local/.env.example`](deploy/esports-local/.env.example) 是配置模板；真实密钥由授权维护者单独配置，不入库。
-
-### 安装与启动
-
-```powershell
-pnpm install --frozen-lockfile
-npm --prefix fronted ci
-
-./deploy/dev.ps1 Up
-./deploy/dev.ps1 Status
-./deploy/dev.ps1 Verify
+```sh
+./deploy/dev.sh Up
+./deploy/dev.sh Status
+./deploy/dev.sh Verify --hmr
 ```
-
-| 操作 | 命令 |
-| --- | --- |
-| 后端修改后重启 | `./deploy/dev.ps1 RestartBackend` |
-| 修改代理配置后重载 | `./deploy/dev.ps1 Reload` |
-| 查看日志 | `./deploy/dev.ps1 Logs` |
-| 停止本项目开发服务 | `./deploy/dev.ps1 Down` |
-
-`Down` 保留登记的数据库、Redis 和依赖卷。禁止另起未登记的 Vite、Django 或代理服务替代登记入口。
-
-### 本机入口
 
 | 门店 | 老板端 | 陪玩端 |
 | --- | --- | --- |
-| 声浪电竞 | [sl.esports.club/boss/](http://sl.esports.club/boss/) | [sl.esports.club/player/](http://sl.esports.club/player/) |
-| 兴安电竞 | [xa.esports.club/boss/](http://xa.esports.club/boss/) | [xa.esports.club/player/](http://xa.esports.club/player/) |
+| 声浪电竞 | [老板端](http://sl.xa.localhost:18080/boss/) | [陪玩端](http://sl.xa.localhost:18080/player/) |
+| 兴安电竞 | [老板端](http://xa.xa.localhost:18080/boss/) | [陪玩端](http://xa.xa.localhost:18080/player/) |
 
-管理后台统一使用 [admin.esports.club](http://admin.esports.club/)，登录前不预选门店，凭据多匹配时须消歧。以上地址用于本机开发，不代表公网服务已发布。
+[本机入口目录](http://xa.localhost:18080/) · [统一管理后台](http://admin.xa.localhost:18080/)
 
 ### 工程检查
 
-```powershell
-pnpm run verify:frontend   # typecheck + 前端测试 + 三端构建
-./.venv/Scripts/python.exe services/backend/manage.py check --settings=config.test_settings
-./.venv/Scripts/python.exe services/backend/manage.py makemigrations --check --dry-run --settings=config.migration_test_settings
+```sh
+./deploy/dev.sh TestFrontend
+./deploy/dev.sh Manage check
+./deploy/dev.sh Manage makemigrations --check --dry-run
+./deploy/dev.sh TestSQLite orders.tests.test_settlement
+./deploy/dev.sh TestMulti orders.tests.test_reservation_transfer_schedule_mysql
 ```
-
-命令适用范围和结果需分别记录。隔离环境检查不能替代真实微信、短信、资金和生产部署验收。
 
 ## 项目目录
 
@@ -143,9 +117,9 @@ pnpm run verify:frontend   # typecheck + 前端测试 + 三端构建
 ├── packages/money/           共享金额换算与格式化工具
 ├── deploy/
 │   ├── compose/              容器编排与发布配置
-│   ├── esports-local/        本机开发环境与代理
+│   ├── docker-local/        本机 Docker 开发与联调
 │   ├── images/               前后端镜像构建
-│   └── dev.ps1               本机服务统一入口
+│   └── dev.sh                本机服务统一入口
 ├── scripts/                  工程检查、隔离联调与验收脚本
 ├── docs/
 │   ├── prd/                  产品需求与决策

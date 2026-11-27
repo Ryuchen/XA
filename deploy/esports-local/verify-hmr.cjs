@@ -6,9 +6,9 @@ const { execFileSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const { chromium } = require('../../node_modules/playwright');
 const repo = path.resolve(__dirname, '../..');
-const output = path.join(__dirname, '.runtime');
-const settings = JSON.parse(fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8'));
-const distribution = process.env.XA_WSL_DISTRIBUTION || settings.distribution;
+const inDocker = process.env.XA_DOCKER_HMR === '1';
+const output = path.join(inDocker ? path.join(repo, 'deploy', 'docker-local') : __dirname, '.runtime');
+const domain = inDocker ? 'xa.localhost' : 'esports.club';
 fs.mkdirSync(output, { recursive: true });
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -17,16 +17,20 @@ async function until(condition, timeout = 20000) {
   while (!condition()) { if (Date.now() > end) throw new Error('Expected real HMR notification was not received'); await delay(100); }
 }
 (async () => {
-  const names = settings.services.map(name => `${settings.project}-${name}-1`);
-  const mounts = names.map(name => ({ name, mounts: JSON.parse(execFileSync('wsl.exe', ['-d', distribution, '-u', 'root', '--', 'docker', 'inspect', '--format', '{{json .Mounts}}', name], { encoding: 'utf8' })) }));
-  fs.writeFileSync(path.join(output, 'mounts.json'), JSON.stringify(mounts, null, 2));
-  const browser = await chromium.launch({ headless: true });
+  if (!inDocker) {
+    const settings = JSON.parse(fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8'));
+    const distribution = process.env.XA_WSL_DISTRIBUTION || settings.distribution;
+    const names = settings.services.map(name => `${settings.project}-${name}-1`);
+    const mounts = names.map(name => ({ name, mounts: JSON.parse(execFileSync('wsl.exe', ['-d', distribution, '-u', 'root', '--', 'docker', 'inspect', '--format', '{{json .Mounts}}', name], { encoding: 'utf8' })) }));
+    fs.writeFileSync(path.join(output, 'mounts.json'), JSON.stringify(mounts, null, 2));
+  }
+  const browser = await chromium.launch({ headless: true, args: ['--no-proxy-server'] });
   const results = [];
   try {
     for (const [host, base, product] of [
-      ['sl.esports.club', '/boss/', 'boss'], ['sl.esports.club', '/player/', 'provider'],
-      ['xa.esports.club', '/boss/', 'boss'], ['xa.esports.club', '/player/', 'provider'],
-      ['admin.esports.club', '/', 'admin'],
+      [`sl.${domain}`, '/boss/', 'boss'], [`sl.${domain}`, '/player/', 'provider'],
+      [`xa.${domain}`, '/boss/', 'boss'], [`xa.${domain}`, '/player/', 'provider'],
+      [`admin.${domain}`, '/', 'admin'],
     ]) {
       const context = await browser.newContext();
       const page = await context.newPage();
