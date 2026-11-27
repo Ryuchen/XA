@@ -4,7 +4,7 @@
 
 ## 1. 产品与模块边界
 
-平台统一部署和运营，支持电竞俱乐部入驻。平台人员使用 `admin.esports.club` 的独立平台身份统一管理俱乐部、订单、派单和产品模块。店内客服、俱乐部经营者与陪玩完成本店业务。聚合不合并客户、钱包或业务库，也不代表可跨店任意派单。商业化是产品目标，不能用演示页面或假定营收认定商业成功。
+平台统一部署和运营，支持电竞俱乐部入驻。平台人员使用 `admin.esports.club` 的独立平台身份管理俱乐部及产品模块，并按授权范围查阅订单。店内客服、俱乐部经营者与陪玩完成本店业务。客户、钱包和业务库按店独立。首版平台订单台按 SA05 批复提供查询，代单需求转交目标门店。[批复](39-SaaS缺口整改审批单.md#sa05-派单工作台语音承载)
 
 | 模块 | 交付/购买 | 业务范围 | 私人定制 |
 | --- | --- | --- | --- |
@@ -26,8 +26,8 @@ SaaS Basic/Pro/Ultra 的价格、配额和有效期见 [License](33-SaaS门店�
 
 | 身份 | 入口/导航 | 范围 | 授权边界 |
 | --- | --- | --- | --- |
-| 平台超级管理员 | 统一后台 → 平台总览 / 入驻俱乐部 / 订单与派单 / 模块与购买 / 平台财务 / 平台账号 / 账号安全 | 获授权俱乐部的入驻、配置、模块和业务追踪 | 独立 `SUPER_ADMIN` 且 `scope_slug=*`，逐动作服务端核验 |
-| 平台订单人员 | 统一后台 → 订单与派单 | 显式授予订单权限的俱乐部 | 对接新增 `ORDER_VIEWER/ORDER_OPERATOR`，须后端确认；财务授权不隐含订单授权 |
+| 平台超级管理员 | 统一后台 → 平台总览 / 入驻俱乐部 / 订单查看 / 模块与购买 / 平台财务 / 平台账号 / 账号安全 | 获授权俱乐部的入驻、配置、模块和业务追踪 | 独立 `SUPER_ADMIN` 且 `scope_slug=*`，逐动作服务端核验 |
+| 平台订单人员 | 统一后台 → 订单查看 | 显式授予订单读取权限的俱乐部 | 独立平台身份、`orders:view` 与有效门店范围。首版订单台只读 |
 | 平台财务 | 统一后台 → 总览 / 财务 / 安全 | 已授权提现、押金缺口等现有功能 | 不自动显示俱乐部、模块或订单管理 |
 | 俱乐部老板/店长 | 本店后台 → 我的工作台 / 获授权经营页面 / 模块与品牌 | 本店经营及产品配置 | `module:view` 查看，`module:manage` 操作；消费老板账号不获得经营权限 |
 | 客服 | 本店后台 → 我的工作台 / 订单与派单 / 获授权审核及咨询 | 本店客户、服务、代单和状态跟进 | 继续使用 `order:view/order:dispatch` 等实际权限 |
@@ -36,7 +36,7 @@ SaaS Basic/Pro/Ultra 的价格、配额和有效期见 [License](33-SaaS门店�
 
 后台登录默认进入我的工作台，平台身份进入平台总览；显式目标重定向保留。后台未登录不选店，业务库由真实认证结果确定，更换店内身份重新登录。老板/陪玩不增加门店切换。声浪 `sl.esports.club`、兴安 `xa.esports.club` 的四个业务入口保持不变。
 
-平台使用独立平台 API，不借用店内 JWT。订单唯一标识为 `store_slug + id`；老板、服务和陪玩候选均限定目标店。平台代单先选目标俱乐部、老板、服务与数量，再核价、记录老板确认并提交。动作同时核验独立授权与服务端 `allowed_actions`。
+平台使用独立平台 API，订单唯一标识为 `store_slug + id`。平台接到代单需求转交目标门店。有权的店内客服在本店执行，老板本人按该店既有付款流程确认，扣本人在该店钱包的店币。
 
 ## 3. 统一状态与双来源流转
 
@@ -68,7 +68,7 @@ SaaS Basic/Pro/Ultra 的价格、配额和有效期见 [License](33-SaaS门店�
 
 - 现有 WebSocket 用于失效后重读 REST，不能直接代替业务事实。页面恢复、重新联网与30秒前台只读刷新补偿漏事件；后台标签页不轮询。
 - 显示最近核对时间；断网说明可能变化，读取失败明确为上次结果；刷新不重放写请求。
-- 模块需求、品牌保存、平台代单/指派携带稳定 `client_request_id`；有版本的动作携带 `expected_version`。提交期间锁按钮，成功重读。
+- 模块需求和品牌保存携带稳定 `client_request_id`；有版本的动作携带 `expected_version`。提交期间锁按钮，成功重读。
 - 网络错误、5xx、409等结果不明时，按身份/门店/对象在 `sessionStorage` 保留请求核对标记，不存密码、token或表单内容。关闭或刷新不解锁。
 - 仅同店同请求的终态回执 APPLIED / REJECTED 可以解除待核对。PROCESSING / NOT_FOUND 不表示失败，不能据此重试扣款/派单。
 - 未对接能力由服务端 capability 控制调用，界面明确尚未开放并联系平台。不生成假授权、假订单或假成功；隐藏菜单不能代替服务端鉴权。
@@ -79,7 +79,7 @@ SaaS Basic/Pro/Ultra 的价格、配额和有效期见 [License](33-SaaS门店�
 
 | 来源 | 新增字段 | 用途 |
 | --- | --- | --- |
-| `/api/admin/platform/profile` | capabilities: SAAS_MODULES_V1 / PLATFORM_ORDERS_V1 / PLATFORM_DISPATCH_V1 | 模块、聚合订单与写动作能力 |
+| `/api/admin/platform/profile` | capabilities: SAAS_MODULES_V1 / PLATFORM_ORDERS_V1 | 模块及平台订单的只读能力 |
 | `/api/stores/current/` | capabilities: SAAS_MODULES_V1 / BOSS_H5_BRANDING_V1 | 当前认证/域名门店的模块及品牌 |
 | 同上 | `boss_h5:{entitlement,branding}` | 仅已发布的公开品牌与下单能力，不返回合同、内部备注或授权码 |
 | 店内 profile | `module:view/module:manage` | 模块查看与管理，不能代替平台权限 |
@@ -107,10 +107,19 @@ ModuleContract：`store_slug,version,read_at,h5,branding,allowed_actions,request
 
 ### 5.2 平台统一订单与派单
 
+**首版使用平台订单只读接口。** 平台按授权范围查列表和详情，`allowed_actions` 为空。店库不可用时显示已读结果和缺失门店，金额和隐私字段使用后端安全投影。平台代单需求由目标门店接续。
+
 | 方法/路径 | 契约 |
 | --- | --- |
 | GET `/api/admin/platform/orders` | 查询 store/source/status/payment/keyword/page/page_size；返回 results/total/complete/generated_at/missing_stores |
 | GET `/api/admin/platform/orders/{store_slug}/{id}` | 详情、version、allowed_actions、events[]；严格核验组合身份 |
+
+#### 后续平台代单方案
+
+候选、报价、派单、代单、扣款和相应回执列为后续设计。
+
+| 方法/路径 | 后续方案契约 |
+| --- | --- |
 | GET `/api/admin/platform/orders/{store_slug}/{id}/candidates` | `{results:[{id,name}]}`，仅本店合资格候选 |
 | POST `/api/admin/platform/orders/{store_slug}/{id}/assign` | `{client_request_id,expected_version,provider_ids,remark}`；ASSIGN动作与独立派单授权同时满足 |
 | GET `/api/admin/platform/orders/{store_slug}/dispatch-options` | 本店 customers/services 的 id/name 列表 |
