@@ -85,6 +85,10 @@ def _verify_award_sources(order):
         sources = list(OrderFundingAllocation.objects.select_for_update().filter(order=order).select_related('lot'))
         validate_order_funding_sources(order, sources)
     elif order.is_gift_snapshot:
+        from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_posting
+        source_units = gift_wallet_units(order)
+        if source_units != LEGACY_COIN_UNITS and precise_gift_posting(order) is None:
+            raise ValidationError('礼物原付款和分账流水待核对')
         sources = list(order.point_allocations.select_for_update().select_related('lot'))
         if any(row.lot.account_id != order.customer_account_id or row.lot.kind not in ('PREPAID', 'RECHARGE')
                or row.source_gift_amount not in (None, 0)
@@ -112,7 +116,8 @@ def _verify_award_sources(order):
     if order.is_gift_snapshot:
         from collections import Counter
         refund_rows = order.refund_records.filter(amount__gt=0).values_list('amount', 'operator_id', 'operator_account_id')
-        if Counter(refund_rows) != Counter((row.amount, row.operator_id, row.operator_account_id) for row in return_rows):
+        if Counter(refund_rows) != Counter((_order_units(row.amount, row.coin_units_per_coin),
+                                           row.operator_id, row.operator_account_id) for row in return_rows):
             raise ValidationError('礼物逐笔退款与钱包流水不一致')
     if (not sources or _order_units(sum(row.amount for row in sources), source_units) != order.amount
             or _order_units(sum(row.refunded_amount for row in sources), source_units) != refunds or returned != refunds
@@ -139,6 +144,8 @@ def _original_decision_baseline(order, decision):
     if order.is_gift_snapshot:
         if not isinstance(order.gift_points_snapshot, dict):
             raise ValidationError('礼物付款积分快照待核对')
+        from orders.gift_wallet_evidence import gift_wallet_units
+        payment_units = gift_wallet_units(order)
         baseline = 0  # Gift points are decided in the original payment transaction.
     elif order.funding_terms is not None:
         if not order.funding_benefits_resolved_at or decision.decided_at < order.funding_benefits_resolved_at:

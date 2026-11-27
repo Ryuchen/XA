@@ -69,6 +69,118 @@ class GiftIncomeClocksTest(APITestCase):
         self.assertEqual({item['settlement_status'] for item in benefits}, {'FROZEN'})
         self.assertEqual({item['frozen_income'] for item in benefits}, {1600})
 
+    def test_precise_basket_keeps_principal_and_posts_one_gift_split(self):
+        from unittest.mock import patch
+
+        from django.db import connection
+        from django.db.models import QuerySet
+        from engagement.models import ConsumptionConfirmation, PointFundingLot, PointLedger
+        from site_messages.models import GiftReceiptNotice
+        from wallet.models import Wallet, get_platform_wallet
+
+        mysql = connection.vendor == 'mysql'
+        lifecycle = override_settings(GIFT_RECEIPT_NOTICE_RECOVERY_ENABLED=mysql,
+                                      PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=mysql)
+        lifecycle.enable()
+        self.addCleanup(lifecycle.disable)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(self.provider_wallet.pk, shop.pk)).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=self.boss_wallet.pk).update(coin_units_per_coin=100, balance=21401)
+        first = PointFundingLot.objects.create(account=self.accounts[0], source_key='precise-gift-part',
+            kind=PointFundingLot.Kind.PREPAID, remaining=1, coin_units_per_coin=100)
+        second = PointFundingLot.objects.create(account=self.accounts[0], source_key='original-gift-principal',
+            kind=PointFundingLot.Kind.PREPAID, remaining=2100)
+        bonus = PointFundingLot.objects.create(account=self.accounts[0], source_key='precise-gift-bonus',
+            kind=PointFundingLot.Kind.GIFT, remaining=400, coin_units_per_coin=100)
+        self.gift.price = 10
+        self.gift.save(update_fields=['price'])
+        precise_gift = make_service(name='百分位赠礼', price=2007, commission_rate=7, service_category=self.gift.service_category)
+        payload = {'items': [{'gift_service_id': precise_gift.pk, 'quantity': 1}],
+            'provider_id': self.accounts[1].pk, 'expected_amount': 20070, 'coin_units_per_coin': 100,
+            'client_request_id': 'precise-gift-basket'}
+        stale = self.clients[0].post('/api/orders/gifts/send/', {**payload, 'coin_units_per_coin': 10}, format='json')
+        self.assertEqual((stale.data['code'], stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'), stale.data)
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=10)
+        basket = {**payload, 'items': [{'gift_service_id': self.gift.pk, 'quantity': 1}, *payload['items']],
+                  'expected_amount': 20170, 'client_request_id': 'precise-gift-multi-line'}
+        self.assertEqual(self.clients[0].post('/api/orders/gifts/send/', basket, format='json').data['code'], 409)
+        refused = self.clients[0].post('/api/orders/gifts/send/', payload, format='json')
+        self.assertEqual(refused.data['code'], 409, refused.data)
+        self.assertFalse(Order.objects.filter(is_gift_snapshot=True).exists())
+        self.boss_wallet.refresh_from_db()
+        self.assertEqual(self.boss_wallet.balance, 21401)
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.clients[0].post('/api/orders/gifts/send/', payload, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        result = response.data['data']
+        self.assertEqual((result['amount'], result['coin_units_per_coin']), (20070, 100))
+        order = Order.objects.get(pk=result['orders'][0]['id'])
+        self.assertEqual(order.amount, 2007)
+        self.assertEqual(order.gift_points_snapshot['coin_units_per_coin'], 100)
+        self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 2007)
+        self.assertEqual(PointLedger.objects.get(order=order, kind='CONSUMPTION').amount, 2007)
+        self.assertEqual(list(order.point_allocations.order_by('lot_id').values_list('amount', flat=True)), [1, 20069])
+        for lot in (first, second, bonus):
+            lot.refresh_from_db()
+        self.assertEqual((first.remaining, second.remaining, bonus.remaining), (0, 931, 400))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('GIFT', -20070, 100), ('GIFT', 18666, 100), ('EARNINGS_FREEZE', -18666, 100),
+                          ('SHOP_INCOME', 1404, 100)])
+        if mysql:
+            notice = GiftReceiptNotice.objects.get(order=order)
+            self.assertEqual((notice.status, notice.message.recipient_account_id), ('SENT', self.accounts[1].pk))
+        benefit = self.clients[1].get('/api/wallet/provider-benefits/').data['data']['gift_records'][0]
+        self.assertEqual((benefit['provider_income'], benefit['frozen_income'], benefit['coin_units_per_coin']),
+                         (18666, 18666, 100))
+        order_path = f'/api/orders/orders/{order.pk}/'
+        self.assertEqual(self.clients[0].get(order_path).data['data']['settlement_status'], 'SETTLED')
+        self.assertEqual(self.clients[1].get(order_path).data['data']['precise_income']['posted_income'], 18666)
+        aggregate = QuerySet.aggregate
+
+        def preceding_gift_totals(rows, *args, **kwargs):
+            result = aggregate(rows, *args, **kwargs)
+            if 'precise_count' in kwargs:
+                result['precise_count'] = 0
+            return result
+
+        with patch.object(QuerySet, 'aggregate', preceding_gift_totals):
+            benefits = self.clients[1].get('/api/wallet/provider-benefits/').data['data']
+        self.assertIsNone(benefits['summary']['total_gift_income'])
+        late_gift = benefits['gift_records'][0]
+        self.assertEqual((late_gift['coin_units_per_coin'], late_gift['provider_income']), (100, None))
+        income = order.transactions.get(tx_type='GIFT', amount__gt=0)
+        Transaction.objects.filter(pk=income.pk).update(coin_units_per_coin=10)
+        benefits = self.clients[1].get('/api/wallet/provider-benefits/').data['data']
+        self.assertIsNone(benefits['summary']['total_gift_income'])
+        self.assertEqual(benefits['gift_records'][0]['settlement_status'], 'CHECK_REQUIRED')
+        Transaction.objects.filter(pk=income.pk).update(coin_units_per_coin=100)
+        snapshot = order.gift_points_snapshot
+        Order.objects.filter(pk=order.pk).update(gift_points_snapshot={
+            key: value for key, value in snapshot.items() if key != 'coin_units_per_coin'
+        })
+        benefits = self.clients[1].get('/api/wallet/provider-benefits/').data['data']
+        self.assertIsNone(benefits['summary']['total_gift_income'])
+        self.assertIsNone(benefits['gift_records'][0]['provider_income'])
+        Order.objects.filter(pk=order.pk).update(gift_points_snapshot=snapshot)
+        repeated = self.clients[0].post('/api/orders/gifts/send/', payload, format='json')
+        self.assertEqual(repeated.data['fundResult']['data'], result)
+        receipt_payload = {key: value for key, value in payload.items() if key != 'client_request_id'}
+        receipt = self.clients[0].post('/api/orders/gifts/receipt/', {'path': '/orders/gifts/send/',
+            'payload': receipt_payload, 'client_request_id': payload['client_request_id']}, format='json')
+        self.assertEqual(receipt.data['data']['fundResult']['data'], result)
+        from orders.refunds import RefundError, build_refund_plan
+        with self.assertRaisesMessage(RefundError, '百分位礼物须按原付款和冻结收益核对退款'):
+            build_refund_plan(order)
+        self.assertEqual(order.transactions.count(), 4)
+        if mysql:
+            self.assertEqual(_release_due_income(), 0)
+            return
+        self.assertEqual(release_due_income(now=order.completed_at + timedelta(hours=73)), 1)
+        self.assertEqual(release_due_income(now=order.completed_at + timedelta(hours=73)), 0)
+        self.provider_wallet.refresh_from_db()
+        self.assertEqual((self.provider_wallet.balance, self.provider_wallet.frozen_amount), (18666, 0))
+
     def test_open_aftersale_blocks_release_even_after_both_clocks_then_resolution_unblocks(self):
         self.configure(1,2)
         order = self.send('gift-clock-aftersale')

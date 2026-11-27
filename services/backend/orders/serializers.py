@@ -745,7 +745,7 @@ class OrderSerializer(EntityNumberModelSerializer):
         segmented, amount = self._verified_person_credit(obj, account_id)
         if segmented:
             return amount is not None
-        precise = self.get_precise_income(obj)
+        precise = self.get_precise_income(obj) if not obj.is_gift_snapshot else None
         if precise is not None:
             return precise['posted_at'] is not None if precise['expected_income'] is not None else None
         assignment = self._requester_assignment(obj)
@@ -1139,6 +1139,19 @@ class OrderSerializer(EntityNumberModelSerializer):
         return provider_account_id == account.pk
 
     def get_precise_income(self, obj):
+        if obj.is_gift_snapshot:
+            account = getattr(self.context.get('request'), 'account', None)
+            if (not account or account.account_type != ClubAccount.AccountType.PROVIDER
+                    or not self._income_identity_matches(obj.provider_id, obj.provider_account_id)):
+                return None
+            from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
+            from wallet.money import COIN_HUNDREDTHS
+            if not gift_uses_precise_wallet(obj):
+                return None
+            proof = precise_gift_posting(obj)
+            amount = proof.income.amount if proof else None
+            return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
+                    'posted_at': obj.settled_at if proof else None}
         assignment = self._requester_assignment(obj)
         if assignment is None or not self._income_identity_matches(assignment.provider_id, assignment.provider_account_id):
             return None

@@ -7,9 +7,10 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from club_accounts.models import ClubAccount
 from wallet.receipts import fund_success
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet
 from .models import Order, ServiceItem
-from .gifts import MAX_GIFT_QUANTITY, MAX_LEDGER_AMOUNT, gift_available
+from .gifts import MAX_GIFT_QUANTITY, gift_available
 
 
 class LineRequest:
@@ -74,32 +75,42 @@ def send_basket(view, request, *, order_id=None):
                 purchase_mode='DIRECT', is_addon=False, gameplay__isnull=True).order_by('pk'))
             if len(services) != len(quantities) or any(not gift_available(item) for item in services):
                 return Response({'code': 400, 'msg': '部分礼物已下架或不在活动时间内，请重新选择'})
-            total = sum(item.price * quantities[item.pk] for item in services)
+            units = wallet.coin_units_per_coin
+            submitted_units = request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+            if type(submitted_units) is not int or submitted_units != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': '钱包记账单位已变化，请刷新后重新确认'})
+            total = convert_coin_units(sum(item.price * quantities[item.pk] for item in services), LEGACY_COIN_UNITS, units)
             expected = request.data.get('expected_amount')
             if type(expected) is not int or expected != total:
                 return Response({'code': 409, 'errorCode': 'PRICE_CHANGED', 'msg': '礼物价格已变化，请刷新后重新确认'})
-            if not 0 < total <= MAX_LEDGER_AMOUNT or not wallet.is_active or wallet.balance < total:
+            if not 0 < total <= coin_amount_limit(units) or not wallet.is_active or wallet.balance < total:
                 return Response({'code': 400, 'msg': '钱包不可用或余额不足，请核对赠礼金额'})
             from engagement.services import wallet_funding_parts
             if wallet_funding_parts(wallet)['prepaid_balance'] < total:
                 return Response({'code': 400, 'msg': '本金余额不足，礼物只能使用本金支付'})
+            fingerprint = {'items': quantities, 'provider': request.data.get('provider_id'), 'source': order_id, 'total': total}
+            if units != LEGACY_COIN_UNITS:
+                fingerprint['coin_units_per_coin'] = units
             allowed, reason = claim_fund_write(account=request.account, request_id=request_id, scope='order.tip',
-                fingerprint=json.dumps({'items': quantities, 'provider': request.data.get('provider_id'), 'source': order_id, 'total': total}, sort_keys=True))
+                fingerprint=json.dumps(fingerprint, sort_keys=True))
             if not allowed:
                 return Response({'code': 409, 'msg': reason})
             orders = []
             for item in services:
                 payload = {**request.data, 'gift_service_id': item.pk, 'quantity': quantities[item.pk],
-                    'expected_amount': item.price * quantities[item.pk],
+                    'expected_amount': convert_coin_units(item.price * quantities[item.pk], LEGACY_COIN_UNITS, units),
                     'client_request_id': 'giftline:' + hashlib.sha256(f'{request_id}:{item.pk}'.encode()).hexdigest()}
                 payload.pop('items', None)
                 response = view.create_one(LineRequest(request, payload, lifecycle_participants), order_id)
                 if response.data.get('code') != 0:
                     raise BasketRejected(response)
                 orders.append(response.data['data'])
-            return fund_success(request, 'order.tip', msg='礼物已全部送达', data={
+            data = {
                 'orders': orders, 'amount': total, 'quantity': sum(quantities.values()),
                 'naming_days': sum(item.gift_naming_days * quantities[item.pk] for item in services),
-            })
+            }
+            if units != LEGACY_COIN_UNITS:
+                data['coin_units_per_coin'] = units
+            return fund_success(request, 'order.tip', msg='礼物已全部送达', data=data)
     except BasketRejected as error:
         return error.response

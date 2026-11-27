@@ -193,6 +193,13 @@ def _precise_projection(order):
 
 
 def precise_order_income(order):
+    if order.is_gift_snapshot:
+        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
+        if gift_uses_precise_wallet(order):
+            proof = precise_gift_posting(order)
+            return {'coin_units_per_coin': COIN_HUNDREDTHS,
+                    'provider_income': proof.income.amount if proof else None,
+                    'shop_income': (proof.shop.amount if proof.shop else 0) if proof else None}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -246,6 +253,10 @@ def _order_settlement_status(order):
         return REVIEW
     if order._display_has_refund or any(entry['bad'] for entry in order._display_entries):
         return REVIEW
+    if order.is_gift_snapshot:
+        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
+        if gift_uses_precise_wallet(order):
+            return SETTLED if precise_gift_posting(order) else REVIEW
     precise = _precise_projection(order) if not getattr(order, '_display_order_only', False) else None
     if precise is not None:
         plan, shares = precise

@@ -8,7 +8,7 @@ from django.db.models import Q, Sum, F
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import (
     Broadcast, BroadcastRule, ClubOperationConfig, LotteryCampaign, LotteryDraw,
     LotteryPrize, LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
@@ -354,7 +354,7 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
     """调用时已锁钱包。FIFO 记录消费来源，只有履约完成才真正发积分。"""
     if not order.customer_account_id or order.point_allocations.exists() or order.amount <= 0:
         return
-    if units != wallet.coin_units_per_coin or (order.is_gift_snapshot and units != LEGACY_COIN_UNITS):
+    if units != wallet.coin_units_per_coin:
         raise ValidationError('订单付款与钱包单位不一致，请先核对')
     order_units = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     # In the default checkout the buyer has not selected gift or compensation.
@@ -371,9 +371,10 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
     if any(lot.coin_units_per_coin > units for lot in lots):
         raise ValidationError('资金批次单位高于当前钱包，请先核对')
     tracked = sum(convert_coin_units(lot.remaining, lot.coin_units_per_coin, units) for lot in lots)
-    if not order.is_gift_snapshot and tracked != balance_before:
+    strict_sources = not order.is_gift_snapshot or units == COIN_HUNDREDTHS
+    if strict_sources and tracked != balance_before:
         raise ValidationError('钱包余额与资金来源不一致，请先核对')
-    if not order.is_gift_snapshot and any(lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None for lot in lots):
+    if strict_sources and any(lot.kind == PointFundingLot.Kind.RECHARGE and lot.gift_remaining is None for lot in lots):
         raise ValidationError('充值资金来源缺少赠送快照，请先核对')
     # Gift checkout retains its own principal-only handling.
     untracked = max(0, balance_before - tracked)
@@ -413,6 +414,8 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
             'points_enabled': operation.points_enabled, 'vip_tier_id': tier.pk if tier else None,
             'vip_level': tier.level if tier else None, 'points_rate': rate,
             'birthday_multiplier': birthday_multiplier}
+        if units != LEGACY_COIN_UNITS:
+            order.gift_points_snapshot['coin_units_per_coin'] = units
         order.save(update_fields=['gift_points_snapshot'])
     ids = []
     for lot in lots:

@@ -1,9 +1,11 @@
+from datetime import timedelta
+
 from django.utils import timezone
 from django.conf import settings
 from stores.db import transaction
 from stores.context import current_currency_name
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import BigIntegerField, Count, Exists, F, Max, OuterRef, Q, Subquery, Sum, Value
+from django.db.models import BigIntegerField, Case, Count, Exists, F, Max, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -183,6 +185,12 @@ class ProviderBenefitRecordsView(APIView):
             Q(remark__startswith='推荐分佣：') | Q(remark__startswith='礼物推荐分佣：') |
             Q(reversal_of__remark__startswith='推荐分佣：') | Q(reversal_of__remark__startswith='礼物推荐分佣：')
         ).order_by()
+        normalized_credit = Case(
+            When(coin_units_per_coin=LEGACY_COIN_UNITS, then=F('amount') * (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)),
+            default=F('amount'), output_field=BigIntegerField(),
+        )
+        from orders.gift_wallet_evidence import gift_has_precise_flow, precise_gift_posting, with_gift_ledger_evidence
+        precise_gifts = Q(has_precise_gift=True) | Q(gift_points_snapshot__has_key='coin_units_per_coin')
         # 有成员分账时以成员为准；旧订单才回退订单头。实得只来自成功入账流水。
         gift_orders = Order.objects.filter(
             status__in=[Order.Status.COMPLETED,Order.Status.CANCELLED], payment_status__in=[Order.PaymentStatus.PAID,Order.PaymentStatus.PARTIALLY_REFUNDED,Order.PaymentStatus.REFUNDED],
@@ -200,25 +208,52 @@ class ProviderBenefitRecordsView(APIView):
                 Subquery(credits.values('order_id').annotate(total=Sum('amount')).values('total')[:1]),
                 Value(0), output_field=BigIntegerField(),
             ),
+            received_hundredths=Coalesce(
+                Subquery(credits.values('order_id').annotate(total=Sum(normalized_credit)).values('total')[:1]),
+                Value(0), output_field=BigIntegerField(),
+            ),
             has_credit=Exists(credits),
+            has_precise_gift=gift_has_precise_flow(),
             assignment_settled_at=Subquery(own_assignments.values('settled_at')[:1]),
         ).select_related('customer', 'customer_account', 'service', 'source_order').order_by('-completed_at', '-created_at', '-id')
         gift_totals = gift_orders.aggregate(
             total=Count('id'), amount=Sum('amount'), income=Sum('received_income'),
+            income_hundredths=Sum('received_hundredths'),
+            precise_count=Count('id', filter=precise_gifts),
         )
 
         gift_records = []
         gift_start = (gift_page - 1) * page_size
         gift_page_orders = list(gift_orders[gift_start:gift_start + page_size])
+        page_ids = {row.pk for row in gift_page_orders}
+        page_precise_ids = {row.pk for row in gift_page_orders if row.has_precise_gift
+                            or isinstance(row.gift_points_snapshot, dict) and 'coin_units_per_coin' in row.gift_points_snapshot}
+        verified_precise = {}
+        invalid_precise = False
+        observed_precise = 0
+        if gift_totals['precise_count']:
+            for order in with_gift_ledger_evidence(gift_orders.filter(precise_gifts)).iterator(chunk_size=200):
+                observed_precise += 1
+                proof = precise_gift_posting(order)
+                if proof is None:
+                    invalid_precise = True
+                if order.pk in page_ids:
+                    verified_precise[order.pk] = proof
+        invalid_precise = bool(invalid_precise or observed_precise != gift_totals['precise_count']
+                               or page_precise_ids != verified_precise.keys())
         held_rows = IncomeHold.objects.filter(credit_owner,
             income_transaction__order_id__in=[item.pk for item in gift_page_orders],
             released_at__isnull=True, cancelled_at__isnull=True).values('income_transaction__order_id').annotate(
                 amount=Sum(F('amount') - F('recovered_amount')), release_at=Max('release_at'))
         holds = {item['income_transaction__order_id']: item for item in held_rows}
+        from .income import valid_freeze_transaction, valid_release_transaction
         for order in gift_page_orders:
             customer = order.customer_account if order.customer_account_id else order.customer
             settled_at = order.assignment_settled_at or order.settled_at
             hold = holds.get(order.pk)
+            amount, estimated, received = order.amount, order.expected_income, order.received_income
+            frozen_income = hold['amount'] if hold else 0
+            release_at = hold['release_at'] if hold else None
             if order.payment_status == 'REFUNDED':
                 settlement_status = 'REFUNDED'
             elif order.payment_status == 'PARTIALLY_REFUNDED':
@@ -231,27 +266,58 @@ class ProviderBenefitRecordsView(APIView):
                 settlement_status = 'CHECK_REQUIRED'
             else:
                 settlement_status = 'PENDING'
+            units = LEGACY_COIN_UNITS
+            if order.pk in page_precise_ids or order.pk in verified_precise:
+                units = COIN_HUNDREDTHS
+                proof = verified_precise.get(order.pk)
+                release_at = None
+                if proof is None:
+                    amount = estimated = received = frozen_income = None
+                    settlement_status = 'CHECK_REQUIRED'
+                else:
+                    amount, estimated = -proof.payment.amount, proof.income.amount
+                    received = proof.income.amount
+                    saved_hold = IncomeHold.objects.filter(income_transaction=proof.income).first()
+                    hours = max(order.gift_aftersale_hours, order.gift_freeze_hours)
+                    needs_hold = bool(estimated and hours)
+                    if bool(saved_hold) != needs_hold or (saved_hold and (
+                            saved_hold.cancelled_at or saved_hold.recovered_amount or saved_hold.amount != estimated
+                            or saved_hold.account_business_cycle != order.gift_provider_business_cycle
+                            or saved_hold.release_at != order.completed_at + timedelta(hours=hours)
+                            or not valid_freeze_transaction(saved_hold)
+                            or (saved_hold.released_at and not valid_release_transaction(saved_hold)))):
+                        settlement_status, frozen_income = 'CHECK_REQUIRED', None
+                    elif saved_hold and not saved_hold.released_at:
+                        settlement_status, frozen_income = 'FROZEN', saved_hold.amount
+                        release_at = saved_hold.release_at
+                    else:
+                        settlement_status, frozen_income = 'SETTLED', 0
             gift_records.append({
                 'id': order.id,
                 'order_no': order.order_no,
                 'source_order_no': order.source_order.order_no if order.source_order_id else '',
                 'service_name': order.service_name_snapshot or order.service.name,
                 'customer_name': customer.nickname or customer.username or '老板',
-                'amount': order.amount,
-                'provider_income': order.expected_income,
-                'received_income': order.received_income,
+                'amount': amount,
+                'provider_income': estimated,
+                'received_income': received,
                 'settlement_status': settlement_status,
-                'frozen_income': hold['amount'] if hold else 0,
-                'release_at': hold['release_at'].isoformat() if hold and hold['release_at'] else None,
+                'frozen_income': frozen_income,
+                'coin_units_per_coin': units,
+                'release_at': release_at.isoformat() if release_at else None,
                 'completed_at': (order.completed_at or order.updated_at).isoformat(),
             })
 
+        gift_units = COIN_HUNDREDTHS if gift_totals['precise_count'] or page_precise_ids else LEGACY_COIN_UNITS
         return Response({'code': 0, 'data': {
             'summary': {
                 'total_reward': dispose_totals['reward'] or 0,
                 'total_penalty': dispose_totals['penalty'] or 0,
-                'total_gift_amount': gift_totals['amount'] or 0,
-                'total_gift_income': gift_totals['income'] or 0,
+                'total_gift_amount': None if invalid_precise else convert_coin_units(
+                    gift_totals['amount'] or 0, LEGACY_COIN_UNITS, gift_units),
+                'total_gift_income': None if invalid_precise else (
+                    gift_totals['income_hundredths'] if gift_units == COIN_HUNDREDTHS else gift_totals['income']) or 0,
+                'gift_coin_units_per_coin': gift_units,
                 'gift_count': gift_totals['total'],
             },
             'dispose_records': dispose_records,

@@ -1,6 +1,7 @@
 from datetime import timedelta
 from collections.abc import Mapping
 from contextlib import ExitStack
+from functools import partial
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -21,7 +22,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated, resolve_club_a
 from console.permissions import HasConsolePerm, get_account_permissions
 from users.models import EscortProfile, EscortSchedule
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.receipts import fingerprint_for, fund_success, recover_fund_result
 from wallet.services import (
     WalletAddressingError,
@@ -1426,6 +1427,7 @@ class GiftContextView(APIView):
             'gifting_unavailable_reason': ('' if license_admission == 'ALLOW' else
                                            '本店当前授权暂不支持新增赠礼，请联系门店管理员'),
             'balance': wallet.balance, 'prepaid_balance': principal, 'wallet_active': wallet.is_active,
+            'coin_units_per_coin': wallet.coin_units_per_coin,
             'commission_threshold': GIFT_COMMISSION_THRESHOLD,
             'default_commission_rate': GIFT_COMMISSION_RATE, 'max_quantity': MAX_GIFT_QUANTITY,
         }})
@@ -1557,31 +1559,44 @@ class TipOrderView(APIView):
             amount = gift_service.price * quantity
             if not 0 < amount <= MAX_LEDGER_AMOUNT:
                 return Response({'code': 400, 'msg': '礼物总金额超出支持范围'})
+            units = customer_wallet.coin_units_per_coin
+            submitted_units = request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+            if type(submitted_units) is not int or submitted_units != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': '钱包记账单位已变化，请刷新后重新确认'})
+            wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             expected_amount = request.data.get('expected_amount')
-            if expected_amount is not None:
+            if expected_amount is not None or units != LEGACY_COIN_UNITS:
                 if isinstance(expected_amount, bool) or not isinstance(expected_amount, int) or expected_amount < 0:
                     return Response({'code': 400, 'msg': '礼物确认金额无效'})
-                if expected_amount != amount:
+                if expected_amount != wallet_amount:
                     return Response({'code': 409, 'msg': '礼物价格已变化，请刷新后重新确认',
                                      'errorCode': 'PRICE_CHANGED'})
             if not customer_wallet.is_active:
                 return Response({'code': 403, 'msg': '钱包不可用'})
-            if customer_wallet.balance < amount:
+            if customer_wallet.balance < wallet_amount:
                 return Response({'code': 400, 'msg': f'{current_currency_name()}不足，请联系企业微信客服充值'})
             from engagement.services import wallet_funding_parts
-            if wallet_funding_parts(customer_wallet)['prepaid_balance'] < amount:
+            if wallet_funding_parts(customer_wallet)['prepaid_balance'] < wallet_amount:
                 return Response({'code': 400, 'msg': '本金余额不足，礼物只能使用本金支付'})
 
             commission_rate = gift_commission_rate(gift_service, amount)
             # Referral commission applies to service orders only.  A gift is
             # an independent order and its entire platform cut stays with the store.
             split = compute_split(amount, commission_rate)
+            posting = split if units == LEGACY_COIN_UNITS else compute_split(wallet_amount, commission_rate)
+            if units != LEGACY_COIN_UNITS:
+                from wallet.refund_deposit import enabled as deficit_enabled
+                from wallet.models import RefundDepositDeficit
+                if deficit_enabled() or RefundDepositDeficit.objects.filter(account=provider_account, remaining__gt=0).exists():
+                    return Response({'code': 409, 'msg': '收礼陪玩的收益补押金待核对'})
             provider_wallet = get_wallet(user=provider, account=provider_account, for_update=True)
+            if provider_wallet.coin_units_per_coin != units:
+                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': '收礼陪玩钱包单位待核对'})
             if not provider_wallet.is_active:
                 return Response({'code': 400, 'msg': '收礼陪玩钱包不可用'})
-            if provider_wallet.balance + split.provider_income > MAX_LEDGER_AMOUNT:
+            if provider_wallet.balance + posting.provider_income > coin_amount_limit(units):
                 return Response({'code': 400, 'msg': '收礼陪玩余额超出支持范围，请联系客服'})
-            if provider_wallet.frozen_amount + split.provider_income > MAX_LEDGER_AMOUNT:
+            if provider_wallet.frozen_amount + posting.provider_income > coin_amount_limit(units):
                 return Response({'code': 400, 'msg': '收礼陪玩冻结余额超出支持范围，请联系客服'})
 
             # 资金守恒闸门：礼物单同样必须满足
@@ -1590,21 +1605,24 @@ class TipOrderView(APIView):
             # 建完单再返回 400 会留下一张没付过钱的「已完成」礼物单。
             try:
                 assert_order_conserved(
-                    amount,
-                    [split.provider_income],
-                    split.inviter_commission,
-                    split.shop_income,
+                    wallet_amount,
+                    [posting.provider_income],
+                    posting.inviter_commission,
+                    posting.shop_income,
                 )
             except SettlementError as exc:
                 return Response({'code': 400, 'msg': str(exc)})
 
             # 校验全部通过后再占幂等键：连点两次只会送出一份礼物。
             # （校验失败的 `return` 会正常提交事务，提前占键会误伤合法重试。）
+            fingerprint = f'{order_id}|{provider_account.pk}|{gift_service_id}|{quantity}|{wallet_amount}'
+            if units != LEGACY_COIN_UNITS:
+                fingerprint = f'{fingerprint}|{units}'
             allowed, reason = claim_fund_write(
                 account=request.account,
                 request_id=request.data.get('client_request_id'),
                 scope='order.tip',
-                fingerprint=f'{order_id}|{provider_account.pk}|{gift_service_id}|{quantity}|{amount}',
+                fingerprint=fingerprint,
             )
             if not allowed:
                 log_money_event(
@@ -1627,7 +1645,11 @@ class TipOrderView(APIView):
                 if denied is not None:
                     transaction.set_rollback(True)
                     return denied
-            now = timezone.now()
+            if units != LEGACY_COIN_UNITS:
+                from wallet.settlement_clocks import require_clock
+                now = require_clock().at
+            else:
+                now = timezone.now()
             # 礼物单必须和普通订单一样写全 account 维度。
             # 历史实现只写了 legacy user 外键，导致后台按 account 统计
             # （陪玩收益榜、老板消费榜、邀请人分佣报表）整批漏掉打赏流水 ——
@@ -1661,39 +1683,29 @@ class TipOrderView(APIView):
 
             customer_before = customer_wallet.balance
             from engagement.services import allocate_order_points, award_order_points, award_gift_benefits
-            allocate_order_points(gift_order, customer_wallet, customer_before, principal_only=True)
-            award_order_points(gift_order)
+            allocate_order_points(gift_order, customer_wallet, customer_before, principal_only=True, units=units)
+            if units == LEGACY_COIN_UNITS:
+                award_order_points(gift_order)
             award_gift_benefits(gift_order)
             from engagement.services import grant_gift_naming
             grant_gift_naming(gift_order, title)
-            customer_wallet.balance -= amount
+            customer_wallet.balance -= wallet_amount
             customer_wallet.save(update_fields=['balance'])
             gift_payment = Transaction.objects.create(
-                wallet=customer_wallet, order=gift_order, amount=-amount,
+                wallet=customer_wallet, order=gift_order, amount=-wallet_amount, coin_units_per_coin=units,
                 tx_type=Transaction.TxType.GIFT,
                 balance_before=customer_before, balance_after=customer_wallet.balance,
                 remark=f'礼物打赏：{gift_service.name}',
             )
+            if units != LEGACY_COIN_UNITS:
+                award_order_points(gift_order)
             from engagement.services import confirm_gift_vip_consumption
             confirm_gift_vip_consumption(gift_order)
-            log_money_event(
-                'order.tip.pay',
-                account_id=request.account.pk,
-                user_id=getattr(request.legacy_user, 'pk', None),
-                order_no=gift_order.order_no,
-                order_id=gift_order.pk,
-                tx_type=Transaction.TxType.GIFT,
-                amount=-amount,
-                balance_before=customer_before,
-                balance_after=customer_wallet.balance,
-                trace_id=trace_id,
-            )
-
             provider_before = provider_wallet.balance
-            provider_wallet.balance += split.provider_income
+            provider_wallet.balance += posting.provider_income
             provider_wallet.save(update_fields=['balance'])
             gift_income = Transaction.objects.create(
-                wallet=provider_wallet, order=gift_order, amount=split.provider_income,
+                wallet=provider_wallet, order=gift_order, amount=posting.provider_income, coin_units_per_coin=units,
                 tx_type=Transaction.TxType.GIFT,
                 balance_before=provider_before, balance_after=provider_wallet.balance,
                 remark=f'收到礼物：{gift_service.name}',
@@ -1701,32 +1713,32 @@ class TipOrderView(APIView):
             from wallet.income import hold_gift_income
             hold_gift_income(gift_income, paid_at=now, aftersale_hours=gift_order.gift_aftersale_hours,
                              freeze_hours=gift_order.gift_freeze_hours)
-            log_money_event(
-                'order.tip.income',
-                account_id=getattr(provider_account, 'pk', None),
-                user_id=provider.pk,
-                order_no=gift_order.order_no,
-                order_id=gift_order.pk,
-                tx_type=Transaction.TxType.GIFT,
-                amount=split.provider_income,
-                balance_before=provider_before,
-                balance_after=provider_wallet.balance,
-                trace_id=trace_id,
-            )
-
             changed_wallets = [customer_wallet, provider_wallet]
-            if split.shop_income:
+            if posting.shop_income:
                 platform_wallet = get_platform_wallet(for_update=True)
+                if platform_wallet.coin_units_per_coin != units or (units != LEGACY_COIN_UNITS and (
+                        not platform_wallet.is_active or platform_wallet.balance + posting.shop_income > coin_amount_limit(units))):
+                    transaction.set_rollback(True)
+                    return Response({'code': 409, 'msg': '门店钱包单位或余额范围待核对'})
                 platform_before = platform_wallet.balance
-                platform_wallet.balance += split.shop_income
+                platform_wallet.balance += posting.shop_income
                 platform_wallet.save(update_fields=['balance'])
                 Transaction.objects.create(
-                    wallet=platform_wallet, order=gift_order, amount=split.shop_income,
+                    wallet=platform_wallet, order=gift_order, amount=posting.shop_income, coin_units_per_coin=units,
                     tx_type=Transaction.TxType.SHOP_INCOME,
                     balance_before=platform_before, balance_after=platform_wallet.balance,
                     remark=f'礼物平台收入：{gift_order.order_no}',
                 )
                 changed_wallets.append(platform_wallet)
+            for event, ledger in (('order.tip.pay', gift_payment), ('order.tip.income', gift_income)):
+                record_money = partial(log_money_event, event, account_id=ledger.wallet.account_id,
+                    user_id=ledger.wallet.user_id, order_no=gift_order.order_no, order_id=gift_order.pk,
+                    tx_type=ledger.tx_type, amount=ledger.amount, coin_units_per_coin=units,
+                    balance_before=ledger.balance_before, balance_after=ledger.balance_after, trace_id=trace_id)
+                if units != LEGACY_COIN_UNITS:
+                    transaction.on_commit(record_money, robust=True)
+                else:
+                    record_money()
             from wallet.notifier import notify_wallet_update
             for wallet in {wallet.pk: wallet for wallet in changed_wallets}.values():
                 transaction.on_commit(lambda wallet=wallet: notify_wallet_update(wallet))
@@ -1738,8 +1750,10 @@ class TipOrderView(APIView):
             gift_preview = f'{request.account.nickname or getattr(request.legacy_user, "nickname", "") or "老板"}送给你「{gift_service.name}」×{quantity}'
             if gift_notice_enabled():
                 record_gift_notice(gift_order, gift_payment, gift_income, preview=gift_preview)
-            result = fund_success(request, 'order.tip', msg='礼物已送达',
-                                  data=OrderSerializer(gift_order, context={'request': request}).data)
+            data = OrderSerializer(gift_order, context={'request': request}).data
+            if units != LEGACY_COIN_UNITS:
+                data['gift_payment'] = {'amount': wallet_amount, 'coin_units_per_coin': units}
+            result = fund_success(request, 'order.tip', msg='礼物已送达', data=data)
 
         if not gift_notice_enabled():
             guarded = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
