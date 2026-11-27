@@ -719,6 +719,59 @@ class CheckinTest(APITestCase):
         self.assertEqual(tx.balance_before, 1000)
         self.assertEqual(tx.balance_after, 1000 + MONTHLY_CHECKIN_REWARDS[0])
 
+    def test_precise_checkin_counts_mixed_payments_and_posts_the_original_reward_once(self):
+        from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
+        from club_accounts.tokens import issue_account_tokens
+        from engagement.models import PointFundingLot
+        from orders.models import OrderRefund
+
+        self._spend(100)
+        account = get_or_create_account_for_legacy_user(self.user)
+        link_legacy_relations(self.user, account)
+        Order.objects.filter(customer=self.user).update(customer_account=account, business_cycle=account.business_cycle)
+        self.wallet.refresh_from_db()
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+        self.wallet.coin_units_per_coin = 100
+        self.wallet.balance = 99
+        self.wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+
+        def pay_in_hundredths(amount):
+            order = make_order(self.user, amount=amount, status='COMPLETED', payment_status='PAID',
+                               customer_account=account, business_cycle=account.business_cycle)
+            Transaction.objects.create(wallet=self.wallet, order=order, tx_type='PAY',
+                coin_units_per_coin=100, amount=-amount * 10, balance_before=amount * 10 + 99, balance_after=99)
+            return order
+
+        order = pay_in_hundredths(18699)
+        calendar = self.client.get(self.URL).data['data']
+        self.assertEqual((calendar['coin_units_per_coin'], calendar['today_spend'], calendar['daily_spend_required'],
+                          calendar['makeup_card_spend_required'], calendar['balance'], calendar['today_eligible']),
+                         (100, 187990, 188000, 388000, 99, False))
+        self.assertEqual(self.client.post(self.URL).data['code'], 400)
+        self.assertFalse(CheckinRecord.objects.filter(account=account).exists())
+        pay_in_hundredths(1)
+        reward = MONTHLY_CHECKIN_REWARDS[0]
+        posted = self.client.post(self.URL)
+        self.assertEqual(posted.data['code'], 0, posted.data)
+        data = posted.data['data']
+        self.assertEqual((data['coin_units_per_coin'], data['reward_amount'], data['balance']),
+                         (100, reward * 10, 99 + reward * 10))
+        record = CheckinRecord.objects.get(account=account)
+        credit = record.reward_transaction
+        self.assertEqual((record.reward_amount, credit.amount, credit.coin_units_per_coin,
+                          credit.balance_before, credit.balance_after), (reward, reward * 10, 100, 99, 99 + reward * 10))
+        lot = PointFundingLot.objects.get(account=account, source_key=f'wallet-adjust:{credit.pk}')
+        self.assertEqual((lot.kind, lot.remaining, lot.coin_units_per_coin), ('GIFT', reward * 10, 100))
+        self.assertEqual(self.client.post(self.URL).data['msg'], '今日已签到')
+        self.assertEqual(CheckinRecord.objects.filter(account=account).count(), 1)
+        returned = Transaction.objects.create(wallet=self.wallet, order=order, tx_type='REFUND',
+            coin_units_per_coin=100, amount=10, balance_before=credit.balance_after, balance_after=credit.balance_after + 10)
+        OrderRefund.objects.create(order=order, amount=1, reason='隔离退款净额', customer_transaction=returned)
+        current = self.client.get(self.URL).data['data']
+        self.assertEqual((current['today_spend'], current['today_eligible'], current['today_checked']), (187990, False, True))
+        self.assertEqual(self.client.post(self.URL).data['code'], 400)
+        self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='REWARD').count(), 1)
+
     def test_duplicate_checkin_today_rejected(self):
         make_wallet(self.user, balance=0)
         self.client.force_authenticate(self.user)

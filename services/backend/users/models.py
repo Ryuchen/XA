@@ -727,7 +727,9 @@ class CheckinRecord(models.Model):
     )
     checkin_date = models.DateField(db_index=True)
     seq_in_month = models.PositiveIntegerField()  # 本月第几次签到，决定奖励档位
-    reward_amount = models.IntegerField(default=0)  # 奖励浪花（内部账务单位）
+    reward_amount = models.IntegerField(default=0)  # 原奖励档位，店币十分位
+    reward_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
+        null=True, blank=True, related_name='checkin_reward', editable=False)
     gift_name = models.CharField(max_length=100, blank=True, default='')
     gift_icon = models.CharField(max_length=20, blank=True, default='')
     is_makeup = models.BooleanField(default=False)

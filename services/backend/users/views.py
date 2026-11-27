@@ -39,7 +39,7 @@ from wallet.models import (
     get_pass_delay_seconds,
     get_platform_wallet,
 )
-from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from wallet.services import get_wallet, claim_fund_write, peek_fund_write
 from wallet.receipts import fund_success, recover_fund_result
 from common.logging_utils import log_money_event
@@ -1427,7 +1427,7 @@ def _reward_for_seq(seq_in_month):
     return resolve_checkin_reward(seq_in_month)[1]
 
 
-def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup):
+def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup, wallet):
     """落一条签到记录并把奖励打进钱包。签到发钱的**唯一**实现。
 
     必须在 ``transaction.atomic`` 内调用：记录与入账要么一起成功，
@@ -1443,14 +1443,19 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
         target_date: 签到日期（补签时为过去某天）。
         seq_in_month: 本月第几次签到，决定奖励档位。
         is_makeup: 是否补签。
+        wallet: 当前事务已锁定的老板钱包。
 
     Returns:
-        tuple: ``(gift, reward_amount, wallet)``；wallet 为入账后的钱包实例。
+        tuple: ``(gift, reward_amount)``，奖励金额使用钱包单位。
     """
     gift, reward_amount = resolve_checkin_reward(seq_in_month)
     payload = checkin_gift_payload(seq_in_month, gift)
 
-    CheckinRecord.objects.create(
+    amount = convert_coin_units(reward_amount, LEGACY_COIN_UNITS, wallet.coin_units_per_coin)
+    if amount > 0 and (not wallet.is_active
+            or max(wallet.balance, wallet.total_gift) + amount > coin_amount_limit(wallet.coin_units_per_coin)):
+        raise serializers.ValidationError('签到奖励暂无法入账，请联系门店核对钱包')
+    record = CheckinRecord.objects.create(
         user=legacy_user,
         account=account,
         checkin_date=target_date,
@@ -1461,15 +1466,15 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
         is_makeup=is_makeup,
     )
 
-    wallet = get_wallet(account=account, user=legacy_user, for_update=True)
-    if reward_amount > 0:
+    if amount > 0:
         balance_before = wallet.balance
-        wallet.balance += reward_amount
-        wallet.total_gift += reward_amount
+        wallet.balance += amount
+        wallet.total_gift += amount
         wallet.save(update_fields=['balance', 'total_gift'])
         reward_tx = Transaction.objects.create(
             wallet=wallet,
-            amount=reward_amount,
+            amount=amount,
+            coin_units_per_coin=wallet.coin_units_per_coin,
             tx_type=Transaction.TxType.REWARD,
             balance_before=balance_before,
             balance_after=wallet.balance,
@@ -1478,6 +1483,8 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
         from engagement.models import PointFundingLot
         from engagement.services import record_wallet_adjustment
         record_wallet_adjustment(wallet=wallet, tx=reward_tx, kind=PointFundingLot.Kind.GIFT)
+        record.reward_transaction = reward_tx
+        record.save(update_fields=['reward_transaction'])
         from wallet.notifier import notify_wallet_update
         transaction.on_commit(lambda: notify_wallet_update(wallet))
         log_money_event(
@@ -1485,15 +1492,16 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
             account_id=account.pk,
             user_id=getattr(legacy_user, 'pk', None),
             tx_type=Transaction.TxType.REWARD,
-            amount=reward_amount,
+            amount=amount,
+            coin_units_per_coin=wallet.coin_units_per_coin,
             balance_before=balance_before,
             balance_after=wallet.balance,
             reason=f'seq={seq_in_month};makeup={is_makeup}',
         )
-    return gift, reward_amount, wallet
+    return gift, amount
 
 
-def _daily_paid_amount(account, target_date):
+def _daily_paid_amount(account, target_date, *, units):
     """按实际付款日统计服务、礼物和加购的店币实付净额。"""
     tz = timezone.get_current_timezone()
     start = timezone.make_aware(datetime.combine(target_date, time.min), tz)
@@ -1516,7 +1524,8 @@ def _daily_paid_amount(account, target_date):
         Q(tx_type=Transaction.TxType.PAY, order__is_gift_snapshot=False)
         | Q(tx_type=Transaction.TxType.GIFT, order__is_gift_snapshot=True)
     )
-    order_paid = -(payments.aggregate(total=Sum('amount'))['total'] or 0)
+    order_paid = -sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
+                      for row in payments.order_by().values('coin_units_per_coin').annotate(total=Sum('amount')))
     order_refunded = OrderRefund.objects.filter(
         order_id__in=Subquery(payments.values('order_id')),
     ).aggregate(total=Sum('amount'))['total'] or 0
@@ -1533,20 +1542,23 @@ def _daily_paid_amount(account, target_date):
         paid_at__gte=start,
         paid_at__lt=end,
     )
-    addon_paid = -(addons.aggregate(total=Sum('buyer_transaction__amount'))['total'] or 0)
+    addon_paid = -sum(convert_coin_units(row['total'], row['buyer_transaction__coin_units_per_coin'], COIN_HUNDREDTHS)
+                      for row in addons.order_by().values('buyer_transaction__coin_units_per_coin')
+                      .annotate(total=Sum('buyer_transaction__amount')))
     addon_refunded = OrderAddonRefund.objects.filter(
         payment_id__in=Subquery(addons.values('pk')),
     ).aggregate(total=Sum('amount'))['total'] or 0
-    return order_paid - order_refunded + addon_paid - addon_refunded
+    refunded = convert_coin_units(order_refunded + addon_refunded, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    return (order_paid + addon_paid - refunded) * units // COIN_HUNDREDTHS
 
 
-def _sync_makeup_card(progress, rule, today_spend, today, *, license_allows_grant):
+def _sync_makeup_card(progress, rule, today_spend, today, *, units, license_allows_grant):
     """消费满档后按天发一张补签卡，月库存最多保留配置上限。"""
     grant_key = today.isoformat()
     grant_days = list(progress.card_grant_days or [])
     if (
         license_allows_grant
-        and today_spend >= rule.makeup_card_spend_required
+        and today_spend >= convert_coin_units(rule.makeup_card_spend_required, LEGACY_COIN_UNITS, units)
         and grant_key not in grant_days
         and progress.makeup_cards < rule.max_makeup_cards
     ):
@@ -1607,11 +1619,14 @@ class CheckinView(APIView):
         checked_set = set(checked_days)
         checked_count = len(checked_days)
         today_checked = today.day in checked_set
-        today_spend = _daily_paid_amount(request.account, today)
+        units = wallet.coin_units_per_coin
+        today_spend = _daily_paid_amount(request.account, today, units=units)
+        daily_required = convert_coin_units(rule.daily_spend_required, LEGACY_COIN_UNITS, units)
         from stores.license_benefits import check_new_benefits
         checkin_license, _ = check_new_benefits('CHECKIN')
         checkin_allowed = checkin_license == 'ALLOW'
-        card_earned_today = _sync_makeup_card(progress, rule, today_spend, today, license_allows_grant=checkin_allowed)
+        card_earned_today = _sync_makeup_card(progress, rule, today_spend, today, units=units,
+                                             license_allows_grant=checkin_allowed)
         if created and not card_earned_today:
             from users.notifier import notify_checkin_progress_after_commit
             notify_checkin_progress_after_commit(progress.year, progress.month)
@@ -1625,7 +1640,7 @@ class CheckinView(APIView):
             gift, amount = resolve_checkin_reward(day, gifts)
             rewards.append({
                 'seq': day,
-                'amount': amount,
+                'amount': convert_coin_units(amount, LEGACY_COIN_UNITS, units),
                 **checkin_gift_payload(day, gift),
             })
         next_seq = checked_count if today_checked else checked_count + 1
@@ -1643,13 +1658,14 @@ class CheckinView(APIView):
                 'checked_count': checked_count,
                 'continuous_days': _continuous_days(checked_set, today),
                 'rewards': rewards,
-                'next_reward': next_reward,
+                'next_reward': convert_coin_units(next_reward, LEGACY_COIN_UNITS, units),
                 'next_gift': checkin_gift_payload(next_seq, next_gift),
                 'balance': wallet.balance,
+                'coin_units_per_coin': units,
                 'today_spend': today_spend,
-                'daily_spend_required': rule.daily_spend_required,
-                'makeup_card_spend_required': rule.makeup_card_spend_required,
-                'today_eligible': checkin_allowed and today_spend >= rule.daily_spend_required,
+                'daily_spend_required': daily_required,
+                'makeup_card_spend_required': convert_coin_units(rule.makeup_card_spend_required, LEGACY_COIN_UNITS, units),
+                'today_eligible': checkin_allowed and today_spend >= daily_required,
                 'license_status': checkin_license,
                 'makeup_cards': progress.makeup_cards,
                 'max_makeup_cards': rule.max_makeup_cards,
@@ -1690,7 +1706,8 @@ class CheckinView(APIView):
 
         try:
             with transaction.atomic():
-                get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+                wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+                units = wallet.coin_units_per_coin
                 current = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
                 if (current.business_cycle != request.account.business_cycle or not current.license_membership_active):
                     return Response({'code': 409, 'msg': '账号状态已变化，请重新登录后签到'}, status=409)
@@ -1713,8 +1730,8 @@ class CheckinView(APIView):
                         return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
                                          'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
                     return Response({'code': 403, 'msg': '门店授权暂不允许发放新的签到权益，请联系平台'}, status=403)
-                today_spend = _daily_paid_amount(request.account, today)
-                _sync_makeup_card(progress, rule, today_spend, today, license_allows_grant=checkin_allowed)
+                today_spend = _daily_paid_amount(request.account, today, units=units)
+                _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
 
                 if is_makeup:
                     try:
@@ -1734,11 +1751,13 @@ class CheckinView(APIView):
                     progress.save(update_fields=['makeup_cards', 'updated_at'])
                 else:
                     target_date = today
-                    if today_spend < rule.daily_spend_required:
-                        needed = max(rule.daily_spend_required - today_spend, 0)
+                    daily_required = convert_coin_units(rule.daily_spend_required, LEGACY_COIN_UNITS, units)
+                    if today_spend < daily_required:
+                        needed = (daily_required - today_spend) // units
                         return Response({
                             'code': 400,
-                            'msg': f'今日还需消费 {needed / 10:g} {current_currency_name()}才可签到',
+                            'msg': (f'今日还需消费 {needed} {current_currency_name()}才可签到'
+                                    if needed else '今日消费尚未达到签到门槛'),
                         })
                     if self._month_records(request.account, today).filter(
                         checkin_date=today,
@@ -1746,12 +1765,13 @@ class CheckinView(APIView):
                         return Response({'code': 400, 'msg': '今日已签到'})
 
                 seq_in_month = self._month_records(request.account, today).count() + 1
-                gift, reward_amount, wallet = _award_checkin(
+                gift, reward_amount = _award_checkin(
                     account=request.account,
                     legacy_user=request.legacy_user,
                     target_date=target_date,
                     seq_in_month=seq_in_month,
                     is_makeup=is_makeup,
+                    wallet=wallet,
                 )
 
                 checked_count = self._month_records(request.account, today).count()
@@ -1804,6 +1824,7 @@ class CheckinView(APIView):
                 'seq_in_month': seq_in_month,
                 'checked_count': checked_count,
                 'balance': wallet.balance,
+                'coin_units_per_coin': wallet.coin_units_per_coin,
                 'makeup_cards': progress.makeup_cards,
                 'full_attendance_awarded': full_attendance_just_awarded,
             }

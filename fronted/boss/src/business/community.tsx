@@ -3,7 +3,7 @@ import { ProviderName } from "./provider-name"
 import { AlertCircle as CheckinAlert, LoaderCircle as CheckinLoader, RefreshCw as CheckinRefresh, LockKeyhole as CheckinLock, Gift as CheckinGift } from "lucide-react"
 import * as CheckinDialog from "@/components/ui/dialog"
 import { notifyChange as notifyCheckinChange, uncertain as checkinUncertain } from "./ui"
-import { coinText, coinUnit, storeBrandLogo } from "@xa/shared"
+import { COIN_UNIT, coinText, coinUnit, storeBrandLogo } from "@xa/shared"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
@@ -268,6 +268,10 @@ export function CheckinPage() {
   const [busy, setBusy] = useState(false), [refreshing, setRefreshing] = useState(false), [makeupDay, setMakeupDay] = useState<number | null>(null), [issue, setIssue] = useState(""), [feedback, setFeedback] = useState(""), [pendingDate, setPendingDate] = useState<{ year: number; month: number; day: number } | null>(null)
   const busyRef = useRef(false)
   const checked: number[] = calendar?.checked_days || [], available: number[] = calendar?.makeup_available_days || [], blanks = calendar ? new Date(calendar.year, calendar.month - 1, 1).getDay() : 0
+  const spendMissing = calendar ? Math.max(0, calendar.daily_spend_required - calendar.today_spend) : 0
+  const spendHint = spendMissing >= (calendar?.coin_units_per_coin ?? COIN_UNIT)
+    ? `再消费 ${money(spendMissing, calendar?.coin_units_per_coin)} ${coinUnit()}可签到`
+    : "未达到签到门槛"
   const locked = busy || refreshing || load.loading || !!load.error || !!issue
   async function submit(day?: number) {
     if (busyRef.current || locked || !calendar) return
@@ -278,7 +282,7 @@ export function CheckinPage() {
     setPendingDate({ year: calendar.year, month: calendar.month, day: day || calendar.today })
     try {
       const result = await api.post<any>("/users/checkin/", day ? { day } : {})
-      setFeedback(`${day ? "补签" : "签到"}成功${result.reward_amount != null ? `，获得 ${money(result.reward_amount)} ${coinUnit()}` : ""}。`)
+      setFeedback(`${day ? "补签" : "签到"}成功${result.reward_amount != null ? `，获得 ${money(result.reward_amount, result.coin_units_per_coin)} ${coinUnit()}` : ""}。`)
       setPendingDate(null)
       if (result.full_attendance_awarded) toast.success(calendar.full_attendance_reward?.name || "已达成本月全勤奖励")
       notifyCheckinChange()
@@ -314,7 +318,7 @@ export function CheckinPage() {
     if (locked || !available.includes(day) || !calendar) return
     setFeedback("")
     if (!calendar.makeup_cards) {
-      setFeedback(`暂无补签卡，当日消费满 ${money(calendar.makeup_card_spend_required)} ${coinUnit()}可获得补签卡，最多持有 ${calendar.max_makeup_cards} 张。`)
+      setFeedback(`暂无补签卡，当日消费满 ${money(calendar.makeup_card_spend_required, calendar.coin_units_per_coin)} ${coinUnit()}可获得补签卡，最多持有 ${calendar.max_makeup_cards} 张。`)
       return
     }
     setMakeupDay(day)
@@ -325,15 +329,15 @@ export function CheckinPage() {
     <State {...load}>
       {calendar && <div className="boss-checkin-content">
         <Panel className="boss-checkin-summary"><div className="boss-stats"><div><strong>{calendar.checked_count}<small>天</small></strong><span>本月已签</span></div><div><strong>{calendar.continuous_days}<small>天</small></strong><span>连续签到</span></div><div><strong>{calendar.makeup_cards}<small>张</small></strong><span>可用补签卡</span></div></div></Panel>
-        <Panel className="boss-checkin-spend"><div className="boss-section-heading"><div><WalletCards size={16} /><h2>今日消费</h2></div><Badge variant={calendar.today_eligible ? "outline" : "secondary"} className={calendar.today_eligible ? "boss-available" : undefined}>{calendar.today_eligible ? "已达标" : "未达标"}</Badge></div><strong>{money(calendar.today_spend)}<small>/ {money(calendar.daily_spend_required)} {coinUnit()}</small></strong><Progress value={Math.min(100, Number(calendar.today_spend) / Math.max(1, Number(calendar.daily_spend_required)) * 100)} aria-label="今日签到消费进度" /><p>当日消费满 {money(calendar.makeup_card_spend_required)} {coinUnit()}可获得补签卡，最多持有 {calendar.max_makeup_cards} 张。</p></Panel>
+        <Panel className="boss-checkin-spend"><div className="boss-section-heading"><div><WalletCards size={16} /><h2>今日消费</h2></div><Badge variant={calendar.today_eligible ? "outline" : "secondary"} className={calendar.today_eligible ? "boss-available" : undefined}>{calendar.today_eligible ? "已达标" : "未达标"}</Badge></div><strong>{money(calendar.today_spend, calendar.coin_units_per_coin)}<small>/ {money(calendar.daily_spend_required, calendar.coin_units_per_coin)} {coinUnit()}</small></strong><Progress value={Math.min(100, Number(calendar.today_spend) / Math.max(1, Number(calendar.daily_spend_required)) * 100)} aria-label="今日签到消费进度" /><p>当日消费满 {money(calendar.makeup_card_spend_required, calendar.coin_units_per_coin)} {coinUnit()}可获得补签卡，最多持有 {calendar.max_makeup_cards} 张。</p></Panel>
         {issue && <section role="alert" className="boss-checkin-issue"><div><CheckinAlert size={16} /><p>{issue}</p></div><Button variant="outline" disabled={busy || refreshing} onClick={() => void refreshStatus()}>{refreshing ? <CheckinLoader size={16} className="animate-spin" /> : <CheckinRefresh size={16} />}{refreshing ? "正在核对签到状态" : "刷新签到状态"}</Button></section>}
         {feedback && <div role="status" className="boss-checkin-feedback"><Check size={16} /><p>{feedback}</p></div>}
         <Panel className="boss-checkin-calendar"><div className="boss-checkin-calendar-heading"><h2>{calendar.year} 年 {calendar.month} 月</h2><span>标有「补签」的日期可点击</span></div><div className="boss-calendar">
           {["日", "一", "二", "三", "四", "五", "六"].map(day => <strong key={day}>{day}</strong>)}
           {Array.from({ length: blanks }, (_, index) => <span key={"blank-" + index} />)}
           {Array.from({ length: calendar.days_in_month }, (_, offset) => offset + 1).map(day => <button type="button" key={day} className={(checked.includes(day) ? "checked " : "") + (available.includes(day) ? "makeup " : "") + (calendar.today === day ? "today" : "")} disabled={locked || !available.includes(day)} aria-label={`${calendar.month} 月 ${day} 日，${checked.includes(day) ? "已签到" : available.includes(day) ? "可补签" : calendar.today === day ? "今天" : "不可补签"}`} onClick={() => openMakeup(day)}><span>{day}</span><small>{checked.includes(day) ? "已签" : available.includes(day) ? "补签" : calendar.today === day ? "今天" : ""}</small></button>)}
-        </div><Button disabled={locked || calendar.today_checked || !calendar.today_eligible} onClick={() => void submit()}>{busy ? <CheckinLoader size={16} className="animate-spin" /> : calendar.today_checked ? <Check size={16} /> : <CalendarCheck size={16} />}{busy ? "正在提交签到" : calendar.today_checked ? "今日已签到" : calendar.today_eligible ? "立即签到" : `再消费 ${money(Math.max(0, calendar.daily_spend_required - calendar.today_spend))} ${coinUnit()}可签到`}</Button></Panel>
-        <Panel className="boss-checkin-rewards"><div className="boss-checkin-rewards-heading"><h2>本月签到礼物</h2><span>按累计签到天数达成</span></div>{!rows(calendar.rewards).length ? <div className="boss-checkin-rewards-empty"><CheckinGift size={24} /><p>本期奖励待公布</p><small>签到记录会继续保留</small></div> : <div className="boss-checkin-reward-scroll" tabIndex={0} role="region" aria-label="本月签到礼物，可左右滑动">{rows(calendar.rewards).map(item => <article key={item.seq} className={calendar.checked_count >= item.seq ? "reached" : ""}><div><span>第 {item.seq} 天</span>{calendar.checked_count >= item.seq && <Check size={14} />}</div><h3>{item.name || "签到奖励"}</h3>{item.amount != null && <strong>{money(item.amount)}<small>{coinUnit()}</small></strong>}<p>{calendar.checked_count >= item.seq ? "已达成" : item.description || "按累计签到天数达成"}</p></article>)}</div>}</Panel>
+        </div><Button disabled={locked || calendar.today_checked || !calendar.today_eligible} onClick={() => void submit()}>{busy ? <CheckinLoader size={16} className="animate-spin" /> : calendar.today_checked ? <Check size={16} /> : <CalendarCheck size={16} />}{busy ? "正在提交签到" : calendar.today_checked ? "今日已签到" : calendar.today_eligible ? "立即签到" : spendHint}</Button></Panel>
+        <Panel className="boss-checkin-rewards"><div className="boss-checkin-rewards-heading"><h2>本月签到礼物</h2><span>按累计签到天数达成</span></div>{!rows(calendar.rewards).length ? <div className="boss-checkin-rewards-empty"><CheckinGift size={24} /><p>本期奖励待公布</p><small>签到记录会继续保留</small></div> : <div className="boss-checkin-reward-scroll" tabIndex={0} role="region" aria-label="本月签到礼物，可左右滑动">{rows(calendar.rewards).map(item => <article key={item.seq} className={calendar.checked_count >= item.seq ? "reached" : ""}><div><span>第 {item.seq} 天</span>{calendar.checked_count >= item.seq && <Check size={14} />}</div><h3>{item.name || "签到奖励"}</h3>{item.amount != null && <strong>{money(item.amount, calendar.coin_units_per_coin)}<small>{coinUnit()}</small></strong>}<p>{calendar.checked_count >= item.seq ? "已达成" : item.description || "按累计签到天数达成"}</p></article>)}</div>}</Panel>
         {calendar.full_attendance_reward && <section className="boss-checkin-full"><span><Trophy size={20} /></span><div><div><h2>{calendar.full_attendance_reward.name || "本月全勤奖励"}</h2><Badge variant="outline">{calendar.full_attendance ? "已获得" : "全勤奖励"}</Badge></div><p>{calendar.full_attendance_reward.description || "完成本月全部签到后，可获得全勤奖励。"}</p></div></section>}
         <Button asChild variant="ghost" className="boss-checkin-wallet"><Link to="/wallet"><Sparkles size={14} />签到奖励可在钱包流水中查看<ChevronRight size={14} /></Link></Button>
         <div className="boss-checkin-server-note"><CheckinLock size={16} /><p>签到与补签以服务器日历为准。结果未知时先刷新核对，不重复消耗补签卡。</p></div>
