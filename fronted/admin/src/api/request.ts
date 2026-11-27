@@ -70,6 +70,7 @@ export function reviewedFundRequest<T = any>(
 ) {
   const descriptor = reviewDescriptor(path)
   const walletId = recovery && Number(path.match(/^\/admin\/wallets\/(\d+)\/adjust\/$/)?.[1])
+  const depositProfileId = recovery && Number(path.match(/^\/admin\/escorts\/(\d+)\/deposit-refund\/$/)?.[1])
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
@@ -84,6 +85,11 @@ export function reviewedFundRequest<T = any>(
           payment.amount === payload.expected_amount && Number.isSafeInteger(payment.transaction_id) &&
           Number(payment.transaction_id) > 0
       }
+      if (depositProfileId) {
+        return !!receipt && receipt.profile_id === depositProfileId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+          receipt.refunded_amount === payload.amount && Number.isSafeInteger(receipt.refund_transaction_id) &&
+          Number(receipt.refund_transaction_id) > 0
+      }
       return !!receipt && !!walletId && receipt.id === walletId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
     },
@@ -92,9 +98,11 @@ export function reviewedFundRequest<T = any>(
   const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
   const reviewed = trackReview(path, descriptor, requestId, run,
     recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
-  if (path !== dispatchPath || !recovery || !requestId) return reviewed
+  if ((path !== dispatchPath && !depositProfileId) || !recovery || !requestId) return reviewed
   return reviewed.catch(error => {
-    if (isDispatchQuoteConflict(error)) clearReview(storeReviewKey(path), requestId)
+    const refused = path === dispatchPath ? isDispatchQuoteConflict(error) :
+      error instanceof ApiError && error.errorCode === "DEPOSIT_REFUND_REFUSED"
+    if (refused) clearReview(storeReviewKey(path), requestId)
     throw error
   })
 }

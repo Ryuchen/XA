@@ -107,3 +107,36 @@ test("staff checkout can refresh a refused quote and recover the original debit 
     globalThis.fetch = fetchBefore
   }
 })
+
+test("a pending one-hundredth deposit refund requires the matching original receipt", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 46 } })
+  const path = "/admin/escorts/82/deposit-refund/"
+  const original = { amount: 1, coin_units_per_coin: 100, reason: "全额退还",
+    client_request_id: "precise-deposit-refund" }
+  const receipt = { profile_id: 82, refunded_amount: 1, coin_units_per_coin: 100, refund_transaction_id: 941,
+    deposit_paid: 0 }
+  const seen: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      seen.push(JSON.parse(String(init?.body)))
+      if (seen.length === 1) throw new TypeError("连接中断")
+      const data = seen.length === 2 ? { ...receipt, coin_units_per_coin: 10 } : receipt
+      return new Response(JSON.stringify({ code: 409, errorCode: "FUND_ALREADY_PROCESSED", fundResult: { code: 0, data } }),
+        { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, original)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(seen, [original, original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})

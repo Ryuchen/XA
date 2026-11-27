@@ -1,4 +1,4 @@
-import { formatRmb, parseRmbFen } from "@xa/shared"
+import { COIN_UNIT, formatRmb, parseCoinAmount, parseRmbFen, type CoinUnitsPerCoin } from "@xa/shared"
 import { Link } from "react-router"
 import {
   Search,
@@ -60,6 +60,7 @@ import {
 import QualificationFilters from "@/components/QualificationFilters"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
+import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
 import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 
@@ -1242,12 +1243,13 @@ function EscortDetail({
                           disabled={
                             result.loading ||
                             !!result.error ||
-                            row.deposit_paid <= 0
+                            (!(row.has_paid_deposit ?? (row.deposit_paid > 0)) && !pendingDepositRefund(row.id))
                           }
                           onClick={() => onOperation("deposit-refund", row)}
                         >
                           <WalletCards size={16} />
-                          {row.deposit_paid > 0 ? "退还押金" : "暂无可退押金"}
+                          {pendingDepositRefund(row.id) ? "核对退押金" :
+                            (row.has_paid_deposit ?? (row.deposit_paid > 0)) ? "退还押金" : "暂无可退押金"}
                         </Button>
                       )}
                       {auth.hasPerm("escort:deposit_topup") && row.deposit_mode === "CASH" && (
@@ -1938,6 +1940,11 @@ function CashDepositTopup({ row, onClose, onSaved }: { row: Row; onClose: () => 
   </MutationDialog>
 }
 
+function pendingDepositRefund(profileId: number) {
+  const path = `/admin/escorts/${profileId}/deposit-refund/`
+  return pendingReviews().find(item => item.key === storeReviewKey(path))?.originalPayload
+}
+
 function EscortMutation({
   kind,
   row,
@@ -1953,13 +1960,21 @@ function EscortMutation({
     amount: "",
     reason: "",
     dispose_type: "REWARD",
+    refund_all: false,
   })
   const [confirmed, setConfirmed] = useState(false)
   const [intent] = useState(() => requestId(kind))
-  const eligibility = useLoad<{ can_refund: boolean; reasons: string[] } | null>(
+  const actionPath = `/admin/escorts/${row.id}/${kind}/`
+  const loadPendingRefund = () => kind === "deposit-refund" ? pendingDepositRefund(row.id) : undefined
+  const [pendingRefund, setPendingRefund] = useState(loadPendingRefund)
+  const eligibility = useLoad<{
+    can_refund: boolean; reasons: string[]; deposit_paid: number | null; coin_units_per_coin?: CoinUnitsPerCoin
+  } | null>(
     async () => kind === "deposit-refund" ? (await request({ url: `/escorts/${row.id}/deposit-refund/` })).data : null,
     [kind, row.id]
   )
+  const depositPaid = eligibility.data?.deposit_paid
+  const depositUnits = eligibility.data?.coin_units_per_coin ?? COIN_UNIT
   const title =
     kind === "verify"
       ? row.is_verified
@@ -1973,41 +1988,53 @@ function EscortMutation({
       title={title}
       description={`${row.display_name} · ${row.escort_no} · ${row.username}`}
       onClose={onClose}
+      submitText={pendingRefund ? "核对原退押金请求" : undefined}
       disabled={
-        kind !== "verify" && (!confirmed || !form.reason.trim() || !form.amount ||
+        !pendingRefund && kind !== "verify" && (!confirmed || !form.reason.trim() || (!form.amount && !form.refund_all) ||
           (kind === "deposit-refund" && (eligibility.loading || !!eligibility.error || !eligibility.data?.can_refund)))
       }
       onSubmit={async () => {
-        if (kind === "verify")
+        if (pendingRefund) {
+          try {
+            await reviewedFundRequest(actionPath, pendingRefund, "resume")
+          } finally {
+            setPendingRefund(loadPendingRefund())
+          }
+        } else if (kind === "verify")
           await request({
             url: `/escorts/${row.id}/verify/`,
             method: "POST",
             data: { is_verified: !row.is_verified },
           })
         else {
-          const amount = xaCoinToAmount(form.amount)
+          const amount = kind === "deposit-refund"
+            ? form.refund_all ? depositPaid : parseCoinAmount(String(form.amount), depositUnits)
+            : xaCoinToAmount(form.amount)
           if (
-            amount <= 0 ||
-            (kind === "deposit-refund" && amount > row.deposit_paid)
+            amount == null || amount <= 0 ||
+            (kind === "deposit-refund" && (depositPaid == null || amount > depositPaid))
           )
             throw new Error("请检查金额，退还不得超过已缴押金。")
-          await reviewedFundRequest<Row>(
-            `/admin/escorts/${row.id}/${kind}/`,
-            {
-              amount,
-              reason: form.reason.trim(),
-              client_request_id: intent,
-              ...(kind === "dispose"
-                ? { dispose_type: form.dispose_type }
-                : {}),
-            }
-          )
+          const precise = kind === "deposit-refund" && depositUnits !== COIN_UNIT
+          const payload = {
+            amount,
+            reason: form.reason.trim(),
+            client_request_id: intent,
+            ...(kind === "dispose" ? { dispose_type: form.dispose_type } : {}),
+            ...(precise ? {coin_units_per_coin: depositUnits} : {}),
+          }
+          try {
+            await reviewedFundRequest<Row>(actionPath, payload, precise ? "capture" : undefined)
+          } finally {
+            if (precise) setPendingRefund(loadPendingRefund())
+          }
         }
         toast.success("已完成处理")
         onSaved()
       }}
     >
-      {kind !== "verify" && (
+      {pendingRefund && <Feedback message="原退押金结果待核对，系统将用同一编号恢复原回执。" />}
+      {kind !== "verify" && !pendingRefund && (
         <>
           {kind === "deposit-refund" && <div className="space-y-2 rounded-md border p-3 text-sm">
             {eligibility.loading && <p>正在核对订单、售后和收益…</p>}
@@ -2033,20 +2060,29 @@ function EscortMutation({
               }
             />
           )}
-          <Field
+          {kind === "deposit-refund" && depositPaid != null && depositPaid > 0 && (
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={form.refund_all} onChange={event => {
+                setForm(old => ({ ...old, refund_all: event.target.checked }))
+                setConfirmed(false)
+              }} />
+              退还全部已缴押金
+            </label>
+          )}
+          {!form.refund_all && <Field
             field={{
               key: "escort-amount",
               label: coinText("金额（浪花）"),
               type: "number",
-              min: 0.1,
-              step: 0.1,
+              min: kind === "deposit-refund" ? 1 : 0.1,
+              step: kind === "deposit-refund" ? 1 : 0.1,
             }}
             value={form.amount}
             onChange={(value) => {
               setForm((old) => ({ ...old, amount: value }))
               setConfirmed(false)
             }}
-          />
+          />}
           <Field
             field={{
               key: "escort-reason",

@@ -1,4 +1,4 @@
-import { coinText, coinUnit, OtpSetupPanel } from "@xa/shared"
+import { coinText, coinUnit, OtpSetupPanel, type CoinUnitsPerCoin } from "@xa/shared"
 import {
   evaluationFocus,
   loadProviderEvaluations,
@@ -109,6 +109,7 @@ type Profile = {
   service_item_ids?: number[]
 }
 type Deposit = {
+  coin_units_per_coin?: CoinUnitsPerCoin
   deposit_mode?: string
   deposit_percent?: number
   hold_hours?: number
@@ -367,7 +368,7 @@ export function MinePage() {
                 <ChevronRight className="size-4" />
               </span>
               <span className="mt-4 block text-[32px] font-semibold">
-                {deposit ? money(deposit.balance) : "—"}
+                {deposit ? money(deposit.balance, deposit.coin_units_per_coin) : "—"}
                 <span className="ml-2 text-sm font-normal text-slate-300">
                   {coinUnit()}</span>
               </span>
@@ -385,16 +386,16 @@ export function MinePage() {
                   <div>
                     <p className="text-xs text-muted-foreground">目标</p>
                     <strong>
-                      {money(presentation.deposit!.required)} {coinText(" 浪花")}</strong>
+                      {money(presentation.deposit!.required, deposit.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground">已缴</p>
-                    <strong>{money(presentation.deposit!.paid)} {coinText(" 浪花")}</strong>
+                    <strong>{money(presentation.deposit!.paid, deposit.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                   </div>
                   <div>
                     <p className="text-xs text-muted-foreground">待缴</p>
                     <strong>
-                      {money(presentation.deposit!.remaining)} {coinText(" 浪花")}</strong>
+                      {money(presentation.deposit!.remaining, deposit.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -463,7 +464,7 @@ export function MinePage() {
                 icon={WalletCards}
                 label="我的钱包"
                 to="/wallet"
-                note={deposit ? `${money(deposit.balance)} ${coinUnit()}` : undefined}
+                note={deposit ? `${money(deposit.balance, deposit.coin_units_per_coin)} ${coinUnit()}` : undefined}
               />
               <MenuRow icon={Coins} label="我的积分与兑换" to="/points" />
               <MenuRow icon={TicketCheck} label="接单通行证" to="/pass" />
@@ -490,9 +491,9 @@ export function MinePage() {
         onClose={() => setDepositOpen(false)}
         onConfirm={() => void payDeposit()}
       >
-        <p>本次缴纳 {deposit && deposit.deposit_remaining > 0 && money(deposit.deposit_remaining) === "0"
+        <p>本次缴纳 {deposit && deposit.deposit_remaining > 0 && money(deposit.deposit_remaining, deposit.coin_units_per_coin) === "0"
           ? coinText("少于 1 浪花")
-          : `${money(deposit?.deposit_remaining ?? 0)} ${coinText("浪花")}`}</p>
+          : `${money(deposit?.deposit_remaining ?? 0, deposit?.coin_units_per_coin)} ${coinText("浪花")}`}</p>
         <Notice error>{issue}</Notice>
         {issue && (
           <Button
