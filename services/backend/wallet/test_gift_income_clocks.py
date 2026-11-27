@@ -1,8 +1,9 @@
+from contextlib import nullcontext
 from datetime import timedelta
 
-from django.test import override_settings
+from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
-from rest_framework.test import APIClient, APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
@@ -69,20 +70,10 @@ class GiftIncomeClocksTest(APITestCase):
         self.assertEqual({item['settlement_status'] for item in benefits}, {'FROZEN'})
         self.assertEqual({item['frozen_income'] for item in benefits}, {1600})
 
-    def test_precise_basket_keeps_principal_and_posts_one_gift_split(self):
-        from unittest.mock import patch
-
-        from django.db import connection
-        from django.db.models import QuerySet
-        from engagement.models import ConsumptionConfirmation, PointFundingLot, PointLedger
-        from site_messages.models import GiftReceiptNotice
+    def _precise_gift_wallets(self):
+        from engagement.models import PointFundingLot
         from wallet.models import Wallet, get_platform_wallet
 
-        mysql = connection.vendor == 'mysql'
-        lifecycle = override_settings(GIFT_RECEIPT_NOTICE_RECOVERY_ENABLED=mysql,
-                                      PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=mysql)
-        lifecycle.enable()
-        self.addCleanup(lifecycle.disable)
         shop = get_platform_wallet()
         Wallet.objects.filter(pk__in=(self.provider_wallet.pk, shop.pk)).update(coin_units_per_coin=100)
         Wallet.objects.filter(pk=self.boss_wallet.pk).update(coin_units_per_coin=100, balance=21401)
@@ -92,6 +83,23 @@ class GiftIncomeClocksTest(APITestCase):
             kind=PointFundingLot.Kind.PREPAID, remaining=2100)
         bonus = PointFundingLot.objects.create(account=self.accounts[0], source_key='precise-gift-bonus',
             kind=PointFundingLot.Kind.GIFT, remaining=400, coin_units_per_coin=100)
+        return shop, first, second, bonus
+
+    def test_precise_basket_keeps_principal_and_posts_one_gift_split(self):
+        from unittest.mock import patch
+
+        from django.db import connection
+        from django.db.models import QuerySet
+        from engagement.models import ConsumptionConfirmation, PointLedger
+        from site_messages.models import GiftReceiptNotice
+        from wallet.models import Wallet
+
+        mysql = connection.vendor == 'mysql'
+        lifecycle = override_settings(GIFT_RECEIPT_NOTICE_RECOVERY_ENABLED=mysql,
+                                      PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=mysql)
+        lifecycle.enable()
+        self.addCleanup(lifecycle.disable)
+        shop, first, second, bonus = self._precise_gift_wallets()
         self.gift.price = 10
         self.gift.save(update_fields=['price'])
         precise_gift = make_service(name='百分位赠礼', price=2007, commission_rate=7, service_category=self.gift.service_category)
@@ -169,9 +177,6 @@ class GiftIncomeClocksTest(APITestCase):
         receipt = self.clients[0].post('/api/orders/gifts/receipt/', {'path': '/orders/gifts/send/',
             'payload': receipt_payload, 'client_request_id': payload['client_request_id']}, format='json')
         self.assertEqual(receipt.data['data']['fundResult']['data'], result)
-        from orders.refunds import RefundError, build_refund_plan
-        with self.assertRaisesMessage(RefundError, '百分位礼物须按原付款和冻结收益核对退款'):
-            build_refund_plan(order)
         self.assertEqual(order.transactions.count(), 4)
         if mysql:
             self.assertEqual(_release_due_income(), 0)
@@ -180,6 +185,108 @@ class GiftIncomeClocksTest(APITestCase):
         self.assertEqual(release_due_income(now=order.completed_at + timedelta(hours=73)), 0)
         self.provider_wallet.refresh_from_db()
         self.assertEqual((self.provider_wallet.balance, self.provider_wallet.frozen_amount), (18666, 0))
+
+    def test_precise_gift_full_refund_reverses_frozen_split_and_original_principal(self):
+        from console.gift_roi import costs as gift_costs
+        from console.payroll_calculation import raw_to_fen
+        from console.roi_period import period_revenue
+        from django.db import connection
+        from engagement.models import ConsumptionConfirmation, PointLedger
+        from site_messages.models import OrderRefundNotice
+        from wallet.models import Wallet
+
+        mysql = connection.vendor == 'mysql'
+        lifecycle_enabled = mysql and not connection.in_atomic_block
+        lifecycle = override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=lifecycle_enabled,
+                                      ORDER_REFUND_NOTICE_RECOVERY_ENABLED=lifecycle_enabled)
+        lifecycle.enable()
+        self.addCleanup(lifecycle.disable)
+        shop, first, second, bonus = self._precise_gift_wallets()
+        original_deposit = Transaction.objects.create(wallet=shop, tx_type='DEPOSIT_INCOME', amount=100,
+                                                      balance_before=0, balance_after=100)
+        Wallet.objects.filter(pk=shop.pk).update(balance=1000)
+        self.gift.price, self.gift.commission_rate = 2007, 7
+        self.gift.save(update_fields=['price', 'commission_rate'])
+        send = self.clients[0].post('/api/orders/gifts/send/', {
+            'gift_service_id': self.gift.pk, 'quantity': 1, 'provider_id': self.accounts[1].pk,
+            'client_request_id': 'precise-gift-refund-order', 'expected_amount': 20070, 'coin_units_per_coin': 100,
+        }, format='json')
+        self.assertEqual(send.data['code'], 0, send.data)
+        order = Order.objects.get(pk=send.data['data']['id'])
+        path = f'/api/admin/orders/{order.pk}/'
+        Wallet.objects.filter(pk=shop.pk).update(balance=1404)
+        insufficient = self.clients[2].get(path + 'refund-preview/').data['data']
+        self.assertFalse(insufficient['eligible'])
+        self.assertEqual(insufficient['shortfalls'][0]['shortfall'], 1000)
+        Wallet.objects.filter(pk=shop.pk).update(balance=2404)
+        preview = self.clients[2].get(path + 'refund-preview/')
+        self.assertEqual(preview.data['code'], 0, preview.data)
+        plan = preview.data['data']
+        self.assertTrue(plan['eligible'])
+        self.assertEqual((plan['refund_amount'], plan['coin_units_per_coin']), (20070, 100))
+        request = {'refund_amount': plan['refund_amount'], 'plan_token': plan['plan_token'],
+                   'client_request_id': 'precise-gift-refund', 'reason': '隔离赠礼全退核对'}
+        refund_path = path + 'refund/'
+        if lifecycle_enabled:
+            ticket = self.clients[0].post(f'/api/orders/orders/{order.pk}/aftersale/',
+                {'reason': '隔离赠礼售后', 'client_request_id': 'precise-gift-refund-case'}, format='json')
+            self.assertEqual(ticket.data['code'], 0, ticket.data)
+            refund_path = f"/api/admin/aftersales/{ticket.data['data']['id']}/refund/"
+            request['resolution'] = request.pop('reason')
+        wrong = self.clients[2].post(refund_path, {**request, 'plan_token': 'wrong'}, format='json')
+        self.assertEqual(wrong.data.get('errorCode'), 'REFUND_PLAN_CHANGED', wrong.data)
+        self.assertFalse(order.refund_records.exists())
+        callbacks = nullcontext() if lifecycle_enabled else self.captureOnCommitCallbacks(execute=True)
+        with callbacks:
+            refunded = self.clients[2].post(refund_path, request, format='json')
+        self.assertEqual(refunded.data['code'], 0, refunded.data)
+        order.refresh_from_db()
+        refund = order.refund_records.get()
+        self.assertEqual((order.payment_status, refund.amount, refund.recovered_amount), ('REFUNDED', 2007, 2007))
+        self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin), (20070, 100))
+        self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount', 'reversal_transaction__coin_units_per_coin'),
+                              [('HOLD', 18666, 100), ('INCOME', -18666, 100), ('COMMISSION', -1404, 100)])
+        for wallet in (self.boss_wallet, self.provider_wallet, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((self.boss_wallet.balance, self.provider_wallet.balance, self.provider_wallet.frozen_amount, shop.balance),
+                         (21401, 0, 0, 1000))
+        for lot in (first, second, bonus):
+            lot.refresh_from_db()
+        self.assertEqual((first.remaining, second.remaining, bonus.remaining), (1, 21000, 400))
+        self.assertEqual(ConsumptionConfirmation.objects.get(order=order).refunded_amount, 2007)
+        self.assertEqual(PointLedger.objects.get(order=order, kind='REFUND').amount, -2007)
+        paid_at = order.transactions.get(tx_type='GIFT', reversal_of__isnull=True, amount__lt=0).created_at
+        refunded_at = refund.customer_transaction.created_at
+        end = refunded_at + timedelta(seconds=1)
+        revenue = period_revenue(paid_at, end)
+        self.assertEqual((revenue['paid_units'], revenue['refunded_units'], revenue['net_units']), (2007, 2007, 0))
+        first_period = gift_costs(order.pk, paid_at, refunded_at)
+        refund_period = gift_costs(order.pk, refunded_at, end)
+        self.assertEqual((first_period['provider'], refund_period['provider']), (18666, -18666))
+        self.assertEqual([raw_to_fen(period['provider'], period['coin_units_per_coin'])
+                          for period in (first_period, refund_period)], [1866, -1866])
+        benefit = self.clients[1].get('/api/wallet/provider-benefits/').data['data']['gift_records'][0]
+        self.assertEqual((benefit['settlement_status'], benefit['received_income'], benefit['frozen_income']), ('REFUNDED', 0, 0))
+        self.assertEqual(self.clients[2].post(refund_path, request, format='json').data['code'], 0)
+        changed = self.clients[2].post(refund_path, {**request, 'refund_amount': 100}, format='json')
+        self.assertEqual(changed.data['errorCode'], 'REFUND_REQUEST_CONFLICT')
+        self.assertEqual(order.refund_records.count(), 1)
+        if lifecycle_enabled:
+            self.assertCountEqual(OrderRefundNotice.objects.filter(refund=refund, message__isnull=False)
+                                  .values_list('account_id', flat=True), [self.accounts[0].pk, self.accounts[1].pk])
+        if mysql:
+            self.assertEqual(_release_due_income(), 0)
+        else:
+            self.assertEqual(release_due_income(now=order.completed_at + timedelta(hours=73)), 0)
+        Transaction.objects.filter(pk=original_deposit.pk).update(tx_type='EARNINGS_RELEASE', order=order)
+        orphan_release = self.clients[2].post(refund_path, request, format='json')
+        self.assertEqual(orphan_release.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
+        Transaction.objects.filter(pk=original_deposit.pk).update(tx_type='DEPOSIT_INCOME', order=None)
+        recovery = refund.recovery_lines.get(source='INCOME')
+        Transaction.objects.filter(pk=recovery.reversal_transaction_id).update(coin_units_per_coin=10)
+        replayed = self.clients[2].post(refund_path, request, format='json')
+        self.assertEqual(replayed.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
+        self.assertEqual(order.refund_records.count(), 1)
 
     def test_open_aftersale_blocks_release_even_after_both_clocks_then_resolution_unblocks(self):
         self.configure(1,2)
@@ -261,3 +368,13 @@ class GiftIncomeClocksTest(APITestCase):
         self.assertEqual(release_due_income(now=future, limit=1), 1)
         self.assertIsNone(IncomeHold.objects.get(income_transaction__order=first).released_at)
         self.assertIsNotNone(IncomeHold.objects.get(income_transaction__order=second).released_at)
+
+
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, LOGIN_OTP_REQUIRED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
+class PreciseGiftRefundLifecycleTest(APITransactionTestCase):
+    setUp = GiftIncomeClocksTest.setUp
+    _precise_gift_wallets = GiftIncomeClocksTest._precise_gift_wallets
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_full_refund_uses_real_lifecycle_lock_and_notices(self):
+        GiftIncomeClocksTest.test_precise_gift_full_refund_reverses_frozen_split_and_original_principal(self)

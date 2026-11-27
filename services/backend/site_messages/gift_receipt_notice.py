@@ -25,7 +25,7 @@ def record(order, payment, income, *, preview):
 def deliver(intent_id):
     from club_accounts.models import ClubAccount, LegacyAccountMap
     from orders.models import Order
-    from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_posting
+    from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_history, precise_gift_posting
     from wallet.models import Transaction
     from wallet.money import LEGACY_COIN_UNITS
     from .models import GiftReceiptNotice, Message
@@ -63,7 +63,11 @@ def deliver(intent_id):
                 proof = bool(exact and exact.payment.pk == intent.payment_id and exact.income.pk == intent.income_id
                     and order.provider_account_id == intent.account_id and order.provider_id == intent.legacy_user_id
                     and order.gift_provider_business_cycle == cycle)
-            if not proof:
+            if (order and order.payment_status == 'REFUNDED' and gift_wallet_units(order) != LEGACY_COIN_UNITS
+                    and (refunded := precise_gift_history(order)) and refunded.payment.pk == intent.payment_id
+                    and refunded.income.pk == intent.income_id):
+                intent.status, intent.note = 'SKIPPED', '原礼物已全额退款'
+            elif not proof:
                 intent.status, intent.note = 'REVIEW', '赠礼付款或收益来源待核对'
             elif not (mapping and account and account.account_type == 'PROVIDER'
                       and account.license_membership_active and account.business_cycle == cycle):

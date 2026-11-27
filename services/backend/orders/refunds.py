@@ -98,6 +98,21 @@ def request_fingerprint(amount,reason,allocation=None):
     intent = [amount,reason] if allocation is None else [amount,reason,allocation]
     return hashlib.sha256(json.dumps(intent,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
+def refund_amount_in_order_units(order, amount, request_id):
+    from .gift_wallet_evidence import gift_uses_precise_wallet
+    if not order.is_gift_snapshot or not gift_uses_precise_wallet(order):
+        return amount
+    from .precise_gift_refunds import original_order_amount
+    if not request_id:
+        raise RefundError('百分位礼物退款须提供操作凭证', code='REFUND_INVALID_REQUEST')
+    try:
+        return original_order_amount(order, amount)
+    except RefundError as exc:
+        if order.refund_records.filter(client_request_id=request_id).exists():
+            raise RefundError('同一操作凭证不能用于不同退款意图', code='REFUND_REQUEST_CONFLICT') from exc
+        raise
+
+
 def replay_refund(order,request_id,amount,reason,allocation=None):
     if not request_id:
         return None
@@ -122,6 +137,10 @@ def replay_refund(order,request_id,amount,reason,allocation=None):
                 or posting.balance_after != posting.balance_before + posting.amount
                 or posting.reversal_of_id or posting.reversals.exists()):
             raise RefundError('原退款回执与钱包流水不一致，请先核对', code='REFUND_RECEIPT_REVIEW')
+        if order.is_gift_snapshot and marker == COIN_HUNDREDTHS:
+            from .precise_gift_refunds import posted_gift_refund
+            if posted_gift_refund(order, existing) is None:
+                raise RefundError('原礼物退款冲正流水待核对', code='REFUND_RECEIPT_REVIEW')
     return existing
 
 def is_partially_settled_transfer(order):
@@ -205,6 +224,14 @@ def reject_additional_negotiation_refund(order):
 def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=None,negotiated=None,
                       funded_recovery=None):
     """GET stays read-only; confirmation recalculates with ordered locks."""
+    from .gift_wallet_evidence import gift_uses_precise_wallet
+    if order.is_gift_snapshot and gift_uses_precise_wallet(order):
+        if negotiated is not None or funded_recovery is not None:
+            raise RefundError('百分位礼物须在原礼物退款入口核对', code='REFUND_LEDGER_INCOMPLETE')
+        if lock and not transaction.get_connection().in_atomic_block:
+            raise RuntimeError('退款追缴必须处于订单加锁事务')
+        from .precise_gift_refunds import build_plan
+        return build_plan(order, refund_amount, lock=lock, draft_refund_id=exclude_refund_id)
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):
         raise RefundError('积分订单退款处理尚未开放，请联系客服核对', code='POINTS_REFUND_UNAVAILABLE')
@@ -458,7 +485,10 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
 def recover_settlement(order,refund,*,plan_token,operator,operator_account,negotiated=None,funded_recovery=None):
     if not authorized_refund(operator_account):
         raise RefundError('仅有退款权限的后台账号可追回已结算资金')
-    preview,state = build_refund_plan(order,refund_amount=refund.amount,lock=True,exclude_refund_id=refund.pk,
+    from .gift_wallet_evidence import gift_uses_precise_wallet
+    native_gift = order.is_gift_snapshot and gift_uses_precise_wallet(order)
+    requested = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if native_gift else refund.amount
+    preview,state = build_refund_plan(order,refund_amount=requested,lock=True,exclude_refund_id=refund.pk,
                                       negotiated=negotiated,funded_recovery=funded_recovery)
     if preview['shortfalls']:
         raise RefundError('追回余额不足，本次退款未执行',code='REFUND_RECOVERY_INSUFFICIENT',data={'shortfalls':preview['shortfalls'],'preview':preview})
@@ -466,7 +496,8 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         token = signing.loads(plan_token or '',salt=PLAN_SALT,max_age=600)
     except signing.BadSignature:
         token = None
-    if token != {'order_id':order.pk,'refund_amount':refund.amount,'fingerprint':state['fingerprint']}:
+    signed = state.get('signed', {'order_id':order.pk,'refund_amount':refund.amount,'fingerprint':state['fingerprint']})
+    if token != signed or (native_gift and not preview['eligible']):
         raise RefundError('退款试算已变化或过期，请重新试算确认',code='REFUND_PLAN_CHANGED',data={'preview':preview})
     from wallet.refund_deposit import enabled as deficit_enabled, protection_enabled as deficit_protected
     if (deficit_protected() and state['deposit_pairs'] and (not deficit_enabled()
@@ -485,6 +516,7 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
             raise RefundError('追回余额不足，本次退款未执行',code='REFUND_RECOVERY_INSUFFICIENT')
         wallet.save(update_fields=['balance','frozen_amount'])
         row = Transaction.objects.create(wallet=wallet,order=order,tx_type=original.tx_type,amount=amount,
+            coin_units_per_coin=wallet.coin_units_per_coin,
             deposit_pair=deposit_pair,
             deposit_owner_id=original.deposit_owner_id if source == 'DEPOSIT' else None,
             deposit_business_cycle=original.deposit_business_cycle if source == 'DEPOSIT' else None,
@@ -527,7 +559,8 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         funding.save(update_fields=['refund'])
         from users.receipt_usage_sources import verify_allocations_locked
         verify_allocations_locked(funding.receipt_id)
-    refund.recovered_amount = preview['recovery_total']
+    refund.recovered_amount = convert_coin_units(preview['recovery_total'],
+        preview.get('coin_units_per_coin', LEGACY_COIN_UNITS), LEGACY_COIN_UNITS)
     return list(state['wallets'].values())
 
 def schedule_refund_notices(order, amount, *, partial):
@@ -627,6 +660,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     order = Order.objects.select_for_update().get(pk=order_id)
     if not authorized_refund(operator_account):
         raise RefundError('仅有退款权限的后台账号可操作退款')
+    refund_amount = refund_amount_in_order_units(order, refund_amount, client_request_id)
     from .models import OrderPlatformSubsidy
     zero_subsidy = bool(order.amount == 0 and OrderPlatformSubsidy.objects.filter(order=order).exists())
     if zero_subsidy and (refund_amount is None or type(refund_amount) is int and refund_amount == 0
@@ -889,7 +923,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             item.update(recovered_amount=row.recovered_amount,benefit_effects=row.benefit_effects,
                 negotiated_allocation=row.negotiated_allocation,
                 recovery_lines=[{'original_transaction_id':r.original_transaction_id,'reversal_transaction_id':r.reversal_transaction_id,
-                'wallet_id':r.wallet_id,'account_id':owner_account_id(r.wallet),'tx_type':r.reversal_transaction.tx_type,'amount':r.amount,'source':r.source} for r in lines])
+                'wallet_id':r.wallet_id,'account_id':owner_account_id(r.wallet),'tx_type':r.reversal_transaction.tx_type,'amount':r.amount,
+                'coin_units_per_coin':r.reversal_transaction.coin_units_per_coin,'source':r.source} for r in lines])
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'allocation_id': funding.pk,
                 'receipt_id': funding.receipt_id} if funding else None)
@@ -944,4 +979,13 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             data['income_breakdown_unavailable'] = True
         data['remaining_frozen_amount'] = evidence['frozen'] if evidence is not None else sum(r.amount-r.recovered_amount for r in IncomeHold.objects.filter(
             wallet_id__in=owned,income_transaction__order=order,released_at__isnull=True,cancelled_at__isnull=True))
+        if order.is_gift_snapshot:
+            from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
+            if gift_uses_precise_wallet(order):
+                data['income_coin_units_per_coin'] = COIN_HUNDREDTHS
+                if not precise_gift_history(order):
+                    for key in ('recovered_amount', 'net_income', 'referral_recovered_amount',
+                                'referral_net_income', 'remaining_frozen_amount'):
+                        data[key] = None
+                    data['income_breakdown_unavailable'] = True
     return data

@@ -1707,7 +1707,7 @@ class RefundRecoveryLine(models.Model):
     reversal_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='refund_reversal')
     wallet = models.ForeignKey('wallet.Wallet', on_delete=models.PROTECT)
     source = models.CharField(max_length=24)
-    amount = models.IntegerField()
+    amount = models.BigIntegerField()
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['refund','original_transaction'],name='unique_refund_original_transaction')]

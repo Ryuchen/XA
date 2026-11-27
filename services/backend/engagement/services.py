@@ -261,9 +261,11 @@ def _decrease_funding_lot(lot, amount, *, units=None):
     lot.save(update_fields=fields)
 
 
-def _restore_legacy_funding_lot(lot, amount, gift_amount=0):
+def _restore_legacy_funding_lot(lot, amount, gift_amount=0, *, units=None):
     """Restore known gift; unknown historical source is treated as principal."""
     fields = ['remaining']
+    if units is not None:
+        fields.extend(funding_lot_in_units(lot, units))
     if gift_amount:
         if lot.gift_remaining is None or gift_amount > amount:
             raise ValidationError('历史退款资金来源不一致，请先核对')
@@ -475,7 +477,12 @@ def release_order_allocations(order,*,refund=None):
         rows = list(order.point_allocations.select_for_update().order_by('lot_id'))
         if not rows:
             return
-        targets = proportional_targets({row.pk:row.amount for row in rows},refunded_amount(order))
+        source_units = LEGACY_COIN_UNITS
+        if order.is_gift_snapshot:
+            from orders.gift_wallet_evidence import gift_wallet_units
+            source_units = gift_wallet_units(order)
+        cumulative = convert_coin_units(refunded_amount(order), LEGACY_COIN_UNITS, source_units)
+        targets = proportional_targets({row.pk:row.amount for row in rows}, cumulative)
         for allocation in rows:
             delta = targets[allocation.pk]-allocation.refunded_amount
             if delta:
@@ -483,7 +490,8 @@ def release_order_allocations(order,*,refund=None):
                 gift = allocation.source_gift_amount
                 prior_gift = max(0, allocation.refunded_amount - (allocation.amount - gift)) if gift is not None else 0
                 target_gift = max(0, targets[allocation.pk] - (allocation.amount - gift)) if gift is not None else 0
-                _restore_legacy_funding_lot(lot, delta, target_gift - prior_gift)
+                _restore_legacy_funding_lot(lot, delta, target_gift - prior_gift,
+                                            units=source_units if source_units != LEGACY_COIN_UNITS else None)
                 allocation.refunded_amount = targets[allocation.pk]
                 allocation.released = allocation.refunded_amount == allocation.amount
                 allocation.save(update_fields=['refunded_amount','released'])

@@ -85,9 +85,9 @@ def _verify_award_sources(order):
         sources = list(OrderFundingAllocation.objects.select_for_update().filter(order=order).select_related('lot'))
         validate_order_funding_sources(order, sources)
     elif order.is_gift_snapshot:
-        from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_posting
+        from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_history
         source_units = gift_wallet_units(order)
-        if source_units != LEGACY_COIN_UNITS and precise_gift_posting(order) is None:
+        if source_units != LEGACY_COIN_UNITS and precise_gift_history(order) is None:
             raise ValidationError('礼物原付款和分账流水待核对')
         sources = list(order.point_allocations.select_for_update().select_related('lot'))
         if any(row.lot.account_id != order.customer_account_id or row.lot.kind not in ('PREPAID', 'RECHARGE')

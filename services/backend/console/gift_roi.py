@@ -3,6 +3,20 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS
+
+
+def _precise_costs(order, start, end):
+    from orders.gift_wallet_evidence import precise_gift_history
+    proof = precise_gift_history(order)
+    if not proof:
+        return None
+    provider_cost = proof.income.amount if start <= proof.payment.created_at < end else 0
+    if order.payment_status == order.PaymentStatus.REFUNDED:
+        refund = order.refund_records.select_related('customer_transaction').get()
+        if start <= refund.customer_transaction.created_at < end:
+            provider_cost -= proof.income.amount
+    return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
 
 
 def costs(order_id, start, end):
@@ -23,6 +37,9 @@ def costs(order_id, start, end):
                     or OrderPointsRedemption.objects.filter(order=order).exists() or order.addon_intents.exists()):
                 return None
             lock_order_money()
+            from orders.gift_wallet_evidence import gift_uses_precise_wallet
+            if gift_uses_precise_wallet(order):
+                return _precise_costs(order, start, end)
             prelock(order)
             originals = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True)
                              .select_related('wallet', 'wallet__user'))

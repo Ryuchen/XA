@@ -1336,7 +1336,12 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if amount <= 0 and not zero_payment:
         raise RefundError('订单已无可退余款',code='REFUND_INVALID_AMOUNT')
     settled = posted_settlement(order)
-    reject_precise_settlement_refund(order)
+    from .gift_wallet_evidence import gift_uses_precise_wallet
+    native_gift = order.is_gift_snapshot and gift_uses_precise_wallet(order)
+    if not native_gift:
+        reject_precise_settlement_refund(order)
+    elif not settled or prior or amount != order.amount or negotiated is not None or not client_request_id:
+        raise RefundError('当前百分位礼物仅支持凭原操作号办理首笔全额退款', code='REFUND_INVALID_AMOUNT')
     if zero_payment and settled:
         raise SettlementError('已结算的零支付订单请联系客服核对')
     full = prior+amount == order.amount
@@ -1347,7 +1352,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if settled and not (allow_settled_recovery and authorized_refund(operator_account)):
         raise SettlementError('已结算订单仅可由有退款权限的后台核算追回')
     from engagement.confirmation import refund_within_aftersale_window
-    if not refund_within_aftersale_window(order):
+    if not native_gift and not refund_within_aftersale_window(order):
         raise SettlementError('售后期限已结束或截止时间无法核实，不能新建退款')
     if not settled and order.consumption_confirmed_at:
         raise SettlementError('订单已确认实销但结算记录不完整，请核对后处理')
@@ -1362,9 +1367,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     customer_wallet = get_wallet(user_id=order.customer_id,account_id=order.customer_account_id,for_update=True) if amount else None
     from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
     units = customer_wallet.coin_units_per_coin if customer_wallet else LEGACY_COIN_UNITS
-    if units != LEGACY_COIN_UNITS and (settled or order.is_gift_snapshot or order.funding_terms is not None):
+    if not native_gift and units != LEGACY_COIN_UNITS and (settled or order.is_gift_snapshot or order.funding_terms is not None):
         raise SettlementError('该退款方式的钱包记账单位待核对')
-    if units != LEGACY_COIN_UNITS:
+    if units != LEGACY_COIN_UNITS and not native_gift:
         from rest_framework.exceptions import ValidationError
         from engagement.default_funding_refunds import verify_default_principal_posting
         try:

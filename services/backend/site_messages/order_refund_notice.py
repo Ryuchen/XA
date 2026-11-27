@@ -3,6 +3,7 @@ from django.conf import settings
 from django.db.models import F
 from django.utils import timezone
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS
 
 
 def enabled():
@@ -10,13 +11,24 @@ def enabled():
             and getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False))
 
 
+def _precise_gift_wallet_transaction(order, refund):
+    from orders.precise_gift_refunds import posted_gift_refund
+    return refund.customer_transaction_id if posted_gift_refund(order, refund) else None
+
+
+def _is_precise_gift(order, refund):
+    return bool(order and refund and order.is_gift_snapshot and isinstance(refund.benefit_effects, dict)
+                and refund.benefit_effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
+
+
 def prepare(order, refund, amount):
     from wallet.models import Transaction
     if not refund or refund.order_id != order.pk or refund.amount != amount or amount <= 0:
         # Never fabricate a refund or disturb the existing business outcome.
         return None
-    # The ordinary refund row lacks a direct wallet-transaction FK. Only bind
-    # the result when one refund and one credit with this amount are provable.
+    if _is_precise_gift(order, refund):
+        return refund, amount, _precise_gift_wallet_transaction(order, refund)
+    # Historical refund rows may lack a direct credit reference.
     wallet_tx = None
     if order.refund_records.filter(amount=amount).count() == 1:
         matches = list(Transaction.objects.filter(order=order, wallet__account_id=order.customer_account_id,
@@ -69,6 +81,10 @@ def deliver(intent_id):
                 wallet__account_id=order.customer_account_id, amount=intent.amount, tx_type='REFUND',
                 status='SUCCESS', reversal_of__isnull=True, reversals__isnull=True,
                 balance_after=F('balance_before') + F('amount')).exists())
+        if _is_precise_gift(order, refund):
+            wallet_tx = _precise_gift_wallet_transaction(order, refund)
+            wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
+                            and wallet_tx == intent.wallet_transaction_id)
         owner_valid = (intent.legacy_user_id is None or LegacyAccountMap.objects.filter(
             account_id=intent.account_id, legacy_user_id=intent.legacy_user_id).exists())
         valid = bool(wallet_valid and owner_valid and account and account.account_type in ('BOSS', 'PROVIDER')

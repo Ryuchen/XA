@@ -5,6 +5,7 @@ from django.db.models import F, Q
 
 from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 
 def points_refund_event_time(proof):
@@ -32,6 +33,12 @@ def gift_refund_event_time(refund):
     if not refund.amount:
         return refund.created_at
     tx = refund.customer_transaction
+    from orders.gift_wallet_evidence import gift_uses_precise_wallet
+    if refund.order.is_gift_snapshot and gift_uses_precise_wallet(refund.order):
+        from orders.precise_gift_refunds import posted_gift_refund
+        if posted_gift_refund(refund.order, refund) is None:
+            raise ValueError('礼物退款钱包入账凭证待核对')
+        return tx.created_at
     if (not tx or tx.order_id != refund.order_id or tx.wallet.account_id != refund.order.customer_account_id
             or tx.wallet.user_id != refund.order.customer_id or tx.tx_type != 'REFUND'
             or tx.status != 'SUCCESS' or tx.amount != refund.amount or tx.reversal_of_id or tx.reversals.exists()
@@ -108,7 +115,7 @@ def period_revenue(start, end):
     """
     payment_kind = Q(tx_type='PAY', order__is_gift_snapshot=False) | Q(tx_type='GIFT', order__is_gift_snapshot=True)
     payments = list(Transaction.objects.filter(payment_kind, order__isnull=False, order__direct_payment__isnull=True,
-        status='SUCCESS', amount__lt=0, created_at__gte=start, created_at__lt=end)
+        status='SUCCESS', reversal_of__isnull=True, amount__lt=0, created_at__gte=start, created_at__lt=end)
         .select_related('order', 'wallet'))
     from .payroll_refund_performance import refund_event_queryset
     refunds = list(refund_event_queryset(OrderRefund.objects.filter(order__direct_payment__isnull=True))
@@ -131,7 +138,8 @@ def period_revenue(start, end):
            | {row.order_id for row in addon_refunds} | {row.order_id for row in addon_refund_receipts}
            | {row.refund.order_id for row in points_refunds})
     original = defaultdict(list)
-    for row in Transaction.objects.filter(payment_kind, order_id__in=ids, status='SUCCESS', amount__lt=0).select_related('order', 'wallet'):
+    for row in Transaction.objects.filter(payment_kind, order_id__in=ids, status='SUCCESS',
+                                          reversal_of__isnull=True, amount__lt=0).select_related('order', 'wallet'):
         original[row.order_id].append(row)
     expected, expected_period = defaultdict(Counter), defaultdict(Counter)
     for row in refund_event_queryset(OrderRefund.objects.filter(order_id__in=ids, amount__gt=0)).filter(payroll_refund_time__lt=end):
@@ -139,15 +147,20 @@ def period_revenue(start, end):
         if row.payroll_refund_time >= start:
             expected_period[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
     actual, actual_period = defaultdict(Counter), defaultdict(Counter)
+    invalid = set()
     for row in Transaction.objects.filter(order_id__in=ids, tx_type='REFUND', status='SUCCESS', amount__gt=0,
                                           created_at__lt=end).select_related('wallet', 'order'):
         if (row.wallet.account_id == row.order.customer_account_id and row.wallet.user_id == row.order.customer_id
                 and not row.reversal_of_id
                 and row.balance_after == row.balance_before + row.amount and not row.reversals.exists()):
-            actual[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
+            try:
+                amount = convert_coin_units(row.amount, row.coin_units_per_coin, LEGACY_COIN_UNITS)
+            except ValueError:
+                invalid.add(row.order_id)
+                continue
+            actual[row.order_id][(amount, row.operator_id, row.operator_account_id)] += 1
             if row.created_at >= start:
-                actual_period[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
-    invalid = set()
+                actual_period[row.order_id][(amount, row.operator_id, row.operator_account_id)] += 1
     orders = Order.objects.filter(pk__in=ids).in_bulk()
     for order_id in ids:
         rows = original[order_id]
@@ -156,12 +169,17 @@ def period_revenue(start, end):
         if rows and not payment_invalid:
             tx = rows[0]
             payment_invalid = (tx.wallet.account_id != order.customer_account_id
-                or tx.wallet.user_id != order.customer_id or tx.amount != -order.amount
+                or tx.wallet.user_id != order.customer_id
+                or tx.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
                 or tx.balance_after != tx.balance_before + tx.amount
                 or tx.reversal_of_id or tx.reversals.exists())
         if (payment_invalid or expected[order_id] != actual[order_id]
                 or expected_period[order_id] != actual_period[order_id]):
             invalid.add(order_id)
+        elif order.is_gift_snapshot:
+            from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
+            if gift_uses_precise_wallet(order) and precise_gift_history(order) is None:
+                invalid.add(order_id)
     # A refund period may not include the original add-on payment. Verify
     # that original receipt as well before recognizing its refund as revenue.
     related_addons = {row.pk: row for row in addons}
@@ -196,7 +214,7 @@ def period_revenue(start, end):
                     or ledger.event_key != f'order:{order.pk}:points-return:{row.refund_id}'
                     or ledger.amount != row.points_hundredths or ledger.operator_id != row.refund.operator_account_id))):
             invalid_points.add(order.pk)
-    paid = sum(-row.amount for row in payments) + sum(row.intent.amount for row in addons)
+    paid = sum(row.order.amount for row in payments) + sum(row.intent.amount for row in addons)
     refunded = sum(row.amount for row in refunds) + sum(row.amount for row in addon_refunds)
     return {'paid_units': None if invalid else paid, 'refunded_units': None if invalid else refunded,
             'net_units': None if invalid else paid - refunded, 'order_ids': ids,

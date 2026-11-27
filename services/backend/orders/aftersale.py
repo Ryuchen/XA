@@ -1656,10 +1656,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         row = AfterSale.objects.select_for_update().get(pk=initial.pk)
         if row.addon_payment_id is not None:
             raise serializers.ValidationError('该售后仅适用于指定加购，不能退款主单')
-        from .refunds import replay_refund,apply_admin_refund
+        from .refunds import apply_admin_refund, refund_amount_in_order_units, replay_refund
         resolution = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
         try:
-            existing = replay_refund(order,request.data.get('client_request_id'),request.data.get('refund_amount'),resolution)
+            request_id = request.data.get('client_request_id')
+            original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id)
+            existing = replay_refund(order, request_id, original_amount, resolution)
         except RefundError as exc:
             return Response({'code':409,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
         if existing:

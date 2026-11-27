@@ -76,10 +76,11 @@ def round_ratio(amount, numerator, denominator):
     return (int(amount) * int(numerator) + int(denominator) // 2) // int(denominator)
 
 
-def raw_to_fen(amount):
-    # Business currency: 10 raw units / wave, 10 waves / CNY. Keep this named
-    # conversion separate from RMB payroll inputs even though the ratio is 1.
-    return int(amount) * 100 // (10 * 10)
+def raw_to_fen(amount, units=LEGACY_COIN_UNITS):
+    """Fold the signed period total into fen so inverse entries offset."""
+    hundredths = convert_coin_units(int(amount), units, COIN_HUNDREDTHS)
+    fen = abs(hundredths) // COIN_HUNDREDTHS_PER_FEN
+    return -fen if hundredths < 0 else fen
 
 
 def recharge_snapshot_matches(activity):
@@ -741,7 +742,8 @@ def operating_roi(first, last):
     for order in rows:
         if order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED'):
             partial[order.pk] = partial_share_rows(Order.objects.filter(pk=order.pk), include_refunded=True)
-    provider_cost = sum(row['provider'] for row in event_costs.values())
+    provider_cost = sum(convert_coin_units(row['provider'], row.get('coin_units_per_coin', LEGACY_COIN_UNITS), COIN_HUNDREDTHS)
+                        for row in event_costs.values())
     referral_cost = sum(row['referral'] for row in event_costs.values())
     subsidy_cost = 0
     unknown, unknown_referral, unknown_subsidy = [], [], []
@@ -756,17 +758,17 @@ def operating_roi(first, last):
             if not shares or any(row['income'] is None for row in shares):
                 unknown.append(order.pk)
             else:
-                provider_cost += sum(row['income'] for row in shares)
+                provider_cost += convert_coin_units(sum(row['income'] for row in shares), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         else:
             members = [row for row in order.providers.all()
                        if row.released_at is None or row.settlement_base > 0 or row.provider_income > 0]
             if members:
-                provider_cost += sum(row.provider_income for row in members)
+                provider_cost += convert_coin_units(sum(row.provider_income for row in members), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             elif order.provider_account_id or order.provider_id or order.amount == 0:
-                provider_cost += order.provider_income
+                provider_cost += convert_coin_units(order.provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             else:
                 unknown.append(order.pk)
-    provider_cost = raw_to_fen(provider_cost)
+    provider_cost = raw_to_fen(provider_cost, COIN_HUNDREDTHS)
     referral_cost = raw_to_fen(referral_cost)
     # Existing cost snapshots describe a fulfilled-order cohort, not arbitrary
     # payment/refund events. Use them only when the two periods coincide;
@@ -861,8 +863,8 @@ def operating_roi(first, last):
         wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, tx_type='SHOP_INCOME', status='SUCCESS',
         order__direct_payment__isnull=True, created_at__gte=start, created_at__lt=end
     ).order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
-    shop_income = sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
-                      for row in shop_totals) // COIN_HUNDREDTHS_PER_FEN
+    shop_income = raw_to_fen(sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
+                                 for row in shop_totals), COIN_HUNDREDTHS)
     ad_days = {row.day for row in costs if row.category.code == 'AD_SPEND'}
     missing_ad_dates = []
     cursor = first

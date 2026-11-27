@@ -194,9 +194,9 @@ def _precise_projection(order):
 
 def precise_order_income(order):
     if order.is_gift_snapshot:
-        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
+        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
         if gift_uses_precise_wallet(order):
-            proof = precise_gift_posting(order)
+            proof = precise_gift_history(order)
             return {'coin_units_per_coin': COIN_HUNDREDTHS,
                     'provider_income': proof.income.amount if proof else None,
                     'shop_income': (proof.shop.amount if proof.shop else 0) if proof else None}

@@ -189,7 +189,7 @@ class ProviderBenefitRecordsView(APIView):
             When(coin_units_per_coin=LEGACY_COIN_UNITS, then=F('amount') * (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)),
             default=F('amount'), output_field=BigIntegerField(),
         )
-        from orders.gift_wallet_evidence import gift_has_precise_flow, precise_gift_posting, with_gift_ledger_evidence
+        from orders.gift_wallet_evidence import gift_has_precise_flow, precise_gift_history, with_gift_ledger_evidence
         precise_gifts = Q(has_precise_gift=True) | Q(gift_points_snapshot__has_key='coin_units_per_coin')
         # 有成员分账时以成员为准；旧订单才回退订单头。实得只来自成功入账流水。
         gift_orders = Order.objects.filter(
@@ -234,11 +234,11 @@ class ProviderBenefitRecordsView(APIView):
         if gift_totals['precise_count']:
             for order in with_gift_ledger_evidence(gift_orders.filter(precise_gifts)).iterator(chunk_size=200):
                 observed_precise += 1
-                proof = precise_gift_posting(order)
+                proof = precise_gift_history(order)
                 if proof is None:
                     invalid_precise = True
                 if order.pk in page_ids:
-                    verified_precise[order.pk] = proof
+                    verified_precise[order.pk] = (proof, order.payment_status)
         invalid_precise = bool(invalid_precise or observed_precise != gift_totals['precise_count']
                                or page_precise_ids != verified_precise.keys())
         held_rows = IncomeHold.objects.filter(credit_owner,
@@ -269,11 +269,18 @@ class ProviderBenefitRecordsView(APIView):
             units = LEGACY_COIN_UNITS
             if order.pk in page_precise_ids or order.pk in verified_precise:
                 units = COIN_HUNDREDTHS
-                proof = verified_precise.get(order.pk)
+                proof, verified_status = verified_precise.get(order.pk, (None, None))
+                if order.payment_status != verified_status:
+                    proof = None
+                    invalid_precise = True
                 release_at = None
                 if proof is None:
                     amount = estimated = received = frozen_income = None
                     settlement_status = 'CHECK_REQUIRED'
+                elif order.payment_status == Order.PaymentStatus.REFUNDED:
+                    amount, estimated = -proof.payment.amount, proof.income.amount
+                    received = frozen_income = 0
+                    settlement_status = 'REFUNDED'
                 else:
                     amount, estimated = -proof.payment.amount, proof.income.amount
                     received = proof.income.amount
