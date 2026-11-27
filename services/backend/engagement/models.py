@@ -885,6 +885,24 @@ class RetirementAudit(models.Model):
         constraints = [models.UniqueConstraint(fields=['account', 'business_cycle'], name='unique_retirement_cycle')]
 
 
+class StoreFollow(models.Model):
+    """Follow state for a boss's membership in the current store database."""
+
+    account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT)
+    business_cycle = models.PositiveIntegerField()
+    followed_at = models.DateTimeField()
+    unfollowed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['account', 'business_cycle'], name='store_follow_account_cycle'),
+            models.CheckConstraint(condition=models.Q(business_cycle__gt=0), name='store_follow_cycle_positive'),
+        ]
+        indexes = [
+            models.Index(fields=['unfollowed_at', '-followed_at', '-id'], name='store_follow_active_order'),
+        ]
+
+
 class H5Page(models.Model):
     """One stable public link per page kind in this store database."""
 

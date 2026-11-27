@@ -211,8 +211,10 @@ from .order_export_audit import PlatformOrderExportAuditView, StaffOrderExportAu
 from .order_settlement_breakdown import StaffOrderSettlementBreakdownView
 
 from orders.staff_audition_views import StaffAuditionActionView, StaffAuditionGroupView, StaffAuditionView
+from engagement.store_follow import StoreFollowersView
 
 urlpatterns = [
+    path('store-followers/', StoreFollowersView.as_view()),
     path('staff-auditions/groups/', StaffAuditionGroupView.as_view()),
     path('staff-auditions/', StaffAuditionView.as_view()),
     path('staff-auditions/<int:audition_id>/', StaffAuditionView.as_view()),

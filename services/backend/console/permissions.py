@@ -51,6 +51,7 @@ PERMISSION_GROUPS = [
     {'group': 'engagement', 'label': '会员运营', 'permissions': [
         ('engagement:view', '查看会员运营'), ('engagement:edit', '配置会员运营'),
         ('engagement:fulfill', '处理积分奖品交付'), ('engagement:points', '核对外部积分'),
+        ('store_follow:view', '查看本店关注名单'),
     ]},
     {
         'group': 'dashboard',

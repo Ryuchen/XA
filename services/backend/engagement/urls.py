@@ -3,8 +3,10 @@ from .views import (MemberView, HomeFeedView, ContentView, PointsView, RewardsVi
     RedeemView, ClaimsView, LotteryView, OpenLotteryCampaignsView)
 from .kook_views import KookBindingView
 from .h5_public import PublicH5PageView
+from .store_follow import BossStoreFollowView
 
 urlpatterns = [
+    path('store-follow/', BossStoreFollowView.as_view()),
     path('h5-pages/<uuid:token>/', PublicH5PageView.as_view()),
     path('me/', MemberView.as_view()),
     path('feed/', HomeFeedView.as_view()),
