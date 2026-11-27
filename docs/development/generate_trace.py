@@ -4,6 +4,9 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).with_name('11-需求与验收追踪.md')
+CHECKLIST = OUT.with_name('32-业务开发与验收清单.md')
+FEATURES = OUT.with_name('29-首版功能盘点与交付排期.md')
+APPROVALS = ROOT / 'docs/prd/39-SaaS缺口整改审批单.md'
 SOURCES = {
     'D': ROOT / 'docs/prd/20-产品决策逐项复核.md',
     'G': ROOT / 'docs/prd/07-差距待决与验收.md',
@@ -94,7 +97,77 @@ def rows(kind):
     return found
 
 
+def grouped_items(expression, kind):
+    if expression == '—':
+        return []
+    if kind in ('approval', 'Q'):
+        return expression.split('、')
+
+    entries = []
+    for token in expression.split('、'):
+        if kind == 'D' and re.fullmatch(r'\d+[A-Z]', token):
+            entries.append(kind + token)
+            continue
+        first, *rest = map(int, token.split('–'))
+        last = rest[0] if rest else first
+        if len(rest) > 1 or first > last:
+            raise ValueError(f'{kind}: invalid range {token}')
+        entries.extend(f'{kind}{index:02d}' for index in range(first, last + 1))
+    return entries
+
+
+def acceptance_index(expected):
+    checklist = CHECKLIST.read_text(encoding='utf-8')
+    mapping_text = checklist.split('\n## 原编号归并\n', 1)[1]
+    anchors = {re.sub(r'[^\w\s-]', '', title.lower()).replace(' ', '-')
+               for title in re.findall(r'^#{1,6} (.+)$', checklist, re.MULTILINE)}
+    index = {kind: {} for kind in expected}
+    group_names = set()
+    scenario_names = set()
+    mapping_rows = re.findall(r'^\| \[([^\]]+)\]\(#([^)]+)\) \| (.+) \|$', mapping_text, re.MULTILINE)
+    for name, anchor, cells in mapping_rows:
+        fields = cells.split(' | ')
+        if len(fields) == 1:
+            kinds, names = ('T',), scenario_names
+        else:
+            kinds, names = ('F', 'D', 'G', 'approval', 'Q'), group_names
+        if anchor not in anchors or name in names:
+            raise ValueError(f'{name}: missing heading or duplicate group')
+        if name.startswith(('业务', '验收')) and not anchor.startswith(name + '-'):
+            raise ValueError(f'{name}: link points to a different group')
+        names.add(name)
+        for kind, expression in zip(kinds, fields, strict=True):
+            for ident in grouped_items(expression, kind):
+                if ident in index[kind]:
+                    raise ValueError(f'{ident}: duplicate primary group')
+                index[kind][ident] = f'[{name}]({CHECKLIST.name}#{anchor})'
+
+    for kind, identifiers in expected.items():
+        actual = index[kind].keys()
+        if actual != set(identifiers):
+            raise ValueError(f'{kind}: missing {sorted(set(identifiers) - actual)}, unknown {sorted(actual - set(identifiers))}')
+    if {name for name in group_names if name.startswith('业务')} != {f'业务{i:02d}' for i in range(1, 11)}:
+        raise ValueError('expected 10 business groups')
+    if {name for name in scenario_names if name.startswith('验收')} != {f'验收{i:02d}' for i in range(1, 17)}:
+        raise ValueError('expected 16 acceptance journeys')
+    return index
+
+
 def main():
+    source_rows = {kind: rows(kind) for kind in ('D', 'G', 'T')}
+    feature_entries = re.findall(r'^\| (\d\d) \| ([^|]+)', FEATURES.read_text(encoding='utf-8'), re.MULTILINE)
+    feature_rows = dict(feature_entries)
+    if len(feature_entries) != 55 or set(feature_rows) != {f'{i:02d}' for i in range(1, 56)}:
+        raise ValueError('expected feature inventory 01–55 with no duplicates')
+    approvals = re.findall(r'^### ((?:SA\d+|PC\d+[a-z]?|C\d+)(?:/PC\d+[a-z]?)?) ',
+                           APPROVALS.read_text(encoding='utf-8'), re.MULTILINE)
+    pending = re.findall(r'^\| (Q\d+) \|', SOURCES['G'].read_text(encoding='utf-8'), re.MULTILINE)
+    primary = acceptance_index({
+        **{kind: [ident for ident, _ in entries] for kind, entries in source_rows.items()},
+        'F': [f'F{ident}' for ident in feature_rows],
+        'approval': [ident for heading in approvals for ident in heading.split('/')],
+        'Q': pending,
+    })
     parts = [
         '# 11 需求与验收追踪',
         '',
@@ -104,13 +177,13 @@ def main():
         '',
         '本表逐项摘录 PRD 的决策 D、差距 G 和验收 T，标出对应研发工作包及设计文档。一个事项可跨多个工作包；表内映射是设计追踪，不代表编码、测试或上线已完成。需求正文与预期仍以 PRD 为准。',
         '',
-        '工作包定义见 [09](09-接口契约与工作包.md#4-工作包与依赖)，模型与迁移见 [02](02-数据模型与迁移.md)；首版适用 T 还需经过 [E10 测试与发布](10-测试发布与回滚.md)。本表由 [generate_trace.py](generate_trace.py) 使用人工维护的编号映射生成，并检查缺号、重复号及未指派工作包。',
+        f'开发与验收从[业务清单]({CHECKLIST.name})选择入口，复用已充分验证的证据。本表供原编号追溯，由 [generate_trace.py](generate_trace.py) 检查缺号、重复及主要归属。工作包定义见 [09](09-接口契约与工作包.md#4-工作包与依赖)，交付门禁见 [10](10-测试发布与回滚.md)。',
         '',
     ]
     expected = {'D': 209, 'G': 120, 'T': 243}
     labels = {'D': '产品决策', 'G': '现状差距', 'T': '验收场景'}
     for kind in ('D', 'G', 'T'):
-        entries = rows(kind)
+        entries = source_rows[kind]
         identifiers = [i for i, _ in entries]
         if len(identifiers) != len(set(identifiers)):
             raise ValueError(f'{kind}: duplicate PRD IDs')
@@ -124,7 +197,8 @@ def main():
             unexpected = indices - set(ids)
             if unexpected:
                 raise ValueError(f'{kind}/{owner}: unknown PRD IDs {sorted(unexpected)}')
-        parts.extend([f'## {labels[kind]}（{len(entries)} 项）', '', '| 编号 | 需求或场景 | 研发工作包与方案 |', '| --- | --- | --- |'])
+        parts.extend([f'## {labels[kind]}（{len(entries)} 项）', '',
+                      '| 编号 | 需求或场景 | 研发工作包与方案 | 主要归属 |', '| --- | --- | --- | --- |'])
         for ident, title in entries:
             owners = (list(SUPPLEMENTAL_D[ident]) if ident in SUPPLEMENTAL_D else
                       [key for key in sorted(mapped) if int(ident[1:]) in mapped[key]])
@@ -132,12 +206,21 @@ def main():
                 raise ValueError(f'{ident} has no curated engineering owner')
             refs = '、'.join(f'[{owner}]({DOCS[owner]})' for owner in owners)
             source = '../prd/' + SOURCES[kind].name
-            parts.append(f'| [{ident}]({source}) | {title} | {refs} |')
+            parts.append(f'| [{ident}]({source}) | {title} | {refs} | {primary[kind][ident]} |')
         parts.append('')
+    parts.extend(['## 功能盘点（55 项）', '', '| 盘点编号 | 功能 | 主要归属 |', '| --- | --- | --- |'])
+    for ident, title in sorted(feature_rows.items()):
+        parts.append(f'| {ident} | {title.strip()} | {primary["F"]["F" + ident]} |')
+    parts.extend(['', '## 审批与旧待核事项', '', '| 编号 | 主要归属 |', '| --- | --- |'])
+    for kind, source in (('approval', '../prd/' + APPROVALS.name), ('Q', '../prd/' + SOURCES['G'].name)):
+        for ident, link in sorted(primary[kind].items()):
+            parts.append(f'| [{ident}]({source}) | {link} |')
+    parts.append('')
     OUT.write_text('\n'.join(parts), encoding='utf-8')
     print('Generated:', OUT)
     print('Mapped numeric ID coverage:', ', '.join(f'{kind}={expected[kind]}' for kind in expected),
           f'; D suffix={len(SUPPLEMENTAL_D)}')
+    print('Primary groups:', ', '.join(f'{kind}={len(items)}' for kind, items in primary.items()))
 
 
 if __name__ == '__main__':
