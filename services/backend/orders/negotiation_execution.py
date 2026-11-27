@@ -14,7 +14,7 @@ from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
-from .precise_negotiation import terms_unit
+from .precise_negotiation import exact_terms, terms_unit
 from .refunds import authorized_refund
 
 
@@ -166,6 +166,7 @@ def prepare_locked(case_id, proposal_id, *, operator):
         if burden_units == COIN_HUNDREDTHS:
             from wallet.deposit_amounts import precise_cash_deposit_ready
             if (not wallet or (wallet.account_id, wallet.user_id) != (account_id, assignment.provider_id)
+                    or wallet.coin_units_per_coin != burden_units
                     or assignment.provider_business_cycle != assignment.provider_account.business_cycle
                     or not precise_cash_deposit_ready(profile)):
                 raise ValidationError('陪玩百分位钱包、押金或业务周期待核对')
@@ -289,6 +290,7 @@ def verify_execution(execution):
     prior_addon_deductions = deductions_at(case.order, before=execution.created_at)
     terms = {item['account_id']: item for item in proposal.provider_terms}
     burden_units = terms_unit(proposal.precise_basis)
+    exact = exact_terms(proposal.precise_basis)
     if [row.account_id for row in rows] != sorted(terms):
         raise ValidationError('协商退款陪玩承担记录不完整')
     for row in rows:
@@ -298,8 +300,8 @@ def verify_execution(execution):
                 or row.original_income != term['original_income_units']
                 or (burden_units == LEGACY_COIN_UNITS and not transfer_evidence and row.original_income != row.assignment.provider_income
                     - prior_addon_deductions.get(row.account_id, 0))
-                or (burden_units == COIN_HUNDREDTHS and (row.deposit_deduction or row.retained_income
-                    or row.original_income != proposal.precise_basis['commissioned_full_refund']['provider_income']))
+                or (exact and (row.deposit_deduction or row.retained_income != exact.get('retained_income', 0)
+                    or row.original_income != exact['provider_income']))
                 or row.burden != term['burden_units']
                 or row.retained_income != term['retained_units']
                 or row.original_income != row.pending_deduction + row.retained_income

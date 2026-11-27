@@ -15,7 +15,7 @@ from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .financial_lock import lock_existing_order_money, lock_order_money
 from .models import NegotiationExecution, OrderOriginalShareTransfer
 from .negotiation_execution import verify_execution
-from .precise_negotiation import terms_unit
+from .precise_negotiation import exact_terms, terms_unit
 from .settlement import SettlementError, assert_order_conserved
 
 
@@ -240,6 +240,12 @@ def _report_income(report, *, display_only=False):
                                                   provider_account_id=report.provider_account_id).first()
             if not assignment:
                 return True, None
+            if affected and affected.coin_units_per_coin == COIN_HUNDREDTHS:
+                try:
+                    return True, convert_coin_units(affected.retained_income, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+                except ValueError:
+                    # The report's precise_income projection carries this amount.
+                    return True, None
             if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
                 return True, affected.retained_income if affected else assignment.provider_income
             from .addon_main_deduction import deductions_at
@@ -266,6 +272,11 @@ def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INC
             or tx.balance_after != tx.balance_before + tx.amount):
         raise SettlementError('协商收益结算流水待核对')
     if kind == 'INCOME' and not platform and tx.remark == f'订单收入：{order.order_no}':
+        if units == COIN_HUNDREDTHS:
+            from wallet.models import RefundDepositIncomeApplication
+            if RefundDepositIncomeApplication.objects.filter(source_transaction=tx).exists():
+                raise SettlementError('百分位协商收入的退款补差流水待核对')
+            return
         from wallet.refund_deposit import protection_enabled, _verify_application
         if protection_enabled():
             from wallet.models import RefundDepositDeficit, RefundDepositIncomeApplication
@@ -328,7 +339,8 @@ def _verify_settled_assignment(order, execution, assignment, share, report):
         if (len(credits) != (1 if amount else 0)
                 or (credits and credits[0].pk != share.income_transaction_id)):
             raise SettlementError('协商收益结算流水待核对')
-        _check_credit(share.income_transaction, order=order, amount=amount, account_id=account_id, user_id=user_id)
+        _check_credit(share.income_transaction, order=order, amount=amount, account_id=account_id, user_id=user_id,
+                      units=share.coin_units_per_coin)
         from wallet.refund_recovery_order import tracking_enabled
         if tracking_enabled():
             from wallet.models import RefundDepositRecoveryPermit
@@ -506,7 +518,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     net_store_income = order.shop_income + order.inviter_commission - net_inviter_commission
     burden_units = terms_unit(execution.proposal.precise_basis)
     if burden_units == COIN_HUNDREDTHS:
-        net_store_income = execution.proposal.precise_basis['commissioned_full_refund']['shop_income']
+        net_store_income = exact_terms(execution.proposal.precise_basis)['shop_income']
     expected_status = (order.PaymentStatus.PAID if is_zero else order.PaymentStatus.REFUNDED
                        if refund_amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED)
     if (order.payment_status != expected_status or (not is_zero and not order.refunded_at)
@@ -587,18 +599,31 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                 or missing_report_evidence(report)):
             raise SettlementError('陪玩报单或原收益凭证待核对')
         if clock:
-            from .precise_negotiation import verify_commissioned_report
-            verify_commissioned_report(order, assignment, report, clock)
+            from .precise_negotiation import verify_precise_refund_report
+            verify_precise_refund_report(order, assignment, report, clock)
         if order.transactions.filter(tx_type='INCOME', status='SUCCESS', wallet__account_id=account_id,
                                      remark=f'订单收入：{order.order_no}').exists():
             raise SettlementError('陪玩已有未关联的收益流水')
         profile = EscortProfile.objects.select_for_update().filter(account_id=account_id, user_id=user_id).first()
         if not profile:
             raise SettlementError('陪玩资料与收益归属不一致')
+        if amount and burden_units == COIN_HUNDREDTHS:
+            from wallet.deposit_amounts import precise_cash_deposit_ready
+            wallet = get_wallet(account_id=account_id, user_id=user_id, for_update=True,
+                                create=False, bind_missing=False)
+            if (not precise_cash_deposit_ready(profile) or not wallet or not wallet.is_active
+                    or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, burden_units)
+                    or assignment.provider_business_cycle != assignment.provider_account.business_cycle):
+                raise SettlementError('陪玩百分位收益、押金或钱包归属待核对')
         income = _credit(order, amount=amount, kind='INCOME', remark=f'订单收入：{order.order_no}',
-            event='order.settle.negotiated', trace_id=trace_id, account_id=account_id, user_id=user_id)
-        hold_provider_income(income, profile=profile, hold_hours=0,
-                             deposit_percent=order.service_deposit_percent, apply_without_hold=True)
+            event='order.settle.negotiated', trace_id=trace_id, account_id=account_id, user_id=user_id, units=burden_units)
+        if burden_units == COIN_HUNDREDTHS:
+            if income:
+                from wallet.notifier import notify_wallet_update
+                transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet))
+        else:
+            hold_provider_income(income, profile=profile, hold_hours=0,
+                                 deposit_percent=order.service_deposit_percent, apply_without_hold=True)
         assignment.settled_at = now; assignment.save(update_fields=['settled_at'])
         if share:
             share.settled_at = now; share.income_transaction = income

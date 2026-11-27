@@ -918,11 +918,17 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         from club_accounts.models import LegacyAccountMap
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
+    from .models import NegotiationExecution
+    exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
+        Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
+        | Q(proposal__precise_basis__partial_refund__isnull=False)
+        | Q(shares__coin_units_per_coin=COIN_HUNDREDTHS)
+    ).values_list('refund_id', flat=True))
     precise_recovery = False
     for row in rows:
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
         allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
-        commissioned = row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
+        commissioned = row.pk in exact_refund_ids or row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
             isinstance(allocation, dict) and allocation.get('coin_units_per_coin') == COIN_HUNDREDTHS
             for allocation in allocations)
         exact = None
@@ -985,7 +991,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             item.update(recovered_amount=mine.wallet_deduction if mine else None,
                 referral_recovered_amount=0 if mine else None,
                 negotiated_provider_burden=mine.burden if mine else None,
-                negotiated_provider_retained=mine.retained_income if mine else None)
+                negotiated_provider_retained=mine.retained_income if mine else None,
+                net_income=((mine.retained_income if mine.settled_at else 0) - mine.wallet_deduction) if mine else None)
         elif provider:
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
@@ -1018,7 +1025,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         receipt = records[0]
         data.update(income_coin_units_per_coin=COIN_HUNDREDTHS, recovered_amount=receipt['recovered_amount'],
             negotiated_provider_burden=receipt['negotiated_provider_burden'],
-            negotiated_provider_retained=receipt['negotiated_provider_retained'], net_income=-receipt['recovered_amount'],
+            negotiated_provider_retained=receipt['negotiated_provider_retained'], net_income=receipt['net_income'],
             referral_recovered_amount=0, referral_net_income=0, remaining_frozen_amount=0)
     elif provider:
         wallets = evidence['wallets'] if evidence is not None else [r for r in Wallet.objects.filter(pk__in=order.transactions.values('wallet_id')) if owner_account_id(r) == account.pk]

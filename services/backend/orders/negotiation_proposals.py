@@ -167,14 +167,14 @@ def _require_followup_zero_enabled(order, refund_units):
         raise ValidationError('零退款追加协商尚未开放')
 
 
-def _terms(value, scope):
+def _terms(value, scope, *, limit=2147483647):
     if not isinstance(value, list) or len(value) != len(scope):
         raise ValidationError('请为每位受影响陪玩填写保留收益')
     result = []
     for item in value:
         if (not isinstance(item, Mapping) or set(item) != {'account_id', 'retained_units'}
                 or type(item['account_id']) is not int or type(item['retained_units']) is not int
-                or not 0 <= item['retained_units'] <= 2147483647):
+                or not 0 <= item['retained_units'] <= limit):
             raise ValidationError('陪玩保留收益无效')
         result.append({'account_id': item['account_id'], 'retained_units': item['retained_units']})
     result.sort(key=lambda item: item['account_id'])
@@ -511,13 +511,12 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         raise ValidationError('协商方案格式无效')
     order, case = _lock_case(case_id)
     from .precise_negotiation import applies as precise_applies, request_amount
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit
+    input_units = LEGACY_COIN_UNITS
     if precise_applies(order):
         from .financial_lock import lock_order_money
         lock_order_money()
-        if not isinstance(provider_terms, list):
-            raise ValidationError('陪玩收益格式不正确')
-        provider_terms = [{**item, 'retained_units': request_amount(order, item.get('retained_units'), coin_units_per_coin)}
-                          if isinstance(item, dict) else item for item in provider_terms]
+        input_units = COIN_HUNDREDTHS
     refund_units = request_amount(order, refund_units, coin_units_per_coin)
     if refund_units > 2147483647 or refund_units % 10:
         raise ValidationError('协商方案格式无效')
@@ -545,7 +544,7 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         lock_order_money()
     scope = _scope(order, case, zero=refund_units == 0)
     _require_followup_zero_enabled(order, refund_units)
-    terms = _terms(provider_terms, scope)
+    terms = _terms(provider_terms, scope, limit=coin_amount_limit(input_units))
     explanation = explanation.strip()
     calculation, assets = _proposal_calculation(order, case, scope, refund_units, terms)
     verified_terms = calculation['provider_terms']
@@ -554,6 +553,16 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     ordinary_paid_snapshot = (calculation.get('ordinary_paid_settlement_snapshot')
                               if not needs_integrated_processing(order) else None)
     precise_basis = calculation.get('precise_basis')
+    if precise_basis is not None:
+        from .precise_negotiation import terms_unit
+        from wallet.money import convert_coin_units
+        unit = terms_unit(precise_basis)
+        if unit != COIN_HUNDREDTHS:
+            try:
+                terms = [{**item, 'retained_units': convert_coin_units(item['retained_units'], COIN_HUNDREDTHS, unit)}
+                         for item in terms]
+            except ValueError as exc:
+                raise ValidationError('请按原协商单位确认陪玩保留收益') from exc
     if terms != [{'account_id':item['account_id'], 'retained_units':item['retained_units']} for item in verified_terms]:
         raise ValidationError('陪玩承担及保留收益已变化，请重新计算方案')
     latest = NegotiationProposal.objects.select_for_update().filter(case=case).order_by('-version').first()

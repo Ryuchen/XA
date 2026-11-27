@@ -235,9 +235,11 @@ def precise_order_income(order):
                 'shop_income': 0 if income is not None else None}
     refunded = _precise_refunded_share(order)
     if refunded:
-        commissioned = refunded.execution.proposal.precise_basis.get('commissioned_full_refund')
-        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': 0,
-                'shop_income': commissioned['shop_income'] if commissioned else 0}
+        from orders.precise_negotiation import exact_terms
+        terms = exact_terms(refunded.execution.proposal.precise_basis)
+        return {'coin_units_per_coin': COIN_HUNDREDTHS,
+                'provider_income': convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS),
+                'shop_income': terms['shop_income'] if terms else 0}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -269,8 +271,11 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return data
     refunded = _precise_refunded_share(order)
     if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
-        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': 0,
-                'posted_income': 0 if refunded.settled_at else None, 'posted_at': refunded.settled_at}
+        amount = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
+        known = report is None or not refunded.settled_at or refunded.settled_report_id == report.pk
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount if known else None,
+                'posted_income': amount if known and refunded.settled_at else None,
+                'posted_at': refunded.settled_at if known else None}
     projection = _precise_projection(order)
     if projection is None:
         return None

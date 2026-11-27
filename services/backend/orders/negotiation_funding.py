@@ -32,6 +32,7 @@ def funding_preview(order, terms, *, units=LEGACY_COIN_UNITS):
         if units == COIN_HUNDREDTHS:
             from wallet.deposit_amounts import precise_cash_deposit_ready
             if (not precise_cash_deposit_ready(profile) or not wallets
+                    or wallets[0].coin_units_per_coin != units
                     or (wallets[0].account_id, wallets[0].user_id) != (account_id, share.provider_id)):
                 raise ValidationError('陪玩百分位钱包或现金押金待核对')
             deposit_available = 0

@@ -6,7 +6,7 @@ inviter and shop portions are posted once in the same final transaction.
 """
 from datetime import timedelta
 
-from django.db.models import F
+from django.db.models import F, Q
 
 from club_accounts.models import LegacyAccountMap
 from users.models import EscortProfile
@@ -40,9 +40,9 @@ def legacy_report_clock_chain_enabled(order):
         return False
     if order.refund_records.exists():
         from .models import NegotiationExecution
-        if not NegotiationExecution.objects.filter(refund__order=order,
-                refund__recovered_coin_units_per_coin=COIN_HUNDREDTHS,
-                proposal__precise_basis__commissioned_full_refund__isnull=False).exists():
+        if not NegotiationExecution.objects.filter(Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
+                | Q(proposal__precise_basis__partial_refund__isnull=False), refund__order=order,
+                refund__recovered_coin_units_per_coin=COIN_HUNDREDTHS).exists():
             return False
     from .models import OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentSettlementManifest
     if (OrderPlatformSubsidy.objects.filter(order=order).exists()
