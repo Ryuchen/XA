@@ -1,4 +1,4 @@
-import { coinText, coinUnit, useCurrentStore } from "@xa/shared"
+import { COIN_UNIT, coinText, coinUnit, useCurrentStore } from "@xa/shared"
 import { getStoreSlug } from "@xa/shared"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
@@ -114,6 +114,7 @@ export function CheckoutPage() {
     discountSeq = useRef(0),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
+  const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
   const load = useLoad(async () => {
     if (!serviceId) throw new Error("请先在服务目录选择套餐")
     const [service, me, coupons, contacts, traffic, providers] =
@@ -379,6 +380,9 @@ export function CheckoutPage() {
       "promo_discount",
       "coupon_discount",
     ]
+    const latestUnits = latest.coin_units_per_coin ?? COIN_UNIT
+    if (latestUnits !== quoteUnits)
+      throw new Error("钱包记账单位已变化，请刷新后重新确认")
     if (
       latest.amount !== quote.amount ||
       latest.funding_selection_enabled !== quote.funding_selection_enabled ||
@@ -409,6 +413,7 @@ export function CheckoutPage() {
         fields.map((key) => [key, latest[key]])
       ),
       expected_amount: latest.amount,
+      ...(latestUnits !== COIN_UNIT ? { coin_units_per_coin: latestUnits } : {}),
       ...(!ids.length
         ? { expected_timeout_minutes: latest.pending_timeout_minutes }
         : {}),
@@ -429,8 +434,8 @@ export function CheckoutPage() {
           <p>
             {current.name} · {form.rounds} {current.price_unit || "份"}
           </p>
-          <p>实付 {money(latest.amount)} {coinText(" 浪花。")}</p>
-          {latest.funding_selection_enabled && <p>其中本金 {money(latest.amount - Number(payload.gift_balance_amount || 0) - Number(payload.compensation_balance_amount || 0))}、赠送 {money(payload.gift_balance_amount || 0)}、赔付 {money(payload.compensation_balance_amount || 0)} {coinUnit()}。</p>}
+          <p>实付 {money(latest.amount, latestUnits)} {coinText(" 浪花。")}</p>
+          {latest.funding_selection_enabled && <p>其中本金 {money(latest.amount - Number(payload.gift_balance_amount || 0) - Number(payload.compensation_balance_amount || 0), latestUnits)}、赠送 {money(payload.gift_balance_amount || 0, latestUnits)}、赔付 {money(payload.compensation_balance_amount || 0, latestUnits)} {coinUnit()}。</p>}
           <p>{arrangement}。</p>
           {!ids.length && (
             <p>
@@ -750,24 +755,24 @@ export function CheckoutPage() {
                   <>
                     <Info
                       entries={[
-                        ["原价", money(quote.original_amount) + coinText(" 浪花")],
+                        ["原价", money(quote.original_amount, quoteUnits) + coinText(" 浪花")],
                         [
                           "会员优惠",
-                          "−" + money(quote.boss_discount) + coinText(" 浪花"),
+                          "−" + money(quote.boss_discount, quoteUnits) + coinText(" 浪花"),
                         ],
                         [
                           "活动优惠",
-                          "−" + money(quote.promo_discount) + coinText(" 浪花"),
+                          "−" + money(quote.promo_discount, quoteUnits) + coinText(" 浪花"),
                         ],
                         [
                           "优惠券",
-                          "−" + money(quote.coupon_discount) + coinText(" 浪花"),
+                          "−" + money(quote.coupon_discount, quoteUnits) + coinText(" 浪花"),
                         ],
-                        ["可用余额", money(quote.wallet_balance, quote.wallet_coin_units_per_coin) + coinText(" 浪花")],
+                        ["可用余额", money(quote.wallet_balance, quoteUnits) + coinText(" 浪花")],
                         ...(quote.funding_selection_enabled ? [
-                          ["本金余额", money(quote.prepaid_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
-                          ["赠送余额", money(quote.gift_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
-                          ["赔付余额", money(quote.compensation_balance, quote.wallet_coin_units_per_coin) + " " + coinUnit()],
+                          ["本金余额", money(quote.prepaid_balance, quoteUnits) + " " + coinUnit()],
+                          ["赠送余额", money(quote.gift_balance, quoteUnits) + " " + coinUnit()],
+                          ["赔付余额", money(quote.compensation_balance, quoteUnits) + " " + coinUnit()],
                         ] as [string, string][] : []),
                         [
                           "待接单时限",
@@ -777,7 +782,7 @@ export function CheckoutPage() {
                         ],
                       ]}
                     />
-                    <div className="boss-quote-total"><span>实付</span><strong>{money(quote.amount)}<small>{coinUnit()}</small></strong></div>
+                    <div className="boss-quote-total"><span>实付</span><strong>{money(quote.amount, quoteUnits)}<small>{coinUnit()}</small></strong></div>
                     {!quote.balance_sufficient && (
                       <p role="alert">所选余额不足，请调整赠送或赔付金额，或联系客服核对。</p>
                     )}
@@ -785,7 +790,7 @@ export function CheckoutPage() {
                 )}
               </State>
               <div className="boss-form boss-checkout-submit" style={{ marginTop: 20 }}>
-                <div className="boss-checkout-submit-amount"><span>实际应付</span><strong>{quoting ? "核价中…" : quote ? money(quote.amount) : "待核价"}{quote && !quoting && <small>{coinUnit()}</small>}</strong></div>
+                <div className="boss-checkout-submit-amount" role="status"><span>实际应付</span><strong>{quoting ? "核价中…" : quote ? money(quote.amount, quoteUnits) : "待核价"}{quote && !quoting && <small>{coinUnit()}</small>}</strong></div>
                 <Button
                   disabled={
                     busy ||

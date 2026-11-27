@@ -633,6 +633,7 @@ export function Pending({
       intent?.payload.expected_service?.name ||
       intent?.payload.expected_terms?.name,
     amount = intent?.display?.amount ?? intent?.payload.expected_amount,
+    units = intent?.display?.amount == null ? intent?.payload.coin_units_per_coin : intent.display.coin_units_per_coin,
     points = intent?.display?.point_cost ?? intent?.payload.expected_point_cost
   return intent ? (
     <div className="boss-feedback boss-pending-operation" role="alert">
@@ -640,7 +641,7 @@ export function Pending({
       {intent.blocked && <p>原操作凭证暂不可读取，请先查看已有记录或联系客服核对。</p>}
       {name && <p>原申请：{name}</p>}
       {intent.display?.details && <p>{intent.display.details}</p>}
-      {amount != null && <p>原应付：{money(amount)} {coinText(" 浪花")}</p>}
+      {amount != null && <p>原应付：{money(amount, units)} {coinText(" 浪花")}</p>}
       {points != null && <p>原申请消耗：{points} 积分</p>}
       <p>
         {intent.path.startsWith("/club/")
