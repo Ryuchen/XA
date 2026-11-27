@@ -1676,6 +1676,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 locked_order = Order.objects.select_for_update().get(pk=order.pk)
                 if locked_order.status != Order.Status.IN_SERVICE:
                     raise IllegalTransitionError('订单状态已变更，无法转单')
+                from orders.precise_settlement_models import OrderPreciseSettlement
+                if OrderPreciseSettlement.objects.filter(order=locked_order).exists():
+                    raise IllegalTransitionError('订单已有百分位分账，转单前须核对原陪玩份额')
                 # Serialize persisted payment evidence with refund and settlement
                 # before using it to authorize any part of this transfer.
                 from orders.financial_lock import lock_order_money

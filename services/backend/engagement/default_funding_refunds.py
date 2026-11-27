@@ -28,11 +28,14 @@ def verify_default_principal_posting(order, wallet):
     return snapshot
 
 
-def verified_sources(order, snapshot):
-    """Lock and verify the entire original payment, not just this refund."""
-    allocations = list(OrderPointAllocation.objects.select_for_update().filter(order=order).select_related('lot').order_by('pk'))
-    sources = list(DefaultPaymentSource.objects.select_for_update().filter(snapshot=snapshot)
-                   .select_related('allocation__lot').order_by('allocation_id', 'pk'))
+def verified_sources(order, snapshot, *, lock=True):
+    """Verify all original sources. Refunds also lock the rows they update."""
+    allocations = OrderPointAllocation.objects.filter(order=order).select_related('lot').order_by('pk')
+    sources = DefaultPaymentSource.objects.filter(snapshot=snapshot).select_related('allocation__lot').order_by('allocation_id', 'pk')
+    if lock:
+        allocations = allocations.select_for_update()
+        sources = sources.select_for_update()
+    allocations, sources = list(allocations), list(sources)
     by_allocation = defaultdict(list)
     for source in sources:
         by_allocation[source.allocation_id].append(source)

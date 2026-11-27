@@ -232,6 +232,9 @@ def reassign(order_id, data, *, operator, operator_user=None):
         order = Order.objects.select_for_update().get(pk=order_id)
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
             raise IllegalTransitionError('订单已开始、取消或付款状态变化，请刷新后核对')
+        from .precise_settlement_models import OrderPreciseSettlement
+        if OrderPreciseSettlement.objects.filter(order=order).exists():
+            raise IllegalTransitionError('订单已有百分位分账，改派前须核对原陪玩份额')
         if order.is_gift_snapshot or order.settled_at or DirectPaymentIntent.objects.filter(order=order).exists():
             raise IllegalTransitionError('该订单暂不支持开始前改派，请先核对')
         from .points_service_payment import needs_integrated_processing

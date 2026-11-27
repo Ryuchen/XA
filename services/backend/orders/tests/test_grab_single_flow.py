@@ -5,7 +5,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.db import connection
-from django.test import override_settings
+from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
@@ -198,6 +198,143 @@ class GrabSingleFlowTest(APITransactionTestCase):
             profile.pass_tier = 'SILVER' if index == 0 else 'BLACK'
             profile.pass_expires_at = timezone.now() + timedelta(hours=1)
             profile.save(update_fields=['wechat_avatar_verified_at', 'pass_tier', 'pass_expires_at'])
+
+    def prepare_precise_public_single(self):
+        from wallet.models import Wallet, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.prepare()
+        self.service.price, self.service.commission_policy, self.service.commission_rate = 150, 'LEGACY', 7
+        self.service.commission_override = True
+        self.service.save(update_fields=['price', 'commission_policy', 'commission_rate', 'commission_override'])
+        SystemConfig.objects.create(key=CONFIG_KEY, value='{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}')
+        payout_ids = []
+        for account, provider in zip(self.accounts, self.providers):
+            profile = provider.escort_profile
+            profile.deposit_mode = 'CASH'
+            profile.deposit_paid = profile.effective_deposit_required
+            profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+            payout_ids.append(get_wallet(account=account, user=provider).pk)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=[*payout_ids, shop.pk]).update(coin_units_per_coin=100)
+        Wallet.objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=100, balance=1000000)
+        self.auth(self.boss_account)
+        created = self.create(dispatch_mode='AUTO_GRAB', client_request_id='precise-public-order')
+        self.assertEqual(created.data['code'], 0, created.data)
+        return Order.objects.get(pk=created.data['data']['id'])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_paid_public_single_uses_its_winning_assignment_for_settlement(self):
+        from engagement.tasks import confirm_due_consumption
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_release_flow import screenshot
+        from wallet.models import ProviderReport
+
+        order = self.prepare_precise_public_single()
+        self.assertEqual((order.commission_override, order.commission_source, order.commission_rate),
+                         (True, 'service', 7))
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-1500, 100))
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
+
+        self.auth(self.accounts[0])
+        grab = {'team_size': 1, 'client_request_id': 'precise-public-grab'}
+        url = f'/api/orders/orders/{order.pk}/'
+        admitted = self.client.post(url + 'grab/', grab, format='json')
+        self.assertEqual((admitted.data['code'], admitted.data['data']['status']), (0, 'PENDING'), admitted.data)
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        order.refresh_from_db()
+        plan = OrderPreciseSettlement.objects.get(order=order)
+        share = plan.shares.get()
+        self.assertEqual((order.provider_account_id, plan.payment_id, share.provider_income, plan.shop_income),
+                         (self.accounts[0].pk, payment.pk, 1395, 105))
+        self.assertEqual(self.client.post(url + 'grab/', grab, format='json').data['data']['status'], 'WON')
+        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        self.assertEqual(OrderPreciseSettlement.objects.filter(order=order).count(), 1)
+
+        staff = make_console_user(['order:view', 'order:dispatch', 'report:view', 'report:audit'])
+        staff_account = self.link(staff)
+        staff.admin_membership.account = staff_account
+        staff.admin_membership.save(update_fields=['account'])
+        transfer = {'transfers': [{'old_provider_id': self.accounts[0].pk, 'new_provider_id': self.accounts[1].pk}],
+                    'reason': '更换陪玩'}
+        self.auth(staff_account)
+        with self.settings(PRESTART_HANDOFF_ENABLED=True):
+            denied = self.client.post(f'/api/admin/orders/{order.pk}/transfer/', transfer, format='json')
+        self.assertIn('百分位分账', denied.data['msg'], denied.data)
+        self.assertEqual(list(order.providers.values_list('provider_account_id', flat=True)), [self.accounts[0].pk])
+
+        self.auth(self.accounts[0])
+        self.service.commission_rate = 19
+        self.service.save(update_fields=['commission_rate'])
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            response = self.client.post(url + f'{action}/', {field: screenshot()}, format='multipart')
+            self.assertEqual(response.data['code'], 0, response.data)
+        report = ProviderReport.objects.get(order=order, provider=self.providers[0])
+        uploaded = self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                    {'kind': 'RESULT', 'image': screenshot()}, format='multipart')
+        self.assertEqual(uploaded.data['code'], 0, uploaded.data)
+        submitted = self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json')
+        self.assertEqual(submitted.data['code'], 0, submitted.data)
+        self.auth(staff_account)
+        approved = self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+        self.assertEqual(approved.data['code'], 0, approved.data)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1500, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100)])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_paid_public_single_with_wrong_payment_unit_enters_review_without_assigning(self):
+        from engagement.models import DefaultPaymentPointsSnapshot
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from wallet.models import Transaction
+
+        order = self.prepare_precise_public_single()
+        self.auth(self.accounts[0])
+        result = self.client.post(f'/api/orders/orders/{order.pk}/grab/',
+            {'team_size': 1, 'client_request_id': 'precise-grab-review'}, format='json')
+        self.assertEqual((result.data['code'], result.data['data']['status']), (0, 'PENDING'), result.data)
+        Transaction.objects.filter(order=order, tx_type='PAY').update(coin_units_per_coin=10)
+        DefaultPaymentPointsSnapshot.objects.filter(order=order).update(coin_units_per_coin=10)
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'REVIEW')
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status, order.provider_account_id), ('PENDING', 'PAID', None))
+        state = OrderGrabSingleRoundState.objects.get(round__pool__order=order)
+        self.assertEqual((state.status, state.winner_id), ('REVIEW', None))
+        self.assertFalse(order.providers.exists())
+        self.assertFalse(OrderPreciseSettlement.objects.filter(order=order).exists())
+        self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_paid_public_single_reopened_round_uses_the_original_payment(self):
+        from orders.precise_settlement_models import OrderPreciseSettlement
+
+        order = self.prepare_precise_public_single()
+        url = f'/api/orders/orders/{order.pk}/grab/'
+        self.auth(self.accounts[0])
+        first = self.client.post(url, {'team_size': 1, 'client_request_id': 'precise-first-grab'}, format='json')
+        self.assertEqual((first.data['code'], first.data['data']['status']), (0, 'PENDING'), first.data)
+        profile = self.providers[0].escort_profile
+        profile.status = 'OFFLINE'
+        profile.save(update_fields=['status'])
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'REOPENED')
+        self.assertFalse(order.providers.exists())
+
+        self.auth(self.accounts[1])
+        second = self.client.post(url, {'team_size': 1, 'client_request_id': 'precise-second-grab'}, format='json')
+        self.assertEqual((second.data['code'], second.data['data']['status']), (0, 'PENDING'), second.data)
+        time.sleep(1.05)
+        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        share = OrderPreciseSettlement.objects.get(order=order).shares.get()
+        self.assertEqual((share.settlement.payment_id, share.provider_account_id, share.provider_income),
+                         (order.transactions.get(tx_type='PAY').pk, self.accounts[1].pk, 1395))
+        self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单单流程陪玩生命周期核验/窗口决议/双陪自动派单/玩法报价/双小时CONSULT定价属正式契约深水区（18-盘点 抢单池/陪玩生命周期/CONSULT待联调）；最终联调启用')
