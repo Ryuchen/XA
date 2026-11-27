@@ -1,5 +1,5 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { coinText, coinUnit } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, type CoinUnitsPerCoin } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
@@ -33,6 +33,7 @@ export default function RefundDialog({
   onClose: () => void
   onSaved: () => void
 }) {
+  const fullGiftRefund = order.is_gift_snapshot && order.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
   const [amount, setAmount] = useState("")
   const [reason, setReason] = useState("")
   const [quote, setQuote] = useState<Row | null>(null)
@@ -104,7 +105,7 @@ export default function RefundDialog({
         response = (
           await request({
             url: `/orders/${order.id}/refund-preview/`,
-            params: initialize
+            params: initialize || fullGiftRefund
               ? undefined
               : { refund_amount: parseAmount(amount, true) },
           })
@@ -115,10 +116,11 @@ export default function RefundDialog({
       if (
         !subsidy &&
         !initialize &&
+        !fullGiftRefund &&
         response.refund_amount !== parseAmount(amount, true)
       )
         throw new Error("试算金额与输入不一致，请重新试算。")
-      if (initialize && response.refund_amount != null)
+      if (initialize && !fullGiftRefund && response.refund_amount != null)
         setAmount(String(amountToCoinNumber(response.refund_amount)))
       setQuote(response)
     } catch (cause: any) {
@@ -138,7 +140,7 @@ export default function RefundDialog({
         } catch (nested: any) { if (current(id)) setError(nested.message || "逐段退款核对暂不可用。") }
       } else
       if (
-        initialize &&
+        initialize && !fullGiftRefund &&
         ["SUBSIDY_NEGOTIATION_REQUIRED", "REFUND_LEDGER_INCOMPLETE"].includes(
           code
         )
@@ -350,6 +352,8 @@ export default function RefundDialog({
                   ]}
                 />
               </>
+            ) : fullGiftRefund ? (
+              <p className="text-sm">全额退回本笔礼物实付本金。</p>
             ) : (
               <div className="space-y-2">
                 <Label htmlFor="refund-amount">
@@ -467,7 +471,7 @@ export default function RefundDialog({
                     <p className="mt-1 font-semibold tabular-nums">
                       {quote[key] == null
                         ? "待核对"
-                        : `${amountToXaCoin(quote[key])} ${coinUnit()}`}
+                        : `${amountToXaCoin(quote[key], quote.coin_units_per_coin)} ${coinUnit()}`}
                     </p>
                   </div>
                 ))}
@@ -505,7 +509,7 @@ export default function RefundDialog({
                   `${({ PREPAID:"本金", GIFT:"赠送", COMPENSATION:"赔付" } as Row)[item.kind] || item.kind} ${amountToXaCoin(item.amount)} ${coinUnit()}`).join("、")}</p>}
                 {quote.payment_source_note && <p className="text-sm">{quote.payment_source_note}</p>}
                 <p className="text-sm">{quote.reason}。资金和押金可用性仍需执行前重新核对。</p>
-              </> : <RecoveryTable rows={quote.recoveries || []} />}
+              </> : <RecoveryTable rows={quote.recoveries || []} units={quote.coin_units_per_coin} />}
               {!eligible && (
                 <Feedback
                   message={
@@ -548,7 +552,7 @@ export default function RefundDialog({
     </MutationDialog>
   )
 }
-function RecoveryTable({ rows }: { rows: Row[] }) {
+function RecoveryTable({ rows, units }: { rows: Row[]; units?: CoinUnitsPerCoin }) {
   return (
     <DataTable
       title="各方收益追回与缺口"
@@ -580,7 +584,7 @@ function RecoveryTable({ rows }: { rows: Row[] }) {
         ).map(([key, label]) => ({
           key,
           label,
-          render: (row: Row) => `${amountToXaCoin(row[key])} ${coinUnit()}`,
+          render: (row: Row) => `${amountToXaCoin(row[key], units)} ${coinUnit()}`,
         })),
         { key: "explanation", label: "核对说明" },
       ]}

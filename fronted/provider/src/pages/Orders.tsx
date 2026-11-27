@@ -15,6 +15,7 @@ import {
   type ReservationRequestAction,
   type ReservationRequestIntent,
   type ReservationRequestSnapshot,
+  type CoinUnitsPerCoin,
 } from "@xa/shared"
 import { AddonRefundProposals } from "@/components/AddonRefundProposals"
 import {
@@ -113,6 +114,7 @@ type Application = {
 }
 type Refund = {
   amount: number
+  income_coin_units_per_coin?: CoinUnitsPerCoin
   remaining_amount?: number | null
   negotiated_provider_burden?: number | null
   negotiated_provider_retained?: number | null
@@ -290,7 +292,7 @@ export function RefundSummary({ refund }: { refund: Refund }) {
         ([key, label]) =>
           refund[key] != null && (
             <p key={key}>
-              {label}：{money(refund[key])} {coinText(" 浪花")}
+              {label}：{money(refund[key], refund.income_coin_units_per_coin)} {coinText(" 浪花")}
             </p>
           )
       )}
