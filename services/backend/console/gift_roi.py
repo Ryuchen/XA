@@ -12,10 +12,8 @@ def _precise_costs(order, start, end):
     if not proof:
         return None
     provider_cost = proof.income.amount if start <= proof.payment.created_at < end else 0
-    if order.payment_status == order.PaymentStatus.REFUNDED:
-        refund = order.refund_records.select_related('customer_transaction').get()
-        if start <= refund.customer_transaction.created_at < end:
-            provider_cost -= proof.income.amount
+    provider_cost -= sum(row.provider_amount for row in proof.recoveries
+                         if start <= row.refund.customer_transaction.created_at < end)
     return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
 
 

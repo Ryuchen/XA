@@ -1,4 +1,5 @@
-"""Full recovery of a first precise gift while its original income is frozen."""
+"""Recover precise gift payments while the original income is frozen."""
+from dataclasses import replace
 from datetime import timedelta
 import hashlib
 import json
@@ -6,13 +7,13 @@ import json
 from django.core import signing
 from stores.context import current_store
 from wallet.deposit_amounts import deposit_pool_balance
-from wallet.income import _require_freeze_clock, valid_freeze_transaction
+from wallet.income import _require_freeze_clock, valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
-from wallet.settlement_clocks import SettlementClockError, sample
+from wallet.settlement_clocks import SettlementClockError, receipt, sample, valid_evidence
 
-from .gift_wallet_evidence import precise_gift_posting
-from .refunds import PLAN_SALT, RefundError, parse_refund_amount
+from .gift_wallet_evidence import GiftRecovery, precise_gift_history, precise_gift_posting
+from .refunds import PLAN_SALT, RefundError, parse_refund_amount, proportional_targets
 
 
 def _original_amount(order):
@@ -21,10 +22,28 @@ def _original_amount(order):
 
 def original_order_amount(order, requested):
     """The refund intent is in hundredths and the order header retains tenths."""
-    original = _original_amount(order)
-    if parse_refund_amount(requested, original) != original:
-        raise RefundError('当前百分位礼物仅支持首笔全额退款', code='REFUND_INVALID_AMOUNT')
-    return order.amount
+    if requested is None:
+        return None
+    try:
+        return convert_coin_units(parse_refund_amount(requested, _original_amount(order)),
+                                  COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+    except ValueError as exc:
+        raise RefundError('礼物退款金额无法按原成交单位核对', code='REFUND_INVALID_AMOUNT') from exc
+
+
+def _credit_deltas(credits, prior, amount):
+    weights = {entry.pk: entry.amount for entry in credits}
+    before, after = proportional_targets(weights, prior), proportional_targets(weights, prior + amount)
+    return {key: after[key] - before[key] for key in weights}
+
+
+def _freeze_receipt(order, proof, hold):
+    row = receipt(order, 'HOLD', hold.pk, 'FREEZE')
+    if (not row or not valid_evidence(row.clock_evidence, row.observed_at) or row.deadline_at != hold.release_at
+            or not order.completed_at <= order.created_at <= proof.payment.created_at <= proof.income.created_at
+                   <= hold.created_at <= hold.freeze_transaction.created_at <= row.created_at):
+        return None
+    return row
 
 
 def build_plan(order, requested, *, lock=False, draft_refund_id=None):
@@ -33,19 +52,24 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None):
     from users.models import EscortProfile
     from .models import Order
 
-    amount = _original_amount(order)
-    original_order_amount(order, requested)
     # A transition may already have set CANCELLED on its in-memory instance.
     original = Order.objects.get(pk=order.pk) if draft_refund_id else order
-    proof = precise_gift_posting(original, draft_refund_id=draft_refund_id)
+    proof = precise_gift_history(original, draft_refund_id=draft_refund_id)
     if (not proof or not current_store() or proof.income.amount <= 0
             or original.transactions.filter(status=Transaction.Status.SUCCESS,
                 tx_type__in=[Transaction.TxType.EARNINGS_RELEASE, Transaction.TxType.DEPOSIT,
                             Transaction.TxType.DEPOSIT_INCOME]).exists()):
         raise RefundError('原礼物分账或收益冻结待核对', code='REFUND_LEDGER_INCOMPLETE')
+    paid = _original_amount(original)
+    prior = sum(row.provider_amount + row.shop_amount for row in proof.recoveries)
+    remaining = paid - prior
+    amount = parse_refund_amount(requested, remaining)
+    if not amount or (amount < remaining and amount % COIN_HUNDREDTHS):
+        raise RefundError('礼物部分退款须按整数店币，最后全退补齐原付款', code='REFUND_INVALID_AMOUNT')
     # Keep the existing refund lock order: owner wallet, profile, provider
     # wallet, store wallet and then the original income hold.
     credits = [proof.income] + ([proof.shop] if proof.shop else [])
+    deltas = _credit_deltas(credits, prior, amount)
     wallet_ids = [proof.payment.wallet_id, *[entry.wallet_id for entry in credits]]
     if len(set(wallet_ids)) != len(wallet_ids):
         raise RefundError('原礼物收付款钱包归属待核对', code='REFUND_LEDGER_INCOMPLETE')
@@ -67,11 +91,12 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None):
     provider_wallet = wallets[proof.income.wallet_id]
     if (not hold or not hours or hold.wallet_id != provider_wallet.pk or hold.amount != proof.income.amount
             or hold.account_business_cycle != original.gift_provider_business_cycle
-            or hold.recovered_amount or hold.cancelled_at or hold.released_at or hold.release_transaction_id
+            or hold.recovered_amount != proof.income.amount - proof.provider_net
+            or (hold.cancelled_at and proof.provider_net) or hold.released_at or hold.release_transaction_id
             or hold.release_at != original.completed_at + timedelta(hours=hours)
-            or provider_wallet.frozen_amount < hold.amount or not valid_freeze_transaction(hold)
-            or hold.freeze_transaction.reversals.exists()):
-        raise RefundError('须核对本笔礼物仍全额冻结的原凭证', code='REFUND_LEDGER_INCOMPLETE')
+            or provider_wallet.frozen_amount < hold.amount - hold.recovered_amount or not valid_freeze_transaction(hold)
+            or not _freeze_receipt(original, proof, hold)):
+        raise RefundError('须核对本笔礼物剩余冻结的原凭证', code='REFUND_LEDGER_INCOMPLETE')
     try:
         clock = sample(fresh=lock)
         _require_freeze_clock(hold, clock)
@@ -82,13 +107,17 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None):
     recoveries = []
     shortfalls = []
     for credit in credits:
+        due = deltas[credit.pk]
+        if not due:
+            continue
         wallet = wallets[credit.wallet_id]
-        held = hold.amount if credit.pk == proof.income.pk else 0
+        provider_credit = credit.pk == proof.income.pk
+        held = due if provider_credit else 0
         protected = deposit_pool if credit.pk != proof.income.pk else 0
-        required = credit.amount - held
+        required = due - held
         available = max(0, wallet.balance - protected)
-        item = {'wallet_id': wallet.pk, 'account_id': wallet.account_id, 'role': 'PROVIDER' if held else 'PLATFORM',
-                'income_amount': credit.amount, 'held_amount': held, 'deposit_amount': 0,
+        item = {'wallet_id': wallet.pk, 'account_id': wallet.account_id, 'role': 'PROVIDER' if provider_credit else 'PLATFORM',
+                'income_amount': due, 'held_amount': held, 'deposit_amount': 0,
                 'available_required': required, 'available_balance': available, 'protected_deposit_amount': protected,
                 'shortfall': max(0, required - available), 'original_transaction_ids': [credit.pk],
                 'source_safe': True, 'explanation': ''}
@@ -108,57 +137,120 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None):
              'wallets': [(item.pk, item.balance, item.frozen_amount) for item in wallets.values()],
              'hold': (hold.pk, hold.freeze_transaction_id, hold.amount, hold.release_at),
              'recoveries': recoveries}
+    if prior or amount != paid:
+        facts['prior'] = [(item.refund.pk, item.refund.customer_transaction_id, item.provider_amount, item.shop_amount)
+                          for item in proof.recoveries]
     fingerprint = hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
     signed = {'order_id': order.pk, 'store': current_store().slug, 'coin_units_per_coin': COIN_HUNDREDTHS,
               'refund_amount': amount, 'fingerprint': fingerprint}
     public = {'order_id': order.pk, 'coin_units_per_coin': COIN_HUNDREDTHS, 'is_settled': True, 'eligible': eligible,
-              'original_amount': amount, 'refunded_amount': 0, 'remaining_amount': amount, 'refund_amount': amount,
-              'remaining_after_refund': 0, 'full_refund': True, 'recovery_total': amount, 'referral_store_funding': 0,
+              'original_amount': paid, 'refunded_amount': prior, 'remaining_amount': remaining, 'refund_amount': amount,
+              'remaining_after_refund': remaining - amount, 'full_refund': amount == remaining,
+              'recovery_total': amount, 'referral_store_funding': 0,
               'recoveries': recoveries, 'shortfalls': shortfalls,
               'plan_token': signing.dumps(signed, salt=PLAN_SALT, compress=True)}
-    return public, {'wallets': wallets, 'credits': credits, 'deltas': {entry.pk: entry.amount for entry in credits},
-                    'hold_freezes': [(hold, hold.freeze_transaction, hold.amount)], 'deposit_pairs': [],
+    held = deltas[proof.income.pk]
+    return public, {'wallets': wallets, 'credits': credits, 'deltas': deltas,
+                    'hold_freezes': [(hold, hold.freeze_transaction, held)] if held else [], 'deposit_pairs': [],
                     'referral_funding': None, 'fingerprint': fingerprint, 'signed': signed}
 
 
-def posted_gift_refund(order, refund):
-    """Prove the original gift and every original reversal of this full receipt."""
-    effects = refund.benefit_effects
-    payment = refund.customer_transaction
-    proof = precise_gift_posting(order, posted_refund=refund)
-    if (not proof or refund.order_id != order.pk or not refund.plan_fingerprint
-            or refund.amount != order.amount or refund.recovered_amount != order.amount
-            or not isinstance(effects, dict) or effects.get('wallet_coin_units_per_coin') != COIN_HUNDREDTHS
-            or not payment or payment.order_id != order.pk or payment.wallet_id != proof.payment.wallet_id
-            or payment.tx_type != Transaction.TxType.REFUND or payment.status != Transaction.Status.SUCCESS
-            or payment.amount != -proof.payment.amount or payment.coin_units_per_coin != COIN_HUNDREDTHS
-            or payment.balance_before + payment.amount != payment.balance_after
-            or payment.reversal_of_id or payment.reversals.exists()
-            or (payment.operator_account_id, payment.operator_id) != (refund.operator_account_id, refund.operator_id)):
+def verify_refunds(order, refunds):
+    proof = precise_gift_posting(order, posted_refunds=refunds)
+    if not proof:
         return None
-    hold = IncomeHold.objects.filter(income_transaction=proof.income).select_related('freeze_transaction', 'income_transaction').first()
-    if (not hold or not hold.cancelled_at or hold.cancelled_by_refund_id != refund.pk or hold.released_at
-            or hold.release_transaction_id or hold.amount != proof.income.amount or hold.recovered_amount != hold.amount
-            or hold.account_business_cycle != order.gift_provider_business_cycle
-            or hold.release_at != order.completed_at + timedelta(hours=max(order.gift_aftersale_hours, order.gift_freeze_hours))
-            or not valid_freeze_transaction(hold)):
+    hold = IncomeHold.objects.filter(income_transaction=proof.income).select_related(
+        'freeze_transaction', 'income_transaction', 'release_transaction').first()
+    hours = max(order.gift_aftersale_hours, order.gift_freeze_hours)
+    if (not hold or hold.wallet_id != proof.income.wallet_id or hold.amount != proof.income.amount
+            or hold.account_business_cycle != order.gift_provider_business_cycle or not hours
+            or hold.release_at != order.completed_at + timedelta(hours=hours) or not valid_freeze_transaction(hold)):
         return None
-    expected = {proof.income.pk: (proof.income, -proof.income.amount, 'INCOME'),
-                hold.freeze_transaction_id: (hold.freeze_transaction, hold.amount, 'HOLD')}
-    if proof.shop:
-        expected[proof.shop.pk] = (proof.shop, -proof.shop.amount, 'COMMISSION')
-    lines = list(refund.recovery_lines.select_related('reversal_transaction'))
-    if set(expected) != {line.original_transaction_id for line in lines}:
+    if list(order.transactions.filter(tx_type=Transaction.TxType.EARNINGS_FREEZE, reversal_of__isnull=True,
+                                      status=Transaction.Status.SUCCESS).values_list('pk', flat=True)) != [hold.freeze_transaction_id]:
         return None
-    for line in lines:
-        original, amount, source = expected[line.original_transaction_id]
-        tx = line.reversal_transaction
-        if (line.amount != amount or line.source != source or line.wallet_id != original.wallet_id
-                or tx.order_id != order.pk or tx.wallet_id != original.wallet_id
-                or tx.reversal_of_id != original.pk or tx.tx_type != original.tx_type
-                or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != COIN_HUNDREDTHS
-                or tx.amount != amount or tx.balance_before + tx.amount != tx.balance_after
-                or (tx.operator_account_id, tx.operator_id) != (refund.operator_account_id, refund.operator_id)
-                or tx.reversals.exists() or original.reversals.exclude(pk=tx.pk).exists()):
+    freeze_receipt = _freeze_receipt(order, proof, hold)
+    if not freeze_receipt:
+        return None
+
+    credits = [proof.income] + ([proof.shop] if proof.shop else [])
+    original_ids = [entry.pk for entry in credits] + [hold.freeze_transaction_id]
+    accounted_reversals = set()
+    prior = provider_total = 0
+    reports = []
+    exhausted = None
+    previous = max(proof.payment.created_at, hold.freeze_transaction.created_at)
+    for refund in refunds:
+        effects, payment = refund.benefit_effects, refund.customer_transaction
+        amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+        if (refund.order_id != order.pk or not refund.plan_fingerprint or refund.recovered_amount != refund.amount
+                or refund.recovered_coin_units_per_coin != LEGACY_COIN_UNITS
+                or not 0 < amount <= -proof.payment.amount - prior
+                or (amount < -proof.payment.amount - prior and amount % COIN_HUNDREDTHS)
+                or not isinstance(effects, dict) or effects.get('wallet_coin_units_per_coin') != COIN_HUNDREDTHS
+                or not payment or payment.order_id != order.pk or payment.wallet_id != proof.payment.wallet_id
+                or payment.tx_type != Transaction.TxType.REFUND or payment.status != Transaction.Status.SUCCESS
+                or payment.amount != amount or payment.coin_units_per_coin != COIN_HUNDREDTHS
+                or payment.balance_before + payment.amount != payment.balance_after
+                or payment.reversal_of_id or payment.reversals.exists()
+                or not previous <= refund.created_at <= payment.created_at
+                or (payment.operator_account_id, payment.operator_id) != (refund.operator_account_id, refund.operator_id)):
             return None
-    return proof
+        deltas = _credit_deltas(credits, prior, amount)
+        provider, shop = deltas[proof.income.pk], deltas[proof.shop.pk] if proof.shop else 0
+        expected = {}
+        if provider:
+            expected[proof.income.pk] = (proof.income, -provider, 'INCOME')
+            expected[hold.freeze_transaction_id] = (hold.freeze_transaction, provider, 'HOLD')
+        if shop:
+            expected[proof.shop.pk] = (proof.shop, -shop, 'COMMISSION')
+        lines = list(refund.recovery_lines.select_related('reversal_transaction'))
+        if len(lines) != len(expected) or set(expected) != {line.original_transaction_id for line in lines}:
+            return None
+        for line in lines:
+            original, delta, source = expected[line.original_transaction_id]
+            tx = line.reversal_transaction
+            if (line.amount != delta or line.source != source or line.wallet_id != original.wallet_id
+                    or tx.order_id != order.pk or tx.wallet_id != original.wallet_id
+                    or tx.reversal_of_id != original.pk or tx.tx_type != original.tx_type
+                    or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != COIN_HUNDREDTHS
+                    or tx.amount != delta or tx.balance_before + tx.amount != tx.balance_after
+                    or not refund.created_at <= tx.created_at <= payment.created_at
+                    or (tx.operator_account_id, tx.operator_id) != (refund.operator_account_id, refund.operator_id)
+                    or tx.reversals.exists() or tx.pk in accounted_reversals):
+                return None
+            accounted_reversals.add(tx.pk)
+        prior += amount
+        provider_total += provider
+        if provider and provider_total == hold.amount:
+            exhausted = refund
+        reports.append(GiftRecovery(refund, provider, shop))
+        previous = payment.created_at
+    if set(Transaction.objects.filter(reversal_of_id__in=original_ids).values_list('pk', flat=True)) != accounted_reversals:
+        return None
+    if (provider_total != hold.recovered_amount
+            or (hold.cancelled_by_refund_id, bool(hold.cancelled_at)) != (exhausted.pk if exhausted else None, bool(exhausted))
+            or (exhausted and not exhausted.created_at <= hold.cancelled_at <= exhausted.customer_transaction.created_at)):
+        return None
+    releases = list(order.transactions.filter(tx_type=Transaction.TxType.EARNINGS_RELEASE,
+                                               status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
+    release_receipt = receipt(order, 'HOLD', hold.pk, 'RELEASE')
+    if hold.released_at:
+        if (exhausted or releases != [hold.release_transaction_id] or not valid_release_transaction(hold)
+                or not release_receipt or not valid_evidence(release_receipt.clock_evidence, release_receipt.observed_at)
+                or release_receipt.clock_evidence['database_identity'] != freeze_receipt.clock_evidence['database_identity']
+                or release_receipt.deadline_at != hold.release_at or release_receipt.observed_at != hold.released_at
+                or hold.release_transaction.coin_units_per_coin != COIN_HUNDREDTHS
+                or hold.released_at < hold.release_at or hold.release_transaction.created_at != hold.released_at
+                or hold.release_transaction.created_at < previous):
+            return None
+    elif hold.release_transaction_id or releases or release_receipt:
+        return None
+    return replace(proof, recoveries=tuple(reports))
+
+
+def posted_gift_refund(order, refund):
+    proof = precise_gift_history(order)
+    if proof and any(row.refund.pk == refund.pk for row in proof.recoveries):
+        return proof
+    return None

@@ -764,7 +764,7 @@ function OrderDetail({
                         [
                           "provider_income",
                           row.payment_status?.includes("REFUND")
-                            ? row.precise_income && !row.is_gift_snapshot
+                            ? row.precise_income
                               ? "退款后保留收益"
                               : "原预计陪玩收益"
                             : row.settlement_status === "SETTLED"
@@ -772,7 +772,8 @@ function OrderDetail({
                               : "预计陪玩收益",
                         ],
                         ["inviter_commission", "推荐人收益"],
-                        ["shop_income", "店铺留存快照"],
+                        ["shop_income", row.is_gift_snapshot && row.precise_income && row.payment_status?.includes("REFUND")
+                          ? "退款后店铺留存" : "店铺留存快照"],
                       ].map(([key, label]) => {
                         const precise = ["provider_income", "shop_income"].includes(key) ? row.precise_income : null
                         const amount = precise ? precise[key] : row[key]

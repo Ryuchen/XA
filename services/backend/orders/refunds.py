@@ -191,8 +191,11 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
                 or posting.balance_after != posting.balance_before + posting.amount
                 or posting.reversal_of_id or posting.reversals.exists()):
             raise RefundError('原退款回执与钱包流水不一致，请先核对', code='REFUND_RECEIPT_REVIEW')
-        if order.is_gift_snapshot and marker == COIN_HUNDREDTHS:
+        from .gift_wallet_evidence import gift_uses_precise_wallet
+        if order.is_gift_snapshot and gift_uses_precise_wallet(order):
             from .precise_gift_refunds import posted_gift_refund
+            if not operator_account or existing.operator_account_id != operator_account.pk:
+                raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             if posted_gift_refund(order, existing) is None:
                 raise RefundError('原礼物退款冲正流水待核对', code='REFUND_RECEIPT_REVIEW')
         from .legacy_funding_refunds import requires_proof, verify_posted
@@ -1009,6 +1012,14 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             rows = [row for row in rows if row.pk in own]
     if not rows:
         return None
+    gift_proof = None
+    precise_gift = False
+    if order.is_gift_snapshot:
+        from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
+        precise_gift = gift_uses_precise_wallet(order)
+        if precise_gift:
+            gift_proof = precise_gift_history(order)
+    gift_credits = {item.refund.pk: item.refund.customer_transaction for item in gift_proof.recoveries} if gift_proof else {}
     evidence = getattr(order, '_provider_refund_evidence', None)
     if evidence and (not provider or evidence['account_id'] != account.pk):
         evidence = None
@@ -1087,6 +1098,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                          'transaction_id': credit.pk}
+        if precise_gift and (detailed or customer_owner):
+            credit = gift_credits.get(row.pk)
+            item['wallet_credit'] = ({'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                      'transaction_id': credit.pk} if credit else None)
         if include_coupon_results or (account and account.account_type == 'BOSS' and (account.pk == order.customer_account_id or customer_owner)):
             # Only events explicitly recorded at refund time are exposed;
             # old refunds have no reliable coupon-to-order link after restoration.
@@ -1202,13 +1217,11 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             data['income_breakdown_unavailable'] = True
         data['remaining_frozen_amount'] = evidence['frozen'] if evidence is not None else sum(r.amount-r.recovered_amount for r in IncomeHold.objects.filter(
             wallet_id__in=owned,income_transaction__order=order,released_at__isnull=True,cancelled_at__isnull=True))
-        if order.is_gift_snapshot:
-            from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
-            if gift_uses_precise_wallet(order):
-                data['income_coin_units_per_coin'] = COIN_HUNDREDTHS
-                if not precise_gift_history(order):
-                    for key in ('recovered_amount', 'net_income', 'referral_recovered_amount',
-                                'referral_net_income', 'remaining_frozen_amount'):
-                        data[key] = None
-                    data['income_breakdown_unavailable'] = True
+        if precise_gift:
+            data['income_coin_units_per_coin'] = COIN_HUNDREDTHS
+            if gift_proof is None:
+                for key in ('recovered_amount', 'net_income', 'referral_recovered_amount',
+                            'referral_net_income', 'remaining_frozen_amount'):
+                    data[key] = None
+                data['income_breakdown_unavailable'] = True
     return data

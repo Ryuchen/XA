@@ -293,6 +293,148 @@ class GiftIncomeClocksTest(APITestCase):
         self.assertEqual(replayed.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
         self.assertEqual(order.refund_records.count(), 1)
 
+    def test_precise_gift_partial_refunds_release_only_remaining_frozen_income(self):
+        self.exercise_precise_gift_partial_refunds()
+
+    def test_precise_gift_final_refund_returns_the_original_remainder(self):
+        self.exercise_precise_gift_partial_refunds(full=True)
+
+    def exercise_precise_gift_partial_refunds(self, *, full=False):
+        from django.db import connection, transaction
+
+        from common.mysql_test_support import mysql_settlement_time
+        from console.gift_roi import costs
+        from engagement.models import PointLedger
+
+        shop, first, second, bonus = self._precise_gift_wallets()
+        self.gift.price, self.gift.commission_rate = 2007, 7
+        self.gift.save(update_fields=['price', 'commission_rate'])
+        sent = self.clients[0].post('/api/orders/gifts/send/', {
+            'gift_service_id': self.gift.pk, 'quantity': 1, 'provider_id': self.accounts[1].pk,
+            'client_request_id': 'precise-partial-gift', 'expected_amount': 20070, 'coin_units_per_coin': 100,
+        }, format='json')
+        self.assertEqual(sent.data['code'], 0, sent.data)
+        order = Order.objects.get(pk=sent.data['data']['id'])
+        path = f'/api/admin/orders/{order.pk}/'
+
+        def preview(amount=None):
+            params = {'coin_units_per_coin': 100}
+            if amount is not None:
+                params['refund_amount'] = amount
+            return self.clients[2].get(path + 'refund-preview/', params)
+
+        self.assertEqual(preview(510).data['errorCode'], 'REFUND_INVALID_AMOUNT')
+        early_second = preview(700)
+        self.assertEqual(early_second.data['code'], 0, early_second.data)
+        requests = []
+
+        def post(amount, operation):
+            result = preview(amount)
+            self.assertEqual(result.data['code'], 0, result.data)
+            plan = result.data['data']
+            self.assertTrue(plan['eligible'], plan)
+            request = {'plan_token': plan['plan_token'], 'refund_amount': plan['refund_amount'],
+                       'coin_units_per_coin': 100, 'client_request_id': operation, 'reason': '核对隔离赠礼退款'}
+            result = self.clients[2].post(path + 'refund/', request, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            requests.append(request)
+            return order.refund_records.get(client_request_id=operation)
+
+        first_refund = post(500, 'gift-partial-first')
+        stale = self.clients[2].post(path + 'refund/', {
+            **requests[0], 'client_request_id': 'gift-partial-second', 'refund_amount': 700,
+            'plan_token': early_second.data['data']['plan_token'],
+        }, format='json')
+        self.assertEqual(stale.data['errorCode'], 'REFUND_PLAN_CHANGED')
+        self.assertEqual(order.refund_records.count(), 1)
+        second_refund = post(700, 'gift-partial-second')
+        for refund, amount, provider, store in ((first_refund, 500, 465, 35), (second_refund, 700, 651, 49)):
+            self.assertEqual((refund.amount, refund.customer_transaction.amount,
+                              refund.customer_transaction.coin_units_per_coin), (amount // 10, amount, 100))
+            self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount'),
+                                  [('HOLD', provider), ('INCOME', -provider), ('COMMISSION', -store)])
+        for endpoint, client in ((path, self.clients[2]), (f'/api/orders/orders/{order.pk}/', self.clients[0])):
+            detail = client.get(endpoint).data['data']
+            self.assertEqual([row['wallet_credit'] for row in detail['refund_summary']['records']], [
+                {'amount': 700, 'coin_units_per_coin': 100, 'transaction_id': second_refund.customer_transaction_id},
+                {'amount': 500, 'coin_units_per_coin': 100, 'transaction_id': first_refund.customer_transaction_id},
+            ])
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'PARTIALLY_REFUNDED'))
+        before = self.clients[1].get('/api/wallet/provider-benefits/').data['data']['gift_records'][0]
+        self.assertEqual((before['received_income'], before['frozen_income'], before['settlement_status']),
+                         (17550, 17550, 'PARTIALLY_REFUNDED_FROZEN'))
+        hold = IncomeHold.objects.get(income_transaction__order=order)
+        self.assertEqual((hold.amount, hold.recovered_amount, hold.cancelled_at), (18666, 1116, None))
+        damaged_line = second_refund.recovery_lines.get(source='COMMISSION')
+        with transaction.atomic():
+            Transaction.objects.filter(pk=damaged_line.reversal_transaction_id).update(coin_units_per_coin=10)
+            replay = self.clients[2].post(path + 'refund/', requests[0], format='json')
+            self.assertEqual(replay.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
+            self.assertIsNone(costs(order.pk, first_refund.created_at, timezone.now()))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            effects = {key: value for key, value in first_refund.benefit_effects.items()
+                       if key != 'wallet_coin_units_per_coin'}
+            order.refund_records.filter(pk=first_refund.pk).update(benefit_effects=effects)
+            Transaction.objects.filter(pk=first_refund.customer_transaction_id).update(coin_units_per_coin=10)
+            replay = self.clients[2].post(path + 'refund/', requests[0], format='json')
+            self.assertEqual(replay.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
+            transaction.set_rollback(True)
+        self.assertEqual(costs(order.pk, first_refund.created_at, timezone.now())['provider'], -1116)
+
+        if full:
+            last = post(None, 'gift-partial-final')
+            self.assertEqual(last.customer_transaction.amount, 18870)
+            order.refresh_from_db()
+            hold.refresh_from_db()
+            self.assertEqual((order.status, order.payment_status, hold.recovered_amount, hold.cancelled_by_refund_id),
+                             ('CANCELLED', 'REFUNDED', hold.amount, last.pk))
+            expected = (21401, 0, 0, 0)
+        else:
+            due = hold.release_at + timedelta(seconds=1)
+
+            def scan():
+                if connection.vendor == 'mysql':
+                    with mysql_settlement_time(due):
+                        return _release_due_income()
+                return release_due_income(now=due)
+
+            payment = order.transactions.get(tx_type='GIFT', amount__lt=0, reversal_of__isnull=True)
+            with transaction.atomic():
+                Transaction.objects.filter(pk=payment.pk).update(created_at=first_refund.created_at)
+                self.assertEqual(scan(), 0)
+                transaction.set_rollback(True)
+            self.assertEqual(scan(), 1)
+            self.assertEqual(scan(), 0)
+            hold.refresh_from_db()
+            self.assertEqual(hold.release_transaction.created_at, hold.released_at)
+            with transaction.atomic():
+                Transaction.objects.filter(pk=hold.release_transaction_id).update(created_at=hold.release_at - timedelta(seconds=1))
+                replay = self.clients[2].post(path + 'refund/', requests[0], format='json')
+                self.assertEqual(replay.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
+                transaction.set_rollback(True)
+            after = self.clients[1].get('/api/wallet/provider-benefits/').data['data']['gift_records'][0]
+            self.assertEqual((after['received_income'], after['frozen_income'], after['settlement_status']),
+                             (17550, 0, 'PARTIALLY_REFUNDED'))
+            expected = (2531, 17550, 0, 1320)
+        for request in requests:
+            replay = self.clients[2].post(path + 'refund/', request, format='json')
+            self.assertEqual(replay.data['code'], 0, replay.data)
+        self.assertEqual(order.refund_records.count(), len(requests))
+        for wallet in (self.boss_wallet, self.provider_wallet, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((self.boss_wallet.balance, self.provider_wallet.balance,
+                          self.provider_wallet.frozen_amount, shop.balance), expected)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        bonus.refresh_from_db()
+        self.assertEqual(first.remaining + second.remaining, expected[0] - bonus.remaining)
+        self.assertEqual((first.remaining, second.remaining), (1, 21000) if full else (0, 2131))
+        self.assertEqual(bonus.remaining, 400)
+        self.assertEqual(sum(PointLedger.objects.filter(order=order, kind='REFUND').values_list('amount', flat=True)),
+                         -2007 if full else -120)
+
     def test_open_aftersale_blocks_release_even_after_both_clocks_then_resolution_unblocks(self):
         self.configure(1,2)
         order = self.send('gift-clock-aftersale')

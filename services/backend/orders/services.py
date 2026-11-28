@@ -1399,8 +1399,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     native_gift = order.is_gift_snapshot and gift_uses_precise_wallet(order)
     if not native_gift:
         reject_precise_settlement_refund(order)
-    elif not settled or prior or amount != order.amount or negotiated is not None or not client_request_id:
-        raise RefundError('当前百分位礼物仅支持凭原操作号办理首笔全额退款', code='REFUND_INVALID_AMOUNT')
+    elif not settled or negotiated is not None or not client_request_id:
+        raise RefundError('百分位礼物须凭原冻结分账及操作号退款', code='REFUND_INVALID_AMOUNT')
     if zero_payment and settled:
         raise SettlementError('已结算的零支付订单请联系客服核对')
     full = prior+amount == order.amount

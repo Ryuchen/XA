@@ -54,7 +54,7 @@ def _evidence(case, refund, request, actor):
         'case_id': case.pk,
         'case_opened_at': case.created_at.isoformat(),
         'case_request_id': case.client_request_id,
-        'case_resolved_at': case.resolved_at.isoformat(),
+        'case_resolved_at': case.resolved_at.isoformat() if case.resolved_at else None,
         'order_id': order.pk,
         'refund_id': refund.pk,
         'client_request_id': refund.client_request_id,
@@ -132,6 +132,51 @@ def verify_case_origin(case, refund, request, actor):
     return None
 
 
+def verify_gift_case_origin(case, refund, request, actor):
+    from django.utils import timezone
+    from django.utils.dateparse import parse_datetime
+    from .precise_gift_refunds import posted_gift_refund
+
+    proof = posted_gift_refund(case.order, refund)
+    if not proof:
+        raise CaseRefundReview()
+    marker = refund.benefit_effects.get(MARKER)
+    if marker is None or (isinstance(marker, dict) and marker.get('case_opened_at') == case.created_at.isoformat()
+                          and marker.get('case_request_id') == case.client_request_id):
+        return verify_case_origin(case, refund, request, actor)
+    if (not isinstance(marker, dict)
+            or marker.get('request_fingerprint') != fingerprint_for(request.path, request.data)
+            or refund.operator_account_id != actor.pk or refund.operator_id != getattr(request.legacy_user, 'pk', None)):
+        raise CaseRefundConflict()
+    expected = _evidence(case, refund, request, actor)
+    for key in ('case_opened_at', 'case_request_id', 'case_resolved_at'):
+        expected[key] = marker.get(key)
+    if (not isinstance(case.history, list) or any(not isinstance(entry, dict) for entry in case.history)
+            or case.account_id != case.order.customer_account_id or expected != marker
+            or marker['original_sources'] is not None or not isinstance(marker['case_request_id'], str)
+            or not all(isinstance(marker[key], str) for key in ('case_opened_at', 'case_resolved_at'))):
+        raise CaseRefundReview()
+    opened, closed = (parse_datetime(marker[key]) for key in ('case_opened_at', 'case_resolved_at'))
+    if (not opened or not closed or timezone.is_naive(opened) or timezone.is_naive(closed)
+            or not opened <= refund.created_at <= refund.customer_transaction.created_at <= closed):
+        raise CaseRefundReview()
+    cumulative = sum(row.refund.amount for row in proof.recoveries if row.refund.pk <= refund.pk)
+    status = 'REFUNDED' if cumulative == case.order.amount else 'PARTIALLY_REFUNDED'
+    episode = [(index, entry) for index, entry in enumerate(case.history)
+               if entry.get('created_at') == marker['case_opened_at']
+               and entry.get('client_request_id') == marker['case_request_id']
+               and not any(entry.get(key) for key in ('affected_provider_account_ids', 'affected_segment_ids', 'addon_payment_id'))]
+    starts = [(i, row['reason']) for i, row in episode if row.get('status') == 'OPEN' and not row.get('resolved_at') and 'reason' in row]
+    ends = [(i, row['reason']) for i, row in episode if row.get('status') == status and row.get('operator_id') == actor.pk
+            and row.get('resolved_at') == marker['case_resolved_at'] and row.get('resolution') == refund.reason and 'reason' in row]
+    audit = (refund.operator_id, actor.pk, request.path, 'POST', 200, marker)
+    if (len(starts) != 1 or len(ends) != 1 or starts[0][0] >= ends[0][0] or starts[0][1] != ends[0][1]
+            or list(audits_for(refund).values_list('operator_id', 'operator_account_id', 'path', 'method',
+                                                 'status_code', 'request_body')[:2]) != [audit]):
+        raise CaseRefundReview()
+    return marker
+
+
 def _verify_full_refund(case, refund):
     order, credit = case.order, refund.customer_transaction
     if (order.status != order.Status.CANCELLED or order.payment_status != order.PaymentStatus.REFUNDED
@@ -165,9 +210,11 @@ def recover_case_refund(view, request, case_id, request_id):
                 order=case.order, client_request_id=request_id).first()
             if refund is None:
                 return None
-            marker = verify_case_origin(case, refund, request, actor)
-            if (case.status != 'REFUNDED' or case.affected_provider_account_ids or case.affected_segment_ids
-                    or not _supports_full_restoration(case.order)):
+            from .gift_wallet_evidence import gift_uses_precise_wallet
+            precise_gift = case.order.is_gift_snapshot and gift_uses_precise_wallet(case.order)
+            marker = (verify_gift_case_origin if precise_gift else verify_case_origin)(case, refund, request, actor)
+            if not precise_gift and (case.status != 'REFUNDED' or case.affected_provider_account_ids
+                                     or case.affected_segment_ids or not _supports_full_restoration(case.order)):
                 return None
             if marker is None:
                 from rest_framework.serializers import CharField
@@ -175,8 +222,9 @@ def recover_case_refund(view, request, case_id, request_id):
                 amount = refund_amount_in_order_units(case.order, request.data.get('refund_amount'), request_id,
                     units=request.data.get('coin_units_per_coin'))
                 resolution = CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
-                replay_refund(case.order, request_id, amount, resolution, operator_account=actor)
-            _verify_full_refund(case, refund)
+                replay_refund(case.order, request_id, amount, resolution, operator_account=actor, case_id=case.pk)
+            if not precise_gift:
+                _verify_full_refund(case, refund)
             data = view.get_serializer(case).data
     except (DatabaseError, AfterSale.DoesNotExist) as exc:
         raise WalletBookGateUnavailable() from exc

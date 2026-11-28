@@ -1464,6 +1464,120 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNone(Wallet.objects.get(pk=buyer['wallet'].pk).account_id)
             self.assertFalse(Wallet.objects.filter(account=missing).exists())
 
+    def test_precise_gift_case_refunds_recover_original_episode_during_book_pause(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+        from threading import Barrier
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from orders.models import AfterSale, OrderRefund
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.income import release_due_income
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            ORDER_REFUND_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+
+        def ok(response):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']
+
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            gift = GiftLifecycleMySQLTest._store(self, store, host)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                staff_user = make_console_user(['order:view', 'order:refund'])
+                staff = get_or_create_account_for_legacy_user(staff_user)
+                staff_user.admin_membership.account = staff
+                staff_user.admin_membership.save(update_fields=['account'])
+                auth, _ = issue_account_tokens(staff)
+                switch = 'gift-multiple-case-cutover'
+                self.assertTrue(pause_wallet_writes(switch))
+                self.assertTrue(convert_live_wallets(pause_request_id=switch)['changed'])
+                self.assertTrue(resume_wallet_writes(switch, expected_coin_units=100))
+            operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {auth}')
+            send = GiftLifecycleMySQLTest.single(gift, 'gift-multiple-case-payment')
+            order = ok(gift['client'].post('/api/orders/gifts/send/', {
+                **send, 'expected_amount': send['expected_amount'] * 10, 'coin_units_per_coin': 100,
+            }, format='json'))
+            buyer_case_path = f"/api/orders/orders/{order['id']}/aftersale/"
+            quote_path = f"/api/admin/orders/{order['id']}/refund-preview/"
+
+            def open_case(episode):
+                return ok(gift['client'].post(buyer_case_path, {
+                    'reason': '核对赠礼实付金额', 'client_request_id': f'gift-case-episode-{episode}',
+                }, format='json'))['id']
+
+            def confirmation(amount, episode):
+                quote = ok(operator.get(quote_path, {'refund_amount': amount, 'coin_units_per_coin': 100}))
+                self.assertTrue(quote['eligible'], quote)
+                return {'refund_amount': amount, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                        'resolution': '按原本金及收益办理', 'client_request_id': f'precise-gift-case-refund-{episode}'}
+
+            case_id = open_case(1)
+            case_path = f'/api/admin/aftersales/{case_id}/refund/'
+            first = confirmation(500, 1)
+            ready = Barrier(2, timeout=10)
+
+            def submit():
+                try:
+                    ready.wait()
+                    return APIClient(**operator.defaults).post(case_path, first, format='json')
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                attempts = [workers.submit(submit), workers.submit(submit)]
+                results = [ok(attempt.result(timeout=25)) for attempt in attempts]
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0]['status'], 'PARTIALLY_REFUNDED')
+            self.assertEqual(open_case(2), case_id)
+            second = confirmation(700, 2)
+            with store_context(store):
+                pause = 'gift-case-original-receipt'
+                self.assertTrue(pause_wallet_writes(pause))
+            replay = operator.post(case_path, first, format='json')
+            self.assertEqual(ok(replay)['status'], 'OPEN')
+            wrong = operator.post(case_path, {**first, 'refund_amount': 600}, format='json')
+            self.assertEqual((wrong.status_code, wrong.data['errorCode']), (409, 'REFUND_REQUEST_CONFLICT'))
+            blocked = operator.post(case_path, second, format='json')
+            self.assertEqual((blocked.status_code, blocked.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            with store_context(store):
+                self.assertEqual(AfterSale.objects.get(pk=case_id).status, 'OPEN')
+                self.assertEqual(OrderRefund.objects.filter(order_id=order['id']).count(), 1)
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            self.assertEqual(ok(operator.post(case_path, second, format='json'))['status'], 'PARTIALLY_REFUNDED')
+            self.assertEqual(ok(operator.post(case_path, first, format='json'))['status'], 'PARTIALLY_REFUNDED')
+            with store_context(store):
+                rows = OrderRefund.objects.filter(order_id=order['id']).order_by('pk')
+                self.assertEqual(list(rows.values_list('amount', 'customer_transaction__amount',
+                                                       'customer_transaction__coin_units_per_coin')),
+                                 [(50, 500, 100), (70, 700, 100)])
+                hold = IncomeHold.objects.get(income_transaction__order_id=order['id'])
+                self.assertEqual(hold.recovered_amount, 960)
+                with mysql_settlement_time(hold.release_at + timedelta(seconds=1)):
+                    self.assertEqual(release_due_income(), 1)
+                    self.assertEqual(release_due_income(), 0)
+                hold.refresh_from_db()
+                self.assertEqual((hold.release_transaction.amount, hold.release_transaction.created_at,
+                                  hold.release_transaction.coin_units_per_coin), (15840, hold.released_at, 100))
+            self.assertEqual(ok(operator.post(case_path, first, format='json'))['status'], 'PARTIALLY_REFUNDED')
+
     def test_due_income_task_defers_one_store_and_releases_original_gift_after_conversion(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

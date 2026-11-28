@@ -1158,11 +1158,11 @@ class OrderSerializer(EntityNumberModelSerializer):
             if (not account or account.account_type != ClubAccount.AccountType.PROVIDER
                     or not self._income_identity_matches(obj.provider_id, obj.provider_account_id)):
                 return None
-            from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
+            from .gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
             if not gift_uses_precise_wallet(obj):
                 return None
-            proof = precise_gift_posting(obj)
-            amount = proof.income.amount if proof else None
+            proof = precise_gift_history(obj)
+            amount = proof.provider_net if proof else None
             return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
                     'posted_at': obj.settled_at if proof else None}
         assignment = self._requester_assignment(obj)

@@ -57,7 +57,7 @@ def _precise_income_rows(orders):
             if order.is_gift_snapshot:
                 credit = gift.income if gift else None
                 known = bool(credit and (account_id, user_id) == (credit.wallet.account_id, credit.wallet.user_id))
-                income = credit.amount if known else None
+                income = gift.provider_net if known else None
                 units = credit.coin_units_per_coin if known else COIN_HUNDREDTHS
             else:
                 proof = precise_provider_income(order, account_id, user_id, include_addons=False)

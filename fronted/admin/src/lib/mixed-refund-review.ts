@@ -10,6 +10,7 @@ type MixedRefund = {
   reason: string
   wallet_credit_amount: number
   coin_units_per_coin: 100
+  refund_amount?: number
   points_hundredths?: number
 }
 
@@ -22,6 +23,7 @@ export function pendingMixedRefund(orderId: number): MixedRefund | null {
         value.client_request_id !== review.requestId || !value.client_request_id ||
         typeof value.plan_token !== "string" || typeof value.reason !== "string" ||
         !Number.isSafeInteger(value.wallet_credit_amount) || value.wallet_credit_amount <= 0 ||
+        (value.refund_amount !== undefined && value.refund_amount !== value.wallet_credit_amount) ||
         (value.points_hundredths !== undefined && (value.path !== `/admin/orders/${orderId}/refund/` ||
          !Number.isSafeInteger(value.points_hundredths) || value.points_hundredths <= 0))) continue
     return value
@@ -34,13 +36,14 @@ export async function reviewedMixedRefund(intent: MixedRefund, resume: boolean) 
   if (!descriptor) throw new Error("原退款入口待核对。")
   const isCase = intent.path.startsWith("/admin/aftersales/")
   const readOrder = `/orders/${intent.order_id}/`
+  const explicitAmount = intent.refund_amount ?? (intent.points_hundredths !== undefined ? intent.wallet_credit_amount : null)
   try {
     await trackReview(intent.path, {...descriptor, path: `/orders?detail=${intent.order_id}`},
       intent.client_request_id, async () => {
         const result = await adminClient.requestEnvelope(intent.path, {method: "POST", data: {
           client_request_id: intent.client_request_id, plan_token: intent.plan_token,
           ...(isCase ? {resolution: intent.reason} : {reason: intent.reason}),
-          ...(intent.points_hundredths !== undefined ? {refund_amount: intent.wallet_credit_amount,
+          ...(explicitAmount !== null ? {refund_amount: explicitAmount,
             coin_units_per_coin: HUNDREDTH_COIN_UNIT} : {}),
         }})
         const order = isCase ? (await request({url: readOrder})).data : result.data

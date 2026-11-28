@@ -239,7 +239,8 @@ class ProviderBenefitRecordsView(APIView):
             has_credit=Exists(credits),
             has_precise_gift=gift_has_precise_flow(),
             assignment_settled_at=Subquery(own_assignments.values('settled_at')[:1]),
-        ).select_related('customer', 'customer_account', 'service', 'source_order').order_by('-completed_at', '-created_at', '-id')
+        ).exclude(precise_gifts & ~Q(provider_account=request.account)).select_related(
+            'customer', 'customer_account', 'service', 'source_order').order_by('-completed_at', '-created_at', '-id')
         gift_totals = gift_orders.aggregate(
             total=Count('id'), amount=Sum('amount'), income=Sum('received_income'),
             income_hundredths=Sum('received_hundredths'),
@@ -307,22 +308,26 @@ class ProviderBenefitRecordsView(APIView):
                     settlement_status = 'REFUNDED'
                 else:
                     amount, estimated = -proof.payment.amount, proof.income.amount
-                    received = proof.income.amount
+                    received = proof.provider_net
+                    recovered = estimated - received
+                    partial = order.payment_status == 'PARTIALLY_REFUNDED'
                     saved_hold = IncomeHold.objects.filter(income_transaction=proof.income).first()
                     hours = max(order.gift_aftersale_hours, order.gift_freeze_hours)
                     needs_hold = bool(estimated and hours)
                     if bool(saved_hold) != needs_hold or (saved_hold and (
-                            saved_hold.cancelled_at or saved_hold.recovered_amount or saved_hold.amount != estimated
+                            (bool(saved_hold.cancelled_at) != (recovered == estimated))
+                            or saved_hold.recovered_amount != recovered or saved_hold.amount != estimated
                             or saved_hold.account_business_cycle != order.gift_provider_business_cycle
                             or saved_hold.release_at != order.completed_at + timedelta(hours=hours)
                             or not valid_freeze_transaction(saved_hold)
                             or (saved_hold.released_at and not valid_release_transaction(saved_hold)))):
                         settlement_status, frozen_income = 'CHECK_REQUIRED', None
-                    elif saved_hold and not saved_hold.released_at:
-                        settlement_status, frozen_income = 'FROZEN', saved_hold.amount
+                    elif saved_hold and not saved_hold.released_at and not saved_hold.cancelled_at:
+                        settlement_status = 'PARTIALLY_REFUNDED_FROZEN' if partial else 'FROZEN'
+                        frozen_income = received
                         release_at = saved_hold.release_at
                     else:
-                        settlement_status, frozen_income = 'SETTLED', 0
+                        settlement_status, frozen_income = ('PARTIALLY_REFUNDED' if partial else 'SETTLED'), 0
             gift_records.append({
                 'id': order.id,
                 'order_no': order.order_no,

@@ -234,8 +234,9 @@ def cash_gap_service_precedes_gift_hold(hold, profile, clock, *, recover=False):
 
 
 def gift_hold_has_priority_evidence(hold, clock):
-    from orders.gift_wallet_evidence import gift_uses_precise_wallet
+    from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
     from .income import PRIORITY_GIFT_FREEZE_REMARK
+    from .models import RefundDepositDeficit
     from .money import COIN_HUNDREDTHS
 
     source, freeze = hold.income_transaction, hold.freeze_transaction
@@ -244,6 +245,13 @@ def gift_hold_has_priority_evidence(hold, clock):
         source.coin_units_per_coin == COIN_HUNDREDTHS or gift_uses_precise_wallet(order))
     if precise and source.coin_units_per_coin != COIN_HUNDREDTHS:
         raise ValidationError('待补差礼物收益与订单原记账单位不符')
+    if precise and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        proof = precise_gift_history(order)
+        if (not proof or proof.income.pk != source.pk or proof.provider_net != hold.amount - hold.recovered_amount
+                or hold.released_at or hold.cancelled_at or proof.provider_net <= 0
+                or RefundDepositDeficit.objects.filter(account_id=hold.wallet.account_id, remaining__gt=0).exists()):
+            raise ValidationError('部分退款礼物的剩余冻结或押金补差顺序待核对')
+        return True
     valid = _uncontested_gift_hold(hold, now=clock.at)
     if (not valid and precise
             and ((order.gift_aftersale_hours, order.gift_freeze_hours) == (0, 0)

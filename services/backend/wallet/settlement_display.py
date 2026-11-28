@@ -314,8 +314,8 @@ def precise_order_income(order):
         if gift_uses_precise_wallet(order):
             proof = precise_gift_history(order)
             return {'coin_units_per_coin': COIN_HUNDREDTHS,
-                    'provider_income': proof.income.amount if proof else None,
-                    'shop_income': (proof.shop.amount if proof.shop else 0) if proof else None}
+                    'provider_income': proof.provider_net if proof else None,
+                    'shop_income': proof.shop_net if proof else None}
     funded = _precise_direct_subsidy(order)
     if funded:
         from orders.subsidy_wallet import precise_subsidy_income
@@ -467,6 +467,10 @@ def _order_settlement_status(order):
         from .reporting import subsidy_agreement_evidence_valid
         if not subsidy_agreement_evidence_valid(order):
             return REVIEW
+    if order.is_gift_snapshot:
+        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
+        if gift_uses_precise_wallet(order):
+            return SETTLED if precise_gift_history(order) else REVIEW
     if order.payment_status != 'PAID':
         return REVIEW
     if order._display_has_refund or any(entry['bad'] for entry in order._display_entries):
@@ -478,10 +482,6 @@ def _order_settlement_status(order):
         if data['expected_income'] is None or bool(order.settled_at) != bool(data['posted_at']):
             return REVIEW
         return SETTLED if data['posted_at'] else WAITING
-    if order.is_gift_snapshot:
-        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_posting
-        if gift_uses_precise_wallet(order):
-            return SETTLED if precise_gift_posting(order) else REVIEW
     precise = _precise_projection(order) if not getattr(order, '_display_order_only', False) else None
     if precise is not None:
         plan, shares, _ = precise

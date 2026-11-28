@@ -1,5 +1,6 @@
 """Read the exact committed wallet split of a gift without changing its receipt."""
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from django.conf import settings
 from django.db.models import Exists, OuterRef, Prefetch, Q
@@ -9,12 +10,31 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .settlement import compute_split
 
+if TYPE_CHECKING:
+    from .models import OrderRefund
+
+
+@dataclass(frozen=True)
+class GiftRecovery:
+    refund: 'OrderRefund'
+    provider_amount: int
+    shop_amount: int
+
 
 @dataclass(frozen=True)
 class GiftWalletEvidence:
     payment: Transaction
     income: Transaction
     shop: Transaction | None
+    recoveries: tuple[GiftRecovery, ...] = ()
+
+    @property
+    def provider_net(self):
+        return self.income.amount - sum(row.provider_amount for row in self.recoveries)
+
+    @property
+    def shop_net(self):
+        return (self.shop.amount if self.shop else 0) - sum(row.shop_amount for row in self.recoveries)
 
 
 def gift_wallet_units(order):
@@ -57,26 +77,26 @@ def _gift_flows(transactions):
         gift_reversed=Exists(Transaction.objects.filter(reversal_of_id=OuterRef('pk')))).order_by('pk')
 
 
-def precise_gift_posting(order, *, draft_refund_id=None, posted_refund=None):
+def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
     """Only the precise gift writer opts into this evidence."""
+    from .refunds import proportional_targets
+
     units = gift_wallet_units(order)
+    refunded = sum(row.amount for row in posted_refunds)
+    if not 0 <= refunded <= order.amount:
+        return None
+    expected_status = ((order.Status.CANCELLED, order.PaymentStatus.REFUNDED) if refunded == order.amount
+                       else (order.Status.COMPLETED, order.PaymentStatus.PARTIALLY_REFUNDED if refunded
+                             else order.PaymentStatus.PAID))
     if (type(units) is not int or units != COIN_HUNDREDTHS or not order.is_gift_snapshot or order.amount <= 0
             or order.amount != order.original_amount or type(order.unit_price_snapshot) is not int
             or order.amount != order.unit_price_snapshot * order.game_rounds
-            or (order.status, order.payment_status) != (
-                (order.Status.CANCELLED, order.PaymentStatus.REFUNDED) if posted_refund
-                else (order.Status.COMPLETED, order.PaymentStatus.PAID))
+            or (order.status, order.payment_status) != expected_status
             or not order.customer_account_id or not order.provider_account_id or not order.gift_provider_business_cycle
             or order.inviter_commission or not order.completed_at or order.settled_at != order.completed_at
             or any(type(hours) is not int or hours < 0 for hours in (order.gift_aftersale_hours, order.gift_freeze_hours))):
         return None
-    if posted_refund:
-        refunds = getattr(order, '_gift_wallet_refunds', None)
-        if refunds is None:
-            refunds = list(order.refund_records.all()[:2])
-        if posted_refund.order_id != order.pk or [row.pk for row in refunds] != [posted_refund.pk]:
-            return None
-    else:
+    if not posted_refunds:
         has_refund = (order.gift_has_refund if hasattr(order, 'gift_has_refund') and not draft_refund_id
                       else order.refund_records.exclude(pk=draft_refund_id).exists())
         if has_refund:
@@ -85,23 +105,26 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refund=None):
     flows = getattr(order, '_gift_wallet_flows', None)
     if flows is None:
         flows = list(_gift_flows(order.transactions.all()))
-    reversal_ids = set(posted_refund.recovery_lines.values_list('reversal_transaction_id', flat=True)) if posted_refund else set()
+    from .models import RefundRecoveryLine
+    recovered = dict(RefundRecoveryLine.objects.filter(refund__in=posted_refunds)
+                     .values_list('reversal_transaction_id', 'original_transaction_id')) if posted_refunds else {}
+    receipt_ids = {row.customer_transaction_id for row in posted_refunds}
     if any(row.status == Transaction.Status.SUCCESS and (
-            (row.reversal_of_id and row.pk not in reversal_ids) or row.tx_type == Transaction.TxType.INCOME
-            or (posted_refund and row.tx_type in (Transaction.TxType.EARNINGS_RELEASE, Transaction.TxType.DEPOSIT,
-                                                  Transaction.TxType.DEPOSIT_INCOME))
-            or (row.tx_type == Transaction.TxType.REFUND and
-                (not posted_refund or row.pk != posted_refund.customer_transaction_id))) for row in flows):
+            (row.reversal_of_id and row.pk not in recovered) or row.tx_type == Transaction.TxType.INCOME
+            or (posted_refunds and row.tx_type in (Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
+            or (row.tx_type == Transaction.TxType.REFUND and row.pk not in receipt_ids)) for row in flows):
         return None
     sources = getattr(order, '_gift_wallet_sources', None)
     if sources is None:
         sources = list(order.point_allocations.select_related('lot'))
     if (not sources or sum(row.amount for row in sources) != paid
             or any(row.lot.account_id != order.customer_account_id or row.amount <= 0
-                   or row.refunded_amount != (row.amount if posted_refund else 0)
-                   or row.released != bool(posted_refund)
                    or row.lot.kind not in ('PREPAID', 'RECHARGE') or row.source_gift_amount not in (0, None)
                    or (row.lot.kind == 'RECHARGE' and row.source_gift_amount is None) for row in sources)):
+        return None
+    targets = proportional_targets({row.pk: row.amount for row in sources},
+                                   convert_coin_units(refunded, LEGACY_COIN_UNITS, units))
+    if any(row.refunded_amount != targets[row.pk] or row.released != (targets[row.pk] == row.amount) for row in sources):
         return None
     split = compute_split(paid, order.commission_rate)
     flows = [row for row in flows if not row.reversal_of_id and row.tx_type in (
@@ -110,27 +133,28 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refund=None):
         return None
     payment, income, *shop_rows = flows
     shop = shop_rows[0] if shop_rows else None
+    reversed_ids = set(recovered.values())
     if (not _matches(payment, Transaction.TxType.GIFT, -paid, order.customer_account_id, order.customer_id)
             or not _matches(income, Transaction.TxType.GIFT, split.provider_income, order.provider_account_id,
-                            order.provider_id, reversed=bool(posted_refund))):
+                            order.provider_id, reversed=income.pk in reversed_ids)):
         return None
     if shop and (not _matches(shop, Transaction.TxType.SHOP_INCOME, split.shop_income, None, shop.wallet.user_id,
-                              reversed=bool(posted_refund))
+                              reversed=shop.pk in reversed_ids)
                  or not shop.wallet.user_id or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
         return None
     return GiftWalletEvidence(payment, income, shop)
 
 
-def precise_gift_history(order):
-    if order.payment_status != order.PaymentStatus.REFUNDED:
-        return precise_gift_posting(order)
+def precise_gift_history(order, *, draft_refund_id=None):
+    if order.payment_status == order.PaymentStatus.PAID:
+        return precise_gift_posting(order, draft_refund_id=draft_refund_id)
     refunds = getattr(order, '_gift_wallet_refunds', None)
-    if refunds is None:
-        refunds = list(order.refund_records.select_related('customer_transaction')[:2])
-    if len(refunds) != 1:
+    if refunds is None or draft_refund_id:
+        refunds = list(order.refund_records.exclude(pk=draft_refund_id).select_related('customer_transaction').order_by('pk'))
+    if not refunds:
         return None
-    from .precise_gift_refunds import posted_gift_refund
-    return posted_gift_refund(order, refunds[0])
+    from .precise_gift_refunds import verify_refunds
+    return verify_refunds(order, sorted(refunds, key=lambda row: row.pk))
 
 
 def _matches(entry, kind, amount, account_id, user_id, *, reversed=False):

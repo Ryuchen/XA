@@ -695,6 +695,11 @@ def release_due_income(*, now=None, limit=500):
                                        amount=remaining, coin_units_per_coin=units, tx_type=Transaction.TxType.EARNINGS_RELEASE,
                                        balance_before=before, balance_after=wallet.balance,
                                        remark='订单收益冻结到期解冻')
+            if (original_units == COIN_HUNDREDTHS and order_id and order.is_gift_snapshot
+                    and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED):
+                # Save the trusted store observation before committing this new ledger row.
+                Transaction.objects.filter(pk=released_tx.pk).update(created_at=now)
+                released_tx.created_at = now
             deficit_repayment = 0
             if deficit_enabled() and profile and profile.account_id and order_id and remaining:
                 from .refund_deposit import apply_released_income

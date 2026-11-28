@@ -178,6 +178,48 @@ test("a mixed refund retains its original request until the wallet credit is ver
   }
 })
 
+test("a gift after-sale recovery submits the same explicit amount and verifies the wallet credit", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { pendingMixedRefund, reviewedMixedRefund } = await import("./mixed-refund-review.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 39 } })
+  const intent = { path: "/admin/aftersales/12/refund/", order_id: 82, plan_token: "gift-partial-plan",
+    reason: "按礼物原本金部分退款", client_request_id: "gift-partial", coin_units_per_coin: 100 as const,
+    refund_amount: 500, wallet_credit_amount: 500 }
+  const submitted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      let data: unknown
+      if (init?.method === "POST") {
+        submitted.push(JSON.parse(String(init.body)))
+        if (submitted.length === 1) throw new TypeError("连接断开")
+        data = {id: 12}
+      } else {
+        data = {id: 82, refund_summary: {records: [{client_request_id: intent.client_request_id,
+          wallet_credit: {amount: 500, transaction_id: 79, coin_units_per_coin: submitted.length === 2 ? 10 : 100}}]}}
+      }
+      return new Response(JSON.stringify({code: 0, data}), {status: 200, headers: {"Content-Type": "application/json"}})
+    }
+    await assert.rejects(reviewedMixedRefund(intent, false))
+    assert.deepEqual(pendingMixedRefund(82), intent)
+    await assert.rejects(reviewedMixedRefund(pendingMixedRefund(82)!, true), /入账回执待核对/)
+    assert.deepEqual(pendingMixedRefund(82), intent)
+    await reviewedMixedRefund(pendingMixedRefund(82)!, true)
+    assert.equal(pendingMixedRefund(82), null)
+    const payload = {client_request_id: intent.client_request_id, plan_token: intent.plan_token,
+      resolution: intent.reason, refund_amount: 500, coin_units_per_coin: 100}
+    assert.deepEqual(submitted, [payload, payload, payload])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("a points refund keeps the original request until both assets are verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
