@@ -1,6 +1,7 @@
 """Original payment and income proof for an unpaid ordinary single-service agreement."""
 from datetime import timedelta
 
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
@@ -14,6 +15,7 @@ from .settlement import SettlementError, compute_provider_income
 FIXED_REFUND_VERSION = 'precise_fixed_refund_version'
 SELECTED_PRINCIPAL_REFUND_VERSION = 'precise_selected_principal_refund_version'
 CASH_DEPOSIT_RECOVERY_VERSION = 'precise_cash_deposit_recovery_version'
+VIP_RENEWAL_REFUND_VERSION = 'precise_vip_renewal_refund_version'
 
 
 def applies(order):
@@ -49,7 +51,35 @@ def cash_deposit_recovery_allowed(order, basis):
 
 
 def agreement_cycles(basis):
-    return (basis.get('selected_principal') or basis.get('fixed_commission')) if isinstance(basis, dict) else None
+    return (basis.get('selected_principal') or basis.get('fixed_commission')
+            or basis.get('vip_renewal')) if isinstance(basis, dict) else None
+
+
+def _vip_renewal_basis(order, plan, assignment, *, returned, verified_before):
+    from .models import OrderContinuation
+    from .precise_vip_discount import verify_terms
+
+    claim = OrderContinuation.objects.filter(continuation_order=order,
+        verified_by__account_type='STAFF').select_related('original_order').first()
+    participants = [{'provider_account_id': assignment.provider_account_id, 'provider_id': assignment.provider_id,
+                     'provider_business_cycle': assignment.provider_business_cycle}]
+    if (not claim or not claim.has_staff_verification() or not claim.verification_request_id
+            or claim.participants != participants or not order.business_cycle or order.funding_terms is not None
+            or claim.customer_id != order.customer_account_id or claim.business_cycle != order.business_cycle
+            or claim.original_order.customer_account_id != claim.customer_id
+            or claim.original_order.business_cycle != claim.business_cycle or claim.original_order.is_gift_snapshot
+            or claim.original_order.source_order_id or not claim.original_order.created_at < order.created_at
+            or not plan.payment.created_at <= claim.submitted_at <= claim.verified_at <= verified_before):
+        raise ValidationError('百分位协商退款的原续单关联待核对')
+    try:
+        terms = verify_terms(order, plan, [assignment], returned=returned)
+    except SettlementError as exc:
+        raise ValidationError('百分位协商退款的原折扣签名待核对') from exc
+    return terms, {'version': 1, 'continuation_id': claim.pk, 'original_order_id': claim.original_order_id,
+                   'verified_by_id': claim.verified_by_id, 'verified_at': claim.verified_at.isoformat(),
+                   'verification_request_id': claim.verification_request_id,
+                   'customer_business_cycle': claim.business_cycle, 'provider_business_cycle': assignment.provider_business_cycle,
+                   'vip_signature': plan.vip_discount_terms['signature']}
 
 
 def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_field=None, row_amount_fields=()):
@@ -66,7 +96,7 @@ def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_fiel
     return result
 
 
-def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=()):
+def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_settlement import verify_plan
@@ -94,6 +124,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     if requested is None:
         requested = order.amount
     partial = requested < order.amount
+    vip = plan.vip_discount_terms is not None
     if (partial or selected) and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
             operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
             to_status=order.Status.GRABBED, reason='老板指定陪玩').exists():
@@ -103,8 +134,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             or not 0 <= rate < 100 or not assignment.provider_business_cycle
             or assignment.provider_income != compute_provider_income(order.amount, mode, rate, legacy_deduction)
             or order.provider_income != assignment.provider_income or order.shop_income != order.amount - order.provider_income
-            or ((rate or partial or fixed or selected) and
-                (order.original_amount != order.amount or order.inviter_account_id or order.inviter_id))):
+            or ((rate or partial or fixed or selected or vip) and
+                ((order.original_amount != order.amount and not (partial and vip))
+                 or order.inviter_account_id or order.inviter_id))
+            or (vip and (not partial or fixed or selected))):
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
     requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     to_reconcile = requested_hundredths if refund else 0
@@ -127,7 +160,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         except SettlementError as exc:
             raise ValidationError('百分位原分账待核对') from exc
     fixed_deduction = convert_coin_units(legacy_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    provider_amount = compute_provider_income(paid, mode, rate, fixed_deduction)
+    vip_terms, vip_basis = (_vip_renewal_basis(order, plan, assignment, returned=to_reconcile,
+                                            verified_before=proposal_at or timezone.now()) if vip else (None, None))
+    provider_amount = (vip_terms['provider_coin_hundredths'] if vip_terms
+                       else compute_provider_income(paid, mode, rate, fixed_deduction))
     retained = provider_amount - requested_hundredths
     if partial and retained < 0:
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
@@ -158,6 +194,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     result = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': share.pk,
             'scope': share.provider_account_id, 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
             'started_at': order.in_service_at.isoformat()}
+    if vip_basis:
+        result['vip_renewal'] = vip_basis
     if fixed or selected:
         if not order.business_cycle:
             raise ValidationError('原付款缺少老板业务周期')
@@ -243,15 +281,18 @@ def verify_refund(execution):
             raise ValidationError('陪玩百分位退款承担记录待核对')
         share = shares[0]
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
-    basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions)
+    basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions,
+                      proposal_at=proposal.created_at)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
     selected = basis.get('selected_principal')
+    vip = basis.get('vip_renewal')
     effects = refund.benefit_effects
     if (basis != proposal.precise_basis or not isinstance(effects, dict)
             or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)
             or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != selected['version'] if selected
-                else SELECTED_PRINCIPAL_REFUND_VERSION in effects)):
+                else SELECTED_PRINCIPAL_REFUND_VERSION in effects)
+            or (effects.get(VIP_RENEWAL_REFUND_VERSION) != vip['version'] if vip else VIP_RENEWAL_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     expected_refund_ids = {tx.pk}
@@ -404,6 +445,18 @@ def requires_selected_principal_refund_proof(refund, order=None):
     return (isinstance(effects, dict) and SELECTED_PRINCIPAL_REFUND_VERSION in effects
             or order.funding_terms is not None and order.in_service_at and bool(refund.negotiated_allocation)
             and order.transactions.filter(tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
+
+
+def requires_vip_renewal_refund_proof(refund):
+    effects = refund.benefit_effects
+    return (isinstance(effects, dict) and VIP_RENEWAL_REFUND_VERSION in effects
+            or refund.order.in_service_at and uses_precise_vip_payment(refund.order))
+
+
+def uses_precise_vip_payment(order):
+    return (OrderPreciseSettlement.objects.filter(order=order, vip_discount_terms__isnull=False).exists()
+            or order.boss_discount and order.transactions.filter(tx_type=Transaction.TxType.PAY,
+                coin_units_per_coin=COIN_HUNDREDTHS).exists())
 
 
 def verified_precise_refund_credit(refund, *, basis_key, money_locked=False):

@@ -11,7 +11,7 @@ from .settlement import SettlementError, compute_provider_income
 _SALT = 'orders.precise-vip-price.v1'
 
 
-def _terms(order, payment, assignment, boss_type_id, rate):
+def _terms(order, payment, assignment, boss_type_id, rate, *, returned=0):
     from .models import OrderStatusLog
 
     store = current_store()
@@ -38,7 +38,9 @@ def _terms(order, payment, assignment, boss_type_id, rate):
         sources = verified_sources(order, snapshot, lock=False)
     except ValidationError as exc:
         raise SettlementError('会员折扣订单的原本金待核对') from exc
-    if not snapshot.vip_enabled or any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+    if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS or not snapshot.vip_enabled
+            or any(row.kind != 'PREPAID' for row in sources)
+            or sum(row.refunded_amount for row in sources) != returned):
         raise SettlementError('会员折扣订单的原本金待核对')
     return {'version': 1, 'store': store.slug, 'payment_id': payment.pk, 'buyer_account_id': order.customer_account_id,
             'boss_type_id': boss_type_id, 'rate': rate, 'original_coin_hundredths': original,
@@ -72,7 +74,7 @@ def capture_terms(order, payment, assignment):
     return {**terms, 'signature': signing.dumps(terms, salt=_SALT, compress=True)}
 
 
-def verify_terms(order, plan, assignments):
+def verify_terms(order, plan, assignments, *, returned=0):
     saved = plan.vip_discount_terms
     if len(assignments) != 1 or not isinstance(saved, dict) or not isinstance(saved.get('signature'), str):
         raise SettlementError('会员折扣的原分账条款待核对')
@@ -80,7 +82,7 @@ def verify_terms(order, plan, assignments):
         original = signing.loads(saved['signature'], salt=_SALT)
     except signing.BadSignature as exc:
         raise SettlementError('会员折扣的原分账签名待核对') from exc
-    expected = _terms(order, plan.payment, assignments[0], saved.get('boss_type_id'), saved.get('rate'))
+    expected = _terms(order, plan.payment, assignments[0], saved.get('boss_type_id'), saved.get('rate'), returned=returned)
     if original != expected or saved != {**expected, 'signature': saved['signature']}:
         raise SettlementError('会员折扣的原分账条款待核对')
     if plan.shop_income != expected['shop_coin_hundredths']:

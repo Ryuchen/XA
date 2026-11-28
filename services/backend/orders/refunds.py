@@ -48,18 +48,22 @@ def posted_settlement(order):
 
 def reject_precise_settlement_refund(order):
     from .precise_settlement_models import OrderPreciseSettlementShare
+    from .precise_negotiation import uses_precise_vip_payment
     if order.is_gift_snapshot:
         from .gift_wallet_evidence import gift_wallet_units
         if gift_wallet_units(order) != LEGACY_COIN_UNITS or order.transactions.filter(
                 tx_type=Transaction.TxType.GIFT, coin_units_per_coin=COIN_HUNDREDTHS).exists():
             raise RefundError('百分位礼物须按原付款和冻结收益核对退款', code='REFUND_LEDGER_INCOMPLETE')
-    if (order.commission_type == 'FIXED' and order.transactions.filter(
+    fixed = (order.commission_type == 'FIXED' and order.transactions.filter(
             tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists()
-            or OrderPreciseSettlementShare.objects.filter(settlement__order=order, commission_type='FIXED').exists()):
+            or OrderPreciseSettlementShare.objects.filter(settlement__order=order, commission_type='FIXED').exists())
+    vip_renewal = uses_precise_vip_payment(order) and hasattr(order, 'continuation_claim')
+    if fixed or vip_renewal:
         if (order.in_service_at or Order.objects.filter(pk=order.pk, status__in=['IN_SERVICE', 'COMPLETED']).exists()
                 or order.status_logs.filter(action='START', to_status='IN_SERVICE').exists()
                 or order.work_stints.filter(started_at__isnull=False).exists()):
-            raise RefundError('已开工的百分位固定抽成订单须核对原陪玩待结和本次承担',
+            raise RefundError('已开工的百分位会员折扣续单须通过协商核对原分账和本次承担' if vip_renewal
+                              else '已开工的百分位固定抽成订单须核对原陪玩待结和本次承担',
                               code='REFUND_LEDGER_INCOMPLETE')
     if (OrderPreciseSettlementShare.objects.filter(settlement__order=order, posted_at__isnull=False).exists()
             or order.transactions.filter(tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME],

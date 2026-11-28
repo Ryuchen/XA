@@ -13,8 +13,7 @@ from .refunds import current_refund_staff
 
 
 def _recover_signed_principal(case_id, proposal_id, request_id, request):
-    """Reconcile a first ordinary refund with no wallet or deposit burden on the provider."""
-    from wallet.models import Transaction
+    """Reconcile an ordinary principal refund funded by original pending earnings."""
     from .financial_lock import lock_existing_order_money
     from .legacy_negotiation_wallet import supports_original_order
     from .models import NegotiationExecution, NegotiationFollowupLink
@@ -24,44 +23,29 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
     from .settlement import SettlementError
 
     receipts = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
-        proposal__precise_basis__isnull=True, refund_id__isnull=False, termination_processed_at__isnull=False)
+        refund_id__isnull=False, termination_processed_at__isnull=False).filter(
+            Q(proposal__precise_basis__isnull=True) | Q(proposal__precise_basis__vip_renewal__version=1))
     try:
         if not receipts.exists():
             return None
         with transaction.atomic():
             order, case = _lock_case(case_id)
-            if (case.addon_payment_id or not supports_original_order(order)
-                    or NegotiationFollowupLink.objects.filter(order=order).exists()
+            if (case.addon_payment_id or NegotiationFollowupLink.objects.filter(order=order).exists()
                     or order.funding_allocations.exclude(kind='PREPAID').exists()):
                 return None
             lock_existing_order_money()
             receipt = receipts.select_for_update().first()
             if not receipt:
                 return None
+            legacy = receipt.proposal.precise_basis is None
+            if legacy and not supports_original_order(order):
+                return None
             refund = receipt.refund
             if (receipt.operator_id != request.account.pk or refund.client_request_id != request_id
                     or refund.operator_id != getattr(request.legacy_user, 'pk', None)):
                 raise ValidationError('退款操作凭证不匹配，请联系原经办人核对')
-            share = list(receipt.shares.select_for_update().values(
-                'pending_deduction', 'wallet_deduction', 'deposit_deduction')[:2])
-            if (len(share) != 1 or share[0]['wallet_deduction'] or share[0]['deposit_deduction']
-                    or share[0]['pending_deduction'] != refund.amount or receipt.rounding_to_store_units):
+            if legacy and not _verify_legacy_principal(order, receipt, refund):
                 return None
-            credit = receipt.customer_transaction
-            payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY)[:2])
-            if (not credit or len(payments) != 1 or not 0 < refund.amount < order.amount
-                    or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
-                    or list(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
-                        .values_list('pk', flat=True)) != [credit.pk]
-                    or refund.customer_transaction_id not in (None, credit.pk)
-                    or not receipt.accepted_at <= refund.created_at <= credit.created_at <= receipt.created_at):
-                raise ValidationError('协商退款资金凭证待核对')
-            payment = payments[0]
-            if (payment.wallet_id != credit.wallet_id or payment.status != Transaction.Status.SUCCESS
-                    or payment.coin_units_per_coin != LEGACY_COIN_UNITS or payment.amount != -order.amount
-                    or payment.balance_after != payment.balance_before + payment.amount
-                    or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > receipt.accepted_at):
-                raise ValidationError('协商退款原付款凭证待核对')
             verify_execution(receipt)
             verify_termination_evidence(receipt)
             response = execution_response(receipt)
@@ -72,6 +56,32 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
     current_refund_staff(request.account)
     request._request._business_audit_recorded = True
     return response
+
+
+def _verify_legacy_principal(order, receipt, refund):
+    from wallet.models import Transaction
+
+    share = list(receipt.shares.select_for_update().values(
+        'pending_deduction', 'wallet_deduction', 'deposit_deduction')[:2])
+    if (len(share) != 1 or share[0]['wallet_deduction'] or share[0]['deposit_deduction']
+            or share[0]['pending_deduction'] != refund.amount or receipt.rounding_to_store_units):
+        return False
+    credit = receipt.customer_transaction
+    payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY)[:2])
+    if (not credit or len(payments) != 1 or not 0 < refund.amount < order.amount
+            or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
+            or list(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
+                .values_list('pk', flat=True)) != [credit.pk]
+            or refund.customer_transaction_id not in (None, credit.pk)
+            or not receipt.accepted_at <= refund.created_at <= credit.created_at <= receipt.created_at):
+        raise ValidationError('协商退款资金凭证待核对')
+    payment = payments[0]
+    if (payment.wallet_id != credit.wallet_id or payment.status != Transaction.Status.SUCCESS
+            or payment.coin_units_per_coin != LEGACY_COIN_UNITS or payment.amount != -order.amount
+            or payment.balance_after != payment.balance_before + payment.amount
+            or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > receipt.accepted_at):
+        raise ValidationError('协商退款原付款凭证待核对')
+    return True
 
 
 def _completed(case_id, proposal_id, request_id, operator_id):

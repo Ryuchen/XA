@@ -58,7 +58,8 @@ def verify_refund_wallet_event(refund):
     from orders.refunds import RefundError
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.precise_negotiation import (
-        requires_fixed_refund_proof, requires_selected_principal_refund_proof, verified_precise_refund_credit,
+        requires_fixed_refund_proof, requires_selected_principal_refund_proof,
+        requires_vip_renewal_refund_proof, verified_precise_refund_credit,
     )
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from orders.settlement import SettlementError
@@ -72,6 +73,8 @@ def verify_refund_wallet_event(refund):
         return verified_precise_refund_credit(refund, basis_key='selected_principal')
     if requires_fixed_refund_proof(refund):
         return verified_precise_refund_credit(refund, basis_key='fixed_commission')
+    if requires_vip_renewal_refund_proof(refund):
+        return verified_precise_refund_credit(refund, basis_key='vip_renewal')
     if requires_staff_prestart_proof(refund):
         return verify_staff_prestart_refund(refund)
     if requires_cutover_proof(refund):

@@ -14,7 +14,7 @@ def _hundredths(amount, units):
     return convert_coin_units(amount, units, COIN_HUNDREDTHS)
 
 
-def _primary_credit(refund, payment):
+def _primary_credit(refund, payment, *, vip_settled_at=None):
     from console.payroll_refund_performance import verify_refund_wallet_event
     from .early_completion_returns import is_completion_refund
 
@@ -27,8 +27,13 @@ def _primary_credit(refund, payment):
         share = settled_refund_evidence(refund.order)
         if not share or share.execution.refund_id != refund.pk:
             raise ValueError('原协商返款凭证待核对')
+        if vip_settled_at and (not share.execution.proposal.precise_basis.get('vip_renewal')
+                              or share.execution.finalized_at != vip_settled_at):
+            raise ValueError('会员折扣续单的原协商结算待核对')
         credit = share.execution.customer_transaction
     else:
+        if vip_settled_at:
+            raise ValueError('会员折扣续单缺少原协商结算')
         credit = verify_refund_wallet_event(refund)
         if is_completion_refund(refund):
             from .precise_settlement import verify_plan
@@ -59,11 +64,13 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
 
     if team_fee_proof_required(order, payment) and not verify_team_fee_settlement(order, payment, settled_at):
         raise ValueError('双陪原分账待核对')
-    if vip_fee_proof_required(order, payment):
+    vip = vip_fee_proof_required(order, payment)
+    refunds = list(refunds)
+    if vip and not refunds:
         verify_fee_settlement(order, payment, settled_at)
     returned = 0
     for refund in refunds:
-        credit = _primary_credit(refund, payment)
+        credit = _primary_credit(refund, payment, vip_settled_at=settled_at if vip else None)
         if refund.created_at > settled_at or credit.created_at > settled_at:
             raise ValueError('原返款晚于结算')
         returned += _hundredths(credit.amount, credit.coin_units_per_coin)

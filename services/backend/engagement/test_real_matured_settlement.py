@@ -2809,6 +2809,119 @@ class MaturedSettlementRealTest(APITestCase):
     def test_vip_continuation_uses_deal_for_reward_below_threshold(self):
         self.exercise_vip_continuation_fee(price=20000, reward_expected=False)
 
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       ORDER_CONTINUATION_REWARD_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_vip_continuation_partial_refund_preserves_original_split_and_reprices_fee(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from orders.models import OrderContinuation, OrderContinuationReward
+        from orders.tasks import award_continuations
+        from rest_framework.exceptions import ValidationError
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(
+            fixture_wallet_conversion=True, vip_price=21000, before_start=True)
+        claim = OrderContinuation.objects.get(pk=claim_id)
+        original_fee = claim.original_order.platform_service_fees.get()
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'support:edit', 'roi:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/start/',
+                                 {'entry_image': flow.screenshot()}, format='multipart'))
+        self.login(self.admin)
+        direct_refund = self.client.post(f'/api/admin/orders/{order.pk}/refund/', {
+            'reason': '开工后的直接全退', 'client_request_id': 'vip-continuation-direct-refund',
+        }, format='json')
+        self.assertIn('会员折扣续单须通过协商', direct_refund.data['msg'])
+        self.assertFalse(order.refund_records.exists())
+        account_id = self.accounts[self.provider.pk].pk
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [account_id],
+            'reason': '续单部分服务退款', 'client_request_id': 'vip-continuation-refund-case',
+        }, format='json'))
+        base = f'/api/admin/aftersales/{case["id"]}/'
+        preview_query = {'refund_units': 500, 'coin_units_per_coin': 100}
+        denied = self.client.get(base + 'negotiation-preview/', preview_query)
+        self.assertEqual(denied.status_code, 400, denied.data)
+        self.assertIn('原续单关联待核对', denied.data['msg'])
+        self.ok(self.client.post(f'/api/admin/continuations/{claim_id}/', {
+            'decision': 'VERIFIED', 'note': '核对原服务与续单', 'client_request_id': 'vip-continuation-refund-review',
+        }, format='json'))
+        for invalid in ({'verified_at': timezone.now() + timedelta(days=1)}, {'verified_by_id': order.customer_account_id}):
+            with transaction.atomic():
+                OrderContinuation.objects.filter(pk=claim_id).update(**invalid)
+                denied = self.client.get(base + 'negotiation-preview/', preview_query)
+                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertIn('原续单关联待核对', denied.data['msg'])
+                self.assertFalse(order.refund_records.exists())
+                transaction.set_rollback(True)
+        preview = self.ok(self.client.get(base + 'negotiation-preview/', preview_query))
+        terms = preview['provider_terms'][0]
+        self.assertEqual((terms['original_income_units'], terms['burden_units'], terms['retained_units']),
+                         (168000, 500, 167500))
+        proposal = self.ok(self.client.post(base + 'negotiation-proposal/', {
+            'request_id': 'vip-continuation-refund-plan', 'expected_version': 0, 'refund_units': 500,
+            'coin_units_per_coin': 100, 'explanation': '保留已完成的续单服务',
+            'provider_terms': [{'account_id': account_id, 'retained_units': 167500}],
+        }, format='json'))
+        execution_path = base + 'negotiation-execution/'
+        execution_payload = {'proposal_id': proposal['id'], 'client_request_id': 'vip-continuation-refund-execute'}
+        self.assertNotEqual(self.client.post(execution_path, execution_payload, format='json').data['code'], 0)
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
+                {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        self.login(self.admin)
+        receipt = self.ok(self.client.post(execution_path, execution_payload, format='json'))
+        self.assertEqual(self.ok(self.client.post(execution_path, execution_payload, format='json')), receipt)
+        self.assertEqual(list(order.point_allocations.values_list('amount', 'refunded_amount')), [(189000, 500)])
+        self.login(self.provider)
+        report = ProviderReport.objects.get(order=order, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                 {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -189000, 100), ('REFUND', 500, 100), ('INCOME', 167500, 100), ('SHOP_INCOME', 21000, 100)])
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         (210000, 209500, 2095))
+        self.assertEqual(claim.original_order.platform_service_fees.get().pk, original_fee.pk)
+        self.assertEqual(claim.original_order.platform_service_fees.get().fee_coin_hundredths, 100)
+        self.assertEqual(award_continuations(), 0)
+        claim.refresh_from_db()
+        self.assertEqual(claim.reward_state, 'INELIGIBLE')
+        self.assertFalse(OrderContinuationReward.objects.filter(continuation=claim).exists())
+        self.login(self.admin)
+        self.assertEqual(self.ok(self.client.get(execution_path, execution_payload)), receipt)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), patch(
+                'orders.referral_refund_lifecycle.admit_wallet_write') as admit:
+            self.assertEqual(self.ok(self.client.post(execution_path, execution_payload, format='json')), receipt)
+            admit.assert_not_called()
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 2095)
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        period_path = '/api/admin/orders/platform-service-fees/'
+        self.assertEqual(self.ok(self.client.get(period_path, month))['net_coin_hundredths'], 2195)
+        refund = order.refund_records.get()
+        credit = verify_refund_wallet_event(refund)
+        self.assertEqual((credit.amount, credit.coin_units_per_coin), (500, 100))
+        start, end = credit.created_at, credit.created_at + timedelta(seconds=1)
+        self.assertEqual(period_revenue(start, end)['refunded_units'], 50)
+        with transaction.atomic():
+            plan = order.precise_settlement
+            type(plan).objects.filter(pk=plan.pk).update(vip_discount_terms={**plan.vip_discount_terms, 'signature': 'invalid'})
+            self.assertNotEqual(self.client.get(execution_path, execution_payload).status_code, 200)
+            self.assertIsNone(self._platform_service_fee_detail(order)['fee_coin_hundredths'])
+            self.assertIsNone(self.ok(self.client.get(period_path, month))['net_coin_hundredths'])
+            self.assertIn(order.pk, period_revenue(start, end)['invalid_order_ids'])
+            with self.assertRaises(ValidationError):
+                verify_refund_wallet_event(refund)
+            transaction.set_rollback(True)
+
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
                        ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def exercise_vip_continuation_fee(self, *, price, reward_expected):

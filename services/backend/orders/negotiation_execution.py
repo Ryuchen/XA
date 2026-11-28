@@ -15,7 +15,8 @@ from .models import NegotiationExecution, NegotiationExecutionShare, Negotiation
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
 from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION,
-                                  agreement_cycles, cash_deposit_recovery_allowed, exact_terms, terms_unit)
+                                  VIP_RENEWAL_REFUND_VERSION, agreement_cycles, cash_deposit_recovery_allowed,
+                                  exact_terms, terms_unit)
 from .refunds import authorized_refund, current_refund_staff
 
 
@@ -582,6 +583,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             refund.benefit_effects[FIXED_REFUND_VERSION] = 1
         if selected_principal:
             refund.benefit_effects[SELECTED_PRINCIPAL_REFUND_VERSION] = selected_principal['version']
+        if proposal.precise_basis.get('vip_renewal'):
+            refund.benefit_effects[VIP_RENEWAL_REFUND_VERSION] = proposal.precise_basis['vip_renewal']['version']
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
     if proposal.refund_units == order.amount:

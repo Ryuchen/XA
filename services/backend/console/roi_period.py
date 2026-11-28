@@ -193,7 +193,8 @@ def period_revenue(start, end):
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.precise_negotiation import (
-        requires_fixed_refund_proof, requires_selected_principal_refund_proof, verified_precise_refund_credit,
+        requires_fixed_refund_proof, requires_selected_principal_refund_proof,
+        requires_vip_renewal_refund_proof, verified_precise_refund_credit,
     )
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from rest_framework.exceptions import ValidationError
@@ -224,6 +225,11 @@ def period_revenue(start, end):
         elif requires_fixed_refund_proof(row):
             try:
                 verified_precise_refund_credit(row, basis_key='fixed_commission')
+            except ValidationError:
+                invalid.add(row.order_id)
+        elif requires_vip_renewal_refund_proof(row):
+            try:
+                verified_precise_refund_credit(row, basis_key='vip_renewal')
             except ValidationError:
                 invalid.add(row.order_id)
         elif requires_staff_prestart_proof(row):

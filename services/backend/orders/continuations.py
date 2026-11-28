@@ -138,9 +138,9 @@ class ContinuationClaimView(APIView):
                 or not _text(data['client_request_id'], 64)):
             return Response({'code': 400, 'msg': '请选择原订单并填写有效请求编号'}, status=400)
         from club_accounts.models import ClubAccount
-        account = ClubAccount.objects.select_for_update().get(pk=account.pk)
         orders = {o.pk: o for o in Order.objects.select_for_update().filter(
             pk__in=[order_id, data['original_order_id']]).order_by('pk')}
+        account = ClubAccount.objects.select_for_update().get(pk=account.pk)
         original, current = orders.get(data['original_order_id']), orders.get(order_id)
         if not _orders_valid(original, current, account):
             return Response({'code': 404, 'msg': '原订单或续单不属于当前账号周期'}, status=404)
