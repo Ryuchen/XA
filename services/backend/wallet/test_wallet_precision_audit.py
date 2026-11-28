@@ -789,6 +789,63 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertFalse(Wallet.objects.filter(account=unknown).exists())
             self.assertIsNone(Wallet.objects.get(user=legacy_user).account_id)
 
+    def test_provider_wallet_reads_preserve_units_and_do_not_bind_legacy_wallet(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_provider
+        from stores.models import StoreDomain
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
+        left, _ = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        StoreDomain.objects.update_or_create(hostname='sl.esports.club', defaults={'store': left, 'active': True})
+        with store_context(left):
+            for key, value in ((WALLET_COIN_UNITS_KEY, '100'), ('withdraw_tax_rate', '0')):
+                SystemConfig.objects.update_or_create(key=key, defaults={'value': value})
+            user = make_provider(deposit_mode='CASH', deposit_paid=25, deposit_paid_tail_hundredths=7)
+            provider = get_or_create_account_for_legacy_user(user)
+            profile = user.escort_profile
+            profile.account = provider
+            profile.save(update_fields=['account'])
+            wallet = Wallet.objects.get(user=user)
+            self.assertEqual((wallet.account_id, wallet.coin_units_per_coin), (None, 100))
+            Wallet.objects.filter(pk=wallet.pk).update(balance=12000)
+            Transaction.objects.create(wallet=wallet, tx_type=Transaction.TxType.INCOME,
+                amount=20, coin_units_per_coin=10, balance_before=0, balance_after=20)
+            Transaction.objects.create(wallet=wallet, tx_type=Transaction.TxType.INCOME,
+                amount=1, coin_units_per_coin=100, balance_before=200, balance_after=201)
+            token, _ = issue_account_tokens(provider)
+            uninitialized = ClubAccount.objects.create_account(username='wallet-provider-without-book', account_type='PROVIDER')
+            uninitialized_token, _ = issue_account_tokens(uninitialized)
+        client = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
+        income = client.get('/api/wallet/income/')
+        self.assertEqual(income.data['code'], 0, income.data)
+        self.assertEqual((income.data['data']['total_income'], income.data['data']['coin_units_per_coin']), (201, 100))
+        self.assertEqual([(row['amount'], row['coin_units_per_coin']) for row in income.data['data']['transactions']],
+                         [(1, 100), (20, 10)])
+        quote = client.get('/api/wallet/withdraw/', {'amount': 10009, 'coin_units_per_coin': 100})
+        self.assertEqual(quote.data['code'], 0, quote.data)
+        self.assertEqual((quote.data['data']['payout_fen'], quote.data['data']['retained_hundredths']), (1000, 9))
+        deposit = client.get('/api/wallet/deposit/')
+        self.assertEqual(deposit.data['code'], 0, deposit.data)
+        data = deposit.data['data']
+        self.assertEqual((data['deposit_paid'], data['coin_units_per_coin'], data['balance']), (257, 100, 12000))
+        self.assertEqual(data['refund_eligibility']['deposit_paid'], 257)
+        missing = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {uninitialized_token}')
+        for path in ('/api/wallet/income/', '/api/wallet/withdraw/'):
+            response = missing.get(path)
+            self.assertEqual((response.status_code, response.data.get('errorCode')), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
+        with store_context(left):
+            self.assertIsNone(Wallet.objects.get(pk=wallet.pk).account_id)
+            self.assertFalse(Wallet.objects.filter(account=uninitialized).exists())
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

@@ -129,8 +129,9 @@ class TopupView(APIView):
 class IncomeRecordsView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
+    @_wallet_book_read
     def get(self, request):
-        wallet, _ = _get_wallet(request)
+        wallet, _ = _wallet_for_overview(request)
         transactions = wallet.transactions.filter(
             tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.WITHDRAW, Transaction.TxType.WITHDRAW_TAIL]
         ).order_by('-created_at')[:50]
@@ -408,6 +409,7 @@ class WithdrawView(APIView):
 
     permission_classes = [IsClubAccountAuthenticated]
 
+    @_wallet_book_read
     def get(self, request):
         """返回提现配置与我的申请记录；带 ``?amount=`` 时附带一次服务端试算。
 
@@ -419,7 +421,7 @@ class WithdrawView(APIView):
         """
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可查看提现信息'})
-        wallet, _ = _get_wallet(request)
+        wallet, _ = _wallet_for_overview(request)
         requests_qs = WithdrawRequest.objects.filter(account=request.account).order_by('-created_at', '-id')
         page_info = None
         if 'requests_page' in request.query_params:
@@ -1240,13 +1242,14 @@ class DepositView(APIView):
             **service_clock_overview(),
         }
 
+    @_wallet_book_read
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可查看押金'})
         profile = EscortProfile.objects.filter(account=request.account).first()
         if profile is None:
             return Response({'code': 403, 'msg': '当前账号未创建大神资料'})
-        wallet, _ = _get_wallet(request)
+        wallet, _ = _wallet_for_overview(request)
         from console.deposit_refund import preview_deposit_refund
         data = self._overview(profile, wallet)
         data['refund_eligibility'] = preview_deposit_refund(profile)
