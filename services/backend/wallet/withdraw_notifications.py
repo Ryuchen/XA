@@ -39,15 +39,18 @@ def _verify_message_fact(row, event, platform_event=None):
     if event == 'submitted':
         return True
     if event == 'store_approved':
-        if not row.audited_at or not row.auditor_id or not row.auditor_account_id:
+        if not row.audited_at or not row.auditor_account_id:
             return False
         release = WithdrawalRelease.objects.filter(withdrawal=row).first()
+        if row.status == row.Status.STORE_APPROVED:
+            units = debit.wallet.coin_units_per_coin
+            return (not release and debit.status == Transaction.Status.PENDING and units >= row.coin_units_per_coin
+                    and debit.wallet.frozen_amount >= row.frozen_amount_in(units))
         if row.status in (row.Status.REJECTED, row.Status.CANCELLED):
             approval = WithdrawalPlatformEvent.objects.filter(withdrawal=row, action='approve').first()
             return bool(release and release.actor_kind == 'PLATFORM' and approval
                 and _verify_message_fact(row, 'platform_approved', approval))
-        return bool(row.status in (row.Status.STORE_APPROVED, row.Status.PLATFORM_APPROVED,
-                                   row.Status.PAYMENT_UNKNOWN, row.Status.PAID)
+        return bool(row.status in (row.Status.PLATFORM_APPROVED, row.Status.PAYMENT_UNKNOWN, row.Status.PAID)
             and not release and debit.status != Transaction.Status.FAILED)
     if platform_event is not None:
         action = platform_event.action

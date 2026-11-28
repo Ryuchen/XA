@@ -3,7 +3,42 @@ from django.utils import timezone
 from django.conf import settings
 from rest_framework.response import Response
 from stores.db import transaction
-from wallet.models import WithdrawRequest
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from wallet.models import WithdrawalRelease, WithdrawRequest
+
+
+def _same_review(row, request):
+    from .views import _withdraw_claim_is_current
+    return (row is not None and row.workflow_version == 2 and row.audited_at is not None
+            and row.auditor_account_id == request.account.pk and row.claimed_by_account_id == request.account.pk
+            and _withdraw_claim_is_current(row, request.data.get('expected_claimed_at')))
+
+
+def _approval_replay(view, request, row):
+    if not (_same_review(row, request) and row.status == WithdrawRequest.Status.STORE_APPROVED):
+        return None
+    from wallet.withdraw_notifications import _verify_message_fact
+    try:
+        verified = _verify_message_fact(row, 'store_approved')
+    except ValueError:
+        verified = False
+    if not verified:
+        return Response({'code': 409, 'msg': '原门店初审及冻结凭证待核对'}, status=409)
+    return Response({'code': 0, 'data': view.get_serializer(row).data, 'msg': '门店初审已通过'})
+
+
+def rejection_replay(view, request, row, reason):
+    if not (_same_review(row, request) and row.status == WithdrawRequest.Status.REJECTED and row.audit_remark == reason):
+        return None
+    from wallet.withdraw_notifications import _verify_message_fact
+    try:
+        verified = (WithdrawalRelease.objects.filter(withdrawal=row, reason=reason).exists()
+                    and _verify_message_fact(row, 'store_rejected'))
+    except ValueError:
+        verified = False
+    if not verified:
+        return Response({'code': 409, 'msg': '原门店驳回及解冻凭证待核对'}, status=409)
+    return Response({'code': 0, 'data': view.get_serializer(row).data, 'msg': '提现已驳回'})
 
 
 def store_approve(view, request, pk):
@@ -22,6 +57,13 @@ def store_approve(view, request, pk):
         except ProviderLifecycleError:
             return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
     with transaction.atomic():
+        try:
+            admit_wallet_write()
+        except WalletBookWritePaused:
+            replay = _approval_replay(view, request, WithdrawRequest.objects.filter(pk=pk).first())
+            if replay is not None:
+                return replay
+            raise
         if provider is not None:
             from club_accounts.provider_lifecycle import lock_provider_operation
             try:
@@ -34,10 +76,9 @@ def store_approve(view, request, pk):
         if row.workflow_version != 2:
             return Response({'code': 409, 'msg': '历史提现须先人工核实付款状态，不能直接审核'}, status=409)
         from .views import _withdraw_claim_is_current
-        if (row.status == WithdrawRequest.Status.STORE_APPROVED and row.auditor_account_id == request.account.pk
-                and row.claimed_by_account_id == request.account.pk
-                and _withdraw_claim_is_current(row, request.data.get('expected_claimed_at'))):
-            return Response({'code': 0, 'data': view.get_serializer(row).data, 'msg': '门店初审已通过'})
+        replay = _approval_replay(view, request, row)
+        if replay is not None:
+            return replay
         if row.status != WithdrawRequest.Status.PENDING:
             return Response({'code': 409, 'msg': '提现状态已变化，请刷新'}, status=409)
         from wallet.withdraw_lifecycle import matches_cycle

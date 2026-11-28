@@ -4886,10 +4886,20 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+        from .withdraw_initial import rejection_replay
+
         audit_remark = (request.data.get('audit_remark') or '').strip()[:255]
         if not audit_remark:
             return Response({'code': 400, 'msg': '请填写驳回原因'})
         with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                replay = rejection_replay(self, request, WithdrawRequest.objects.filter(pk=pk).first(), audit_remark)
+                if replay is not None:
+                    return replay
+                raise
             provider = None
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operation
@@ -4906,12 +4916,9 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': '提现所属陪玩已变化，请重新核对'}, status=409)
             if withdraw.workflow_version != 2:
                 return Response({'code': 409, 'msg': '历史提现须先人工核实付款状态，不能直接驳回'}, status=409)
-            if (withdraw.status == WithdrawRequest.Status.REJECTED
-                    and withdraw.auditor_account_id == request.account.pk
-                    and withdraw.claimed_by_account_id == request.account.pk
-                    and withdraw.audit_remark == audit_remark
-                    and _withdraw_claim_is_current(withdraw, request.data.get('expected_claimed_at'))):
-                return Response({'code': 0, 'data': self.get_serializer(withdraw).data, 'msg': '提现已驳回'})
+            replay = rejection_replay(self, request, withdraw, audit_remark)
+            if replay is not None:
+                return replay
             from wallet.withdraw_lifecycle import matches_cycle
             if not matches_cycle(withdraw):
                 return Response({'code': 409, 'msg': '提现申请账号周期待核对'}, status=409)

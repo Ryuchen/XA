@@ -912,6 +912,88 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount', 'coin_units_per_coin')
                              .get(pk=61001), (200, 1000, 10))
 
+    def test_store_withdrawal_review_defers_new_changes_and_replays_original_release(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user
+        from stores.models import StoreDomain
+        from wallet.models import SystemConfig, WalletBookWriteGate, WithdrawalRelease
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, _ = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False))
+        StoreDomain.objects.update_or_create(hostname='sl.esports.club', defaults={'store': left, 'active': True})
+        with store_context(left):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            account = ClubAccount.objects.create_account(username='store-review-wallet-owner', account_type='PROVIDER')
+            wallet = Wallet.objects.create(account=account, balance=10000)
+            token, _ = issue_account_tokens(account)
+            user = make_console_user(['withdraw:view', 'withdraw:audit'])
+            staff = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = staff
+            user.admin_membership.save(update_fields=['account'])
+            staff_token, _ = issue_account_tokens(staff)
+            for key, value in (('min_withdraw_amount', '0'), ('withdraw_tax_rate', '0'), ('withdraw_balance_threshold', '0')):
+                SystemConfig.objects.update_or_create(key=key, defaults={'value': value})
+        owner = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
+        reviewer = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+
+        def claim(key):
+            posted = owner.post('/api/wallet/withdraw/', {'amount': 1000, 'payee_method': 'WECHAT',
+                'payee_account': 'isolated-only', 'payee_name': '核对收款人', 'client_request_id': key}, format='json')
+            self.assertEqual(posted.data['code'], 0, posted.data)
+            pk = posted.data['data']['request']['id']
+            base = f'/api/admin/withdrawals/{pk}/'
+            claimed = reviewer.post(base + 'claim/', {}, format='json')
+            self.assertEqual(claimed.data['code'], 0, claimed.data)
+            return pk, base, {'expected_claimed_at': claimed.data['data']['claimed_at']}
+
+        initial_id, initial_path, initial = claim('isolated-book-store-initial')
+        rejected_id, rejected_path, rejection = claim('isolated-book-store-rejected')
+        pending_id, pending_path, pending = claim('isolated-book-store-pending')
+        reason = '隔离店内核对原提现'
+        self.assertEqual(reviewer.post(initial_path + 'approve/', initial, format='json').data['code'], 0)
+        rejection = {**rejection, 'audit_remark': reason}
+        self.assertEqual(reviewer.post(rejected_path + 'reject/', rejection, format='json').data['code'], 0)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('withdrawal-store-review-pause'))
+        pending_rejection = {**pending, 'audit_remark': reason}
+        for action, body in (('approve', pending), ('reject', pending_rejection)):
+            stopped = reviewer.post(f'{pending_path}{action}/', body, format='json')
+            self.assertEqual((stopped.status_code, stopped.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), stopped.data)
+        self.assertEqual(reviewer.post(initial_path + 'approve/', initial, format='json').data['code'], 0)
+        self.assertEqual(reviewer.post(rejected_path + 'reject/', rejection, format='json').data['code'], 0)
+        from stores.db import transaction
+
+        with store_context(left), transaction.atomic():
+            debit_id = WithdrawRequest.objects.get(pk=initial_id).transaction_id
+            Transaction.objects.filter(pk=debit_id).update(status='FAILED')
+            self.assertEqual(reviewer.post(initial_path + 'approve/', initial, format='json').status_code, 409)
+            WithdrawalRelease.objects.filter(withdrawal_id=rejected_id).update(actor_kind='PLATFORM', actor_account=None,
+                platform_actor_id='11111111-1111-1111-1111-111111111111')
+            self.assertNotEqual(reviewer.post(rejected_path + 'reject/', rejection, format='json').data['code'], 0)
+            transaction.set_rollback(True)
+        with store_context(left):
+            self.assertFalse(WithdrawalRelease.objects.filter(withdrawal_id=pending_id).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='withdrawal-store-review-pause')['changed'])
+            self.assertTrue(resume_wallet_writes('withdrawal-store-review-pause', expected_coin_units=100))
+        completed = reviewer.post(pending_path + 'reject/', pending_rejection, format='json')
+        self.assertEqual(completed.data['code'], 0, completed.data)
+        with store_context(left):
+            release = WithdrawalRelease.objects.get(withdrawal_id=pending_id)
+            self.assertEqual((release.amount, release.coin_units_per_coin,
+                              release.original_transaction.amount, release.original_transaction.coin_units_per_coin),
+                             (10000, 100, -1000, 10))
+            self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount').get(pk=wallet.pk), (90000, 10000))
+            self.assertTrue(self.audit(left)['balances_verified'])
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):
