@@ -44,7 +44,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             with clock:
                 self.assertTrue(process_order(order_id))
 
-    def authorize_store(self):
+    def authorize_store(self, *, renewal_offset=None):
         store = self.store
         actor = PlatformAccount.objects.create(username=f'service-fee-owner-{store.slug}',
                                                phone='13800001115', is_phone_verified=True)
@@ -53,13 +53,18 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         with store_context(store):
             owner = admin('service-fee-store-owner', super_admin=True)
         now = timezone.now()
+        initial_end = now + (timedelta(days=30) if renewal_offset is None else timedelta(days=2))
         license_, code = issue(AccessToken(token), store_slug=store.slug, tier='PRO', kind='INITIAL',
-            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=30), backdate_reason='隔离测试')
+            starts_at=now - timedelta(days=1), ends_at=initial_end, backdate_reason='隔离测试')
         _activate_after_verified_store_auth(store=store, actor_id=owner.pk, code=code)
+        if renewal_offset is not None:
+            renewal, code = issue(AccessToken(token), store_slug=store.slug, tier='PRO', kind='RENEW',
+                starts_at=initial_end + renewal_offset)
+            _activate_after_verified_store_auth(store=store, actor_id=owner.pk, code=code)
         from stores.license_status import status_for_store
         status = status_for_store(store, now=now + timedelta(days=4))
         self.assertEqual(status['status'], 'ACTIVE', (status['status'], status['current'], status['scheduled']))
-        return license_
+        return license_ if renewal_offset is None else (license_, renewal)
 
     def test_real_settlement_records_fee_precision_without_reducing_wallet_credits(self):
         license_ = self.authorize_store()
@@ -111,6 +116,69 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual((fee.status, fee.review_reason), ('REVIEW', 'LICENSE_UNCONFIRMED'))
         self.assertEqual(fee.original_coin_hundredths, 101000)
         self.assertIsNone(fee.fee_coin_hundredths)
+
+    def test_continuously_renewed_authority_records_both_grants(self):
+        self.assert_fee_uses_payment_grant(timedelta())
+
+    def test_early_renewal_without_a_gap_records_both_grants(self):
+        self.assert_fee_uses_payment_grant(-timedelta(hours=1))
+
+    def assert_fee_uses_payment_grant(self, renewal_offset):
+        from stores.license_status import status_for_store
+
+        initial, renewal = self.authorize_store(renewal_offset=renewal_offset)
+        order_id, _ = self.prepare()
+        self.settle(order_id)
+        order = Order.objects.get(pk=order_id)
+        fee = order.platform_service_fees.get()
+        original = status_for_store(self.store, now=fee.payment.created_at)['current']
+        at_settlement = status_for_store(self.store, now=order.settled_at)['current']
+        self.assertEqual((original['id'], at_settlement['id']), (str(initial.pk), str(renewal.pk)))
+        self.assertEqual((fee.status, fee.fee_coin_hundredths), ('ACCRUED', order.original_amount // 10))
+        self.assertEqual(fee.license_reference, str(initial.pk))
+        self.assertEqual(fee.license_terms, {**original, 'settlement_license': at_settlement})
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, order.shop_income)
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=order.settled_at):
+            self.assertFalse(process_order(order_id))
+        self.assertEqual(order.platform_service_fees.count(), 1)
+
+    def test_renewal_without_a_same_store_activation_receipt_keeps_fee_unknown(self):
+        _, renewal = self.authorize_store(renewal_offset=timedelta())
+        order_id, _ = self.prepare()
+        renewal.activation_events.update(store_slug='unverified-store')
+        self.settle(order_id)
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+
+    def test_renewal_with_conflicting_activation_receipts_keeps_fee_unknown(self):
+        _, renewal = self.authorize_store(renewal_offset=timedelta())
+        order_id, _ = self.prepare()
+        receipt = renewal.activation_events.get()
+        renewal.activation_events.create(store_slug=receipt.store_slug, actor_id=receipt.actor_id + 1)
+        self.settle(order_id)
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+
+    def test_renewal_with_activation_receipt_after_settlement_keeps_fee_unknown(self):
+        _, renewal = self.authorize_store(renewal_offset=timedelta())
+        order_id, _ = self.prepare()
+        renewal.activation_events.update(created_at=timezone.now() + timedelta(days=10))
+        self.settle(order_id)
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+
+    def test_renewal_with_active_period_gap_keeps_fee_unknown(self):
+        self.authorize_store(renewal_offset=timedelta(hours=1))
+        order_id, _ = self.prepare()
+        self.settle(order_id)
+        order = Order.objects.get(pk=order_id)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, order.shop_income)
 
     def test_directory_interface_failure_does_not_roll_back_core_settlement(self):
         self.authorize_store()

@@ -1,14 +1,20 @@
 """Authoritative online license status; does not yet provide offline caching."""
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Count, Exists, F, OuterRef, Subquery
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from .license_policy import FEATURE_DEFAULTS, LicenseGrant, evaluate_scheduled, feature_mode
-from .models import PlatformAuditEvent, PlatformLicenseSettings, Store, StoreLicenseCode, StoreLicenseSettings
+from .models import (PlatformAuditEvent, PlatformLicenseSettings, Store, StoreLicenseActivationAudit,
+                     StoreLicenseCode, StoreLicenseSettings)
 from .platform_accounts import _locked_actor
 
 MAX_GRACE_DAYS = 999999999
+
+
+def _activated_grants(store):
+    return (StoreLicenseCode.objects.filter(store=store, activated_at__isnull=False, voided_at__isnull=True)
+            .annotate(effective_at=Greatest(F('starts_at'), F('activated_at'))))
 
 
 def status_for_store(store, *, now=None):
@@ -17,8 +23,7 @@ def status_for_store(store, *, now=None):
     default_days = 7 if default_days is None else default_days
     override = StoreLicenseSettings.objects.filter(store=store).values_list('grace_days_override', flat=True).first()
     grace_days = default_days if override is None else override
-    activated = (StoreLicenseCode.objects.filter(store=store, activated_at__isnull=False, voided_at__isnull=True)
-                 .annotate(effective_at=Greatest(F('starts_at'), F('activated_at'))))
+    activated = _activated_grants(store)
     current = activated.filter(effective_at__lte=now).order_by('-effective_at', '-activated_at', '-id').first()
     future = activated.filter(effective_at__gt=now).order_by('effective_at', 'activated_at', 'id').first()
 
@@ -43,6 +48,36 @@ def _terms(row):
     return {'id': str(row.pk), 'kind': row.kind, 'tier': row.tier,
             'starts_at': row.starts_at.isoformat(), 'ends_at': row.ends_at.isoformat(),
             'effective_at': row.effective_at.isoformat()}
+
+
+def continuous_renewal_terms(store, *, paid_at, settled_at, settlement_terms):
+    """Return the original and each effective renewal through settlement."""
+    activations = StoreLicenseActivationAudit.objects.filter(license_code_id=OuterRef('pk'))
+    valid_activation = activations.filter(store_slug=store.slug, actor_id=OuterRef('activated_by_id'),
+                                          created_at__gte=OuterRef('activated_at'), created_at__lte=settled_at)
+    activation_count = activations.values('license_code_id').annotate(total=Count('pk')).values('total')
+    history = list(_activated_grants(store).filter(effective_at__lte=settled_at)
+                   .select_related('contract').annotate(activation_proved=Exists(valid_activation),
+                                                        activation_count=Subquery(activation_count))
+                   .order_by('-effective_at', '-activated_at', '-id'))
+    if not history or _terms(history[0]) != settlement_terms or settled_at >= history[0].ends_at:
+        return None
+    chain = []
+    successor = None
+    for grant in history:
+        if (not grant.activation_proved or grant.activation_count != 1
+                or not grant.contract or grant.contract.store_id != store.pk
+                or grant.effective_at >= grant.ends_at):
+            return None
+        if successor and (successor.kind != 'RENEW' or successor.tier != grant.tier
+                or not grant.effective_at < successor.effective_at <= grant.ends_at
+                or successor.ends_at <= grant.ends_at):
+            return None
+        chain.append(_terms(grant))
+        if grant.effective_at <= paid_at:
+            return list(reversed(chain)) if paid_at < grant.ends_at else None
+        successor = grant
+    return None
 
 
 def change_grace(token, *, days, store_id=None):

@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 
 from console.permissions import HasConsolePerm, IsConsoleUser
 from stores.context import current_database, current_store
-from stores.license_status import status_for_store
+from stores.license_status import continuous_renewal_terms, status_for_store
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
@@ -38,22 +38,28 @@ def _authorization(store, payment, settled_at):
     try:
         with directory_transaction.atomic(using='default'):
             decision = status_for_store(store, now=settled_at)
+            terms = decision['current']
+            if decision['status'] != 'ACTIVE' or not terms:
+                return {}, 'LICENSE_UNCONFIRMED'
+            effective_at = parse_datetime(terms['effective_at'])
+            if effective_at is None or timezone.is_naive(effective_at):
+                return {}, 'LICENSE_UNCONFIRMED'
+            if payment.created_at > settled_at:
+                return terms, 'PAYMENT_OUTSIDE_LICENSE'
+            if payment.created_at >= effective_at:
+                return terms, ''
+            history = continuous_renewal_terms(store, paid_at=payment.created_at, settled_at=settled_at,
+                                               settlement_terms=terms)
+            if not history or len(history) < 2:
+                return terms, 'PAYMENT_OUTSIDE_LICENSE'
+            evidence = {**history[0], 'settlement_license': history[-1]}
+            if len(history) > 2:
+                evidence['intermediate_renewals'] = history[1:-1]
+            return evidence, ''
     except (DatabaseError, InterfaceError):
         return {}, 'LICENSE_UNAVAILABLE'
-    except ValueError:
-        return {}, 'LICENSE_UNCONFIRMED'
-    terms = decision['current']
-    if decision['status'] != 'ACTIVE' or not terms:
-        return {}, 'LICENSE_UNCONFIRMED'
-    try:
-        effective_at = parse_datetime(terms['effective_at'])
     except (KeyError, TypeError, ValueError):
         return {}, 'LICENSE_UNCONFIRMED'
-    if effective_at is None or timezone.is_naive(effective_at):
-        return {}, 'LICENSE_UNCONFIRMED'
-    if not effective_at <= payment.created_at <= settled_at:
-        return terms, 'PAYMENT_OUTSIDE_LICENSE'
-    return terms, ''
 
 
 def _accrue(store, order, payment, settled_at, *, original, net_original, addon_settlement=None):

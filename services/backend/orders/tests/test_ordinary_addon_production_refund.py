@@ -914,6 +914,9 @@ class FundedLegacyAddonFeeTest(APITestCase):
     def test_two_paid_addons_have_separate_fees_when_one_is_fully_refunded(self):
         self.exercise_two_paid_addon_fees(returned=1000)
 
+    def test_addon_payments_keep_original_grant_after_continuous_renewal(self):
+        self.exercise_two_paid_addon_fees(returned=0, renewal=True)
+
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
         RECEIPT_USAGE_LEDGER_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
         SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
@@ -927,14 +930,15 @@ class FundedLegacyAddonFeeTest(APITestCase):
         ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_COMPLETION_INTERNAL_TESTING=False)
-    def exercise_two_paid_addon_fees(self, *, returned):
+    def exercise_two_paid_addon_fees(self, *, returned, renewal=False):
+        from datetime import timedelta
         from django.utils import timezone
         from orders.models import OrderAddonPayment
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
         from stores.db import transaction
         from wallet.models import Transaction
 
-        PlatformServiceFeeTests.authorize_store(self)
+        grants = PlatformServiceFeeTests.authorize_store(self, renewal_offset=timedelta() if renewal else None)
         order, first = self.exercise_paid_addon_without_refund(single=True, addon_refund=returned,
                                                                another_paid_addon=True)
         other = OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=first.pk).get()
@@ -955,6 +959,13 @@ class FundedLegacyAddonFeeTest(APITestCase):
             first.buyer_transaction_id: (first_fee, first_receipt, first_status),
             other.buyer_transaction_id: (200, receipt.pk, 'ACCRUED'),
         })
+        if renewal:
+            initial, renewed = grants
+            for fee in fees.values():
+                self.assertLess(fee.payment.created_at, initial.ends_at)
+                self.assertGreaterEqual(fee.settled_at, renewed.starts_at)
+                self.assertEqual(fee.license_reference, str(initial.pk))
+                self.assertEqual(fee.license_terms['settlement_license']['id'], str(renewed.pk))
         role = self.admin.admin_membership.roles.first()
         role.permissions = [*role.permissions, 'order:platform_fee_view']
         role.save(update_fields=['permissions'])
