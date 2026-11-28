@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from wallet.book_write_gate import admit_wallet_write
 from wallet.deposit_amounts import deposit_pool_balance
 from wallet.models import Transaction, get_platform_wallet
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -35,6 +36,7 @@ class ProviderPassRefundView(APIView):
             return Response({'code': 400, 'msg': '缺少有效的退款请求编号'})
 
         with transaction.atomic():
+            admit_wallet_write()
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operation
                 try:

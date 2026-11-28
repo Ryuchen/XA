@@ -33,6 +33,8 @@ from club_accounts.tokens import refresh_account_access_token
 from orders.models import GameCategory, Order, ServiceItem
 from orders.catalog import skill_service_q, visible_service_q
 from site_messages.utils import create_message
+from wallet.book_snapshot import read_addressed_wallet, wallet_book_read
+from wallet.book_write_gate import admit_wallet_write
 from wallet.models import (
     Transaction,
     get_pass_daily_price,
@@ -771,10 +773,12 @@ class ProviderPassView(APIView):
             return None
         return EscortProfile.objects.filter(account=request.account).prefetch_related('qualifications__game_category').first()
 
-    def _data(self, request, profile):
+    def _data(self, request, profile, *, wallet=None):
         from .pass_rules import pass_purchase_block_reason
         from .pass_points import available as points_payment_available
-        wallet = get_wallet(account=request.account, user=request.legacy_user)
+        if wallet is None:
+            lookup = read_addressed_wallet if settings.WALLET_BOOK_WRITE_GATE_ENABLED else get_wallet
+            wallet = lookup(account=request.account, user=request.legacy_user)
         units = wallet.coin_units_per_coin
         products = []
         for tier, label in EscortProfile.PassTier.choices:
@@ -825,6 +829,7 @@ class ProviderPassView(APIView):
             } for item in history],
         }
 
+    @wallet_book_read
     def get(self, request):
         profile = self._profile(request)
         if profile is None:
@@ -865,6 +870,7 @@ class ProviderPassView(APIView):
             return Response({'code': 400, 'msg': str(exc)}, status=400)
 
         with transaction.atomic():
+            admit_wallet_write()
             from .pass_license import status as pass_license_status, refusal
             denied = refusal(pass_license_status())
             if denied is not None:
@@ -1001,7 +1007,7 @@ class ProviderPassView(APIView):
             locked_profile.pass_expires_at = expires_at
             locked_profile.save(update_fields=['pass_tier', 'pass_expires_at'])
             result = fund_success(request, 'provider.pass', msg='通行证购买成功',
-                                  data=self._data(request, locked_profile))
+                                  data=self._data(request, locked_profile, wallet=wallet))
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda: notify_wallet_update(wallet))
 

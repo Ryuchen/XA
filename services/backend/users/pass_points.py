@@ -12,6 +12,7 @@ from orders.points_redemption_config import CONFIG_KEY, current_rules, parse_rul
 from orders.points_redemption_math import PointsRedemptionError, quote_points_redemption
 from stores.context import current_store
 from stores.db import transaction
+from wallet.book_snapshot import read_addressed_wallet, wallet_book_read
 from wallet.models import SystemConfig
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
@@ -98,6 +99,7 @@ class ProviderPassPointsQuoteView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
     throttle_scope = 'wallet_write'
 
+    @wallet_book_read
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩本人可查看通行证报价'}, status=403)
@@ -124,7 +126,8 @@ class ProviderPassPointsQuoteView(APIView):
         except (ValidationError, ValueError) as exc:
             message = str(exc.detail[0]) if isinstance(exc, ValidationError) else str(exc)
             return Response({'code': 400, 'msg': message}, status=400)
-        wallet = get_wallet(account=request.account, user=request.legacy_user)
+        lookup = read_addressed_wallet if settings.WALLET_BOOK_WRITE_GATE_ENABLED else get_wallet
+        wallet = lookup(account=request.account, user=request.legacy_user)
         units = wallet.coin_units_per_coin
         calculation = dict(terms['calculation'])
         for field in ('payable_units', 'discount_units'):

@@ -54,6 +54,224 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         call_command('audit_wallet_precision', store=store.slug, cutover_preflight=True, include_review_ids=True, stdout=stdout)
         return json.loads(stdout.getvalue())
 
+    def _pass_book_providers(self, names):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from console.points_redemption_config import save_points_terms
+        from engagement.models import MemberProfile
+        from orders.tests.factories import make_provider
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.services import get_wallet
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_PASS_POINTS_PAYMENT_ENABLED=True, POINTS_USAGE_SWITCHES_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        result = {}
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                save_points_terms(group_point_hundredths=10000, group_coin_units=10,
+                                  max_ratio_basis_points=5000, version=0, audit=lambda *_: None)
+                owners = {}
+                for name in names:
+                    user = make_provider(deposit_mode='EARNINGS')
+                    account = get_or_create_account_for_legacy_user(user)
+                    profile = user.escort_profile
+                    profile.account = account
+                    profile.save(update_fields=['account'])
+                    wallet = get_wallet(account=account, user=user)
+                    wallet.balance = 1000
+                    wallet.save(update_fields=['balance'])
+                    points = MemberProfile.objects.create(account=account, points_balance=30000)
+                    token, _ = issue_account_tokens(account)
+                    owners[name] = SimpleNamespace(account=account, profile=profile, wallet=wallet, points=points,
+                        client=APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {token}'))
+                result[store.slug] = owners
+        return result
+
+    def test_pass_writes_keep_original_receipts_during_wallet_book_cutover(self):
+        from datetime import timedelta
+
+        from engagement.models import PointLedger
+        from users.models import ProviderPassPurchase, ProviderPassRefund
+        from wallet.models import IdempotencyKey, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        owners = self._pass_book_providers(('buyer', 'queued'))
+        path = '/api/users/provider-pass/'
+        quote_body = {'tier': 'BRONZE', 'selected_point_hundredths': 20000}
+        buy = {'tier': 'BRONZE', 'days': 1, 'expected_daily_price': 200, 'coin_units_per_coin': 10,
+               'client_request_id': 'pass-wallet-purchase'}
+        refund = {'client_request_id': 'pass-wallet-refund'}
+        old_purchase = {**buy, 'client_request_id': 'pass-wallet-original'}
+        refund_paths = {}
+        old_receipts = {}
+        for store in self.stores:
+            owner = owners[store.slug]['queued']
+            quoted = owner.client.post(f'{path}points-quote/', quote_body, format='json')
+            self.assertEqual(quoted.data['code'], 0, quoted.data)
+            old_receipts[store.slug] = {**old_purchase, 'points_quote_token': quoted.data['data']['quote_token']}
+            bought = owner.client.post(path, old_receipts[store.slug], format='json')
+            self.assertEqual(bought.data['code'], 0, bought.data)
+            with store_context(store):
+                purchase = ProviderPassPurchase.objects.get(account=owner.account)
+                start = timezone.now() + timedelta(hours=2)
+                # First-release purchases activate now. Preserve the actual old
+                # payment and points, then represent one imported queued right.
+                purchase.starts_at, purchase.expires_at = start, start + timedelta(days=1)
+                purchase.save(update_fields=['starts_at', 'expires_at'])
+                owner.profile.pass_expires_at = purchase.expires_at
+                owner.profile.save(update_fields=['pass_expires_at'])
+                refund_paths[store.slug] = f'{path}{purchase.pk}/refund/'
+
+        buyer, queued = (owners[left.slug][name] for name in ('buyer', 'queued'))
+        buyer_quote = buyer.client.post(f'{path}points-quote/', quote_body, format='json')
+        self.assertEqual(buyer_quote.data['code'], 0, buyer_quote.data)
+        buy['points_quote_token'] = buyer_quote.data['data']['quote_token']
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('pass-book-cutover'))
+        left_buy = buyer.client.post(path, buy, format='json')
+        left_refund = queued.client.post(refund_paths[left.slug], refund, format='json')
+        for blocked in (left_buy, left_refund):
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'),
+                             (left_buy.data, left_refund.data))
+        restored = queued.client.post(path, old_receipts[left.slug], format='json')
+        self.assertEqual(restored.data['errorCode'], 'FUND_ALREADY_PROCESSED')
+        self.assertEqual(restored.data['fundResult']['data']['balance'], 820)
+        self.assertNotIn('coin_units_per_coin', restored.data['fundResult']['data'])
+        second = owners[right.slug]
+        other_buy = second['buyer'].client.post(path, {k: v for k, v in buy.items() if k != 'points_quote_token'}, format='json')
+        other_refund = second['queued'].client.post(refund_paths[right.slug], refund, format='json')
+        self.assertEqual((other_buy.data['code'], other_refund.data['code']), (0, 0))
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id__in=(buy['client_request_id'], refund['client_request_id'])).exists())
+            self.assertFalse(ProviderPassRefund.objects.exists())
+            buyer.wallet.refresh_from_db()
+            queued.wallet.refresh_from_db()
+            self.assertEqual((buyer.wallet.balance, queued.wallet.balance, get_platform_wallet().balance), (1000, 820, 180))
+            self.assertTrue(convert_live_wallets(pause_request_id='pass-book-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('pass-book-cutover', expected_coin_units=100))
+        stale = buyer.client.post(path, buy, format='json')
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'))
+        confirmed = {**buy, 'expected_daily_price': 2000, 'coin_units_per_coin': 100}
+        paid = buyer.client.post(path, confirmed, format='json')
+        returned = queued.client.post(refund_paths[left.slug], refund, format='json')
+        self.assertEqual((paid.data['code'], returned.data['code']), (0, 0), (paid.data, returned.data))
+        self.assertEqual((paid.data['data']['balance'], returned.data['data']['refunded_amount'],
+                          returned.data['data']['coin_units_per_coin'], returned.data['data']['points_returned']),
+                         (8200, 1800, 100, 20000))
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('pass-book-replay'))
+        old_after_cutover = queued.client.post(path, old_receipts[left.slug], format='json')
+        self.assertEqual(old_after_cutover.data, restored.data)
+        for client, route, body, applied in ((buyer.client, path, confirmed, paid),
+                                             (queued.client, refund_paths[left.slug], refund, returned)):
+            replayed = client.post(route, body, format='json')
+            self.assertEqual(replayed.data['errorCode'], 'FUND_ALREADY_PROCESSED', replayed.data)
+            self.assertEqual(replayed.data['fundResult'], applied.data)
+        conflict = queued.client.post(path, {**confirmed, 'client_request_id': refund['client_request_id']}, format='json')
+        self.assertEqual(conflict.data.get('errorCode'), 'REQUEST_ID_CONFLICT')
+        with store_context(left):
+            original = ProviderPassPurchase.objects.get(account=queued.account).transaction
+            posted = ProviderPassRefund.objects.get(purchase__account=queued.account)
+            self.assertEqual((original.amount, original.coin_units_per_coin), (-180, 10))
+            self.assertEqual((posted.provider_transaction.reversal_of_id, posted.provider_transaction.amount,
+                              posted.shop_transaction.amount, posted.shop_transaction.coin_units_per_coin),
+                             (original.pk, 1800, -1800, 100))
+            self.assertEqual((ProviderPassPurchase.objects.count(), ProviderPassRefund.objects.count()), (2, 1))
+            self.assertEqual(PointLedger.objects.filter(kind='PASS_POINTS_RETURN').count(), 1)
+            self.assertEqual(get_platform_wallet().balance, 1800)
+            self.assertTrue(resume_wallet_writes('pass-book-replay', expected_coin_units=100))
+
+    def test_pass_reads_keep_one_snapshot_and_do_not_bind_the_wallet(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        from stores.context import current_store
+        from users import pass_points
+        from users.views import ProviderPassView
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        owners = self._pass_book_providers(('reader',))
+        reader = owners[left.slug]['reader']
+        other = owners[right.slug]['reader']
+        path = '/api/users/provider-pass/'
+        quote_path = f'{path}points-quote/'
+        quote_body = {'tier': 'BRONZE', 'selected_point_hundredths': 20000}
+
+        may_continue, page_read, quote_read = Event(), Event(), Event()
+        original_profile = ProviderPassView._profile
+        original_preview = pass_points.preview
+
+        def pause_before_wallet(seen):
+            if current_store().slug == left.slug:
+                seen.set()
+                if not may_continue.wait(12):
+                    raise TimeoutError('通行证钱包快照等待超时')
+
+        def profile(view, request):
+            result = original_profile(view, request)
+            pause_before_wallet(page_read)
+            return result
+
+        def preview(*args):
+            result = original_preview(*args)
+            pause_before_wallet(quote_read)
+            return result
+
+        def call(operation, *args, **kwargs):
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                connections.close_all()
+
+        with (patch.object(ProviderPassView, '_profile', autospec=True, side_effect=profile),
+              patch('users.pass_points.preview', side_effect=preview),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            pending_page = pool.submit(call, reader.client.get, path)
+            pending_quote = pool.submit(call, reader.client.post, quote_path, quote_body, format='json')
+            try:
+                self.assertTrue(page_read.wait(10) and quote_read.wait(10))
+                self.assertEqual(other.client.get(path).data['data']['balance'], 1000)
+                with store_context(left):
+                    self.assertTrue(pause_wallet_writes('pass-book-read'))
+                    self.assertTrue(convert_live_wallets(pause_request_id='pass-book-read')['changed'])
+                    self.assertTrue(resume_wallet_writes('pass-book-read', expected_coin_units=100))
+            finally:
+                may_continue.set()
+            historical_page = pending_page.result(timeout=12).data['data']
+            historical_quote = pending_quote.result(timeout=12).data['data']
+        self.assertEqual((historical_page['balance'], historical_page.get('coin_units_per_coin', 10)), (1000, 10))
+        self.assertEqual((historical_quote['wallet_balance'], historical_quote['payable_units'],
+                          historical_quote.get('coin_units_per_coin', 10)), (1000, 180, 10))
+        current_page = reader.client.get(path).data['data']
+        current_quote = reader.client.post(quote_path, quote_body, format='json').data['data']
+        self.assertEqual((current_page['balance'], current_page['coin_units_per_coin']), (10000, 100))
+        self.assertEqual((current_quote['wallet_balance'], current_quote['payable_units'],
+                          current_quote['coin_units_per_coin']), (10000, 1800, 100))
+        # Isolate this read case from the conversion administrator's stricter
+        # prerequisite that every non-empty wallet already has its owner link.
+        with store_context(left):
+            Wallet.objects.filter(pk=reader.wallet.pk).update(account_id=None)
+        self.assertEqual(reader.client.get(path).data['data']['balance'], 10000)
+        self.assertEqual(reader.client.post(quote_path, quote_body, format='json').data['data']['wallet_balance'], 10000)
+        with store_context(left):
+            wallet = Wallet.objects.get(pk=reader.wallet.pk)
+            self.assertIsNone(wallet.account_id)
+
     def test_queued_order_update_uses_the_receiving_stores_book_unit(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import AsyncMock, patch
