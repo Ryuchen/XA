@@ -582,6 +582,10 @@ class OrderDetailView(APIView):
         if not context.get('_provider_pool_view'):
             data['early_completion_hours'] = detail_summary(
                 order, None if context.get('_staff_order_view') else account)
+        if (settings.WALLET_BOOK_WRITE_GATE_ENABLED and account.account_type == ClubAccount.AccountType.BOSS
+                and order.status == Order.Status.PENDING and order.payment_status == Order.PaymentStatus.PAID):
+            from .customer_wallet_cancellation import current_owner, supports_receipt
+            data['wallet_cancel_receipt_available'] = current_owner(account, order) and supports_receipt(order)
         return Response({'code': 0, 'data': data})
 
 
@@ -2347,6 +2351,17 @@ class CancelOrderView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def post(self, request, order_id):
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+        from .customer_wallet_cancellation import (CancellationReceiptConflict, REFUND_REASON, SCOPE,
+            current_owner, record_sources, recover_cancellation, request_key, supports_receipt, verify_paid_cancellation, wallet_credit)
+        from .direct_payment_models import DirectPaymentIntent
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        raw_reason = request.data.get('reason')
+        reason = raw_reason.strip()[:255] if isinstance(raw_reason, str) else ''
+        key = request_key(request) if book_enabled and request.account.account_type == ClubAccount.AccountType.BOSS else ''
+        replay = recover_cancellation(request, order_id, key, reason)
+        if replay is not None:
+            return replay
         from .grab_customer_review import replay_cancellation, request_cancellation
         replay = replay_cancellation(request, order_id)
         if replay is not None:
@@ -2361,9 +2376,13 @@ class CancelOrderView(APIView):
         if OrderGrabPoolOpeningIntent.objects.filter(order_id=order_id, state='REVIEW',
                                                       order__grab_pool_snapshot__isnull=True).exists():
             return request_cancellation(request, order_id, request_key=request.data.get('client_request_id'))
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            return Response({'code': 400, 'msg': '取消原因必须为文本'}, status=400)
         from .direct_payment import DirectPaymentCancellationUnconfirmed, require_cancel_channel_confirmation
-        reason = (request.data.get('reason') or '').strip()[:255]
+        external = book_enabled and DirectPaymentIntent.objects.filter(order_id=order_id).exists()
         refund_fact = {}
+        stored_response = None
+        record_receipt = False
 
         class GrabCancellationReroute(Exception):
             def __init__(self, route):
@@ -2373,6 +2392,10 @@ class CancelOrderView(APIView):
             from .ownership import owns_order_party
             if request.account.account_type != ClubAccount.AccountType.BOSS or not owns_order_party(order, request, 'customer'):
                 raise IllegalTransitionError('仅订单所属客户可取消')
+            if book_enabled and order.customer_account_id and not current_owner(request.account, order):
+                raise IllegalTransitionError('老板门店账号或订单周期已变化，请重新登录')
+            if external and not DirectPaymentIntent.objects.filter(order_id=order.pk).exists():
+                raise IllegalTransitionError('订单原付款渠道待核对')
             if order.status != Order.Status.PENDING:
                 raise IllegalTransitionError('订单已被接单，无法取消')
             # The opening worker uses this same order lock. Its round may have
@@ -2395,17 +2418,28 @@ class CancelOrderView(APIView):
                 from .points_service_timeout import refund_customer_cancel_locked
                 refund_fact['refund'] = refund_customer_cancel_locked(order, operator=request.legacy_user, operator_account=request.account)
                 order._points_cancel_refunded = True
+            elif record_receipt:
+                def claim_receipt():
+                    if not current_owner(request.account, order):
+                        raise IllegalTransitionError('老板门店账号或订单周期已变化，请重新登录')
+                    if not claim_fund_write(account=request.account, request_id=key, scope=SCOPE)[0]:
+                        raise CancellationReceiptConflict()
+                refund_fact['refund'] = _refund_to_customer(order, reason=REFUND_REASON, client_request_id=key,
+                    operator=request.legacy_user, operator_account=request.account, before_post=claim_receipt)
             else:
-                refund_fact['refund'] = _refund_to_customer(order, reason='客户取消订单')
+                refund_fact['refund'] = _refund_to_customer(order, reason=REFUND_REASON)
             order.cancel_reason = reason or '客户取消'
 
         try:
             with transaction.atomic(), ExitStack() as stack:
+                if book_enabled and not external:
+                    admit_wallet_write()
                 if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                     from console.payroll_event_barrier import lock_payment_refund_events
                     lock_payment_refund_events()
                 locked = Order.objects.select_for_update().get(pk=order_id)
                 pre_check(locked)
+                record_receipt = bool(key and locked.payment_status == Order.PaymentStatus.PAID and supports_receipt(locked))
                 from .applications import ApplicationError, _enter_assignment_scope
                 try:
                     _enter_assignment_scope(stack, locked)
@@ -2424,6 +2458,15 @@ class CancelOrderView(APIView):
                 )
                 from site_messages.order_customer_cancel_notice import prepare
                 prepare(order, refund=refund_fact.get('refund'))
+                success_msg = (f'订单已取消，款项已退回{current_currency_name()}余额'
+                    + ('，抵扣积分已退回' if getattr(order, '_points_cancel_refunded', False) else '')
+                    if order.payment_status == Order.PaymentStatus.REFUNDED and order.amount > 0 else '订单已取消')
+                if record_receipt:
+                    record_sources(order, refund_fact['refund'])
+                    refund = verify_paid_cancellation(order, request.account, key, reason)
+                    data = dict(OrderSerializer(order, context={'request': request}).data)
+                    data.update(client_request_id=key, wallet_credit=wallet_credit(refund))
+                    stored_response = fund_success(request, SCOPE, msg=success_msg, data=data)
         except GrabCancellationReroute as exc:
             # record_intent owns its outer transactions, so dispatch only
             # after the ordinary cancellation transaction has rolled back.
@@ -2436,7 +2479,15 @@ class CancelOrderView(APIView):
             return Response({'code': 404, 'msg': '订单不存在'})
         except DirectPaymentCancellationUnconfirmed as exc:
             return Response({'code': 409, 'errorCode': 'DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED', 'msg': str(exc)})
+        except (WalletBookWritePaused, CancellationReceiptConflict):
+            replay = recover_cancellation(request, order_id, key, reason)
+            if replay is not None:
+                return replay
+            raise
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
+            replay = recover_cancellation(request, order_id, key, reason)
+            if replay is not None:
+                return replay
             return Response({'code': 400, 'msg': str(exc) or '当前状态不允许取消'})
 
         transaction.on_commit(lambda: notify_order_update(order))
@@ -2451,11 +2502,9 @@ class CancelOrderView(APIView):
                 related_order_id=order.id,
             )
 
-        return Response({
+        return stored_response if stored_response is not None else Response({
             'code': 0,
-            'msg': (f'订单已取消，款项已退回{current_currency_name()}余额'
-                    + ('，抵扣积分已退回' if getattr(order, '_points_cancel_refunded', False) else '')
-                    if order.payment_status == Order.PaymentStatus.REFUNDED and order.amount > 0 else '订单已取消'),
+            'msg': success_msg,
             'data': OrderSerializer(order, context={'request': request}).data,
         })
 

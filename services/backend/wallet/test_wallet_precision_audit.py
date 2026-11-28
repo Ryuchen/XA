@@ -2367,6 +2367,126 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).count(), 1)
                 self.assertEqual(AddonRefundNotice.objects.filter(refund=refund, message__isnull=False).count(), 2)
 
+    def test_owner_pending_order_cancellation_waits_and_preserves_original_receipt(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.grab_round_facts import pool_exists
+        from orders.models import Order, OrderGrabPoolOpeningIntent
+        from site_messages.models import CustomerCancellationNotice
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        orders = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_order_matures_once_and_all_roles_see_settlement')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                fixture.ok(fixture.recharge(trade_no='book-owner-cancel-recharge', request_id='book-owner-cancel-recharge'))
+                fixture.login(fixture.boss)
+                paid = fixture.ok(fixture.client.post('/api/orders/create/', {
+                    'service_id': fixture.service.pk, 'support_contact_id': fixture.card.pk, 'dispatch_route': 'PUBLIC',
+                    'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'book-owner-cancel-payment',
+                }, format='json'))
+                order = Order.objects.get(pk=paid['id'])
+                self.assertEqual((order.status, order.payment_status), ('PENDING', 'PAID'))
+                self.assertFalse(pool_exists(order.pk))
+                self.assertFalse(OrderGrabPoolOpeningIntent.objects.filter(order=order).exists())
+                detail = fixture.ok(fixture.client.get(f'/api/orders/orders/{order.pk}/'))
+                self.assertTrue(detail['wallet_cancel_receipt_available'])
+                with transaction.atomic():
+                    OrderGrabPoolOpeningIntent.objects.create(order=order, payment=order.transactions.get(tx_type='PAY'),
+                        paid_amount=order.amount)
+                    detail = fixture.ok(fixture.client.get(f'/api/orders/orders/{order.pk}/'))
+                    self.assertFalse(detail['wallet_cancel_receipt_available'])
+                    transaction.set_rollback(True)
+                orders[store.slug] = (fixture, order.pk)
+
+        original_body = {'reason': '本次无需服务', 'client_request_id': 'book-owner-cancel-original'}
+
+        def cancel(store, body=None):
+            fixture, order_id = orders[store.slug]
+            return fixture.client.post(f'/api/orders/orders/{order_id}/cancel/', body or original_body, format='json')
+
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-owner-cancel-conversion'))
+        paused = cancel(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        with store_context(left):
+            order = Order.objects.get(pk=orders[left.slug][1])
+            self.assertEqual(order.status, 'PENDING')
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=original_body['client_request_id']).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='book-owner-cancel-conversion')['changed'])
+
+        right_fixture, _ = orders[right.slug]
+        original_right = right_fixture.ok(cancel(right))
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('book-owner-cancel-old-replay'))
+            self.assertTrue(convert_live_wallets(pause_request_id='book-owner-cancel-old-replay')['changed'])
+        self.assertEqual(right_fixture.ok(cancel(right)), original_right)
+        changed = cancel(right, {**original_body, 'reason': '更改原申请原因'})
+        self.assertEqual((changed.status_code, changed.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'))
+        with store_context(right):
+            credit_id = original_right['wallet_credit']['transaction_id']
+            Transaction.objects.filter(pk=credit_id).update(amount=9999)
+        damaged = cancel(right)
+        self.assertEqual((damaged.status_code, damaged.data.get('errorCode')), (409, 'FUND_RESULT_UNAVAILABLE'))
+        with store_context(right):
+            Transaction.objects.filter(pk=credit_id).update(amount=10000)
+            source = DefaultPaymentSource.objects.select_related('allocation__lot').get(snapshot__order_id=orders[right.slug][1])
+            allocation = source.allocation
+            other_lot = PointFundingLot.objects.create(account_id=allocation.lot.account_id,
+                source_key='damaged-cancellation-lot', kind=allocation.lot.kind, remaining=0, gift_remaining=0)
+            type(allocation).objects.filter(pk=allocation.pk).update(lot=other_lot)
+        damaged_sources = cancel(right)
+        self.assertEqual((damaged_sources.status_code, damaged_sources.data.get('errorCode')), (409, 'FUND_RESULT_UNAVAILABLE'))
+        with store_context(right):
+            type(allocation).objects.filter(pk=allocation.pk).update(lot_id=allocation.lot_id)
+
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('book-owner-cancel-conversion', expected_coin_units=100))
+        left_fixture, _ = orders[left.slug]
+        original_left = left_fixture.ok(cancel(left))
+        self.assertEqual(left_fixture.ok(cancel(left)), original_left)
+        self.assertEqual((original_right['amount'], original_right.get('coin_units_per_coin', 10),
+                          original_left['amount'], original_left['coin_units_per_coin']), (10000, 10, 100000, 100))
+        for store, expected_units, returned in ((left, 100, 100000), (right, 10, 10000)):
+            _, order_id = orders[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                refund = order.refund_records.get()
+                tx = refund.customer_transaction
+                self.assertEqual((refund.amount, tx.amount, tx.coin_units_per_coin, tx.wallet.balance),
+                                 (10000, returned, expected_units, 210000))
+                result = original_left if store == left else original_right
+                self.assertEqual(result['wallet_credit'],
+                                 {'amount': returned, 'coin_units_per_coin': expected_units, 'transaction_id': tx.pk})
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                                 [('PAY', -10000, 10), ('REFUND', returned, expected_units)])
+                self.assertEqual(list(DefaultPaymentSource.objects.filter(snapshot__order=order)
+                                      .values_list('amount', 'refunded_amount')), [(10000, 10000)])
+                self.assertEqual(order.status_logs.filter(action='CANCEL').count(), 1)
+                self.assertEqual(CustomerCancellationNotice.objects.filter(order=order, refund=refund, message__isnull=False).count(), 1)
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

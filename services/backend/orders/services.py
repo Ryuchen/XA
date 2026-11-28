@@ -1330,7 +1330,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
 @transaction.atomic
 def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=None, operator_account=None,
                        allow_settled_recovery=False, plan_token=None, refund_amount=None, client_request_id=None,
-                       negotiated=None):
+                       negotiated=None, before_post=None):
     """Refund an authorized amount; caller holds the order and saves its state."""
     from .financial_lock import lock_order_money
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
@@ -1434,6 +1434,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
     if units != LEGACY_COIN_UNITS and customer_wallet.balance + wallet_amount > coin_amount_limit(units):
         raise SettlementError('退款后钱包余额超过系统范围，请先核对')
+    if before_post is not None:
+        before_post()
     # Refunds may downgrade VIP even when the optional transition switch is
     # off. Keep the existing wallet -> configuration -> coupon lock order so
     # current earned coupon terms can be preserved before the grade changes.

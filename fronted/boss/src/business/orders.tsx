@@ -2,6 +2,7 @@ import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio,
 import { AddonRefundProposals } from "./addon-refund-proposals"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { RoomCompletionPanel } from "./room-completion"
+import { matchesWalletCancellation } from "./wallet-cancellation"
 import {
   bossOrderPresentation,
   orderBusinessDetails,
@@ -178,6 +179,7 @@ export function OrderPage() {
   const cancelIntent = id && order ? readIntent(cancelScope) : null
   const pointsGrab = order?.points_payment?.state === "CONFIRMED" && order.commission_allocation_pending === true &&
     order.required_provider_count === 1 && order.dispatch_route === "PUBLIC"
+  const walletCancel = order?.wallet_cancel_receipt_available === true
   const canCancel = can("CANCEL") || Boolean(cancelIntent)
   useEffect(
     () =>
@@ -237,9 +239,9 @@ export function OrderPage() {
   function cancel() {
     if (!order || !canCancel || cancelIntent?.blocked || busy || load.loading || load.error) return
     const path = `/orders/orders/${id}/cancel/`
-    if (pointsGrab || cancelIntent) {
+    if (pointsGrab || walletCancel || cancelIntent) {
       const original = cancelIntent || {id: requestId("order-cancel"), path, payload: {reason: cancelReason.trim()},
-        display: {coin_units_per_coin: order.coin_units_per_coin}}
+        display: {coin_units_per_coin: order.coin_units_per_coin, wallet_cancel: walletCancel && !pointsGrab}}
       if (original.path !== path || !original.id || typeof original.payload.reason !== "string") {
         toast.error("原取消凭证无法读取，请联系订单客服核对。")
         return
@@ -253,11 +255,14 @@ export function OrderPage() {
           } else {
             const credit = result.wallet_credit
             const precise = original.display?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
-            if (result.status !== "CANCELLED" || ((precise || credit) && (
-                result.client_request_id !== original.id || credit?.coin_units_per_coin !== HUNDREDTH_COIN_UNIT ||
-                !Number.isSafeInteger(credit.amount) || credit.amount <= 0 ||
-                !Number.isSafeInteger(credit.transaction_id) || credit.transaction_id <= 0 ||
-                !Number.isSafeInteger(result.points_return_hundredths) || result.points_return_hundredths <= 0)))
+            const verified = original.display?.wallet_cancel === true
+              ? matchesWalletCancellation(result, order.id, original.id)
+              : result.status === "CANCELLED" && (!(precise || credit) || (
+                result.client_request_id === original.id && credit?.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+                Number.isSafeInteger(credit.amount) && credit.amount > 0 &&
+                Number.isSafeInteger(credit.transaction_id) && credit.transaction_id > 0 &&
+                Number.isSafeInteger(result.points_return_hundredths) && result.points_return_hundredths > 0))
+            if (!verified)
               throw new Error("取消退款回执待核对，请保留原请求。")
             storeIntent(cancelScope, null)
             toast.success("订单已取消")

@@ -175,6 +175,12 @@ def verify_staff_prestart_refund(refund, order=None, *, include_legacy=False):
         operator_account_id=refund.operator_account_id).values_list('created_at', flat=True)[:2])
     if len(actions) != 1 or actions[0] < order.refunded_at:
         raise ValidationError('开工前退款缺少原取消审计')
+    return verify_full_restoration(order, refund, principal_only=tx.coin_units_per_coin == COIN_HUNDREDTHS)
+
+
+def verify_full_restoration(order, refund, *, principal_only):
+    """Reconcile the original payment and its fully restored sources."""
+    tx = refund.customer_transaction
     snapshot = verify_default_principal_posting(order, tx.wallet)
     payment = order.transactions.get(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
                                      reversal_of__isnull=True)
@@ -184,7 +190,6 @@ def verify_staff_prestart_refund(refund, order=None, *, include_legacy=False):
                 != {payment.pk, tx.pk}):
         raise ValidationError('开工前退款发现未核对付款、返款或收益')
     sources = verified_sources(order, snapshot, lock=False)
-    principal_only = tx.coin_units_per_coin == COIN_HUNDREDTHS
     if not sources or any(row.refunded_amount != row.amount or (principal_only and row.kind != 'PREPAID') for row in sources):
         raise ValidationError('开工前退款的原本金批次待核对')
     return tx
