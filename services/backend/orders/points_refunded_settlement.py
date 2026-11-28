@@ -10,6 +10,7 @@ from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction
+from wallet.money import LEGACY_COIN_UNITS
 from .models import (Order, OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsRefundSettlement, OrderPointsRefundSettlementFunding,
                      OrderPointsRefundSettlementPerson, OrderProvider, OrderSegmentFinancialSnapshot,
@@ -92,6 +93,7 @@ def _check_person(order, posting, person, snapshot, assignment):
     elif (not tx or tx.order_id != order.pk or tx.wallet.user_id != assignment.provider_id
             or tx.wallet.account_id != assignment.provider_account_id or tx.tx_type != Transaction.TxType.INCOME
             or tx.status != Transaction.Status.SUCCESS or tx.amount != amount or tx.reversal_of_id
+            or tx.coin_units_per_coin != LEGACY_COIN_UNITS
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversals.exists() or credits != {tx.pk}):
         raise SettlementError('积分退款后的陪玩收入流水待核对')
     from wallet.models import RefundDepositRecoveryPermit
@@ -280,6 +282,7 @@ def _check_destinations(order, settlement, plan):
                 raise SettlementError('零金额不应产生结算流水')
             continue
         if (not tx or tx.order_id != order.pk or tx.amount != amount or tx.status != Transaction.Status.SUCCESS
+                or tx.coin_units_per_coin != LEGACY_COIN_UNITS
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             raise SettlementError('退款后的门店或推荐收益流水待核对')
         if kind == 'inviter':
@@ -610,6 +613,8 @@ def _settle_refunded_points_order(order, *, operator=None, operator_account=None
         order.settled_at = now
         order.save(update_fields=['settled_at', 'settlement_store_funding', 'settlement_addon_contribution'])
         _check_final(order, settlement, plan, snapshots, assignments, addon_parts)
+        from .platform_service_fee_points import record_points_at_settlement
+        record_points_at_settlement(order, posting.points_refund.redemption)
         if settlement.inviter_transaction_id:
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda wallet=settlement.inviter_transaction.wallet: notify_wallet_update(wallet))

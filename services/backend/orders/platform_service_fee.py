@@ -56,10 +56,10 @@ def _authorization(store, payment, settled_at):
     return terms, ''
 
 
-def _accrue(store, order, payment, clock, *, original, net_original, addon_settlement=None):
+def _accrue(store, order, payment, settled_at, *, original, net_original, addon_settlement=None):
     prior = PlatformServiceFeeAccrual.objects.filter(payment=payment).first()
     if prior:
-        if (prior.order_id != order.pk or prior.settled_at != clock.at
+        if (prior.order_id != order.pk or prior.settled_at != settled_at
                 or prior.addon_settlement_id != getattr(addon_settlement, 'pk', None)):
             raise SettlementError('原付款已有平台服务费凭证，须核对结算记录')
         return
@@ -75,7 +75,7 @@ def _accrue(store, order, payment, clock, *, original, net_original, addon_settl
     elif net_original == 0:
         status, amount = PlatformServiceFeeAccrual.Status.NOT_DUE, 0
     else:
-        terms, reason = _authorization(store, payment, clock.at)
+        terms, reason = _authorization(store, payment, settled_at)
         if not reason:
             try:
                 amount = fee_hundredths(net_original)
@@ -86,7 +86,7 @@ def _accrue(store, order, payment, clock, *, original, net_original, addon_settl
     PlatformServiceFeeAccrual.objects.create(order=order, payment=payment, addon_settlement=addon_settlement,
         original_coin_hundredths=original, net_original_coin_hundredths=net_original,
         fee_coin_hundredths=amount, rate_bps=RATE_BPS,
-        policy_version=POLICY_VERSION, settled_at=clock.at, license_reference=terms.get('id', ''),
+        policy_version=POLICY_VERSION, settled_at=settled_at, license_reference=terms.get('id', ''),
         license_terms=terms, status=status, review_reason=reason)
 
 
@@ -118,27 +118,31 @@ def _addon_basis(payment, settled_at):
     return gross, gross - returned if 0 <= returned <= gross else None
 
 
-def _original_order_basis(order):
+def _original_order_basis(order, *, deal_units=None):
     original = order.original_amount
+    if deal_units is None:
+        deal_units = order.amount
     if (not 0 < original == order.unit_price_snapshot * order.game_rounds
-            or original - order.boss_discount - order.promo_discount - order.coupon_discount != order.amount):
+            or original - order.boss_discount - order.promo_discount - order.coupon_discount != deal_units):
         return None
     return convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+
+
+def _supported_solo_payment(order):
+    return not (order.required_provider_count != 1 or order.escort_mode != Order.EscortMode.SINGLE
+            or order.is_gift_snapshot or order.experience_kind or order.source_order_id
+            or hasattr(order, 'reservation')
+            or OrderPrestartHandoff.objects.filter(order=order).exists()
+            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
+            or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
 
 
 def record_at_settlement(order, payment, clock, *, addon_settlement=None, negotiated_refund=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     store = current_store()
-    if not store or order._state.db != current_database() or payment.reversals.exists():
-        return
-    if (order.required_provider_count != 1 or order.escort_mode != Order.EscortMode.SINGLE
-            or order.is_gift_snapshot or order.experience_kind or order.source_order_id
-            or (order.funding_terms is not None and negotiated_refund is None)
-            or hasattr(order, 'reservation')
-            or OrderPrestartHandoff.objects.filter(order=order).exists()
-            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
-            or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+    if (not store or order._state.db != current_database() or payment.reversals.exists()
+            or not _supported_solo_payment(order) or (order.funding_terms is not None and negotiated_refund is None)):
         return
     paid_addons = order.addon_intents.filter(payment__isnull=False)
     addon = None
@@ -162,10 +166,10 @@ def record_at_settlement(order, payment, clock, *, addon_settlement=None, negoti
                 net = primary_cash_basis(payment, clock.at, original, [negotiated_refund])
             except (SettlementError, ValidationError, ValueError):
                 net = None
-    _accrue(store, order, payment, clock, original=original, net_original=net)
+    _accrue(store, order, payment, clock.at, original=original, net_original=net)
     if addon:
         original, net = _addon_basis(addon, clock.at)
-        _accrue(store, order, addon.buyer_transaction, clock, original=original, net_original=net,
+        _accrue(store, order, addon.buyer_transaction, clock.at, original=original, net_original=net,
                 addon_settlement=addon_settlement)
 
 

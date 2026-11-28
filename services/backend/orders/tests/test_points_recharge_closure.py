@@ -500,6 +500,129 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                                native_coupon_discount=10)
         self.assert_native_settlement(basis=150, paid=1300, provider=1200, shop=100)
 
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_new_selected_points_order_accrues_fee_on_original_price(self):
+        from datetime import timedelta
+
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from stores.db import transaction
+
+        self.store = self.second
+        license_ = PlatformServiceFeeTests.authorize_store(self)
+        self.create_paid_order(commission_rate=20, wallet_cutover=True, native_price=150, native_point_value=10,
+                               native_coupon_discount=10)
+        self.assert_native_settlement(basis=150, paid=1300, provider=1200, shop=100)
+        with store_context(self.second):
+            payment = self.order.points_redemption.payment
+            fee = self.order.platform_service_fees.get()
+            self.assertEqual((fee.payment_id, fee.license_reference, fee.original_coin_hundredths,
+                              fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                             (payment.pk, str(license_.pk), 1500, 1500, 15))
+            admin = self.native_points_staff('order:view', 'order:platform_fee_view')
+            path = f'/api/admin/orders/{self.order.pk}/platform-service-fee/'
+            with patch('django.utils.timezone.now', return_value=fee.settled_at + timedelta(seconds=1)):
+                detail = admin.get(path).data['data']
+                self.assertEqual((detail['status'], detail['fee_coins'], detail['fee_coin_hundredths']), ('ACCRUED', 0, 15))
+                with transaction.atomic():
+                    PointLedger.objects.filter(pk=self.order.points_redemption.ledger_id).update(amount=-1)
+                    detail = admin.get(path).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    self.order.transactions.filter(tx_type='INCOME').update(coin_units_per_coin=10)
+                    detail = admin.get(path).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    self.order.platform_service_fees.update(rate_bps=0, fee_coin_hundredths=0)
+                    detail = admin.get(path).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    transaction.set_rollback(True)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_points_refund_before_settlement_accrues_on_the_actual_assets_returned(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import process_order
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from orders.tests.test_release_flow import screenshot
+        from stores.db import transaction
+        from wallet.models import ProviderReport
+
+        self.store = self.second
+        PlatformServiceFeeTests.authorize_store(self)
+        self.create_paid_order(commission_rate=40)
+        with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            order = self.order
+            assignment = order.providers.get()
+            admin = self.native_points_staff('order:view', 'order:refund', 'support:edit', 'report:view',
+                                             'report:audit', 'order:platform_fee_view')
+            player = APIClient(HTTP_HOST=self.admin_host,
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
+            order_api = f'/api/orders/orders/{order.pk}/'
+            result = player.post(order_api + 'start/', {'entry_image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+            result = admin.post('/api/admin/aftersales/open-negotiation/', {
+                'order_id': order.pk, 'affected_provider_account_ids': [assignment.provider_account_id],
+                'reason': '原服务协商按实退款', 'client_request_id': 'points-fee-before-case',
+            }, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            case_api = f"/api/admin/aftersales/{result.data['data']['id']}/"
+            result = admin.post(case_api + 'negotiation-proposal/', {
+                'request_id': 'points-fee-before-terms', 'expected_version': 0, 'refund_units': 3000,
+                'provider_terms': [{'account_id': assignment.provider_account_id, 'retained_units': 1600}],
+                'coin_units_per_coin': 10, 'explanation': '原价部分退回并保留已履约收益',
+            }, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            proposal_id = result.data['data']['id']
+            for actor in (self.client, player):
+                result = actor.post(order_api + 'negotiation-proposal/',
+                    {'proposal_id': proposal_id, 'accepted': True}, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+            execution = {'proposal_id': proposal_id, 'client_request_id': 'points-fee-before-execute'}
+            result = admin.post(case_api + 'negotiation-execution/', execution, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            refund = order.refund_records.get().points_refund
+            self.assertEqual((refund.coin_transaction.amount, refund.points_ledger.amount,
+                              refund.redemption.group_points_hundredths, refund.redemption.group_coin_units),
+                             (2000, 5000, 10000, 2000))
+            report = ProviderReport.objects.get(order=order)
+            for kind in ('COMPLETION', 'RESULT'):
+                result = player.post(f'/api/wallet/reports/{report.pk}/images/',
+                    {'kind': kind, 'image': screenshot()}, format='multipart')
+                self.assertEqual(result.data['code'], 0, result.data)
+            result = player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            result = admin.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            report.refresh_from_db()
+            mature = max(report.submitted_at, refund.created_at) + timedelta(hours=73)
+            with mysql_settlement_time(mature), patch('django.utils.timezone.now', return_value=mature):
+                process_order(order.pk)
+                process_order(order.pk)
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                              fee.fee_coin_hundredths, fee.payment_id),
+                             (100000, 70000, 700, refund.redemption.payment_id))
+            self.assertFalse(fee.reversals.exists())
+            path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+            with patch('django.utils.timezone.now', return_value=fee.settled_at + timedelta(seconds=1)):
+                detail = admin.get(path).data['data']
+                self.assertEqual((detail['status'], detail['fee_coins'], detail['fee_coin_hundredths']), ('ACCRUED', 7, 700))
+                with transaction.atomic():
+                    PointLedger.objects.filter(pk=refund.points_ledger_id).update(amount=4999)
+                    detail = admin.get(path).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    order.transactions.filter(tx_type='INCOME').update(coin_units_per_coin=100)
+                    detail = admin.get(path).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    transaction.set_rollback(True)
+
     def test_new_selected_discounted_points_quote_rejects_unfunded_provider_share(self):
         self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10,
                                native_coupon_discount=10, expect_principal_shortfall=True)

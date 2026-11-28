@@ -181,6 +181,9 @@ def record_after_refund(refund):
 
 
 def fee_after_refunds(fee):
+    if not fee.addon_settlement_id and hasattr(fee.order, 'points_redemption'):
+        from .platform_service_fee_points import fee_for_settled_points
+        return fee_for_settled_points(fee)
     try:
         facts, complete = _verified_history(fee)
     except (SettlementError, ValidationError, ValueError):

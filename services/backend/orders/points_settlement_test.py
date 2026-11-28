@@ -359,6 +359,9 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
             - addon.addon_provider_income_units - addon.addon_inviter_income_units) if addon else 0)
         order.settled_at = now
         order.save(update_fields=['settlement_store_funding', 'settlement_addon_contribution', 'settled_at'])
+        if is_points:
+            from .platform_service_fee_points import record_points_at_settlement
+            record_points_at_settlement(order, redemption)
     return settled
 
 
