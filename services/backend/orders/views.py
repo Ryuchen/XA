@@ -596,6 +596,7 @@ class CreateOrderView(APIView):
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from stores.closure import closure_refusal_response
         from stores.context import current_store
+        from wallet.book_write_gate import admit_wallet_write
         if request.account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.STAFF):
             denied = closure_refusal_response(current_store())
             if denied is not None:
@@ -628,12 +629,13 @@ class CreateOrderView(APIView):
                     from .referral_cycle import capture
                     referral_lifecycle = capture(request.account, request.legacy_user, raw_ids)
                 with transaction.atomic():
+                    admit_wallet_write()
                     if referral_lifecycle is not None:
                         from .referral_cycle import lock
                         lock(referral_lifecycle)
                         request._ordinary_referral_lifecycle = referral_lifecycle
                     with checkout(account=request.account, service=service):
-                        return self._post_impl(request)
+                        return self._post_impl(request, book_admitted=True)
             except rest_serializers.ValidationError as exc:
                 return Response({'code': 400, 'msg': _format_serializer_errors(exc.detail)}, status=400)
             except (ValueError, ProviderLifecycleError) as exc:
@@ -648,14 +650,15 @@ class CreateOrderView(APIView):
                 from .services import ensure_provider_dispatch_locks
                 ensure_provider_dispatch_locks(raw_ids)
                 with transaction.atomic():
+                    admit_wallet_write()
                     lock(snapshot)
                     request._ordinary_referral_lifecycle = snapshot
-                    return self._post_impl(request)
+                    return self._post_impl(request, book_admitted=True)
             except (ProviderLifecycleError, ValueError) as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
         return self._post_impl(request)
 
-    def _post_impl(self, request):
+    def _post_impl(self, request, *, book_admitted=False):
         if isinstance(request.data, Mapping) and 'preview_points_hundredths' in request.data:
             return Response({'code': 400, 'errorCode': 'POINTS_PAYMENT_UNAVAILABLE',
                              'msg': '积分支付尚未开放，请移除积分试算后重新确认'}, status=400)
@@ -813,6 +816,9 @@ class CreateOrderView(APIView):
                                        and data.get('coin_units_per_coin') == COIN_HUNDREDTHS)
         ensure_provider_dispatch_locks(account.pk for account in provider_accounts)
         with transaction.atomic():
+            if not book_admitted:
+                from wallet.book_write_gate import admit_wallet_write
+                admit_wallet_write()
             referral_lifecycle = getattr(request, '_ordinary_referral_lifecycle', None)
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                 from console.payroll_event_barrier import lock_payment_refund_events
@@ -1303,6 +1309,8 @@ class ResolveOrderRequestView(APIView):
     throttle_scope = 'order_write'
 
     def post(self, request):
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅下单老板可以核对请求'}, status=403)
         request_id = request.data.get('client_request_id')
@@ -1314,28 +1322,30 @@ class ResolveOrderRequestView(APIView):
         # Preserve any deployment SCRIPT_NAME prefix used by the original URL.
         create_path = request.path[:-len('resolve/')]
         fingerprint = fingerprint_for(create_path, payload)
-        with transaction.atomic():
-            # Same wallet row and lock order as CreateOrderView before claiming the key.
-            get_wallet(account=request.account, user=request.legacy_user, for_update=True)
-            receipt, created = IdempotencyKey.objects.get_or_create(
-                account=request.account, request_id=request_id,
-                defaults={'scope': 'order.create.sealed', 'request_fingerprint': fingerprint},
-            )
-            if created:
-                return Response({'code': 0, 'data': {'status': 'SEALED'}})
-            if receipt.scope not in ('order.create', 'order.create.sealed') or (
-                    receipt.request_fingerprint and receipt.request_fingerprint != fingerprint):
-                return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                                 'msg': '交易编号已用于其他操作，请联系客服核对'}, status=409)
-            if not receipt.request_fingerprint:
-                return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
-                                 'msg': '无法确认历史交易结果，请联系客服核对'}, status=409)
-            if receipt.scope == 'order.create.sealed':
-                return Response({'code': 0, 'data': {'status': 'SEALED'}})
-            if receipt.response is None:
-                return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
-                                 'msg': '无法确认历史交易结果，请联系客服核对'}, status=409)
-            return Response({'code': 0, 'data': {'status': 'COMMITTED', 'fundResult': receipt.response}})
+        receipts = IdempotencyKey.objects.filter(account=request.account, request_id=request_id)
+        receipt = receipts.first()
+        if receipt is None:
+            try:
+                with transaction.atomic():
+                    admit_wallet_write()
+                    # Keep the same wallet lock as CreateOrderView before sealing the key.
+                    get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+                    receipt, _ = receipts.get_or_create(account=request.account, request_id=request_id,
+                        defaults={'scope': 'order.create.sealed', 'request_fingerprint': fingerprint})
+            except WalletBookWritePaused:
+                receipt = receipts.first()
+                if receipt is None:
+                    raise
+        if receipt.scope not in ('order.create', 'order.create.sealed') or (
+                receipt.request_fingerprint and receipt.request_fingerprint != fingerprint):
+            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
+                             'msg': '交易编号已用于其他操作，请联系客服核对'}, status=409)
+        if not receipt.request_fingerprint or receipt.scope == 'order.create' and receipt.response is None:
+            return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
+                             'msg': '无法确认历史交易结果，请联系客服核对'}, status=409)
+        if receipt.scope == 'order.create.sealed':
+            return Response({'code': 0, 'data': {'status': 'SEALED'}})
+        return Response({'code': 0, 'data': {'status': 'COMMITTED', 'fundResult': receipt.response}})
 
 
 class OrderDiscountOptionsPreviewView(APIView):

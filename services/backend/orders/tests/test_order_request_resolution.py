@@ -9,7 +9,7 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.models import Order
-from orders.tests.factories import make_service, make_user, make_wallet
+from orders.tests.factories import make_provider, make_service, make_user, make_wallet
 from wallet.models import IdempotencyKey, Transaction, Wallet
 from wallet.services import get_wallet
 
@@ -17,13 +17,28 @@ CREATE = '/api/orders/create/'
 RESOLVE = '/api/orders/create/resolve/'
 
 
+def prepare_checkout():
+    from orders.tests.test_points_redemption_preview import seed_recharge
+
+    boss = make_user()
+    account = get_or_create_account_for_legacy_user(boss)
+    wallet = make_wallet(boss, balance=100000)
+    wallet.account = account
+    wallet.save(update_fields=['account'])
+    seed_recharge(wallet)
+    provider = make_provider(deposit_paid=40000, wechat_avatar_legacy_exempt=True)
+    provider_account = get_or_create_account_for_legacy_user(provider)
+    profile = provider.escort_profile
+    profile.account = provider_account
+    profile.save(update_fields=['account'])
+    service = make_service(price=10000)
+    return boss, account, {'service_id': service.pk, 'provider_id': provider_account.pk, 'dispatch_route': 'PUBLIC'}
+
+
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 class OrderRequestResolutionTest(APITestCase):
     def setUp(self):
-        self.boss = make_user()
-        self.account = get_or_create_account_for_legacy_user(self.boss)
-        make_wallet(self.boss, balance=100000)
-        self.service = make_service(price=10000)
+        self.boss, self.account, self.checkout = prepare_checkout()
         token, _ = issue_account_tokens(self.account)
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
         for name in ('_schedule_auto_cancel', 'enqueue_kook_dispatch', 'enqueue_wecom_dispatch', 'notify_order_update'):
@@ -32,7 +47,7 @@ class OrderRequestResolutionTest(APITestCase):
             self.addCleanup(patcher.stop)
 
     def payload(self, request_id='resolve-test'):
-        return {'client_request_id': request_id, 'service_id': self.service.pk, 'dispatch_route': 'STAFF'}
+        return {'client_request_id': request_id, **self.checkout}
 
     def resolve(self, payload):
         return self.client.post(RESOLVE, {'client_request_id': payload['client_request_id'], 'payload': payload}, format='json')
@@ -45,17 +60,18 @@ class OrderRequestResolutionTest(APITestCase):
         self.assertEqual(late.data['errorCode'], 'FUND_REQUEST_SEALED')
         self.assertFalse(Order.objects.exists())
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 100000)
-        altered = {**payload, 'dispatch_route': 'PUBLIC'}
+        altered = {**payload, 'dispatch_route': 'STAFF'}
         self.assertEqual(self.resolve(altered).data['errorCode'], 'REQUEST_ID_CONFLICT')
         self.assertEqual(self.client.post(CREATE, altered, format='json').data['errorCode'], 'REQUEST_ID_CONFLICT')
 
     def test_committed_request_returns_matching_receipt_only(self):
         payload = self.payload()
         created = self.client.post(CREATE, payload, format='json').data
+        self.assertEqual(created['code'], 0, created)
         result = self.resolve(payload).data
         self.assertEqual(result['data']['status'], 'COMMITTED')
         self.assertEqual(result['data']['fundResult'], created)
-        self.assertEqual(self.resolve({**payload, 'dispatch_route': 'PUBLIC'}).data['errorCode'], 'REQUEST_ID_CONFLICT')
+        self.assertEqual(self.resolve({**payload, 'dispatch_route': 'STAFF'}).data['errorCode'], 'REQUEST_ID_CONFLICT')
         self.assertEqual(Order.objects.count(), 1)
 
     def test_old_receipt_and_foreign_scope_remain_unresolved(self):
@@ -80,6 +96,7 @@ class OrderRequestResolutionTest(APITestCase):
     def test_another_account_cannot_recover_this_accounts_receipt(self):
         payload = self.payload()
         created = self.client.post(CREATE, payload, format='json').data
+        self.assertEqual(created['code'], 0, created)
         other = make_user()
         other_account = get_or_create_account_for_legacy_user(other)
         make_wallet(other, balance=100000)
@@ -95,12 +112,9 @@ class OrderRequestResolutionTest(APITestCase):
 @skipUnlessDBFeature('has_select_for_update')
 class OrderResolutionRaceTest(TransactionTestCase):
     def run_race(self, owner):
-        boss = make_user()
-        account = get_or_create_account_for_legacy_user(boss)
-        make_wallet(boss, balance=100000)
-        service = make_service(price=10000)
+        boss, account, checkout = prepare_checkout()
         token, _ = issue_account_tokens(account)
-        payload = {'client_request_id': 'race-' + owner, 'service_id': service.pk, 'dispatch_route': 'STAFF'}
+        payload = {'client_request_id': 'race-' + owner, **checkout}
         locked, waiting, release = Event(), Event(), Event()
         other = 'resolve' if owner == 'create' else 'create'
 
