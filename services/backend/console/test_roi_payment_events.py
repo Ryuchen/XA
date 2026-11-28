@@ -916,7 +916,12 @@ class RoiPaymentEventsTest(APITransactionTestCase):
 @skipUnless(connection.vendor == 'mysql',
             'ROI 暂估完整度依赖工资预览 can_confirm，须退款工资核算＋工资事件屏障；屏障旗标使资金写入取 MySQL 行锁，SQLite 无法承载（18-盘点工资屏障待联调）')
 class RoiFundingSourcesTest(APITransactionTestCase):
-    setUp = release_flow.ReleaseFlowTest.setUp
+    def setUp(self):
+        from console.payroll_models import PayrollEventBarrier
+
+        release_flow.ReleaseFlowTest.setUp(self)
+        PayrollEventBarrier.objects.get_or_create(pk=1)
+
     login = release_flow.ReleaseFlowTest.login
     ok = release_flow.ReleaseFlowTest.ok
     recharge = release_flow.ReleaseFlowTest.recharge
@@ -966,10 +971,10 @@ class RoiFundingSourcesTest(APITransactionTestCase):
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
         report.refresh_from_db()
-        from unittest.mock import patch
+        from common.mysql_test_support import mysql_settlement_time
         from engagement.confirmation import process_order
         from stores.context import resolve_store, store_context
-        with store_context(resolve_store()), patch('django.utils.timezone.now', return_value=report.submitted_at + timedelta(hours=73)):
+        with store_context(resolve_store()), mysql_settlement_time(report.submitted_at + timedelta(hours=73)):
             self.assertTrue(process_order(data['id']))
         result = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))
         self.assertEqual((result['operating']['provider_cost_fen'], result['operating']['gift_compensation_cost_fen']),
