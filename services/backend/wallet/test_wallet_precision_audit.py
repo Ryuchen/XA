@@ -994,6 +994,125 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount').get(pk=wallet.pk), (90000, 10000))
             self.assertTrue(self.audit(left)['balances_verified'])
 
+    def test_platform_withdrawal_pause_protects_payout_and_recovers_original_tail(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user
+        from stores.db import transaction
+        from stores.models import PlatformAccount, PlatformRoleGrant, PlatformWithdrawalAuditReceipt, StoreDomain
+        from stores.platform_auth import issue_tokens
+        from wallet.models import SystemConfig, WalletBookWriteGate, WithdrawalPlatformEvent, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'admin.esports.club'],
+            LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False))
+        StoreDomain.objects.update_or_create(hostname='sl.esports.club', defaults={'store': left, 'active': True})
+        finance = PlatformAccount(username='isolated-gate-finance', phone='13800001111', is_phone_verified=True)
+        finance.set_password('test-only-password')
+        finance.save()
+        grant = PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=left.slug)
+        PlatformRoleGrant.objects.create(account=finance, role='ORDER_VIEWER', scope_slug=right.slug)
+        finance_token, _ = issue_tokens(finance, 'SMS', finance.phone)
+        with store_context(left):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            account = ClubAccount.objects.create_account(username='payout-gate-wallet-owner', account_type='PROVIDER')
+            wallet = Wallet.objects.create(account=account, balance=15000)
+            token, _ = issue_account_tokens(account)
+            user = make_console_user(['withdraw:view', 'withdraw:audit'])
+            staff = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = staff
+            user.admin_membership.save(update_fields=['account'])
+            staff_token, _ = issue_account_tokens(staff)
+            for key, value in (('min_withdraw_amount', '0'), ('withdraw_tax_rate', '5'), ('withdraw_balance_threshold', '0')):
+                SystemConfig.objects.update_or_create(key=key, defaults={'value': value})
+            self.assertTrue(pause_wallet_writes('isolated-payout-book-switch'))
+            self.assertTrue(convert_live_wallets(pause_request_id='isolated-payout-book-switch')['changed'])
+            self.assertTrue(resume_wallet_writes('isolated-payout-book-switch', expected_coin_units=100))
+        owner = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
+        reviewer = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+        payer = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION=f'Bearer {finance_token}')
+        request = owner.post('/api/wallet/withdraw/', {'amount': 105273, 'coin_units_per_coin': 100,
+            'payee_method': 'WECHAT', 'payee_account': 'isolated-only', 'payee_name': '隔离实付核对',
+            'client_request_id': 'isolated-payout-application'}, format='json')
+        self.assertEqual(request.data['code'], 0, request.data)
+        pk = request.data['data']['request']['id']
+        review_path = f'/api/admin/withdrawals/{pk}/'
+        claim = reviewer.post(review_path + 'claim/', {}, format='json')
+        self.assertEqual(claim.data['code'], 0, claim.data)
+        reviewed = reviewer.post(review_path + 'approve/', {'expected_claimed_at': claim.data['data']['claimed_at']}, format='json')
+        self.assertEqual(reviewed.data['code'], 0, reviewed.data)
+        action_path = f'/api/admin/platform/withdrawals/{left.slug}/{pk}/'
+        approve = {'client_request_id': 'isolated-payout-final-review'}
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolated-payout-final-review-pause'))
+        paused_approve = payer.post(action_path + 'approve', approve, format='json')
+        self.assertEqual((paused_approve.status_code, paused_approve.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused_approve.data)
+        with store_context(left):
+            self.assertFalse(WithdrawalPlatformEvent.objects.exists())
+            self.assertTrue(resume_wallet_writes('isolated-payout-final-review-pause', expected_coin_units=100))
+        approved = payer.post(action_path + 'approve', approve, format='json')
+        self.assertEqual(approved.data['code'], 0, approved.data)
+        paid_body = {'client_request_id': 'isolated-payout-cash-receipt', 'paid_amount_fen': 10000,
+                     'payout_reference': 'isolated-receipt-paid', 'paid_at': timezone.now().isoformat()}
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolated-payout-commit-pause'))
+        restored = payer.post(action_path + 'approve', approve, format='json')
+        self.assertEqual((restored.data['code'], restored.data['data']['replayed']), (0, True))
+        paused_paid = payer.post(action_path + 'paid', paid_body, format='json')
+        self.assertEqual((paused_paid.status_code, paused_paid.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused_paid.data)
+        with store_context(left):
+            self.assertEqual(Wallet.objects.get(pk=wallet.pk).frozen_amount, 105273)
+            self.assertEqual(WithdrawalPlatformEvent.objects.count(), 1)
+            self.assertTrue(resume_wallet_writes('isolated-payout-commit-pause', expected_coin_units=100))
+        paid = payer.post(action_path + 'paid', paid_body, format='json')
+        self.assertEqual(paid.data['code'], 0, paid.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolated-payout-replay-pause'))
+            row = WithdrawRequest.objects.get(pk=pk)
+            wallet.refresh_from_db()
+            shop = get_platform_wallet()
+            self.assertEqual((row.tail_return_transaction.amount, row.tail_return_transaction.coin_units_per_coin,
+                              wallet.balance, wallet.frozen_amount, shop.balance), (9, 100, 44736, 0, 5264))
+        replay = payer.post(action_path + 'paid', paid_body, format='json')
+        self.assertEqual((replay.data['code'], replay.data['data']['replayed'], replay.data['data']['status']), (0, True, 'PAID'))
+        self.assertEqual(PlatformWithdrawalAuditReceipt.objects.filter(store=left).count(), 2)
+        with store_context(left), transaction.atomic():
+            fee = Transaction.objects.get(tx_type='WITHDRAW_TAX')
+            Transaction.objects.filter(pk=fee.pk).update(amount=5263, balance_after=fee.balance_before + 5263)
+            disputed = payer.post(action_path + 'paid', paid_body, format='json')
+            self.assertEqual((disputed.status_code, disputed.data.get('errorCode')),
+                             (409, 'WITHDRAWAL_RECEIPT_REVIEW'), disputed.data)
+            transaction.set_rollback(True)
+        revoked = False
+
+        def revoke_during_funds_verification(execute, sql, params, many, context):
+            nonlocal revoked
+            value = execute(sql, params, many, context)
+            if not revoked and sql.lstrip().upper().startswith('SELECT') and Transaction._meta.db_table in sql:
+                revoked = True
+                PlatformRoleGrant.objects.filter(pk=grant.pk).update(is_active=False)
+            return value
+
+        with connections[left.database_alias].execute_wrapper(revoke_during_funds_verification):
+            denied = payer.post(action_path + 'paid', paid_body, format='json')
+        self.assertTrue(revoked)
+        self.assertEqual(denied.status_code, 403, denied.data)
+        with store_context(left):
+            self.assertEqual(WithdrawalPlatformEvent.objects.count(), 2)
+            self.assertEqual(Transaction.objects.filter(tx_type='WITHDRAW_TAIL').count(), 1)
+            self.assertEqual(Transaction.objects.filter(tx_type='WITHDRAW_TAX').count(), 1)
+            self.assertTrue(self.audit(left)['balances_verified'])
+            self.assertTrue(resume_wallet_writes('isolated-payout-replay-pause', expected_coin_units=100))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

@@ -17,10 +17,11 @@ from stores.models import PlatformAuditEvent
 from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
 from stores.platform_permissions import platform_may, platform_stores_for
 from stores.platform_views import admin_origin, fail
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import SystemConfig, Transaction, WithdrawalPlatformEvent, WithdrawRequest, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
-from wallet.withdraw_release import frozen_withdrawal_locked, release_locked
+from wallet.withdraw_release import frozen_withdrawal_locked, matches_paid_fee, release_locked
 
 OPEN = (WithdrawRequest.Status.STORE_APPROVED, WithdrawRequest.Status.PLATFORM_APPROVED,
         WithdrawRequest.Status.PAYMENT_UNKNOWN)
@@ -257,9 +258,63 @@ class PlatformWithdrawalActionView(APIView):
         except (DatabaseError, InterfaceError):
             return fail('提现操作结果暂不可核验，请使用原操作编号重试', 503, 'WITHDRAWAL_UNAVAILABLE')
 
+    @staticmethod
+    def _finance_actor(request, store, required):
+        try:
+            actor = account_for_token(request.auth)
+            authorized = platform_may(actor, required, store_slug=store.slug)
+        except TokenError:
+            return None, fail('平台登录已失效', 401)
+        except (DatabaseError, InterfaceError):
+            return None, fail('平台授权服务暂不可用，请稍后重试', 503, 'PLATFORM_UNAVAILABLE')
+        if not authorized:
+            return None, fail('门店授权已变化', 403)
+        return actor, None
+
+    def _original_action(self, request, store, pk, action, required, key, fingerprint):
+        prior = WithdrawalPlatformEvent.objects.select_related('withdrawal').filter(
+            platform_actor_id=request.platform_account.pk, request_id=key).first()
+        if prior is None:
+            return None
+        action_matches = (prior.action == action or (action == 'paid' and prior.action == 'mark-unknown'
+            and isinstance(prior.detail, dict) and prior.detail.get('source_action') == 'paid'))
+        matches = prior.withdrawal_id == pk and action_matches and prior.request_fingerprint == fingerprint
+        verified = False
+        if matches:
+            from wallet.withdraw_notifications import PLATFORM_EVENTS, _verify_message_fact
+            try:
+                verified = (_verify_message_fact(prior.withdrawal, PLATFORM_EVENTS.get(prior.action), prior)
+                            and (prior.action != 'paid' or matches_paid_fee(prior.withdrawal, prior.detail)))
+            except ValueError:
+                verified = False
+        actor, error = self._finance_actor(request, store, required)
+        if error is not None:
+            return error
+        if actor.pk != prior.platform_actor_id or not platform_stores_for(actor, required).filter(
+                pk=store.pk, slug=store.slug, database_alias=store.database_alias, initialized_at=store.initialized_at).exists():
+            return fail('门店授权已变化', 403)
+        if not matches:
+            return fail('操作编号已用于其他请求', 409, 'REQUEST_ID_CONFLICT')
+        if not verified:
+            return fail('原平台提现事件或资金凭证待核对', 409, 'WITHDRAWAL_RECEIPT_REVIEW')
+        result = {'id': pk, 'status': prior.to_status, 'replayed': True, 'audit_status': 'PENDING'}
+        self.schedule_audit(store, pk, prior.pk, result)
+        return Response({'code': 0, 'msg': '该操作已登记', 'data': result})
+
     def _apply_action(self, request, store, pk, action, required, key):
         fingerprint = _fingerprint(action, request.data)
         with store_context(store), transaction.atomic():
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                replay = self._original_action(request, store, pk, action, required, key, fingerprint)
+                if replay is not None:
+                    return replay
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                replay = self._original_action(request, store, pk, action, required, key, fingerprint)
+                if replay is not None:
+                    return replay
+                raise
             provider = None
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.models import ClubAccount
@@ -277,24 +332,12 @@ class PlatformWithdrawalActionView(APIView):
                 return fail('提现申请不存在或需要人工核实历史状态', 404)
             if provider is not None and row.account_id != provider.pk:
                 return fail('提现所属陪玩已变化，请重新核对', 409)
-            try:
-                actor = account_for_token(request.auth)
-                authorized = platform_may(actor, required, store_slug=store.slug)
-            except TokenError:
-                return fail('平台登录已失效', 401)
-            except (DatabaseError, InterfaceError):
-                return fail('平台授权服务暂不可用，请稍后重试', 503, 'PLATFORM_UNAVAILABLE')
-            if not authorized:
-                return fail('门店授权已变化', 403)
-            prior = WithdrawalPlatformEvent.objects.filter(platform_actor_id=actor.pk, request_id=key).first()
-            if prior:
-                prior_action_matches = (prior.action == action or (action == 'paid' and prior.action == 'mark-unknown'
-                    and isinstance(prior.detail, dict) and prior.detail.get('source_action') == 'paid'))
-                if prior.withdrawal_id != row.pk or not prior_action_matches or prior.request_fingerprint != fingerprint:
-                    return fail('操作编号已用于其他请求', 409, 'REQUEST_ID_CONFLICT')
-                result = {'id': row.pk, 'status': prior.to_status, 'replayed': True, 'audit_status': 'PENDING'}
-                self.schedule_audit(store, row.pk, prior.pk, result)
-                return Response({'code': 0, 'msg': '该操作已登记', 'data': result})
+            actor, error = self._finance_actor(request, store, required)
+            if error is not None:
+                return error
+            replay = self._original_action(request, store, pk, action, required, key, fingerprint)
+            if replay is not None:
+                return replay
             if provider is not None and not ClubAccount.objects.filter(pk=provider.pk,
                     account_type=ClubAccount.AccountType.PROVIDER,
                     business_cycle=provider.business_cycle).exists():
@@ -412,17 +455,19 @@ class PlatformWithdrawalActionView(APIView):
                         amount=tail, balance_before=before, balance_after=wallet.balance,
                         remark=f'实付取整尾额退回：申请 #{row.pk}',
                     )
+                fee_id = None
                 if shop:
                     before = shop.balance
                     shop.balance += tax
                     shop.save(update_fields=['balance'])
-                    Transaction.objects.create(wallet=shop, tx_type=Transaction.TxType.WITHDRAW_TAX, amount=tax,
+                    fee = Transaction.objects.create(wallet=shop, tx_type=Transaction.TxType.WITHDRAW_TAX, amount=tax,
                         coin_units_per_coin=units,
                         balance_before=before, balance_after=shop.balance, remark=f'提现费用：申请 #{row.pk}')
+                    fee_id = fee.pk
                 row.status, row.payout_reference, row.paid_at = WithdrawRequest.Status.PAID, reference, paid_at
                 row.platform_payer_id, row.payout_recorded_at = actor.pk, timezone.now()
                 detail = {'payout_reference': reference, 'paid_at': paid_at.isoformat(),
-                          'paid_amount_fen': paid_amount_fen,
+                          'paid_amount_fen': paid_amount_fen, 'fee_transaction_id': fee_id,
                           'duplicate_reference_acknowledged': bool(duplicate)}
                 if row.coin_units_per_coin == COIN_HUNDREDTHS:
                     detail.update(coin_units_per_coin=row.coin_units_per_coin,

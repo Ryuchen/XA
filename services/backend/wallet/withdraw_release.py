@@ -1,8 +1,9 @@
 """Return one unpaid withdrawal's own freeze and record its money movement."""
+from django.conf import settings
 from stores.db import transaction
 
-from .models import Transaction, WithdrawalRelease, WithdrawRequest
-from .money import COIN_HUNDREDTHS, coin_amount_limit
+from .models import Transaction, WithdrawalRelease, WithdrawRequest, compute_withdraw_tax
+from .money import COIN_HUNDREDTHS, coin_amount_limit, convert_coin_units
 
 
 def frozen_withdrawal_locked(withdrawal, wallet):
@@ -41,6 +42,31 @@ def matches_paid_tail(detail, units, retained, tail_id, posted_amount):
             and 'tail_return_transaction_id' in detail
             and type(detail['tail_return_transaction_id']) is type(tail_id)
             and detail['tail_return_transaction_id'] == tail_id)
+
+
+def matches_paid_fee(withdrawal, detail):
+    """Check the original payout fee without creating a system wallet."""
+    if (not isinstance(detail, dict) or not withdrawal.paid_at or not withdrawal.payout_recorded_at
+            or not 0 <= withdrawal.tax_rate <= 100
+            or withdrawal.tax_amount != compute_withdraw_tax(withdrawal.amount, withdrawal.tax_rate)
+            or withdrawal.actual_amount != withdrawal.amount - withdrawal.tax_amount):
+        return False
+    fees = list(Transaction.objects.select_related('wallet__user').filter(
+        tx_type=Transaction.TxType.WITHDRAW_TAX, remark=f'提现费用：申请 #{withdrawal.pk}')[:2])
+    if not withdrawal.tax_amount:
+        return not fees and detail.get('fee_transaction_id') is None
+    if len(fees) != 1:
+        return False
+    fee = fees[0]
+    units = fee.coin_units_per_coin
+    linked = detail.get('fee_transaction_id', fee.pk)
+    return (type(linked) is int and linked == fee.pk
+            and units >= withdrawal.coin_units_per_coin and fee.wallet.coin_units_per_coin >= units
+            and fee.wallet.user_id is not None and fee.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
+            and fee.status == Transaction.Status.SUCCESS and fee.order_id is None
+            and fee.amount == convert_coin_units(withdrawal.tax_amount, withdrawal.coin_units_per_coin, units)
+            and fee.balance_before + fee.amount == fee.balance_after and not fee.reversal_of_id
+            and not fee.reversals.exists() and withdrawal.paid_at <= fee.created_at <= withdrawal.payout_recorded_at)
 
 
 def release_locked(withdrawal, wallet, *, actor_kind, actor_account=None, platform_actor_id=None, reason=''):
