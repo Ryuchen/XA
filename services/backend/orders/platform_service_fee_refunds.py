@@ -231,7 +231,13 @@ def fee_after_refunds(fee):
     if not fee.addon_settlement_id and hasattr(fee.order, 'points_redemption'):
         from .platform_service_fee_points import fee_for_settled_points
         return fee_for_settled_points(fee)
+    if fee.status == PlatformServiceFeeAccrual.Status.REVIEW:
+        return None, fee.review_reason or None
+    from .platform_service_fee_evidence import accrued_amount
+
     try:
+        if accrued_amount(fee) is None:
+            return None, 'ACCRUAL_EVIDENCE_UNVERIFIED'
         facts, complete = _verified_history(fee)
     except (SettlementError, ValidationError, ValueError):
         return None, 'REFUND_EVIDENCE_UNVERIFIED'

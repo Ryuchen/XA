@@ -16,41 +16,10 @@ from wallet.book_snapshot import read_wallet_book
 from wallet.models import Transaction
 
 from .models import Order, OrderAddonPayment, OrderAddonRefund, OrderRefund, PlatformServiceFeeAccrual, PlatformServiceFeeReversal
-from .platform_service_fee import (
-    COIN_HUNDREDTHS, POLICY_VERSION, RATE_BPS, _addon_fee_scope, _original_order_basis, fee_hundredths, whole_coins,
-)
-from .platform_service_fee_refunds import _verified_history, primary_cash_basis
+from .platform_service_fee import COIN_HUNDREDTHS, _addon_fee_scope, whole_coins
+from .platform_service_fee_evidence import accrued_amount
+from .platform_service_fee_refunds import _verified_history
 from .settlement import SettlementError
-
-
-def _accrued_amount(fee):
-    from .platform_service_fee_points import fee_for_settled_points
-
-    if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
-            or fee.settled_at != fee.order.settled_at
-            or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS):
-        return None
-    recorded_basis = fee.net_original_coin_hundredths
-    if recorded_basis is None:
-        recorded_basis = fee.original_coin_hundredths
-    if not fee.addon_settlement_id and fee.payment.order_id == fee.order_id:
-        if hasattr(fee.order, 'points_redemption'):
-            return fee_for_settled_points(fee)[0]
-        original = _original_order_basis(fee.order)
-        if original is None or fee.original_coin_hundredths != original:
-            return None
-        before = list(fee.order.refund_records.filter(
-            Q(created_at__lte=fee.settled_at) | Q(customer_transaction__created_at__lte=fee.settled_at)))
-        credit_ids = set(fee.order.transactions.filter(tx_type=Transaction.TxType.REFUND,
-            status=Transaction.Status.SUCCESS, amount__gt=0, created_at__lte=fee.settled_at).values_list('pk', flat=True))
-        if credit_ids != {refund.customer_transaction_id for refund in before}:
-            return None
-        basis = primary_cash_basis(fee.payment, fee.settled_at, original, before)
-    else:
-        basis = recorded_basis
-    if basis is None or basis != recorded_basis:
-        return None
-    return fee.fee_coin_hundredths if fee_hundredths(basis, fee.rate_bps) == fee.fee_coin_hundredths else None
 
 
 def _charge_for_order(order, fees, start, end):
@@ -62,7 +31,7 @@ def _charge_for_order(order, fees, start, end):
             or any(not start <= fee.settled_at < end for fee in fees)
             or (addons and not _addon_fee_scope(order, addons, fees))):
         return None
-    amounts = [_accrued_amount(fee) for fee in fees]
+    amounts = [accrued_amount(fee) for fee in fees]
     return sum(amounts) if all(amount is not None for amount in amounts) else None
 
 
@@ -132,6 +101,8 @@ def _reversed_in_period(order, fees, start, end):
     for fee in fees:
         if not fee.addon_settlement_id and fee.payment.order_id is None:
             continue  # There is no settled add-on charge to adjust.
+        if accrued_amount(fee) is None:
+            return None
         facts, complete = _verified_history(fee, cutoff=end)
         if not complete:
             return None

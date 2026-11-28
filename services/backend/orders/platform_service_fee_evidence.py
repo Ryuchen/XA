@@ -1,0 +1,106 @@
+"""Rebuild the original accrual from the payment and service settlement."""
+from django.conf import settings
+from django.db.models import Q
+
+from wallet.models import Transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from .models import PlatformServiceFeeAccrual
+from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
+from .platform_service_fee_refunds import primary_cash_basis
+
+
+def _legacy_credit_matches(fee, amount, *, kind, remark, user_id=None, account_id=None, allow_conversion=False):
+    rows = list(fee.order.transactions.filter(tx_type=kind, remark=remark, status=Transaction.Status.SUCCESS,
+                                              amount__gt=0, reversal_of__isnull=True)
+                .select_related('wallet__user')[:2])
+    if not amount:
+        return not rows
+    if len(rows) != 1:
+        return False
+    tx = rows[0]
+    if (tx.reversals.filter(created_at__lte=fee.settled_at).exists()
+            or tx.created_at < fee.payment.created_at or (fee.recorded_at and tx.created_at > fee.recorded_at)
+            or (tx.coin_units_per_coin != LEGACY_COIN_UNITS and not allow_conversion)
+            or tx.balance_before + tx.amount != tx.balance_after
+            or convert_coin_units(tx.amount, tx.coin_units_per_coin, COIN_HUNDREDTHS)
+               != convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+        return False
+    if kind == Transaction.TxType.SHOP_INCOME:
+        return (not tx.wallet.account_id and tx.wallet.user_id is not None
+                and tx.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME)
+    return (tx.wallet.user_id == user_id and (account_id is None or tx.wallet.account_id == account_id))
+
+
+def _legacy_settlement_matches(fee):
+    from .precise_settlement import legacy_wallet_conversion_supported
+
+    order = fee.order
+    assignments = list(order.providers.all()[:2])
+    if assignments:
+        if len(assignments) != 1:
+            return False
+        assignment = assignments[0]
+        if (assignment.released_at or assignment.settled_at != fee.settled_at
+                or assignment.settlement_base != order.amount or assignment.provider_income != order.provider_income
+                or (assignment.provider_id, assignment.provider_account_id) != (order.provider_id, order.provider_account_id)):
+            return False
+    if (order.required_provider_count != 1 or not order.provider_id
+            or order.provider_income + order.shop_income + order.inviter_commission != order.amount):
+        return False
+    number = order.order_no
+    allow_conversion = legacy_wallet_conversion_supported(order, assignments)
+    return (
+        _legacy_credit_matches(fee, order.provider_income, kind=Transaction.TxType.INCOME, remark=f'订单收入：{number}',
+                               user_id=order.provider_id, account_id=order.provider_account_id,
+                               allow_conversion=allow_conversion)
+        and _legacy_credit_matches(fee, order.shop_income, kind=Transaction.TxType.SHOP_INCOME,
+                                   remark=f'平台收入：{number}', allow_conversion=allow_conversion)
+        and _legacy_credit_matches(fee, order.inviter_commission, kind=Transaction.TxType.INCOME, remark=f'推荐分佣：{number}',
+                                  user_id=order.inviter_id, account_id=order.inviter_account_id)
+    )
+
+
+def accrued_amount(fee):
+    from .platform_service_fee_points import fee_for_settled_points
+
+    order, payment = fee.order, fee.payment
+    if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
+            or fee.settled_at != order.settled_at or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS):
+        return None
+    recorded = fee.net_original_coin_hundredths
+    if recorded is None:
+        recorded = fee.original_coin_hundredths
+    if fee.addon_settlement_id or payment.order_id is None:
+        # The enclosing order fold verifies individual add-on settlement groups.
+        basis = recorded
+    elif payment.order_id != order.pk:
+        return None
+    elif hasattr(order, 'points_redemption'):
+        return fee_for_settled_points(fee)[0]
+    else:
+        charges = set(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+            amount__lt=0, reversal_of__isnull=True).values_list('pk', flat=True))
+        original = _original_order_basis(order)
+        if charges != {payment.pk} or original is None or original != fee.original_coin_hundredths:
+            return None
+        before = list(order.refund_records.filter(
+            Q(created_at__lte=fee.settled_at) | Q(customer_transaction__created_at__lte=fee.settled_at)))
+        credits = set(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
+            amount__gt=0, created_at__lte=fee.settled_at).values_list('pk', flat=True))
+        if credits != {refund.customer_transaction_id for refund in before}:
+            return None
+        basis = primary_cash_basis(payment, fee.settled_at, original, before)
+        if not before and not order.addon_intents.filter(payment__isnull=False).exists():
+            if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+                from .precise_settlement import verify_plan
+
+                plan = getattr(order, 'precise_settlement', None)
+                if not plan or plan.finalized_at != fee.settled_at or plan.payment_id != payment.pk:
+                    return None
+                if order.required_provider_count != 2 and plan.vip_discount_terms is None:
+                    verify_plan(order, plan, list(order.providers.order_by('pk')))
+            elif not _legacy_settlement_matches(fee):
+                return None
+    if basis is None or basis != recorded:
+        return None
+    return fee.fee_coin_hundredths if fee_hundredths(basis, fee.rate_bps) == fee.fee_coin_hundredths else None

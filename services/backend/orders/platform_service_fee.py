@@ -86,7 +86,7 @@ def _accrue(store, order, payment, settled_at, *, original, net_original, addon_
     PlatformServiceFeeAccrual.objects.create(order=order, payment=payment, addon_settlement=addon_settlement,
         original_coin_hundredths=original, net_original_coin_hundredths=net_original,
         fee_coin_hundredths=amount, rate_bps=RATE_BPS,
-        policy_version=POLICY_VERSION, settled_at=settled_at, license_reference=terms.get('id', ''),
+        policy_version=POLICY_VERSION, settled_at=settled_at, recorded_at=timezone.now(), license_reference=terms.get('id', ''),
         license_terms=terms, status=status, review_reason=reason)
 
 

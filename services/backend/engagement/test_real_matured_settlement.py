@@ -2559,6 +2559,7 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_continuation_accrues_on_its_own_original_price(self):
         from orders.models import OrderContinuation, PlatformServiceFeeAccrual
         from orders.tasks import award_continuations
+        from stores.db import transaction
 
         self.authorize_platform_service_fee_store()
         order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True)
@@ -2571,6 +2572,16 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(award_continuations(), 1)
         self.assertEqual(award_continuations(), 0)
         self.assertEqual(PlatformServiceFeeAccrual.objects.filter(order_id__in=(claim.original_order_id, order.pk)).count(), 2)
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual(detail['fee_coin_hundredths'], 1890)
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        with transaction.atomic():
+            order.transactions.filter(tx_type='SHOP_INCOME').update(coin_units_per_coin=10)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            self.assertEqual((period['status'], period['net_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
 
     def test_vip_continuation_uses_original_split_and_earns_reward_above_threshold(self):
         self.exercise_vip_continuation_fee(price=21000, reward_expected=True)

@@ -19,6 +19,7 @@ class PlatformServiceFeeAccrual(models.Model):
     rate_bps = models.PositiveSmallIntegerField()
     policy_version = models.CharField(max_length=32)
     settled_at = models.DateTimeField()
+    recorded_at = models.DateTimeField(null=True)
     license_reference = models.CharField(max_length=36, blank=True)
     license_terms = models.JSONField(default=dict)
     status = models.CharField(max_length=8, choices=Status.choices)

@@ -131,6 +131,54 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual(whole_coins(256), 2)
         self.assertEqual(whole_coins(fee_hundredths(25600) * 2), 5)
 
+    def test_fee_detail_and_month_both_check_the_original_legacy_receipts(self):
+        from stores.db import transaction
+
+        self.authorize_store()
+        buyer = self.accounts[self.boss.pk]
+        buyer.boss_type = make_boss_type(discount_rate=90)
+        buyer.save(update_fields=['boss_type'])
+        order_id, _ = self.prepare()
+        self.settle(order_id)
+        order = Order.objects.get(pk=order_id)
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        detail_path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+        period_path = '/api/admin/orders/platform-service-fees/'
+        month = {'month': timezone.localdate(order.settled_at).strftime('%Y-%m')}
+        expected = order.platform_service_fees.get().fee_coin_hundredths
+        self.assertEqual(self.ok(self.client.get(detail_path))['fee_coin_hundredths'], expected)
+        self.assertEqual(self.ok(self.client.get(period_path, month))['net_coin_hundredths'], expected)
+        for tx_type in ('PAY', 'INCOME', 'SHOP_INCOME'):
+            with self.subTest(tx_type=tx_type), transaction.atomic():
+                credit = order.transactions.get(tx_type=tx_type)
+                Transaction.objects.filter(pk=credit.pk).update(amount=credit.amount + 1, balance_after=credit.balance_after + 1)
+                detail = self.ok(self.client.get(detail_path))
+                period = self.ok(self.client.get(period_path, month))
+                self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                self.assertEqual((period['status'], period['net_coin_hundredths']), ('REVIEW', None))
+                transaction.set_rollback(True)
+        income = order.transactions.get(tx_type='INCOME')
+        for changes in (
+            {'created_at': order.settled_at + timedelta(days=33)},
+            {'coin_units_per_coin': 100, 'amount': income.amount * 10,
+             'balance_after': income.balance_before + income.amount * 10},
+        ):
+            with self.subTest(changes=changes), transaction.atomic():
+                Transaction.objects.filter(pk=income.pk).update(**changes)
+                self.assertIsNone(self.ok(self.client.get(detail_path))['fee_coin_hundredths'])
+                self.assertIsNone(self.ok(self.client.get(period_path, month))['net_coin_hundredths'])
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            paid = order.transactions.get(tx_type='PAY')
+            Transaction.objects.create(order=order, wallet=paid.wallet, tx_type=Transaction.TxType.PAY,
+                amount=paid.amount, balance_before=paid.balance_before, balance_after=paid.balance_after)
+            self.assertIsNone(self.ok(self.client.get(detail_path))['fee_coin_hundredths'])
+            self.assertIsNone(self.ok(self.client.get(period_path, month))['net_coin_hundredths'])
+            transaction.set_rollback(True)
+
     def exercise_late_legacy_refund(self, *, separate_refund_month=False):
         from engagement.confirmation import aftersale_deadline
         from stores.db import transaction
