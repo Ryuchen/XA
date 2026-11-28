@@ -95,6 +95,14 @@ def opening_readiness(store, permissions, *, license_status=None):
     add('store_admin', bool(admin_methods),
         '至少一名本店超级管理员须绑定 OTP，或有已验证手机号及短信配置、已绑定微信及入口配置；外部渠道仍需实际联调',
         details={'configured_methods': admin_methods})
+    from wallet.book_provisioning import native_book_opening_ready
+    from .models import StoreProvisioningClaim
+    original_book_units = StoreProvisioningClaim.objects.filter(store=store).values_list(
+        'wallet_coin_units_per_coin', flat=True).first()
+    book_ready = native_book_opening_ready(original_book_units)
+    if book_ready is not None:
+        add('wallet_book', book_ready, '已核对本店百分位账本和三端金额契约' if book_ready else
+            '请核对本店百分位钱包、资金批次和三端金额契约后开业')
     from engagement.models import ClubOperationConfig, RechargePackage, VipTier
     operation = ClubOperationConfig.objects.filter(pk=1).first()
     if operation is None:

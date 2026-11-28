@@ -138,8 +138,14 @@ class StoreProvisioningClaim(DirectoryModel):
     token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     database_fingerprint = models.CharField(max_length=64)
     admin_username = models.CharField(max_length=150, blank=True, default='')
+    wallet_coin_units_per_coin = models.PositiveSmallIntegerField(default=10, choices=((10, '十分位'), (100, '百分位')),
+                                                                 editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(wallet_coin_units_per_coin__in=(10, 100)),
+                                               name='store_claim_wallet_coin_units_valid')]
 
 
 class PlatformAccount(DirectoryModel):

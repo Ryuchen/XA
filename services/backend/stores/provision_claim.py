@@ -28,6 +28,8 @@ def fingerprint(alias):
 
 def reserve_claim(store, *, admin_username=None):
     """Reserve the target and intended admin before touching any tenant database."""
+    from wallet.book_provisioning import new_store_book_intent
+
     with transaction.atomic(using='default'):
         lock_store_registration()
         current = Store.objects.select_for_update().get(pk=store.pk)
@@ -41,7 +43,8 @@ def reserve_claim(store, *, admin_username=None):
         except ValueError as exc:
             raise CommandError(str(exc)) from exc
         claim, _ = StoreProvisioningClaim.objects.get_or_create(store=current,
-            defaults={'database_fingerprint': target})
+            defaults={'database_fingerprint': target,
+                      'wallet_coin_units_per_coin': lambda: new_store_book_intent(current.database_alias)})
         if claim.database_fingerprint != target:
             raise CommandError('目标数据库配置已变化，不能继续初始化；请人工核对')
         _record_admin(claim, admin_username)

@@ -148,6 +148,12 @@ def _initialize_store_data(store, *, stdout, admin_username, password_env, admin
         call_command('migrate', database=alias, interactive=False, verbosity=0, stdout=stdout)
         adapt_initial_branding(store)
         if store.initialized_at is None:
+            from wallet.book_provisioning import initialize_wallet_book
+            from wallet.money import LEGACY_COIN_UNITS
+
+            initial_admin = admin_username or (resume_claim.admin_username if resume_claim else None)
+            units = resume_claim.wallet_coin_units_per_coin if resume_claim else LEGACY_COIN_UNITS
+            initialize_wallet_book(units, initial_admin.strip() if initial_admin else None)
             # The membership setup and opening checks read this singleton
             # without creating it. New stores need the same baseline as the
             # regular membership service even when monthly-coupon features
