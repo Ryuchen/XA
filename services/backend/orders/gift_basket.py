@@ -6,11 +6,12 @@ from stores.db import transaction
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from club_accounts.models import ClubAccount
+from wallet.book_write_gate import admit_wallet_write
 from wallet.receipts import fund_success
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet
-from .models import Order, ServiceItem
-from .gifts import MAX_GIFT_QUANTITY, gift_available
+from .models import ServiceItem
+from .gifts import MAX_GIFT_QUANTITY, gift_available, gift_context
 
 
 class LineRequest:
@@ -52,6 +53,7 @@ def send_basket(view, request, *, order_id=None):
             return Response({'code': 400, 'msg': str(exc.detail[0])})
     try:
         with transaction.atomic():
+            admit_wallet_write()
             if lifecycle_participants:
                 from club_accounts.provider_lifecycle import ProviderLifecycleError
                 from .gift_lifecycle import lock_and_check
@@ -66,7 +68,10 @@ def send_basket(view, request, *, order_id=None):
                 lock_payment_refund_events()
             if order_id is not None:
                 # Match single gifts and source-order refunds before wallets.
-                list(Order.objects.select_for_update().filter(pk=order_id, customer_account=request.account))
+                try:
+                    gift_context(request, order_id=order_id, provider_id=request.data.get('provider_id'), lock=True)
+                except ValidationError as exc:
+                    return Response({'code': 400, 'msg': str(exc.detail[0])})
             from .financial_lock import lock_order_money
             lock_order_money()
             wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
@@ -101,7 +106,7 @@ def send_basket(view, request, *, order_id=None):
                     'expected_amount': convert_coin_units(item.price * quantities[item.pk], LEGACY_COIN_UNITS, units),
                     'client_request_id': 'giftline:' + hashlib.sha256(f'{request_id}:{item.pk}'.encode()).hexdigest()}
                 payload.pop('items', None)
-                response = view.create_one(LineRequest(request, payload, lifecycle_participants), order_id)
+                response = view.create_one(LineRequest(request, payload, lifecycle_participants), order_id, book_admitted=True)
                 if response.data.get('code') != 0:
                     raise BasketRejected(response)
                 orders.append(response.data['data'])

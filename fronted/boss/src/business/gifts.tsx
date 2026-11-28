@@ -107,6 +107,12 @@ export function GiftsPage() {
       setBasket({})
       setNaming("")
       load.reload()
+    } catch (error) {
+      if ((error as {errorCode?: string})?.errorCode === "WALLET_UNIT_CHANGED") {
+        if (readIntent("gift")?.id === original.id) storeIntent("gift", null)
+        load.reload()
+      }
+      throw error
     } finally {
       refreshIntent()
     }

@@ -783,6 +783,84 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
 
+    def test_gift_single_and_basket_wait_for_book_resume_and_replay_original_receipt(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+
+        from orders.models import Order
+        from orders.tests.factories import make_order
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False))
+        info = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+            info[store.slug] = GiftLifecycleMySQLTest._store(self, store, hostname)
+
+        owner, unaffected = info[left.slug], info[right.slug]
+        path = '/api/orders/gifts/send/'
+        original = GiftLifecycleMySQLTest.single(owner, 'book-gift-original')
+        old = owner['client'].post(path, original, format='json')
+        self.assertEqual(old.data['code'], 0, old.data)
+
+        def basket(store, units):
+            return {'items': [{'gift_service_id': store['first'].pk, 'quantity': 1}],
+                    'provider_id': store['provider'].pk, 'expected_amount': 2100 * (units // 10),
+                    'coin_units_per_coin': units, 'client_request_id': 'book-gift-basket'}
+
+        with store_context(left):
+            provider = Wallet.objects.select_related('user').get(account=owner['provider']).user
+            source = make_order(owner['wallet'].user, provider=provider, provider_account=owner['provider'],
+                                status=Order.Status.COMPLETED, payment_status=Order.PaymentStatus.PAID)
+            self.assertTrue(pause_wallet_writes('book-gift-cutover'))
+        linked = f'/api/orders/orders/{source.pk}/tip/'
+        for endpoint, payload in ((path, GiftLifecycleMySQLTest.single(owner, 'book-gift-single')),
+                                  (path, basket(owner, 10)),
+                                  (linked, {**basket(owner, 10), 'client_request_id': 'book-gift-linked'})):
+            blocked = owner['client'].post(endpoint, payload, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        repeated = owner['client'].post(path, original, format='json')
+        self.assertEqual((repeated.data.get('errorCode'), repeated.data.get('fundResult')), ('FUND_ALREADY_PROCESSED', old.data))
+        recovered = owner['client'].post('/api/orders/gifts/receipt/', {'path': '/orders/gifts/send/',
+            'payload': {key: value for key, value in original.items() if key != 'client_request_id'},
+            'client_request_id': original['client_request_id']}, format='json')
+        self.assertEqual(recovered.data['data']['fundResult'], old.data)
+        other = unaffected['client'].post(path, basket(unaffected, 10), format='json')
+        self.assertEqual(other.data['code'], 0, other.data)
+        with store_context(left):
+            self.assertEqual(Order.objects.filter(customer_account=owner['boss']).count(), 1)
+            self.assertFalse(IdempotencyKey.objects.filter(account=owner['boss'],
+                request_id__in=['book-gift-single', 'book-gift-basket', 'book-gift-linked']).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='book-gift-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('book-gift-cutover', expected_coin_units=100))
+        stale = owner['client'].post(linked, {**basket(owner, 10), 'client_request_id': 'book-gift-linked'}, format='json')
+        self.assertEqual((stale.data.get('code'), stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'), stale.data)
+        current = owner['client'].post(linked, {**basket(owner, 100), 'client_request_id': 'book-gift-linked'}, format='json')
+        self.assertEqual(current.data['code'], 0, current.data)
+        self.assertEqual(current.data['data']['orders'][0]['source_order'], source.pk)
+        for store, expected, ending in ((left, [(-2100, 10), (-21000, 100)], (958000, 100)),
+                                         (right, [(-2100, 10)], (97900, 10))):
+            with store_context(store):
+                buyer = info[store.slug]['boss']
+                debits = Transaction.objects.filter(wallet__account=buyer, tx_type='GIFT', amount__lt=0).order_by('pk')
+                self.assertEqual(list(debits.values_list('amount', 'coin_units_per_coin')), expected)
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyer), ending)
+                self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=buyer), ending)
+                latest = debits.last()
+                splits = latest.order.transactions.filter(tx_type__in=('GIFT', 'SHOP_INCOME'))
+                self.assertEqual(sum(splits.values_list('amount', flat=True)), 0)
+                self.assertEqual(set(splits.values_list('coin_units_per_coin', flat=True)), {ending[1]})
+
     def test_wallet_read_keeps_balance_batches_and_transactions_in_one_snapshot(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

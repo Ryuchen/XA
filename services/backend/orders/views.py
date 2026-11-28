@@ -1590,7 +1590,7 @@ class TipOrderView(APIView):
             return send_basket(self, request, order_id=order_id)
         return self.create_one(request, order_id)
 
-    def create_one(self, request, order_id=None):
+    def create_one(self, request, order_id=None, *, book_admitted=False):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅老板可以赠送礼物'})
         from .gifts import gift_context, gift_commission_rate, positive_id, MAX_GIFT_QUANTITY, MAX_LEDGER_AMOUNT
@@ -1634,6 +1634,9 @@ class TipOrderView(APIView):
                     return Response({'code': 400, 'msg': str(exc.detail[0])})
 
         with transaction.atomic():
+            if not book_admitted:
+                from wallet.book_write_gate import admit_wallet_write
+                admit_wallet_write()
             if lifecycle_participants and not isinstance(request, LineRequest):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError
                 from .gift_lifecycle import lock_and_check
