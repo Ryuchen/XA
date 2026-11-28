@@ -54,6 +54,7 @@ def _sources(order, plan):
 
 def _ordinary_shape(order):
     return (order.required_provider_count == 1 and order.funding_terms is None
+            and order.commission_type == 'PERCENT'
             and order.settlement_mode == order.SettlementMode.REPORT_APPROVAL
             and not order.inviter_id and not order.inviter_account_id and not order.inviter_commission
             and not order.is_gift_snapshot and not order.experience_kind and not order.room_required_snapshot

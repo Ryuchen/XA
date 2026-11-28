@@ -24,6 +24,7 @@ def _original_provider(order, intent, plan):
             or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or len(shares) != 1 or shares[0].provider_account_id != intent.provider_id
+            or shares[0].commission_type != 'PERCENT'
             or shares[0].provider_business_cycle != intent.segment.provider_business_cycle
             or intent.segment.provider_account_id != intent.provider_id
             or intent.segment.attribution.order_id != order.pk

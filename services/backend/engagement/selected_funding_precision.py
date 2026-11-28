@@ -25,6 +25,9 @@ def provider_entitlement(data, *, payer, profiles=None):
     spec = data['commission_spec']
     if profiles is None:
         profiles = data['provider_profiles']
+    if spec.get('commission_type') == 'FIXED':
+        from orders.fixed_wallet_commission import entitlement
+        return entitlement(data, payer, profiles) if ordinary_settlement_enabled() else None
     amount = data['amount']
     if (payer.account_type != 'BOSS' or not ordinary_settlement_enabled()
             or getattr(settings, 'ORDER_SETTLEMENT_MODE', None) != 'REPORT_APPROVAL'

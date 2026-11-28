@@ -825,7 +825,13 @@ class CreateOrderView(APIView):
                     return Response({'code': 503, 'msg': '陪玩状态暂不可核验，请稍后重试'}, status=503)
                 if not eligible:
                     return Response({'code': 409, 'msg': '陪玩门店身份已变化，请重新选择'}, status=409)
-            if native_subsidy_checkout:
+            from wallet.models import Wallet
+            current_owner = Q(account_id=request.account.pk)
+            if request.legacy_user:
+                current_owner |= Q(user_id=request.legacy_user.pk)
+            if native_subsidy_checkout or (len(provider_accounts) == 1 and not points_quote
+                    and (data.get('coin_units_per_coin') == COIN_HUNDREDTHS
+                         or Wallet.objects.filter(current_owner, coin_units_per_coin=COIN_HUNDREDTHS).exists())):
                 from .financial_lock import lock_order_money
                 lock_order_money()
             # Serialize a service's game mapping and the versioned store
@@ -844,6 +850,9 @@ class CreateOrderView(APIView):
                         'provider_grade': item.provider_grade, 'required_level': item.required_level_id,
                         'service_category': item.service_category_id, 'purchase_mode': item.purchase_mode,
                         'is_addon': item.is_addon, 'experience_kind': item.experience_kind,
+                        'commission_type': item.commission_type, 'commission_fixed': item.commission_fixed,
+                        'commission_rate': item.commission_rate, 'commission_policy': item.commission_policy,
+                        'commission_override': item.commission_override,
                         'allows_discount_coupons': item.allows_discount_coupons}
 
             current_terms = service_terms(locked_service)
@@ -963,7 +972,6 @@ class CreateOrderView(APIView):
                 if not precise_cash_deposit_ready(native_subsidy_profile):
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                      'msg': '安全箱补贴的陪玩押金或退款补差待核对'}, status=409)
-                from wallet.models import Wallet
                 recipient = get_wallet(user=provider, account=provider_account, for_update=True,
                                        create=False, bind_missing=False)
                 if (not recipient or not recipient.is_active or recipient.coin_units_per_coin != units
@@ -973,18 +981,37 @@ class CreateOrderView(APIView):
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                      'msg': '安全箱补贴的收款钱包待核对'}, status=409)
             precise_provider = None
-            if units != LEGACY_COIN_UNITS and funding_allocated and not points_quote:
+            fixed_rule = None
+            fixed_precise = units == COIN_HUNDREDTHS and data['commission_spec'].get('commission_type') == 'FIXED'
+            profiles = []
+            if units == COIN_HUNDREDTHS and len(provider_accounts) == 1 and not (points_quote or native_subsidy):
+                from .fixed_wallet_commission import lock_rule
+                profiles = list(EscortProfile.objects.select_for_update().filter(account=provider_accounts[0]))
+                if profiles:
+                    try:
+                        fixed_rule = lock_rule(data, locked_service, profiles[0])
+                    except SettlementError as exc:
+                        return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+            if units != LEGACY_COIN_UNITS and (funding_allocated or fixed_precise) and not points_quote:
                 from engagement.selected_funding_precision import provider_entitlement
-                if len(provider_accounts) == 1:
-                    profiles = list(EscortProfile.objects.select_for_update().filter(account=provider_accounts[0]))
-                    precise_provider = provider_entitlement(data, payer=request.account, profiles=profiles)
-                if precise_provider is not None:
+                from .fixed_wallet_commission import entitlement as fixed_entitlement
+                checkout_entitlement = None
+                if profiles:
+                    if funding_allocated:
+                        precise_provider = provider_entitlement(data, payer=request.account, profiles=profiles)
+                        checkout_entitlement = precise_provider
+                    elif fixed_precise:
+                        checkout_entitlement = fixed_entitlement(data, request.account, profiles)
+                if fixed_precise and (checkout_entitlement is None or fixed_rule is None):
+                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                        'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
+                if checkout_entitlement is not None:
                     if expected_amount is None or submitted_units != units:
                         return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                          'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
                     principal = convert_coin_units(amount - gift_balance_amount - compensation_balance_amount,
                                                    LEGACY_COIN_UNITS, units)
-                    if principal < precise_provider:
+                    if principal < checkout_entitlement:
                         return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                          'msg': '本单本金不足以覆盖陪玩收益'}, status=409)
             if units != LEGACY_COIN_UNITS and (points_quote or funding_allocated and precise_provider is None):
@@ -1248,8 +1275,11 @@ class CreateOrderView(APIView):
                     raise rest_serializers.ValidationError(str(exc)) from exc
             elif units != LEGACY_COIN_UNITS:
                 from .precise_settlement import capture_selected_service
-                plan = capture_selected_service(order, payment)
-                if precise_provider is not None and plan is None:
+                try:
+                    plan = capture_selected_service(order, payment, fixed_rule=fixed_rule)
+                except SettlementError as exc:
+                    raise rest_serializers.ValidationError(str(exc)) from exc
+                if (precise_provider is not None or fixed_precise) and plan is None:
                     raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
             if units != LEGACY_COIN_UNITS:
@@ -1422,12 +1452,21 @@ class OrderQuoteView(APIView):
         default_wallet_units = not preview_requested and not use_order_funding_allocation(
             amount=amount, funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
         precise_provider = None
-        if wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not preview_requested and not default_wallet_units:
+        fixed_precise = (wallet.coin_units_per_coin == COIN_HUNDREDTHS
+                         and data['commission_spec'].get('commission_type') == 'FIXED')
+        if wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not preview_requested and (not default_wallet_units or fixed_precise):
             from engagement.selected_funding_precision import provider_entitlement
             if data.get('coin_units_per_coin', LEGACY_COIN_UNITS) != wallet.coin_units_per_coin and (gift or compensation):
                 return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                  'msg': '请按当前钱包记账单位选择赠送和赔付余额'}, status=409)
-            precise_provider = provider_entitlement(data, payer=request.account)
+            if default_wallet_units:
+                from .fixed_wallet_commission import entitlement as fixed_entitlement
+                precise_provider = fixed_entitlement(data, request.account, data['provider_profiles'])
+            else:
+                precise_provider = provider_entitlement(data, payer=request.account)
+            if fixed_precise and precise_provider is None:
+                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                    'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
         funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
                                 precise_provider=precise_provider)
         from .timeout import current_timeout_config

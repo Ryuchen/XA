@@ -39,7 +39,10 @@ class OrderPreciseSettlementShare(models.Model):
     provider_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     provider_business_cycle = models.PositiveIntegerField()
     settlement_base = models.PositiveBigIntegerField()
+    commission_type = models.CharField(max_length=10, default='PERCENT', editable=False)
     commission_rate = models.PositiveSmallIntegerField()
+    commission_fixed = models.PositiveBigIntegerField(default=0, editable=False)
+    fixed_rule = models.JSONField(null=True, editable=False)
     provider_income = models.PositiveBigIntegerField()
     income_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                               null=True, blank=True, related_name='+')
@@ -58,6 +61,10 @@ class OrderPreciseSettlementShare(models.Model):
             models.CheckConstraint(condition=models.Q(settlement_base__gt=0, commission_rate__lte=100,
                 provider_business_cycle__gt=0, provider_income__lte=models.F('settlement_base')),
                 name='precise_settlement_share_amount_shape'),
+            models.CheckConstraint(condition=models.Q(commission_type='PERCENT', commission_fixed=0, fixed_rule__isnull=True)
+                | models.Q(commission_type='FIXED', commission_rate=0, fixed_rule__isnull=False, version=0,
+                           commission_fixed__lte=models.F('settlement_base')),
+                name='precise_settlement_share_commission_rule'),
             models.CheckConstraint(condition=models.Q(posted_at__isnull=True, income_transaction__isnull=True)
                 | models.Q(posted_at__isnull=False, provider_income=0, income_transaction__isnull=True)
                 | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=False),

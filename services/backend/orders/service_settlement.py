@@ -320,9 +320,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id=trace_id,
             user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision),
             allow_legacy_wallet_conversion=allow_conversion)
-        hold_provider_income(income, profile=profile, hold_hours=0,
-            deposit_percent=order.service_deposit_percent, apply_without_hold=True,
-            allow_precise_earnings_deposit=share is not None and not hourly_return)
+        if share and share.commission_type == 'FIXED':
+            if income:
+                transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet), robust=True)
+        else:
+            hold_provider_income(income, profile=profile, hold_hours=0,
+                deposit_percent=order.service_deposit_percent, apply_without_hold=True,
+                allow_precise_earnings_deposit=share is not None and not hourly_return)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
             share.income_transaction = income
@@ -376,6 +380,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         record_at_settlement(order, payments[0], clock)
         order.settled_at = now
         order.save(update_fields=['settled_at'])
+        if precision and any(share.commission_type == 'FIXED' for share in precise_shares.values()):
+            verify_plan(order, precision, rows, clock=clock)
         from engagement.services import award_order_points
         award_order_points(order)
         log_values = dict(account_id=getattr(operator_account, 'pk', None),

@@ -410,6 +410,114 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
 
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_selected_single_uses_original_fixed_commission(self):
+        self.exercise_precise_fixed_commission()
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_precise_selected_fixed_commission_uses_only_principal_with_cash_deposit(self):
+        self.exercise_precise_fixed_commission(source='global')
+
+    def exercise_precise_fixed_commission(self, source='service'):
+        from orders.commission import FIXED_KEY, TYPE_KEY
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours":0,"income_freeze_hours":0,"version":1}',
+        })
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        provider_wallet = get_wallet(account=profile.account, user=self.provider)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(provider_wallet.pk, shop.pk)).update(coin_units_per_coin=100)
+        self.service.price = 300
+        if source == 'service':
+            self.service.commission_type = 'FIXED'
+            self.service.commission_fixed = 73
+            self.service.commission_override = True
+        else:
+            SystemConfig.objects.update_or_create(key=TYPE_KEY, defaults={'value': 'FIXED'})
+            SystemConfig.objects.update_or_create(key=FIXED_KEY, defaults={'value': '73'})
+        self.service.save(update_fields=['price', 'commission_type', 'commission_fixed', 'commission_override'])
+        self.ok(self.recharge())
+        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+            coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000)
+        self.login(self.boss)
+        payload = {'service_id': self.service.pk, 'provider_id': profile.account_id, 'support_contact_id': self.card.pk,
+                   'client_request_id': 'precise-fixed-order', 'expected_amount': 3000, 'coin_units_per_coin': 100}
+        quote = self.ok(self.client.post('/api/orders/quote/', payload, format='json'))
+        self.assertEqual((quote['amount'], quote['coin_units_per_coin'], quote['balance_sufficient']), (3000, 100, True))
+        if source == 'global':
+            from orders.paid_service_scope import verify
+
+            SystemConfig.objects.filter(key=TYPE_KEY).update(value='PERCENT')
+
+            def change_rule_before_checkout_lock(*args):
+                verify(*args)
+                SystemConfig.objects.filter(key=TYPE_KEY).update(value='FIXED')
+
+            with patch('orders.paid_service_scope.verify', side_effect=change_rule_before_checkout_lock):
+                changed = self.client.post('/api/orders/create/', payload, format='json')
+            self.assertEqual((changed.status_code, changed.data['errorCode']), (409, 'COMMISSION_CHANGED'), changed.data)
+            mixed = self.client.post('/api/orders/create/', {**payload, 'gift_balance_amount': 100}, format='json')
+            self.assertEqual((mixed.status_code, mixed.data['errorCode']), (409, 'WALLET_PAYMENT_UNAVAILABLE'))
+        else:
+            Wallet.objects.filter(pk=provider_wallet.pk).update(coin_units_per_coin=10)
+            wallet_unavailable = self.client.post('/api/orders/create/', payload, format='json')
+            self.assertEqual((wallet_unavailable.status_code, wallet_unavailable.data['errorCode']),
+                             (409, 'WALLET_PAYMENT_UNAVAILABLE'))
+            Wallet.objects.filter(pk=provider_wallet.pk).update(coin_units_per_coin=100)
+        self.assertFalse(Order.objects.exists())
+        result = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+        order = Order.objects.get(pk=result['id'])
+        self.assertEqual((order.amount, order.commission_type, order.commission_fixed), (300, 'FIXED', 73))
+        original = order.precise_settlement.shares.get()
+        self.assertEqual((original.provider_income, order.precise_settlement.shop_income,
+                          original.commission_fixed, original.fixed_rule['source']), (2270, 730, 730, source))
+        self.assertEqual(result['payment']['coin_units_per_coin'], 100)
+        self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -3000)])
+
+        if source == 'service':
+            self.service.commission_fixed = 99
+            self.service.save(update_fields=['commission_fixed'])
+        else:
+            SystemConfig.objects.filter(key=FIXED_KEY).update(value='99')
+        replay = self.client.post('/api/orders/create/', payload, format='json')
+        self.assertEqual((replay.status_code, replay.data['errorCode']), (200, 'FUND_ALREADY_PROCESSED'), replay.data)
+        self.assertEqual(replay.data['fundResult']['data'], result)
+        self.finish(order)
+        self.login(self.admin)
+        unsupported_refund = self.client.post(f'/api/admin/orders/{order.pk}/refund/', {
+            'reason': '核对固定抽成履约后须走原承担流程',
+            'client_request_id': 'fixed-in-service-refund',
+        }, format='json')
+        self.assertNotEqual(unsupported_refund.data['code'], 0, unsupported_refund.data)
+        self.assertFalse(order.refund_records.exists())
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -3000, 100), ('INCOME', 2270, 100), ('SHOP_INCOME', 730, 100)])
+        provider_wallet.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((provider_wallet.balance, shop.balance), (2270, 730))
+        self.login(self.provider)
+        provider_order = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((provider_order['settlement_status'], provider_order['precise_income']['posted_income']),
+                         ('SETTLED', 2270))
+        order.refresh_from_db()
+        order.transactions.filter(tx_type=Transaction.TxType.INCOME).update(
+            created_at=order.settled_at - timedelta(seconds=1))
+        provider_order = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((provider_order['settlement_status'], provider_order['precise_income']['posted_income']),
+                         ('REVIEW', None))
+
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_precise_single_agreed_full_refund_releases_original_principal_and_terminates_service(self):
         self.exercise_precise_full_negotiation()

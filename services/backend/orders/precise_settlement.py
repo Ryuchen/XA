@@ -45,26 +45,38 @@ def legacy_wallet_conversion_supported(order, assignments):
         or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists())
 
 
-def capture_selected_service(order, payment):
+def capture_selected_service(order, payment, *, fixed_rule=None):
     """The order, owner payment and selected assignments share one transaction."""
     count = order.required_provider_count
     if payment.coin_units_per_coin != COIN_HUNDREDTHS or not _ordinary_service(order):
         return
     assignments = list(order.providers.select_related('provider_account').order_by('pk'))
+    mode = 'FIXED' if fixed_rule else 'PERCENT'
     if (len(assignments) != count or any(not row.provider_id or not row.provider_account_id or row.released_at
-            or row.commission_type != 'PERCENT' or row.settlement_base * count != order.amount
+            or row.commission_type != mode or row.settlement_base * count != order.amount
             or row.provider_business_cycle != row.provider_account.business_cycle for row in assignments)):
         return
     units = payment.coin_units_per_coin
     shares = []
     for row in assignments:
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
-        income = compute_provider_income(base, commission_rate=row.commission_rate)
-        shares.append(OrderPreciseSettlementShare(assignment=row, provider_id=row.provider_id,
+        fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if fixed_rule else 0
+        income = compute_provider_income(base, mode, row.commission_rate, fixed)
+        share = OrderPreciseSettlementShare(assignment=row, provider_id=row.provider_id,
             provider_account_id=row.provider_account_id, provider_business_cycle=row.provider_business_cycle,
-            settlement_base=base, commission_rate=row.commission_rate, provider_income=income))
+            settlement_base=base, commission_type=mode, commission_rate=row.commission_rate,
+            commission_fixed=fixed, fixed_rule=fixed_rule, provider_income=income)
+        if fixed_rule:
+            from .fixed_wallet_commission import verify_rule
+            verify_rule(order, row, share, payment)
+        shares.append(share)
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     principal = _principal_available(order, payment, paid)
+    if fixed_rule and principal != paid:
+        raise SettlementError('固定抽成的原付款须全部来自本金')
+    if fixed_rule and order.funding_terms is None:
+        from .fixed_wallet_commission import verify_default_sources
+        verify_default_sources(order, payment)
     shop_income = principal - sum(row.provider_income for row in shares)
     if shop_income < 0:
         raise SettlementError('百分位原本金不足以覆盖陪玩收益')
@@ -220,16 +232,26 @@ def verify_plan(order, plan, assignments, *, clock=None):
         reports = {report.provider_id: report for report in order.provider_reports.filter(
             status=ProviderReport.Status.APPROVED, provider_id__in=[share.provider_id for share in posted])}
     income_cycles = {}
+    fixed_order = any(share.commission_type == 'FIXED' for share in shares.values())
     for row in assignments:
         share = shares[row.pk]
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
-        if (row.released_at or row.commission_type != 'PERCENT' or row.settlement_base * count != order.amount
+        fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if row.commission_type == 'FIXED' else 0
+        if (row.released_at or row.commission_type != share.commission_type or row.settlement_base * count != order.amount
                 or (row.provider_id, row.provider_account_id, row.provider_business_cycle, row.commission_rate, base)
                 != (share.provider_id, share.provider_account_id, share.provider_business_cycle, share.commission_rate,
                     share.settlement_base)
-                or share.provider_income != compute_provider_income(base, commission_rate=share.commission_rate)
+                or share.commission_fixed != fixed
+                or share.provider_income != compute_provider_income(base, share.commission_type, share.commission_rate, fixed)
                 or row.settled_at != share.posted_at):
             raise SettlementError('百分位分账与原陪玩席位或抽成不一致')
+        if share.commission_type == 'FIXED':
+            from .fixed_wallet_commission import verify_default_sources, verify_rule
+            verify_rule(order, row, share, payment)
+            if returned or main_deduction or plan.shop_income != fixed:
+                raise SettlementError('固定抽成百分位分账的原店铺应收待核对')
+            if order.funding_terms is None:
+                verify_default_sources(order, payment)
         tx = share.income_transaction
         if share.posted_at:
             report = reports.get(share.provider_id)
@@ -248,6 +270,12 @@ def verify_plan(order, plan, assignments, *, clock=None):
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
             income_cycles[tx.pk] = share.provider_business_cycle
+            if fixed_order:
+                from wallet.models import PreciseEarningsDeposit, RefundDepositIncomeApplication
+                if (tx.created_at < share.posted_at
+                        or RefundDepositIncomeApplication.objects.filter(source_transaction=tx).exists()
+                        or PreciseEarningsDeposit.objects.filter(income_transaction=tx).exists()):
+                    raise SettlementError('固定抽成的实际收益存在未核对的押金扣款')
         elif tx:
             raise SettlementError('未入账或零额席位不应关联收益流水')
     from wallet.precise_earnings_deposit import verify_order_deposits
@@ -269,7 +297,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
         verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
     if plan.finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
-                or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
+                or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
+                or (fixed_order and tx.created_at < plan.finalized_at)):
             raise SettlementError('已入账门店收益流水待核对')
         credits.add(tx.pk)
     elif tx:
@@ -279,6 +308,9 @@ def verify_plan(order, plan, assignments, *, clock=None):
         tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME]).values_list('pk', flat=True))
     if observed != credits:
         raise SettlementError('百分位分账存在未核对收益流水')
+    if fixed_order and set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list(
+            'pk', flat=True)) != {payment.pk, *credits}:
+        raise SettlementError('固定抽成订单存在未核对流水')
     return shares
 
 
@@ -286,7 +318,7 @@ def lock_recipients(plan, shares, profiles):
     from wallet.refund_deposit import enabled as deficit_repayment_enabled
     from wallet.models import RefundDepositRecoveryPermit
     pending = sorted((share for share in shares.values() if not share.posted_at), key=lambda row: row.provider_account_id)
-    if pending and deficit_repayment_enabled():
+    if any(share.commission_type != 'FIXED' for share in pending) and deficit_repayment_enabled():
         raise SettlementError('百分位收益自动补押金待核对')
     limit = coin_amount_limit(plan.coin_units_per_coin)
     for share in pending:
@@ -298,6 +330,10 @@ def lock_recipients(plan, shares, profiles):
             raise SettlementError('陪玩钱包、押金或业务周期待核对')
         if uses_precise_funding(plan.order) and profile.deposit_mode != 'CASH':
             raise SettlementError('选择式资金订单的陪玩现金押金状态已变化，待核对')
+        if share.commission_type == 'FIXED':
+            from wallet.deposit_amounts import precise_cash_deposit_ready
+            if not precise_cash_deposit_ready(profile):
+                raise SettlementError('固定抽成的陪玩现金押金或退款补差待核对')
         if profile.deposit_mode == 'EARNINGS':
             if RefundDepositRecoveryPermit.objects.filter(
                     profile=profile, closed_at__isnull=True).exists():
