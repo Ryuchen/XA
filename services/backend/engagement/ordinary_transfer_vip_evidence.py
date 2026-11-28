@@ -20,7 +20,11 @@ def verify_locked(order):
         order=order, finalized_at=order.settled_at).first()
     if not manifest:
         raise ValidationError('转单逐段结算清单缺失')
-    verify_finalized(order, manifest)
+    plan = verify_finalized(order, manifest)
+    if plan.native_wallet_transfer and 'selected_funding' in plan.native_wallet_transfer['funding']:
+        # The rebuilt segment plan has proved the entire original hundredth
+        # debit, each principal lot, the payment-time terms and every credit.
+        return manifest
     refunds = list(order.refund_records.order_by('pk'))
     from orders.models import OrderTransferNegotiationEvidence, OrdinaryTransferFollowupRound
     initial = OrderTransferNegotiationEvidence.objects.select_for_update().select_related('execution').filter(

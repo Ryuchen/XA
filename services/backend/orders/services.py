@@ -583,6 +583,11 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     from .early_completion_returns import has_posted_return
     from .legacy_negotiation_wallet import has_cutover_refund
     precise_funding = uses_precise_funding(order)
+    if precise_funding:
+        from .segment_native_wallet import requires_transfer_proof
+        if requires_transfer_proof(order):
+            from .segment_settlement import settle_due_segment_people
+            return settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     cutover_refund = order.funding_terms is not None and not precise_funding and has_cutover_refund(order)
     if cutover_refund or (precise_funding and order.refund_records.exists()):
         from .negotiation_settlement import execution_for_order, settle_due_negotiated

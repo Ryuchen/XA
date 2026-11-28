@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import os
 from unittest import skipUnless
 from datetime import timedelta
@@ -63,11 +64,24 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
     def test_native_principal_transfer_credits_each_frozen_rate_in_hundredths(self):
         self.exercise_native_principal_transfer()
 
-    def exercise_native_principal_transfer(self, *, converted_store=False):
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False)
+    def test_native_selected_principal_transfer_preserves_funding_and_membership(self):
+        self.exercise_native_principal_transfer(selected=True)
+
+    def exercise_native_principal_transfer(self, *, converted_store=False, selected=False, defer_benefits=False):
         from common.mysql_test_support import mysql_settlement_time
+        from console.roi_period import period_revenue
         from console.segmented_roi import costs
+        from django.db import DatabaseError
+        from django.db.models import F
+        from engagement.models import (ConsumptionConfirmation, LicenseConsumptionPointsDecision, LicenseRefundVipDecision,
+                                       OrderFundingAllocation, PointFundingLot, PointLedger, RechargePackage)
+        from engagement.services import config
+        from rest_framework.exceptions import ValidationError
         from engagement.tasks import confirm_due_consumption
-        from orders.models import Order, OrderParticipationSegment, OrderSegmentTransferBasis
+        from orders.models import Order, OrderOriginalShareTransfer, OrderParticipationSegment, OrderSegmentTransferBasis
         from orders.tests.test_release_flow import screenshot
         from wallet.models import SystemConfig, Wallet, WALLET_COIN_UNITS_KEY, get_platform_wallet
 
@@ -81,7 +95,17 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             wallets.append(get_wallet(account=self.accounts[provider.pk], user=provider))
         self.service.price, self.service.commission_rate = 150, 7
         self.service.save(update_fields=['price', 'commission_rate'])
-        self.ok(self.recharge())
+        if selected:
+            self.login(self.admin)
+            for amount in (50, 150):
+                RechargePackage.objects.create(amount=amount, gift_amount=0, active=True)
+                self.ok(self.client.post('/api/admin/wallets/recharge/', {
+                    'account_id': self.accounts[self.boss.pk].pk, 'amount': amount, 'gift_amount': 0,
+                    'trade_no': f'transfer-recharge-{amount}', 'client_request_id': f'transfer-recharge-{amount}',
+                    'proof_image': screenshot(),
+                }, format='multipart'))
+        else:
+            self.ok(self.recharge())
         if converted_store:
             from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
@@ -92,15 +116,34 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         else:
             Wallet.objects.filter(pk__in=[wallet.pk for wallet in wallets]).update(coin_units_per_coin=100)
             Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
-                coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+                coin_units_per_coin=100, balance=F('balance') * 10, total_recharge=F('total_recharge') * 10,
+                total_gift=F('total_gift') * 10,
             )
+            if selected:
+                PointFundingLot.objects.filter(account=self.accounts[self.boss.pk]).update(
+                    coin_units_per_coin=100, remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10,
+                )
             SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        if selected:
+            operation = config()
+            operation.vip_enabled, operation.points_enabled, operation.base_points_rate = True, True, 100
+            operation.save(update_fields=['vip_enabled', 'points_enabled', 'base_points_rate'])
         self.login(self.boss)
-        bought = self.ok(self.client.post('/api/orders/create/', {
+        purchase = {
             'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
             'support_contact_id': self.card.pk, 'client_request_id': 'native-transfer-purchase',
-        }, format='json'))
+        }
+        if selected:
+            purchase.update(coin_units_per_coin=100, gift_balance_amount=0, compensation_balance_amount=0)
+            quote = self.ok(self.client.post('/api/orders/quote/', purchase, format='json'))
+            self.assertEqual((quote['amount'], quote['coin_units_per_coin']), (1500, 100))
+            purchase['expected_amount'] = quote['amount']
+        bought = self.ok(self.client.post('/api/orders/create/', purchase, format='json'))
         order = Order.objects.get(pk=bought['id'])
+        funding_terms = order.funding_terms
+        if selected:
+            self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount', 'refunded_amount')),
+                             [('PREPAID', 500, 0), ('PREPAID', 1000, 0)])
         original = order.precise_settlement.shares.get()
         payment = order.precise_settlement.payment
         self.assertEqual((payment.amount, payment.coin_units_per_coin, original.provider_income), (-1500, 100, 1395))
@@ -127,6 +170,12 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         receipt = self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt']
         self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
         self.assertEqual(self.client.post(transfer_path, {**payload, 'reason': '修改原指令'}, format='json').status_code, 409)
+        if selected:
+            with transaction.atomic():
+                lot_id = order.funding_allocations.order_by('pk').first().lot_id
+                PointFundingLot.objects.filter(pk=lot_id).update(coin_units_per_coin=10)
+                self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
+                transaction.set_rollback(True)
         with transaction.atomic():
             OrderSegmentTransferBasis.objects.filter(transfer_id=receipt['event_id']).update(remainder_numerator=1)
             self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
@@ -158,6 +207,15 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         self.submit_and_approve(order, new, replacement)
         self.mature(order)
         with observed():
+            if selected:
+                with transaction.atomic():
+                    profile = replacement.escort_profile
+                    profile.deposit_mode = 'EARNINGS'
+                    profile.save(update_fields=['deposit_mode'])
+                    with self.assertLogs('engagement.tasks', 'ERROR'):
+                        self.assertEqual(confirm_due_consumption(), 0)
+                    self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+                    transaction.set_rollback(True)
             with transaction.atomic():
                 Transaction.objects.create(wallet=get_platform_wallet(), order=order, tx_type='DEPOSIT_INCOME',
                     amount=1, coin_units_per_coin=100, balance_before=0, balance_after=1)
@@ -165,12 +223,36 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                     self.assertEqual(confirm_due_consumption(), 0)
                 self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
                 transaction.set_rollback(True)
-            self.assertEqual(confirm_due_consumption(), 1)
+            with ExitStack() as checks:
+                if defer_benefits:
+                    checks.enter_context(override_settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True,
+                                                           LICENSE_SNAPSHOT_CACHE_ENABLED=False))
+                    checks.enter_context(patch('stores.license_snapshot.business_status',
+                                               side_effect=DatabaseError('isolated control-plane outage')))
+                self.assertEqual(confirm_due_consumption(), 0 if defer_benefits else 1)
             self.assertEqual(confirm_due_consumption(), 0)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          [('PAY', -1500, 100), ('INCOME', 465, 100), ('INCOME', 870, 100), ('SHOP_INCOME', 165, 100)])
         original.refresh_from_db()
         self.assertEqual((original.provider_income, original.posted_at), (1395, None))
+        if selected:
+            order.refresh_from_db()
+            self.assertEqual(order.funding_terms, funding_terms)
+            decision = LicenseRefundVipDecision.objects.get(order=order)
+            self.assertEqual((decision.paid_units, decision.refunded_units), (150, 0))
+            event_key = f'order:{order.pk}:points'
+            if defer_benefits:
+                from engagement.license_refund_vip_review import _verify_original_denial
+
+                self.assertEqual(decision.outcome, 'UNKNOWN')
+                self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+                self.assertFalse(PointLedger.objects.filter(event_key=event_key).exists())
+                deferred = LicenseConsumptionPointsDecision.objects.get(order=order, event_key=event_key)
+                self.assertEqual((deferred.outcome, deferred.points_amount), ('UNKNOWN', 150))
+                _verify_original_denial(order, decision)
+            else:
+                self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 150)
+                self.assertEqual(PointLedger.objects.get(event_key=event_key).amount, 150)
         with observed():
             period = payment.created_at, payment.created_at + timedelta(days=1)
             self.assertEqual(costs(order.pk, *period),
@@ -190,6 +272,31 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             self.assertEqual((detail['provider_income'], detail['shop_income'], detail['settlement_status']),
                              (1335, 165, 'SETTLED'))
             self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
+            if selected:
+                from engagement.license_points_review import _verify_award_sources
+
+                self.assertEqual(period_revenue(*period)['paid_units'], 150)
+                with transaction.atomic():
+                    _verify_award_sources(order)
+                    OrderOriginalShareTransfer.objects.filter(pk=receipt['event_id']).update(native_wallet_proof=None)
+                    self.assertIsNone(period_revenue(*period)['paid_units'])
+                    with self.assertRaisesMessage(ValidationError, '原积分入账依据待核对'):
+                        _verify_award_sources(order)
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    rows = list(order.funding_allocations.order_by('pk'))
+                    rows[0].amount, rows[1].amount = 499, 1001
+                    OrderFundingAllocation.objects.bulk_update(rows, ['amount'])
+                    order.funding_terms = {**funding_terms, 'sources': [
+                        [row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
+                    order.save(update_fields=['funding_terms'])
+                    self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
+                    self.assertIsNone(period_revenue(*period)['paid_units'])
+                    self.assertIsNone(costs(order.pk, *period))
+                    with self.assertRaisesMessage(ValidationError, '原积分入账依据待核对'):
+                        _verify_award_sources(order)
+                    transaction.set_rollback(True)
+                order.refresh_from_db(fields=['funding_terms'])
             with transaction.atomic():
                 Transaction.objects.filter(pk=payment.pk).update(coin_units_per_coin=10)
                 self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)

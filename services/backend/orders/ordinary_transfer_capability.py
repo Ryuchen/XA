@@ -20,6 +20,9 @@ def permits(order, *, allow_addon_refund=False, allow_addon_handover=False):
     from stores.db import transaction
     if not enabled() or not transaction.get_connection().in_atomic_block or current_store() is None or not order:
         return False
+    from engagement.selected_funding_precision import uses_precise_funding
+    if uses_precise_funding(order):
+        return False
     from .models import OrderOriginalShareTransfer, OrderPlatformSubsidy
     from .points_service_payment import needs_integrated_processing
     from .models import OrderTransferNegotiationEvidence, OrdinaryTransferFollowupRound, NegotiationExecution

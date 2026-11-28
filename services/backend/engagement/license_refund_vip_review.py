@@ -123,6 +123,8 @@ def _verify_original_denial(order, decision):
         if (not isinstance(order.funding_terms, dict)
                 or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
             raise ValidationError('原付款会员开关快照待核对')
+        if uses_precise_funding(order):
+            payment_units = COIN_HUNDREDTHS
     else:
         snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order).first()
         if not snapshot or snapshot.vip_enabled != decision.payment_vip_enabled:
@@ -234,6 +236,7 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
         from orders.financial_lock import lock_order_money
         from orders.precise_settlement import verify_plan
         from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.segment_native_wallet import requires_transfer_proof
         from orders.settlement import SettlementError
         lock_order_money()
         if (not order.settled_at or decision.paid_units != order.amount
@@ -241,7 +244,15 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
             raise ValidationError('百分位订单会员授权凭证待核对')
         refunds = list(order.refund_records.all()[:2])
-        if refunds:
+        if requires_transfer_proof(order):
+            from .ordinary_transfer_vip_evidence import verify_locked
+            if refunds or decision.refunded_units or order.funding_award_refunded_principal != 0:
+                raise ValidationError('百分位转单的原会员净额待核对')
+            try:
+                verify_locked(order)
+            except SettlementError as exc:
+                raise ValidationError('百分位转单的原分账凭证待核对') from exc
+        elif refunds:
             from orders.precise_negotiation import verified_precise_refund_credit
             if (len(refunds) != 1 or decision.refunded_units != refunds[0].amount
                     or order.funding_award_refunded_principal != convert_coin_units(

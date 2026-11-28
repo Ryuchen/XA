@@ -71,14 +71,23 @@ def _principal(order, decision):
 def _verify_award_sources(order):
     """Prove payment and refund facts before issuing any reviewed points."""
     from orders.points_service_payment import uses_native_payment
+    from orders.segment_native_wallet import requires_transfer_proof
     from wallet.models import Transaction
     if (not order.settled_at or not order.completed_at or order.amount <= 0
             or order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED')):
         raise ValidationError('订单付款或实销状态待核对')
     precise_refund = uses_precise_funding(order) and order.refund_records.exists()
-    if precise_refund:
+    selected_transfer = uses_precise_funding(order) and requires_transfer_proof(order)
+    if precise_refund or selected_transfer:
         from orders.financial_lock import lock_existing_order_money
         lock_existing_order_money()
+    if selected_transfer:
+        from orders.settlement import SettlementError
+        from .ordinary_transfer_vip_evidence import verify_locked
+        try:
+            verify_locked(order)
+        except SettlementError as exc:
+            raise ValidationError('百分位转单的原积分入账依据待核对') from exc
     tx_type = Transaction.TxType.GIFT if order.is_gift_snapshot else Transaction.TxType.PAY
     payments = list(Transaction.objects.select_for_update().filter(order=order, tx_type=tx_type,
         status=Transaction.Status.SUCCESS, amount__lt=0).select_related('wallet').order_by('pk')[:2])

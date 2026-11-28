@@ -267,6 +267,7 @@ def period_revenue(start, end):
     orders = Order.objects.filter(pk__in=ids).in_bulk()
     from engagement.selected_funding_precision import needs_precise_source_proof, verify_sources as verify_selected_sources
     from orders.points_service_payment import uses_native_payment
+    from orders.segment_native_wallet import requires_transfer_proof, verify as verify_native_transfer
     for order_id in ids:
         rows = original[order_id]
         order = orders[order_id]
@@ -295,8 +296,12 @@ def period_revenue(start, end):
                 invalid.add(order_id)
         elif rows and not expected[order_id] and needs_precise_source_proof(order, rows[0]):
             try:
-                verify_selected_sources(order, rows[0])
-            except ValidationError:
+                if requires_transfer_proof(order):
+                    if verify_native_transfer(order) is None:
+                        invalid.add(order_id)
+                else:
+                    verify_selected_sources(order, rows[0])
+            except (ValidationError, SettlementError):
                 invalid.add(order_id)
         elif order.is_gift_snapshot:
             from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history

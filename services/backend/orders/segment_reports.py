@@ -31,8 +31,12 @@ def enabled():
 
 def supports(order):
     from .segment_financial_capture import transfer_income_pending
+    from .segment_native_wallet import has_transfer as has_native_transfer
     from .ordinary_transfer_capability import enabled as ordinary_transfer_enabled
     from .points_service_payment import needs_integrated_processing
+    if (enabled() and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
+            and order.payment_status == Order.PaymentStatus.PAID and has_native_transfer(order)):
+        return True
     if (ordinary_transfer_enabled() and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
             and order.payment_status in (Order.PaymentStatus.PAID, Order.PaymentStatus.PARTIALLY_REFUNDED,
                                          Order.PaymentStatus.REFUNDED)

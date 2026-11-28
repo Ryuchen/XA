@@ -1,11 +1,13 @@
 """Keep a native payment's original split and prove its service transfer separately."""
 from django.conf import settings
 from django.db.models import Q
+from rest_framework.exceptions import ValidationError
 
+from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units,
                           legacy_coin_units_to_hundredths)
 
-from .models import (OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentTransferBasis,
+from .models import (OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentSettlementManifest, OrderSegmentTransferBasis,
                      OrderStatusLog, Reservation)
 from .precise_prestart_handoff import _sources
 from .precise_settlement import _valid_credit, verify_plan
@@ -23,6 +25,14 @@ def has_transfer(order):
     return _order_events(order).filter(native_wallet_proof__isnull=False).exists()
 
 
+def requires_transfer_proof(order):
+    """Recognize service transfers even if the percentage-wallet proof was lost."""
+    return (_order_events(order).exists()
+            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER, from_status=order.Status.IN_SERVICE,
+                                        to_status=order.Status.IN_SERVICE).exists()
+            or OrderSegmentSettlementManifest.objects.filter(order=order, plan__has_key='native_wallet_transfer').exists())
+
+
 def _original_terms(order, plan, share):
     from engagement.models import OrderPointAllocation
     from wallet.models import Transaction
@@ -38,7 +48,7 @@ def _original_terms(order, plan, share):
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.payment_status != order.PaymentStatus.PAID or order.amount != order.original_amount or paid <= 0
             or order.is_gift_snapshot or order.source_order_id or order.experience_kind or order.room_required_snapshot
-            or order.funding_terms is not None or order.funding_allocations.exists()
+            or (order.funding_terms is None and order.funding_allocations.exists())
             or order.game_commission_snapshot or order.commission_source == OVERRIDE_SOURCE
             or order.inviter_id or order.inviter_account_id or order.inviter_commission
             or order.prestart_handoffs.exists() or order.refund_records.exists() or marked_execution_id(order)
@@ -63,16 +73,41 @@ def _original_terms(order, plan, share):
             or share.provider_income != compute_provider_income(paid, commission_rate=share.commission_rate)
             or plan.shop_income != paid - share.provider_income):
         raise SettlementError('服务中转单的原百分位分账或原付款待核对')
-    return {'plan_id': plan.pk, 'payment_id': payment.pk, 'payment_at': payment.created_at.isoformat(),
-            'paid_amount': paid, 'buyer_account_id': order.customer_account_id, 'buyer_cycle': order.business_cycle,
-            'sources': _sources(order, plan),
-            'share': [share.pk, share.assignment_id, share.provider_id, share.provider_account_id,
-                      share.provider_business_cycle, share.commission_rate, share.provider_income]}
+    terms = {'plan_id': plan.pk, 'payment_id': payment.pk, 'payment_at': payment.created_at.isoformat(),
+             'paid_amount': paid, 'buyer_account_id': order.customer_account_id, 'buyer_cycle': order.business_cycle,
+             'share': [share.pk, share.assignment_id, share.provider_id, share.provider_account_id,
+                       share.provider_business_cycle, share.commission_rate, share.provider_income]}
+    if order.funding_terms is None:
+        terms['sources'] = _sources(order, plan)
+    else:
+        # The order and store funding mutex protect the immutable selection
+        # during writes. A replay uses its own consistent read snapshot.
+        snapshot = order.funding_terms
+        if (not isinstance(snapshot, dict)
+                or any(type(snapshot.get(field)) is not bool for field in ('vip_enabled', 'points_enabled'))
+                or type(snapshot.get('points_rate')) is not int or not 0 <= snapshot['points_rate'] <= 1000
+                or type(snapshot.get('birthday_multiplier')) is not int or not 1 <= snapshot['birthday_multiplier'] <= 10):
+            raise SettlementError('服务中转单的原付款权益快照待核对')
+        try:
+            sources = verify_principal_for_negotiation(order, payment, returned=0)
+        except (ValidationError, ValueError) as exc:
+            raise SettlementError('服务中转单的原选择式本金待核对') from exc
+        assignments = list(order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
+            operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
+            to_status=order.Status.GRABBED, reason='老板指定陪玩').order_by('pk')[:2])
+        if (len(assignments) != 1 or not order.in_service_at
+                or not payment.created_at <= assignments[0].created_at <= order.in_service_at):
+            raise SettlementError('选择式本金转单的原老板指定凭证待核对')
+        terms['sources'] = fingerprint_rows(sources)
+        terms['selected_funding'] = {key: value for key, value in snapshot.items() if key != 'sources'}
+        terms['buyer_assignment_log'] = assignments[0].pk
+    return terms
 
 
 def prepare(order, plan, assignments, commands, profiles):
     from .segment_reports import enabled as reports_enabled
     from .segment_settlement import enabled as settlement_enabled
+    from wallet.deposit_amounts import precise_cash_deposit_ready
     from wallet.models import RefundDepositDeficit, RefundDepositRecoveryPermit, Wallet, new_wallet_coin_units
     from wallet.services import WalletAddressingError, get_wallet
 
@@ -101,6 +136,7 @@ def prepare(order, plan, assignments, commands, profiles):
             wallet = get_wallet(account_id=account_id, user_id=user_id, create=False, bind_missing=False, for_update=True)
             if (not profile or profile.account_id != account_id or not wallet or not wallet.is_active
                     or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, COIN_HUNDREDTHS)
+                    or ('selected_funding' in terms and not precise_cash_deposit_ready(profile))
                     or (profile.deposit_mode != 'EARNINGS'
                         and profile.deposit_paid_hundredths < legacy_coin_units_to_hundredths(profile.effective_deposit_required))):
                 raise SettlementError('转单陪玩钱包或现金押金待核对')

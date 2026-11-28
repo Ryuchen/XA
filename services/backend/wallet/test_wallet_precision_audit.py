@@ -1633,6 +1633,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
     def test_native_service_transfer_reconciles_in_both_converted_store_books(self):
+        self.exercise_native_service_transfer_in_converted_stores()
+
+    def test_native_selected_service_transfer_reconciles_in_both_converted_store_books(self):
+        self.exercise_native_service_transfer_in_converted_stores(selected=True)
+
+    def exercise_native_service_transfer_in_converted_stores(self, *, selected=False):
         from tempfile import TemporaryDirectory
 
         from django.test import override_settings
@@ -1648,7 +1654,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
             PRESTART_SCOPE_SNAPSHOT_ENABLED=True, PRESTART_HANDOFF_ENABLED=True,
             ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
-            ORDINARY_SERVICE_FUNDING_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False,
+            ORDINARY_SERVICE_FUNDING_ENABLED=selected, BOSS_FUNDING_SELECTION_ENABLED=selected,
+            PLATFORM_IDENTITY_ENABLED=selected, PLATFORM_PASS_REPAYMENT_ENABLED=selected,
+            ORDINARY_TRANSFER_REFUND_MYSQL_ENABLED=selected, NEGOTIATION_PROPOSAL_ENABLED=selected,
+            NEGOTIATION_REFUND_EXECUTION_ENABLED=selected,
             LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
             LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
             CELERY_TASK_ALWAYS_EAGER=False))
@@ -1662,7 +1671,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 with store_context(store):
                     WalletBookWriteGate.objects.get_or_create(pk=1)
                     fixture.setUp()
-                    fixture.exercise_native_principal_transfer(converted_store=True)
+                    fixture.exercise_native_principal_transfer(
+                        converted_store=True, selected=selected, defer_benefits=selected and host == 'xa.esports.club')
 
     def test_transferred_service_finishes_after_the_wallet_cutover(self):
         from datetime import timedelta

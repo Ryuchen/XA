@@ -1188,10 +1188,10 @@ def _settle_due_segment_people(order, *, operator=None, operator_account=None, t
     with clock_scope(clock):
         return _settle_due_segment_people_clocked(
             order, points_order=points_order, supported_addon=supported_addon,
-            clock=clock, trace_id=trace_id)
+            native_transfer=units == COIN_HUNDREDTHS, clock=clock, trace_id=trace_id)
 
 
-def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, clock, trace_id):
+def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, native_transfer, clock, trace_id):
     from .services import _credit_wallet, refresh_escort_status
     from wallet.models import Transaction, get_platform_wallet
     from wallet.income import hold_provider_income
@@ -1201,7 +1201,9 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
     from .segment_wallet_cutover import capture_cutover, precise_deposit_pair, require_recipient
 
     points_funding = None
-    if points_order:
+    if native_transfer:
+        plan = build_segment_settlement_plan(order, allow_recorded=True)
+    elif points_order:
         plan, points_funding = _points_transfer_terms(order)
         if points_funding is None:
             return []
@@ -1418,14 +1420,19 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         if not has_cutover and not plan.native_wallet_transfer:
             _validate_records(order, manifest, plan, now=clock)
         from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
+        from wallet.deposit_amounts import precise_cash_deposit_ready
         from wallet.services import get_wallet
         accounts = lock_provider_accounts_for_read(mappings)
+        native = plan.native_wallet_transfer
+        selected = native is not None and 'selected_funding' in native['funding']
         for person in sorted(due, key=lambda row: row.account_id):
             account = accounts.get(person.account_id)
             profile = profiles[person.account_id]
             if not account or not account.is_active or not account.license_membership_active:
                 raise SettlementError('逐段结算陪玩原账号待核对')
             require_recipient(order, person, profile, account.business_cycle)
+            if selected and not precise_cash_deposit_ready(profile):
+                raise SettlementError('选择式本金转单的陪玩现金押金待核对')
             wallet = get_wallet(account_id=account.pk, user_id=profile.user_id, for_update=True, create=False)
             if not wallet or not wallet.is_active or wallet.coin_units_per_coin != units:
                 raise SettlementError('逐段结算陪玩钱包单位待核对')

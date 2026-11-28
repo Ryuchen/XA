@@ -7,7 +7,7 @@ from orders.models import Order
 from orders.notifier import notify_order_update
 from wallet.book_write_gate import admit_wallet_write
 from wallet.models import ProviderReport
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import ConsumptionConfirmation
 
 
@@ -411,8 +411,10 @@ def _process_order(order_id, *, lifecycle=None):
         confirm_addon_consumption(order)
     if order.funding_terms is not None:
         from .selected_funding_precision import uses_precise_funding
+        from orders.segment_native_wallet import has_transfer
+        selected_transfer = segment_manifest_verified and has_transfer(order)
         selected_refund = negotiated and (negotiated.proposal.precise_basis or {}).get('selected_principal')
-        if uses_precise_funding(order) and not selected_refund:
+        if uses_precise_funding(order) and not selected_refund and not selected_transfer:
             from orders.precise_settlement import verify_plan
             from orders.precise_settlement_models import OrderPreciseSettlement
             plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at__isnull=False).first()
