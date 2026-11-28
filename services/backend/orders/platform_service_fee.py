@@ -146,8 +146,7 @@ def _supported_solo_payment(order, *, hourly_return=False):
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
 
 
-def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, prior_refund=None,
-                         funded_settlement=None):
+def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, prior_refund=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     from .early_completion_hours import is_hourly_refund
@@ -156,14 +155,13 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, p
     hourly_return = bool(prior_refund and is_hourly_refund(prior_refund))
     if (not store or order._state.db != current_database() or payment.reversals.exists()
             or not _supported_solo_payment(order, hourly_return=hourly_return)
-            or (order.funding_terms is not None and prior_refund is None and funded_settlement is None)):
+            or (order.funding_terms is not None and prior_refund is None)):
         return
     paid_addons = order.addon_intents.filter(payment__isnull=False)
     addon = None
     if addon_settlement is not None:
         addon = addon_settlement.payment
-        correct_parent = (addon_settlement.order_settlement_id == funded_settlement.pk if funded_settlement else
-                          addon_settlement.precise_settlement_id
+        correct_parent = (addon_settlement.precise_settlement_id
                           and addon_settlement.precise_settlement.payment_id == payment.pk)
         if (addon.intent.order_id != order.pk or addon_settlement.settled_at != settled_at or not correct_parent
                 or paid_addons.exclude(payment=addon).exists()):
@@ -210,50 +208,51 @@ def record_funded_at_settlement(order, settlement):
     store = current_store()
     if not store or order._state.db != current_database():
         return
-    addons = list(order.addon_intents.filter(payment__isnull=False).select_related('payment')[:2])
-    if (len(addons) != 1 or addons[0].payment.coin_units_per_coin != LEGACY_COIN_UNITS
-            or addons[0].payment.handovers.exists()):
-        return
-    addon = addons[0].payment
-    rows = list(settlement.addon_settlements.all()[:2])
+    addons = list(OrderAddonPayment.objects.filter(intent__order=order)
+                  .select_related('intent', 'buyer_transaction__wallet').order_by('pk'))
     payment = _original_cash_payment(order)
-    if payment is None:
+    if payment is None or not _verify_funded_addons(order, settlement, addons):
         return
-    if not rows:
-        addon_original, addon_net = _addon_basis(addon, settlement.finalized_at)
-        if addon_net == 0:
-            original = _original_order_basis(order)
-            _accrue(store, order, payment, settlement.finalized_at, original=original, net_original=original)
-            _accrue(store, order, addon.buyer_transaction, settlement.finalized_at,
-                    original=addon_original, net_original=addon_net)
+    settled_at = settlement.finalized_at
+    receipts = {row.payment_id: row for row in settlement.addon_settlements.all()}
+    bases = [(addon, *_addon_basis(addon, settled_at)) for addon in addons]
+    if any(addon.pk not in receipts and net != 0 for addon, _, net in bases):
         return
-    if len(rows) != 1 or rows[0].payment_id != addon.pk or rows[0].settled_at != settlement.finalized_at:
-        return
-    record_at_settlement(order, payment, settlement.finalized_at, addon_settlement=rows[0],
-                         funded_settlement=settlement)
+    original = _original_order_basis(order)
+    _accrue(store, order, payment, settled_at, original=original, net_original=original)
+    for addon, original, net in bases:
+        _accrue(store, order, addon.buyer_transaction, settled_at, original=original, net_original=net,
+                addon_settlement=receipts.get(addon.pk))
 
 
-def _verify_funded_addon(origin, plan, addons):
+def _verify_funded_addons(origin, plan, addons):
     from stores.db import transaction
     from .addon_funding import AddonFundingPart
     from .addon_handover import current_responsibilities
+    from .addon_payment import verify_order_debit_links
     from .addon_settlement import verify_addon_records
     from .financial_lock import lock_existing_order_money
     from .models import OrderSegmentFinancialSnapshot
     from .points_settlement_test import _verify_person
 
-    if len(addons) != 1 or addons[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+    if not addons or any(addon.coin_units_per_coin != LEGACY_COIN_UNITS for addon in addons):
         return False
     try:
         with transaction.atomic():
             order = Order.objects.select_for_update().get(pk=origin.pk)
             lock_existing_order_money()
-            addon = addons[0]
-            if order.settled_at != plan.finalized_at or addon.handovers.exists():
+            if (order.settled_at != plan.finalized_at or not _supported_solo_payment(order)
+                    or order.refund_records.filter(created_at__lte=plan.finalized_at).exists()
+                    or set(OrderAddonPayment.objects.filter(intent__order=order).values_list('pk', flat=True))
+                       != {addon.pk for addon in addons}
+                    or any(addon.handovers.exists() for addon in addons)):
                 return False
-            _, shares = current_responsibilities(addon, before=plan.finalized_at)
-            parts = [AddonFundingPart(addon.pk, row['provider_id'], row['segment_id'], row['income'])
-                     for row in shares]
+            verify_order_debit_links(order, table_exists=True, lock=True)
+            parts = []
+            for addon in addons:
+                _, shares = current_responsibilities(addon, before=plan.finalized_at)
+                parts.extend(AddonFundingPart(addon.pk, row['provider_id'], row['segment_id'], row['income'])
+                             for row in shares)
             persons = list(plan.persons.select_related('report', 'income_transaction__wallet')[:2])
             if len(persons) != 1:
                 return False
@@ -264,12 +263,18 @@ def _verify_funded_addon(origin, plan, addons):
                 provider_id=order.provider_id, released_at__isnull=True)[:2])
             if not snapshot or len(assignments) != 1 or person.settled_at != plan.finalized_at:
                 return False
-            main_deduction = sum(addon.refund_records.filter(created_at__lt=plan.finalized_at).values_list(
+            main_deduction = sum(order.addon_refunds.filter(created_at__lt=plan.finalized_at).values_list(
                 'main_pending_deduction', flat=True))
             _verify_person(order, person, snapshot, assignments[0], deduction=main_deduction)
-            return verify_addon_records(order, plan, parts, persons) == {
-                (part.payment_id, part.segment_id) for part in parts
-            }
+            if verify_addon_records(order, plan, parts, persons) != {
+                    (part.payment_id, part.segment_id) for part in parts}:
+                return False
+            linked = set(plan.addon_settlements.exclude(income_transaction=None)
+                         .values_list('income_transaction_id', flat=True))
+            actual = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME,
+                status=Transaction.Status.SUCCESS, remark__startswith=f'订单收入：{order.order_no} 加购 ')
+                .values_list('pk', flat=True))
+            return actual == linked
     except (SettlementError, ValidationError, ValueError):
         return False
 
@@ -285,7 +290,7 @@ def _addon_fee_scope(order, addons, fees):
         if plan is None or plan.redemption_id:
             return False
         payment = _original_cash_payment(order)
-        if payment is None or not _verify_funded_addon(order, plan, addons):
+        if payment is None or not _verify_funded_addons(order, plan, addons):
             return False
         payment_id = payment.pk
     if plan.finalized_at != order.settled_at:

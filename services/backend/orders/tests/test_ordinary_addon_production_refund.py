@@ -321,7 +321,7 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
 
     def exercise_paid_addon_without_refund(self, *, single=False, addon_refund=0, prefunded=False,
                                          concurrent_refund=False, deposit_case=False, gift_funded=False,
-                                         precise_buyer_refund=False):
+                                         precise_buyer_refund=False, another_paid_addon=False):
         from contextlib import nullcontext
         from datetime import timedelta
         from unittest.mock import patch
@@ -401,6 +401,17 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             'compensation_balance_amount': 0}, format='json'))
         self.assertTrue(intent['payment_available'])
         payment_id = self.ok(self.client.post(path + str(intent['id']) + '/pay/', {}, format='json'))['payment_id']
+        extra_amount = 0
+        if another_paid_addon:
+            extra_amount = 2000
+            extra_intent = self.ok(self.client.post(path, {'addon_id': extra.pk, 'unit': 'HOUR', 'quantity': 2,
+                'configuration_version': 1, 'provider_account_id': second_account.pk, 'request_id': 'another-paid-addon',
+                'expected_amount': extra_amount, 'gift_balance_amount': 0,
+                'compensation_balance_amount': 0}, format='json'))
+            second_path = path + str(extra_intent['id']) + '/pay/'
+            extra_payment = self.ok(self.client.post(second_path, {}, format='json'))['payment_id']
+            self.assertNotEqual(payment_id, extra_payment)
+            self.assertEqual(self.ok(self.client.post(second_path, {}, format='json'))['payment_id'], extra_payment)
         if prefunded:
             from uuid import uuid4
             from stores.test_platform_pass_repayment import PlatformPassRepaymentTests
@@ -654,8 +665,9 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
                 self.assertEqual(sum(row.amount for row in refunds), total_addon_refund)
                 self.assertEqual(get_wallet(user=self.boss, account=self.accounts[self.boss.pk]).balance,
                                  buyer_before_second + 100)
+            addon_deduction = min(addon_refund, 800 + extra_amount * 8 // 10)
             self.assertEqual((refund.amount, refund.addon_pending_deduction, refund.main_pending_deduction),
-                             (addon_refund, min(addon_refund, 800), max(addon_refund - 800, 0)))
+                             (addon_refund, addon_deduction, addon_refund - addon_deduction))
             expected_sources = ({'PREPAID': 500, 'GIFT': 500 + (total_addon_refund - addon_refund)} if gift_funded == 'mixed' else
                                 {'PREPAID' if prefunded and not gift_funded else 'GIFT': total_addon_refund})
             self.assertEqual(dict(OrderAddonFundingAllocation.objects.filter(payment_id=payment_id)
@@ -723,7 +735,7 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
         order = Order.objects.get(pk=order_id)
         self.assertIsNotNone(order.settled_at)
         self.assertEqual(get_wallet(user=self.provider, account=self.accounts[self.provider.pk]).balance,
-                         8000 if second else 8800 - total_addon_refund)
+                         8000 if second else 8800 - total_addon_refund + extra_amount * 8 // 10)
         if second:
             self.assertEqual(get_wallet(user=second, account=second_account).balance, 8800 - total_addon_refund)
         consumption = OrderAddonConsumption.objects.get(payment_id=payment_id)
@@ -734,10 +746,11 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             from datetime import date
             from console.payroll_refund_performance import monthly_performance_bases
             from engagement.achievement_metrics import confirmed_service_metrics
-            self.assertEqual(confirmed_service_metrics(self.accounts[self.boss.pk]), {'amount': (21000 if second else 11000) - total_addon_refund, 'count': 1})
+            net_spend = (21000 if second else 11000) - total_addon_refund + extra_amount
+            self.assertEqual(confirmed_service_metrics(self.accounts[self.boss.pk]), {'amount': net_spend, 'count': 1})
             now = timezone.localdate()
             monthly = monthly_performance_bases(date(now.year, now.month, 1))
-            self.assertEqual(monthly['store_fen'], (21000 if second else 11000) - total_addon_refund)
+            self.assertEqual(monthly['store_fen'], net_spend)
         return order, consumption.payment
 
     @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
@@ -894,6 +907,87 @@ class FundedLegacyAddonFeeTest(APITestCase):
             detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
             self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
+
+    def test_two_paid_addons_accrue_separately_when_both_finish(self):
+        self.exercise_two_paid_addon_fees(returned=0)
+
+    def test_two_paid_addons_have_separate_fees_when_one_is_fully_refunded(self):
+        self.exercise_two_paid_addon_fees(returned=1000)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+        RECEIPT_USAGE_LEDGER_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
+        SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
+        ADDON_PAYMENT_INTERNAL_TESTING=False, ADDON_ORDER_FUNDING_INTERNAL_TESTING=False,
+        ADDON_SETTLEMENT_INTERNAL_TESTING=False, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=False,
+        ADDON_HANDOVER_INTERNAL_TESTING=False, ADDON_COMPLETION_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_FUNDING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_NO_ADDON_FUNDING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_SETTLEMENT_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_PERSON_POSTING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_COMPLETION_INTERNAL_TESTING=False)
+    def exercise_two_paid_addon_fees(self, *, returned):
+        from django.utils import timezone
+        from orders.models import OrderAddonPayment
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from stores.db import transaction
+        from wallet.models import Transaction
+
+        PlatformServiceFeeTests.authorize_store(self)
+        order, first = self.exercise_paid_addon_without_refund(single=True, addon_refund=returned,
+                                                               another_paid_addon=True)
+        other = OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=first.pk).get()
+        receipt = other.settlements.get()
+        if returned:
+            self.assertEqual((first.refund_records.get().buyer_transaction.amount, receipt.amount), (1000, 1400))
+            self.assertFalse(first.settlements.exists())
+            first_fee, first_receipt, first_status = 0, None, 'NOT_DUE'
+        else:
+            settled_first = first.settlements.get()
+            self.assertEqual((settled_first.amount, receipt.amount), (800, 1600))
+            self.assertFalse(first.refund_records.exists())
+            first_fee, first_receipt, first_status = 100, settled_first.pk, 'ACCRUED'
+        fees = {row.payment_id: row for row in order.platform_service_fees.all()}
+        self.assertEqual({key: (fee.fee_coin_hundredths, fee.addon_settlement_id, fee.status)
+                          for key, fee in fees.items()}, {
+            order.transactions.get(tx_type='PAY').pk: (1000, None, 'ACCRUED'),
+            first.buyer_transaction_id: (first_fee, first_receipt, first_status),
+            other.buyer_transaction_id: (200, receipt.pk, 'ACCRUED'),
+        })
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+        detail = self.ok(self.client.get(path))
+        total = 1200 + first_fee
+        self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', total))
+        month = timezone.localtime(order.settled_at).strftime('%Y-%m')
+        period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', {'month': month}))
+        self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', total))
+        with transaction.atomic():
+            Transaction.objects.filter(pk=receipt.income_transaction_id).update(coin_units_per_coin=100)
+            self.assertIsNone(self.ok(self.client.get(path))['fee_coin_hundredths'])
+            self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/',
+                                                      {'month': month}))['net_coin_hundredths'])
+            transaction.set_rollback(True)
+        if returned:
+            with transaction.atomic():
+                Transaction.objects.create(order=order, wallet=receipt.income_transaction.wallet,
+                    tx_type=Transaction.TxType.INCOME, amount=1, balance_before=0, balance_after=1,
+                    remark=f'订单收入：{order.order_no} 加购 {first.pk}')
+                self.assertIsNone(self.ok(self.client.get(path))['fee_coin_hundredths'])
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                debit = other.buyer_transaction
+                Transaction.objects.create(wallet=debit.wallet, tx_type=Transaction.TxType.PAY,
+                    amount=debit.amount, balance_before=debit.balance_after,
+                    balance_after=debit.balance_after + debit.amount, remark=debit.remark)
+                self.assertIsNone(self.ok(self.client.get(path))['fee_coin_hundredths'])
+                self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/',
+                                                          {'month': month}))['net_coin_hundredths'])
+                transaction.set_rollback(True)
 
     def assert_settled_fee(self, returned, addon_fee, addon_status):
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
