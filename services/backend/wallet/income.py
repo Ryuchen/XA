@@ -7,6 +7,7 @@ from django.conf import settings
 from stores.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 
+from .book_write_gate import WalletBookWritePaused, admit_wallet_write
 from .models import IncomeHold, SettlementClockEvidence, Transaction, Wallet, get_platform_wallet
 from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope, receipt, record,
@@ -518,6 +519,10 @@ def release_due_income(*, now=None, limit=500):
                     logging.getLogger(__name__).warning('收益钱包生命周期锁不可用 wallet_id=%s', wallet_id)
                     continue
         with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                break
             if lifecycle_provider:
                 from club_accounts.provider_lifecycle import lock_provider_operation
                 try:

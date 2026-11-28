@@ -1319,6 +1319,87 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNone(Wallet.objects.get(pk=buyer['wallet'].pk).account_id)
             self.assertFalse(Wallet.objects.filter(account=missing).exists())
 
+    def test_due_income_task_defers_one_store_and_releases_original_gift_after_conversion(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+
+        from common.mysql_test_support import mysql_settlement_time
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.income import valid_release_transaction
+        from wallet.models import SettlementClockEvidence, SystemConfig, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.settlement_clocks import CONFIG_KEY
+        from wallet.tasks import release_due_provider_income
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=False,
+            REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+        rows = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            gift = GiftLifecycleMySQLTest._store(self, store, host)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                    'value': '{"aftersale_hours": 1, "income_freeze_hours": 1, "version": 1}',
+                })
+            sent = gift['client'].post('/api/orders/gifts/send/', GiftLifecycleMySQLTest.single(gift, 'book-frozen-gift'), format='json')
+            self.assertEqual(sent.data.get('code'), 0, sent.data)
+            with store_context(store):
+                hold = IncomeHold.objects.get(income_transaction__order_id=sent.data['data']['id'])
+                self.assertEqual((hold.amount, hold.income_transaction.coin_units_per_coin), (1680, 10))
+                rows[store.slug] = (hold.pk, hold.wallet_id, hold.release_at)
+
+        def scan(store):
+            deadline = rows[store.slug][2]
+            with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
+                release_due_provider_income.push_request(headers={'store_slug': store.slug}, called_directly=False)
+                try:
+                    return release_due_provider_income()
+                finally:
+                    release_due_provider_income.pop_request()
+
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-gift-release'))
+        self.assertEqual(scan(left), 0)
+        self.assertEqual(scan(right), 1)
+        self.assertEqual(scan(right), 0)
+        left_hold, left_wallet, _ = rows[left.slug]
+        with store_context(left):
+            self.assertFalse(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=left_hold,
+                                                                    operation='RELEASE').exists())
+            self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount', 'coin_units_per_coin')
+                             .get(pk=left_wallet), (0, 1680, 10))
+            self.assertTrue(convert_live_wallets(pause_request_id='book-gift-release')['changed'])
+        self.assertEqual(scan(left), 0)
+        with store_context(left):
+            self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount', 'coin_units_per_coin')
+                             .get(pk=left_wallet), (0, 16800, 100))
+            self.assertTrue(resume_wallet_writes('book-gift-release', expected_coin_units=100))
+        self.assertEqual(scan(left), 1)
+        self.assertEqual(scan(left), 0)
+
+        for store, amount, units in ((left, 16800, 100), (right, 1680, 10)):
+            hold_id, wallet_id, deadline = rows[store.slug]
+            with store_context(store):
+                hold = IncomeHold.objects.get(pk=hold_id)
+                self.assertEqual((hold.amount, hold.release_at, hold.freeze_transaction.amount,
+                                  hold.freeze_transaction.coin_units_per_coin), (1680, deadline, -1680, 10))
+                self.assertTrue(valid_release_transaction(hold))
+                self.assertEqual(list(Transaction.objects.filter(wallet_id=wallet_id, tx_type='EARNINGS_RELEASE')
+                                      .values_list('amount', 'coin_units_per_coin')), [(amount, units)])
+                self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount', 'coin_units_per_coin')
+                                 .get(pk=wallet_id), (amount, 0, units))
+                self.assertEqual(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=hold.pk,
+                    operation='RELEASE', observed_at__gte=deadline).count(), 1)
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
