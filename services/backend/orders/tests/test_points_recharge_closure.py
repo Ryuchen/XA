@@ -867,11 +867,17 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_staff_refunds_legacy_points_review_when_pool_never_opened(self):
         self.assert_staff_points_review_refund(convert=True, unopened=True)
 
-    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+    def test_staff_refunds_original_team_points_review_after_wallet_conversion(self):
+        self.assert_staff_points_review_refund(convert=True, team=True)
+
+    def test_staff_refunds_team_points_review_when_pool_never_opened(self):
+        self.assert_staff_points_review_refund(convert=True, team=True, unopened=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_TEAM_WINDOW_ENABLED=True,
         GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True)
-    def assert_staff_points_review_refund(self, *, convert, boundary=False, unopened=False):
+    def assert_staff_points_review_refund(self, *, convert, boundary=False, unopened=False, team=False):
         from datetime import timedelta
         from common.mysql_test_support import mysql_settlement_time
         from console.models import AdminAuditLog
@@ -880,27 +886,28 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         from orders import grab_opening_intent
         from orders.grab_review import mark_round_review
         from orders.grab_round_opening import cutoff_bounds
-        from orders.models import OrderGrabReviewCancellation, OrderGrabSingleRoundState
+        from orders.models import OrderGrabReviewCancellation, OrderGrabSingleRoundState, OrderGrabTeamRoundState
         from orders.tasks import open_committed_grab_order
         from site_messages.models import CustomerCancellationNotice
         from stores.db import transaction
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
         with patch.object(open_committed_grab_order, 'delay') as enqueue:
-            self.create_paid_order(auto_grab=True)
+            self.create_paid_order(auto_grab=True, team_grab=team)
         enqueue.assert_called_once_with(self.order.pk)
         with store_context(self.second):
+            round_states = OrderGrabTeamRoundState if team else OrderGrabSingleRoundState
             if unopened:
                 grab_opening_intent.observe_committed_payment(self.order.pk)
                 observed, precision, identity = grab_opening_intent._clock_observation()
                 with patch.object(grab_opening_intent, '_clock_observation',
                                   return_value=(observed, precision + 1, identity)):
                     self.assertEqual(open_committed_grab_order.run(self.order.pk), 'REVIEW')
-                self.assertFalse(OrderGrabSingleRoundState.objects.filter(round__pool__order=self.order).exists())
+                self.assertFalse(round_states.objects.filter(round__pool__order=self.order).exists())
                 state = None
             else:
                 self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
-                state = OrderGrabSingleRoundState.objects.select_related('round').get(round__pool__order=self.order)
+                state = round_states.objects.select_related('round').get(round__pool__order=self.order)
                 if not boundary:
                     mark_round_review(state, '本轮登记时间待客服核对')
             admin = self.native_points_staff('order:dispatch', 'order:refund')
@@ -936,6 +943,14 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             if convert:
                 self.assertTrue(convert_live_wallets(pause_request_id='staff-points-review-conversion')['changed'])
             self.assertTrue(resume_wallet_writes('staff-points-review-conversion', expected_coin_units=units))
+            if team and unopened:
+                Order.objects.filter(pk=self.order.pk).update(required_provider_count=1)
+                try:
+                    wrong_seats = admin.post(path, {**body, 'client_request_id': 'staff-points-bad-seats'}, format='json')
+                    self.assertEqual(wrong_seats.status_code, 409, wrong_seats.data)
+                    self.assertFalse(self.order.refund_records.exists())
+                finally:
+                    Order.objects.filter(pk=self.order.pk).update(required_provider_count=2)
         if review_time:
             audited_at = review_time + timedelta(seconds=1)
             with store_context(self.second), mysql_settlement_time(audited_at), patch('django.utils.timezone.now', return_value=audited_at):
@@ -969,7 +984,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         changed = admin.post(path, {**body, 'reason': '改用其他退款原因'}, format='json')
         self.assertEqual(changed.status_code, 409, changed.data)
         if convert:
-            with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=False, GRAB_SINGLE_WINDOW_ENABLED=False):
+            with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=False, GRAB_SINGLE_WINDOW_ENABLED=False,
+                               GRAB_TEAM_WINDOW_ENABLED=False):
                 self.assertEqual(admin.post(path, body, format='json').data, result.data)
             with store_context(self.second), transaction.atomic():
                 if state:

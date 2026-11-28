@@ -147,12 +147,13 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
                 if not isinstance(staff_request_id, str) or not 1 <= len(staff_request_id) <= 64:
                     raise SettlementError('积分抢单核对退款缺少客服请求编号')
                 try:
-                    if grab_single_state and grab_single_state.status in ('OPEN', 'PARKED'):
+                    review_state = grab_single_state or grab_team_state
+                    if review_state and review_state.status in ('OPEN', 'PARKED'):
                         from .grab_review import mark_round_review
                         from .models import OrderGrabReviewCancellation
                         if OrderGrabReviewCancellation.objects.select_for_update().filter(order=persisted,
                                 customer_id=buyer.pk, status='PENDING').exists():
-                            mark_round_review(grab_single_state, '原老板取消申请待客服退款')
+                            mark_round_review(review_state, '原老板取消申请待客服退款')
                     basis = points_grab_review_refund.capture(persisted, receipt, wallet)
                 except (ValidationError, ValueError) as exc:
                     raise SettlementError('积分抢单原申请或付款凭证待核对') from exc

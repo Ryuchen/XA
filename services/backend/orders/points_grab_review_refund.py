@@ -8,7 +8,7 @@ from console.models import AdminAuditLog
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable
 
-from .models import Order, OrderGrabReviewCancellation, OrderGrabSingleRoundState, OrderRefund
+from .models import Order, OrderGrabReviewCancellation, OrderGrabRound, OrderRefund
 
 
 MARKER = 'staff_grab_points_wallet_cutover_v1'
@@ -19,8 +19,11 @@ def capture(order, receipt, wallet, *, refund=None):
     from .grab_clock_contract import database_id, round_identity_valid
     from .points_service_refund import _cutover_principal_basis
 
+    seats = order.required_provider_count
+    if (seats, order.escort_mode) not in ((1, Order.EscortMode.SINGLE), (2, Order.EscortMode.DOUBLE)):
+        raise ValidationError('积分订单的原抢单人数待核对')
     try:
-        state = latest_round_state(order.pk, seats=1, lock=True)
+        state = latest_round_state(order.pk, seats=seats, lock=True)
     except GrabRoundReviewRequired as exc:
         raise ValidationError('原积分核对轮次待核对') from exc
     opening = getattr(order, 'grab_opening_intent', None)
@@ -40,6 +43,7 @@ def capture(order, receipt, wallet, *, refund=None):
                 or state.ranking_snapshot.get('review_phase') not in ('OPEN', 'PARKED')
                 or state.ranking_snapshot.get(MARKER) != (refund.pk if refund else None)
                 or state.round.receipt_probes.exclude(kind='BOSS_CANCEL').exists()
+                or state.round.team_drafts.exists() or state.round.single_admissions.exists()
                 or not round_identity_valid(state.round, recorded=refund is not None)
                 or not paid_at <= state.round.opened_at <= application.created_at):
             raise ValidationError('积分订单的原核对轮次待核对')
@@ -57,7 +61,9 @@ def capture(order, receipt, wallet, *, refund=None):
             or not order.refunded_at or application.completed_at < order.refunded_at
             or (state and state.reason != refund.reason) or order.cancel_reason != refund.reason):
         raise ValidationError('积分抢单原核对结案凭证待核对')
-    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund)
+    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund, seats=seats)
+    if seats == 2:
+        source['required_provider_count'] = seats
     return {**basis, **source,
             'opening_id': opening.pk, 'application_id': application.pk,
             'application_request_id': application.request_key, 'application_reason': application.reason,
@@ -123,8 +129,8 @@ def recover_original(request, order_id):
     from .settlement import SettlementError
 
     try:
-        observed = (OrderGrabSingleRoundState.objects.filter(
-            round__pool__order_id=order_id, ranking_snapshot__has_key=MARKER).exists()
+        observed = (OrderGrabRound.objects.filter(pool__order_id=order_id).filter(
+            Q(single_state__ranking_snapshot__has_key=MARKER) | Q(team_state__ranking_snapshot__has_key=MARKER)).exists()
             or OrderRefund.objects.filter(order_id=order_id).filter(Q(benefit_effects__has_key=MARKER) | (
                 Q(client_request_id__isnull=False, order__commission_allocation_pending=True,
                   order__points_redemption__isnull=False, operator_account__account_type='STAFF')
