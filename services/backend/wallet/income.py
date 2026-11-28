@@ -112,10 +112,12 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
             if deficit_enabled() and profile and profile.account_id:
                 wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
                 if outstanding:
-                    from .refund_priority import require_current_priority_read
+                    from .refund_priority import cash_gap_service_precedes, require_current_priority_read
                     require_current_priority_read()
                     clock = require_clock(now)
-                    priority_wait = bool(_due_income_candidates(clock, 1, wallet_id=wallet.pk))
+                    priority_wait = bool(_due_income_candidates(clock, 1, wallet_id=wallet.pk)) or (
+                        income_tx.coin_units_per_coin == COIN_HUNDREDTHS
+                        and cash_gap_service_precedes(profile, paid_at, clock))
                 if not priority_wait:
                     from .refund_deposit import apply_released_income
                     apply_released_income(source=income_tx, profile=profile, wallet=wallet, now=clock or now)
@@ -186,7 +188,11 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                     priority_wait = True
                 else:
                     clock = require_clock(now)
-                    priority_wait = bool(_due_income_candidates(clock, 1, wallet_id=wallet.pk))
+                    pending = _due_income_candidates(clock, 1, wallet_id=wallet.pk)
+                    priority_wait = bool(pending)
+                    if priority_wait and allow_precise_refund_deposit:
+                        from .refund_priority import gift_waiting_behind_service
+                        priority_wait = not gift_waiting_behind_service(income_tx.order, income_tx, pending[0][0], clock)
             if not priority_wait and income_tx.order.status == income_tx.order.Status.COMPLETED:
                 deficit_repayment = apply_released_income(
                     source=income_tx, profile=profile, wallet=wallet, now=clock or now,
@@ -319,6 +325,26 @@ def _repayment_evidence_ready(wallet_id, now):
     return True
 
 
+def _can_schedule_exact_gift_hold(hold_id, clock):
+    from rest_framework.exceptions import ValidationError
+    from users.models import EscortProfile
+    from .refund_priority import cash_gap_service_precedes_gift_hold, gift_hold_has_priority_evidence
+
+    hold = IncomeHold.objects.filter(pk=hold_id, wallet__coin_units_per_coin=COIN_HUNDREDTHS,
+        income_transaction__order__is_gift_snapshot=True).select_related('wallet', 'income_transaction__order').first()
+    if not hold:
+        return True
+    profile = EscortProfile.objects.filter(account_id=hold.wallet.account_id, user_id=hold.wallet.user_id).first()
+    try:
+        if profile:
+            return not cash_gap_service_precedes_gift_hold(hold, profile, clock)
+        gift_hold_has_priority_evidence(hold, clock)
+        return True
+    except (ValidationError, ClockConflict, ClockUnavailable) as exc:
+        logging.getLogger(__name__).warning('礼物补差候选顺序待核对 hold_id=%s reason=%s', hold_id, exc)
+        return False
+
+
 def _due_income_candidates(now, limit, *, wallet_id=None):
     clock = require_clock(now, scoped_datetime=True)
     now = clock.at
@@ -389,7 +415,8 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
                 Q(**{f'{field}__gt': cursor[0]}) | Q(**{field: cursor[0], 'pk__gt': cursor[1]}))
         page = list(page_query.order_by(*ordering).values_list(
             'pk', 'wallet_id', 'income_transaction__order_id', 'wallet__account_id', 'release_at',
-            'amount', 'recovered_amount')[:500])
+            'amount', 'recovered_amount', 'wallet__coin_units_per_coin',
+            'income_transaction__order__is_gift_snapshot')[:500])
         if not page:
             break
         cases_by_order = {}
@@ -404,7 +431,7 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
         for case in AfterSale.objects.filter(order_id__in=order_ids, status='OPEN').only(
                 'order_id', 'affected_provider_account_ids'):
             cases_by_order.setdefault(case.order_id, []).append(case)
-        for hold_id, candidate_wallet_id, order_id, account_id, release_at, amount, recovered in page:
+        for hold_id, candidate_wallet_id, order_id, account_id, release_at, amount, recovered, units, is_gift in page:
             if order_id in waiting_orders:
                 continue
             if any(applies_to(case, account_id) for case in cases_by_order.get(order_id, ())):
@@ -441,6 +468,9 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
                 # it still refuses to post unless the final order is proved.
                 if not reason and (not first or first[0] != hold_id):
                     continue
+            if (wallet_id is None and units == COIN_HUNDREDTHS and is_gift
+                    and not _can_schedule_exact_gift_hold(hold_id, clock)):
+                continue
             result.append((hold_id, candidate_wallet_id, order_id))
             if len(result) == limit:
                 break
@@ -591,6 +621,14 @@ def release_due_income(*, now=None, limit=500):
             remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
             if wallet.frozen_amount < remaining:
                 raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
+            if original_units == COIN_HUNDREDTHS and order_id and order.is_gift_snapshot:
+                from rest_framework.exceptions import ValidationError
+                from .refund_priority import gift_hold_has_priority_evidence
+                try:
+                    gift_hold_has_priority_evidence(hold, release_clock)
+                except ValidationError as exc:
+                    logging.getLogger(__name__).warning('礼物收益凭证待核对 hold_id=%s reason=%s', hold.pk, exc)
+                    continue
             if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
                     or deferred_deposit):
                 logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
@@ -615,6 +653,16 @@ def release_due_income(*, now=None, limit=500):
                     # require reconciliation before applying the new priority.
                     continue
                 if outstanding and deficit_enabled():
+                    if units == COIN_HUNDREDTHS and order.is_gift_snapshot:
+                        from .refund_priority import cash_gap_service_precedes_gift_hold, require_current_priority_read
+                        from rest_framework.exceptions import ValidationError
+                        try:
+                            require_current_priority_read()
+                            if cash_gap_service_precedes_gift_hold(hold, profile, release_clock):
+                                continue
+                        except (ValidationError, ClockConflict, ClockUnavailable) as exc:
+                            logging.getLogger(__name__).warning('礼物补差顺序待核对 hold_id=%s reason=%s', hold.pk, exc)
+                            continue
                     # Other order rows are never locked here. The wallet is
                     # already locked before all hold writers, so these are
                     # current row locks and the following fact reads are RC.

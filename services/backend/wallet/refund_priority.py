@@ -56,6 +56,33 @@ def require_current_priority_read():
 
 def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
     """Rank ordinary exact service income before any one order pays the cash gap."""
+    require_current_priority_read()
+    first = _first_ready_cash_gap_service(share.provider_account_id, share.provider_id, share.provider_business_cycle,
+                                          gaps, permit_order_id, clock, current_order=order)
+    return first is None or first[1] == order.pk
+
+
+def cash_gap_service_precedes(profile, available_at, clock):
+    """Compare a gift's actual availability to the earliest waiting service."""
+    from django.db.models import Q
+    from .models import RefundDepositDeficit, RefundDepositRecoveryPermit
+
+    owner = Q(profile=profile) | Q(account_id=profile.account_id)
+    gaps = list(RefundDepositDeficit.objects.filter(owner, remaining__gt=0))
+    if not gaps:
+        return False
+    permits = list(RefundDepositRecoveryPermit.objects.filter(owner, closed_at__isnull=True)[:2])
+    if (any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
+            != (profile.pk, profile.account_id, profile.deposit_business_cycle, 'DIRECT') for gap in gaps)
+            or len(permits) > 1 or permits and
+            (permits[0].profile_id, permits[0].account_id) != (profile.pk, profile.account_id)):
+        raise ValidationError('退款押金缺口账号和补差许可待核对')
+    first = _first_ready_cash_gap_service(profile.account_id, profile.user_id, profile.deposit_business_cycle,
+                                          gaps, permits[0].order_id if permits else None, clock)
+    return first is not None and first[0] <= available_at
+
+
+def _first_ready_cash_gap_service(account_id, user_id, cycle, gaps, permit_order_id, clock, *, current_order=None):
     from orders.aftersale_scope import applies_to
     from orders.models import Order
     from orders.precise_settlement import assignment_precedes_deposit_gap
@@ -63,14 +90,13 @@ def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
     from orders.service_settlement import _verify_legacy_report_review
     from .models import ProviderReport
 
-    require_current_priority_read()
     competing_shares = OrderPreciseSettlementShare.objects.filter(
-        provider_account_id=share.provider_account_id, provider_id=share.provider_id,
-        provider_business_cycle=share.provider_business_cycle, posted_at__isnull=True, version=0,
+        provider_account_id=account_id, provider_id=user_id,
+        provider_business_cycle=cycle, posted_at__isnull=True, version=0,
         commission_type='PERCENT', provider_income__gt=0, settlement__order__status=Order.Status.COMPLETED,
         settlement__order__payment_status=Order.PaymentStatus.PAID, settlement__order__funding_terms__isnull=True,
         settlement__order__required_provider_count=1, settlement__order__reservation__isnull=True,
-    ).exclude(settlement__order=order).exclude(
+    ).exclude(settlement__order_id=current_order.pk if current_order else None).exclude(
         settlement__order__addon_intents__payment__isnull=False,
     ).select_related('assignment', 'settlement__order', 'settlement__payment')
     latest_debit_id = max(gap.source_store_transaction_id for gap in gaps)
@@ -82,26 +108,26 @@ def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
             candidates[row.settlement.order_id] = all(
                 assignment_precedes_deposit_gap(row.settlement, row, gap) for gap in gaps)
     if not candidates:
-        return True
-    candidates[order.pk] = True
+        return None
+    if current_order:
+        candidates[current_order.pk] = True
     reports = list(ProviderReport.objects.filter(
-        order_id__in=candidates, provider_account_id=share.provider_account_id, provider_id=share.provider_id,
+        order_id__in=candidates, provider_account_id=account_id, provider_id=user_id,
         status=ProviderReport.Status.APPROVED,
     ).select_related('order').prefetch_related('order__aftersales'))
-    if not any(report.order_id != order.pk for report in reports):
-        return True
+    if current_order and not any(report.order_id != current_order.pk for report in reports):
+        return None
     ready = []
     for report in reports:
         source_order = report.order
-        cases = [case for case in source_order.aftersales.all() if applies_to(case, share.provider_account_id)]
+        cases = [case for case in source_order.aftersales.all() if applies_to(case, account_id)]
         if any(case.status == 'OPEN' for case in cases):
             continue
         if (not source_order.completed_at or source_order.service_clock_version is None
                 or source_order.service_aftersale_hours is None or source_order.service_freeze_hours is None
                 or not report.submitted_at or not report.audited_at):
             raise ValidationError('陪玩主单收益的成熟时间待核对')
-        eligible_at = max(source_order.completed_at + timedelta(hours=source_order.service_aftersale_hours),
-                          report.submitted_at + timedelta(hours=source_order.service_freeze_hours), report.audited_at)
+        eligible_at = _service_eligible_at(source_order, report)
         if eligible_at > clock.at:
             continue
         if not candidates[source_order.pk]:
@@ -110,7 +136,45 @@ def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
             raise ValidationError('有售后记录的主单收益成熟先后待核对')
         _verify_legacy_report_review(source_order, report, clock)
         ready.append((eligible_at, source_order.pk))
-    return not ready or min(ready)[1] == order.pk
+    return min(ready) if ready else None
+
+
+def _service_eligible_at(order, report):
+    return max(order.completed_at + timedelta(hours=order.service_aftersale_hours),
+               report.submitted_at + timedelta(hours=order.service_freeze_hours), report.audited_at)
+
+
+def gift_waiting_behind_service(order, source, first_hold_id, clock):
+    from orders.aftersale_scope import applies_to
+    from .models import IncomeHold, ProviderReport
+
+    hold = IncomeHold.objects.select_related('income_transaction__order', 'wallet').get(pk=first_hold_id)
+    if not gift_hold_has_priority_evidence(hold, clock):
+        return False
+    report = ProviderReport.objects.filter(order=order, provider_account_id=source.wallet.account_id,
+        provider_id=source.wallet.user_id, status=ProviderReport.Status.APPROVED).first()
+    if not report or any(applies_to(case, source.wallet.account_id) for case in order.aftersales.all()):
+        return False
+    return _service_eligible_at(order, report) <= hold.release_at
+
+
+def cash_gap_service_precedes_gift_hold(hold, profile, clock):
+    return bool(gift_hold_has_priority_evidence(hold, clock)
+                and cash_gap_service_precedes(profile, hold.release_at, clock))
+
+
+def gift_hold_has_priority_evidence(hold, clock):
+    from .income import PRIORITY_GIFT_FREEZE_REMARK
+    from .money import COIN_HUNDREDTHS
+
+    source, freeze = hold.income_transaction, hold.freeze_transaction
+    order = source.order
+    valid = _uncontested_gift_hold(hold, now=clock.at)
+    if (not valid and source.coin_units_per_coin == COIN_HUNDREDTHS and order and order.is_gift_snapshot
+            and ((order.gift_aftersale_hours, order.gift_freeze_hours) == (0, 0)
+                 or freeze and freeze.remark == PRIORITY_GIFT_FREEZE_REMARK)):
+        raise ValidationError('待补差礼物原付款或冻结凭证待核对')
+    return valid
 
 
 def _uncontested_gift_hold(hold, *, now, allow_resolved=False):

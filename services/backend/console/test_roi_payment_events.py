@@ -411,16 +411,44 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     def test_cash_gap_recovers_from_the_first_mature_service_instead_of_first_order_number(self):
         self.exercise_native_cash_debit(available=0, competing_services=True)
 
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_already_mature_service_repays_the_gap_before_a_later_instant_gift(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(hours=1))
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_service_and_instant_gift_at_the_same_maturity_follow_one_priority(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta())
+
+    def approve_fixture_report(self, order_id, *, complete=False):
+        from wallet.models import ProviderReport
+
+        self.login(self.provider)
+        if complete:
+            self.ok(self.client.post(f'/api/orders/orders/{order_id}/complete/',
+                                     {'completion_image': image()}, format='multipart'))
+        report = ProviderReport.objects.get(order_id=order_id, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                 {'kind': 'RESULT', 'image': image()}, format='multipart'))
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        self.login(self.staff)
+        self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        return report
+
     def exercise_native_cash_debit(self, *, available, finish=False, preexisting_service=False, admit_recovery=False,
-                                   competing_services=False):
+                                   competing_services=False, gift_after_maturity=None):
+        from club_accounts.services import get_or_create_account_for_legacy_user
         from common.mysql_test_support import mysql_settlement_time
         from engagement.tasks import confirm_due_consumption
         from orders.models import NegotiationExecution, NegotiationProposal, OrderStatusLog
+        from orders.tests.factories import make_provider, make_service, make_service_category
         from stores.db import transaction
         from wallet.cash_deposits import verify_cash_deposit_balance
-        from wallet.models import (CashDepositTopup, ProviderReport, RefundDepositDeficit, SystemConfig,
+        from wallet.income import release_due_income
+        from wallet.models import (CashDepositTopup, IncomeHold, RefundDepositDeficit, SystemConfig,
                                    RefundDepositIncomeApplication, RefundDepositRecoveryPermit, WALLET_COIN_UNITS_KEY,
-                                   get_platform_wallet)
+                                   Wallet, get_platform_wallet)
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -431,7 +459,8 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         store = get_platform_wallet()
         self.convert_fixture_wallets(buyer, recipient, store)
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={ 'value':
-            '{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 1}' if competing_services
+            '{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 1}'
+            if competing_services or gift_after_maturity is not None
             else '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}'})
         if available:
             role = self.staff.admin_membership.roles.first()
@@ -453,7 +482,8 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             return target
 
         order_id = start_service('roi-native-precise-gap-order')
-        existing_id = start_service('roi-native-precise-existing-order') if preexisting_service else None
+        existing_id = (start_service('roi-native-precise-existing-order')
+                       if preexisting_service or gift_after_maturity is not None else None)
         if competing_services:
             later_maturity = start_service('roi-native-gap-intake-first')
             earlier_maturity = start_service('roi-native-gap-intake-later')
@@ -498,13 +528,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                          (before[0] - available, before[1] + 1500, before[2] - due, 400000 - due))
         self.assertIsNotNone(verify_cash_deposit_balance(profile, recipient, store))
         if finish:
-            report = ProviderReport.objects.get(order_id=order_id, provider=self.provider)
-            self.login(self.provider)
-            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
-                                     {'kind': 'RESULT', 'image': image()}, format='multipart'))
-            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
-            self.login(self.staff)
-            self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            self.approve_fixture_report(order_id)
             confirm_due_consumption()
             self.assertEqual(confirm_due_consumption(), 0)
             execution.refresh_from_db()
@@ -534,18 +558,10 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             Transaction.objects.filter(pk=debit.pk).update(coin_units_per_coin=10)
             self.assertNotEqual(self.client.post(path, request, format='json').data['code'], 0)
             transaction.set_rollback(True)
-        if existing_id:
+        if preexisting_service:
             later_id = start_service('roi-native-gap-later-permitted') if admit_recovery else None
             permit = RefundDepositRecoveryPermit.objects.get(order_id=later_id) if later_id else None
-            self.login(self.provider)
-            self.ok(self.client.post(f'/api/orders/orders/{existing_id}/complete/',
-                                     {'completion_image': image()}, format='multipart'))
-            report = ProviderReport.objects.get(order_id=existing_id, provider=self.provider)
-            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
-                                     {'kind': 'RESULT', 'image': image()}, format='multipart'))
-            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
-            self.login(self.staff)
-            self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            self.approve_fixture_report(existing_id, complete=True)
             confirm_due_consumption()
             self.assertEqual(confirm_due_consumption(), 0)
             existing = Order.objects.get(pk=existing_id)
@@ -567,15 +583,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 transaction.set_rollback(True)
         if competing_services:
             for target in (earlier_maturity, later_maturity):
-                self.login(self.provider)
-                self.ok(self.client.post(f'/api/orders/orders/{target}/complete/',
-                                         {'completion_image': image()}, format='multipart'))
-                report = ProviderReport.objects.get(order_id=target, provider=self.provider)
-                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
-                                         {'kind': 'RESULT', 'image': image()}, format='multipart'))
-                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
-                self.login(self.staff)
-                self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+                self.approve_fixture_report(target, complete=True)
             self.assertFalse(RefundDepositIncomeApplication.objects.filter(
                 source_transaction__order_id__in=(earlier_maturity, later_maturity)).exists())
             with mysql_settlement_time(timezone.now() + timedelta(hours=2)):
@@ -595,6 +603,57 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 source_transaction__order_id__in=(earlier_maturity, later_maturity)).values_list(
                     'source_transaction__order_id', 'applied_amount'))
             self.assertEqual(credited, {earlier_maturity: 105, later_maturity: 0})
+        if gift_after_maturity is not None:
+            report = self.approve_fixture_report(existing_id, complete=True)
+            report.refresh_from_db()
+            maturity = report.submitted_at + timedelta(hours=1)
+            other = make_provider(deposit_mode='CASH')
+            other_account = get_or_create_account_for_legacy_user(other)
+            other.escort_profile.account = other_account
+            other.escort_profile.save(update_fields=['account'])
+            other_wallet = get_wallet(user=other, account=other_account)
+            Wallet.objects.filter(pk=other_wallet.pk).update(coin_units_per_coin=100)
+            SystemConfig.objects.filter(key=CONFIG_KEY).update(
+                value='{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 2}')
+            gift = make_service(price=200, service_category=make_service_category(is_gift=True))
+
+            def gift_hold(account_id, request_id):
+                self.login(self.boss)
+                paid = self.ok(self.client.post('/api/orders/gifts/send/', {
+                    'gift_service_id': gift.pk, 'provider_id': account_id, 'expected_amount': 2000,
+                    'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': request_id,
+                }, format='json'))
+                return IncomeHold.objects.get(income_transaction__order_id=paid['id'])
+
+            later_at = maturity + gift_after_maturity
+            with mysql_settlement_time(later_at):
+                hold = gift_hold(profile.account_id, 'roi-gap-later-instant-gift')
+                self.assertEqual(hold.release_at, later_at)
+                SystemConfig.objects.filter(key=CONFIG_KEY).update(
+                    value='{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 3}')
+                other_hold = gift_hold(other_account.pk, 'roi-gap-later-unrelated-gift')
+            with mysql_settlement_time(other_hold.release_at + timedelta(seconds=1)):
+                self.assertLess(hold.release_at, other_hold.release_at)
+                self.assertEqual(release_due_income(limit=1), 1)
+                other_hold.refresh_from_db(); hold.refresh_from_db()
+                self.assertEqual(other_hold.release_transaction.amount, 2000)
+                self.assertIsNone(hold.released_at)
+                self.assertEqual(release_due_income(), 0)
+                with transaction.atomic():
+                    from django.db.models import F
+                    Transaction.objects.filter(order_id=hold.income_transaction.order_id, tx_type='GIFT', amount__lt=0).update(
+                        amount=-1999, balance_after=F('balance_before') - 1999)
+                    self.assertEqual(release_due_income(), 0)
+                    gap.refresh_from_db(); hold.refresh_from_db()
+                    self.assertEqual((gap.remaining, hold.released_at), (105, None))
+                    transaction.set_rollback(True)
+                confirm_due_consumption()
+                application = RefundDepositIncomeApplication.objects.get(source_transaction__order_id=existing_id)
+                self.assertEqual(application.applied_amount, 105)
+                self.assertEqual(release_due_income(), 1)
+                self.assertEqual(release_due_income(), 0)
+                hold.refresh_from_db(); recipient.refresh_from_db()
+                self.assertEqual((hold.release_transaction.amount, recipient.balance), (2000, 3290))
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user
