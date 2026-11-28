@@ -115,6 +115,18 @@ def has_other_paid_addons(payment):
     return OrderAddonPayment.objects.filter(intent__order_id=payment.intent.order_id).exclude(pk=payment.pk).exists()
 
 
+def verify_multi_refund_links(order, *, cutoff=None):
+    credits = Transaction.objects.filter(wallet__account_id=order.customer_account_id, wallet__user_id=order.customer_id,
+        tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, order__isnull=True,
+        remark=f'订单 {order.order_no} 加购退款')
+    refunds = order.addon_refunds
+    if cutoff is not None:
+        credits = credits.filter(created_at__lte=cutoff)
+        refunds = refunds.filter(Q(created_at__lte=cutoff) | Q(buyer_transaction__created_at__lte=cutoff))
+    if set(credits.values_list('pk', flat=True)) != set(refunds.values_list('buyer_transaction_id', flat=True)):
+        raise ValidationError('多笔加购的实际返款与原退款凭证待核对')
+
+
 def verify_purchase(order, intent, wallet, *, lock):
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from users.models import EscortProfile
@@ -225,16 +237,23 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
     precise_plan = proposal.precise_pending_plan
-    if has_other_paid_addons(payment):
+    multiple = has_other_paid_addons(payment)
+    if multiple:
         order = payment.intent.order
         payments = OrderAddonPayment.objects.filter(intent__order=order)
+        previous = order.addon_refunds.exclude(pk=refund.pk).filter(
+            Q(proposal__case_opened_at__lt=opened) | Q(created_at__lte=refund.created_at)
+            | Q(buyer_transaction__created_at__lte=refund.created_at))
         if (not precise_plan or not _principal_intent(payment.intent)
-                or set(order.addon_refunds.values_list('pk', flat=True)) != {refund.pk}
+                or not order.addon_refunds.filter(pk=refund.pk, payment=payment).exists()
+                or previous.filter(Q(payment=payment) | Q(created_at__gte=opened)
+                                   | Q(buyer_transaction__created_at__gte=opened) | Q(proposal__case_opened_at__gte=opened)
+                                   | ~Q(proposal__case_id=case.pk)).exists()
                 or payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened)).exists()
                 or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
                 or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
                 or (order.settled_at and refund.created_at > order.settled_at)):
-            raise ValidationError('多笔加购首笔退款的原付款或待结承担待核对')
+            raise ValidationError('各笔加购退款的原付款、售后顺序或待结承担待核对')
     if payment.intent.gift or payment.intent.compensation or precise_plan:
         from console.models import AdminAuditLog
         from .addon_refund import _execution_receipt
@@ -253,11 +272,21 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
     if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
             or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
         raise ValidationError('百分位加购退款的原付款售后待核对')
+    opening_index = case.history.index(entries[0])
+    if multiple:
+        following = next((entry for entry in case.history[opening_index + 1:] if entry.get('status') == 'OPEN'), None)
+        if following:
+            stamp = following.get('created_at')
+            try:
+                next_opened_at = parse_datetime(stamp) if isinstance(stamp, str) else None
+            except ValueError:
+                next_opened_at = None
+            if not next_opened_at or timezone.is_naive(next_opened_at) or next_opened_at <= opened:
+                raise ValidationError('各笔加购的原售后轮次顺序待核对')
     if next_opened_at is None and case.created_at != opened:
         next_opened_at = case.created_at
     if next_opened_at is None and case.status == 'OPEN':
         return
-    opening_index = case.history.index(entries[0])
     end_index = len(case.history)
     if next_opened_at is not None:
         following_openings = [index for index, entry in enumerate(case.history) if entry.get('status') == 'OPEN'
@@ -300,11 +329,15 @@ def amounts_for_order(order, plan):
         if plan.addon_settlements.exists():
             raise SettlementError('缺少已结算加购的原付款')
         return None
-    if len(payments) > 1 and (
-            len({payment.intent.segment_id for payment in payments}) != 1
-            or any(not _principal_intent(payment.intent) for payment in payments)
-            or order.addon_refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists()):
-        raise SettlementError('多笔百分位加购须核对同一履约段的原本金付款')
+    if len(payments) > 1:
+        if (len({payment.intent.segment_id for payment in payments}) != 1
+                or any(not _principal_intent(payment.intent) for payment in payments)
+                or order.addon_refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists()):
+            raise SettlementError('多笔百分位加购须核对同一履约段的原本金付款')
+        try:
+            verify_multi_refund_links(order)
+        except ValidationError as exc:
+            raise SettlementError(str(exc)) from exc
     return AddonTotals(tuple(_payment_amounts(order, plan, payment) for payment in payments))
 
 
@@ -356,7 +389,9 @@ def refundable(order, payment, *, case=None):
         return False
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
-        if (order.addon_refunds.exists() or OrderAddonPayment.objects.filter(intent__order=order).filter(
+        if (payment.refund_records.exists() or order.addon_refunds.filter(
+                Q(created_at__gte=cutoff) | Q(buyer_transaction__created_at__gte=cutoff)).exists()
+                or OrderAddonPayment.objects.filter(intent__order=order).filter(
                 Q(paid_at__gt=cutoff) | Q(buyer_transaction__created_at__gt=cutoff)).exists()):
             return False
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()

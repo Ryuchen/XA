@@ -279,8 +279,16 @@ def _execution_receipt(proposal, refund, *, verify_payment=True):
         return None
     if units == COIN_HUNDREDTHS and verify_payment:
         from .addon_payment import verify_receipt
+        from .precise_addon import has_other_paid_addons, verify_multi_refund_links
+
         try:
             verify_receipt(payment)
+            if has_other_paid_addons(payment):
+                verify_multi_refund_links(intent.order, cutoff=refund.created_at)
+                earlier = intent.order.addon_refunds.filter(
+                    proposal__case_opened_at__lt=proposal.case_opened_at).exclude(payment=payment)
+                for previous in earlier.select_related('payment__intent', 'payment__buyer_transaction__wallet'):
+                    verify_receipt(previous.payment)
         except ValidationError:
             return None
     return {'refund_id': refund.pk, 'buyer_transaction_id': credit.pk,

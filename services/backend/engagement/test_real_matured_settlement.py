@@ -2221,8 +2221,8 @@ class MaturedSettlementRealTest(APITestCase):
         buyer.refresh_from_db()
         self.assertEqual(buyer.balance, returned)
         self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '本次协商结案'}, format='json'))
-        repeated = self.client.post(case_path, {**opening, 'addon_payment_id': second.pk,
-            'client_request_id': 'sibling-refund-after-precise-closure'}, format='json')
+        repeated = self.client.post(case_path, {**opening,
+            'client_request_id': 'same-payment-refund-after-precise-closure'}, format='json')
         self.assertNotEqual(repeated.data['code'], 0, repeated.data)
 
         self.login(self.provider)
@@ -2262,6 +2262,108 @@ class MaturedSettlementRealTest(APITestCase):
             Transaction.objects.filter(pk=second.buyer_transaction_id).update(created_at=refund.created_at)
             self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
                               ['execution_receipt'])
+            transaction.set_rollback(True)
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_two_precise_addons_each_refund_own_pending_and_keep_original_receipts(self):
+        from orders.models import AfterSale, OrderAddonConsumption
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, first, buyer, recipient, shop, _, _ = self._buy_precise_addon(addon_price=150)
+        second, _, _ = self._buy_second_precise_addon(order, first, buyer)
+        case_path = '/api/admin/aftersales/open-negotiation/'
+
+        def opening(payment, key):
+            return {'order_id': order.pk, 'addon_payment_id': payment.pk, 'reason': '独立加购部分退款',
+                    'affected_provider_account_ids': [payment.intent.provider_id],
+                    'affected_segment_ids': [payment.intent.segment_id], 'client_request_id': key}
+
+        def post_refund(payment, amount, key):
+            self.login(self.admin)
+            case = self.ok(self.client.post(case_path, opening(payment, key), format='json'))
+            path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+            proposal = self.ok(self.client.post(path, {
+                'case_id': case['id'], 'case_request_id': key, 'request_id': f'{key}-proposal',
+                'create_only': True, 'coin_units_per_coin': 100, 'amount_raw': amount,
+                'explanation': '双方确认从原加购实退',
+            }, format='json'))
+            decision = f'/api/orders/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
+            for actor in (self.boss, self.provider):
+                self.login(actor)
+                self.ok(self.client.post(decision, {'accepted': True}, format='json'))
+            self.login(self.admin)
+            execute = f'{path}{proposal["id"]}/execute/'
+            receipt = self.ok(self.client.post(execute, {}, format='json'))['execution_receipt']
+            self.assertEqual((receipt['wallet_amount'], receipt['coin_units_per_coin']), (amount, 100))
+            refund = payment.refund_records.get()
+            self.assertEqual(list(refund.earning_deductions.values_list('payment_id', 'amount')),
+                             [(payment.pk, amount // 10)])
+            self.assertEqual(refund.main_pending_deduction + refund.wallet_deduction + refund.deposit_deduction, 0)
+            self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '原轮次退款完成'}, format='json'))
+            return case, execute, receipt
+
+        case, first_path, first_receipt = post_refund(first, 400, 'precise-multi-first')
+        with transaction.atomic():
+            saved = AfterSale.objects.get(pk=case['id'])
+            AfterSale.objects.filter(pk=saved.pk).update(history=saved.history[:-1])
+            blocked = self.client.post(case_path, opening(second, 'missing-first-closure'), format='json')
+            self.assertNotEqual(blocked.data['code'], 0, blocked.data)
+            transaction.set_rollback(True)
+        later, second_path, second_receipt = post_refund(second, 600, 'precise-multi-second')
+        self.assertEqual(later['id'], case['id'])
+        self.assertNotEqual(later['created_at'], case['created_at'])
+        self.assertEqual(self.client.post(case_path, opening(first, 'precise-multi-first'), format='json').status_code, 409)
+        self.assertEqual(self.ok(self.client.post(first_path, {}, format='json'))['execution_receipt'], first_receipt)
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, 1000)
+
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        for wallet in (recipient, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((recipient.balance, shop.balance), (4580, 420))
+        self.assertEqual(list(OrderAddonConsumption.objects.filter(payment__in=(first, second))
+                              .order_by('payment_id').values_list('refunded_units', flat=True)), [40, 60])
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual({row['payment_id']: row['fee_coin_hundredths'] for row in detail['items']}, {
+            order.transactions.get(tx_type='PAY').pk: 15, first.buyer_transaction_id: 11, second.buyer_transaction_id: 24,
+        })
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        report = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+        self.assertEqual((report['status'], report['net_coin_hundredths']), ('VERIFIED', 50))
+        self.assertFalse(order.platform_service_fees.filter(reversals__isnull=False).exists())
+        self.assertEqual(self.ok(self.client.post(second_path, {}, format='json'))['execution_receipt'], second_receipt)
+        receipt_path = second_path.removesuffix('execute/') + 'execution-receipt/'
+        with transaction.atomic():
+            saved = AfterSale.objects.get(pk=case['id'])
+            AfterSale.objects.filter(pk=saved.pk).update(history=[entry for entry in saved.history
+                if not (entry.get('status') == 'RESOLVED' and entry.get('client_request_id') == 'precise-multi-first')])
+            self.assertIsNone(self.ok(self.client.get(receipt_path))['execution_receipt'])
+            self.assertNotEqual(self.client.post(second_path, {}, format='json').data['code'], 0)
+            self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+                              ['net_coin_hundredths'])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            first.refund_records.update(created_at=second.refund_records.get().created_at + timedelta(seconds=1))
+            self.assertIsNone(self.ok(self.client.get(receipt_path))['execution_receipt'])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            original_credit = first.refund_records.get().buyer_transaction
+            unlinked = Transaction.objects.create(wallet=original_credit.wallet, tx_type=Transaction.TxType.REFUND,
+                coin_units_per_coin=100, amount=100, balance_before=1000, balance_after=1100, remark=original_credit.remark)
+            Transaction.objects.filter(pk=unlinked.pk).update(created_at=original_credit.created_at)
+            self.assertIsNone(self.ok(self.client.get(receipt_path))['execution_receipt'])
+            self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+                              ['net_coin_hundredths'])
             transaction.set_rollback(True)
 
     def authorize_platform_service_fee_store(self):
