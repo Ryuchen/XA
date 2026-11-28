@@ -13,13 +13,13 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from club_accounts.models import ClubAccount, LegacyAccountMap
+from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from orders.models import Order, OrderProvider
 from orders.points_business_access import scoped_report_action
 from users.models import EscortProfile
 
-from .book_snapshot import read_wallet_book
+from .book_snapshot import read_addressed_wallet, read_wallet_book
 from .book_write_gate import admit_wallet_write
 from .models import (
     DepositPaymentSnapshot,
@@ -82,10 +82,7 @@ def _wallet_for_overview(request):
     if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
         wallet, _ = _get_wallet(request)
         return wallet, wallet.account_id
-    wallet = get_wallet(account=request.account, user=request.legacy_user, create=False, bind_missing=False)
-    if wallet is None or (wallet.account_id is None and not LegacyAccountMap.objects.filter(
-            account=request.account, legacy_user_id=wallet.user_id).exists()):
-        raise WalletAddressingError('钱包原归属待核对')
+    wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
     return wallet, request.account.pk
 
 

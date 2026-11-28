@@ -861,6 +861,88 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(sum(splits.values_list('amount', flat=True)), 0)
                 self.assertEqual(set(splits.values_list('coin_units_per_coin', flat=True)), {ending[1]})
 
+    def test_gift_context_reads_wallet_and_principal_from_one_snapshot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event, current_thread
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from engagement.services import wallet_funding_parts
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, _ = self.stores
+        host = 'sl.esports.club'
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=[host],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False))
+        StoreDomain.objects.update_or_create(hostname=host, defaults={'store': left, 'active': True})
+        buyer = GiftLifecycleMySQLTest._store(self, left, host)
+        with store_context(left):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            user = make_console_user(['wallet:adjust'])
+            staff = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = staff
+            user.admin_membership.save(update_fields=['account'])
+            staff_token, _ = issue_account_tokens(staff)
+        operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+        path = '/api/orders/gifts/context/'
+        query = {'provider_id': buyer['provider'].pk}
+        wallet_read, continue_reading = Event(), Event()
+
+        def before_parts(wallet, *args, **kwargs):
+            if current_thread().name.startswith('gift-read'):
+                wallet_read.set()
+                if not continue_reading.wait(10):
+                    raise TimeoutError('赠礼余额构成读取等待超时')
+            return wallet_funding_parts(wallet, *args, **kwargs)
+
+        def fetch_original():
+            try:
+                return buyer['client'].get(path, query)
+            finally:
+                connections.close_all()
+
+        with patch('engagement.services.wallet_funding_parts', side_effect=before_parts):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='gift-read') as worker:
+                pending = worker.submit(fetch_original)
+                try:
+                    self.assertTrue(wallet_read.wait(10))
+                    with store_context(left):
+                        pause = 'gift-context-wallet-conversion'
+                        self.assertTrue(pause_wallet_writes(pause))
+                        self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+                    adjusted = operator.post(f"/api/admin/wallets/{buyer['wallet'].pk}/adjust/", {
+                        'amount': 1, 'coin_units_per_coin': 100, 'balance_kind': 'GIFT',
+                        'remark': '隔离赠送一百分位', 'client_request_id': 'gift-context-wallet-adjust'}, format='json')
+                    self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+                finally:
+                    continue_reading.set()
+                original = pending.result(timeout=10).data['data']
+        self.assertEqual((original['balance'], original['prepaid_balance'], original['coin_units_per_coin']), (100000, 100000, 10))
+        with store_context(left):
+            Wallet.objects.filter(pk=buyer['wallet'].pk).update(account=None)
+            missing = ClubAccount.objects.create_account(username='gift-context-no-wallet', account_type='BOSS')
+            missing_token, _ = issue_account_tokens(missing)
+        current = buyer['client'].get(path, query).data['data']
+        self.assertEqual((current['balance'], current['prepaid_balance'], current['coin_units_per_coin']), (1000001, 1000000, 100))
+        self.assertEqual([(row['id'], row['price']) for row in current['gifts']],
+                         [(row['id'], row['price']) for row in original['gifts']])
+        unknown = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {missing_token}').get(path, query)
+        self.assertEqual((unknown.status_code, unknown.data.get('errorCode')), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
+        with store_context(left):
+            self.assertIsNone(Wallet.objects.get(pk=buyer['wallet'].pk).account_id)
+            self.assertFalse(Wallet.objects.filter(account=missing).exists())
+
     def test_wallet_read_keeps_balance_batches_and_transactions_in_one_snapshot(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

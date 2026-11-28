@@ -1,6 +1,6 @@
 from datetime import timedelta
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from functools import partial
 
 from django.conf import settings
@@ -1511,8 +1511,12 @@ class GiftContextView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def get(self, request):
+        from django.db import DatabaseError
+
         from .gifts import gift_context, gift_available, recipient_data, GIFT_COMMISSION_THRESHOLD, GIFT_COMMISSION_RATE, MAX_GIFT_QUANTITY
+        from engagement.services import wallet_funding_parts
         from stores.license_benefits import check_new_benefits
+        from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         license_admission, _ = check_new_benefits('GIFTS')
         if license_admission == 'UNKNOWN':
             return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
@@ -1539,9 +1543,15 @@ class GiftContextView(APIView):
             is_active=True, service_category__is_active=True, service_category__is_gift=True,
             purchase_mode='DIRECT', is_addon=False, gameplay__isnull=True,
         ).select_related('service_category', 'game_category', 'required_level').order_by('sort_order', 'id')
-        wallet = get_wallet(account=request.account, user=request.legacy_user)
-        from engagement.services import wallet_funding_parts
-        principal = wallet_funding_parts(wallet)['prepaid_balance']
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        lookup = read_addressed_wallet if book_enabled else get_wallet
+        try:
+            with read_wallet_book() if book_enabled else nullcontext():
+                wallet = lookup(account=request.account, user=request.legacy_user)
+                principal = wallet_funding_parts(wallet, account_id=request.account.pk if book_enabled else wallet.account_id)['prepaid_balance']
+        except (DatabaseError, ValueError, WalletAddressingError):
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
         return Response({'code': 0, 'data': {
             'source_order': {'id': source.pk, 'order_no': source.order_no} if source else None,
             'recipients': [recipient_data(item) for item in recipients],

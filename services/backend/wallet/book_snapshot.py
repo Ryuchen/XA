@@ -1,7 +1,9 @@
 """Read the wallet book in one physical store snapshot."""
 from contextlib import contextmanager
 
+from club_accounts.models import LegacyAccountMap
 from stores.db import connection, transaction
+from .services import WalletAddressingError, get_wallet
 
 
 @contextmanager
@@ -15,3 +17,12 @@ def read_wallet_book():
         cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
     with transaction.atomic():
         yield
+
+
+def read_addressed_wallet(*, account, user):
+    """Verify the existing wallet without creating it or changing its owner link."""
+    wallet = get_wallet(account=account, user=user, create=False, bind_missing=False)
+    if wallet is None or (wallet.account_id is None and not LegacyAccountMap.objects.filter(
+            account=account, legacy_user_id=wallet.user_id).exists()):
+        raise WalletAddressingError('钱包原归属待核对')
+    return wallet
