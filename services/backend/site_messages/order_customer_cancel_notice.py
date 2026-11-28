@@ -77,6 +77,14 @@ def _review_operator_id(intent, order, refund, points):
             return None
     elif OrderPointsRedemption.objects.filter(order=order).exists():
         return None
+    else:
+        from orders.grab_review_refund import GrabReviewReceiptReview, verify_recorded_refund
+        try:
+            verified = verify_recorded_refund(order, audit)
+            if verified is not None and verified.pk != refund.pk:
+                return None
+        except GrabReviewReceiptReview:
+            return None
 
     transaction_id = points.coin_transaction_id if points else refund.customer_transaction_id
     if transaction_id != intent.wallet_transaction_id:

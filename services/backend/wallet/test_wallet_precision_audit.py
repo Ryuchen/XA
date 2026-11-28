@@ -1638,26 +1638,21 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_open_team_grab_timeout_waits_for_store_book_and_recovers_the_same_round(self):
         self.exercise_open_grab_timeout(team=True)
 
-    def exercise_open_grab_timeout(self, *, team=False):
-        from datetime import timedelta
+    def prepare_paid_grab_orders(self, *, team=False):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
 
         from django.test import override_settings
         from rest_framework.test import APIClient
 
-        from common.mysql_test_support import mysql_settlement_time
         from console.grab_config import save_grab_window
         from console.payroll_models import PayrollEventBarrier
-        from engagement.models import DefaultPaymentSource
         from engagement.test_real_matured_settlement import MaturedSettlementRealTest
         from orders.grab_config import current_rules
-        from orders.models import Order, OrderGrabRound
-        from orders.tasks import auto_cancel_pending_order, finalize_single_grab, finalize_team_grab, open_committed_grab_order
-        from site_messages.models import OrderTimeoutNotice
+        from orders.models import OrderGrabRound
+        from orders.tasks import open_committed_grab_order
         from stores.models import StoreDomain
         from wallet.models import WalletBookWriteGate
-        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
         left, right = self.stores
         self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
@@ -1689,7 +1684,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     bought = fixture.ok(fixture.client.post('/api/orders/create/', {
                         'service_id': fixture.service.pk, 'support_contact_id': fixture.card.pk,
                         'dispatch_route': 'PUBLIC', 'dispatch_mode': 'AUTO_GRAB',
-                        'client_request_id': 'book-open-single-wallet-payment',
+                        'client_request_id': 'book-open-grab-wallet-payment',
                     }, format='json'))
                 enqueue.assert_called_once_with(bought['id'])
                 self.assertEqual(open_committed_grab_order.run(bought['id']), 'OPENED')
@@ -1698,10 +1693,24 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((state.status, round_.pool.order.grab_opening_intent.state),
                                  ('OPEN', 'OBSERVED'))
                 self.assertEqual(round_.pool.required_provider_count, 2 if team else 1)
-                rounds[store.slug] = (round_, state)
+                rounds[store.slug] = (fixture, round_, state)
+        return rounds
+
+    def exercise_open_grab_timeout(self, *, team=False):
+        from datetime import timedelta
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import DefaultPaymentSource
+        from orders.models import Order
+        from orders.tasks import auto_cancel_pending_order, finalize_single_grab, finalize_team_grab
+        from site_messages.models import OrderTimeoutNotice
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        rounds = self.prepare_paid_grab_orders(team=team)
 
         def resolve_due(store, *, command=False):
-            round_, _ = rounds[store.slug]
+            _, round_, _ = rounds[store.slug]
             order_id = round_.pool.order_id
             deadline = round_.total_deadline + timedelta(seconds=1)
             with store_context(store), mysql_settlement_time(deadline):
@@ -1717,7 +1726,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertIn('已取消 0 笔，暂停待处理 1 笔', resolve_due(left, command=True))
         self.assertEqual(resolve_due(right), 'cancelled')
         with store_context(left):
-            left_round, left_state = rounds[left.slug]
+            _, left_round, left_state = rounds[left.slug]
             order = Order.objects.get(pk=left_round.pool.order_id)
             left_state.refresh_from_db()
             self.assertEqual((order.status, left_state.status), ('PENDING', 'OPEN'))
@@ -1728,7 +1737,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertIn('已取消 1 笔', resolve_due(left, command=True))
 
         for store, units in ((left, 100), (right, 10)):
-            round_, _ = rounds[store.slug]
+            _, round_, _ = rounds[store.slug]
             with store_context(store):
                 order = Order.objects.get(pk=round_.pool.order_id)
                 finalize = finalize_team_grab if team else finalize_single_grab
@@ -1741,6 +1750,123 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                  (10000, 10000, 2100 * units))
                 self.assertEqual(order.status_logs.filter(action='AUTO_CANCEL').count(), 1)
                 self.assertEqual(OrderTimeoutNotice.objects.get(order=order).refund_id, order.refund_records.get().pk)
+
+    def test_staff_grab_refund_waits_for_book_and_recovers_the_original_application(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+
+        from django.test import override_settings
+
+        from console.models import AdminAuditLog
+        from orders.grab_review import mark_round_review
+        from orders.models import Order, OrderGrabReviewCancellation, OrderGrabRound
+        from site_messages.models import CustomerCancellationNotice
+        from site_messages.order_customer_cancel_notice import deliver
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        rounds = self.prepare_paid_grab_orders()
+        self.enterContext(override_settings(CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True))
+        admin_body = {'action': 'CANCEL', 'reason': '隔离核对后取消原抢单', 'client_request_id': 'staff-book-grab-review'}
+        buyer_body = {'reason': '请核对后取消订单', 'client_request_id': 'buyer-book-grab-review'}
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('staff-grab-review-conversion'))
+
+        for store in (left, right):
+            fixture, round_, state = rounds[store.slug]
+            with store_context(store):
+                mark_round_review(state, '隔离抢单待核对')
+                fixture.login(fixture.boss)
+            response = fixture.client.post(f'/api/orders/orders/{round_.pool.order_id}/cancel/', buyer_body, format='json')
+            self.assertEqual(fixture.ok(response), {'status': 'PENDING'})
+            with store_context(store):
+                fixture.login(fixture.admin)
+
+        def process(store, data=admin_body):
+            fixture, round_, _ = rounds[store.slug]
+            return fixture.client.post(f'/api/admin/grab-reviews/{round_.pool.order_id}/actions/', data, format='json')
+
+        paused = process(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        _, left_round, _ = rounds[left.slug]
+        with store_context(left):
+            order = left_round.pool.order
+            original = OrderGrabReviewCancellation.objects.get(order=order)
+            self.assertEqual((original.request_key, original.status), (buyer_body['client_request_id'], 'PENDING'))
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(CustomerCancellationNotice.objects.filter(order=order).exists())
+            self.assertFalse(AdminAuditLog.objects.filter(resource='grab-review', object_id=str(order.pk)).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='staff-grab-review-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('staff-grab-review-conversion', expected_coin_units=100))
+        _, right_round, _ = rounds[right.slug]
+        with store_context(right):
+            Order.objects.filter(pk=right_round.pool.order_id).update(payment_status=Order.PaymentStatus.UNPAID)
+        unknown_payment = process(right)
+        self.assertEqual((unknown_payment.status_code, unknown_payment.data.get('errorCode')),
+                         (409, 'REFUND_RECEIPT_REVIEW'), unknown_payment.data)
+        with store_context(right):
+            self.assertFalse(right_round.pool.order.refund_records.exists())
+            Order.objects.filter(pk=right_round.pool.order_id).update(payment_status=Order.PaymentStatus.PAID)
+        self.assertEqual(process(right).data.get('code'), 0)
+        with patch('site_messages.order_customer_cancel_notice.deliver') as delayed:
+            result = process(left)
+        self.assertEqual((result.status_code, result.data.get('code')), (200, 0), result.data)
+        delayed.assert_called_once()
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('staff-grab-review-original-receipt'))
+        self.assertEqual(process(left).data, result.data)
+        changed = process(left, {**admin_body, 'reason': '改用不同取消理由'})
+        self.assertEqual(changed.status_code, 409, changed.data)
+
+        for store, units in ((left, 100), (right, 10)):
+            _, round_, state = rounds[store.slug]
+            with store_context(store):
+                order = round_.pool.order
+                state.refresh_from_db()
+                order.refresh_from_db()
+                application = OrderGrabReviewCancellation.objects.get(order=order)
+                self.assertEqual((order.status, state.status, application.status), ('CANCELLED', 'CANCELLED', 'CANCELLED'))
+                audit = AdminAuditLog.objects.get(resource='grab-review', object_id=str(order.pk))
+                self.assertEqual(audit.request_body, admin_body)
+                refund = order.refund_records.get()
+                credit = refund.customer_transaction
+                self.assertEqual((credit.amount, credit.coin_units_per_coin), (1000 * units, units))
+                notice = CustomerCancellationNotice.objects.get(order=order)
+                self.assertEqual((notice.review_audit_id, notice.refund_id, notice.wallet_transaction_id),
+                                 (audit.pk, refund.pk, credit.pk))
+                if store == right:
+                    self.assertIsNotNone(notice.message_id)
+        with store_context(left):
+            order = left_round.pool.order
+            audit = AdminAuditLog.objects.get(resource='grab-review', object_id=str(order.pk))
+            damaged_body = {**admin_body, 'client_request_id': 'changed-staff-audit-key'}
+            AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=damaged_body)
+        wrong_audit = process(left, damaged_body)
+        self.assertEqual((wrong_audit.status_code, wrong_audit.data.get('errorCode')),
+                         (409, 'REFUND_RECEIPT_REVIEW'), wrong_audit.data)
+        with store_context(left):
+            AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=admin_body)
+            OrderGrabRound.objects.filter(pk=left_round.pk).update(total_deadline=left_round.total_deadline + timedelta(seconds=1))
+        wrong_round = process(left)
+        self.assertEqual((wrong_round.status_code, wrong_round.data.get('errorCode')),
+                         (409, 'REFUND_RECEIPT_REVIEW'), wrong_round.data)
+        with store_context(left):
+            OrderGrabRound.objects.filter(pk=left_round.pk).update(total_deadline=left_round.total_deadline)
+            OrderGrabReviewCancellation.objects.filter(order=order).update(request_key='wrong-buyer-application')
+            notice = CustomerCancellationNotice.objects.get(order=order)
+            deliver(notice.pk)
+            notice.refresh_from_db()
+            self.assertIsNone(notice.message_id)
+            self.assertTrue(notice.skipped_reason)
+            OrderGrabReviewCancellation.objects.filter(order=order).update(request_key=buyer_body['client_request_id'])
+            Transaction.objects.filter(pk=order.refund_records.get().customer_transaction_id).update(amount=100001)
+        broken = process(left)
+        self.assertEqual((broken.status_code, broken.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'), broken.data)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False):
+            broken = process(left)
+            self.assertEqual((broken.status_code, broken.data.get('errorCode')),
+                             (409, 'REFUND_RECEIPT_REVIEW'), broken.data)
 
     def test_unpooled_timeout_wallet_refund_waits_for_store_book_and_retries_from_command(self):
         from datetime import timedelta

@@ -1,5 +1,6 @@
 """Store staff review of unresolved grab receipts; no timestamps are edited."""
 from contextlib import ExitStack
+from django.conf import settings
 from django.db.models import F, Q
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -7,7 +8,11 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
 from stores.db import transaction
-from .grab_round_facts import GrabRoundReviewRequired, current_round, latest_round_state, latest_status_for_pool, pool_exists
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from .grab_round_facts import (GrabRoundReviewRequired, current_round, latest_round_state, latest_status_for_pool,
+                               paid_pending_grab_order, pool_exists)
+from .grab_review_refund import (GrabReviewReceiptReview, current_review_staff, recover_original,
+                                 record_verified_refund, supports_receipt, verify_original)
 from .models import (Order, OrderGrabPoolOpeningIntent, OrderGrabReceiptProbe,
                      OrderGrabReviewCancellation, OrderGrabRound, OrderGrabRoundOpeningEvidence)
 
@@ -164,13 +169,31 @@ class GrabReviewActionView(APIView):
             return Response({'code': 400, 'msg': '请填写处理方式、原因和请求编号'}, status=400)
         if data['action'] == 'CANCEL' and not _allowed(request.account, 'order:refund'):
             return Response({'code': 403, 'msg': '无权执行订单退款'}, status=403)
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED and data['action'] == 'CANCEL'
+        if not book_enabled:
+            return self._apply(request, order_id, data, book_enabled=False)
+        original = recover_original(request, order_id)
+        if original is not None:
+            return original
+        try:
+            return self._apply(request, order_id, data, book_enabled=True)
+        except WalletBookWritePaused:
+            original = recover_original(request, order_id)
+            if original is not None:
+                return original
+            raise
+
+    def _apply(self, request, order_id, data, *, book_enabled):
         from console.models import AdminAuditLog
         from .financial_lock import lock_order_money
         from .grab_receipt_probe import _effective_state
         from .points_service_payment import needs_integrated_processing
         with transaction.atomic(), ExitStack() as stack:
+            actor = request.account
+            if book_enabled:
+                admit_wallet_write()
+                actor = current_review_staff(actor)
             if data['action'] == 'CANCEL':
-                from django.conf import settings
                 if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                     from console.payroll_event_barrier import lock_payment_refund_events
                     lock_payment_refund_events()
@@ -183,6 +206,11 @@ class GrabReviewActionView(APIView):
                 if isinstance(body, dict) and body.get('client_request_id') == data['client_request_id']:
                     if audit.operator_account_id != request.account.pk or body != dict(data):
                         return Response({'code': 409, 'msg': '请求编号已用于其他处理'}, status=409)
+                    if data['action'] == 'CANCEL':
+                        if verify_original(order, audit, request, actor) is not None:
+                            current_review_staff(actor)
+                            request._request._business_audit_recorded = True
+                            return Response({'code': 0, 'data': {'order_id': order.pk, 'action': data['action']}})
                     if data['action'] == 'CANCEL' and needs_integrated_processing(order):
                         from django.core.exceptions import ValidationError as DjangoValidationError
                         from rest_framework.exceptions import ValidationError
@@ -215,13 +243,13 @@ class GrabReviewActionView(APIView):
                 return Response({'code': 409, 'msg': '订单状态已变化，请刷新核对'}, status=409)
             lock_order_money()
             rows = list(OrderGrabReceiptProbe.objects.select_for_update().filter(round=state.round).order_by('pk')) if state else []
+            application = None
             if data['action'] == 'RESUME':
                 if OrderGrabReviewCancellation.objects.filter(order=order, status='PENDING').exists():
                     return Response({'code': 409, 'msg': '老板已申请取消，请先处理退款'}, status=409)
                 if not state:
                     if opening.state == 'REVIEW':
                         return Response({'code': 409, 'msg': '开池时间或数据库身份待核对，不能直接恢复'}, status=409)
-                    from django.conf import settings
                     if not getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False):
                         return Response({'code': 409, 'msg': '付款后开池尚未开放，暂不能恢复'}, status=409)
                     from .tasks import open_committed_grab_order
@@ -271,24 +299,32 @@ class GrabReviewActionView(APIView):
                 from .settlement import SettlementError
                 from rest_framework.exceptions import ValidationError
                 refund_result = None
+                if book_enabled:
+                    actor = current_review_staff(actor)
+                    original = OrderGrabReviewCancellation.objects.select_for_update().filter(order=order, status='PENDING').first()
+                    if supports_receipt(order, state, original):
+                        if not paid_pending_grab_order(order):
+                            raise GrabReviewReceiptReview()
+                        application = original
 
                 def refund(locked):
                     nonlocal refund_result
                     if needs_integrated_processing(locked):
                         from .points_service_timeout import refund_staff_review_locked
                         refund_result = refund_staff_review_locked(
-                            locked, operator=request.legacy_user, operator_account=request.account,
+                            locked, operator=request.legacy_user, operator_account=actor,
                             reason=data['reason'], grab_single_state=state if order.required_provider_count == 1 else None,
                             grab_team_state=state if order.required_provider_count == 2 else None,
                             opening_intent=opening if not state else None)
                     else:
                         refund_result = refund_to_customer(locked, reason=data['reason'],
-                            operator=request.legacy_user, operator_account=request.account)
+                            operator=request.legacy_user, operator_account=actor,
+                            before_post=(lambda: current_review_staff(actor)) if book_enabled else None)
                     locked.cancel_reason = data['reason']
                 try:
                     with transaction.atomic():
                         order = transition(order.pk, Order.Status.CANCELLED, operator=request.legacy_user,
-                            operator_account=request.account, action=OrderStatusLog.Action.CANCEL,
+                            operator_account=actor, action=OrderStatusLog.Action.CANCEL,
                             reason=data['reason'], side_effect=refund,
                             update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
                 except (SettlementError, ValidationError):
@@ -301,10 +337,13 @@ class GrabReviewActionView(APIView):
                     order=order, status='PENDING').update(status='CANCELLED', completed_at=timezone.now())
                 from .notifier import notify_order_update
                 transaction.on_commit(lambda: notify_order_update(order), robust=True)
-            audit = AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
-                operator_name=(request.account.nickname or request.account.username)[:150], method='POST',
+            audit = AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=actor,
+                operator_name=(actor.nickname or actor.username)[:150], method='POST',
                 path=request.path[:255], resource='grab-review', object_id=str(order.pk),
                 request_body=dict(data), status_code=200)
+            if application is not None:
+                application.refresh_from_db()
+                record_verified_refund(order, refund_result, state, application, audit, actor)
             if data['action'] == 'CANCEL' and completed_application:
                 from site_messages.order_customer_cancel_notice import prepare
                 prepare(order, refund=refund_result, review_audit=audit)
