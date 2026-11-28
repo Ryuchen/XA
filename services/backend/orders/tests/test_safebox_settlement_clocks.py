@@ -476,17 +476,12 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
         roi = self.ok(operator.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))
         self.assertEqual(roi['operating']['subsidy_cost_fen'], 139)
 
-    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
-                       VIP_SAFE_BOX_SEGMENT_CAPTURE_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
-                       BOSS_FUNDING_SELECTION_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
-                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
-    def test_legacy_zero_payment_subsidy_uses_precise_available_pool_and_preserves_deposits(self):
+    def _prepare_legacy_safebox_order(self):
         from coupons.benefits import grant_periodic
         from coupons.models import UserCoupon
         from engagement.models import VipTier
-        from engagement.tasks import retry_completion_subsidies
         from orders.tests.factories import make_boss_type
-        from wallet.models import SystemConfig, Wallet
+        from wallet.models import SystemConfig
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
@@ -522,6 +517,28 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
         payment = order.transactions.get(tx_type='PAY')
         self.assertEqual((order.amount, payment.amount, payment.coin_units_per_coin), (0, 0, 10))
         self.assertEqual(order.platform_subsidy.shares.get().amount, 8000)
+        return order, operator, provider, player, account
+
+    def _approve_safebox_report(self, order, operator, provider, player):
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            self.ok(provider.post(f'/api/orders/orders/{order.pk}/{action}/', {field: screenshot()}, format='multipart'))
+        report = ProviderReport.objects.get(order=order, provider=player)
+        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/images/',
+                              {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        self.ok(operator.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        return report
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       VIP_SAFE_BOX_SEGMENT_CAPTURE_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_legacy_zero_payment_subsidy_uses_precise_available_pool_and_preserves_deposits(self):
+        from engagement.tasks import retry_completion_subsidies
+        from wallet.models import Wallet
+
+        order, operator, provider, player, account = self._prepare_legacy_safebox_order()
+        payment = order.transactions.get(tx_type='PAY')
         platform = get_platform_wallet()
         recipient = get_wallet(account=account, user=player)
         Transaction.objects.create(wallet=platform, amount=20, tx_type='DEPOSIT_INCOME', balance_before=0, balance_after=20)
@@ -533,13 +550,7 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
         topup = '/api/admin/wallets/platform-topup/'
         self.ok(operator.post(topup, {'reference': 'safebox-cash-initial', 'client_request_id': 'safebox-cash-initial',
                                     'amount': 79990, 'coin_units_per_coin': 100}, format='json'))
-        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
-            self.ok(provider.post(f'/api/orders/orders/{order.pk}/{action}/', {field: screenshot()}, format='multipart'))
-        report = ProviderReport.objects.get(order=order, provider=player)
-        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/images/',
-                              {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
-        self.ok(provider.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
-        self.ok(operator.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        report = self._approve_safebox_report(order, operator, provider, player)
         self.assertEqual(retry_completion_subsidies.run(), 0)
         self.assertFalse(order.transactions.filter(tx_type='SUBSIDY_EXPENSE').exists())
         def provider_report():

@@ -3,7 +3,7 @@ from celery import shared_task
 from stores.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from .models import MemberProfile
 from .services import broadcast
 
@@ -101,8 +101,14 @@ def grant_member_coupons():
     import logging
     for account in accounts.iterator():
         try:
-            grant_periodic(account)
+            with transaction.atomic():
+                admit_wallet_write()
+                grant_periodic(account)
             count += 1
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
         except Exception:
             logging.getLogger(__name__).exception('Membership coupon grant failed for account %s; next scan retries', account.pk)
     return count
@@ -289,6 +295,7 @@ def retry_completion_subsidies():
                 from .settlement_lifecycle import capture
                 lifecycle = capture(order_id)
             with transaction.atomic():
+                admit_wallet_write()
                 if lifecycle is not None:
                     from .settlement_lifecycle import lock, verify
                     lock(lifecycle)
@@ -307,6 +314,10 @@ def retry_completion_subsidies():
                     count += 1
                 if paid or order.settled_at:
                     transaction.on_commit(lambda order=order: notify_order_update(order))
+        except WalletBookWritePaused:
+            return count
+        except WalletBookGateUnavailable:
+            raise
         except Exception:
             logging.getLogger(__name__).exception('Platform subsidy settlement retry failed for order %s', order_id)
     terminated = Order.objects.filter(status='CANCELLED', payment_status='REFUNDED', settled_at__isnull=True,
@@ -314,10 +325,16 @@ def retry_completion_subsidies():
     for order_id in terminated.iterator(chunk_size=200):
         try:
             from orders.subsidies import settle_terminated_subsidy
-            if settle_terminated_subsidy(order_id):
-                count += 1
-                order = Order.objects.get(pk=order_id)
-                transaction.on_commit(lambda order=order: notify_order_update(order))
+            with transaction.atomic():
+                admit_wallet_write()
+                if settle_terminated_subsidy(order_id):
+                    count += 1
+                    order = Order.objects.get(pk=order_id)
+                    transaction.on_commit(lambda order=order: notify_order_update(order))
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
         except Exception:
             logging.getLogger(__name__).exception('Terminated subsidy settlement retry failed for order %s', order_id)
     return count

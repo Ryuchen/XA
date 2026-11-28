@@ -2136,6 +2136,92 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((read['reward_state'], read['rewards'][0]['amount'],
                     read['rewards'][0].get('coin_units_per_coin', 10)), ('PAID', 500 * factor, units))
 
+    def test_subsidy_settlement_retry_waits_for_wallet_and_pays_the_original_share(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+
+        from engagement.tasks import retry_completion_subsidies
+        from orders.models import Order
+        from orders.tests.test_safebox_settlement_clocks import SafeBoxSettlementApiTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.settlement_clocks import receipt as clock_receipt
+        from wallet.services import get_wallet
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            VIP_SAFE_BOX_SUBSIDY_ENABLED=True, VIP_SAFE_BOX_SEGMENT_CAPTURE_ENABLED=True, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+            GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True,
+            PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        orders = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = SafeBoxSettlementApiTest(
+                methodName='test_legacy_zero_payment_subsidy_uses_precise_available_pool_and_preserves_deposits')
+            self.addCleanup(fixture.doCleanups)
+
+            def client_for(account, bound_host=host):
+                client = SafeBoxSettlementApiTest.client_for(account)
+                client.defaults['HTTP_HOST'] = bound_host
+                return client
+
+            fixture.client_for = client_for
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                order, operator, provider, player, account = fixture._prepare_legacy_safebox_order()
+                get_wallet(user=player, account=account)
+                fixture._approve_safebox_report(order, operator, provider, player)
+                self.assertIsNone(Order.objects.get(pk=order.pk).settled_at)
+                self.assertEqual(retry_completion_subsidies.run(), 0)
+                self.assertTrue(pause_wallet_writes('subsidy-wallet-conversion'))
+                self.assertTrue(convert_live_wallets(pause_request_id='subsidy-wallet-conversion')['changed'])
+                self.assertTrue(resume_wallet_writes('subsidy-wallet-conversion', expected_coin_units=100))
+                fixture.ok(operator.post('/api/admin/wallets/platform-topup/', {
+                    'reference': 'isolated-subsidy-bank-receipt', 'client_request_id': 'subsidy-fund-original',
+                    'amount': 80010, 'coin_units_per_coin': 100,
+                }, format='json'))
+                orders[store.slug] = (order.pk, account.pk)
+
+        order_id, _ = orders[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('subsidy-payment-stop'))
+            self.assertEqual(retry_completion_subsidies.run(), 0)
+            order = Order.objects.get(pk=order_id)
+            self.assertIsNone(order.settled_at)
+            self.assertIsNone(order.platform_subsidy.shares.get().paid_at)
+            self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+            self.assertEqual(get_platform_wallet().balance, 80010)
+        with store_context(right):
+            self.assertEqual(retry_completion_subsidies.run(), 1)
+            self.assertEqual(retry_completion_subsidies.run(), 0)
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('subsidy-payment-stop', expected_coin_units=100))
+            self.assertEqual(retry_completion_subsidies.run(), 1)
+            self.assertEqual(retry_completion_subsidies.run(), 0)
+        from orders.subsidies import _direct_subject_id
+        for store in (left, right):
+            order_id, provider_id = orders[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                subsidy = order.platform_subsidy
+                share = subsidy.shares.get()
+                self.assertEqual((Wallet.objects.get(account_id=provider_id).balance, get_platform_wallet().balance),
+                                 (80000, 10))
+                self.assertEqual(share.amount, 8000)
+                self.assertIsNotNone(share.paid_at)
+                self.assertIsNotNone(clock_receipt(order, 'MANIFEST', _direct_subject_id(subsidy.pk), 'PLAN'))
+                self.assertIsNotNone(clock_receipt(order, 'MANIFEST', _direct_subject_id(subsidy.pk), 'FINALIZE'))
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                                 [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

@@ -287,12 +287,18 @@ def schedule_safety_box_replenishment(order):
         return
     def replenish():
         import logging
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         try:
             from club_accounts.models import ClubAccount
             from coupons.benefits import grant_periodic
-            account = ClubAccount.objects.filter(pk=account_id).first()
-            if account:
-                grant_periodic(account)
+            with transaction.atomic():
+                admit_wallet_write()
+                account = ClubAccount.objects.filter(pk=account_id).first()
+                if account:
+                    grant_periodic(account)
+        except WalletBookWritePaused:
+            # The periodic member-coupon scan will recheck this account.
+            return
         except Exception:
             logging.getLogger(__name__).exception('Safety-box voucher replenishment failed for order %s', order.pk)
     transaction.on_commit(replenish)
