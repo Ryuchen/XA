@@ -1526,14 +1526,32 @@ def scoped_addon_refund_action(fn):
     from functools import wraps
     @wraps(fn)
     def wrapped(self, request, order_id, payment_id, *args, **kwargs):
+        from rest_framework.exceptions import NotFound, PermissionDenied
         from .models import Order
+        from .points_native_addon import requires_refund_history_scope, visible_refund_payments
         from .points_service_payment import needs_integrated_processing
         with transaction.atomic():
             candidate = Order.objects.filter(pk=order_id).first()
-            if (configured() and candidate and needs_integrated_processing(candidate)):
-                if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
-                    from console.payroll_event_barrier import lock_payment_refund_events
-                    lock_payment_refund_events()
+            formal = candidate and configured() and needs_integrated_processing(candidate)
+            if formal and getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
+                from console.payroll_event_barrier import lock_payment_refund_events
+                lock_payment_refund_events()
+            if candidate and request.method in ('GET', 'HEAD') and requires_refund_history_scope(candidate):
+                candidate = Order.objects.select_for_update().get(pk=candidate.pk)
+                if candidate.settled_at:
+                    from club_accounts.models import ClubAccount
+                    from console.permissions import get_account_permissions
+
+                    requester = request.account
+                    actor = ClubAccount.objects.filter(pk=requester.pk, account_type=requester.account_type,
+                        business_cycle=requester.business_cycle, is_active=True, can_login=True).first()
+                    if requester.account_type == 'STAFF':
+                        if {'order:view', 'order:refund'}.isdisjoint(get_account_permissions(actor)):
+                            raise PermissionDenied('无权查看售后方案')
+                    elif not actor or not visible_refund_payments(candidate, actor).filter(pk=payment_id).exists():
+                        raise NotFound('加购退款方案不存在')
+                    return fn(self, request, order_id, payment_id, *args, **kwargs)
+            if formal:
                 from .models import OrderOriginalShareTransfer
                 transferred = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=candidate).exists()
                 scope = (transferred_refunded_addon(order_id, payment_id) if transferred and candidate.refund_records.exists()

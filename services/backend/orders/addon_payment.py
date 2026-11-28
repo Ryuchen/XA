@@ -289,15 +289,29 @@ def verify_original_payment(payment):
     return rows
 
 
-def verify_receipt(payment):
+def verify_receipt(payment, *, through_refund=None):
     """Reconcile a posted debit and refund history from their original terms."""
     from .precise_addon import uses_raw_deductions
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
-    refunds = list(payment.refund_records.select_related(
-        'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id'))
-    if sum(row.refunded_amount for row in rows) != payment.funding_amount(sum(row.amount for row in refunds)):
+    refunds = payment.refund_records.select_related(
+        'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
+    later_refunds = False
+    if through_refund is not None:
+        from .points_service_payment import uses_native_payment
+
+        if (not uses_native_payment(intent.order) or units != COIN_HUNDREDTHS
+                or through_refund.payment_id != payment.pk or through_refund.order_id != intent.order_id):
+            raise ValidationError('积分加购原退款回执归属待核对')
+        later_refunds = refunds.filter(buyer_transaction_id__gt=through_refund.buyer_transaction_id).exists()
+        refunds = refunds.filter(buyer_transaction_id__lte=through_refund.buyer_transaction_id)
+    refunds = list(refunds)
+    if through_refund is not None and (not refunds or refunds[-1].pk != through_refund.pk):
+        raise ValidationError('加购缺少指定退款流水')
+    matched = payment.funding_amount(sum(row.amount for row in refunds))
+    recorded = sum(row.refunded_amount for row in rows)
+    if recorded < matched or (not later_refunds and recorded != matched):
         raise ValidationError('加购退款与原资金来源不一致')
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
@@ -330,7 +344,8 @@ def verify_receipt(payment):
             for entry in original:
                 refunded_actual[entry['allocation_id']] += entry['amount_raw']
             refunded_before += refund.amount
-        if any(row.refunded_amount != refunded_actual[row.pk] for row in rows):
+        if any(not refunded_actual[row.pk] <= row.refunded_amount <= row.amount
+               or (not later_refunds and row.refunded_amount != refunded_actual[row.pk]) for row in rows):
             raise ValidationError('百分位加购退款的原本金批次待核对')
         if main_usage:
             from .precise_settlement_models import OrderPreciseSettlementShare

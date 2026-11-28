@@ -251,18 +251,13 @@ def _participants(payment, case, amount, selected):
 
 
 def _execution_receipt(proposal, refund, *, verify_payment=True):
-    receipt = _wallet_execution_receipt(proposal, refund, verify_payment=verify_payment)
     from .points_service_payment import uses_native_payment
 
-    if receipt and uses_native_payment(refund.order):
-        from .points_native_addon_refund import credited_amount
+    if refund and uses_native_payment(refund.order):
+        from .points_native_addon_refund import original_receipt
 
-        try:
-            if credited_amount(refund.payment) != receipt['amount_raw']:
-                return None
-        except ValidationError:
-            return None
-    return receipt
+        return original_receipt(proposal, refund)
+    return _wallet_execution_receipt(proposal, refund, verify_payment=verify_payment)
 
 
 def _wallet_execution_receipt(proposal, refund, *, verify_payment=True):
@@ -693,9 +688,13 @@ class UserOrderAddonRefundProposalListView(APIView):
         if not 0 < order_id <= 9223372036854775807:
             return Response({'code': 0, 'data': []})
 
-        decisions = (
-            OrderAddonRefundDecision.objects
-            .filter(account=request.account, proposal__payment__intent__order_id=order_id)
+        from .points_native_addon import requires_refund_history_scope, visible_refund_payments
+
+        rows = OrderAddonRefundDecision.objects.filter(account=request.account, proposal__payment__intent__order_id=order_id)
+        order = Order.objects.filter(pk=order_id).first()
+        if order and requires_refund_history_scope(order):
+            rows = rows.filter(proposal__payment_id__in=visible_refund_payments(order, request.account))
+        decisions = (rows
             .order_by('-proposal_id')
             .values_list('proposal__payment_id', 'proposal_id', 'proposal__status', 'accepted')
         )
@@ -756,8 +755,10 @@ class UserAddonRefundProposalView(APIView):
             raise ValidationError('加购退款金额已变化，请联系客服')
         from .precise_addon import has_other_paid_addons, pending_refund_deductions, refundable, verify_pending_plan
         verify_pending_plan(proposal)
+        from .points_service_payment import uses_native_payment
         if payment.coin_units_per_coin == COIN_HUNDREDTHS and (
-                payment.intent.gift or payment.intent.compensation or has_other_paid_addons(payment)):
+                uses_native_payment(order) or payment.intent.gift or payment.intent.compensation
+                or has_other_paid_addons(payment)):
             if pending_refund_deductions(payment, proposal.amount) is None or not refundable(order, payment, case=case):
                 raise ValidationError('本次退款须由本人原加购待结收益覆盖')
         saved = list(proposal.participants.order_by('account_id').values('account_id', 'basis', 'burden', 'excess_burden', 'share_plan'))

@@ -279,7 +279,7 @@ def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator):
 @transaction.atomic
 def execute(order_id, payment_id, proposal_id, *, operator, legacy_operator):
     """Return the refund and any frozen income from an original transfer add-on refund."""
-    from .points_service_payment import needs_integrated_processing
+    from .points_service_payment import needs_integrated_processing, uses_native_payment
     order = Order.objects.filter(pk=order_id).first()
     if (order and getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
             and needs_integrated_processing(order)):
@@ -292,6 +292,11 @@ def execute(order_id, payment_id, proposal_id, *, operator, legacy_operator):
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if not order:
             raise ValidationError('订单不存在')
+        if uses_native_payment(order) and OrderAddonRefund.objects.filter(
+                order=order, payment_id=payment_id, proposal_id=proposal_id).exists():
+            # Replays remain valid after settlement without entering a new refund scope.
+            return _execute(order_id, payment_id, proposal_id, operator=operator,
+                            legacy_operator=legacy_operator, replay_only=True), None
         # A same-proposal request can commit while this request waits for the order.
         if _has_transfer_addon_refund_receipt(order, payment_id, proposal_id):
             return _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator)
@@ -334,6 +339,8 @@ def verify_precise_execution(refund):
 
 
 def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, replay_only=False):
+    from .points_service_payment import uses_native_payment
+
     if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
         from console.payroll_event_barrier import lock_payment_refund_events
         lock_payment_refund_events()
@@ -342,6 +349,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if not order:
         raise ValidationError('订单不存在')
     lock_order_money()
+    native_points = uses_native_payment(order)
     receipts = OrderAddonRefund.objects.filter(order=order, payment_id=payment_id, proposal_id=proposal_id)
     precise_receipt = receipts.exclude(buyer_coin_units_per_coin=LEGACY_COIN_UNITS,
                                      buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
@@ -486,7 +494,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .points_business_access import permits
     if production_addon and OrderAddonRefund.objects.filter(payment_id=payment_id).exists():
         repeat_ordinary = not needs_integrated_processing(order) and order.refund_records.count() in (0, 1)
-        if not repeat_ordinary:
+        if not repeat_ordinary and not native_points:
             raise ValidationError('追加加购退款尚未开放')
     case_id = OrderAddonRefundProposal.objects.filter(pk=proposal_id, payment_id=payment_id).values_list('case_id', flat=True).first()
     order, case, payment = _locked(order_id, payment_id, case_id=case_id)
@@ -913,8 +921,6 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                 or main_pending != expected_main):
             raise ValidationError('百分位加购的原履约待结承担待核对')
     from .models import OrderPointsFundingAllocation
-    from .points_service_payment import uses_native_payment
-    native_points = uses_native_payment(order)
     if (source_units > buyer_units or (buyer_units != LEGACY_COIN_UNITS and (
             not production_addon or transferred_addon or (needs_integrated_processing(order) and not native_points)
             or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()

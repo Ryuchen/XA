@@ -77,23 +77,51 @@ def has_additional_funding(order):
     return OrderPointsFundingAllocation.objects.filter(Q(redemption__order=order) | Q(service_order=order)).exists()
 
 
+def requires_refund_history_scope(order):
+    from .models import OrderAddonPayment, OrderPointsRedemption
+    from .precise_addon import PRECISE_PRINCIPAL_SPLIT
+
+    if uses_native_payment(order):
+        return True
+    return (OrderPointsRedemption.objects.filter(order=order, payment__coin_units_per_coin=COIN_HUNDREDTHS).exists()
+            or OrderAddonPayment.objects.filter(intent__order=order, **{
+                f'benefit_terms__{PRECISE_PRINCIPAL_SPLIT}__has_key': 'main_payment_id',
+            }).exists())
+
+
+def visible_refund_payments(order, actor):
+    from .models import OrderAddonPayment
+
+    payments = OrderAddonPayment.objects.filter(intent__order=order)
+    if actor._state.db != order._state.db or not actor.is_active or not actor.can_login:
+        return payments.none()
+    if (actor.account_type == 'BOSS' and actor.pk == order.customer_account_id
+            and actor.business_cycle == order.business_cycle):
+        return payments.filter(intent__buyer_id=actor.pk)
+    if actor.account_type == 'PROVIDER':
+        return payments.filter(intent__provider_id=actor.pk, intent__segment__provider_account_id=actor.pk,
+                               intent__segment__provider_business_cycle=actor.business_cycle)
+    return payments.none()
+
+
 def refundable(order, payment, *, case=None):
     if (payment.intent.order_id != order.pk or payment.handovers.exists()
-            or order.addon_refunds.exists() or payment.settlements.exists()
+            or payment.settlements.exists()
             or order.providers.filter(settled_at__isnull=False).exists()
             or has_additional_funding(order)
             or (case and (case.affected_provider_account_ids != [payment.intent.provider_id]
                           or case.affected_segment_ids != [payment.intent.segment_id]))):
         return False
     try:
-        from .addon_payment import verify_original_payment
-        from .precise_addon import verify_multi_refund_links
+        from .points_native_addon_refund import credited_amount
+        from .precise_addon import original_principal_split
 
-        verify_original_payment(payment)
-        verify_multi_refund_links(order)
+        split = original_principal_split(payment)
+        returned = credited_amount(payment)
+        return bool(split and returned + COIN_HUNDREDTHS <= split['provider_income']
+                    and returned + COIN_HUNDREDTHS < split['amount'])
     except ValidationError:
         return False
-    return True
 
 
 def verified_purchases(order):

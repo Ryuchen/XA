@@ -305,8 +305,8 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
     from .points_service_payment import uses_native_payment
     if uses_native_payment(payment.intent.order):
         split = original_principal_split(payment)
-        if (not split or refunded_before or _hundredths(amount) > split['provider_income']
-                or amount == payment.intent.amount):
+        total = refunded_before + amount
+        if not split or refunded_before < 0 or _hundredths(total) > split['provider_income'] or total >= payment.intent.amount:
             return None
         return amount, 0
     if has_other_paid_addons(payment):
@@ -336,6 +336,7 @@ def verify_precise_refund_decisions(proposal, decisions, *, before):
 
 def verify_refund_episode(payment, refund, *, next_opened_at=None):
     from .addon_refund import case_opening_records
+    from .points_service_payment import uses_native_payment
 
     proposal = refund.proposal
     case, opened = proposal.case, proposal.case_opened_at
@@ -381,7 +382,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
         raise ValidationError('百分位加购退款的原付款售后待核对')
     opening_index = case.history.index(entries[0])
-    if multiple:
+    if multiple or uses_native_payment(payment.intent.order):
         following = next((entry for entry in case.history[opening_index + 1:] if entry.get('status') == 'OPEN'), None)
         if following:
             stamp = following.get('created_at')
@@ -391,6 +392,8 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                 next_opened_at = None
             if not next_opened_at or timezone.is_naive(next_opened_at) or next_opened_at <= opened:
                 raise ValidationError('各笔加购的原售后轮次顺序待核对')
+            if next_opened_at <= refund.created_at:
+                raise ValidationError('加购返款晚于下轮开案')
     if next_opened_at is None and case.created_at != opened:
         next_opened_at = case.created_at
     if next_opened_at is None and case.status == 'OPEN':

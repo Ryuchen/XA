@@ -395,7 +395,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
 
         from common.mysql_test_support import require_disposable_mysql
         from stores.models import StoreDomain
-        from wallet.models import WalletBookWriteGate
+        from wallet.models import WalletBookWriteGate, get_platform_wallet
         from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
 
         for alias in self.databases:
@@ -405,6 +405,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         StoreDomain.objects.update_or_create(hostname=self.admin_host, defaults={'store': self.second, 'active': True})
         with store_context(self.second):
             WalletBookWriteGate.objects.get_or_create(pk=1)
+            get_platform_wallet()
 
     def configure_delta_grab(self):
         from console.grab_config import save_grab_window
@@ -565,10 +566,11 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             'coin_units_per_coin': 100, 'gift_balance_amount': 0, 'compensation_balance_amount': 0}
         result = self.client.post(intents, terms, format='json')
         self.assertEqual(result.status_code, 200, result.data)
-        self.assertTrue(result.data['data']['payment_available'], result.data)
+        intent = result.data['data']
         path = intents + str(result.data['data']['id']) + '/pay/'
         result = self.client.post(path, {}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(intent['payment_available'], intent)
         return player, order.addon_intents.get().payment, path, terms
 
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
@@ -687,6 +689,14 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_native_points_addon_refund_preserves_the_main_payment_and_original_shop_share(self):
+        self.exercise_native_points_addon_refunds()
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_native_points_addon_reconciles_each_refund_round_from_its_original_balance(self):
+        self.exercise_native_points_addon_refunds(followup=600)
+
+    def exercise_native_points_addon_refunds(self, *, followup=0):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
 
@@ -695,7 +705,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         from common.mysql_test_support import mysql_settlement_time
         from console.roi_period import period_revenue, service_payment_cost
         from engagement.confirmation import process_order
-        from orders.models import OrderAddonFundingReleaseRun
+        from orders.models import AfterSale, OrderAddonFundingReleaseRun
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
         from orders.tests.test_release_flow import screenshot
         from stores.db import transaction
@@ -755,6 +765,58 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertEqual(order.points_redemption.payment.amount, -1400)
             resolved = admin.post(f'/api/admin/aftersales/{case_id}/resolve/', {'resolution': '加购已返款'}, format='json')
             self.assertEqual(resolved.data['code'], 0, resolved.data)
+            if followup:
+                next_request = 'native-points-addon-refund-followup'
+                opening = {'order_id': order.pk, 'addon_payment_id': payment.pk,
+                    'affected_provider_account_ids': [payment.intent.provider_id],
+                    'affected_segment_ids': [payment.intent.segment_id],
+                    'reason': '再次发现未履约的加购', 'client_request_id': next_request}
+                with transaction.atomic():
+                    case = AfterSale.objects.get(pk=case_id)
+                    AfterSale.objects.filter(pk=case_id).update(history=case.history[:-1])
+                    refused = admin.post('/api/admin/aftersales/open-negotiation/', opening, format='json')
+                    self.assertNotEqual(refused.data['code'], 0, refused.data)
+                    transaction.set_rollback(True)
+                reopened = admin.post('/api/admin/aftersales/open-negotiation/', opening, format='json')
+                self.assertEqual(reopened.data['code'], 0, reopened.data)
+                self.assertEqual(reopened.data['data']['id'], case_id)
+                next_terms = {**payload, 'request_id': 'native-points-addon-refund-second-terms',
+                              'case_request_id': next_request, 'amount_raw': followup}
+                refused = admin.post(proposals, {**next_terms, 'amount_raw': 1100}, format='json')
+                self.assertEqual(refused.status_code, 400, refused.data)
+                result = admin.post(proposals, next_terms, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+                next_id = result.data['data']['id']
+                for actor in (self.client, player):
+                    result = actor.post(f'/api/orders/{stem}{next_id}/', {'accepted': True}, format='json')
+                    self.assertEqual(result.data['code'], 0, result.data)
+                next_execution = f'{proposals}{next_id}/execute/'
+                result = admin.post(next_execution, {}, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+                next_receipt = result.data['data']['execution_receipt']
+                self.assertEqual((next_receipt['amount_raw'], result.data['data']['provider_income_retained_raw']),
+                                 (followup, 1081 - followup))
+                second = payment.refund_records.exclude(pk=refund.pk).get()
+                self.assertEqual((second.proposal.precise_pending_plan['refunded_before'],
+                                  second.proposal.precise_pending_plan['provider_income_before']), (500, 1081))
+                later_run = OrderAddonFundingReleaseRun.objects.get(refund=second)
+                self.assertEqual((later_run.points_addon_snapshot['kind'], later_run.points_addon_snapshot['previous_refund_id'],
+                                  later_run.points_addon_snapshot['refunded_before']), ('NATIVE_PRINCIPAL_V2', refund.pk, 500))
+                self.assertEqual(OrderAddonFundingReleaseRun.objects.get(pk=run.pk).points_addon_snapshot,
+                                 run.points_addon_snapshot)
+                self.assertEqual(payment.allocations.get().refunded_amount, 500 + followup)
+                self.wallet.refresh_from_db()
+                self.assertEqual(self.wallet.balance, 77400 + followup)
+                result = admin.post(f'/api/admin/aftersales/{case_id}/resolve/', {'resolution': '复查后结案'}, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+                replay = admin.post(execution, {}, format='json')
+                self.assertEqual((replay.data['data']['execution_receipt'], replay.data['data']['provider_income_retained_raw']),
+                                 (receipt, 1081))
+                with transaction.atomic():
+                    OrderAddonFundingReleaseRun.objects.filter(refund=second).update(points_addon_hash='b' * 64)
+                    self.assertEqual(admin.get(receipt_url).data['data']['execution_receipt'], receipt)
+                    self.assertIsNone(admin.get(f'{proposals}{next_id}/execution-receipt/').data['data']['execution_receipt'])
+                    transaction.set_rollback(True)
 
             result = player.post(f'/api/orders/orders/{order.pk}/complete/',
                 {'completion_image': screenshot()}, format='multipart')
@@ -777,7 +839,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 process_order(order.pk)
                 detail = admin.get(fee_url).data['data']
                 period = admin.get(period_url, month).data['data']
-                self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', 27))
+                self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', 27 - followup // 100))
                 with transaction.atomic():
                     OrderAddonFundingReleaseRun.objects.filter(pk=run.pk).update(points_addon_hash='0' * 64)
                     self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
@@ -790,15 +852,49 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     transaction.set_rollback(True)
             replay = admin.post(execution, {}, format='json')
             self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
+            self.assertEqual(admin.get(proposals).data['code'], 0)
+            for actor in (self.client, player):
+                result = actor.get(f'/api/orders/{stem}{proposal_id}/')
+                self.assertEqual((result.data['code'], result.data['data']['provider_income_retained_raw']), (0, 1081))
+                result = actor.get(f'/api/orders/{stem}')
+                self.assertEqual(result.data['code'], 0, result.data)
+                self.assertEqual([row['id'] for row in result.data['data']], [next_id, proposal_id] if followup else [proposal_id])
+            if followup:
+                with transaction.atomic():
+                    provider_account = payment.intent.provider
+                    prior_cycle = provider_account.business_cycle
+                    type(provider_account).objects.filter(pk=provider_account.pk).update(business_cycle=prior_cycle + 1)
+                    provider_account.refresh_from_db()
+                    next_cycle = APIClient(HTTP_HOST=self.admin_host,
+                        HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(provider_account)[0])
+                    self.assertEqual(next_cycle.get(f'/api/orders/{stem}{proposal_id}/').status_code, 404)
+                    summary_url = f'/api/orders/orders/{order.pk}/addons/refund-proposals/'
+                    self.assertEqual(next_cycle.get(summary_url).data['data'], [])
+                    from orders.points_service_payment import NATIVE_WALLET_MARKER
+                    order.refresh_from_db()
+                    damaged = {key: value for key, value in order.funding_terms.items() if key != NATIVE_WALLET_MARKER}
+                    Order.objects.filter(pk=order.pk).update(funding_terms=damaged)
+                    self.assertEqual(next_cycle.get(summary_url).data['data'], [])
+                    transaction.set_rollback(True)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False):
+                replay = admin.post(execution, {}, format='json')
+                self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
             self.assertTrue(pause_wallet_writes('native-points-addon-refund-replay'))
             replay = admin.post(execution, {}, format='json')
             self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
+            if followup:
+                replay = admin.post(next_execution, {}, format='json')
+                self.assertEqual((replay.data['data']['execution_receipt'], replay.data['data']['provider_income_retained_raw']),
+                                 (next_receipt, 1081 - followup))
             self.assertTrue(resume_wallet_writes('native-points-addon-refund-replay', expected_coin_units=100))
-            self.assertEqual(payment.refund_records.count(), 1)
+            self.assertEqual(payment.refund_records.count(), 2 if followup else 1)
             paid_at, refunded_at = payment.buyer_transaction.created_at, refund.buyer_transaction.created_at
             self.assertEqual(service_payment_cost(order, paid_at, refunded_at)['provider'], 1581)
-            self.assertEqual(service_payment_cost(order, refunded_at, refunded_at + timedelta(seconds=1))['provider'], -500)
-            self.assertEqual(period_revenue(refunded_at, refunded_at + timedelta(seconds=1))['refunded_units'], 50)
+            first_end = second.buyer_transaction.created_at if followup else refunded_at + timedelta(seconds=1)
+            self.assertEqual(service_payment_cost(order, refunded_at, first_end)['provider'], -500)
+            self.assertEqual(period_revenue(refunded_at, first_end)['refunded_units'], 50)
+            if followup:
+                self.assertEqual(service_payment_cost(order, first_end, first_end + timedelta(seconds=1))['provider'], -followup)
             with transaction.atomic():
                 orphaned_at = refunded_at + timedelta(days=31)
                 with patch('django.utils.timezone.now', return_value=orphaned_at):
@@ -811,11 +907,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             ledger = list(order.transactions.filter(tx_type__in=['PAY', 'INCOME', 'SHOP_INCOME'])
                 .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin'))
             self.assertEqual(ledger, [('PAY', -1400, 100), ('INCOME', 1395, 100),
-                                     ('INCOME', 1081, 100), ('SHOP_INCOME', 124, 100)])
+                                     ('INCOME', 1081 - followup, 100), ('SHOP_INCOME', 124, 100)])
             self.assertEqual(list(order.platform_service_fees.order_by('pk').values_list(
                 'payment_id', 'net_original_coin_hundredths', 'fee_coin_hundredths')),
-                [(order.points_redemption.payment_id, 1500, 15), (payment.buyer_transaction_id, 1200, 12)])
-            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', 27))
+                [(order.points_redemption.payment_id, 1500, 15),
+                 (payment.buyer_transaction_id, 1200 - followup, 12 - followup // 100)])
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', 27 - followup // 100))
 
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
                        NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
