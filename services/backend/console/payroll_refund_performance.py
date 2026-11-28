@@ -84,6 +84,14 @@ def verify_refund_wallet_event(refund):
             raise ValidationError('主单退款原混合资金或入账流水待核对，不能核算工资') from exc
 
     points = OrderPointsRefund.objects.filter(refund_id=refund.pk).select_related('coin_transaction__wallet').first()
+    if points:
+        from orders.points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
+        if refund.pk in points_cutover_refund_ids([refund]):
+            with transaction.atomic():
+                verified = verify_refund_history_locked(refund.pk)
+                if not verified.coin_transaction_id:
+                    raise ValidationError('积分退款缺少实际返款流水，不能核算工资')
+                return verified.coin_transaction
     negotiation = NegotiationExecution.objects.filter(refund_id=refund.pk).select_related('customer_transaction__wallet').first()
     linked = [row for row in (refund.customer_transaction,
                               points.coin_transaction if points else None,

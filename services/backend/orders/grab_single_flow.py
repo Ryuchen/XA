@@ -165,6 +165,16 @@ def _cancel_order(order, state, *, receipt=None):
         reason=reason, side_effect=refund, update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
     state.status = 'CANCELLED'
     state.save(update_fields=['status', 'updated_at'])
+    posted = refund_fact.get('refund')
+    if posted and not receipt:
+        from rest_framework.exceptions import ValidationError
+        from .points_service_refund import SINGLE_GRAB_TIMEOUT_KEY, verify_refund_history_locked
+        from .settlement import SettlementError
+        if SINGLE_GRAB_TIMEOUT_KEY in posted.benefit_effects:
+            try:
+                verify_refund_history_locked(posted.pk)
+            except ValidationError as exc:
+                raise SettlementError('积分超时退款的完整凭据待核对') from exc
     from .grab_customer_wallet_refund import record_wallet_refund
     record_wallet_refund(cancelled, state, receipt, refund_fact.get('refund'))
     if not receipt:

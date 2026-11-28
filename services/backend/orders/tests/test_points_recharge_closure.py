@@ -483,6 +483,92 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, ORDER_TIMEOUT_NOTICE_RECOVERY_ENABLED=True)
+    def test_legacy_points_single_grab_timeout_returns_original_principal_after_conversion(self):
+        from datetime import timedelta
+
+        from common.mysql_test_support import mysql_settlement_time
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from orders.models import OrderGrabSingleRoundState
+        from orders.points_service_refund import SINGLE_GRAB_TIMEOUT_KEY, verify_refund_history_locked
+        from orders.settlement import SettlementError
+        from orders.tasks import finalize_single_grab, open_committed_grab_order
+        from site_messages.models import OrderTimeoutNotice
+        from stores.db import transaction
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        with patch.object(open_committed_grab_order, 'delay') as enqueue:
+            self.create_paid_order(auto_grab=True)
+        enqueue.assert_called_once_with(self.order.pk)
+        with store_context(self.second):
+            self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
+            state = OrderGrabSingleRoundState.objects.get(round__pool__order=self.order)
+            payment = self.order.transactions.get(tx_type='PAY')
+            self.assertEqual((payment.amount, payment.coin_units_per_coin), (-4000, 10))
+            self.assertTrue(pause_wallet_writes('single-grab-timeout-points-conversion'))
+            due = state.round.total_deadline + timedelta(seconds=1)
+            with mysql_settlement_time(due):
+                self.assertEqual(finalize_single_grab.run(self.order.pk, state.round_id), 'WALLET_BOOK_WRITE_PAUSED')
+            self.assertFalse(self.order.refund_records.exists())
+            self.assertFalse(OrderTimeoutNotice.objects.filter(order=self.order).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='single-grab-timeout-points-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('single-grab-timeout-points-conversion', expected_coin_units=100))
+            with mysql_settlement_time(due), patch('django.utils.timezone.now', return_value=due - timedelta(seconds=1)):
+                with self.assertRaisesRegex(SettlementError, '数据库与应用时钟'):
+                    finalize_single_grab.run(self.order.pk, state.round_id)
+            self.assertFalse(self.order.refund_records.exists())
+            with mysql_settlement_time(due):
+                self.assertEqual(finalize_single_grab.run(self.order.pk, state.round_id), 'CANCELLED')
+                self.assertEqual(finalize_single_grab.run(self.order.pk, state.round_id), 'CANCELLED')
+            self.order.refresh_from_db()
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.assertEqual((self.order.status, self.order.payment_status, self.wallet.balance, self.profile.points_balance),
+                             ('CANCELLED', 'REFUNDED', 80000, 15000))
+            returned = OrderPointsRefund.objects.get(refund__order=self.order)
+            credit = returned.coin_transaction
+            self.assertEqual((returned.coin_units, credit.amount, credit.coin_units_per_coin, returned.points_hundredths),
+                             (4000, 40000, 100, 10000))
+            notice = OrderTimeoutNotice.objects.get(order=self.order)
+            self.assertEqual((notice.refund_id, notice.refunded_to_wallet, notice.refunded_points),
+                             (returned.refund_id, True, True))
+            self.assertIsNotNone(notice.message_id)
+            self.assertEqual(self.order.status_logs.filter(action='AUTO_CANCEL').count(), 1)
+            self.assertEqual(PointLedger.objects.filter(order=self.order, kind='ORDER_POINTS_RETURN').count(), 1)
+            source = self.order.funding_allocations.get()
+            self.assertEqual((source.amount, source.refunded_amount, source.lot.remaining), (4000, 4000, 80000))
+            with transaction.atomic():
+                self.assertEqual(verify_refund_history_locked(returned.refund_id).pk, returned.pk)
+            self.assertEqual(verify_refund_wallet_event(returned.refund).pk, credit.pk)
+            report = period_revenue(payment.created_at, due + timedelta(seconds=1))
+            self.assertEqual((report['paid_units'], report['refunded_units'], report['refunded_points_hundredths']),
+                             (4000, 4000, 10000))
+
+        detail = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]
+        self.assertEqual(detail['wallet_credit'], {'amount': 40000, 'coin_units_per_coin': 100, 'transaction_id': credit.pk})
+        self.assertEqual(detail['points_return_hundredths'], 10000)
+        with override_settings(GRAB_SINGLE_WINDOW_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=False):
+            old_detail = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]
+            self.assertEqual((old_detail['wallet_credit'], old_detail['points_return_hundredths']),
+                             (detail['wallet_credit'], 10000))
+        closed = self.client.post(f'/api/orders/orders/{self.order.pk}/cancel/',
+                                  {'client_request_id': 'not-the-timeout', 'reason': '再次查看'}, format='json')
+        self.assertEqual(closed.data.get('data'), {'status': 'CANCELLED'}, closed.data)
+        with store_context(self.second):
+            effects = dict(returned.refund.benefit_effects)
+            effects.pop(SINGLE_GRAB_TIMEOUT_KEY)
+            OrderRefund.objects.filter(pk=returned.refund_id).update(benefit_effects=effects)
+            Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10, amount=4000,
+                                                              balance_after=credit.balance_before + 4000)
+            unknown = period_revenue(payment.created_at, due + timedelta(seconds=1))
+            self.assertEqual((unknown['refunded_units'], unknown['refunded_points_hundredths']), (None, None))
+        disputed = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]
+        self.assertEqual((disputed['wallet_credit'], disputed['points_return_hundredths']), (None, None))
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+        GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
+        GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True)
     def test_owner_cancels_legacy_points_single_grab_after_wallet_conversion(self):
         from time import sleep

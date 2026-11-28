@@ -123,8 +123,11 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     basis = None
     refund_key = None
     fingerprint = ''
-    from .points_service_refund import SINGLE_GRAB_CUTOVER_KEY, refund_assets_locked, single_grab_cutover_basis
-    if formal and grab_cancel_probe is not None and grab_single_state is not None:
+    timeout_at = None
+    timed_out_single = not customer_cancel and grab_single_state is not None
+    from .points_service_refund import (SINGLE_GRAB_CUTOVER_KEY, SINGLE_GRAB_TIMEOUT_KEY, refund_assets_locked,
+                                        single_grab_cutover_basis, single_timeout_cutover_basis)
+    if formal and grab_single_state is not None and (grab_cancel_probe is not None or timed_out_single):
         from club_accounts.models import ClubAccount
         from wallet.models import Wallet
         from wallet.money import COIN_HUNDREDTHS
@@ -135,21 +138,36 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
             is_active=True, license_membership_active=True).first()
         wallet = Wallet.objects.select_for_update().filter(account_id=persisted.customer_account_id).first()
         if wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS:
-            if (not buyer or not operator_account or operator_account.pk != buyer.pk
-                    or grab_cancel_probe.actor_id != buyer.pk):
+            if not buyer:
                 raise SettlementError('老板或原取消登记周期待核对')
-            try:
-                basis = single_grab_cutover_basis(persisted, receipt, wallet, grab_cancel_probe)
-            except ValidationError as exc:
-                raise SettlementError('积分订单原取消登记或付款凭据需要核对') from exc
-            reason = grab_cancel_probe.payload.get('reason') or '客户取消'
-            refund_key = grab_cancel_probe.request_key
-            fingerprint = request_fingerprint(receipt.paid_units, reason)
+            if timed_out_single:
+                from .grab_receipt_probe import _db_clock
+                timeout_at, _, _ = _db_clock()
+                try:
+                    basis = single_timeout_cutover_basis(persisted, receipt, wallet, observed_at=timeout_at)
+                except ValidationError as exc:
+                    raise SettlementError('积分订单原超时轮次或付款凭据需要核对') from exc
+                if not isinstance(grab_single_state.ranking_snapshot, dict):
+                    raise SettlementError('积分订单原超时轮次待核对')
+            else:
+                if not operator_account or operator_account.pk != buyer.pk or grab_cancel_probe.actor_id != buyer.pk:
+                    raise SettlementError('老板或原取消登记周期待核对')
+                try:
+                    basis = single_grab_cutover_basis(persisted, receipt, wallet, grab_cancel_probe)
+                except ValidationError as exc:
+                    raise SettlementError('积分订单原取消登记或付款凭据需要核对') from exc
+                reason = grab_cancel_probe.payload.get('reason') or '客户取消'
+                refund_key = grab_cancel_probe.request_key
+                fingerprint = request_fingerprint(receipt.paid_units, reason)
+    refund_at = timezone.now()
+    if timeout_at and refund_at < timeout_at:
+        raise SettlementError('积分超时退款的数据库与应用时钟顺序待核对')
     refund = OrderRefund.objects.create(order_id=order.pk, amount=receipt.paid_units, reason=reason,
-        operator=operator, operator_account=operator_account, client_request_id=refund_key, request_fingerprint=fingerprint)
+        operator=operator, operator_account=operator_account, client_request_id=refund_key, request_fingerprint=fingerprint,
+        created_at=refund_at)
     try:
         result = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, equivalent_units=receipt.deal_units,
-                                      wallet_cutover_basis=basis, grab_cancel_probe=grab_cancel_probe if basis else None)
+            wallet_cutover_basis=basis, grab_cancel_probe=grab_cancel_probe if basis else None, grab_timeout_at=timeout_at)
     except (ValidationError, ObjectDoesNotExist) as exc:
         raise SettlementError('积分订单原付款或退款凭据需要核对') from exc
     if not result.is_final or result.coin_units != order.amount or result.points_hundredths != receipt.points_hundredths:
@@ -163,7 +181,11 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
         {'name': row.coupon.name, 'outcome': 'RETURNED' if row.restore_on_refund else 'NOT_RETURNED'}
         for row in coupons], 'points_prestart_cancel_funding': bool(funding_facts)}
     if basis:
-        refund.benefit_effects[SINGLE_GRAB_CUTOVER_KEY] = basis
+        kind = SINGLE_GRAB_TIMEOUT_KEY if timeout_at else SINGLE_GRAB_CUTOVER_KEY
+        refund.benefit_effects[kind] = basis
+    if timeout_at:
+        grab_single_state.ranking_snapshot = {**grab_single_state.ranking_snapshot, SINGLE_GRAB_TIMEOUT_KEY: refund.pk}
+        grab_single_state.save(update_fields=['ranking_snapshot'])
     refund.save(update_fields=['benefit_effects'])
     if funding_facts:
         from .points_prestart_cancel_funding import record_locked

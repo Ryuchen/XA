@@ -7,6 +7,7 @@ must abort the whole transaction. The caller also owns status, coupons, VIP,
 earned-points reversal, provider recovery, notifications and idempotency.
 """
 from django.db.models import F, Q
+from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
@@ -22,16 +23,20 @@ from .refund_math import RefundCalculationError, payment_refund, wallet_source_r
 
 ASSIGNED_CUTOVER_KEY = 'assigned_points_wallet_cutover_v1'
 SINGLE_GRAB_CUTOVER_KEY = 'single_grab_points_wallet_cutover_v1'
+SINGLE_GRAB_TIMEOUT_KEY = 'single_grab_timeout_points_wallet_cutover_v1'
+SINGLE_TIMEOUT_REASON = '超时未接单自动取消'
 
 
 def points_cutover_refund_ids(refunds):
     marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
-              and (ASSIGNED_CUTOVER_KEY in row.benefit_effects or SINGLE_GRAB_CUTOVER_KEY in row.benefit_effects)}
+              and {ASSIGNED_CUTOVER_KEY, SINGLE_GRAB_CUTOVER_KEY, SINGLE_GRAB_TIMEOUT_KEY}.intersection(row.benefit_effects)}
     owner_pool_return = Q(refund__client_request_id__isnull=False, refund__operator_account_id=F('refund__order__customer_account_id'),
         refund__order__dispatch_route=Order.DispatchRoute.PUBLIC, refund__order__commission_allocation_pending=True,
         refund__order__grab_pool_snapshot__required_provider_count=1)
+    timeout_return = Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=SINGLE_GRAB_TIMEOUT_KEY)
     return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]).filter(
-        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return).values_list('refund_id', flat=True))
+        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | timeout_return
+    ).values_list('refund_id', flat=True))
 
 
 def _cutover_principal_basis(order, receipt, wallet, *, refund=None):
@@ -91,6 +96,39 @@ def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):
     return {**basis, 'cancel_probe_id': probe.pk, 'cancel_round_id': probe.round_id, 'cancel_fingerprint': probe.fingerprint}
 
 
+def single_timeout_cutover_basis(order, receipt, wallet, *, observed_at, refund=None):
+    from datetime import timedelta
+
+    from .grab_clock_contract import production_enabled
+    from .grab_cutoff_watermark import verify
+    from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
+    from .grab_round_opening import cutoff_bounds
+    from .models import OrderGrabReviewCancellation
+
+    try:
+        state = latest_round_state(order.pk, seats=1, lock=True)
+        if not state or state.round.number != 1 or (refund is None and not production_enabled()):
+            raise ValueError('缺少正式开池时钟')
+        _, total_upper = cutoff_bounds(state.round, 'PARKED')
+    except (GrabRoundReviewRequired, ValueError) as exc:
+        raise ValidationError('旧积分单超时的原轮次或截止待核对') from exc
+    if (order.dispatch_route != Order.DispatchRoute.PUBLIC or not order.commission_allocation_pending
+            or order.requires_boss_selection or order.provider_account_id or order.provider_id or order.providers.exists()
+            or order.aftersales.exists() or state.winner_id or state.round.receipt_probes.exists()
+            or OrderGrabReviewCancellation.objects.filter(order=order).exists()
+            or state.status not in (('CANCELLED',) if refund else ('OPEN', 'PARKED'))
+            or not observed_at or not observed_at.tzinfo or observed_at - timedelta(microseconds=1) < total_upper
+            or max(receipt.payment.created_at, receipt.ledger.created_at) > state.round.opened_at
+            or not verify(state.round, [], observed_at=observed_at, precision_us=1, recorded=refund is not None)
+            or (refund and (observed_at > refund.created_at or refund.operator_id or refund.operator_account_id
+                or not isinstance(state.ranking_snapshot, dict)
+                or state.ranking_snapshot.get(SINGLE_GRAB_TIMEOUT_KEY) != refund.pk))):
+        raise ValidationError('旧积分单无人抢单超时的原证据待核对')
+    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund)
+    return {**basis, 'timeout_round_id': state.round_id, 'timeout_cutoff_at': total_upper.isoformat(),
+            'timeout_observed_at': observed_at.isoformat()}
+
+
 def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     from .models import OrderGrabReceiptProbe
     from .refunds import request_fingerprint
@@ -98,29 +136,47 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     credit, refund = row.coin_transaction, row.refund
     assigned = ASSIGNED_CUTOVER_KEY in effects
     grabbed = SINGLE_GRAB_CUTOVER_KEY in effects
-    if (assigned == grabbed or not only_refund or not credit or not row.is_final
+    timed_out = SINGLE_GRAB_TIMEOUT_KEY in effects
+    if (sum((assigned, grabbed, timed_out)) != 1 or not only_refund or not credit or not row.is_final
+            or refund.customer_transaction_id not in (None, credit.pk)
             or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
             or not order.refunded_at
             or row.coin_units != receipt.paid_units or row.points_hundredths != receipt.points_hundredths
-            or not refund.client_request_id or refund.request_fingerprint != request_fingerprint(row.coin_units, refund.reason)
             or not refund.created_at <= credit.created_at <= order.refunded_at):
         raise ValidationError('旧积分单的百分位全退凭证待核对')
+    if not timed_out and (not refund.client_request_id or
+            refund.request_fingerprint != request_fingerprint(row.coin_units, refund.reason)):
+        raise ValidationError('旧积分单的原取消请求待核对')
+    reason = refund.reason
     if assigned:
         saved = effects[ASSIGNED_CUTOVER_KEY]
         basis = assigned_cutover_basis(order, receipt, credit.wallet, refund=refund)
         action, from_status = OrderStatusLog.Action.REFUND, Order.Status.GRABBED
         if effects.get('points_assigned_prestart_cancel') is not True:
             raise ValidationError('原积分退款入口待核对')
-    else:
+    elif grabbed:
         saved = effects[SINGLE_GRAB_CUTOVER_KEY]
         probe_id = saved.get('cancel_probe_id') if isinstance(saved, dict) else None
         probe = OrderGrabReceiptProbe.objects.select_for_update().filter(pk=probe_id).first()
         basis = single_grab_cutover_basis(order, receipt, credit.wallet, probe, refund=refund)
         action, from_status = OrderStatusLog.Action.CANCEL, Order.Status.PENDING
-    if (saved != basis or not order.status_logs.filter(action=action, from_status=from_status,
-            to_status=Order.Status.CANCELLED, operator_id=refund.operator_id,
-            operator_account_id=refund.operator_account_id, reason=refund.reason,
-            created_at__gte=credit.created_at).exists()):
+    else:
+        saved = effects[SINGLE_GRAB_TIMEOUT_KEY]
+        stamp = saved.get('timeout_observed_at') if isinstance(saved, dict) else None
+        try:
+            observed = parse_datetime(stamp) if isinstance(stamp, str) else None
+        except ValueError as exc:
+            raise ValidationError('原积分超时观察时间待核对') from exc
+        basis = single_timeout_cutover_basis(order, receipt, credit.wallet, observed_at=observed, refund=refund)
+        action, from_status, reason = OrderStatusLog.Action.AUTO_CANCEL, Order.Status.PENDING, SINGLE_TIMEOUT_REASON
+        if (refund.client_request_id or refund.request_fingerprint or refund.reason != '超时未接单自动退款'
+                or order.cancel_reason != SINGLE_TIMEOUT_REASON or not row.points_ledger_id
+                or not credit.created_at <= row.points_ledger.created_at <= order.refunded_at):
+            raise ValidationError('原积分超时退款来源待核对')
+    logs = order.status_logs.filter(action=action, from_status=from_status, to_status=Order.Status.CANCELLED,
+        operator_id=refund.operator_id, operator_account_id=refund.operator_account_id,
+        reason=reason, created_at__gte=credit.created_at)
+    if saved != basis or not logs.exists() or (timed_out and logs.count() != 1):
         raise ValidationError('旧积分单的取消审计待核对')
 
 
@@ -259,7 +315,8 @@ def verify_refund_history_locked(refund_id):
     return found
 
 
-def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutover_basis=None, grab_cancel_probe=None):
+def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutover_basis=None, grab_cancel_probe=None,
+                         grab_timeout_at=None):
     if not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分订单退款必须在门店事务内执行')
     order = Order.objects.select_for_update().get(pk=order_id)
@@ -283,8 +340,12 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
     if receipt.payment.wallet_id != wallet.pk:
         raise ValidationError('原付款钱包与退款账号不一致，请先核对')
     if wallet_cutover_basis is not None:
-        expected = (single_grab_cutover_basis(order, receipt, wallet, grab_cancel_probe)
-                    if grab_cancel_probe is not None else assigned_cutover_basis(order, receipt, wallet))
+        if grab_timeout_at is not None:
+            expected = single_timeout_cutover_basis(order, receipt, wallet, observed_at=grab_timeout_at)
+        elif grab_cancel_probe is not None:
+            expected = single_grab_cutover_basis(order, receipt, wallet, grab_cancel_probe)
+        else:
+            expected = assigned_cutover_basis(order, receipt, wallet)
         if (not wallet.is_active or not plan.is_final or plan.coin_units != receipt.paid_units
                 or plan.point_hundredths != receipt.points_hundredths
                 or wallet_cutover_basis != expected):

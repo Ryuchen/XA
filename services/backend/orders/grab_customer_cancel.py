@@ -28,6 +28,9 @@ def _cutover_result(order_id, account_id, result, key):
     refs = points_cutover_refund_ids(refunds)
     if not refs:
         return None
+    if len(refunds) == 1 and refunds[0].order.status_logs.filter(action='AUTO_CANCEL', from_status='PENDING',
+            to_status='CANCELLED', operator_account_id__isnull=True).exists():
+        return Response({'code': 0, 'msg': '订单已取消', 'data': {'status': 'CANCELLED'}})
     if len(refunds) != 1 or not result or result.state != 'BEFORE' or refunds[0].client_request_id != key:
         return Response({'code': 409, 'errorCode': 'REFUND_RECEIPT_REVIEW',
                          'msg': '请按原取消请求编号核对退款'}, status=409)

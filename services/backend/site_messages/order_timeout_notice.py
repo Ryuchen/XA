@@ -25,6 +25,7 @@ def deliver(intent_id):
     from club_accounts.models import ClubAccount
     from orders.models import Order, OrderRefund
     from orders.points_payment_models import OrderPointsRefund
+    from rest_framework.exceptions import ValidationError
     from .models import Message, OrderTimeoutNotice
     from .notifier import notify_messages_after_commit
 
@@ -32,7 +33,6 @@ def deliver(intent_id):
     if not initial:
         return
     with transaction.atomic():
-        account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         order = Order.objects.select_for_update().filter(pk=initial['order_id']).first()
         intent = OrderTimeoutNotice.objects.select_for_update().filter(pk=intent_id,
             account_id=initial['account_id'], order_id=initial['order_id']).first()
@@ -48,6 +48,14 @@ def deliver(intent_id):
                 and order.payment_status == Order.PaymentStatus.REFUNDED
                 and (not points or (points.is_final and ((not points.coin_units or points.coin_transaction_id)
                                     and (not points.points_hundredths or points.points_ledger_id))))))
+        if points and refund_valid:
+            from orders.points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
+            if refund.pk in points_cutover_refund_ids([refund]):
+                try:
+                    refund_valid = verify_refund_history_locked(refund.pk).pk == points.pk
+                except ValidationError:
+                    refund_valid = False
+        account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         valid = bool(order and order.status == Order.Status.CANCELLED and order.status_logs.filter(
             from_status='PENDING', to_status='CANCELLED', action='AUTO_CANCEL').exists() and refund_valid
             and intent.account_id == order.customer_account_id and intent.legacy_user_id == order.customer_id

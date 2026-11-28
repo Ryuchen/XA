@@ -70,15 +70,16 @@ def verified_reopen_seal(round_, *, cutoff, reopened_at, lock):
     return None
 
 
-def verify(round_, rows, *, observed_at, precision_us):
+def verify(round_, rows, *, observed_at, precision_us, recorded=False):
     """Caller holds the order lock; never infer trust from the test override."""
     mark = OrderGrabCutoffWatermark.objects.select_for_update().filter(round=round_).first()
     if not mark:
         return False
     from .grab_clock_contract import production_enabled, round_identity_valid
-    if production_enabled() and not round_identity_valid(round_, identity=mark.server_id):
+    formal = production_enabled() or recorded
+    if formal and not round_identity_valid(round_, identity=mark.server_id, recorded=recorded):
         return False
-    if production_enabled():
+    if formal:
         from .grab_round_opening import cutoff_bounds
         cutoff = cutoff_bounds(round_, 'OPEN')[1]
     else:

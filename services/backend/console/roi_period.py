@@ -176,9 +176,21 @@ def period_revenue(start, end):
     )
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from rest_framework.exceptions import ValidationError
+    from orders.points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
     from orders.settlement import SettlementError
-    for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
-        if is_hourly_refund(row):
+    from stores.db import transaction
+    historical_refunds = list(refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end))
+    cutover_points_ids = points_cutover_refund_ids(historical_refunds)
+    bad_cutover_points = set()
+    for row in historical_refunds:
+        if row.pk in cutover_points_ids:
+            try:
+                with transaction.atomic():
+                    verify_refund_history_locked(row.pk)
+            except ValidationError:
+                invalid.add(row.order_id)
+                bad_cutover_points.add(row.order_id)
+        elif is_hourly_refund(row):
             try:
                 verify_refund(row.order, row)
             except SettlementError:
@@ -284,7 +296,7 @@ def period_revenue(start, end):
     refund_points = list(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]))
     recorded_points_refunds = {row.refund_id for row in refund_points}
     invalid_points = {row.order_id for row in refunds
-                      if row.order_id in points_orders and row.pk not in recorded_points_refunds}
+                      if row.order_id in points_orders and row.pk not in recorded_points_refunds} | bad_cutover_points
     invalid_points.update(row.refund.order_id for row in refund_points if row.points_hundredths and not row.points_ledger_id)
     for row in points_refunds:
         order, ledger = row.redemption.order, row.points_ledger

@@ -30,8 +30,8 @@ def database_id():
     return value
 
 
-def round_identity_valid(round_, *, identity=None, allow_prepared=False, lock=False):
-    if not production_enabled():
+def round_identity_valid(round_, *, identity=None, allow_prepared=False, lock=False, recorded=False):
+    if connection.vendor != 'mysql' or (not recorded and not production_enabled()):
         return False
     from .models import OrderGrabPoolOpeningIntent
     markers = OrderGrabPoolOpeningIntent.objects.filter(order_id=round_.pool.order_id, state='OBSERVED')
