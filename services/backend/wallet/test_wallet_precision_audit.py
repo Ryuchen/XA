@@ -1633,6 +1633,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
     def test_open_single_grab_timeout_waits_for_store_book_and_recovers_the_same_round(self):
+        self.exercise_open_grab_timeout()
+
+    def test_open_team_grab_timeout_waits_for_store_book_and_recovers_the_same_round(self):
+        self.exercise_open_grab_timeout(team=True)
+
+    def exercise_open_grab_timeout(self, *, team=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
@@ -1647,7 +1653,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from engagement.test_real_matured_settlement import MaturedSettlementRealTest
         from orders.grab_config import current_rules
         from orders.models import Order, OrderGrabRound
-        from orders.tasks import auto_cancel_pending_order, finalize_single_grab, open_committed_grab_order
+        from orders.tasks import auto_cancel_pending_order, finalize_single_grab, finalize_team_grab, open_committed_grab_order
         from site_messages.models import OrderTimeoutNotice
         from stores.models import StoreDomain
         from wallet.models import WalletBookWriteGate
@@ -1659,7 +1665,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
             PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
             GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
-            GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+            GRAB_TEAM_WINDOW_ENABLED=team, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
             ORDER_TIMEOUT_NOTICE_RECOVERY_ENABLED=True,
             BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
@@ -1673,6 +1679,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
                 PayrollEventBarrier.objects.get_or_create(pk=1)
                 fixture.setUp()
+                if team:
+                    fixture.service.fulfillment_provider_count = 2
+                    fixture.service.save(update_fields=['fulfillment_provider_count'])
                 save_grab_window(30, current_rules()['version'], lambda *_: None)
                 fixture.ok(fixture.recharge())
                 fixture.login(fixture.boss)
@@ -1685,12 +1694,14 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 enqueue.assert_called_once_with(bought['id'])
                 self.assertEqual(open_committed_grab_order.run(bought['id']), 'OPENED')
                 round_ = OrderGrabRound.objects.get(pool__order_id=bought['id'])
-                self.assertEqual((round_.single_state.status, round_.pool.order.grab_opening_intent.state),
+                state = round_.team_state if team else round_.single_state
+                self.assertEqual((state.status, round_.pool.order.grab_opening_intent.state),
                                  ('OPEN', 'OBSERVED'))
-                rounds[store.slug] = round_
+                self.assertEqual(round_.pool.required_provider_count, 2 if team else 1)
+                rounds[store.slug] = (round_, state)
 
         def resolve_due(store, *, command=False):
-            round_ = rounds[store.slug]
+            round_, _ = rounds[store.slug]
             order_id = round_.pool.order_id
             deadline = round_.total_deadline + timedelta(seconds=1)
             with store_context(store), mysql_settlement_time(deadline):
@@ -1706,10 +1717,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertIn('已取消 0 笔，暂停待处理 1 笔', resolve_due(left, command=True))
         self.assertEqual(resolve_due(right), 'cancelled')
         with store_context(left):
-            left_round = rounds[left.slug]
+            left_round, left_state = rounds[left.slug]
             order = Order.objects.get(pk=left_round.pool.order_id)
-            left_round.single_state.refresh_from_db()
-            self.assertEqual((order.status, left_round.single_state.status), ('PENDING', 'OPEN'))
+            left_state.refresh_from_db()
+            self.assertEqual((order.status, left_state.status), ('PENDING', 'OPEN'))
             self.assertFalse(order.refund_records.exists())
             self.assertFalse(OrderTimeoutNotice.objects.filter(order=order).exists())
             self.assertTrue(convert_live_wallets(pause_request_id='single-window-timeout-cutover')['changed'])
@@ -1717,10 +1728,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertIn('已取消 1 笔', resolve_due(left, command=True))
 
         for store, units in ((left, 100), (right, 10)):
-            round_ = rounds[store.slug]
+            round_, _ = rounds[store.slug]
             with store_context(store):
                 order = Order.objects.get(pk=round_.pool.order_id)
-                self.assertEqual(finalize_single_grab.run(order.pk, round_.pk), 'CANCELLED')
+                finalize = finalize_team_grab if team else finalize_single_grab
+                self.assertEqual(finalize.run(order.pk, round_.pk), 'CANCELLED')
                 self.assertEqual((order.status, order.payment_status), ('CANCELLED', 'REFUNDED'))
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                                  [('PAY', -10000, 10), ('REFUND', 1000 * units, units)])

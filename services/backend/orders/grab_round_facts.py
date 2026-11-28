@@ -5,6 +5,7 @@ These facts do not prove why a round was reopened or authorize allocation.
 """
 from datetime import timedelta
 
+from django.conf import settings
 from django.db.models import OuterRef, Subquery
 from stores.db import transaction
 from .models import Order, OrderGrabPoolSnapshot, OrderGrabRound, OrderGrabSingleRoundState, OrderGrabTeamRoundState
@@ -16,6 +17,15 @@ class GrabRoundReviewRequired(ValueError):
     def __init__(self, message, *, state=None):
         super().__init__(message)
         self.state = state
+
+
+def admit_pending_grab_wallet(order_id):
+    """A pending round can reach a wallet refund before it selects a winner."""
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED and Order.objects.filter(pk=order_id, status=Order.Status.PENDING).exists():
+        from wallet.book_write_gate import admit_wallet_write
+        admit_wallet_write()
+        return True
+    return False
 
 
 def pool_exists(order_id, *, seats=None):

@@ -8,10 +8,12 @@ from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from stores.db import transaction
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from .grab_customer_review import PendingGrabCancellationReview
-from .grab_round_facts import GrabRoundReviewRequired, latest_round_state, locked_latest_round_id, pool_exists
+from .grab_round_facts import (GrabRoundReviewRequired, admit_pending_grab_wallet, latest_round_state,
+                               locked_latest_round_id, pool_exists)
 from .models import (Order, OrderGrabReceiptProbe, OrderGrabRound, OrderGrabTeamDraft,
                      OrderGrabTeamRoundState, OrderStatusLog)
 
@@ -482,6 +484,12 @@ def resolve(order_id, *, _cancel_only=False, expected_round_id=None):
         from .grab_allocation_lifecycle import capture
         snapshot = capture(order_id, team=True)
     with transaction.atomic(), ExitStack() as stack:
+        try:
+            book_admitted = admit_pending_grab_wallet(order_id)
+        except WalletBookWritePaused:
+            return 'WALLET_BOOK_WRITE_PAUSED'
+        except WalletBookGateUnavailable:
+            return 'WALLET_BOOK_GATE_UNAVAILABLE'
         if lifecycle and not _cancel_only:
             from club_accounts.provider_lifecycle import ProviderLifecycleError
             from .grab_allocation_lifecycle import lock
@@ -498,6 +506,8 @@ def resolve(order_id, *, _cancel_only=False, expected_round_id=None):
         if expected_round_id is not None and locked_latest_round_id(order.pk) != expected_round_id:
             return 'STALE_ROUND'
         if order.status == Order.Status.PENDING:
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED and not book_admitted:
+                return 'WALLET_BOOK_GATE_UNAVAILABLE'
             from .applications import ApplicationError, _enter_assignment_scope
             try:
                 _enter_assignment_scope(stack, order)
