@@ -747,6 +747,20 @@ class MaturedSettlementRealTest(APITestCase):
         self.exercise_precise_partial_refund()
 
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_default_principal_partial_refund_accrues_only_the_retained_original_price(self):
+        self.authorize_platform_service_fee_store()
+        order = self.exercise_precise_partial_refund()
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths),
+                         (order.precise_settlement.payment_id, 1500, 1300, 13))
+        self.assertFalse(fee.reversals.exists())
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', 13))
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_fixed_commission_partial_refund_keeps_exact_retained_income(self):
         self.exercise_precise_partial_refund(fixed_commission=73)
@@ -949,6 +963,7 @@ class MaturedSettlementRealTest(APITestCase):
         detail = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))
         self.assertEqual((detail['settlement_status'], detail['refund_summary']['records'][0]['wallet_credit']['amount']),
                          ('SETTLED', 200))
+        return order
 
     def exercise_precise_full_negotiation(self, *, complete_before_agreement=False, commission_rate=0, fixed_commission=None):
         from console.payroll_refund_performance import verify_refund_wallet_event

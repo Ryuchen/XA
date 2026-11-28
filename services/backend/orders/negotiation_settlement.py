@@ -716,7 +716,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                     verify_refund(execution)
                 except ValidationError as exc:
                     raise SettlementError('百分位协商结算凭证待核对') from exc
-                if settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED and selected_principal:
+                if settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
                     from .platform_service_fee import record_at_settlement
                     record_at_settlement(order, order.precise_settlement.payment, clock,
                                          negotiated_refund=execution.refund)

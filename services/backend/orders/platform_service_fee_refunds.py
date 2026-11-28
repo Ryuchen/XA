@@ -18,7 +18,16 @@ def _primary_credit(refund, payment):
 
     if not refund.customer_transaction_id:
         raise ValueError('退款缺少原返款关联')
-    credit = verify_refund_wallet_event(refund)
+    execution = getattr(refund, 'negotiation_execution', None)
+    if execution and execution.proposal.precise_basis is not None:
+        from .precise_negotiation import settled_refund_evidence
+
+        share = settled_refund_evidence(refund.order)
+        if not share or share.execution.refund_id != refund.pk:
+            raise ValueError('原协商返款凭证待核对')
+        credit = share.execution.customer_transaction
+    else:
+        credit = verify_refund_wallet_event(refund)
     if (credit.pk != refund.customer_transaction_id or credit.wallet_id != payment.wallet_id
             or refund.order_id != payment.order_id or credit.created_at < payment.created_at):
         raise ValueError('退款返款与原付款关联不唯一')
