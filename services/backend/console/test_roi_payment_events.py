@@ -396,13 +396,24 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     def test_precise_full_refund_uses_pending_and_available_before_cash_deposit(self):
         self.exercise_native_cash_debit(available=30, finish=True)
 
-    def exercise_native_cash_debit(self, *, available, finish=False):
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_order_already_assigned_replenishes_a_later_native_cash_gap_without_a_new_permit(self):
+        self.exercise_native_cash_debit(available=0, preexisting_service=True)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_preexisting_service_clears_a_later_orders_permit_when_it_repays_all(self):
+        self.exercise_native_cash_debit(available=0, preexisting_service=True, admit_recovery=True)
+
+    def exercise_native_cash_debit(self, *, available, finish=False, preexisting_service=False, admit_recovery=False):
         from engagement.tasks import confirm_due_consumption
         from orders.models import NegotiationExecution, NegotiationProposal
         from stores.db import transaction
         from wallet.cash_deposits import verify_cash_deposit_balance
         from wallet.models import (CashDepositTopup, ProviderReport, RefundDepositDeficit, SystemConfig,
-                                   WALLET_COIN_UNITS_KEY, get_platform_wallet)
+                                   RefundDepositIncomeApplication, RefundDepositRecoveryPermit, WALLET_COIN_UNITS_KEY,
+                                   get_platform_wallet)
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -424,12 +435,18 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 'client_request_id': 'roi-native-gap-available'}, format='json'))
         self.service.price, self.service.commission_rate = 150, 7
         self.service.save(update_fields=['price', 'commission_rate'])
-        self.login(self.boss)
-        order_id = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
-            'provider_id': profile.account_id, 'expected_amount': 1500, 'coin_units_per_coin': 100,
-            'client_request_id': 'roi-native-precise-gap-order'}, format='json'))['id']
-        self.login(self.provider)
-        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': image()}, format='multipart'))
+
+        def start_service(request_id):
+            self.login(self.boss)
+            target = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
+                'provider_id': profile.account_id, 'expected_amount': 1500, 'coin_units_per_coin': 100,
+                'client_request_id': request_id}, format='json'))['id']
+            self.login(self.provider)
+            self.ok(self.client.post(f'/api/orders/orders/{target}/start/', {'entry_image': image()}, format='multipart'))
+            return target
+
+        order_id = start_service('roi-native-precise-gap-order')
+        existing_id = start_service('roi-native-precise-existing-order') if preexisting_service else None
         path, request = self.accept_fixture_refund(order_id, 1500, units=100, finish=finish)
         signed = NegotiationProposal.objects.get(pk=request['proposal_id'])
         recipient.refresh_from_db(); buyer.refresh_from_db(); store.refresh_from_db()
@@ -507,6 +524,37 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             Transaction.objects.filter(pk=debit.pk).update(coin_units_per_coin=10)
             self.assertNotEqual(self.client.post(path, request, format='json').data['code'], 0)
             transaction.set_rollback(True)
+        if existing_id:
+            later_id = start_service('roi-native-gap-later-permitted') if admit_recovery else None
+            permit = RefundDepositRecoveryPermit.objects.get(order_id=later_id) if later_id else None
+            self.login(self.provider)
+            self.ok(self.client.post(f'/api/orders/orders/{existing_id}/complete/',
+                                     {'completion_image': image()}, format='multipart'))
+            report = ProviderReport.objects.get(order_id=existing_id, provider=self.provider)
+            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                     {'kind': 'RESULT', 'image': image()}, format='multipart'))
+            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+            self.login(self.staff)
+            self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            confirm_due_consumption()
+            self.assertEqual(confirm_due_consumption(), 0)
+            existing = Order.objects.get(pk=existing_id)
+            self.assertIsNotNone(existing.settled_at)
+            assignment = existing.providers.get()
+            self.assertLess(assignment.created_at, gap.created_at)
+            application = RefundDepositIncomeApplication.objects.get(source_transaction__order=existing)
+            self.assertFalse(RefundDepositRecoveryPermit.objects.filter(order=existing).exists())
+            if permit:
+                permit.refresh_from_db()
+                self.assertEqual((permit.close_reason, permit.income_application_id), ('GAP_PAID', application.pk))
+            gap.refresh_from_db(); recipient.refresh_from_db(); profile.refresh_from_db()
+            self.assertEqual((gap.remaining, application.repayments.get().amount, recipient.balance,
+                              profile.deposit_paid_hundredths), (0, 105, 1290, 400000))
+            self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{existing_id}/'))['settlement_status'], 'SETTLED')
+            with transaction.atomic():
+                type(assignment).objects.filter(pk=assignment.pk).update(created_at=gap.created_at)
+                self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{existing_id}/'))['settlement_status'], 'REVIEW')
+                transaction.set_rollback(True)
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

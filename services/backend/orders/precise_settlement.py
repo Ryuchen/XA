@@ -322,6 +322,23 @@ def verify_plan(order, plan, assignments, *, clock=None):
     return shares
 
 
+def assignment_precedes_deposit_gap(plan, share, gap):
+    """Prove the original buyer-selected seat was already funded when the gap arose."""
+    from .models import OrderStatusLog
+
+    order, assignment = plan.order, share.assignment
+    if (share.version != 0 or share.handoff_id or share.transfer_event_id
+            or order.required_provider_count != 1 or order.funding_terms is not None
+            or hasattr(order, 'reservation') or share.commission_type != 'PERCENT' or assignment.released_at
+            or (gap.account_id, gap.account_business_cycle) != (share.provider_account_id, share.provider_business_cycle)
+            or plan.payment_id >= gap.source_store_transaction_id
+            or max(plan.payment.created_at, assignment.created_at) >= gap.created_at):
+        return False
+    return order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN, operator_account_id=order.customer_account_id,
+        from_status=order.Status.PENDING, to_status=order.Status.GRABBED, reason='老板指定陪玩',
+        created_at__lt=gap.created_at).count() == 1
+
+
 def lock_recipients(plan, shares, profiles, *, allow_cash_recovery=False):
     from wallet.models import RefundDepositRecoveryPermit
     from wallet.refund_deposit import enabled as deficit_enabled
@@ -352,10 +369,12 @@ def lock_recipients(plan, shares, profiles, *, allow_cash_recovery=False):
                 Q(profile=profile) | Q(account=account), closed_at__isnull=True).order_by('pk'))
             shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,
                                            COIN_HUNDREDTHS) - profile.deposit_paid_hundredths
-            if (len(current_permits) != 1 or (current_permits[0].profile_id, current_permits[0].account_id,
-                    current_permits[0].order_id) != (profile.pk, account.pk, order.pk)
+            permitted = bool(current_permits and current_permits[0].order_id == order.pk)
+            if (len(current_permits) > 1 or current_permits and
+                    (current_permits[0].profile_id, current_permits[0].account_id) != (profile.pk, account.pk)
                     or any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
                            != (profile.pk, account.pk, share.provider_business_cycle, 'DIRECT') for gap in current_gaps)
+                    or (not permitted and not all(assignment_precedes_deposit_gap(plan, share, gap) for gap in current_gaps))
                     or sum(gap.remaining_hundredths for gap in current_gaps) < shortfall):
                 raise SettlementError('陪玩原补差接单凭证或实际缺口待核对')
             recovery_accounts.add(account.pk)

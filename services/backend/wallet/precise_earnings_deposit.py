@@ -41,6 +41,7 @@ def verify_earnings_deposit(posting):
 
 
 def verify_order_deposits(order, *, income_cycles):
+    from orders.precise_settlement import assignment_precedes_deposit_gap
     from .income import valid_release_transaction
     from .models import IncomeHold, RefundDepositRecoveryPermit, RefundDepositRepayment
     from .refund_deposit import _verify_direct_deficit
@@ -67,10 +68,16 @@ def verify_order_deposits(order, *, income_cycles):
         permits = list(RefundDepositRecoveryPermit.objects.filter(
                 profile_id=gap.profile_id, account_id=gap.account_id, order=order, income_application=application,
                 closed_at__isnull=False, close_reason__in=('GAP_PAID', 'INCOME_SETTLED')).values_list('created_at', 'closed_at')[:2])
-        if (not cycle or gap.account_business_cycle != cycle or len(permits) != 1
-                or permits[0][0] > source.created_at or permits[0][1] < permits[0][0]
-                or application.created_at < source.created_at):
+        if not cycle or gap.account_business_cycle != cycle or application.created_at < source.created_at:
             raise ValueError('补押金缺少原席位收入及接单凭证')
+        if permits:
+            if len(permits) != 1 or permits[0][0] > source.created_at or permits[0][1] < permits[0][0]:
+                raise ValueError('补押金缺少原席位收入及接单凭证')
+        else:
+            plan = order.precise_settlement
+            share = plan.shares.filter(provider_account_id=gap.account_id).select_related('assignment').first()
+            if not share or not assignment_precedes_deposit_gap(plan, share, gap):
+                raise ValueError('补押金缺少原席位收入及接单凭证')
         _verify_direct_deficit(gap, repayment.store_transaction.wallet, lock=False)
         movements.update((repayment.provider_transaction_id, repayment.store_transaction_id))
     observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
