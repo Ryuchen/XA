@@ -581,6 +581,7 @@ def _precise_service_payment_cost(order_id, start, end):
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
     from orders.financial_lock import lock_order_money
     from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
+    from orders.points_native_addon import verified_purchases
     from orders.points_service_payment import uses_native_payment
     from orders.points_settlement_test import verified_order_settlement_display
     from orders.precise_settlement import verify_plan
@@ -600,8 +601,11 @@ def _precise_service_payment_cost(order_id, start, end):
                 if order.settled_at and verified_order_settlement_display(order) != 'SETTLED':
                     return None
                 payment = order.points_redemption.payment
-                return {'provider': funding.wallet_provider_income if start <= payment.created_at < end else 0,
-                        'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0, 'gift_compensation': 0}
+                main = funding.wallet_provider_income if start <= payment.created_at < end else 0
+                addon = sum(split['provider_income'] for row, split in verified_purchases(order)
+                            if start <= row.buyer_transaction.created_at < end)
+                return {'provider': main + addon, 'coin_units_per_coin': COIN_HUNDREDTHS,
+                        'referral': 0, 'gift_compensation': 0}
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None

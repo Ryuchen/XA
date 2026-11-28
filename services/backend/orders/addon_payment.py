@@ -547,6 +547,7 @@ def payment_available(intent, *, actor):
     if not order:
         return False
     if intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS:
+        from .points_service_payment import uses_native_payment
         from .precise_addon import verify_purchase
         from wallet.services import WalletAddressingError
         try:
@@ -555,6 +556,16 @@ def payment_available(intent, *, actor):
             _authorization(actor, intent)
             _verify_intent(intent, order)
             verify_order_debit_links(order, table_exists=True)
+            if uses_native_payment(order):
+                from .points_business_access import service_order
+                from .points_native_addon import verify_purchase as verify_points_purchase
+
+                with transaction.atomic(), service_order(order.pk, phase='payment', addon=True) as locked:
+                    wallet = get_wallet(account_id=intent.buyer_id, user_id=locked.customer_id,
+                                        create=False, bind_missing=False)
+                    verify_points_purchase(locked, intent, wallet)
+                    _validate_unpaid(locked, intent, wallet, lock=False, allow_precise=True)
+                return True
             wallet = get_wallet(account_id=intent.buyer_id, user_id=order.customer_id, create=False, bind_missing=False)
             verify_purchase(order, intent, wallet, lock=False)
             _validate_unpaid(order, intent, wallet, lock=False, allow_precise=True)
@@ -688,7 +699,7 @@ def payment_available(intent, *, actor):
         return False
 
 def _recover_payment(intent_id, actor):
-    from .points_service_payment import needs_integrated_processing
+    from .points_service_payment import needs_integrated_processing, uses_native_payment
 
     try:
         with read_wallet_book():
@@ -705,8 +716,9 @@ def _recover_payment(intent_id, actor):
             order = intent.order
             if current.account_type == ClubAccount.AccountType.BOSS and order.business_cycle != current.business_cycle:
                 raise ValidationError('订单属于此前入店周期')
-            # Formal points payments have additional, lock-protected funding receipts.
-            if needs_integrated_processing(order):
+            # The native principal payment carries its original batches in its
+            # receipt. Older points paths can also depend on cross-store funding.
+            if needs_integrated_processing(order) and not uses_native_payment(order):
                 return None
             _verify_intent(intent, order)
             wallet = payment.buyer_transaction.wallet
@@ -824,9 +836,17 @@ def _pay(intent_id, *, actor, lifecycle=None):
         if (settings.WALLET_BOOK_WRITE_GATE_ENABLED and wallet
                 and wallet.coin_units_per_coin != (intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS)):
             raise AddonWalletUnitChanged()
+        from .points_service_payment import uses_native_payment
+        split = None
         if precise:
-            from .precise_addon import verify_purchase
-            verify_purchase(order, intent, wallet, lock=True)
+            if uses_native_payment(order):
+                if not formal:
+                    raise ValidationError('积分本金加购尚未开放')
+                from .points_native_addon import verify_purchase
+                split = verify_purchase(order, intent, wallet)
+            else:
+                from .precise_addon import verify_purchase
+                verify_purchase(order, intent, wallet, lock=True)
         fee, plan, lots, allocations = _validate_unpaid(order, intent, wallet, lock=True, allow_precise=precise)
         inviter_rate = 0
         units = wallet.coin_units_per_coin
@@ -842,7 +862,7 @@ def _pay(intent_id, *, actor, lifecycle=None):
         from engagement.funding_wallet import snapshot_payment_funding_terms
         benefit_terms = snapshot_payment_funding_terms(intent.buyer_id, paid_at)
         from .precise_addon import PRECISE_PRINCIPAL_SPLIT, precise_principal_split
-        split = precise_principal_split(intent)
+        split = split or precise_principal_split(intent)
         if split:
             benefit_terms[PRECISE_PRINCIPAL_SPLIT] = split
         payment = OrderAddonPayment.objects.create(intent=intent, buyer_transaction=debit, operator=actor,

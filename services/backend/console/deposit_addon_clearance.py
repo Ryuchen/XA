@@ -12,9 +12,11 @@ from wallet.money import COIN_HUNDREDTHS
 def addon_clearance(profile, wallet, *, now=None):
     """Return unsettled add-on segments and their actual closing timestamps."""
     from orders.addon_handover import current_responsibilities
+    from orders.addon_payment import verify_receipt
     from orders.models import (OrderAddonPayment, OrderAddonRefund,
                                OrderAddonSettlement, OrderSegmentAddonSettlement)
     from orders.settlement import SettlementError
+    from orders.points_service_payment import uses_native_payment
     from wallet.models import RefundDepositDeficit, Transaction
 
     now = now or timezone.now()
@@ -29,13 +31,20 @@ def addon_clearance(profile, wallet, *, now=None):
     ).select_related('intent__order').distinct().order_by('pk')
     timestamps, income_transaction_ids, pending, needs_review = [], [], 0, False
     for payment in payments:
-        precise = None
+        precise_amount = None
+        order = payment.intent.order
+        native = uses_native_payment(order) and payment.coin_units_per_coin == COIN_HUNDREDTHS
         try:
-            if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+            if native:
+                from orders.precise_addon import original_principal_split
+
+                verify_receipt(payment)
+                precise_amount = original_principal_split(payment)['provider_income']
+                shares = [{'segment_id': payment.intent.segment_id}]
+            elif payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from orders.precise_addon import amounts_for_order
                 from orders.precise_settlement import verify_plan
                 from orders.precise_settlement_models import OrderPreciseSettlement
-                order = payment.intent.order
                 plan = OrderPreciseSettlement.objects.filter(order=order).first()
                 if not plan:
                     raise SettlementError('加购结清缺少原百分位主单')
@@ -44,6 +53,7 @@ def addon_clearance(profile, wallet, *, now=None):
                 precise = next((line for line in addons.lines if line.payment.pk == payment.pk), None) if addons else None
                 if not precise:
                     raise SettlementError('加购结清缺少原百分位加购')
+                precise_amount = precise.provider
                 returned = sum(payment.refund_records.values_list('amount', flat=True))
                 shares = ([{'segment_id': payment.intent.segment_id}]
                           if returned < payment.intent.amount else [])
@@ -53,8 +63,8 @@ def addon_clearance(profile, wallet, *, now=None):
             needs_review = True
             continue
         expected = defaultdict(int)
-        if precise:
-            expected[payment.intent.segment_id] = precise.provider
+        if precise_amount is not None:
+            expected[payment.intent.segment_id] = precise_amount
         else:
             for share in shares:
                 if share['provider_id'] == account_id:
@@ -72,7 +82,6 @@ def addon_clearance(profile, wallet, *, now=None):
             # add-on row. Verify the accepted history and the person's real
             # service settlement, rather than inventing an add-on payout.
             from datetime import timedelta
-            from orders.addon_payment import verify_receipt
             from orders.models import OrderSegmentPersonSettlement
             from .deposit_clearance import verified_segment_credit
             order = payment.intent.order
@@ -128,7 +137,6 @@ def addon_clearance(profile, wallet, *, now=None):
                     if row.precise_settlement_id or row.order_settlement_id else
                     row.refund_settlement.posting.points_refund.redemption.order_id if row.refund_settlement_id else None)
                 try:
-                    from orders.addon_payment import verify_receipt
                     from wallet.models import ProviderReport
                     verify_receipt(payment)
                     valid_zero = (refunds and sum(item.amount for item in refunds) == payment.intent.amount
@@ -153,7 +161,7 @@ def addon_clearance(profile, wallet, *, now=None):
         for segment_id, amount in expected.items():
             rows = records.pop(segment_id, [])
             if not rows:
-                if amount:
+                if amount or native:
                     pending += 1
                 continue
             if len(rows) != 1:
@@ -161,6 +169,16 @@ def addon_clearance(profile, wallet, *, now=None):
                 continue
             row = rows[0]
             income = row.income_transaction
+            if native and (
+                    not isinstance(row, OrderAddonSettlement) or not row.order_settlement_id
+                    or row.order_settlement.order_id != order.pk
+                    or row.order_settlement.redemption_id != order.points_redemption.pk
+                    or not row.order_settlement.persons.filter(
+                        segment_id=segment_id, report_id=row.report_id, settled_at=row.settled_at).exists()
+                    or (income and (income.coin_units_per_coin != COIN_HUNDREDTHS
+                                    or income.created_at < row.settled_at))):
+                needs_review = True
+                continue
             if (row.amount != amount or not row.settled_at or timezone.is_naive(row.settled_at)
                     or row.settled_at > now or row.settled_at < payment.paid_at):
                 needs_review = True

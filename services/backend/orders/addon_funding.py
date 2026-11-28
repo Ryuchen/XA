@@ -12,6 +12,7 @@ from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import OrderAddonPayment
 from .points_funding_plan import PointsFundingPlanError
 
@@ -22,6 +23,7 @@ class AddonFundingPart:
     provider_account_id: int
     segment_id: int
     provider_income_units: int
+    wallet_income: int | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class CombinedAddonFunding:
     main_deductions: tuple
     store_income_units: int
     additional_store_funding_units: int
+    wallet_addon_shop_income: int = 0
 
 
 def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_aftersale=False):
@@ -77,8 +80,12 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
     except ValidationError as exc:
         raise PointsFundingPlanError('加购付款或退款的资金依据尚未接通') from exc
     from .addon_handover import assert_no_pending_handover, current_responsibilities
+    from .points_service_payment import uses_native_payment
+    from .precise_addon import original_principal_split
+    native = uses_native_payment(order)
     parts = []
     paid = principal = gift = compensation = inviter_income = recovery = 0
+    wallet_addon_shop_income = 0
     main_deductions = defaultdict(int)
     deduction_events = []
     for payment in payments:
@@ -114,6 +121,15 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
                     raise PointsFundingPlanError('加购退款押金扣减记录待核对') from exc
         sources = {kind: sum(row.amount - row.refunded_amount for row in payment.allocations.filter(kind=kind))
                    for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
+        exact = None
+        if native:
+            exact = original_principal_split(payment)
+            if (not exact or refunds or deductions or payment.handovers.exists()
+                    or len(responsibilities) != 1 or sources['PREPAID'] != exact['amount']
+                    or sources['GIFT'] or sources['COMPENSATION']):
+                raise PointsFundingPlanError('积分加购的百分位资金待核对')
+            sources['PREPAID'] = convert_coin_units(exact['amount'], COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+            wallet_addon_shop_income += exact['shop_income']
         net_principal = sources['PREPAID']
         net_coin = payment.intent.amount - sum(row.amount for row in refunds)
         retained = sum(row['income'] for row in responsibilities)
@@ -125,7 +141,8 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
         for row in responsibilities:
             key = (row['segment_id'], row['provider_id'])
             grouped[key] = grouped.get(key, 0) + row['income']
-        parts.extend(AddonFundingPart(payment.pk, account_id, segment_id, amount)
+        parts.extend(AddonFundingPart(payment.pk, account_id, segment_id, amount,
+                                      wallet_income=exact['provider_income'] if exact else None)
                      for (segment_id, account_id), amount in grouped.items())
         paid += net_coin
         principal += net_principal
@@ -192,4 +209,4 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
         addon_inviter_income_units=inviter_income, addon_provider_recovery_units=recovery,
         main_deductions=tuple(sorted(main_deductions.items())),
         store_income_units=cash_margin + funding,
-        additional_store_funding_units=funding)
+        additional_store_funding_units=funding, wallet_addon_shop_income=wallet_addon_shop_income)

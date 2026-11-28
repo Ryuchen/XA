@@ -347,12 +347,22 @@ def _addon_fee_scope(order, addons, fees):
     payment_id = plan.payment_id if plan else None
     if plan is None:
         plan = getattr(order, 'points_settlement', None)
-        if plan is None or plan.redemption_id:
+        if plan is None:
             return False
-        payment = _original_cash_payment(order)
-        if payment is None or not _verify_funded_addons(order, plan, addons):
-            return False
-        payment_id = payment.pk
+        if plan.redemption_id:
+            from .platform_service_fee_points import fee_for_settled_points
+            from .points_service_payment import uses_native_payment
+
+            payment_id = plan.redemption.payment_id
+            main = next((fee for fee in fees if fee.payment_id == payment_id and not fee.addon_settlement_id), None)
+            if not uses_native_payment(order) or main is None or fee_for_settled_points(main)[0] is None:
+                return False
+            funded = False
+        else:
+            payment = _original_cash_payment(order)
+            if payment is None or not _verify_funded_addons(order, plan, addons):
+                return False
+            payment_id = payment.pk
     else:
         from .precise_settlement import verify_plan
 

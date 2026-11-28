@@ -250,6 +250,10 @@ def preview_locked(case_id, *, refund_equivalent_units):
             raise ValidationError('积分订单协商预览尚未开放')
     order = Order.objects.select_for_update().get(pk=case_row['order_id'])
     case = AfterSale.objects.select_for_update().get(pk=case_id, order=order)
+    from .points_service_payment import uses_native_payment
+
+    if uses_native_payment(order) and order.addon_intents.filter(payment__isnull=False).exists():
+        raise ValidationError('百分位积分主单与加购的组合退款尚未开放')
     scope = case.affected_provider_account_ids
     if (case.status != 'OPEN' or order.status not in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
             or case.account_id != order.customer_account_id or not order.in_service_at or not case.created_at

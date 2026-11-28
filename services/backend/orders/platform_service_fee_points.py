@@ -10,11 +10,11 @@ from stores.db import transaction
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .financial_lock import lock_existing_order_money
-from .models import Order, OrderPointsRefundSettlement, OrderPointsSettlement, PlatformServiceFeeAccrual
+from .models import Order, OrderAddonPayment, OrderPointsRefundSettlement, OrderPointsSettlement, PlatformServiceFeeAccrual
 from .platform_service_fee import (
-    POLICY_VERSION, RATE_BPS, _accrue, _original_order_basis, _supported_solo_payment, fee_hundredths,
+    POLICY_VERSION, RATE_BPS, _accrue, _addon_basis, _original_order_basis, _supported_solo_payment, fee_hundredths,
 )
-from .points_service_payment import MARKER
+from .points_service_payment import MARKER, uses_native_payment
 from .points_service_refund import _plan
 from .settlement import SettlementError
 
@@ -68,14 +68,30 @@ def record_points_at_settlement(order, redemption):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     store = current_store()
-    if (not store or order._state.db != current_database() or not _supported_solo_payment(order)
-            or order.addon_intents.filter(payment__isnull=False).exists()):
+    if not store or order._state.db != current_database() or not _supported_solo_payment(order):
         return
+    addons = list(OrderAddonPayment.objects.filter(intent__order=order)
+                  .select_related('intent', 'buyer_transaction__wallet').order_by('pk'))
+    if addons and not uses_native_payment(order):
+        return
+    receipts = {}
+    if addons:
+        from .points_settlement_test import verified_order_settlement_display
+
+        if verified_order_settlement_display(order) != 'SETTLED':
+            return
+        receipts = {row.payment_id: row for row in order.points_settlement.addon_settlements.all()}
+        if set(receipts) != {addon.pk for addon in addons}:
+            return
     try:
         original, net = _basis(order, redemption, order.settled_at)
     except (SettlementError, ValidationError, ValueError):
         original, net = _original_order_basis(order, deal_units=redemption.deal_units), None
     _accrue(store, order, redemption.payment, order.settled_at, original=original, net_original=net)
+    for addon in addons:
+        original, net = _addon_basis(addon, order.settled_at)
+        _accrue(store, order, addon.buyer_transaction, order.settled_at, original=original, net_original=net,
+                addon_settlement=receipts[addon.pk])
 
 
 def fee_for_settled_points(fee):
@@ -93,7 +109,8 @@ def fee_for_settled_points(fee):
                     or (original, net) != (fee.original_coin_hundredths, fee.net_original_coin_hundredths)
                     or fee.reversals.exists()):
                 raise ValueError('积分原结算或计提凭证待核对')
-            scope = service_order(order.pk, phase='settlement') if configured() else nullcontext()
+            addon = order.addon_intents.filter(payment__isnull=False).exists()
+            scope = service_order(order.pk, phase='settlement', addon=addon) if configured() else nullcontext()
             with scope:
                 if verified_order_settlement_display(order) != 'SETTLED':
                     raise ValueError('积分原结算到账待核对')

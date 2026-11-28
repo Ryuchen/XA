@@ -36,7 +36,14 @@ def precise_principal_split(intent):
 
 
 def original_principal_split(payment):
-    expected = precise_principal_split(payment.intent)
+    order = payment.intent.order
+    from .points_service_payment import uses_native_payment
+    native = uses_native_payment(order) and payment.intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS
+    if native:
+        from .points_native_addon import original_split
+        expected = original_split(order, payment.intent)
+    else:
+        expected = precise_principal_split(payment.intent)
     if not isinstance(payment.benefit_terms, dict):
         raise ValidationError('加购原百分位比例分账待核对')
     recorded = payment.benefit_terms.get(PRECISE_PRINCIPAL_SPLIT)
@@ -44,8 +51,7 @@ def original_principal_split(payment):
             or payment.inviter_id or payment.funding_required or payment.intent.gift or payment.intent.compensation
             or payment.principal != payment.intent.amount))):
         raise ValidationError('加购原百分位比例分账待核对')
-    if expected:
-        order = payment.intent.order
+    if expected and not native:
         plan = OrderPreciseSettlement.objects.filter(order=order, coin_units_per_coin=COIN_HUNDREDTHS).first()
         if not plan:
             raise ValidationError('加购缺少原百分位主单分账')

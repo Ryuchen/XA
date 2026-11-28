@@ -7,7 +7,7 @@ from .models import OrderAddonPayment, OrderAddonSettlement
 from .points_funding_plan import PointsFundingPlanError
 from .settlement import SettlementError
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
 
 def enabled(order=None):
@@ -76,17 +76,23 @@ def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None)
     main_by_report = {person.report_id: person for person in persons}
     for row in rows:
         part, tx = expected.get((row.payment_id, row.segment_id)), row.income_transaction
-        if (not part or row.amount != part.provider_income_units or row.report_id not in main_by_report
+        if not part:
+            raise SettlementError('已结算加购缺少原付款和履约段')
+        native = part.wallet_income is not None
+        amount = part.wallet_income if native else part.provider_income_units
+        units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
+        if (row.amount != amount or row.report_id not in main_by_report
                 or row.report.order_id != order.pk or row.report.provider_account_id != part.provider_account_id
                 or main_by_report[row.report_id].segment_id != part.segment_id
                 or main_by_report[row.report_id].settled_at != row.settled_at):
             raise SettlementError('已结算加购收益已变化，请核对')
         if row.amount:
             if (not tx or tx.order_id != order.pk or tx.wallet.account_id != part.provider_account_id
-                    or tx.wallet.user_id != row.report.provider_id or tx.coin_units_per_coin != LEGACY_COIN_UNITS
+                    or tx.wallet.user_id != row.report.provider_id or tx.coin_units_per_coin != units
                     or tx.tx_type != Transaction.TxType.INCOME or tx.status != Transaction.Status.SUCCESS
                     or tx.remark != f'订单收入：{order.order_no} 加购 {part.payment_id}'
                     or tx.amount != row.amount or tx.balance_after != tx.balance_before + tx.amount
+                    or (native and not row.payment.paid_at <= row.settled_at <= tx.created_at)
                     or tx.reversal_of_id or tx.reversals.exists()):
                 raise SettlementError('加购收益流水待核对')
         elif tx:
@@ -104,15 +110,18 @@ def settle_person_addons(order, settlement, parts, *, snapshot, assignment, repo
             continue
         if part.segment_id != snapshot.segment_id:
             raise SettlementError('加购履约段与陪玩报单不一致')
-        income = _credit_wallet(order=order, amount=part.provider_income_units, tx_type=Transaction.TxType.INCOME,
+        native = part.wallet_income is not None
+        amount = part.wallet_income if native else part.provider_income_units
+        units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
+        income = _credit_wallet(order=order, amount=amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no} 加购 {part.payment_id}', event='order.addon_settle.provider',
             trace_id=trace_id, user_id=assignment.provider_id, account_id=assignment.provider_account_id,
-            log_after_commit=True)
+            log_after_commit=True, coin_units_per_coin=units)
         if income:
             hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
-                                 apply_without_hold=True)
+                                 apply_without_hold=True, allow_precise_earnings_deposit=native)
         from .models import OrderPointsRefundSettlement
         parent = ({'refund_settlement': settlement} if isinstance(settlement, OrderPointsRefundSettlement)
                   else {'order_settlement': settlement})
         OrderAddonSettlement.objects.create(payment_id=part.payment_id, segment_id=part.segment_id, **parent,
-            report=report, amount=part.provider_income_units, income_transaction=income, settled_at=now)
+            report=report, amount=amount, income_transaction=income, settled_at=now)

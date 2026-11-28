@@ -278,7 +278,7 @@ def verified_initial_person(order, assignment):
         deduction = deductions_at(order).get(assignment.provider_account_id, 0)
         wallet_income = None
         if uses_native_payment(order):
-            if not settlement.redemption_id or deduction or order.addon_intents.filter(payment__isnull=False).exists():
+            if not settlement.redemption_id or deduction:
                 return True, None
             split = verify_native_split(order, settlement.redemption, assignment, snapshot.income_at_entry)
             wallet_income = split['provider_income']

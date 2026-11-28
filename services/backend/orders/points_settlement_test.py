@@ -158,9 +158,9 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
     if not funding.fully_funded:
         return []
     native = uses_native_payment(order)
-    if native and (addon or plan.additional_store_funding_units or order.inviter_id or order.inviter_account_id
+    if native and (plan.additional_store_funding_units or order.inviter_id or order.inviter_account_id
                    or plan.wallet_provider_income is None or plan.wallet_store_income is None):
-        raise SettlementError('百分位积分订单的补资、加购或推荐收益待核对')
+        raise SettlementError('百分位积分订单的补资或推荐收益待核对')
     units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     main_deductions = dict(addon.main_deductions) if addon else {}
 
@@ -343,8 +343,10 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         addon_rounding = sum(row.rounding_surplus for row in addon_refunds)
         if addon_rounding > facts[8] or any(row.rounding_transaction_id for row in addon_refunds):
             raise SettlementError('加购退款取整差额资金待核对')
-        settlement.store_transaction = _credit_wallet(order=order,
-            amount=plan.wallet_store_income if native else facts[8] - addon_rounding,
+        store_income = facts[8] - addon_rounding
+        if native:
+            store_income = plan.wallet_store_income + (addon.wallet_addon_shop_income if addon else 0)
+        settlement.store_transaction = _credit_wallet(order=order, amount=store_income,
             tx_type=Transaction.TxType.SHOP_INCOME, coin_units_per_coin=units, remark=f'平台收入：{order.order_no}',
             event='order.points_settle.store', trace_id=trace_id, platform=True, log_after_commit=bool(addon) or native)
         for refund in addon_refunds:
@@ -480,7 +482,7 @@ def verified_person_settlement_display(report):
                 _verify_person(order, person, snapshot, assignment,
                                deduction=main_deductions.get(assignment.provider_account_id, 0),
                                wallet_income=plan.wallet_provider_income)
-            if is_points and not addon:
+            if is_points and (not addon or uses_native_payment(order)):
                 income_ids = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME,
                     status=Transaction.Status.SUCCESS, remark=f'订单收入：{order.order_no}').values_list('pk', flat=True))
                 if income_ids != {person.income_transaction_id for person in people if person.income_transaction_id}:
@@ -490,6 +492,14 @@ def verified_person_settlement_display(report):
                 settled_segments = {person.segment_id for person in people}
                 if addon_ids != {(part.payment_id, part.segment_id) for part in addon.addon_parts if part.segment_id in settled_segments}:
                     return 'REVIEW', None
+                if uses_native_payment(order):
+                    actual_addons = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME,
+                        status=Transaction.Status.SUCCESS, remark__startswith=f'订单收入：{order.order_no} 加购 ')
+                        .values_list('pk', flat=True))
+                    linked_addons = set(settlement.addon_settlements.exclude(income_transaction=None)
+                        .values_list('income_transaction_id', flat=True))
+                    if actual_addons != linked_addons:
+                        return 'REVIEW', None
             final = bool(order.settled_at)
             if final and len(people) != len(snapshots):
                 return 'REVIEW', None
@@ -503,6 +513,8 @@ def verified_person_settlement_display(report):
             store_income = plan.wallet_store_income if native else facts[8] - addon_rounding
             if store_income is None:
                 return 'REVIEW', None
+            if native and addon:
+                store_income += addon.wallet_addon_shop_income
             for tx, amount, kind in ((settlement.inviter_transaction, facts[7], Transaction.TxType.INCOME),
                                      (settlement.store_transaction, store_income, Transaction.TxType.SHOP_INCOME)):
                 if not final or not amount:
@@ -515,7 +527,11 @@ def verified_person_settlement_display(report):
                         or tx.balance_after != tx.balance_before + tx.amount):
                     return 'REVIEW', None
                 if kind == Transaction.TxType.SHOP_INCOME:
-                    if not tx.wallet.user or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME:
+                    if (not tx.wallet.user or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
+                            or (native and addon and (
+                                tx.wallet.account_id or tx.created_at < settlement.finalized_at
+                                or settlement.addon_settlements.filter(
+                                    income_transaction__created_at__gt=tx.created_at).exists()))):
                         return 'REVIEW', None
                 elif ((order.inviter_id and tx.wallet.user_id != order.inviter_id)
                       or (order.inviter_account_id and tx.wallet.account_id != order.inviter_account_id)):
@@ -585,11 +601,12 @@ def verified_order_settlement_display(order):
     return 'WAITING'
 
 
-def native_provider_income_display(order, account_id, user_id, *, report=None):
+def native_provider_income_display(order, account_id, user_id, *, report=None, include_addons=True):
     """Read the frozen precise earnings and any actual credit for this provider."""
     from django.db import DatabaseError
     from rest_framework.exceptions import ValidationError
     from .financial_lock import lock_existing_order_money
+    from .points_native_addon import verified_purchases
 
     data = {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': None, 'posted_income': None, 'posted_at': None}
     try:
@@ -615,6 +632,8 @@ def native_provider_income_display(order, account_id, user_id, *, report=None):
             if status == 'REVIEW' or (locked.settled_at and not posted_at):
                 return data
             expected = plan.wallet_provider_income
+            if include_addons:
+                expected += sum(split['provider_income'] for _, split in verified_purchases(locked))
             return {**data, 'expected_income': expected, 'posted_income': expected if posted_at else None,
                     'posted_at': posted_at}
     except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist,

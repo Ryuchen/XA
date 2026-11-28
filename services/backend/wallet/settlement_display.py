@@ -268,6 +268,7 @@ def precise_order_income(order):
         from orders.financial_lock import lock_existing_order_money
         from orders.models import Order
         from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
+        from orders.points_native_addon import verified_purchases
         from orders.points_settlement_test import verified_order_settlement_display
         from orders.settlement import SettlementError
         from stores.db import transaction
@@ -280,7 +281,10 @@ def precise_order_income(order):
                 plan = plan_verified_order(locked.pk, allow_finalized=True)
                 if locked.settled_at and verified_order_settlement_display(locked) != SETTLED:
                     return data
-                return {**data, 'provider_income': plan.wallet_provider_income, 'shop_income': plan.wallet_store_income}
+                purchases = verified_purchases(locked)
+                return {**data,
+                        'provider_income': plan.wallet_provider_income + sum(split['provider_income'] for _, split in purchases),
+                        'shop_income': plan.wallet_store_income + sum(split['shop_income'] for _, split in purchases)}
         except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist):
             return data
     if order.is_gift_snapshot:
@@ -341,7 +345,7 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
     from orders.points_service_payment import uses_native_payment
     if uses_native_payment(order):
         from orders.points_settlement_test import native_provider_income_display
-        return native_provider_income_display(order, account_id, user_id, report=report)
+        return native_provider_income_display(order, account_id, user_id, report=report, include_addons=include_addons)
     funded = _precise_direct_subsidy(order)
     if funded and (funded.assignment.provider_account_id, funded.assignment.provider_id) == (account_id, user_id):
         from .reporting import report_has_valid_order_share

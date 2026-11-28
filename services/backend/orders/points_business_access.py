@@ -37,18 +37,20 @@ def formal_service_read_candidate(order, *, phase):
 
 @contextmanager
 def formal_service_read_scope_locked(order, *, phase):
-    """Reenter the plain service capability after locking the tenant order."""
+    """Reenter the applicable service capability after locking the tenant order."""
     from .addon_settlement import has_paid_addons
     from .models import Order, OrderOriginalShareTransfer
+    from .points_service_payment import uses_native_payment
+    addon = has_paid_addons(order)
     if (not configured() or not formal_service_read_candidate(order, phase=phase)
             or order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists()
-            or has_paid_addons(order)
+            or (addon and not uses_native_payment(order))
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
         yield False
         return
     from .financial_lock import lock_existing_order_money
     lock_existing_order_money()
-    with service_order(order.pk, phase=phase):
+    with service_order(order.pk, phase=phase, addon=addon):
         yield True
 
 

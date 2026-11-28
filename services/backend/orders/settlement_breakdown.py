@@ -505,6 +505,10 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
             confirmation_coin_units_per_coin=COIN_HUNDREDTHS, payment__isnull=False).exists():
         return None
     from wallet.settlement_display import _precise_projection
+    from .points_service_payment import uses_native_payment
+
+    if uses_native_payment(order):
+        return _native_points_addon_parts(order, account, segments[0], legacy_user, unknowns)
     projection = _precise_projection(order)
     if not projection:
         return None
@@ -518,22 +522,67 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
                for row in plan.addon_settlements.select_related('income_transaction__wallet')}
     if plan.finalized_at and set(settled) != {row.payment.pk for row in addons.lines}:
         return None
+    entries = [(None, share.provider_income - addons.main_deduction, share.income_transaction)]
+    entries.extend((row.payment, row.provider, settled.get(row.payment.pk)) for row in addons.lines)
+    return _precise_credit_lines(order, account, segments[0], share.assignment_id, plan.finalized_at,
+                                 plan.coin_units_per_coin, entries, unknowns)
+
+
+def _native_points_addon_parts(order, account, segment, legacy_user, unknowns):
+    from django.core.exceptions import ObjectDoesNotExist, MultipleObjectsReturned
+    from django.db import DatabaseError
+    from rest_framework.exceptions import ValidationError
+    from stores.db import transaction
+    from .financial_lock import lock_existing_order_money
+    from .points_funding_plan import PointsFundingPlanError, plan_verified_order
+    from .points_native_addon import verified_purchases
+    from .points_settlement_test import verified_order_settlement_display
+    from .settlement import SettlementError
+
+    try:
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            lock_existing_order_money()
+            assignment = locked.providers.get()
+            if not _identity_matches(assignment, account, legacy_user):
+                return None
+            funding = plan_verified_order(locked.pk, allow_finalized=True)
+            purchases = verified_purchases(locked)
+            if any(split['segment_id'] != segment.pk for _, split in purchases):
+                return None
+            main_transaction = None
+            credits = {}
+            if locked.settled_at:
+                if verified_order_settlement_display(locked) != 'SETTLED':
+                    return None
+                settlement = locked.points_settlement
+                main_transaction = settlement.persons.get(segment=segment).income_transaction
+                credits = {row.payment_id: row.income_transaction
+                           for row in settlement.addon_settlements.select_related('income_transaction__wallet')}
+            entries = [(None, funding.wallet_provider_income, main_transaction)]
+            entries.extend((payment, split['provider_income'], credits.get(payment.pk)) for payment, split in purchases)
+            return _precise_credit_lines(locked, account, segment, assignment.pk, locked.settled_at,
+                                         COIN_HUNDREDTHS, entries, unknowns)
+    except (DatabaseError, ObjectDoesNotExist, MultipleObjectsReturned, PointsFundingPlanError,
+            SettlementError, ValidationError):
+        return None
+
+
+def _precise_credit_lines(order, account, segment, assignment_id, settled_at, units, entries, unknowns):
     results = []
-    for kind, payment, amount, tx in (
-        ('MAIN', None, share.provider_income - addons.main_deduction, share.income_transaction),
-        *(('ADDON', row.payment, row.provider, settled.get(row.payment.pk)) for row in addons.lines),
-    ):
-        posted = amount if plan.finalized_at else 0
+    for payment, amount, tx in entries:
+        kind = 'ADDON' if payment else 'MAIN'
+        posted = amount if settled_at else 0
         frozen, hold_refs, hold_unknowns = _hold_facts(tx, order=order, account_id=account.pk)
         refs = ([_transaction_ref(tx, kind)] if tx else []) + hold_refs
         unknowns.extend(hold_unknowns)
-        line_id = f'addon:{payment.pk}:{segments[0].pk}' if payment else f'main:{segments[0].pk}'
-        line = _line(line_id=line_id, kind=kind, segment=segments[0], payment=payment,
-            net=amount, pending=amount - posted, frozen=frozen, posted=posted, assignment_id=share.assignment_id,
+        line_id = f'addon:{payment.pk}:{segment.pk}' if payment else f'main:{segment.pk}'
+        line = _line(line_id=line_id, kind=kind, segment=segment, payment=payment,
+            net=amount, pending=amount - posted, frozen=frozen, posted=posted, assignment_id=assignment_id,
             transactions=refs, amount_basis='VERIFIED_ORDINARY_SETTLEMENT', unknown_rows=hold_unknowns)
         results.append({'main_net' if kind == 'MAIN' else 'net': amount, 'pending': amount - posted,
             'posted': posted, 'frozen': frozen, 'lines': [line], 'transactions': refs,
-            'coin_units_per_coin': plan.coin_units_per_coin})
+            'coin_units_per_coin': units})
     main, *addon_results = results
     return main, {
         **{key: (sum(item[key] for item in addon_results)
@@ -541,7 +590,7 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
            for key in ('net', 'pending', 'posted', 'frozen')},
         'lines': [line for item in addon_results for line in item['lines']],
         'transactions': [tx for item in addon_results for tx in item['transactions']],
-        'coin_units_per_coin': plan.coin_units_per_coin,
+        'coin_units_per_coin': units,
     }
 
 

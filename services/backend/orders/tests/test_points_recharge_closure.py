@@ -539,6 +539,141 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
                     transaction.set_rollback(True)
 
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_native_points_principal_addon_debits_and_settles_in_hundredths(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.utils import timezone
+
+        from common.mysql_test_support import mysql_settlement_time
+        from console.deposit_addon_clearance import addon_clearance
+        from console.deposit_points_clearance import verified_initial_person
+        from console.roi_period import service_payment_cost
+        from engagement.confirmation import process_order
+        from orders.models import GameCategory, OrderAddonConsumption, ServiceAddonConfiguration, ServiceAddonPriceOption
+        from orders.tests.factories import make_service
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from orders.tests.test_release_flow import screenshot
+        from stores.db import transaction
+        from wallet.models import ProviderReport
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        self.store = self.second
+        PlatformServiceFeeTests.authorize_store(self)
+        self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10)
+        with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            order = self.order
+            assignment = order.providers.get()
+            game = GameCategory.objects.create(name='积分主单的本金加购')
+            self.service.game_category = game
+            self.service.save(update_fields=['game_category'])
+            addon = make_service(name='本金加购', game_category=game, is_addon=True)
+            configuration = ServiceAddonConfiguration.objects.create(service=self.service, addon=addon,
+                enabled=True, conditions='', condition_mode='NONE', version=1)
+            ServiceAddonPriceOption.objects.create(configuration=configuration, unit='HOUR', price=170)
+            player = APIClient(HTTP_HOST=self.admin_host,
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
+            order_api = f'/api/orders/orders/{order.pk}/'
+            result = player.post(order_api + 'start/', {'entry_image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+            intents = order_api + 'addons/intents/'
+            terms = {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1,
+                'configuration_version': 1, 'provider_account_id': assignment.provider_account_id,
+                'request_id': 'native-points-principal-addon', 'expected_amount': 1700,
+                'coin_units_per_coin': 100, 'gift_balance_amount': 0, 'compensation_balance_amount': 0}
+            result = self.client.post(intents, terms, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertTrue(result.data['data']['payment_available'], result.data)
+            path = intents + str(result.data['data']['id']) + '/pay/'
+            result = self.client.post(path, {}, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+            payment = order.addon_intents.get().payment
+            self.assertEqual((payment.buyer_transaction.amount, payment.coin_units_per_coin), (-1700, 100))
+            replay = self.client.post(path, {}, format='json')
+            self.assertEqual(replay.data['data']['payment_id'], payment.pk, replay.data)
+            self.assertTrue(pause_wallet_writes('native-points-addon-replay'))
+            replay = self.client.post(path, {}, format='json')
+            self.assertEqual(replay.data['data']['payment_id'], payment.pk, replay.data)
+            self.assertTrue(resume_wallet_writes('native-points-addon-replay', expected_coin_units=100))
+            second = self.client.post(intents, {**terms, 'request_id': 'native-points-addon-new-intent'}, format='json')
+            self.assertEqual(second.status_code, 200, second.data)
+            self.assertFalse(second.data['data']['payment_available'])
+            secondary_path = intents + str(second.data['data']['id']) + '/pay/'
+            refused = self.client.post(secondary_path, {}, format='json')
+            self.assertEqual(refused.status_code, 400, refused.data)
+            self.wallet.refresh_from_db()
+            self.assertEqual(self.wallet.balance, 76900)
+            self.assertFalse(order.platform_service_fees.exists())
+            pending = player.get(order_api + 'settlement-breakdown/').data['data']
+            self.assertEqual((pending['coin_units_per_coin'], pending['totals']['pending_income_raw']), (100, 2976))
+
+            result = player.post(order_api + 'complete/', {'completion_image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+            report = ProviderReport.objects.get(order=order)
+            result = player.post(f'/api/wallet/reports/{report.pk}/images/',
+                {'kind': 'RESULT', 'image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+            result = player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            admin = self.native_points_staff('order:view', 'order:platform_fee_view', 'report:view', 'report:audit')
+            result = admin.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            report.refresh_from_db()
+            matured = report.submitted_at + timedelta(hours=73)
+            fee_url = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+            period_url = '/api/admin/orders/platform-service-fees/'
+            month = {'month': timezone.localtime(matured).strftime('%Y-%m')}
+            with mysql_settlement_time(matured), patch('django.utils.timezone.now', return_value=matured):
+                process_order(order.pk)
+                process_order(order.pk)
+                detail = admin.get(fee_url).data['data']
+                period = admin.get(period_url, month).data['data']
+                self.assertEqual((period['status'], period['net_coin_hundredths'], period['net_coins']),
+                                 ('VERIFIED', 32, 0))
+                with transaction.atomic():
+                    order.platform_service_fees.filter(addon_settlement__isnull=False).delete()
+                    missing = admin.get(period_url, month).data['data']
+                    self.assertEqual((missing['status'], missing['pending_accrual_order_ids']),
+                                     ('REVIEW', [order.pk]))
+                    self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    order.transactions.filter(tx_type='INCOME', amount=1581).update(coin_units_per_coin=10)
+                    self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    order.transactions.filter(tx_type='INCOME', amount=1581).update(
+                        created_at=matured - timedelta(minutes=1))
+                    self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+            ledger = list(order.transactions.filter(tx_type__in=['PAY', 'INCOME', 'SHOP_INCOME'])
+                .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin'))
+            self.assertEqual(ledger, [('PAY', -1400, 100), ('INCOME', 1395, 100),
+                                     ('INCOME', 1581, 100), ('SHOP_INCOME', 124, 100)])
+            settlement = payment.settlements.get()
+            self.assertEqual((settlement.amount, settlement.income_transaction.amount), (1581, 1581))
+            order.refresh_from_db()
+            clearance = addon_clearance(assignment.provider.escort_profile, settlement.income_transaction.wallet, now=matured)
+            self.assertEqual((clearance['pending'], clearance['needs_review'], clearance['income_transaction_ids']),
+                             (0, False, [settlement.income_transaction_id]))
+            self.assertEqual(verified_initial_person(order, assignment), (True, order.points_settlement.persons.get()))
+            self.assertEqual(OrderAddonConsumption.objects.get(payment=payment).principal_units, 170)
+            shown = admin.get(f'/api/admin/orders/{order.pk}/').data['data']
+            self.assertEqual((shown['provider_income'], shown['shop_income'], shown['coin_units_per_coin']),
+                             (2976, 124, 100))
+            breakdown = player.get(order_api + 'settlement-breakdown/').data['data']
+            self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw'],
+                              breakdown['addon_earnings'][0]['net_income_raw']), (100, 2976, 1581))
+            paid_at = payment.buyer_transaction.created_at
+            self.assertEqual(service_payment_cost(order, paid_at, paid_at + timedelta(seconds=1)),
+                             {'provider': 1581, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+            self.assertEqual(list(order.platform_service_fees.order_by('pk')
+                .values_list('payment_id', 'addon_settlement_id', 'fee_coin_hundredths')),
+                [(order.points_redemption.payment_id, None, 15),
+                 (payment.buyer_transaction_id, settlement.pk, 17)])
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', 32))
+
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
                        NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_points_refund_before_settlement_accrues_on_the_actual_assets_returned(self):
