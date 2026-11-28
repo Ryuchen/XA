@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
@@ -19,6 +19,67 @@ STORE_HEADERS = [(b'host', b'sl.esports.club')]
 
 @override_settings(CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class ReleaseWebSocketTest(TransactionTestCase):
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_queued_order_amounts_refresh_across_wallet_contract_changes(self):
+        from orders.models import OrderProvider
+        from orders.notifier import _notify_order_update
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
+        boss, provider, staff = make_user(), make_provider(), make_console_user(['order:view'])
+        boss_account, provider_account, staff_account = [
+            get_or_create_account_for_legacy_user(user) for user in (boss, provider, staff)
+        ]
+        staff.admin_membership.account = staff_account
+        staff.admin_membership.save(update_fields=['account'])
+        order = make_order(boss, provider=provider, customer_account=boss_account, provider_account=provider_account,
+                           business_cycle=boss_account.business_cycle, amount=1270, dispatch_route='STAFF',
+                           status='PENDING', payment_status='PAID', reject_count=2)
+        OrderProvider.objects.create(order=order, provider=provider, provider_account=provider_account,
+                                     provider_business_cycle=provider_account.business_cycle)
+        tokens = [issue_account_tokens(account)[0] for account in (boss_account, provider_account, staff_account)]
+        refresh = {'id': order.pk, 'status': 'PENDING'}
+        staff_refresh = {**refresh, 'dispatch_route': 'STAFF', 'payment_status': 'PAID', 'reject_count': 2}
+
+        def capture():
+            with patch('orders.notifier.get_channel_layer') as get_layer:
+                send = get_layer.return_value.group_send = AsyncMock()
+                _notify_order_update(order)
+            return [call.args for call in send.await_args_list]
+
+        async def verify():
+            sockets = [WebsocketCommunicator(application, f'/ws/orders/?token={token}', headers=STORE_HEADERS)
+                       for token in tokens]
+            for socket in sockets:
+                self.assertTrue((await socket.connect())[0])
+            try:
+                pending_tenths = await database_sync_to_async(capture)()
+                self.assertEqual([event['data']['amount'] for _, event in pending_tenths], [1270] * 3)
+                await SystemConfig.objects.aupdate_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+
+                async def deliver(pending):
+                    for group, event in pending:
+                        await get_channel_layer().group_send(group, event)
+                    events = [await socket.receive_json_from() for socket in sockets]
+                    self.assertEqual([event['type'] for event in events], ['order_status_update'] * 3)
+                    return [event['data'] for event in events]
+
+                self.assertEqual(await deliver(pending_tenths), [refresh, refresh, staff_refresh])
+
+                pending_hundredths = await database_sync_to_async(capture)()
+                for payload in await deliver(pending_hundredths):
+                    self.assertEqual((payload['amount'], payload['coin_units_per_coin']), (12700, 100))
+
+                with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+                    self.assertEqual(await deliver(pending_hundredths), [refresh, refresh, staff_refresh])
+                    for payload in await deliver(await database_sync_to_async(capture)()):
+                        self.assertEqual(payload['amount'], 1270)
+                        self.assertNotIn('coin_units_per_coin', payload)
+            finally:
+                for socket in sockets:
+                    await socket.disconnect()
+
+        async_to_sync(verify)()
+
     def test_real_completed_order_notification_renders_deadline_before_delivery(self):
         user = make_provider()
         account = get_or_create_account_for_legacy_user(user)

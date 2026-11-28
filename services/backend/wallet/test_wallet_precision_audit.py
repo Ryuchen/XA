@@ -54,6 +54,85 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         call_command('audit_wallet_precision', store=store.slug, cutover_preflight=True, include_review_ids=True, stdout=stdout)
         return json.loads(stdout.getvalue())
 
+    def test_queued_order_update_uses_the_receiving_stores_book_unit(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock, patch
+
+        from asgiref.sync import async_to_sync
+        from channels.db import database_sync_to_async
+        from channels.layers import get_channel_layer
+        from channels.testing import WebsocketCommunicator
+        from django.test import override_settings
+
+        from club_accounts.tokens import issue_account_tokens
+        from config.asgi import application
+        from orders.notifier import _notify_order_update
+        from orders.tests.factories import make_order, make_user
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False,
+            CHANNEL_LAYERS={'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}},
+            STORE_CHANNEL_LAYER={'BACKEND': 'channels.layers.InMemoryChannelLayer'}))
+        left, right = self.stores
+        orders, sockets = {}, {}
+        for store, host, amount in ((left, 'sl.esports.club', 1270), (right, 'xa.esports.club', 2910)):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                account = ClubAccount.objects.create_account(id=63001, username='socket-cutover-boss', account_type='BOSS')
+                orders[store.slug] = make_order(make_user(), pk=64001, customer_account=account,
+                    business_cycle=account.business_cycle, amount=amount)
+                token, _ = issue_account_tokens(account)
+            sockets[store.slug] = WebsocketCommunicator(application, f'/ws/orders/?token={token}',
+                headers=[(b'host', host.encode('ascii'))])
+
+        def capture(store):
+            with store_context(store), patch('orders.notifier.get_channel_layer') as get_layer:
+                send = get_layer.return_value.group_send = AsyncMock()
+                _notify_order_update(orders[store.slug])
+            return next(call.args for call in send.await_args_list if call.args[0] == 'account_63001')
+
+        def cutover():
+            with store_context(left):
+                self.assertTrue(pause_wallet_writes('socket-cutover'))
+                self.assertTrue(convert_live_wallets(pause_request_id='socket-cutover')['changed'])
+                self.assertTrue(resume_wallet_writes('socket-cutover', expected_coin_units=100))
+
+        async def verify():
+            left_socket, right_socket = sockets[left.slug], sockets[right.slug]
+            for socket in sockets.values():
+                self.assertTrue((await socket.connect())[0])
+            try:
+                layer = get_channel_layer()
+                left_before, right_before = [await database_sync_to_async(capture)(store) for store in (left, right)]
+                await database_sync_to_async(cutover)()
+                with store_context(left):
+                    await layer.group_send(*left_before)
+                self.assertEqual(await left_socket.receive_json_from(), {
+                    'type': 'order_status_update', 'data': {'id': 64001, 'status': 'PENDING'},
+                })
+                self.assertTrue(await right_socket.receive_nothing(timeout=0.1))
+                with store_context(right):
+                    await layer.group_send(*right_before)
+                right_packet = (await right_socket.receive_json_from())['data']
+                self.assertEqual(right_packet['amount'], 2910)
+                self.assertNotIn('coin_units_per_coin', right_packet)
+                self.assertTrue(await left_socket.receive_nothing(timeout=0.1))
+                left_after = await database_sync_to_async(capture)(left)
+                with store_context(left):
+                    await layer.group_send(*left_after)
+                left_packet = (await left_socket.receive_json_from())['data']
+                self.assertEqual((left_packet['amount'], left_packet['coin_units_per_coin']), (12700, 100))
+            finally:
+                for socket in sockets.values():
+                    await socket.disconnect()
+
+        async_to_sync(verify)()
+
     def test_cutover_preflight_reads_original_sources_in_one_store_snapshot(self):
         left, right = self.stores
         self.seed(left)

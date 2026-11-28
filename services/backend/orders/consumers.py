@@ -180,6 +180,27 @@ def current_withdraw_payload(account, data):
     return {'withdraw_id': withdraw.pk, 'account_id': owner_id, 'status': withdraw.status}
 
 
+@database_sync_to_async
+def current_order_event_payload(data, *, is_staff):
+    from wallet.money import LEGACY_COIN_UNITS
+    from .amount_contract import order_amount_units
+
+    event_units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    try:
+        current_units = order_amount_units()
+    except ValueError:
+        current_units = None
+    if type(event_units) is int and event_units == current_units:
+        return data
+
+    # A queued snapshot can cross a wallet unit change. Clients can reread the
+    # order, and the staff dispatch notice still needs its queue fields.
+    fields = ('id', 'status')
+    if is_staff:
+        fields += ('dispatch_route', 'payment_status', 'reject_count', 'staff_dispatch_actionable')
+    return {field: data[field] for field in fields if field in data}
+
+
 class OrderConsumer(AsyncWebsocketConsumer):
     closing = False
 
@@ -336,7 +357,9 @@ class OrderConsumer(AsyncWebsocketConsumer):
         account = await self.active_account()
         if account is None:
             return
-        if account.account_type == ClubAccount.AccountType.STAFF:
+        data = event['data']
+        is_staff = account.account_type == ClubAccount.AccountType.STAFF
+        if is_staff:
             permissions = await database_sync_to_async(get_account_permissions)(account)
             if 'order:view' not in permissions:
                 if 'dashboard:view' in permissions:
@@ -347,7 +370,6 @@ class OrderConsumer(AsyncWebsocketConsumer):
                     await self.send(text_data=json.dumps({'type': 'platform_funds_update', 'data': {}}))
                 return
         else:
-            data = event.get('data') or {}
             # The public provider group carries only an empty refresh signal.
             # Personal order data must belong to this account's original cycle.
             if not (account.account_type == ClubAccount.AccountType.PROVIDER and not data
@@ -357,9 +379,11 @@ class OrderConsumer(AsyncWebsocketConsumer):
                         or event['recipient_business_cycle'] != account.business_cycle
                         or not account.license_membership_active):
                     return
+        if 'amount' in data or 'coin_units_per_coin' in data:
+            data = await current_order_event_payload(data, is_staff=is_staff)
         await self.send(text_data=json.dumps({
             'type': 'order_status_update',
-            'data': event['data'],
+            'data': data,
         }))
 
     async def room_message_update(self, event):
