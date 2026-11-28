@@ -3,7 +3,7 @@ import {
   RecordSection as FormSection,
   RecordHeading as PageHeader,
 } from "./OrderRecordVisual"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, orderRefundRemaining, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import PrivateImage from "@/components/PrivateImage"
 import RoomCompletionRequests from "@/components/RoomCompletionRequests"
@@ -348,7 +348,7 @@ export default function OrdersPage() {
                 label: "订单金额",
                 render: (row) => (
                   <span className="whitespace-nowrap tabular-nums">
-                    {amountToXaCoin(row.amount)} {coinText(" 浪花")}
+                    {amountToXaCoin(row.amount, row.coin_units_per_coin)} {coinText(" 浪花")}
                   </span>
                 ),
               },
@@ -716,7 +716,7 @@ function OrderDetail({
                 <div className="admin-order-hero-amount">
                   <p>服务成交金额</p>
                   <strong>
-                    {amountToXaCoin(row.amount)}
+                    {amountToXaCoin(row.amount, row.coin_units_per_coin)}
                     <small>{coinUnit()}</small>
                   </strong>
                   <p>已计优惠，未扣退款</p>
@@ -764,7 +764,9 @@ function OrderDetail({
                         [
                           "provider_income",
                           row.payment_status?.includes("REFUND")
-                            ? "原预计陪玩收益"
+                            ? row.precise_income && !row.is_gift_snapshot
+                              ? "退款后保留收益"
+                              : "原预计陪玩收益"
                             : row.settlement_status === "SETTLED"
                               ? "陪玩实得"
                               : "预计陪玩收益",
@@ -781,7 +783,7 @@ function OrderDetail({
                           <p className="mt-1 tabular-nums">
                             {amount == null && ["provider_income", "inviter_commission", "shop_income"].includes(key)
                               ? "待核对"
-                              : `${amountToXaCoin(amount, precise?.coin_units_per_coin)} ${coinText(" 浪花")}`}
+                              : `${amountToXaCoin(amount, precise?.coin_units_per_coin ?? row.coin_units_per_coin)} ${coinText(" 浪花")}`}
                           </p>
                         </div>
                       })}
@@ -800,19 +802,14 @@ function OrderDetail({
                     >
                       <div className="admin-order-money-grid">
                         {[
-                          ["累计退款", row.refund_summary.amount],
-                          ["原实付金额", row.amount],
-                          [
-                            "退款后保留金额",
-                            row.refund_summary.remaining_amount ??
-                              Number(row.amount) -
-                                Number(row.refund_summary.amount || 0),
-                          ],
-                        ].map(([label, value]) => (
+                          ["累计退款", row.refund_summary.amount, row.refund_summary.coin_units_per_coin],
+                          ["原实付金额", row.amount, row.coin_units_per_coin],
+                          ["退款后保留金额", orderRefundRemaining(row), row.refund_summary.coin_units_per_coin],
+                        ].map(([label, value, units]) => (
                           <div key={String(label)}>
                             <p>{label}</p>
                             <strong>
-                              {amountToXaCoin(value)} {coinUnit()}
+                              {value == null ? "待核对" : `${amountToXaCoin(value, units)} ${coinUnit()}`}
                             </strong>
                           </div>
                         ))}
@@ -847,7 +844,7 @@ function OrderDetail({
                               <div>
                                 <strong>
                                   退款 #{refund.id} ·{" "}
-                                  {amountToXaCoin(refund.amount)} {coinUnit()}
+                                  {amountToXaCoin(refund.amount, row.refund_summary.coin_units_per_coin)} {coinUnit()}
                                 </strong>
                                 <time>{formatDateTime(refund.created_at)}</time>
                               </div>
@@ -1406,7 +1403,7 @@ function OrderAction({
       title={title}
       contentClassName="admin-order-action-dialog sm:max-w-md"
       submitVariant={kind === "cancel" ? "destructive" : "default"}
-      description={`${(order.entity_no || order.order_no)} · ${order.service_name_snapshot} · ${amountToXaCoin(order.amount)} ${coinUnit()}。请核对订单后确认。`}
+      description={`${(order.entity_no || order.order_no)} · ${order.service_name_snapshot} · ${amountToXaCoin(order.amount, order.coin_units_per_coin)} ${coinUnit()}。请核对订单后确认。`}
       onClose={onClose}
       disabled={["cancel", "resolve"].includes(kind) && !reason.trim()}
       submitText={`确认${title}`}

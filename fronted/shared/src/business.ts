@@ -184,6 +184,16 @@ export function bossMessageDestination(message: BusinessRecord): string {
   });
 }
 
+export function orderRefundRemaining(order: BusinessRecord) {
+  const refund = order.refund_summary;
+  if (refund?.remaining_amount !== undefined) return refund.remaining_amount;
+  const units = order.coin_units_per_coin ?? COIN_UNIT;
+  const refunded = refund ? refund.amount : 0;
+  const refundUnits = refund ? (refund.coin_units_per_coin ?? COIN_UNIT) : units;
+  if (!Number.isSafeInteger(order.amount) || !Number.isSafeInteger(refunded) || units !== refundUnits) return null;
+  return Math.max(0, order.amount - refunded);
+}
+
 export function bossOrderPresentation(order: BusinessRecord) {
   const isUnconfirmed =
     order.payment_display?.kind === "DIRECT_TEST" ||
@@ -324,34 +334,57 @@ export function providerReportFocus(query: URLSearchParams): {
   };
 }
 
-function providerIncomeDisplay(record: BusinessRecord) {
+export function providerRefundIncomeUnits(refund: BusinessRecord | null | undefined) {
+  const units = refund?.income_coin_units_per_coin;
+  if (units === undefined) return COIN_UNIT;
+  return units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT ? units : null;
+}
+
+function providerRefundBalances(refund: BusinessRecord | null | undefined) {
+  const refundIncomeCoinUnits = providerRefundIncomeUnits(refund);
+  const netIncome = refund?.net_income;
+  const remainingFrozen = refund?.remaining_frozen_amount;
+  return {
+    refundIncomeCoinUnits,
+    netIncome: refundIncomeCoinUnits != null && Number.isSafeInteger(netIncome) ? netIncome : null,
+    remainingFrozen: refundIncomeCoinUnits != null && Number.isSafeInteger(remainingFrozen) && remainingFrozen >= 0
+      ? remainingFrozen : null,
+  };
+}
+
+function providerPreciseIncome(precise: BusinessRecord) {
+  const amount = precise.posted_income ?? precise.expected_income;
+  return {
+    displayIncome: precise.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+      Number.isSafeInteger(amount) && amount >= 0 ? amount : null,
+    incomeCoinUnits: HUNDREDTH_COIN_UNIT,
+    posted: precise.posted_income != null,
+  };
+}
+
+function providerIncomeDisplay(record: BusinessRecord, refund: ReturnType<typeof providerRefundBalances>) {
   const adjusted =
     record.status === "CANCELLED" ||
     record.order_status === "CANCELLED" ||
     ["REFUNDED", "PARTIALLY_REFUNDED"].includes(record.payment_status);
   if (!adjusted && record.precise_income != null) {
-    const precise = record.precise_income;
-    const amount = precise.posted_income ?? precise.expected_income;
-    return {
-      adjusted,
-      displayIncome: precise.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
-        Number.isSafeInteger(amount) && amount >= 0 ? amount : null,
-      incomeCoinUnits: HUNDREDTH_COIN_UNIT,
-      posted: precise.posted_income != null,
-    };
+    return { adjusted, ...providerPreciseIncome(record.precise_income) };
   }
   return {
     adjusted,
-    displayIncome: adjusted
-      ? (record.refund_summary?.net_income ?? null)
-      : (record.expected_income ?? null),
-    incomeCoinUnits: COIN_UNIT,
+    displayIncome: adjusted ? refund.netIncome : (record.expected_income ?? null),
+    incomeCoinUnits: adjusted ? (refund.refundIncomeCoinUnits ?? COIN_UNIT) : (record.coin_units_per_coin ?? COIN_UNIT),
     posted: false,
   };
 }
 
 export function providerReportPresentation(report: BusinessRecord) {
-  const income = providerIncomeDisplay(report);
+  const refund = providerRefundBalances(report.refund_summary);
+  const income = providerIncomeDisplay(report, refund);
+  const retainedIncome = report.precise_income != null
+    ? providerPreciseIncome(report.precise_income)
+    : { displayIncome: report.expected_income ?? null, incomeCoinUnits: report.coin_units_per_coin ?? COIN_UNIT };
+  const display = report.negotiated_settlement === true ? retainedIncome : income;
   const missing = [
     (!report.entry_image_url || report.evidence_upload_block_reasons?.ENTRY) &&
       "入队截图",
@@ -363,12 +396,11 @@ export function providerReportPresentation(report: BusinessRecord) {
   return {
     missing,
     incomeLabel: report.negotiated_settlement === true ? "协商保留收益" : income.adjusted ? "服务收益流水净额" : "打手单钱",
-    displayIncome: report.negotiated_settlement === true ? (report.expected_income ?? null) : income.displayIncome,
-    incomeCoinUnits: report.negotiated_settlement === true ? COIN_UNIT : income.incomeCoinUnits,
+    displayIncome: display.displayIncome,
+    incomeCoinUnits: display.incomeCoinUnits,
     aftersaleOpen: report.aftersale_status === "OPEN",
-    netIncome: report.refund_summary?.net_income ?? null,
+    ...refund,
     refundedAmount: report.refund_summary?.amount ?? 0,
-    remainingFrozen: report.refund_summary?.remaining_frozen_amount ?? null,
     expectedIncome: report.expected_income ?? null,
     canEdit: report.can_edit === true,
     canSubmit:
@@ -395,7 +427,8 @@ export function providerReportPresentation(report: BusinessRecord) {
 }
 
 export function providerOrderPresentation(order: BusinessRecord) {
-  const income = providerIncomeDisplay(order);
+  const refund = providerRefundBalances(order.refund_summary);
+  const income = providerIncomeDisplay(order, refund);
   return {
     zeroIncomeNotice:
       income.displayIncome === 0 && !income.adjusted && !income.posted ? coinText("本单预计收益为0浪花，请核对后继续。") : "",
@@ -411,9 +444,8 @@ export function providerOrderPresentation(order: BusinessRecord) {
         : order.settlement_status === "WAITING"
           ? "订单待结算"
           : "待核对",
-    netIncome: order.refund_summary?.net_income ?? null,
+    ...refund,
     refundedAmount: order.refund_summary?.amount ?? 0,
-    remainingFrozen: order.refund_summary?.remaining_frozen_amount ?? null,
     expectedIncome: order.expected_income ?? null,
     aftersaleOpen: order.aftersale_status === "OPEN",
     reportDestination: providerReportDestination(order),

@@ -13,7 +13,7 @@ from console.models import AdminMembership
 from console.order_export import filters_digest
 from console.order_export_view import StaffOrderExportView
 from console.views import OrderViewSet
-from orders.models import Order, OrderProvider
+from orders.models import Order, OrderProvider, OrderRefund
 from orders.tests.factories import (
     make_completed_order,
     make_console_user,
@@ -119,6 +119,13 @@ class StaffOrderExportViewTest(APITestCase):
         self.assertEqual(audit.request_body['filters_digest'], rows[5][1])
         self.assertNotEqual(audit.request_body['filters_digest'],
                             filters_digest(audit.request_body['filters']))
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_export_keeps_whole_coin_values_after_order_unit_cutover(self):
+        OrderRefund.objects.create(order=self.completed, amount=108, reason='核对导出的退款金额')
+        data, _ = self.parse(self.exporter.get(self.url, {'order_no_exact': self.completed.order_no}))
+        self.assertEqual((data['原价（店币）'], data['成交金额（店币）']), ('120', '100'))
+        self.assertEqual((data['已退金额（店币）'], data['剩余可退（店币）']), ('10', '89'))
 
     def test_successful_export_digest_distinguishes_sensitive_filter_values(self):
         first = self.exporter.get(self.url, {'order_no_exact': self.completed.order_no})

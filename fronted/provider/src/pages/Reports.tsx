@@ -380,10 +380,10 @@ export function ReportsPage() {
                 {providerReportPresentation(row).netIncome != null && (
                   <p className="text-sm">
                     本人服务收益净额{" "}
-                    {money(providerReportPresentation(row).netIncome)} {coinText(" 浪花 · 本单剩余冻结")}{" "}
+                    {money(providerReportPresentation(row).netIncome, providerReportPresentation(row).refundIncomeCoinUnits ?? undefined)} {coinText(" 浪花 · 本单剩余冻结")}{" "}
                     {providerReportPresentation(row).remainingFrozen == null
                       ? "待核对"
-                      : money(providerReportPresentation(row).remainingFrozen) +
+                      : money(providerReportPresentation(row).remainingFrozen, providerReportPresentation(row).refundIncomeCoinUnits ?? undefined) +
                         coinText(" 浪花")}
                   </p>
                 )}

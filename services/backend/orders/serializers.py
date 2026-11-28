@@ -299,7 +299,8 @@ class OrderSerializer(EntityNumberModelSerializer):
         if not visible:
             for field in ('boss_discount', 'promo_discount', 'coupon_discount'):
                 data.pop(field, None)
-        return data
+        from .amount_contract import project_order_amounts
+        return project_order_amounts(data, units=self.context.get('_receipt_coin_units_per_coin'))
 
     def _has_points_evidence(self, obj):
         from .points_service_payment import MARKER, display_has_points

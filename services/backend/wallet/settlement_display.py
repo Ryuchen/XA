@@ -279,8 +279,12 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return data
     refunded = _precise_refunded_share(order)
     if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
+        from .reporting import report_has_valid_order_share
         amount = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
-        known = report is None or not refunded.settled_at or refunded.settled_report_id == report.pk
+        known = report is None or (
+            report_has_valid_order_share(report)
+            and (not refunded.settled_at or refunded.settled_report_id == report.pk)
+        )
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount if known else None,
                 'posted_income': amount if known and refunded.settled_at else None,
                 'posted_at': refunded.settled_at if known else None}

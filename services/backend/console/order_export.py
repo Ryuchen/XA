@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from django.utils.crypto import salted_hmac
 
 from orders.models import Order
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
 
 EXPORT_COLUMNS = (
@@ -101,8 +102,8 @@ def filters_digest(filters):
     return salted_hmac(_FILTER_DIGEST_SALT, payload, algorithm='sha256').hexdigest()
 
 
-def store_coin_text(value):
-    if value is None or value == '':
+def store_coin_text(value, units=LEGACY_COIN_UNITS):
+    if value is None or value == '' or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
         return ''
     try:
         amount = Decimal(str(value))
@@ -110,7 +111,7 @@ def store_coin_text(value):
         return ''
     if not amount.is_finite() or amount != amount.to_integral_value():
         return ''
-    return str(int(amount) // 10)
+    return str(int(amount) // units)
 
 
 def _csv_text(value):
@@ -140,6 +141,8 @@ def _provider_names(row):
 
 def _row_values(row, store_slug):
     refund = row.get('refund_summary') if isinstance(row.get('refund_summary'), dict) else {}
+    order_units = row.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    refund_units = refund.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     values = {
         'order_no': row.get('order_no'),
         'store_slug': store_slug,
@@ -155,10 +158,10 @@ def _row_values(row, store_slug):
         'customer_nickname': row.get('customer_nickname') or row.get('customer_name'),
         'customer_phone': mask_phone(row.get('customer_phone') or row.get('customer_phone_snapshot')),
         'provider_names': _provider_names(row),
-        'original_amount': store_coin_text(row.get('original_amount')),
-        'amount': store_coin_text(row.get('amount')),
-        'refund_amount': store_coin_text(refund.get('amount')),
-        'remaining_amount': store_coin_text(refund.get('remaining_amount')),
+        'original_amount': store_coin_text(row.get('original_amount'), order_units),
+        'amount': store_coin_text(row.get('amount'), order_units),
+        'refund_amount': store_coin_text(refund.get('amount'), refund_units),
+        'remaining_amount': store_coin_text(refund.get('remaining_amount'), refund_units),
         'refund_count': refund.get('refund_count') if refund else '',
         'remark': row.get('remark'),
         'cancel_reason': row.get('cancel_reason'),

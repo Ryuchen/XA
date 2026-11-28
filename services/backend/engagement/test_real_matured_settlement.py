@@ -82,6 +82,126 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNotNone(admin_detail['consumption_confirmed_at'])
         self.assertTrue(Transaction.objects.filter(order=order, tx_type='INCOME', amount=8000).exists())
 
+    def test_order_price_contract_changes_on_all_three_surfaces_and_keeps_old_receipts(self):
+        from django.db.models import F
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+
+        self.ok(self.recharge())
+        self.login(self.boss)
+        payload = {'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+                   'support_contact_id': self.card.pk, 'client_request_id': 'original-order-pricing'}
+        created = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+        order = Order.objects.get(pk=created['id'])
+        old_posting = order.transactions.get(tx_type=Transaction.TxType.PAY)
+        self.assertEqual((created['amount'], old_posting.amount, old_posting.coin_units_per_coin), (10000, -10000, 10))
+
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            ids = [get_platform_wallet().pk, *(get_wallet(account=self.accounts[user.pk], user=user).pk
+                                             for user in (self.boss, self.provider))]
+            Wallet.objects.filter(pk__in=ids).update(
+                coin_units_per_coin=100, balance=F('balance') * 10, total_recharge=F('total_recharge') * 10,
+                total_gift=F('total_gift') * 10, frozen_amount=F('frozen_amount') * 10,
+            )
+            self.service.price, self.service.commission_rate = 150, 7
+            self.service.save(update_fields=['price', 'commission_rate'])
+            native_payload = {**payload, 'client_request_id': 'hundredths-order-pricing',
+                              'coin_units_per_coin': 100, 'expected_amount': 1500}
+            native = self.ok(self.client.post('/api/orders/create/', native_payload, format='json'))
+            self.assertEqual((native['amount'], native['coin_units_per_coin'], native['payment']['coin_units_per_coin']),
+                             (1500, 100, 100))
+            native_order = Order.objects.get(pk=native['id'])
+            self.assertEqual((native_order.amount, native_order.transactions.get(tx_type=Transaction.TxType.PAY).amount),
+                             (150, -1500))
+            for user in (self.boss, self.provider, self.admin):
+                self.login(user)
+                path = '/api/admin/orders/' if user == self.admin else '/api/orders/orders/'
+                with self.subTest(user=user.pk):
+                    detail = self.ok(self.client.get(f'{path}{order.pk}/'))
+                    listing = self.ok(self.client.get(path))
+                    if isinstance(listing, dict):
+                        listing = listing['list']
+                    item = next(row for row in listing if row['id'] == order.pk)
+                    for row in (detail, item):
+                        self.assertEqual(row['coin_units_per_coin'], 100)
+                        self.assertEqual((row['amount'], row['original_amount'], row['unit_price_snapshot']),
+                                         (100000, 100000, 100000))
+                        if user == self.provider:
+                            self.assertNotIn('boss_discount', row)
+                            self.assertNotIn('coupon_discount', row)
+                        else:
+                            self.assertEqual((row['boss_discount'], row['coupon_discount']), (0, 0))
+                    native_item = next(row for row in listing if row['id'] == native_order.pk)
+                    self.assertEqual((native_item['amount'], native_item['coin_units_per_coin']), (1500, 100))
+                    if user == self.provider:
+                        self.assertEqual(native_item['expected_income'], 1395)
+            self.login(self.boss)
+            replay = self.client.post('/api/orders/create/', payload, format='json')
+            self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED', replay.data)
+            self.assertEqual(replay.data['fundResult']['data'], created)
+            self.assertEqual(self.client.post('/api/orders/create/', native_payload, format='json')
+                             .data['fundResult']['data'], native)
+
+            self.login(self.admin)
+            refund_path = f'/api/admin/orders/{native_order.pk}/refund'
+            draft = self.ok(self.client.get(f'{refund_path}-preview/'))
+            self.ok(self.client.post(f'{refund_path}/', {
+                'reason': '核对三端原路返款展示', 'client_request_id': 'hundredths-order-refund',
+                'plan_token': draft['plan_token'],
+            }, format='json'))
+            credit = native_order.transactions.get(tx_type=Transaction.TxType.REFUND)
+            self.assertEqual((credit.amount, credit.coin_units_per_coin), (1500, 100))
+            for user in (self.boss, self.admin):
+                self.login(user)
+                path = '/api/admin/orders/' if user == self.admin else '/api/orders/orders/'
+                summary = self.ok(self.client.get(f'{path}{native_order.pk}/'))['refund_summary']
+                self.assertEqual((summary['coin_units_per_coin'], summary['amount'], summary['remaining_amount']),
+                                 (100, 1500, 0))
+                self.assertEqual(summary['records'][0]['amount'], 1500)
+                self.assertEqual(summary['records'][0]['wallet_credit'],
+                                 {'amount': 1500, 'coin_units_per_coin': 100, 'transaction_id': credit.pk})
+
+            from orders.notifier import _notify_order_update
+            from orders.tests.test_report_realtime import RecordingLayer
+
+            layer = RecordingLayer()
+            with patch('orders.notifier.get_channel_layer', return_value=layer):
+                _notify_order_update(order)
+            notices = dict(layer.sent)
+            for user in (self.boss, self.provider):
+                scoped = notices[f'account_{self.accounts[user.pk].pk}']['data']
+                self.assertEqual((scoped['amount'], scoped['coin_units_per_coin']), (100000, 100))
+                self.assertEqual('boss_discount' in scoped, user == self.boss)
+            self.assertEqual(notices['operators']['data']['amount'], 100000)
+
+        order.refresh_from_db()
+        old_posting.refresh_from_db()
+        self.assertEqual((order.amount, old_posting.amount, old_posting.coin_units_per_coin), (10000, -10000, 10))
+        self.assertEqual(order.transactions.filter(tx_type=Transaction.TxType.PAY).count(), 1)
+
+    def test_order_operation_retry_keeps_its_confirmed_pricing_unit(self):
+        order = self.new_order()
+        self.login(self.provider)
+
+        def operate(action, field):
+            return self.ok(self.client.post(f'/api/orders/orders/{order.pk}/{action}/', {
+                field: flow.screenshot(), 'client_request_id': f'pricing-unit-{action}',
+            }, format='multipart'))
+
+        started = operate('start', 'entry_image')
+        self.assertEqual(started['amount'], 10000)
+        self.assertNotIn('coin_units_per_coin', started)
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            replayed_start = operate('start', 'entry_image')
+            self.assertTrue(replayed_start['request_replayed'])
+            self.assertEqual(replayed_start['amount'], 10000)
+            self.assertNotIn('coin_units_per_coin', replayed_start)
+            completed = operate('complete', 'completion_image')
+            self.assertEqual((completed['amount'], completed['coin_units_per_coin']), (100000, 100))
+        replayed_completion = operate('complete', 'completion_image')
+        self.assertTrue(replayed_completion['request_replayed'])
+        self.assertEqual((replayed_completion['amount'], replayed_completion['coin_units_per_coin']), (100000, 100))
+
     def _selected_two_person_order(self, *, coin_units_per_coin=100, deposit_modes=('CASH', 'CASH')):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from orders.tests.factories import make_provider
@@ -678,7 +798,25 @@ class MaturedSettlementRealTest(APITestCase):
         report = ProviderReport.objects.get(order=order, provider=self.provider)
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
                                  {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
-        self._approve_precise_report(order, self.provider)
+        # Let the real task perform the posting after these pre-posting reads.
+        with patch('orders.services.settle_order', return_value=[]):
+            self._approve_precise_report(order, self.provider)
+        report.refresh_from_db()
+        self.assertIsNone(Order.objects.get(pk=order_id).settled_at)
+        self.login(self.provider)
+        report_list = '/api/wallet/reports/'
+        with transaction.atomic():
+            ProviderReport.objects.filter(pk=report.pk).update(payout_amount=report.payout_amount + 1)
+            displayed = next(row for row in self.ok(self.client.get(report_list)) if row['id'] == report.pk)
+            self.assertEqual((displayed['settlement_status'], displayed['precise_income']['expected_income'],
+                              displayed['precise_income']['posted_income']), ('REVIEW', None, None))
+            detail = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))
+            self.assertEqual(detail['precise_income']['expected_income'], retained)
+            transaction.set_rollback(True)
+        displayed = next(row for row in self.ok(self.client.get(report_list)) if row['id'] == report.pk)
+        self.assertEqual((displayed['settlement_status'], displayed['precise_income']['expected_income']),
+                         ('WAITING', retained))
+        self.login(self.admin)
         confirm_due_consumption()
         self.assertEqual(confirm_due_consumption(), 0)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),

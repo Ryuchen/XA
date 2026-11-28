@@ -1,5 +1,5 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, type CoinUnitsPerCoin } from "@xa/shared"
+import { coinText, coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT, orderRefundRemaining, type CoinUnitsPerCoin } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
@@ -51,6 +51,9 @@ export default function RefundDialog({
   const [intent, setIntent] = useState(() => requestId("refund"))
   const [pending, setPending] = useState(() => pendingMixedRefund(Number(order.id)))
   const mixedFullRefund = quote?.wallet_coin_units_per_coin === HUNDREDTH_COIN_UNIT
+  const remaining = orderRefundRemaining(order)
+  const orderUnits = order.coin_units_per_coin ?? COIN_UNIT
+  const refundUnits = order.refund_summary?.coin_units_per_coin ?? orderUnits
   const sequence = useRef(0)
   const alive = useRef(true)
   const owner = useRef(getSession("admin").revision)
@@ -135,7 +138,9 @@ export default function RefundDialog({
       const code = cause.errorCode || cause.body?.errorCode
       if (initialize && code === "SEGMENT_SETTLEMENT_REFUND_REVIEW") {
         try {
-          const raw = Number(order.amount) - Number(order.refund_summary?.amount || 0)
+          const raw = remaining == null ? null : remaining * COIN_UNIT / refundUnits
+          if (raw == null || !Number.isSafeInteger(raw) || raw <= 0)
+            throw new Error("剩余可退金额待核对，请重新读取订单。")
           const data = (await request({ url: `/orders/${order.id}/segment-refund-preview/`, method: "POST",
             data: { refund_amount: raw } })).data
           if (!current(id)) return
@@ -306,21 +311,14 @@ export default function RefundDialog({
         aria-label="订单退款金额摘要"
       >
         {[
-          ["原实付", order.amount],
-          ["累计已退", order.refund_summary?.amount ?? 0],
-          [
-            "剩余可退",
-            Math.max(
-              0,
-              Number(order.amount) - Number(order.refund_summary?.amount || 0)
-            ),
-          ],
-        ].map(([label, value]) => (
+          ["原实付", order.amount, orderUnits],
+          ["累计已退", order.refund_summary ? order.refund_summary.amount : 0, refundUnits],
+          ["剩余可退", remaining, refundUnits],
+        ].map(([label, value, units]) => (
           <div key={String(label)}>
             <p>{label}</p>
             <strong>
-              {amountToXaCoin(value)}
-              <small>{coinUnit()}</small>
+              {value == null ? "待核对" : <>{amountToXaCoin(value, units)}<small>{coinUnit()}</small></>}
             </strong>
           </div>
         ))}

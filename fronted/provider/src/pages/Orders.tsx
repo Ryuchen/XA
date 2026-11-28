@@ -21,6 +21,7 @@ import { AddonRefundProposals } from "@/components/AddonRefundProposals"
 import {
   providerOrderActions,
   providerOrderPresentation,
+  providerRefundIncomeUnits,
   providerReportDestination,
   mutateAndReload,
   orderBusinessDetails,
@@ -114,6 +115,7 @@ type Application = {
 }
 type Refund = {
   amount: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   income_coin_units_per_coin?: CoinUnitsPerCoin
   remaining_amount?: number | null
   negotiated_provider_burden?: number | null
@@ -271,13 +273,14 @@ const applicationStatus = (row: Application) =>
           : "等待队友确认"
         : "等待老板选择"
 export function RefundSummary({ refund }: { refund: Refund }) {
+  const incomeUnits = providerRefundIncomeUnits(refund)
   return (
     <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-xs">
       <strong>退款与个人收益核对</strong>
       <p>
-        已退老板 {money(refund.amount)} {coinText(" 浪花")}
+        已退老板 {money(refund.amount, refund.coin_units_per_coin)} {coinText(" 浪花")}
         {refund.remaining_amount != null &&
-          ` · 订单保留 ${money(refund.remaining_amount)} ${coinUnit()}`}
+          ` · 订单保留 ${money(refund.remaining_amount, refund.coin_units_per_coin)} ${coinUnit()}`}
       </p>
       {(
         [
@@ -291,13 +294,13 @@ export function RefundSummary({ refund }: { refund: Refund }) {
         ] as const
       ).map(
         ([key, label]) =>
-          refund[key] != null && (
+          incomeUnits != null && refund[key] != null && Number.isSafeInteger(refund[key]) && (
             <p key={key}>
-              {label}：{money(refund[key], refund.income_coin_units_per_coin)} {coinText(" 浪花")}
+              {label}：{money(refund[key], incomeUnits)} {coinText(" 浪花")}
             </p>
           )
       )}
-      {refund.income_breakdown_unavailable && (
+      {(incomeUnits == null || refund.income_breakdown_unavailable) && (
         <p>收益明细待核对，请查看钱包流水或联系客服。</p>
       )}
     </div>

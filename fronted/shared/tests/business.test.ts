@@ -1,5 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { formatXaCoin } from "@xa/money";
 import { createApiClient, fundRequest } from "../src/client.ts";
 import { clearSession, persistSession } from "../src/session.ts";
 import { registerStoreCurrency } from "../src/store.ts";
@@ -20,6 +21,7 @@ import {
   providerMessageDestination,
   providerOrderActions,
   providerOrderPresentation,
+  orderRefundRemaining,
   schedulePendingOrderRefresh,
   bossOrderStatusText,
   providerReportDestination,
@@ -973,6 +975,48 @@ test("provider order and report use verified hundredths for the provider's own s
     assert.equal(view.incomeCoinUnits, 100);
     assert.equal(present({ ...order, precise_income: { coin_units_per_coin: 100 } }).displayIncome, null);
   }
+});
+
+test("refunded order and report retain the verified unit for net and frozen income", () => {
+  const refund = {
+    payment_status: "PARTIALLY_REFUNDED",
+    refund_summary: { income_coin_units_per_coin: 100, net_income: 1195, remaining_frozen_amount: 905 },
+  };
+  for (const present of [providerOrderPresentation, providerReportPresentation]) {
+    const view = present(refund);
+    assert.equal(view.incomeCoinUnits, 100);
+    assert.equal(formatXaCoin(view.displayIncome, view.incomeCoinUnits), "11");
+    assert.equal(formatXaCoin(view.remainingFrozen, view.refundIncomeCoinUnits), "9");
+    assert.equal(present({ ...refund, refund_summary: { net_income: 0, income_coin_units_per_coin: 100 } }).displayIncome, 0);
+    assert.equal(present({ ...refund, refund_summary: { net_income: 1195, income_coin_units_per_coin: 20 } }).displayIncome, null);
+  }
+  const full = {
+    ...refund, payment_status: "REFUNDED",
+    refund_summary: { income_coin_units_per_coin: 100, net_income: -105, remaining_frozen_amount: 0 },
+  };
+  const view = providerOrderPresentation(full);
+  assert.equal(formatXaCoin(view.displayIncome, view.incomeCoinUnits), "-2");
+  const negotiated = providerReportPresentation({
+    ...full, negotiated_settlement: true, expected_income: null,
+    precise_income: { coin_units_per_coin: 100, expected_income: 0, posted_income: 0 },
+  });
+  assert.equal(negotiated.displayIncome, 0);
+  assert.equal(negotiated.incomeCoinUnits, 100);
+  assert.equal(negotiated.netIncome, -105);
+});
+
+test("current order projections use their own unit and keep unknown refund balances unknown", () => {
+  const legacy = { amount: 300, expected_income: 139, refund_summary: { amount: 50 } };
+  const precise = { amount: 3000, coin_units_per_coin: 100, expected_income: 1395,
+    refund_summary: { amount: 500, coin_units_per_coin: 100 } };
+  for (const [order, remainder] of [[legacy, 250], [precise, 2500]] as const) {
+    const view = providerOrderPresentation(order);
+    assert.equal(formatXaCoin(view.displayIncome, view.incomeCoinUnits), "13");
+    assert.equal(orderRefundRemaining(order), remainder);
+  }
+  assert.equal(orderRefundRemaining({ ...precise, refund_summary: null }), 3000);
+  assert.equal(orderRefundRemaining({ ...precise, refund_summary: legacy.refund_summary }), null);
+  assert.equal(orderRefundRemaining({ ...legacy, refund_summary: { amount: 50, remaining_amount: null } }), null);
 });
 
 test("negotiated report displays retained income and the participant's own settlement", () => {

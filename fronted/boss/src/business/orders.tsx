@@ -109,11 +109,11 @@ export function OrdersPage() {
       >
         <div className="boss-orders-list">{visible.map(order => <article className="boss-order-card" key={order.id}>
           <div className="boss-order-card-number"><span>{(order.entity_no || order.order_no)}</span><StatusBadge status={isUnconfirmed(order) ? "UNPAID" : order.status}>{statusText(order)}</StatusBadge></div>
-          <div className="boss-order-card-service"><div><p>{order.game_category_name || order.service?.game_category_name}</p><h2><Link className="inline-flex min-h-11 items-center" to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>{order.service_name_snapshot || order.service?.name || "服务订单"}</Link></h2></div><div><p>{isUnconfirmed(order) ? "待核实金额" : "实付"}</p><strong>{money(order.amount)}<small>{coinUnit()}</small></strong><p>{label(order.payment_status)}</p></div></div>
+          <div className="boss-order-card-service"><div><p>{order.game_category_name || order.service?.game_category_name}</p><h2><Link className="inline-flex min-h-11 items-center" to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>{order.service_name_snapshot || order.service?.name || "服务订单"}</Link></h2></div><div><p>{isUnconfirmed(order) ? "待核实金额" : "实付"}</p><strong>{money(order.amount, order.coin_units_per_coin)}<small>{coinUnit()}</small></strong><p>{label(order.payment_status)}</p></div></div>
           <OrderSource order={order} />
           <div className="boss-order-card-meta"><div><span>陪玩安排</span><strong>{providerNames(order, store.provider_name_prefix)}</strong></div><div><span>下单时间</span><strong>{date(order.created_at)}</strong></div></div>
           {order.aftersale_status === "OPEN" && !isUnconfirmed(order) && <p className="boss-order-card-note">售后处理中</p>}
-          {order.refund_summary && !isUnconfirmed(order) && <p className="boss-order-card-refund">已退 {money(bossOrderPresentation(order).refundAmount)} {coinText(" 浪花")}</p>}
+          {order.refund_summary && !isUnconfirmed(order) && <p className="boss-order-card-refund">已退 {money(bossOrderPresentation(order).refundAmount, order.refund_summary.coin_units_per_coin)} {coinText(" 浪花")}</p>}
           <div className="boss-order-card-footer"><p>{!isUnconfirmed(order) ? order.fulfillment : label(order.payment_status)}</p><div className="boss-actions"><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看详情<ChevronRight size={16} /></Link>{(order.allowed_actions || []).includes("SELECT_PROVIDER") && !isUnconfirmed(order) && <Button asChild><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看报名</Link></Button>}</div></div>
         </article>)}</div>
       </State>
@@ -339,7 +339,7 @@ export function OrderPage() {
           <div className="boss-order-detail">
             <Panel className="boss-order-summary-panel">
               <section className={"boss-order-status-hero" + (isUnconfirmed(order) ? " payment-unknown" : order.status !== "CANCELLED" ? " dark-summary" : "")} aria-label="订单金额与状态摘要">
-                <div className="boss-order-status-main"><div className="boss-order-status-label"><span>{isUnconfirmed(order) ? "待核对金额" : "本单实付"}</span><Badge variant="outline">{statusText(order)}</Badge></div><p className="boss-order-status-amount">{money(order.amount)}<small>{coinUnit()}</small></p><p className="boss-order-status-progress">{isUnconfirmed(order) ? "付款情况待确认，请核对钱包流水或联系客服。" : order.fulfillment}</p>{order.pending_deadline_expired && !isUnconfirmed(order) && <p className="boss-order-status-deadline">已到接单期限，等待平台处理。长时间未更新请联系客服。</p>}</div>
+                <div className="boss-order-status-main"><div className="boss-order-status-label"><span>{isUnconfirmed(order) ? "待核对金额" : "本单实付"}</span><Badge variant="outline">{statusText(order)}</Badge></div><p className="boss-order-status-amount">{money(order.amount, order.coin_units_per_coin)}<small>{coinUnit()}</small></p><p className="boss-order-status-progress">{isUnconfirmed(order) ? "付款情况待确认，请核对钱包流水或联系客服。" : order.fulfillment}</p>{order.pending_deadline_expired && !isUnconfirmed(order) && <p className="boss-order-status-deadline">已到接单期限，等待平台处理。长时间未更新请联系客服。</p>}</div>
                 <div className="boss-order-status-meta"><div><div><p>订单编号</p><strong>{(order.entity_no || order.order_no)}</strong></div><Button variant="ghost" onClick={() => void navigator.clipboard.writeText((order.entity_no || order.order_no)).then(() => toast.success("订单编号已复制")).catch(() => toast.error("复制失败，请长按订单编号复制"))}><Copy size={16} />复制</Button></div><p><span>下单时间</span><time>{date(order.created_at)}</time></p></div>
               </section>
             </Panel>
@@ -371,7 +371,7 @@ export function OrderPage() {
                             rows(item.members)
                               .map((member) => formatProviderName(member.nickname, store.provider_name_prefix))
                               .join("、") +
-                            `，按本单实付 ${money(order.amount)} ${coinUnit()}提供服务。`,
+                            `，按本单实付 ${money(order.amount, order.coin_units_per_coin)} ${coinUnit()}提供服务。`,
                           confirm: "确认选择",
                           action: () =>
                             mutation(
@@ -535,11 +535,11 @@ export function OrderPage() {
                   {(order.game_category_name || order.service?.game_category_name) && <p className="boss-order-service-category">{order.game_category_name || order.service?.game_category_name}</p>}
                   <Info entries={[
                     ["购买数量", order.game_rounds == null ? undefined : order.game_rounds + " " + (order.quantity_unit || "份")],
-                    ["原价", money(order.original_amount) + " " + coinUnit()],
-                    ["会员优惠", giftOrder && Number(order.boss_discount) === 0 ? undefined : money(order.boss_discount) + " " + coinUnit()],
-                    ["活动优惠", giftOrder && Number(order.promo_discount) === 0 ? undefined : money(order.promo_discount) + " " + coinUnit()],
-                    ["优惠券抵扣", giftOrder && Number(order.coupon_discount) === 0 ? undefined : money(order.coupon_discount) + " " + coinUnit()],
-                    [isUnconfirmed(order) ? "待核对金额" : "本单实付", money(order.amount) + " " + coinUnit()],
+                    ["原价", money(order.original_amount, order.coin_units_per_coin) + " " + coinUnit()],
+                    ["会员优惠", giftOrder && Number(order.boss_discount) === 0 ? undefined : money(order.boss_discount, order.coin_units_per_coin) + " " + coinUnit()],
+                    ["活动优惠", giftOrder && Number(order.promo_discount) === 0 ? undefined : money(order.promo_discount, order.coin_units_per_coin) + " " + coinUnit()],
+                    ["优惠券抵扣", giftOrder && Number(order.coupon_discount) === 0 ? undefined : money(order.coupon_discount, order.coin_units_per_coin) + " " + coinUnit()],
+                    [isUnconfirmed(order) ? "待核对金额" : "本单实付", money(order.amount, order.coin_units_per_coin) + " " + coinUnit()],
                     ["支付状态", label(order.payment_status)],
                     ["接单截止", !isUnconfirmed(order) && order.status === "PENDING" ? date(order.auto_cancel_at) : undefined],
                     [details.cancelReasonLabel, details.cancelReason],
@@ -625,11 +625,11 @@ export function OrderPage() {
                       entries={[
                         [
                           "累计退款",
-                          money(order.refund_summary.amount) + coinText(" 浪花"),
+                          money(order.refund_summary.amount, order.refund_summary.coin_units_per_coin) + coinText(" 浪花"),
                         ],
                         [
                           "退款后保留金额",
-                          money(bossOrderPresentation(order).refundRemaining) +
+                          money(bossOrderPresentation(order).refundRemaining, order.refund_summary.coin_units_per_coin) +
                             coinText(" 浪花"),
                         ],
                       ]}
@@ -637,7 +637,7 @@ export function OrderPage() {
                     {bossOrderPresentation(order).refundRecords.map((item) => (
                       <div key={item.id} className="boss-list-row">
                         <div>
-                          <strong>{money(item.amount)} {coinText(" 浪花")}</strong>
+                          <strong>{money(item.amount, order.refund_summary.coin_units_per_coin)} {coinText(" 浪花")}</strong>
                           <p>{item.reason}</p>
                           {item.wallet_credit === null ? <p>原路入账待核对</p> : item.wallet_credit && (
                             <p>实际退回 {money(item.wallet_credit.amount, item.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
@@ -714,7 +714,7 @@ export function OrderPage() {
         <DialogContent className={"boss-order-form-dialog " + (orderDialog === "cancel" ? "boss-order-cancel-dialog" : "boss-order-aftersale-dialog")} closeDisabled={busy}>
           <DialogHeader>
             <DialogTitle>{orderDialog === "cancel" ? "确认取消订单？" : aftersaleIntent ? "核对原售后申请" : "提交订单售后"}</DialogTitle>
-            <DialogDescription>{orderDialog === "cancel" ? <>本单实付 {money(order?.amount)} {coinUnit()}。{order?.points_payment?.state === "CONFIRMED" ? `另使用 ${order.points_payment.points_hundredths / 100} 积分抵扣 ${money(order.points_payment.discount_units)} ${coinUnit()}。符合取消条件时，店币和积分将分别退回。` : order?.points_payment?.state === "REVIEW" ? "积分付款信息待核对，请联系订单客服。" : bossOrderPresentation(order || {}).zeroPayment ? "实付为 0，无需退回余额。" : "符合取消条件时，已付金额将退回余额。"}{order?.cancel_coupon_nonrefundable ? "本单已核销的券取消后不返还。" : ""}</> : "请说明遇到的问题，提交后可在订单中查看处理进度。"}</DialogDescription>
+            <DialogDescription>{orderDialog === "cancel" ? <>本单实付 {money(order?.amount, order?.coin_units_per_coin)} {coinUnit()}。{order?.points_payment?.state === "CONFIRMED" ? `另使用 ${order.points_payment.points_hundredths / 100} 积分抵扣 ${money(order.points_payment.discount_units)} ${coinUnit()}。符合取消条件时，店币和积分将分别退回。` : order?.points_payment?.state === "REVIEW" ? "积分付款信息待核对，请联系订单客服。" : bossOrderPresentation(order || {}).zeroPayment ? "实付为 0，无需退回余额。" : "符合取消条件时，已付金额将退回余额。"}{order?.cancel_coupon_nonrefundable ? "本单已核销的券取消后不返还。" : ""}</> : "请说明遇到的问题，提交后可在订单中查看处理进度。"}</DialogDescription>
           </DialogHeader>
           {orderDialog === "cancel" ? <Field label="取消原因（选填）" value={cancelReason} onChange={setCancelReason} multiline maxLength={255} disabled={busy} placeholder="可填写取消原因" /> : <>
             <p className="boss-muted">{order?.entity_no || order?.order_no}</p>

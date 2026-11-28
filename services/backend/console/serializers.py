@@ -555,7 +555,8 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
         if transfer_income_pending(obj):
             for field in ('provider_income', 'inviter_commission', 'shop_income'):
                 data[field] = None
-        return data
+        from orders.amount_contract import project_order_amounts
+        return project_order_amounts(data)
 
     def get_prestart_handoff_available(self, obj):
         from django.conf import settings

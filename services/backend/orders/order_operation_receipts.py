@@ -7,6 +7,8 @@ from stores.db import transaction
 from rest_framework.response import Response
 
 from wallet.models import IdempotencyKey
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from .amount_contract import order_amount_units
 from .models import Order
 
 
@@ -63,8 +65,13 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                             return Response({'code': 409, 'msg': '订单操作请求编号已用于其他操作，请核对订单'}, status=409)
                         if not receipt.response:
                             return Response({'code': 409, 'msg': '上次提交结果待核对，请查看订单'}, status=409)
+                        units = receipt.response.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+                        if units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+                            return Response({'code': 409, 'msg': '原操作金额单位待核对，请查看订单'}, status=409)
                         from .serializers import OrderSerializer
-                        data = dict(OrderSerializer(order, context={'request': request}).data)
+                        data = dict(OrderSerializer(order, context={
+                            'request': request, '_receipt_coin_units_per_coin': units,
+                        }).data)
                         data['request_replayed'] = True
                         return Response({'code': 0, 'msg': '本次操作已提交，请核对订单状态', 'data': data})
                     result = view(self, request, order_id)
@@ -72,6 +79,8 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                         transaction.set_rollback(True)
                         return result
                     receipt.response = {'order_id': order.pk, 'action': action}
+                    if order_amount_units() == COIN_HUNDREDTHS:
+                        receipt.response['coin_units_per_coin'] = COIN_HUNDREDTHS
                     receipt.save(update_fields=['response'])
                     return result
             except _GrabReceiptReroute:
