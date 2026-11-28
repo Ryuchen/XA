@@ -799,7 +799,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from club_accounts.tokens import issue_account_tokens
         from orders.tests.factories import make_provider
         from stores.models import StoreDomain
-        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        from wallet.models import IdempotencyKey, SystemConfig, WALLET_COIN_UNITS_KEY, WalletBookWriteGate
 
         left, _ = self.stores
         self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
@@ -807,6 +807,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
         StoreDomain.objects.update_or_create(hostname='sl.esports.club', defaults={'store': left, 'active': True})
         with store_context(left):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
             for key, value in ((WALLET_COIN_UNITS_KEY, '100'), ('withdraw_tax_rate', '0')):
                 SystemConfig.objects.update_or_create(key=key, defaults={'value': value})
             user = make_provider(deposit_mode='CASH', deposit_paid=25, deposit_paid_tail_hundredths=7)
@@ -837,13 +838,22 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertEqual(deposit.data['code'], 0, deposit.data)
         data = deposit.data['data']
         self.assertEqual((data['deposit_paid'], data['coin_units_per_coin'], data['balance']), (257, 100, 12000))
+        self.assertFalse(data['wallet_deposit_allowed'])
         self.assertEqual(data['refund_eligibility']['deposit_paid'], 257)
+        forbidden_payment = client.post('/api/wallet/deposit/', {
+            'amount': 1, 'client_request_id': 'wallet-direct-cash-after-cutover',
+        }, format='json')
+        self.assertEqual((forbidden_payment.status_code, forbidden_payment.data.get('errorCode')),
+                         (409, 'CASH_DEPOSIT_OFFLINE_REQUIRED'), forbidden_payment.data)
         missing = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {uninitialized_token}')
         for path in ('/api/wallet/income/', '/api/wallet/withdraw/'):
             response = missing.get(path)
             self.assertEqual((response.status_code, response.data.get('errorCode')), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
         with store_context(left):
-            self.assertIsNone(Wallet.objects.get(pk=wallet.pk).account_id)
+            wallet.refresh_from_db()
+            self.assertIsNone(wallet.account_id)
+            self.assertEqual(wallet.balance, 12000)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='wallet-direct-cash-after-cutover').exists())
             self.assertFalse(Wallet.objects.filter(account=uninitialized).exists())
 
     def test_withdrawal_submission_waits_for_resume_and_keeps_the_original_receipt(self):

@@ -502,6 +502,13 @@ test("provider status writes and deposit cards preserve raw coin amounts and cas
   assert.equal(result.deposit?.balance, 299);
   assert.equal(result.deposit?.canPay, false);
   assert.match(result.deposit!.settlementNotice, /20%/);
+  const cash = { deposit_mode: "CASH", deposit_required: 1000, deposit_paid: 799, deposit_remaining: 201, balance: 5000 };
+  const offline = providerAccountPresentation(null, { ...cash, coin_units_per_coin: 100, wallet_deposit_allowed: false });
+  assert.equal(offline.deposit?.remaining, 201);
+  assert.equal(offline.deposit?.walletPayment, false);
+  assert.equal(offline.deposit?.canPay, false);
+  assert.equal(providerAccountPresentation(null, { ...cash, coin_units_per_coin: 100 }).deposit?.walletPayment, false);
+  assert.equal(providerAccountPresentation(null, cash).deposit?.canPay, true);
   assert.equal(providerAccountPresentation(null, null).deposit, null);
 });
 

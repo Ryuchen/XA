@@ -9,7 +9,7 @@ import {
   updateProviderStatus,
   mutateAndReload,
 } from "@xa/shared"
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Link, useSearchParams } from "react-router"
 import {
   BadgeCheck,
@@ -111,6 +111,7 @@ type Profile = {
 type Deposit = {
   coin_units_per_coin?: CoinUnitsPerCoin
   deposit_mode?: string
+  wallet_deposit_allowed?: boolean
   deposit_percent?: number
   hold_hours?: number
   deposit_required: number
@@ -152,12 +153,15 @@ export function MinePage() {
     [depositOpen, setDepositOpen] = useState(false),
     [logoutOpen, setLogoutOpen] = useState(false),
     [issue, setIssue] = useState("")
+  const depositHelpId = useId()
   useRefresh(async () => {
     if (!busy) await data.reload()
   }, ["wallet_update", "order_status_update", "provider_tags_update"])
   const profile = data.data?.profile,
     deposit = data.data?.deposit,
     presentation = providerAccountPresentation(profile, deposit),
+    offlineCashDeposit = deposit?.deposit_mode === "CASH" &&
+      !presentation.deposit?.walletPayment && deposit.deposit_remaining > 0,
     totalFailure =
       data.data &&
       !profile &&
@@ -198,7 +202,7 @@ export function MinePage() {
     }
   }
   async function payDeposit() {
-    if (!deposit || busy || data.loading || data.error) return
+    if (!deposit || !presentation.deposit?.canPay || busy || data.loading || data.error) return
     setBusy(true)
     try {
       await fund("/wallet/deposit/", { amount: deposit.deposit_remaining })
@@ -402,7 +406,7 @@ export function MinePage() {
                   {presentation.deposit!.freezeNotice}
                   {presentation.deposit!.settlementNotice}
                 </p>
-                {deposit.deposit_remaining > 0 && (
+                {deposit.deposit_remaining > 0 && presentation.deposit!.walletPayment && (
                   <Button
                     disabled={busy || !presentation.deposit!.canPay}
                     onClick={() => {
@@ -413,8 +417,13 @@ export function MinePage() {
                     从钱包缴足押金
                   </Button>
                 )}
+                {offlineCashDeposit && (
+                  <p id={depositHelpId} className="text-xs text-muted-foreground">现金押金由门店核验线下收款后登记。</p>
+                )}
                 <Button variant="outline" asChild>
-                  <Link to="/support">充值与押金咨询</Link>
+                  <Link to="/support" aria-describedby={offlineCashDeposit ? depositHelpId : undefined}>
+                    {offlineCashDeposit ? "联系门店补缴押金" : "充值与押金咨询"}
+                  </Link>
                 </Button>
               </Panel>
             )}
@@ -483,7 +492,7 @@ export function MinePage() {
         </div>
       </LoadState>
       <Confirm
-        open={depositOpen}
+        open={depositOpen && !!presentation.deposit?.walletPayment}
         title="缴足押金"
         description="请核对本次从钱包扣除的金额。"
         busy={busy}

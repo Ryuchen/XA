@@ -701,6 +701,8 @@ export function providerAccountPresentation(
   profile: BusinessRecord | null | undefined,
   deposit: BusinessRecord | null | undefined,
 ) {
+  const walletAllowed = deposit?.wallet_deposit_allowed ?? (deposit?.coin_units_per_coin ?? COIN_UNIT) === COIN_UNIT;
+  const walletPayment = deposit?.deposit_mode !== "EARNINGS" && walletAllowed;
   return {
     status: profile?.status || "",
     statusOptions: [
@@ -715,7 +717,8 @@ export function providerAccountPresentation(
           paid: deposit.deposit_paid,
           remaining: deposit.deposit_remaining,
           balance: deposit.balance,
-          canPay: deposit.balance >= deposit.deposit_remaining,
+          walletPayment,
+          canPay: walletPayment && deposit.balance >= deposit.deposit_remaining,
           freezeNotice: deposit.hold_hours
             ? `新订单收益按创建时规则冻结 ${deposit.hold_hours} 小时；`
             : "当前新订单不启用收益冻结；",

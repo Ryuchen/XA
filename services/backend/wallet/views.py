@@ -37,6 +37,7 @@ from .models import (
     get_min_withdraw_amount,
     get_platform_wallet,
     get_withdraw_tax_rate,
+    new_wallet_coin_units,
 )
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from .serializers import ReportSerializer, WithdrawRequestSerializer
@@ -1217,6 +1218,11 @@ class ReportWithdrawView(APIView):
         return Response({'code': 0, 'msg': '报单已撤回，可修改后重新提交', 'data': ReportSerializer(report, context={'request': request}).data})
 
 
+def _cash_deposit_offline_required():
+    return Response({'code': 409, 'errorCode': 'CASH_DEPOSIT_OFFLINE_REQUIRED',
+                     'msg': '现金押金请联系门店线下补缴，由客服核验收款后登记'}, status=409)
+
+
 class DepositView(APIView):
     """陪玩押金：GET 返回应缴/已缴/差额与钱包余额，POST 用余额缴纳押金。
 
@@ -1240,6 +1246,8 @@ class DepositView(APIView):
             **deposit_amounts(profile, wallet.coin_units_per_coin),
             'balance': wallet.balance,
             'deposit_mode': profile.deposit_mode,
+            'wallet_deposit_allowed': (profile.deposit_mode == 'CASH' and wallet.coin_units_per_coin == LEGACY_COIN_UNITS
+                                       and new_wallet_coin_units() == LEGACY_COIN_UNITS),
             'deposit_percent': deposit_income_percent(),
             **service_clock_overview(),
         }
@@ -1292,6 +1300,7 @@ class DepositView(APIView):
             return Response({'code': 503, 'msg': '押金缴纳记录尚未就绪，请联系门店处理'}, status=503)
 
         with transaction.atomic():
+            admit_wallet_write()
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_active_provider_operation
                 try:
@@ -1310,6 +1319,8 @@ class DepositView(APIView):
 
             if profile.deposit_mode == 'EARNINGS':
                 return Response({'code': 400, 'msg': '打单抵扣模式由订单净收益自动抵扣押金'})
+            if new_wallet_coin_units() != LEGACY_COIN_UNITS:
+                return _cash_deposit_offline_required()
             target = profile.effective_deposit_required
             paid_before = profile.deposit_paid
             remaining = target - paid_before
@@ -1325,8 +1336,10 @@ class DepositView(APIView):
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
 
             wallet, _ = _get_wallet(request, for_update=True)
+            if wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+                return _cash_deposit_offline_required()
             platform_wallet = get_platform_wallet(for_update=True)
-            if wallet.coin_units_per_coin != LEGACY_COIN_UNITS or platform_wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
+            if platform_wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
                 return Response({'code': 409, 'msg': '现金押金钱包缴纳的记账单位待核对'}, status=409)
             if wallet.balance < amount:
                 return Response({'code': 400, 'msg': f'钱包{current_currency_name()}不足'})
