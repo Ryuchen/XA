@@ -927,6 +927,7 @@ class OrderSegmentFinancialSnapshot(models.Model):
     commission_rate = models.PositiveSmallIntegerField()
     commission_fixed = models.PositiveBigIntegerField()
     fixed_rule_total = models.PositiveBigIntegerField(null=True, blank=True)
+    entry_fixed_rule = models.JSONField(null=True, blank=True)
     commission_source = models.CharField(max_length=40, blank=True, default='')
     income_at_entry = models.PositiveBigIntegerField()
     game_commission_snapshot = models.JSONField(default=dict, blank=True)

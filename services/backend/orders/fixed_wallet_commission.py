@@ -64,8 +64,40 @@ def lock_rule(data, service, profile):
         record, configured = rows[FIXED_KEY], rules['commission_fixed']
     else:
         raise SettlementError('缺少固定抽成配置凭证')
-    return {'version': 1, 'source': source, 'record_id': record.pk,
+    return rule_snapshot(source, record, configured)
+
+
+def rule_snapshot(source, record, configured):
+    rule = {'version': 1, 'source': source, 'record_id': record.pk,
             'configured_at': record.updated_at.isoformat(), 'configured_amount': configured}
+    if source == 'promotion':
+        rule.update(starts_at=record.start_at.isoformat(), ends_at=record.end_at.isoformat())
+    return rule
+
+
+def verified_fee(order, rule, *, source, original_price, observed_at):
+    """Read the frozen rule without looking up mutable catalog configuration."""
+    fields = {'version', 'source', 'record_id', 'configured_at', 'configured_amount'}
+    if source == 'promotion':
+        fields.update(('starts_at', 'ends_at'))
+    if (not isinstance(rule, dict) or set(rule) != fields
+            or type(rule['version']) is not int or rule['version'] != 1
+            or source not in ('service', 'global', 'promotion') or rule['source'] != source
+            or type(rule['record_id']) is not int or rule['record_id'] < 1
+            or (source == 'service' and rule['record_id'] != order.service_id)
+            or type(rule['configured_amount']) is not int or rule['configured_amount'] < 0):
+        raise SettlementError('固定抽成原规则快照待核对')
+    time_keys = ('configured_at', 'starts_at', 'ends_at') if source == 'promotion' else ('configured_at',)
+    try:
+        times = {key: parse_datetime(rule[key]) for key in time_keys}
+    except (TypeError, ValueError):
+        times = {}
+    if (not times or any(not at or at.utcoffset() is None for at in times.values())
+            or times['configured_at'] > observed_at):
+        raise SettlementError('固定抽成原配置生效时间待核对')
+    if source == 'promotion' and not times['starts_at'] <= observed_at <= times['ends_at']:
+        raise SettlementError('固定抽成活动在接替时已失效')
+    return min(rule['configured_amount'], original_price)
 
 
 def verify_default_sources(order, payment):
@@ -83,14 +115,9 @@ def verify_default_sources(order, payment):
 
 def verify_rule(order, row, share, payment):
     from .models import OrderStatusLog, Reservation
-    rule = share.fixed_rule
-    if (not isinstance(rule, dict) or set(rule) != {'version', 'source', 'record_id', 'configured_at', 'configured_amount'}
-            or type(rule['version']) is not int or rule['version'] != 1
-            or rule['source'] not in ('service', 'global') or rule['source'] != order.commission_source
-            or type(rule['record_id']) is not int or rule['record_id'] < 1
-            or rule['source'] == 'service' and rule['record_id'] != order.service_id
-            or type(rule['configured_amount']) is not int or rule['configured_amount'] < 0
-            or min(rule['configured_amount'], row.settlement_base) != row.commission_fixed
+    fee = verified_fee(order, share.fixed_rule, source=order.commission_source,
+                       original_price=row.settlement_base, observed_at=payment.created_at)
+    if (order.commission_source not in ('service', 'global') or fee != row.commission_fixed
             or not order.customer_account_id or order.customer_account.account_type != 'BOSS'
             or order.required_provider_count != 1 or order.commission_type != 'FIXED' or order.commission_rate
             or order.commission_fixed != row.commission_fixed or order.provider_income != row.provider_income
@@ -102,9 +129,3 @@ def verify_rule(order, row, share, payment):
             or not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN, operator_account_id=order.customer_account_id,
                 from_status=order.Status.PENDING, to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()):
         raise SettlementError('固定抽成的原规则、分账或指定席位待核对')
-    try:
-        configured_at = parse_datetime(rule['configured_at'])
-    except (TypeError, ValueError):
-        configured_at = None
-    if not configured_at or configured_at.utcoffset() is None or configured_at > payment.created_at:
-        raise SettlementError('固定抽成原配置生效时间待核对')

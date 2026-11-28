@@ -2124,7 +2124,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     else:
                         from orders.segment_transfer_commission import lock_standard_transfer_plans
                         plans = lock_standard_transfer_plans(locked_order, game_catalog,
-                            [cmd['new_profile'] for cmd in parsed])
+                            [cmd['new_profile'] for cmd in parsed], capture_fixed_rule=precise_plan is not None)
                         for cmd in parsed:
                             cmd['_segment_commission_plan'] = plans[cmd['new_provider_account'].pk]
                 native_transfer = None

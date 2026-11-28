@@ -209,7 +209,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
                 != (split.total, split.retained, split.transferred, split.remainder_numerator)
                 or old.retained_basis != split.retained or new.incoming_basis != split.transferred):
             _fail('转单成交基数或尾差不一致')
-        if old.commission_type == 'FIXED' and new.commission_type == 'FIXED' and old.fixed_rule_total == new.fixed_rule_total:
+        same_fixed_rule = (native['transfer'].get('fixed_commission', {}).get('same_rule', False) if native
+                           else old.fixed_rule_total == new.fixed_rule_total)
+        if old.commission_type == 'FIXED' and new.commission_type == 'FIXED' and same_fixed_rule:
             try:
                 _, expected_fee, expected_shortfall = allocate_same_rule_fixed_seat(
                     coverage.deal_amount, old.fixed_rule_total, old.commission_fixed, split.retained, split.transferred)
@@ -266,6 +268,7 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
                    0 if segment.released_at and not (_allow_recorded_refunds and basis) else snap.commission_fixed)
             if fee > basis:
                 _fail('履约段固定抽成超过成交基数')
+            fee = convert_coin_units(fee, LEGACY_COIN_UNITS, units)
         else:
             fee = convert_coin_units(basis, LEGACY_COIN_UNITS, units) * snap.commission_rate // 100
         if basis and not segment.started_at:
@@ -366,7 +369,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     inviter = order.amount * rate // 100 if order.inviter_account_id or order.inviter_id else 0
     paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     return SegmentSettlementPlan(deal_amount, tuple(lines), tuple(people), inviter,
-                                 max(paid_amount - sum(line.income for line in lines) - inviter, 0), shortfall, native)
+                                 max(paid_amount - sum(line.income for line in lines) - inviter, 0),
+                                 convert_coin_units(shortfall, LEGACY_COIN_UNITS, units), native)
 
 
 class SegmentSettlementPlanView(APIView):

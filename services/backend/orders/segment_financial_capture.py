@@ -483,7 +483,7 @@ def service_transferred(attribution, order, event, *, game_plan=None, commission
     fixed_fee_store_shortfall = None
     if (commission_plan is not None and commission_plan['commission_type'] == 'FIXED'
             and snapshot.commission_type == 'FIXED'
-            and snapshot.fixed_rule_total == commission_plan.get('commission_fixed_total')
+            and commission_plan.get('same_fixed_rule', snapshot.fixed_rule_total == commission_plan.get('commission_fixed_total'))
             and coverage.deal_amount > 0):
         from .transfer_economics import allocate_same_rule_fixed_seat
         try:
@@ -523,6 +523,7 @@ def service_transferred(attribution, order, event, *, game_plan=None, commission
         OrderSegmentFinancialSnapshot.objects.create(segment=event.next_segment,
             incoming_basis=plan.transferred, commission_type=mode, commission_rate=rate,
             commission_fixed=fixed, fixed_rule_total=fixed_total,
+            entry_fixed_rule=commission_plan.get('entry_fixed_rule'),
             commission_source=commission_plan['commission_source'],
             income_at_entry=compute_provider_income(plan.transferred, mode, rate, fixed),
             game_commission_snapshot=deepcopy(commission_plan.get('game_commission_snapshot', {})))

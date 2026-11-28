@@ -7,6 +7,7 @@ from engagement.selected_funding_precision import fingerprint_rows, verify_princ
 from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units,
                           legacy_coin_units_to_hundredths)
 
+from .fixed_wallet_commission import verified_fee
 from .models import (OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderSegmentSettlementManifest, OrderSegmentTransferBasis,
                      OrderStatusLog, Reservation)
 from .precise_prestart_handoff import _sources
@@ -14,6 +15,7 @@ from .precise_settlement import _valid_credit, verify_plan
 from .precise_settlement_models import OrderPreciseSettlement
 from .settlement import SettlementError, compute_provider_income
 from .state_machine import IllegalTransitionError
+from .transfer_economics import allocate_same_rule_fixed_seat, allocate_two_party_fixed_commission
 from .transfer_limit_models import OrderTransferSeatEvent
 
 
@@ -66,17 +68,27 @@ def _original_terms(order, plan, share):
                                          | Q(reversal_of__isnull=False)).exists()
             or OrderPointAllocation.objects.filter(Q(refunded_amount__gt=0) | Q(released=True), order=order).exists()
             or share.version != 0 or share.handoff_id or share.transfer_event_id
-            or share.commission_type != 'PERCENT' or share.commission_fixed or share.fixed_rule
+            or share.commission_type not in ('PERCENT', 'FIXED') or order.commission_type != share.commission_type
             or not 0 <= share.commission_rate <= 100
             or share.posted_at or share.income_transaction_id
             or share.settlement_base != paid
-            or share.provider_income != compute_provider_income(paid, commission_rate=share.commission_rate)
+            or share.provider_income != compute_provider_income(
+                paid, share.commission_type, share.commission_rate, share.commission_fixed)
             or plan.shop_income != paid - share.provider_income):
         raise SettlementError('服务中转单的原百分位分账或原付款待核对')
     terms = {'plan_id': plan.pk, 'payment_id': payment.pk, 'payment_at': payment.created_at.isoformat(),
              'paid_amount': paid, 'buyer_account_id': order.customer_account_id, 'buyer_cycle': order.business_cycle,
              'share': [share.pk, share.assignment_id, share.provider_id, share.provider_account_id,
                        share.provider_business_cycle, share.commission_rate, share.provider_income]}
+    if share.commission_type == 'FIXED':
+        fee = verified_fee(order, share.fixed_rule, source=order.commission_source,
+                           original_price=order.original_amount, observed_at=payment.created_at)
+        if (order.commission_source not in ('service', 'global') or share.commission_rate or order.commission_rate
+                or order.commission_fixed != fee or share.commission_fixed != legacy_coin_units_to_hundredths(fee)):
+            raise SettlementError('服务中转单的固定抽成原分账待核对')
+        terms['fixed_rule'] = share.fixed_rule
+    elif share.commission_fixed or share.fixed_rule:
+        raise SettlementError('服务中转单的比例抽成原分账待核对')
     if order.funding_terms is None:
         terms['sources'] = _sources(order, plan)
     else:
@@ -126,6 +138,16 @@ def prepare(order, plan, assignments, commands, profiles):
     try:
         shares = verify_plan(order, plan, assignments)
         terms = _original_terms(order, plan, shares[assignment.pk])
+        incoming = cmd.get('_segment_commission_plan')
+        if not incoming or incoming['commission_type'] not in ('FIXED', 'PERCENT'):
+            raise SettlementError('接替陪玩的原抽成待核对')
+        incoming_fixed = incoming['commission_type'] == 'FIXED'
+        if incoming_fixed:
+            rule = incoming.get('entry_fixed_rule')
+            if not rule:
+                raise SettlementError('接替陪玩的固定规则缺失')
+            incoming['same_fixed_rule'] = rule == terms.get('fixed_rule')
+        needs_cash = 'selected_funding' in terms or 'fixed_rule' in terms or incoming_fixed
         recipients = {assignment.provider_account_id: assignment.provider_id,
                       cmd['new_provider_account'].pk: cmd['new_provider'].pk}
         if (RefundDepositDeficit.objects.filter(account_id__in=recipients, remaining__gt=0).exists()
@@ -136,7 +158,7 @@ def prepare(order, plan, assignments, commands, profiles):
             wallet = get_wallet(account_id=account_id, user_id=user_id, create=False, bind_missing=False, for_update=True)
             if (not profile or profile.account_id != account_id or not wallet or not wallet.is_active
                     or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, COIN_HUNDREDTHS)
-                    or ('selected_funding' in terms and not precise_cash_deposit_ready(profile))
+                    or (needs_cash and not precise_cash_deposit_ready(profile))
                     or (profile.deposit_mode != 'EARNINGS'
                         and profile.deposit_paid_hundredths < legacy_coin_units_to_hundredths(profile.effective_deposit_required))):
                 raise SettlementError('转单陪玩钱包或现金押金待核对')
@@ -148,13 +170,55 @@ def prepare(order, plan, assignments, commands, profiles):
         raise IllegalTransitionError(str(exc)) from exc
 
 
-def _event_terms(event, old, new, seat, log):
+def _fixed_terms(order, event, old, new, funding, basis):
+    original_rule = funding.get('fixed_rule')
+    incoming_rule = new.entry_fixed_rule
+    original_price = order.original_amount
+    old_fixed, new_fixed = old.commission_type == 'FIXED', new.commission_type == 'FIXED'
+    if (old_fixed != (original_rule is not None) or new_fixed != (incoming_rule is not None)
+            or old.entry_fixed_rule is not None
+            or any(snap.commission_fixed or snap.fixed_rule_total is not None
+                   for snap in (old, new) if snap.commission_type == 'PERCENT')):
+        raise SettlementError('原段与接替段的抽成类型待核对')
+    if not old_fixed and not new_fixed:
+        if basis.fixed_fee_store_shortfall is not None:
+            raise SettlementError('比例转单存在未归属的固定尾差')
+        return None
+    old_total = order.commission_fixed if old_fixed else 0
+    if old_fixed and (old.commission_rate or old.commission_source != original_rule['source']
+            or (old.commission_fixed, old.fixed_rule_total) != (old_total, old_total)):
+        raise SettlementError('转出段的原固定抽成待核对')
+    new_total = 0
+    if new_fixed:
+        new_total = verified_fee(order, incoming_rule, source=new.commission_source,
+                                 original_price=original_price, observed_at=event.created_at)
+        if new.commission_rate or new.fixed_rule_total != new_total:
+            raise SettlementError('接替段的固定抽成待核对')
+    same_rule = old_fixed and new_fixed and original_rule == incoming_rule
+    shortfall = None
+    try:
+        if same_rule:
+            _, incoming_fee, shortfall = allocate_same_rule_fixed_seat(
+                original_price, old_total, old.commission_fixed, event.retained_share, event.transferred_share)
+        else:
+            amounts = allocate_two_party_fixed_commission(
+                original_price, event.retained_share, event.transferred_share, old_total, new_total)
+            incoming_fee = amounts.incoming
+    except ValueError as exc:
+        raise SettlementError('固定抽成逐段分摊待核对') from exc
+    if new.commission_fixed != incoming_fee or basis.fixed_fee_store_shortfall != shortfall:
+        raise SettlementError('转单固定抽成份额或尾差待核对')
+    return {'incoming_rule': incoming_rule, 'same_rule': same_rule,
+            'incoming_fee': incoming_fee, 'shortfall': shortfall}
+
+
+def _event_terms(order, event, old, new, seat, log, funding):
     previous, following = event.previous_segment, event.next_segment
     assignment = seat.seat
     basis = OrderSegmentTransferBasis.objects.filter(transfer=event).first()
     if (event.retained_share <= 0 or event.transferred_share <= 0
-            or old.commission_type != 'PERCENT' or new.commission_type != 'PERCENT'
-            or old.commission_fixed or new.commission_fixed or not previous.started_at
+            or old.commission_type not in ('FIXED', 'PERCENT') or new.commission_type not in ('FIXED', 'PERCENT')
+            or not previous.started_at
             or previous.started_at > event.created_at or not event.agreement
             or previous.released_at != event.created_at or following.accepted_at != event.created_at
             or previous.slot != following.slot
@@ -167,11 +231,12 @@ def _event_terms(event, old, new, seat, log):
             or seat.created_at > event.created_at or event.created_at > log.created_at
             or log.operator_account_id != event.operator_id or log.action != OrderStatusLog.Action.TRANSFER
             or not basis or (basis.basis_before, basis.retained_basis, basis.transferred_basis,
-                             basis.remainder_numerator, basis.fixed_fee_store_shortfall) != (
-                                event.original_share_before, event.retained_share, event.transferred_share, 0, None)
+                             basis.remainder_numerator) != (
+                                event.original_share_before, event.retained_share, event.transferred_share, 0)
             or (old.retained_basis, new.incoming_basis) != (event.retained_share, event.transferred_share)):
-        raise SettlementError('百分位转单的双方履约及比例抽成待核对')
-    return {'event_id': event.pk, 'seat_event_id': seat.pk, 'status_log_id': log.pk, 'basis_id': basis.pk,
+        raise SettlementError('百分位转单的双方履约及抽成待核对')
+    fixed = _fixed_terms(order, event, old, new, funding, basis)
+    terms = {'event_id': event.pk, 'seat_event_id': seat.pk, 'status_log_id': log.pk, 'basis_id': basis.pk,
             'operator_id': event.operator_id, 'agreement': event.agreement, 'reason': log.reason,
             'transferred_at': event.created_at.isoformat(),
             'segments': [[segment.pk, segment.provider_account_id, segment.provider_business_cycle,
@@ -179,6 +244,9 @@ def _event_terms(event, old, new, seat, log):
                          for segment, snap, basis in (
                              (event.previous_segment, old, event.retained_share),
                              (event.next_segment, new, event.transferred_share))]}
+    if fixed:
+        terms['fixed_commission'] = fixed
+    return terms
 
 
 def record(order, original, at, seat, log):
@@ -189,12 +257,12 @@ def record(order, original, at, seat, log):
             raise SettlementError('百分位转单的原事务凭证缺失')
         event = events[0]
         event.native_wallet_proof = {'version': 1, 'funding': original, 'transfer': _event_terms(
-            event, event.previous_segment.financial_snapshot, event.next_segment.financial_snapshot, seat, log)}
+            order, event, event.previous_segment.financial_snapshot, event.next_segment.financial_snapshot, seat, log, original)}
         event.save(update_fields=['native_wallet_proof'])
         verify(order, events)
         return event
     except (SettlementError, AttributeError) as exc:
-        raise IllegalTransitionError('百分位转单的原价与比例抽成凭证待核对') from exc
+        raise IllegalTransitionError('百分位转单的原价与抽成凭证待核对') from exc
 
 
 def verify(order, events=None):
@@ -233,8 +301,8 @@ def verify(order, events=None):
                                         to_status=order.Status.IN_SERVICE).first()
     if not seat or not log:
         raise SettlementError('百分位转单的席位或操作审计待核对')
-    terms = {'version': 1, 'funding': _original_terms(order, plan, share),
-             'transfer': _event_terms(event, old, new, seat, log)}
+    funding = _original_terms(order, plan, share)
+    terms = {'version': 1, 'funding': funding, 'transfer': _event_terms(order, event, old, new, seat, log, funding)}
     if terms != proof:
         raise SettlementError('百分位转单的原始凭证已变化')
     return terms

@@ -6,7 +6,7 @@ from stores.db import transaction
 from .state_machine import IllegalTransitionError
 
 
-def lock_standard_transfer_plans(order, catalog_service, profiles):
+def lock_standard_transfer_plans(order, catalog_service, profiles, *, capture_fixed_rule=False):
     """Resolve one entry rule per incoming profile without changing the order.
 
     The caller holds the order, catalog item, provider-dispatch and provider
@@ -42,12 +42,12 @@ def lock_standard_transfer_plans(order, catalog_service, profiles):
     from .commission import resolve, global_config, TYPE_KEY, FIXED_KEY
     from wallet.models import SystemConfig, COMMISSION_RATE_KEY
     # Match the order used by CommissionConfigView when it updates these keys.
-    locked_values = {}
+    locked_config = {}
     for key in (TYPE_KEY, FIXED_KEY, COMMISSION_RATE_KEY):
         row = SystemConfig.objects.select_for_update().filter(key=key).first()
         if row:
-            locked_values[key] = row.value
-    rules = global_config(values=locked_values)
+            locked_config[key] = row
+    rules = global_config(values={key: row.value for key, row in locked_config.items()})
     from promotions.models import Promotion
     now = timezone.now()
     promotions = Promotion.objects.select_for_update().filter(is_active=True, start_at__lte=now, end_at__gte=now)
@@ -71,9 +71,23 @@ def lock_standard_transfer_plans(order, catalog_service, profiles):
         except ValidationError as exc:
             raise IllegalTransitionError('积分订单转入抽成基数待核对') from exc
     try:
-        return {profile.account_id: resolve(purchased, amount, profile=profile, promotion=promotion,
-                                             game_profile=game_profile, global_rules=rules,
-                                             global_rate=rules['commission_rate'])
-                for profile in profiles}
+        plans = {}
+        for profile in profiles:
+            plan = resolve(purchased, amount, profile=profile, promotion=promotion, game_profile=game_profile,
+                           global_rules=rules, global_rate=rules['commission_rate'])
+            if capture_fixed_rule and plan['commission_type'] == 'FIXED':
+                from .fixed_wallet_commission import rule_snapshot
+                source = plan['commission_source']
+                if source == 'service':
+                    record, configured = catalog_service, catalog_service.commission_fixed
+                elif source == 'global' and FIXED_KEY in locked_config:
+                    record, configured = locked_config[FIXED_KEY], rules['commission_fixed']
+                elif source == 'promotion' and promotion is not None:
+                    record, configured = promotion, promotion.commission_fixed
+                else:
+                    raise IllegalTransitionError('缺少接替陪玩固定抽成配置凭证')
+                plan['entry_fixed_rule'] = rule_snapshot(source, record, configured)
+            plans[profile.account_id] = plan
+        return plans
     except (PricingError, ValueError) as exc:
         raise IllegalTransitionError(str(exc)) from exc

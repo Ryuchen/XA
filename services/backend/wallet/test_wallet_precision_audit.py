@@ -1638,7 +1638,16 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_native_selected_service_transfer_reconciles_in_both_converted_store_books(self):
         self.exercise_native_service_transfer_in_converted_stores(selected=True)
 
-    def exercise_native_service_transfer_in_converted_stores(self, *, selected=False):
+    def test_native_fixed_service_transfer_reconciles_same_and_new_store_rule(self):
+        self.exercise_native_service_transfer_in_converted_stores(fixed_cases=('same', 'new_source'))
+
+    def test_native_selected_fixed_service_transfer_reconciles_different_entry_rules(self):
+        self.exercise_native_service_transfer_in_converted_stores(selected=True, fixed_cases=('changed', 'fixed_to_percent'))
+
+    def test_native_fixed_service_transfer_checks_promotion_window_and_fee_cap(self):
+        self.exercise_native_service_transfer_in_converted_stores(fixed_cases=('promotion', 'capped'))
+
+    def exercise_native_service_transfer_in_converted_stores(self, *, selected=False, fixed_cases=(None, None)):
         from tempfile import TemporaryDirectory
 
         from django.test import override_settings
@@ -1657,11 +1666,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             ORDINARY_SERVICE_FUNDING_ENABLED=selected, BOSS_FUNDING_SELECTION_ENABLED=selected,
             PLATFORM_IDENTITY_ENABLED=selected, PLATFORM_PASS_REPAYMENT_ENABLED=selected,
             ORDINARY_TRANSFER_REFUND_MYSQL_ENABLED=selected, NEGOTIATION_PROPOSAL_ENABLED=selected,
-            NEGOTIATION_REFUND_EXECUTION_ENABLED=selected,
+            NEGOTIATION_REFUND_EXECUTION_ENABLED=selected, REFUND_DEPOSIT_DEFICIT_ENABLED=any(fixed_cases),
             LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
             LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
             CELERY_TASK_ALWAYS_EAGER=False))
-        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+        for store, host, fixed_case in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), fixed_cases, strict=True):
             with self.subTest(store=store.slug):
                 StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
                 fixture = SegmentSettlementCreditTest(
@@ -1672,7 +1681,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     WalletBookWriteGate.objects.get_or_create(pk=1)
                     fixture.setUp()
                     fixture.exercise_native_principal_transfer(
-                        converted_store=True, selected=selected, defer_benefits=selected and host == 'xa.esports.club')
+                        converted_store=True, selected=selected, defer_benefits=selected and host == 'xa.esports.club',
+                        fixed_case=fixed_case)
 
     def test_transferred_service_finishes_after_the_wallet_cutover(self):
         from datetime import timedelta

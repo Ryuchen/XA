@@ -533,7 +533,8 @@ def _verify_person_credit(order, row, prior):
     from wallet.models import IncomeHold, Transaction
     from .segment_wallet_cutover import precise_deposit_pair
 
-    source_units = COIN_HUNDREDTHS if 'native_wallet_transfer' in row.manifest.plan else LEGACY_COIN_UNITS
+    native = row.manifest.plan.get('native_wallet_transfer', {})
+    source_units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     units = COIN_HUNDREDTHS if prior is not None and row.pk not in prior else source_units
     if row.amount:
         if not _valid_tx(row.income_transaction, order=order, account_id=row.account_id,
@@ -550,6 +551,11 @@ def _verify_person_credit(order, row, prior):
             raise SettlementError('逐段结算的百分位收益钱包归属待核对')
         if row.income_transaction_id and IncomeHold.objects.filter(income_transaction_id=row.income_transaction_id).exists():
             raise SettlementError('逐段结算存在无法归属的百分位收益冻结')
+        if 'fixed_commission' in native.get('transfer', {}):
+            from wallet.models import RefundDepositIncomeApplication
+            if (row.deposit_debit_id or row.deposit_credit_id or (row.income_transaction_id
+                    and RefundDepositIncomeApplication.objects.filter(source_transaction_id=row.income_transaction_id).exists())):
+                raise SettlementError('固定抽成转单存在未归属的押金变动')
         debit, credit = precise_deposit_pair(order, row.income_transaction, row.segment_ids)
         if (debit.pk if debit else None, credit.pk if credit else None) != (row.deposit_debit_id, row.deposit_credit_id):
             raise SettlementError('逐段收益抵扣押金缺少配对记录')
@@ -653,6 +659,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     from .segment_wallet_cutover import verify_cutover
     prior = verify_cutover(order, manifest)
     precise = prior is not None or plan.native_wallet_transfer is not None
+    native_fixed = bool(plan.native_wallet_transfer and 'fixed_commission' in plan.native_wallet_transfer['transfer'])
     known = set()
     accounted_deposits = set()
     for row in records:
@@ -691,7 +698,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
         units = _verify_person_credit(order, row, prior)
         if row.amount:
             from wallet.refund_deposit import protection_enabled
-            if protection_enabled():
+            if protection_enabled() and not native_fixed:
                 from wallet.models import RefundDepositDeficit, RefundDepositIncomeApplication
                 from wallet.refund_deposit import _verify_application
                 application = RefundDepositIncomeApplication.objects.filter(
@@ -1416,6 +1423,8 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             verify_manifest_locked(order, manifest, terms, None)
     has_cutover = manifest.legacy_wallet_cutover is not None
     units = COIN_HUNDREDTHS if plan.native_wallet_transfer or capture_cutover(order, manifest, clock) else LEGACY_COIN_UNITS
+    native = plan.native_wallet_transfer
+    native_fixed = bool(native and 'fixed_commission' in native['transfer'])
     if units == COIN_HUNDREDTHS:
         if not has_cutover and not plan.native_wallet_transfer:
             _validate_records(order, manifest, plan, now=clock)
@@ -1423,7 +1432,6 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         from wallet.deposit_amounts import precise_cash_deposit_ready
         from wallet.services import get_wallet
         accounts = lock_provider_accounts_for_read(mappings)
-        native = plan.native_wallet_transfer
         selected = native is not None and 'selected_funding' in native['funding']
         for person in sorted(due, key=lambda row: row.account_id):
             account = accounts.get(person.account_id)
@@ -1431,8 +1439,8 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             if not account or not account.is_active or not account.license_membership_active:
                 raise SettlementError('逐段结算陪玩原账号待核对')
             require_recipient(order, person, profile, account.business_cycle)
-            if selected and not precise_cash_deposit_ready(profile):
-                raise SettlementError('选择式本金转单的陪玩现金押金待核对')
+            if (selected or native_fixed) and not precise_cash_deposit_ready(profile):
+                raise SettlementError('转单陪玩的现金押金待核对')
             wallet = get_wallet(account_id=account.pk, user_id=profile.user_id, for_update=True, create=False)
             if not wallet or not wallet.is_active or wallet.coin_units_per_coin != units:
                 raise SettlementError('逐段结算陪玩钱包单位待核对')
@@ -1445,10 +1453,16 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             remark=f'订单收入：{order.order_no}', event='order.settle.segment', trace_id=trace_id,
             user_id=user_id, account_id=person.account_id, log_after_commit=points_order or units == COIN_HUNDREDTHS)
         deposit_before = profile.deposit_paid
-        hold = hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
-                                    apply_without_hold=True, allow_precise_earnings_deposit=units == COIN_HUNDREDTHS)
+        hold = None
+        if native_fixed:
+            if income:
+                from wallet.notifier import notify_wallet_update
+                transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet), robust=True)
+        else:
+            hold = hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
+                                        apply_without_hold=True, allow_precise_earnings_deposit=units == COIN_HUNDREDTHS)
         deficit_repayment = 0
-        if deficit_enabled() and income:
+        if deficit_enabled() and income and not native_fixed:
             from wallet.models import RefundDepositIncomeApplication
             application = RefundDepositIncomeApplication.objects.filter(source_transaction=income).first()
             if not application:

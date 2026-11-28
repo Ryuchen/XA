@@ -70,7 +70,43 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
     def test_native_selected_principal_transfer_preserves_funding_and_membership(self):
         self.exercise_native_principal_transfer(selected=True)
 
-    def exercise_native_principal_transfer(self, *, converted_store=False, selected=False, defer_benefits=False):
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_fixed_transfer_uses_changed_entry_rule(self):
+        self.exercise_native_principal_transfer(fixed_case='changed')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_fixed_transfer_preserves_same_rule_fee(self):
+        self.exercise_native_principal_transfer(fixed_case='same')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False, REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_native_fixed_transfer_treats_same_amount_from_another_source_as_new_rule(self):
+        self.exercise_native_principal_transfer(fixed_case='new_source')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_transfer_keeps_fixed_and_percentage_entry_terms(self):
+        self.exercise_native_principal_transfer(fixed_case='fixed_to_percent')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_transfer_keeps_percentage_and_fixed_entry_terms(self):
+        self.exercise_native_principal_transfer(fixed_case='percent_to_fixed')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_fixed_transfer_caps_incoming_fee_at_original_share(self):
+        self.exercise_native_principal_transfer(fixed_case='capped')
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_fixed_transfer_freezes_incoming_promotion(self):
+        self.exercise_native_principal_transfer(fixed_case='promotion')
+
+    def exercise_native_principal_transfer(self, *, converted_store=False, selected=False, defer_benefits=False,
+                                           fixed_case=None):
         from common.mysql_test_support import mysql_settlement_time
         from console.roi_period import period_revenue
         from console.segmented_roi import costs
@@ -81,7 +117,9 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         from engagement.services import config
         from rest_framework.exceptions import ValidationError
         from engagement.tasks import confirm_due_consumption
-        from orders.models import Order, OrderOriginalShareTransfer, OrderParticipationSegment, OrderSegmentTransferBasis
+        from orders.commission import FIXED_KEY, TYPE_KEY
+        from orders.models import (Order, OrderOriginalShareTransfer, OrderParticipationSegment,
+                                   OrderSegmentFinancialSnapshot, OrderSegmentTransferBasis)
         from orders.tests.test_release_flow import screenshot
         from wallet.models import SystemConfig, Wallet, WALLET_COIN_UNITS_KEY, get_platform_wallet
 
@@ -93,11 +131,26 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             profile.deposit_paid = profile.effective_deposit_required
             profile.save(update_fields=['deposit_mode', 'deposit_paid'])
             wallets.append(get_wallet(account=self.accounts[provider.pk], user=provider))
-        self.service.price, self.service.commission_rate = 150, 7
-        self.service.save(update_fields=['price', 'commission_rate'])
+        price = 9000 if fixed_case else 150
+        old_base, new_base = price // 3, price - price // 3
+        old_income, new_income, store_income = {
+            None: (465, 870, 165), 'same': (23340, 46660, 20000), 'changed': (23340, 46460, 20200),
+            'new_source': (23340, 46660, 20000), 'fixed_to_percent': (23340, 52200, 14460),
+            'percent_to_fixed': (27900, 46460, 15640), 'capped': (23340, 0, 66660),
+            'promotion': (23340, 46460, 20200),
+        }[fixed_case]
+        original_fixed = fixed_case and fixed_case != 'percent_to_fixed'
+        original_income = 70000 if original_fixed else (83700 if fixed_case else 1395)
+        self.service.price, self.service.commission_rate = price, 7
+        if original_fixed:
+            self.service.commission_override = True
+            self.service.commission_type = 'FIXED'
+            self.service.commission_fixed = 2000
+        self.service.save(update_fields=['price', 'commission_rate', 'commission_override',
+                                         'commission_type', 'commission_fixed', 'updated_at'])
         if selected:
             self.login(self.admin)
-            for amount in (50, 150):
+            for amount in (old_base, price):
                 RechargePackage.objects.create(amount=amount, gift_amount=0, active=True)
                 self.ok(self.client.post('/api/admin/wallets/recharge/', {
                     'account_id': self.accounts[self.boss.pk].pk, 'amount': amount, 'gift_amount': 0,
@@ -134,24 +187,45 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             'support_contact_id': self.card.pk, 'client_request_id': 'native-transfer-purchase',
         }
         if selected:
-            purchase.update(coin_units_per_coin=100, gift_balance_amount=0, compensation_balance_amount=0)
+            purchase.update(gift_balance_amount=0, compensation_balance_amount=0)
+        if selected or fixed_case:
+            purchase['coin_units_per_coin'] = 100
             quote = self.ok(self.client.post('/api/orders/quote/', purchase, format='json'))
-            self.assertEqual((quote['amount'], quote['coin_units_per_coin']), (1500, 100))
+            self.assertEqual((quote['amount'], quote['coin_units_per_coin']), (price * 10, 100))
             purchase['expected_amount'] = quote['amount']
         bought = self.ok(self.client.post('/api/orders/create/', purchase, format='json'))
         order = Order.objects.get(pk=bought['id'])
         funding_terms = order.funding_terms
         if selected:
             self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount', 'refunded_amount')),
-                             [('PREPAID', 500, 0), ('PREPAID', 1000, 0)])
+                             [('PREPAID', old_base * 10, 0), ('PREPAID', new_base * 10, 0)])
         original = order.precise_settlement.shares.get()
         payment = order.precise_settlement.payment
-        self.assertEqual((payment.amount, payment.coin_units_per_coin, original.provider_income), (-1500, 100, 1395))
+        self.assertEqual((payment.amount, payment.coin_units_per_coin, original.provider_income),
+                         (-price * 10, 100, original_income))
         path = f'/api/orders/orders/{order.pk}/'
         self.login(self.provider)
         self.ok(self.client.post(f'{path}start/', {'entry_image': screenshot()}, format='multipart'))
-        self.service.commission_rate = 13
-        self.service.save(update_fields=['commission_rate'])
+        if fixed_case in ('changed', 'percent_to_fixed', 'capped'):
+            self.service.commission_override = True
+            self.service.commission_type = 'FIXED'
+            self.service.commission_fixed = 10000 if fixed_case == 'capped' else 2030
+            self.service.save(update_fields=['commission_override', 'commission_type', 'commission_fixed', 'updated_at'])
+        elif fixed_case == 'promotion':
+            from promotions.models import Promotion
+
+            now = timezone.now()
+            promotion = Promotion.objects.create(title='接替抽成', commission_type='FIXED', commission_fixed=2030,
+                is_active=True, start_at=now - timedelta(days=1), end_at=now + timedelta(days=1))
+        elif fixed_case == 'new_source':
+            self.service.commission_override = False
+            self.service.save(update_fields=['commission_override', 'updated_at'])
+            SystemConfig.objects.update_or_create(key=TYPE_KEY, defaults={'value': 'FIXED'})
+            SystemConfig.objects.update_or_create(key=FIXED_KEY, defaults={'value': '2000'})
+        elif not fixed_case or fixed_case == 'fixed_to_percent':
+            self.service.commission_type = 'PERCENT'
+            self.service.commission_rate = 13
+            self.service.save(update_fields=['commission_type', 'commission_rate', 'updated_at'])
         self.login(self.admin)
         transfer_path = f'/api/admin/orders/{order.pk}/transfer/'
         payload = {'reason': '客服协调更换', 'client_request_id': 'native-transfer-confirmed',
@@ -159,7 +233,7 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                        'old_provider_id': self.accounts[self.provider.pk].pk,
                        'new_provider_id': self.accounts[replacement.pk].pk,
                        'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
-                       'original_share': {'retained': 50, 'transferred': 100, 'agreement': '双方确认原价份额'},
+                       'original_share': {'retained': old_base, 'transferred': new_base, 'agreement': '双方确认原价份额'},
                    }]}
         with transaction.atomic():
             Wallet.objects.filter(account=self.accounts[self.provider.pk]).update(coin_units_per_coin=10)
@@ -167,7 +241,45 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             self.assertEqual(response.data['code'], 400)
             self.assertEqual(OrderParticipationSegment.objects.filter(attribution__order=order).count(), 1)
             transaction.set_rollback(True)
+        if fixed_case == 'promotion':
+            from orders.segment_native_wallet import prepare as prepare_transfer
+
+            with ExitStack() as transfer_attempt:
+                def finish_after_promotion_expires(*args, **kwargs):
+                    terms = prepare_transfer(*args, **kwargs)
+                    transfer_attempt.enter_context(patch('django.utils.timezone.now',
+                        return_value=promotion.end_at + timedelta(seconds=1)))
+                    return terms
+
+                transfer_attempt.enter_context(patch('orders.segment_native_wallet.prepare',
+                                                     side_effect=finish_after_promotion_expires))
+                response = self.client.post(transfer_path, payload, format='json')
+                self.assertEqual((response.data['code'], response.data['msg']),
+                                 (400, '百分位转单的原价与抽成凭证待核对'))
+                self.assertEqual(OrderParticipationSegment.objects.filter(attribution__order=order).count(), 1)
         receipt = self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt']
+        if fixed_case:
+            event = OrderOriginalShareTransfer.objects.get(pk=receipt['event_id'])
+            proof = event.native_wallet_proof
+            fixed = proof['transfer']['fixed_commission']
+            self.assertIs(fixed['same_rule'], fixed_case == 'same')
+            self.assertEqual(proof['funding'].get('fixed_rule'), original.fixed_rule)
+            if fixed_case == 'new_source':
+                self.assertEqual((proof['funding']['fixed_rule']['source'], fixed['incoming_rule']['source']),
+                                 ('service', 'global'))
+                self.assertEqual(fixed['incoming_rule']['configured_amount'], original.fixed_rule['configured_amount'])
+                SystemConfig.objects.update_or_create(key=FIXED_KEY, defaults={'value': '2500'})
+            elif fixed_case == 'promotion':
+                self.assertEqual((fixed['incoming_rule']['source'], fixed['incoming_rule']['record_id']),
+                                 ('promotion', promotion.pk))
+                promotion.is_active = False
+                promotion.save(update_fields=['is_active', 'updated_at'])
+            if fixed['incoming_rule']:
+                with transaction.atomic():
+                    OrderSegmentFinancialSnapshot.objects.filter(segment=event.next_segment).update(
+                        entry_fixed_rule={**fixed['incoming_rule'], 'record_id': fixed['incoming_rule']['record_id'] + 1})
+                    self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
+                    transaction.set_rollback(True)
         self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
         self.assertEqual(self.client.post(transfer_path, {**payload, 'reason': '修改原指令'}, format='json').status_code, 409)
         if selected:
@@ -181,8 +293,8 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
             transaction.set_rollback(True)
         old, new = OrderParticipationSegment.objects.filter(attribution__order=order).order_by('pk')
-        self.service.commission_rate = 20
-        self.service.save(update_fields=['commission_rate'])
+        self.service.commission_rate, self.service.commission_fixed = 20, 2500
+        self.service.save(update_fields=['commission_rate', 'commission_fixed', 'updated_at'])
         self.login(self.provider)
         self.ok(self.client.post(f'{path}participation-evidence/', {
             'segment_id': old.pk, 'completion_image': screenshot(),
@@ -193,6 +305,12 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         }, format='multipart'))
         self.ok(self.client.post(f'{path}complete/', {'completion_image': screenshot()}, format='multipart'))
         self.submit_and_approve(order, old, self.provider)
+        if fixed_case:
+            self.login(self.admin)
+            plan = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/segment-settlement-plan/'))
+            self.assertEqual((plan['coin_units_per_coin'], plan['store_income']), (100, store_income))
+            self.assertEqual([(item['fee'], item['income']) for item in plan['segments']],
+                             [(old_base * 10 - old_income, old_income), (new_base * 10 - new_income, new_income)])
         self.mature(order)
         def observed():
             if connection.vendor == 'mysql':
@@ -207,7 +325,7 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         self.submit_and_approve(order, new, replacement)
         self.mature(order)
         with observed():
-            if selected:
+            if selected or fixed_case:
                 with transaction.atomic():
                     profile = replacement.escort_profile
                     profile.deposit_mode = 'EARNINGS'
@@ -231,15 +349,27 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                                                side_effect=DatabaseError('isolated control-plane outage')))
                 self.assertEqual(confirm_due_consumption(), 0 if defer_benefits else 1)
             self.assertEqual(confirm_due_consumption(), 0)
-        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
-                         [('PAY', -1500, 100), ('INCOME', 465, 100), ('INCOME', 870, 100), ('SHOP_INCOME', 165, 100)])
+        entries = [('PAY', -price * 10, 100), ('INCOME', old_income, 100)]
+        if new_income:
+            entries.append(('INCOME', new_income, 100))
+        entries.append(('SHOP_INCOME', store_income, 100))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')), entries)
+        if not new_income:
+            settled = OrderSegmentPersonSettlement.objects.get(manifest__order=order,
+                                                               account=self.accounts[replacement.pk])
+            self.assertEqual((settled.amount, settled.income_transaction_id), (0, None))
+        if fixed_case:
+            from wallet.models import PreciseEarningsDeposit, RefundDepositIncomeApplication
+
+            self.assertFalse(PreciseEarningsDeposit.objects.filter(income_transaction__order=order).exists())
+            self.assertFalse(RefundDepositIncomeApplication.objects.filter(source_transaction__order=order).exists())
         original.refresh_from_db()
-        self.assertEqual((original.provider_income, original.posted_at), (1395, None))
+        self.assertEqual((original.provider_income, original.posted_at), (original_income, None))
         if selected:
             order.refresh_from_db()
             self.assertEqual(order.funding_terms, funding_terms)
             decision = LicenseRefundVipDecision.objects.get(order=order)
-            self.assertEqual((decision.paid_units, decision.refunded_units), (150, 0))
+            self.assertEqual((decision.paid_units, decision.refunded_units), (price, 0))
             event_key = f'order:{order.pk}:points'
             if defer_benefits:
                 from engagement.license_refund_vip_review import _verify_original_denial
@@ -248,34 +378,34 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                 self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
                 self.assertFalse(PointLedger.objects.filter(event_key=event_key).exists())
                 deferred = LicenseConsumptionPointsDecision.objects.get(order=order, event_key=event_key)
-                self.assertEqual((deferred.outcome, deferred.points_amount), ('UNKNOWN', 150))
+                self.assertEqual((deferred.outcome, deferred.points_amount), ('UNKNOWN', price))
                 _verify_original_denial(order, decision)
             else:
-                self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 150)
-                self.assertEqual(PointLedger.objects.get(event_key=event_key).amount, 150)
+                self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, price)
+                self.assertEqual(PointLedger.objects.get(event_key=event_key).amount, price)
         with observed():
             period = payment.created_at, payment.created_at + timedelta(days=1)
             self.assertEqual(costs(order.pk, *period),
-                             {'provider': 1335, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+                             {'provider': old_income + new_income, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
             self.login(self.provider)
             detail = self.ok(self.client.get(path))
             self.assertEqual((detail['expected_income'], detail['settlement_status'], detail['coin_units_per_coin']),
-                             (465, 'SETTLED', 100))
+                             (old_income, 'SETTLED', 100))
             breakdown = self.ok(self.client.get(f'{path}settlement-breakdown/'))
-            self.assertEqual((breakdown['totals']['posted_income_raw'], breakdown['coin_units_per_coin']), (465, 100))
+            self.assertEqual((breakdown['totals']['posted_income_raw'], breakdown['coin_units_per_coin']), (old_income, 100))
             self.login(self.boss)
             detail = self.ok(self.client.get(path))
             self.assertEqual((detail['amount'], detail['settlement_status'], detail['coin_units_per_coin']),
-                             (1500, 'SETTLED', 100))
+                             (price * 10, 'SETTLED', 100))
             self.login(self.admin)
             detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
             self.assertEqual((detail['provider_income'], detail['shop_income'], detail['settlement_status']),
-                             (1335, 165, 'SETTLED'))
+                             (old_income + new_income, store_income, 'SETTLED'))
             self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
             if selected:
                 from engagement.license_points_review import _verify_award_sources
 
-                self.assertEqual(period_revenue(*period)['paid_units'], 150)
+                self.assertEqual(period_revenue(*period)['paid_units'], price)
                 with transaction.atomic():
                     _verify_award_sources(order)
                     OrderOriginalShareTransfer.objects.filter(pk=receipt['event_id']).update(native_wallet_proof=None)
@@ -285,7 +415,7 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                     transaction.set_rollback(True)
                 with transaction.atomic():
                     rows = list(order.funding_allocations.order_by('pk'))
-                    rows[0].amount, rows[1].amount = 499, 1001
+                    rows[0].amount, rows[1].amount = rows[0].amount - 1, rows[1].amount + 1
                     OrderFundingAllocation.objects.bulk_update(rows, ['amount'])
                     order.funding_terms = {**funding_terms, 'sources': [
                         [row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
