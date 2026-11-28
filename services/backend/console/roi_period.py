@@ -58,22 +58,25 @@ def _valid_assignments(order, assignments):
                     for row in assignments))
 
 
-def _verified_addon_costs(addons, start, end):
+def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNITS):
     from rest_framework.exceptions import ValidationError
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     from orders.addon_payment import verify_receipt
+    from orders.precise_addon import original_principal_split
 
     result = {'provider': 0, 'gift_compensation': 0}
     try:
         for addon in addons:
             verify_receipt(addon)
+            precise = original_principal_split(addon)
             allocations = list(addon.allocations.order_by('pk'))
             returned = {row.pk: 0 for row in allocations}
             paid_at = addon.buyer_transaction.created_at
             if addon.paid_at > paid_at:
                 return None
             if start <= paid_at < end:
-                result['provider'] += addon.provider_income
+                result['provider'] += (precise['provider_income'] if precise else
+                                       convert_coin_units(addon.provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                 result['gift_compensation'] += addon.intent.gift + addon.intent.compensation
             for refund in addon.refund_records.select_related('proposal', 'buyer_transaction').order_by('created_at', 'pk'):
                 if refund.created_at < paid_at:
@@ -99,14 +102,17 @@ def _verified_addon_costs(addons, start, end):
                 for key, amount in expected.items():
                     returned[key] += amount
                 if start <= refund_at < end:
-                    result['provider'] -= (refund.addon_pending_deduction + refund.main_pending_deduction
-                                           + refund.wallet_deduction + refund.deposit_deduction)
+                    burden = (refund.addon_pending_deduction + refund.main_pending_deduction
+                              + refund.wallet_deduction + refund.deposit_deduction)
+                    result['provider'] -= (refund.proposal.precise_pending_plan['amount'] if precise else
+                                           convert_coin_units(burden, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                     result['gift_compensation'] -= addon.business_amount(sum(
                         item['amount_raw'] for item in expected_plan if item['kind'] in ('GIFT', 'COMPENSATION')))
             if any(row.refunded_amount != returned[row.pk] for row in allocations):
                 return None
     except (ValidationError, FundingPlanError):
         return None
+    result['provider'] = result['provider'] * provider_units // COIN_HUNDREDTHS
     return result
 
 
@@ -579,14 +585,14 @@ def _precise_service_payment_cost(order_id, start, end):
                     return None
             addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                           .select_related('intent', 'buyer_transaction__wallet'))
-            costs = _verified_addon_costs(addons, start, end)
+            units = plan.coin_units_per_coin
+            costs = _verified_addon_costs(addons, start, end, provider_units=units)
             if costs is None:
                 return None
-            units = plan.coin_units_per_coin
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
             if returned and start <= order.early_completion_hours.refund.customer_transaction.created_at < end:
                 main -= sum(share.provider_income - share.current_income for share in shares.values())
-            return {'provider': main + convert_coin_units(costs['provider'], LEGACY_COIN_UNITS, units),
+            return {'provider': main + costs['provider'],
                     'coin_units_per_coin': units, 'referral': 0,
                     'gift_compensation': gift_compensation + costs['gift_compensation']}
     except (SettlementError, ValidationError, ValueError):

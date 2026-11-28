@@ -18,6 +18,68 @@ def _hundredths(amount):
     return convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
 
 
+PRECISE_PRINCIPAL_SPLIT = 'precise_principal_split'
+
+
+def precise_principal_split(intent):
+    rate = intent.commission_snapshot.get('rate') if isinstance(intent.commission_snapshot, dict) else None
+    if (intent.confirmation_coin_units_per_coin != COIN_HUNDREDTHS
+            or not isinstance(intent.commission_snapshot, dict) or intent.commission_snapshot.get('type') != 'PERCENT'
+            or type(rate) is not int or not 0 < rate < 100 or not intent.amount * rate % 100):
+        return None
+    amount = _hundredths(intent.amount)
+    shop = amount * rate // 100
+    return {'version': 1, 'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_account_id': intent.provider_id,
+            'segment_id': intent.segment_id, 'amount': amount, 'commission_rate': rate,
+            'provider_income': amount - shop, 'shop_income': shop}
+
+
+def original_principal_split(payment):
+    expected = precise_principal_split(payment.intent)
+    if not isinstance(payment.benefit_terms, dict):
+        raise ValidationError('加购原百分位比例分账待核对')
+    recorded = payment.benefit_terms.get(PRECISE_PRINCIPAL_SPLIT)
+    if (recorded != expected or (expected and (any(type(value) is not int for value in recorded.values())
+            or payment.inviter_id or payment.funding_required or payment.intent.gift or payment.intent.compensation
+            or payment.principal != payment.intent.amount))):
+        raise ValidationError('加购原百分位比例分账待核对')
+    if expected:
+        order = payment.intent.order
+        plan = OrderPreciseSettlement.objects.filter(order=order, coin_units_per_coin=COIN_HUNDREDTHS).first()
+        if not plan:
+            raise ValidationError('加购缺少原百分位主单分账')
+        try:
+            _original_provider(order, payment.intent, plan)
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
+    return expected
+
+
+def precise_pending_plan(payment, amount, *, refunded_before=None):
+    split = original_principal_split(payment)
+    if split is None:
+        return None
+    if refunded_before is None:
+        refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
+    raw, previously_refunded = _hundredths(amount), _hundredths(refunded_before)
+    if previously_refunded < 0 or not 0 < raw <= split['amount'] - previously_refunded:
+        raise ValidationError('加购待结承担金额待核对')
+    available = max(split['provider_income'] - previously_refunded, 0)
+    addon = min(raw, available)
+    return {'version': 1, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
+            'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
+            'amount': raw, 'refunded_before': previously_refunded, 'provider_income_before': available,
+            'addon_pending_deduction': addon, 'main_pending_deduction': raw - addon}
+
+
+def verify_pending_plan(proposal, *, refunded_before=None):
+    expected = precise_pending_plan(proposal.payment, proposal.amount, refunded_before=refunded_before)
+    recorded = proposal.precise_pending_plan
+    if recorded != expected or (expected and any(type(value) is not int for value in recorded.values())):
+        raise ValidationError('原加购退款的百分位待结承担待核对')
+    return expected
+
+
 def _original_provider(order, intent, plan):
     shares = list(plan.shares.all()[:2])
     if (order.required_provider_count != 1 or order.service_clock_version is None
@@ -35,7 +97,7 @@ def _original_provider(order, intent, plan):
             or not isinstance(intent.commission_snapshot, dict)
             or intent.commission_snapshot.get('type') != 'PERCENT'
             or intent.commission_snapshot.get('rate') != shares[0].commission_rate
-            or intent.amount * shares[0].commission_rate % 100):
+            or ((intent.gift or intent.compensation) and intent.amount * shares[0].commission_rate % 100)):
         raise SettlementError('加购原付款、陪玩或比例抽成待核对')
     return shares[0]
 
@@ -68,7 +130,9 @@ def verify_purchase(order, intent, wallet, *, lock):
     fee, funding = _commission_plan(intent, 0)
     if funding.additional_store_funding_units:
         raise ValidationError('加购原本金不足以覆盖陪玩收益，须先核对补资')
-    if not (intent.gift or intent.compensation) and fee and _hundredths(fee) >= share.provider_income:
+    split = precise_principal_split(intent)
+    shop = split['shop_income'] if split else _hundredths(fee)
+    if not (intent.gift or intent.compensation) and shop and shop >= share.provider_income:
         raise ValidationError('原主单待结收益不足以覆盖加购全退')
     profile = EscortProfile.objects.filter(account_id=share.provider_account_id, user_id=share.provider_id).first()
     if (not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required
@@ -102,11 +166,15 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None):
     return addon_pending, amount - addon_pending
 
 
-def verify_mixed_refund_decisions(proposal, decision_times, *, before):
-    if (len(decision_times) != 2 or any(not at or timezone.is_naive(at)
+def verify_precise_refund_decisions(proposal, decisions, *, before):
+    intent = proposal.payment.intent
+    decision_times = [row[3] for row in decisions]
+    if ({row[:3] for row in decisions} != {(intent.buyer_id, 'BOSS', True),
+                                          (intent.provider_id, 'PROVIDER', True)}
+            or len(decision_times) != 2 or any(not at or timezone.is_naive(at)
             or not proposal.created_at <= at <= before for at in decision_times)
             or max(decision_times) != proposal.accepted_at):
-        raise ValidationError('混合加购原双方确认时间待核对')
+        raise ValidationError('百分位加购原双方确认及时间待核对')
 
 
 def verify_refund_episode(payment, refund, *, next_opened_at=None):
@@ -118,19 +186,21 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             or not proposal.accepted_at or not opened <= proposal.created_at <= proposal.accepted_at
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
-    if payment.intent.gift or payment.intent.compensation:
+    precise_plan = proposal.precise_pending_plan
+    if payment.intent.gift or payment.intent.compensation or precise_plan:
         from console.models import AdminAuditLog
         from .addon_refund import _execution_receipt
-        verify_mixed_refund_decisions(proposal, list(proposal.decisions.values_list('decided_at', flat=True)),
-                                      before=refund.buyer_transaction.created_at)
+        decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
+        verify_precise_refund_decisions(proposal, decisions, before=refund.buyer_transaction.created_at)
         path = f'/api/admin/orders/{refund.order_id}/addons/payments/{payment.pk}/refund-proposals/{proposal.pk}/execute/'
         audit = list(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk),
             method='POST', path=path, status_code=200).values_list('operator_account_id', 'request_body')[:2])
         expected = {'order_id': refund.order_id, 'payment_id': payment.pk, 'proposal_id': proposal.pk,
                     'amount': refund.amount, 'buyer_transaction_id': refund.buyer_transaction_id,
-                    'coin_units_per_coin': COIN_HUNDREDTHS}
+                    'coin_units_per_coin': COIN_HUNDREDTHS,
+                    **({'precise_pending_plan': precise_plan} if precise_plan else {})}
         if audit != [(refund.operator_id, expected)] or not _execution_receipt(proposal, refund, verify_payment=False):
-            raise ValidationError('混合加购原退款流水待核对')
+            raise ValidationError('百分位加购原退款流水及操作凭证待核对')
     entries = case_opening_records(case, payment.pk, proposal.case_request_id, opened)
     if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
             or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
@@ -191,13 +261,17 @@ def amounts_for_order(order, plan):
             or payment.buyer_transaction.created_at < plan.payment.created_at
             or payment.inviter_id or payment.funding_required or payment.handovers.exists()):
         raise SettlementError('百分位加购原资金或履约归属待核对')
+    split = original_principal_split(payment)
+    original_provider = split['provider_income'] if split else _hundredths(payment.provider_income)
+    original_shop = split['shop_income'] if split else _hundredths(payment.store_income)
     refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
     if not refunds:
-        return AddonAmounts(payment, _hundredths(payment.provider_income), _hundredths(payment.store_income), 0)
+        return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
-    main_deduction = sum(refund.main_pending_deduction for refund in refunds)
-    if _hundredths(main_deduction) >= share.provider_income > 0:
+    main_deduction = sum(refund.proposal.precise_pending_plan['main_pending_deduction'] if split
+                         else _hundredths(refund.main_pending_deduction) for refund in refunds)
+    if main_deduction >= share.provider_income > 0:
         raise SettlementError('百分位加购退款的主单待结余额待核对')
     for refund in refunds:
         if not _execution_receipt(refund.proposal, refund, verify_payment=False):
@@ -206,9 +280,9 @@ def amounts_for_order(order, plan):
             verify_share_allocations(refund)
         except DjangoValidationError as exc:
             raise SettlementError('百分位加购退款的原份额待核对') from exc
-    provider = payment.provider_income - sum(refund.addon_pending_deduction for refund in refunds)
-    shop = payment.store_income - main_deduction
-    return AddonAmounts(payment, _hundredths(provider), _hundredths(shop), _hundredths(main_deduction))
+    addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if split
+                          else _hundredths(refund.addon_pending_deduction) for refund in refunds)
+    return AddonAmounts(payment, original_provider - addon_deduction, original_shop - main_deduction, main_deduction)
 
 
 def refundable(order, payment, *, case=None):

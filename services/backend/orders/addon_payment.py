@@ -221,7 +221,7 @@ def _consume_lots(lots, plan, *, units):
         lot.save(update_fields=fields)
 
 
-def _mixed_precise_source_receipt(payment, rows):
+def _precise_source_receipt(payment, rows):
     return {'version': 1, 'payment_id': payment.pk, 'buyer_transaction_id': payment.buyer_transaction_id,
             'coin_units_per_coin': COIN_HUNDREDTHS,
             'allocations': [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
@@ -231,6 +231,15 @@ def requires_mixed_precise_receipt(payment):
     return ((payment.coin_units_per_coin == COIN_HUNDREDTHS
              and bool(payment.intent.gift or payment.intent.compensation))
             or (isinstance(payment.benefit_terms, dict) and 'mixed_precise_sources' in payment.benefit_terms))
+
+
+def requires_precise_refund_receipt(payment):
+    from .precise_addon import PRECISE_PRINCIPAL_SPLIT
+
+    return (payment.coin_units_per_coin == COIN_HUNDREDTHS
+            or payment.buyer_transaction.coin_units_per_coin == COIN_HUNDREDTHS
+            or requires_mixed_precise_receipt(payment)
+            or (isinstance(payment.benefit_terms, dict) and PRECISE_PRINCIPAL_SPLIT in payment.benefit_terms))
 
 
 def verify_original_payment(payment):
@@ -264,10 +273,19 @@ def verify_original_payment(payment):
         _verify_intent(intent, intent.order)
         if (payment.funding_required or tx.wallet.user_id != intent.order.customer_id
                 or any(row.lot.coin_units_per_coin != units for row in rows)
-                or source_receipt != _mixed_precise_source_receipt(payment, rows)):
+                or source_receipt != _precise_source_receipt(payment, rows)):
             raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
     elif 'mixed_precise_sources' in payment.benefit_terms:
         raise ValidationError('混合加购原付款单位或来源待核对')
+    from .precise_addon import original_principal_split
+    if original_principal_split(payment):
+        _verify_intent(intent, intent.order)
+        if (tx.wallet.user_id != intent.order.customer_id or payment.paid_at != tx.created_at
+                or any(row.lot.coin_units_per_coin != units for row in rows)
+                or payment.benefit_terms.get('precise_principal_sources') != _precise_source_receipt(payment, rows)):
+            raise ValidationError('加购原百分位支付归属、时点或批次待核对')
+    elif 'precise_principal_sources' in payment.benefit_terms:
+        raise ValidationError('加购原百分位支付批次与分账不符')
     return rows
 
 
@@ -281,26 +299,20 @@ def verify_receipt(payment):
         raise ValidationError('加购退款与原资金来源不一致')
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
-        from .precise_addon import pending_refund_deductions, verify_refund_episode
-        if any(refund.main_pending_deduction for refund in refunds):
-            from .precise_settlement_models import OrderPreciseSettlementShare
-            main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
-                        .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
-            if len(main) != 1 or main[0][0] != intent.provider_id:
-                raise ValidationError('加购退款缺少本人原主单待结收益')
-            _, posted_at, income_id = main[0]
-            if posted_at and any(refund.main_pending_deduction and (
-                    refund.created_at > posted_at or not income_id or refund.buyer_transaction_id >= income_id)
-                    for refund in refunds):
-                raise ValidationError('加购退款时该主单收益已入账')
+        from .precise_addon import pending_refund_deductions, verify_pending_plan, verify_refund_episode
         refunded_actual = defaultdict(int)
         refunded_before = 0
+        main_usage = []
         for index, refund in enumerate(refunds):
             deductions = pending_refund_deductions(payment, refund.amount, refunded_before=refunded_before)
             if (not deductions or refund.buyer_coin_units_per_coin != units
                     or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
                 raise ValidationError('百分位加购退款金额或原待结承担待核对')
+            precise = verify_pending_plan(refund.proposal, refunded_before=refunded_before)
+            main_pending = precise['main_pending_deduction'] if precise else refund.main_pending_deduction
+            if main_pending:
+                main_usage.append(refund)
             next_opened_at = None
             if index + 1 < len(refunds):
                 following = refunds[index + 1].proposal
@@ -317,6 +329,16 @@ def verify_receipt(payment):
             refunded_before += refund.amount
         if any(row.refunded_amount != refunded_actual[row.pk] for row in rows):
             raise ValidationError('百分位加购退款的原本金批次待核对')
+        if main_usage:
+            from .precise_settlement_models import OrderPreciseSettlementShare
+            main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
+                        .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
+            if len(main) != 1 or main[0][0] != intent.provider_id:
+                raise ValidationError('加购退款缺少本人原主单待结收益')
+            _, posted_at, income_id = main[0]
+            if posted_at and any(refund.created_at > posted_at or not income_id or refund.buyer_transaction_id >= income_id
+                                 for refund in main_usage):
+                raise ValidationError('加购退款时该主单收益已入账')
     for refund in refunds:
         customer_tx = refund.buyer_transaction
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk
@@ -807,6 +829,10 @@ def _pay(intent_id, *, actor, lifecycle=None):
         paid_at = debit.created_at
         from engagement.funding_wallet import snapshot_payment_funding_terms
         benefit_terms = snapshot_payment_funding_terms(intent.buyer_id, paid_at)
+        from .precise_addon import PRECISE_PRINCIPAL_SPLIT, precise_principal_split
+        split = precise_principal_split(intent)
+        if split:
+            benefit_terms[PRECISE_PRINCIPAL_SPLIT] = split
         payment = OrderAddonPayment.objects.create(intent=intent, buyer_transaction=debit, operator=actor,
             inviter_id=order.inviter_account_id, inviter_rate=inviter_rate, commission_fee=fee,
             provider_income=plan.provider_income_units, inviter_income=plan.inviter_income_units,
@@ -814,9 +840,9 @@ def _pay(intent_id, *, actor, lifecycle=None):
             funding_required=plan.additional_store_funding_units, benefit_terms=benefit_terms, paid_at=paid_at)
         OrderAddonFundingAllocation.objects.bulk_create([OrderAddonFundingAllocation(payment=payment,
             lot_id=part.lot_id, kind=part.kind, amount=part.amount) for part in allocations])
-        if precise and (intent.gift or intent.compensation):
-            payment.benefit_terms['mixed_precise_sources'] = _mixed_precise_source_receipt(
-                payment, payment.allocations.order_by('pk'))
+        if split or (precise and (intent.gift or intent.compensation)):
+            key = 'precise_principal_sources' if split else 'mixed_precise_sources'
+            payment.benefit_terms[key] = _precise_source_receipt(payment, payment.allocations.order_by('pk'))
             payment.save(update_fields=['benefit_terms'])
         verify_receipt(payment)
         from .addon_funding_release import record_payment_funding_release

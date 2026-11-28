@@ -575,6 +575,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if (not proposal or proposal.status != 'ACCEPTED' or proposal.case_opened_at != case.created_at
             or proposal.case_request_id != case.client_request_id):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
+    from .precise_addon import verify_pending_plan
+    precise_pending = verify_pending_plan(proposal)
     participants = list(proposal.participants.select_for_update().order_by('account_id'))
     if points_unaffected_paid and [person.account_id for person in participants] != [assignment.provider_account_id]:
         raise ValidationError('仅未结算的实际履约陪玩可以承担本次加购退款')
@@ -583,9 +585,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             {(row.account_id, 'PROVIDER', True) for row in participants}):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
     mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
-    if mixed_precise:
-        from .precise_addon import verify_mixed_refund_decisions
-        verify_mixed_refund_decisions(proposal, [row[3] for row in decisions], before=timezone.now())
+    strict_precise = mixed_precise or precise_pending is not None
+    if strict_precise:
+        from .precise_addon import verify_precise_refund_decisions
+        verify_precise_refund_decisions(proposal, decisions, before=timezone.now())
     from .addon_refund import _participants
     saved = [{'account_id': row.account_id, 'basis': row.basis, 'burden': row.burden, 'excess_burden': row.excess_burden,
               'share_plan': row.share_plan} for row in participants]
@@ -1031,7 +1034,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .addon_consumption import reverse_addon_consumption
     reverse_addon_consumption(refund, vip_operation=vip_operation)
     from .negotiation_zero import ordinary_funding_enabled
-    if ordinary_funding_enabled(order) or mixed_precise:
+    if ordinary_funding_enabled(order) or strict_precise:
         # The receipt-local RELEASE verifier runs inside this transaction.
         # Persist its real staff audit before that verifier, so rollback still
         # removes both the audit and the refund together on failure.
@@ -1043,7 +1046,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             request_body={'order_id': order.pk, 'payment_id': payment.pk, 'proposal_id': proposal.pk,
                           'amount': refund.amount,
                           **({'buyer_transaction_id': buyer_tx.pk, 'coin_units_per_coin': buyer_units}
-                             if mixed_precise else {})}, status_code=200)
+                             if strict_precise else {}),
+                          **({'precise_pending_plan': precise_pending} if precise_pending else {})}, status_code=200)
     from .addon_funding_release import record_addon_funding_release
     from .ordinary_post_refund_transfer import refresh_for_event
     from .models import OrdinaryTransferFollowupRound

@@ -15,6 +15,7 @@ class OrderAddonRefundProposal(models.Model):
     amount = models.PositiveIntegerField()
     source_plan = models.JSONField()
     cross_pending_plan = models.JSONField(null=True, blank=True)
+    precise_pending_plan = models.JSONField(null=True, blank=True)
     explanation = models.CharField(max_length=1000)
     status = models.CharField(max_length=12, default='PENDING', choices=[
         ('PENDING', '等待确认'), ('ACCEPTED', '双方已确认'),

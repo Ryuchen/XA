@@ -29,9 +29,11 @@ def addon_clearance(profile, wallet, *, now=None):
     ).select_related('intent__order').distinct().order_by('pk')
     timestamps, income_transaction_ids, pending, needs_review = [], [], 0, False
     for payment in payments:
+        precise = None
         try:
             _, shares = current_responsibilities(payment)
             if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+                from orders.precise_addon import amounts_for_order
                 from orders.precise_settlement import verify_plan
                 from orders.precise_settlement_models import OrderPreciseSettlement
                 order = payment.intent.order
@@ -39,13 +41,19 @@ def addon_clearance(profile, wallet, *, now=None):
                 if not plan:
                     raise SettlementError('加购结清缺少原百分位主单')
                 verify_plan(order, plan, list(order.providers.order_by('pk')))
+                precise = amounts_for_order(order, plan)
+                if not precise or precise.payment.pk != payment.pk:
+                    raise SettlementError('加购结清缺少原百分位加购')
         except (ValidationError, SettlementError, ValueError, TypeError):
             needs_review = True
             continue
         expected = defaultdict(int)
-        for share in shares:
-            if share['provider_id'] == account_id:
-                expected[share['segment_id']] += payment.funding_amount(share['income'])
+        if precise:
+            expected[payment.intent.segment_id] = precise.provider
+        else:
+            for share in shares:
+                if share['provider_id'] == account_id:
+                    expected[share['segment_id']] += payment.funding_amount(share['income'])
         ordinary = OrderAddonSettlement.objects.filter(payment=payment,
             segment__provider_account_id=account_id).select_related('income_transaction__wallet')
         transferred = OrderSegmentAddonSettlement.objects.filter(payment=payment,
