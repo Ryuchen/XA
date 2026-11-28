@@ -90,7 +90,7 @@ def report_allowed(order, report):
     """
     if not report.provider_account_id or not report.provider_id:
         return False
-    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+    if order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED):
         from .early_completion_returns import has_posted_return, posted_return
         if has_posted_return(order):
             from .models import Order

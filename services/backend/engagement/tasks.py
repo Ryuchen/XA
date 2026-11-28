@@ -238,6 +238,9 @@ def confirm_due_consumption():
     # negotiation, original funding sources, receipts and individual reports.
     payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=True,
                         refund_records__negotiation_execution__termination_processed_at__isnull=False)
+    from orders.precise_round_completion import RECEIPT
+    payment_filter |= Q(payment_status='REFUNDED', refund_records__benefit_effects__has_key=RECEIPT) & (
+        Q(settled_at__isnull=True) | Q(funding_benefits_resolved_at__isnull=True))
     # A formal points order can finish with zero retained main payment after
     # its refunds and settlement. It still needs the immutable consumption /
     # License decision; the locked processor verifies the actual stage and

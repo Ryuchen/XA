@@ -198,6 +198,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     from .reservation_pricing import HOURLY_UNITS
     completion = posted_return(order) if order.refund_records.exists() else None
     returned = completion[1]['refund_amount'] if completion else 0
+    zero_refund_id = completion[1].get('refund_id') if completion and returned == paid else None
     commissioned_completion = bool(completion and completion[0].assignment.commission_rate)
     commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
     vip_discount = plan.vip_discount_terms is not None
@@ -281,6 +282,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
                 raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
         share._verified_completion_refund = returned
+        if share.zero_completion_refund_id != (zero_refund_id if share.posted_at else None):
+            raise SettlementError('退清后的零收益结算缺少原退款凭证')
         provider_income = share.current_income - main_deduction
         if provider_income < 0:
             raise SettlementError('订单退差额超过原陪玩收益')
@@ -314,6 +317,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
     tx = plan.shop_transaction
     if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
         raise SettlementError('百分位分账终态待核对')
+    if plan.zero_completion_refund_id != (zero_refund_id if plan.finalized_at else None):
+        raise SettlementError('退清后的门店零收益结算缺少原退款凭证')
     if plan.finalized_hourly_shop_income != (retained_shop if commissioned_hourly and plan.finalized_at else None):
         raise SettlementError('预约小时单门店保留额与成熟凭证不一致')
     if plan.finalized_handoff_id != (revisions[-1].handoff_id if revisions and plan.finalized_at else None):

@@ -226,10 +226,12 @@ def _process_order(order_id, *, lifecycle=None):
     if order.status != 'COMPLETED' or not order.customer_account_id:
         return False
     negotiated = None
+    from orders.early_completion_returns import has_posted_return
+    completion_return = order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED') and has_posted_return(order)
     if order.payment_status in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'):
         from orders.negotiation_settlement import execution_for_order
         negotiated = execution_for_order(order)
-    if order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED') and not negotiated:
+    if order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED') and not (negotiated or completion_return):
         return False
     # Direct payment has no trusted settlement/benefit accounting yet. Even
     # a COMPLETION-mode order bypassing its usual transition cannot mature
@@ -373,11 +375,9 @@ def _process_order(order_id, *, lifecycle=None):
         notify_changed_order()
         return False
     from orders.addon_settlement import enabled as addon_settlement_enabled, has_paid_addons
-    if order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
-        from orders.early_completion_returns import has_posted_return
-        if has_posted_return(order):
-            from orders.precise_settlement import verify_plan
-            verify_plan(order, order.precise_settlement, list(order.providers.order_by('pk')), clock=service_clock)
+    if completion_return:
+        from orders.precise_settlement import verify_plan
+        verify_plan(order, order.precise_settlement, list(order.providers.order_by('pk')), clock=service_clock)
     if has_paid_addons(order):
         from orders.precise_settlement_models import OrderPreciseSettlement
         precise = OrderPreciseSettlement.objects.select_related(

@@ -18,12 +18,15 @@ class OrderPreciseSettlement(models.Model):
                                              null=True, editable=False, related_name='+')
     finalized_at = models.DateTimeField(null=True, blank=True)
     finalized_hourly_shop_income = models.PositiveBigIntegerField(null=True, editable=False)
+    zero_completion_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
+                                                  null=True, editable=False, related_name='+')
 
     class Meta:
         constraints = [
             models.CheckConstraint(condition=models.Q(coin_units_per_coin=COIN_HUNDREDTHS, paid_amount__gt=0)
                                    & models.Q(shop_income__lte=models.F('paid_amount')), name='precise_settlement_amount_shape'),
-            models.CheckConstraint(condition=(models.Q(finalized_hourly_shop_income__isnull=True) & (
+            models.CheckConstraint(condition=(models.Q(zero_completion_refund__isnull=True) & ((
+                models.Q(finalized_hourly_shop_income__isnull=True) & (
                 models.Q(finalized_at__isnull=True, shop_transaction__isnull=True, finalized_handoff__isnull=True)
                 | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=False)
                 | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income=0, shop_transaction__isnull=True)
@@ -31,7 +34,9 @@ class OrderPreciseSettlement(models.Model):
                 | (models.Q(finalized_hourly_shop_income__isnull=False, finalized_at__isnull=False, finalized_handoff__isnull=True,
                             finalized_hourly_shop_income__lte=models.F('shop_income')) & (
                     models.Q(finalized_hourly_shop_income=0, shop_transaction__isnull=True)
-                    | models.Q(finalized_hourly_shop_income__gt=0, shop_transaction__isnull=False))),
+                    | models.Q(finalized_hourly_shop_income__gt=0, shop_transaction__isnull=False)))))
+                | models.Q(zero_completion_refund__isnull=False, finalized_at__isnull=False,
+                           finalized_hourly_shop_income__isnull=True, finalized_handoff__isnull=True, shop_transaction__isnull=True),
                 name='precise_settlement_shop_posting'),
         ]
 
@@ -53,6 +58,8 @@ class OrderPreciseSettlementShare(models.Model):
     provider_income = models.PositiveBigIntegerField()
     income_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                               null=True, blank=True, related_name='+')
+    zero_completion_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
+                                                  null=True, editable=False, related_name='+')
     posted_at = models.DateTimeField(null=True, blank=True)
 
     @property
@@ -80,8 +87,11 @@ class OrderPreciseSettlementShare(models.Model):
                 | models.Q(commission_type='FIXED', commission_rate=0, fixed_rule__isnull=False, version=0,
                            commission_fixed__lte=models.F('settlement_base')),
                 name='precise_settlement_share_commission_rule'),
-            models.CheckConstraint(condition=models.Q(posted_at__isnull=True, income_transaction__isnull=True)
+            models.CheckConstraint(condition=models.Q(posted_at__isnull=True, income_transaction__isnull=True,
+                                                        zero_completion_refund__isnull=True)
                 | models.Q(posted_at__isnull=False, provider_income=0, income_transaction__isnull=True)
-                | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=False),
+                | models.Q(posted_at__isnull=False, income_transaction__isnull=True, zero_completion_refund__isnull=False)
+                | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=False,
+                           zero_completion_refund__isnull=True),
                 name='precise_settlement_share_posting'),
         ]

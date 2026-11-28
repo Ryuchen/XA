@@ -52,14 +52,15 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
         if uncached_ids:
             direct_ids.update(DirectPaymentIntent.objects.filter(order_id__in=uncached_ids).values_list('order_id', flat=True))
         eligible_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PAID'}
-        partial_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PARTIALLY_REFUNDED'}
+        refunded_ids = {order.pk for order in chunk if order.pk not in direct_ids
+                        and order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED')}
         completion_return_ids = set()
-        if partial_ids:
+        if refunded_ids:
             from orders.early_completion_models import EarlyCompletionHours
             from orders.precise_round_completion import RECEIPT
-            completion_return_ids.update(EarlyCompletionHours.objects.filter(order_id__in=partial_ids,
+            completion_return_ids.update(EarlyCompletionHours.objects.filter(order_id__in=refunded_ids,
                 refund__isnull=False, applied_at__isnull=False).values_list('order_id', flat=True))
-            completion_return_ids.update(OrderRefund.objects.filter(order_id__in=partial_ids,
+            completion_return_ids.update(OrderRefund.objects.filter(order_id__in=refunded_ids,
                 benefit_effects__has_key=RECEIPT).values_list('order_id', flat=True))
             eligible_ids.update(completion_return_ids)
         # An order list's unsettled PENDING status returns before consulting

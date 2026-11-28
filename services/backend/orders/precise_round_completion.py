@@ -103,7 +103,7 @@ def _agreed_terms(order, original):
     except EarlyCompletionConflict as exc:
         raise SettlementError('局单原确认凭证待核对') from exc
     completed = state['agreed_rounds']
-    if state['state'] != 'AGREED' or not isinstance(completed, int) or not 0 < completed < order.game_rounds:
+    if state['state'] != 'AGREED' or not isinstance(completed, int) or not 0 <= completed < order.game_rounds:
         raise SettlementError('提前完成须核对双方确认的已完成局数')
     confirmations = {row.pk: row for row in order.early_rounds_confirmations.filter(pk__in=[
         state['boss_confirmation']['id'], state['provider_confirmation']['id'],
@@ -131,10 +131,12 @@ def verify_refund(order, refund):
     returned = tx.amount if tx else 0
     original = basis(order, returned=returned)
     state, expected, terms = _agreed_terms(order, original)
+    payment_status = (Order.PaymentStatus.REFUNDED if expected == -original.payment.amount
+                      else Order.PaymentStatus.PARTIALLY_REFUNDED)
     if (returned <= 0 or returned != expected or refund.amount != convert_coin_units(expected, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
             or refund.benefit_effects != {RECEIPT: terms, 'wallet_coin_units_per_coin': COIN_HUNDREDTHS}
             or refund.order_id != order.pk or refund.recovered_amount or refund.negotiated_allocation
-            or order.status != Order.Status.COMPLETED or order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED
+            or order.status != Order.Status.COMPLETED or order.payment_status != payment_status
             or refund.created_at != order.completed_at or order.refunded_at != order.completed_at
             or order.refund_records.exclude(pk=refund.pk).exists()
             or not _valid_credit(tx, order_id=order.pk, amount=returned, kind=Transaction.TxType.REFUND, units=COIN_HUNDREDTHS)
@@ -200,9 +202,10 @@ def apply_locked(order, *, operator, actor):
         log_after_commit=True, operator=operator, operator_account=actor)
     refund.customer_transaction = credit
     refund.save(update_fields=['customer_transaction'])
-    order.payment_status = Order.PaymentStatus.PARTIALLY_REFUNDED
+    partial = returned < -original.payment.amount
+    order.payment_status = Order.PaymentStatus.PARTIALLY_REFUNDED if partial else Order.PaymentStatus.REFUNDED
     order.refunded_at = order.completed_at
     order.save(update_fields=['payment_status', 'refunded_at'])
     verify_refund(order, refund)
     transaction.on_commit(lambda: notify_wallet_update(credit.wallet), robust=True)
-    schedule_refund_notices(order, refund.amount, partial=True)
+    schedule_refund_notices(order, refund.amount, partial=partial)

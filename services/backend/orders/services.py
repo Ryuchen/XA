@@ -592,8 +592,8 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
         if execution and (cutover_refund or (execution.proposal.precise_basis or {}).get('selected_principal')):
             return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
                                          trace_id=trace_id)
-    if precise_funding or (order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
-                                      and has_posted_return(order)):
+    if precise_funding or (order.payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED)
+                           and has_posted_return(order)):
         from .service_settlement import settle_due_service_shares
         return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     from .segment_settlement import completion_transfer_order_eligible

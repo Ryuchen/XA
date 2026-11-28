@@ -181,7 +181,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     if not aftersale_wait_elapsed(order, clock=clock):
         return []
     from .early_completion_returns import has_posted_return
-    completion_return = has_posted_return(order) if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED else False
+    completion_return = (order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED)
+                         and has_posted_return(order))
     if order.status != order.Status.COMPLETED or (order.payment_status != order.PaymentStatus.PAID and not completion_return):
         return []
     if (order.service_aftersale_hours is None or order.service_freeze_hours is None
@@ -314,6 +315,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             if not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
                 raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
+    completion_refund = order.refund_records.get() if completion_return else None
+    zero_completion = completion_refund and order.payment_status == order.PaymentStatus.REFUNDED
     for row, user_id, account_id, amount in eligible:
         share = precise_shares.get(row.pk) if row else None
         posted_amount = share.current_income - main_deduction if share else amount
@@ -336,11 +339,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
             share.income_transaction = income
             share.posted_at = now
-            share.save(update_fields=['income_transaction', 'posted_at'])
+            if zero_completion:
+                share.zero_completion_refund = completion_refund
+            share.save(update_fields=['income_transaction', 'posted_at', 'zero_completion_refund'])
         if row:
             row.settled_at = now
             row.save(update_fields=['settled_at'])
-            if not posted_amount:
+            if not posted_amount and not zero_completion:
                 from wallet.refund_recovery_order import close_for_zero_service
                 close_for_zero_service(profiles.get(user_id), row, now=clock)
         settled_users.append(user_id)
@@ -373,7 +378,6 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
-        completion_refund = order.refund_records.get() if completion_return else None
         if precision:
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop
@@ -382,7 +386,10 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             from .early_completion_hours import is_hourly_refund
             if completion_refund and rows[0].commission_rate and is_hourly_refund(completion_refund):
                 precision.finalized_hourly_shop_income = current_shop
-            precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff', 'finalized_hourly_shop_income'])
+            if zero_completion:
+                precision.zero_completion_refund = completion_refund
+            precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff',
+                                          'finalized_hourly_shop_income', 'zero_completion_refund'])
         addon_settlements = []
         if addon:
             from .precise_addon import post_addon

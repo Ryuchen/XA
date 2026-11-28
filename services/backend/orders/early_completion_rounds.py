@@ -90,7 +90,6 @@ def _verify_order(order):
             basis(order)
         except SettlementError as exc:
             raise EarlyCompletionConflict(str(exc)) from exc
-    return payment
 
 
 def _confirmation_data(row):
@@ -182,8 +181,8 @@ class EarlyCompletionRoundsView(APIView):
             return _body(receipt.response, status=201)
 
         self._require_enabled()
-        payment = _verify_order(order)
-        if completed >= order.game_rounds or (payment.coin_units_per_coin == COIN_HUNDREDTHS and completed == 0):
+        _verify_order(order)
+        if completed >= order.game_rounds:
             raise ValidationError('提前完成局数不在此付款支持的范围内')
         if _state(order, assignment)['state'] == 'AGREED':
             raise EarlyCompletionConflict('双方已确认同一局数，请查看原确认记录')

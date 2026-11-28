@@ -652,10 +652,13 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_round_completion_reprices_original_commission_on_retained_rounds(self):
         self.exercise_precise_round_completion(commission_rate=7, provider_earned=5580, shop_earned=420)
 
+    def test_precise_round_completion_with_no_finished_rounds_refunds_everything_with_no_fee(self):
+        self.exercise_precise_round_completion(commission_rate=7, provider_earned=0, shop_earned=0, completed_rounds=0)
+
     @override_settings(EARLY_COMPLETION_ROUNDS_CONFIRMATION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        BOSS_FUNDING_SELECTION_ENABLED=False,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
-    def exercise_precise_round_completion(self, *, commission_rate, provider_earned, shop_earned):
+    def exercise_precise_round_completion(self, *, commission_rate, provider_earned, shop_earned, completed_rounds=3):
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import ordinary_negotiation_cost
         from engagement.models import OrderPointAllocation
@@ -693,13 +696,16 @@ class MaturedSettlementRealTest(APITestCase):
         order = Order.objects.get(pk=order_id)
         self.service.commission_rate = 20
         self.service.save(update_fields=['commission_rate'])
+        retained_value = 2000 * completed_rounds
+        returned = 10000 - retained_value
+        fee_amount = retained_value // 100
         base = f'/api/orders/orders/{order.pk}/'
         self.login(self.provider)
         self.ok(self.client.post(base + 'start/', {'entry_image': flow.screenshot()}, format='multipart'))
         for user, key in ((self.boss, 'buyer'), (self.provider, 'provider')):
             self.login(user)
             confirmed = self.client.post(base + 'early-completion/rounds/', {
-                'completed_rounds': 3, 'client_request_id': f'early-rounds-{key}',
+                'completed_rounds': completed_rounds, 'client_request_id': f'early-rounds-{key}',
             }, format='json')
             self.assertEqual(confirmed.status_code, 201, confirmed.data)
         self.assertEqual(confirmed.data['data']['state'], 'AGREED')
@@ -725,40 +731,54 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertTrue(replay['request_replayed'])
         order.refresh_from_db()
         buyer.refresh_from_db()
-        self.assertEqual((order.status, order.payment_status, buyer.balance), ('COMPLETED', 'PARTIALLY_REFUNDED', 4000))
+        self.assertEqual((order.status, order.payment_status, buyer.balance),
+                         ('COMPLETED', 'PARTIALLY_REFUNDED' if completed_rounds else 'REFUNDED', returned))
         with override_settings(EARLY_COMPLETION_ROUNDS_CONFIRMATION_ENABLED=False):
             applied = self.ok(self.client.get(base + 'early-completion/rounds/'))
         self.assertEqual((applied['state'], applied['refund_amount'], applied['refund_coins'], applied['coin_units_per_coin']),
-                         ('APPLIED', 4000, 40, 100))
+                         ('APPLIED', returned, returned // 100, 100))
         refund = order.refund_records.get()
         self.assertEqual((refund.pk, verify_refund_wallet_event(refund).pk), (applied['refund_id'], refund.customer_transaction_id))
         if commission_rate:
             terms = refund.benefit_effects['rounds_completion']
             self.assertEqual((terms['commission_rate'], terms['retained_coin_hundredths'],
                               terms['provider_coin_hundredths'], terms['shop_coin_hundredths']),
-                             (commission_rate, 6000, provider_earned, shop_earned))
-        self.assertEqual(sum(OrderPointAllocation.objects.filter(order=order).values_list('refunded_amount', flat=True)), 4000)
+                             (commission_rate, retained_value, provider_earned, shop_earned))
+        self.assertEqual(sum(OrderPointAllocation.objects.filter(order=order).values_list('refunded_amount', flat=True)), returned)
         self.assertFalse(order.platform_service_fees.exists())
+        if not completed_rounds:
+            from engagement.retirement import _has_unsettled_orders
+
+            self.assertTrue(_has_unsettled_orders(Order.objects.filter(pk=order.pk)))
+            self.assertEqual(self.ok(self.client.get(base))['settlement_status'], 'WAITING')
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()
         self.assertEqual(confirm_due_consumption(), 0)
-        postings = [('PAY', -10000, 100), ('REFUND', 4000, 100), ('INCOME', provider_earned, 100)]
+        postings = [('PAY', -10000, 100), ('REFUND', returned, 100)]
+        if provider_earned:
+            postings.append(('INCOME', provider_earned, 100))
         if shop_earned:
             postings.append(('SHOP_INCOME', shop_earned, 100))
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          postings)
         fee = order.platform_service_fees.get()
         self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
-                         (10000, 6000, 60))
+                         (10000, retained_value, fee_amount))
+        self.assertEqual(fee.status, 'ACCRUED' if completed_rounds else 'NOT_DUE')
         order.refresh_from_db()
+        if not completed_rounds:
+            plan = order.precise_settlement
+            share = plan.shares.get()
+            self.assertEqual((plan.zero_completion_refund_id, share.zero_completion_refund_id), (refund.pk, refund.pk))
+            self.assertFalse(_has_unsettled_orders(Order.objects.filter(pk=order.pk)))
         cost = ordinary_negotiation_cost(order, order.transactions.get(tx_type='PAY').created_at,
                                          fee.settled_at + timedelta(seconds=1))
         self.assertEqual((cost['provider'], cost['coin_units_per_coin']), (provider_earned, 100))
-        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 60)
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], fee_amount)
         month = {'month': timezone.localtime(fee.settled_at).strftime('%Y-%m')}
         period = '/api/admin/orders/platform-service-fees/'
-        self.assertEqual(self.ok(self.client.get(period, month))['net_coin_hundredths'], 60)
-        if commission_rate:
+        self.assertEqual(self.ok(self.client.get(period, month))['net_coin_hundredths'], fee_amount)
+        if commission_rate and completed_rounds:
             for kind in ('INCOME', 'SHOP_INCOME'):
                 with self.subTest(kind=kind), transaction.atomic():
                     order.transactions.filter(tx_type=kind).update(created_at=refund.created_at)
