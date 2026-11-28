@@ -1,4 +1,5 @@
 """D207 fee adjustments, sourced from already authorized refund receipts."""
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -46,6 +47,13 @@ def _primary_credit(refund, payment):
 def primary_cash_basis(payment, settled_at, gross, refunds):
     """Original basis after the cash actually returned by settlement."""
     paid = _hundredths(-payment.amount, payment.coin_units_per_coin)
+    order = payment.order
+    if (not order or paid != _hundredths(order.amount, LEGACY_COIN_UNITS)
+            or payment.tx_type != Transaction.TxType.PAY or payment.status != Transaction.Status.SUCCESS
+            or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
+            or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > settled_at
+            or payment.balance_after != payment.balance_before + payment.amount):
+        raise ValueError('主单原付款待核对')
     returned = 0
     for refund in refunds:
         credit = _primary_credit(refund, payment)
@@ -122,13 +130,26 @@ def _adjustment_facts(fee, refunds):
     return facts
 
 
-def _verified_history(fee, *, pending_refund_id=None):
+def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
     source, query = _refund_source(fee)
+    rows_query = fee.reversals.all()
+    if cutoff is not None:
+        credit_field = 'customer_transaction' if source == 'order_refund' else 'buyer_transaction'
+        actual_before = {f'{credit_field}__created_at__lt': cutoff}
+        missing_credit = {f'{credit_field}__isnull': True, 'created_at__lt': cutoff}
+        query = query.filter(Q(**actual_before) | Q(**missing_credit))
+        rows_query = rows_query.filter(
+            Q(**{f'{source}__{key}': value for key, value in actual_before.items()})
+            | Q(**{f'{source}__{key}': value for key, value in missing_credit.items()})
+            | Q(refunded_at__lt=cutoff))
     refunds = list(query)
     if source == 'order_refund':
-        actual = set(fee.order.transactions.filter(
+        credits = fee.order.transactions.filter(
             tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, amount__gt=0
-        ).values_list('pk', flat=True))
+        )
+        if cutoff is not None:
+            credits = credits.filter(created_at__lt=cutoff)
+        actual = set(credits.values_list('pk', flat=True))
         if actual != {refund.customer_transaction_id for refund in refunds}:
             raise ValueError('主单实退流水与原退款凭证不完整')
         before = [refund for refund in refunds if refund.created_at <= fee.settled_at
@@ -149,7 +170,7 @@ def _verified_history(fee, *, pending_refund_id=None):
                 raise ValueError('结算前实退款的计提值不符')
         before_ids = {refund.pk for refund in before}
         refunds = [refund for refund in refunds if refund.pk not in before_ids]
-    rows = list(fee.reversals.all())
+    rows = list(rows_query)
     if not refunds and not rows:
         return {}, True
     facts = _adjustment_facts(fee, refunds)

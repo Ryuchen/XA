@@ -16,7 +16,7 @@ from stores.license_codes import _activate_after_verified_store_auth, issue
 from stores.models import PlatformAccount, PlatformRoleGrant
 from stores.platform_auth import issue_tokens
 from stores.tests_foundation import admin
-from wallet.models import Wallet
+from wallet.models import Transaction, Wallet
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
@@ -130,7 +130,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual(whole_coins(256), 2)
         self.assertEqual(whole_coins(fee_hundredths(25600) * 2), 5)
 
-    def test_late_legacy_refund_with_original_case_reverses_only_the_retained_fee(self):
+    def exercise_late_legacy_refund(self, *, separate_refund_month=False):
         from engagement.confirmation import aftersale_deadline
         from stores.db import transaction
 
@@ -172,6 +172,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             (1, 50900, 0, 0, 610, 'platform-fee-final'),
         ):
             refund_at = first_of_refund_month + timedelta(seconds=offset)
+            if offset and separate_refund_month:
+                refund_at = (first_of_refund_month + timedelta(days=32)).replace(day=1)
             with (patch('django.utils.timezone.now', return_value=refund_at),
                   patch.object(refund_time_default, '_get_default', return_value=refund_at)):
                 preview = self.ok(self.client.get(base + 'refund-preview/', {
@@ -187,7 +189,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             self.assertEqual((reversal.net_original_coin_hundredths, reversal.retained_fee_coin_hundredths,
                               reversal.reversed_fee_coin_hundredths), (net, retained, reversed_fee))
             self.assertEqual((reversal.refunded_at, reversal.refund_month),
-                             (refund.customer_transaction.created_at, first_of_refund_month.date()))
+                             (refund.customer_transaction.created_at, refund_at.date().replace(day=1)))
             self.assertEqual(reversal.refund_transaction_id, refund.customer_transaction_id)
             data = self.ok(self.client.get(base + 'platform-service-fee/'))
             self.assertEqual((data['status'], data['fee_coins'], data['fee_coin_hundredths']),
@@ -210,3 +212,114 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         fee.refresh_from_db()
         self.assertEqual((fee.original_coin_hundredths, fee.fee_coin_hundredths, fee.reversals.count()),
                          (101000, 1010, 2))
+        return fee, fee_month.date(), first_of_refund_month.date()
+
+    def test_late_legacy_refund_with_original_case_reverses_only_the_retained_fee(self):
+        self.exercise_late_legacy_refund()
+
+    def test_period_fee_keeps_original_charge_and_separate_actual_refund_month(self):
+        from stores.db import transaction
+
+        fee, charged_month, refunded_month = self.exercise_late_legacy_refund()
+        url = '/api/admin/orders/platform-service-fees/'
+        charged = self.ok(self.client.get(url, {'month': charged_month.strftime('%Y-%m')}))
+        refunded = self.ok(self.client.get(url, {'month': refunded_month.strftime('%Y-%m')}))
+        self.assertEqual((charged['status'], charged['accrued_coin_hundredths'],
+                          charged['reversed_coin_hundredths'], charged['net_coins']),
+                         ('VERIFIED', 1010, 0, 10))
+        self.assertEqual((refunded['status'], refunded['accrued_coin_hundredths'],
+                          refunded['reversed_coin_hundredths'], refunded['net_coins']),
+                         ('VERIFIED', 0, 1010, -11))
+        with transaction.atomic():
+            fee.reversals.order_by('pk').first().delete()
+            missing = self.ok(self.client.get(url, {'month': refunded_month.strftime('%Y-%m')}))
+            self.assertEqual((missing['status'], missing['net_coin_hundredths']), ('REVIEW', None))
+            existing = self.ok(self.client.get(url, {'month': charged_month.strftime('%Y-%m')}))
+            self.assertEqual((existing['status'], existing['net_coin_hundredths']), ('VERIFIED', 1010))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            fee.reversals.all().delete()
+            Transaction.objects.filter(pk__in=fee.order.refund_records.values('customer_transaction_id')).update(
+                status=Transaction.Status.FAILED)
+            missing = self.ok(self.client.get(url, {'month': refunded_month.strftime('%Y-%m')}))
+            self.assertEqual((missing['status'], missing['reversed_coin_hundredths'],
+                              missing['pending_refund_order_ids']), ('REVIEW', None, [fee.order_id]))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            fee.reversals.all().delete()
+            Transaction.objects.filter(pk__in=fee.order.refund_records.values('customer_transaction_id')).update(
+                created_at=fee.settled_at)
+            misplaced = self.ok(self.client.get(url, {'month': refunded_month.strftime('%Y-%m')}))
+            self.assertEqual((misplaced['status'], misplaced['reversed_coin_hundredths'],
+                              misplaced['pending_refund_order_ids']), ('REVIEW', None, [fee.order_id]))
+            transaction.set_rollback(True)
+
+    def test_period_fee_floors_only_after_sum_and_marks_a_missing_charge_unknown(self):
+        from stores.db import transaction
+
+        self.authorize_store()
+        self.service.price = 2560
+        self.service.save(update_fields=['price'])
+        orders = []
+        for _ in range(2):
+            order_id, _ = self.prepare()
+            self.settle(order_id)
+            orders.append(Order.objects.get(pk=order_id))
+        month = timezone.localtime(orders[-1].settled_at).strftime('%Y-%m')
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        url = '/api/admin/orders/platform-service-fees/'
+        detail = self.ok(self.client.get(url, {'month': month}))
+        self.assertEqual((detail['status'], detail['net_coin_hundredths'], detail['net_coins']),
+                         ('VERIFIED', 512, 5))
+        with transaction.atomic():
+            orders[0].platform_service_fees.all().delete()
+            missing = self.ok(self.client.get(url, {'month': month}))
+            self.assertEqual((missing['status'], missing['net_coin_hundredths'], missing['verified_accrued_coin_hundredths'],
+                              missing['pending_accrual_order_ids']), ('REVIEW', None, 256, [orders[0].pk]))
+            transaction.set_rollback(True)
+        self.login(self.provider)
+        self.assertEqual(self.client.get(url, {'month': month}).status_code, 403)
+
+    def test_period_fee_proves_prior_refund_without_relying_on_later_refund_receipt(self):
+        from stores.db import transaction
+
+        fee, _, first_month = self.exercise_late_legacy_refund(separate_refund_month=True)
+        latest = fee.reversals.order_by('refunded_at').last()
+        path = '/api/admin/orders/platform-service-fees/'
+        with transaction.atomic():
+            latest.delete()
+            prior = self.ok(self.client.get(path, {'month': first_month.strftime('%Y-%m')}))
+            self.assertEqual((prior['status'], prior['net_coin_hundredths']), ('VERIFIED', -400))
+            later = (first_month + timedelta(days=32)).replace(day=1)
+            missing = self.ok(self.client.get(path, {'month': later.strftime('%Y-%m')}))
+            self.assertEqual((missing['status'], missing['net_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
+    def test_period_fee_rejects_a_new_settlement_between_candidate_reads(self):
+        from orders.platform_service_fee_period import _period_candidates
+
+        self.authorize_store()
+        order_id, _ = self.prepare()
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        month = timezone.localtime(timezone.now() + timedelta(hours=73)).strftime('%Y-%m')
+
+        def candidates_then_settle(*args):
+            batch = _period_candidates(*args)
+            if not Order.objects.get(pk=order_id).settled_at:
+                self.settle(order_id)
+            return batch
+
+        path = '/api/admin/orders/platform-service-fees/'
+        with patch('orders.platform_service_fee_period._period_candidates', side_effect=candidates_then_settle):
+            report = self.ok(self.client.get(path, {'month': month}))
+        self.assertEqual((report['status'], report['snapshot_changed'], report['net_coin_hundredths']),
+                         ('REVIEW', True, None))
+        report = self.ok(self.client.get(path, {'month': month}))
+        self.assertEqual((report['status'], report['snapshot_changed'], report['net_coin_hundredths']),
+                         ('VERIFIED', False, 1000))
