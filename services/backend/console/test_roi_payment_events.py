@@ -87,6 +87,18 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         self.assertEqual(profile.deposit_paid, 40000 - (refund_units - 8000))
         return profile, order_id, execution_path, execution_request, execution
 
+    @staticmethod
+    def convert_fixture_wallets(buyer, recipient, store):
+        from django.db.models import F
+        from engagement.models import PointFundingLot
+        from wallet.models import Wallet
+
+        Wallet.objects.filter(pk__in=(buyer.pk, recipient.pk, store.pk)).update(coin_units_per_coin=100,
+            balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10,
+            total_recharge=F('total_recharge') * 10, total_gift=F('total_gift') * 10)
+        PointFundingLot.objects.filter(account_id=buyer.account_id).update(coin_units_per_coin=100,
+            remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10)
+
     @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
     def test_refund_burden_includes_verified_cash_deposit_deduction(self):
         _, order_id, *_ = self.refund_with_cash_deposit_deduction()
@@ -160,8 +172,6 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     def test_precise_gift_income_repays_a_verified_old_deposit_gap_down_to_its_tail(self):
         from common.mysql_test_support import mysql_settlement_time
         from club_accounts.services import get_or_create_account_for_legacy_user
-        from django.db.models import F
-        from engagement.models import PointFundingLot
         from orders.tests.factories import make_provider, make_service, make_service_category
         from stores.db import transaction
         from wallet.cash_deposits import verify_cash_deposit_balance
@@ -180,11 +190,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         buyer = get_wallet(account=buyer_account, user=self.boss)
         self.assertEqual((gap.source_kind, gap.amount, gap.remaining, old.amount, old.coin_units_per_coin),
                          ('DIRECT', 2000, 2000, -2000, 10))
-        Wallet.objects.filter(pk__in=(buyer.pk, recipient.pk, store.pk)).update(coin_units_per_coin=100,
-            balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10,
-            total_recharge=F('total_recharge') * 10, total_gift=F('total_gift') * 10)
-        PointFundingLot.objects.filter(account=buyer_account).update(coin_units_per_coin=100,
-            remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10)
+        self.convert_fixture_wallets(buyer, recipient, store)
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
             'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
         })
@@ -297,6 +303,75 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         self.assertEqual((old.amount, old.coin_units_per_coin), (-2000, 10))
         self.login(self.staff)
         self.assertEqual(self.ok(self.client.post(execution_path, execution_request, format='json')), original)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True)
+    def test_precise_service_income_repays_an_old_cash_gap_under_its_recovery_permit(self):
+        from engagement.tasks import confirm_due_consumption
+        from stores.db import transaction
+        from wallet.cash_deposits import verify_cash_deposit_balance
+        from wallet.models import (ProviderReport, RefundDepositDeficit, RefundDepositIncomeApplication,
+                                   RefundDepositRecoveryPermit, SystemConfig, get_platform_wallet)
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        profile, prior_id, *_ = self.refund_with_cash_deposit_deduction(refund_units=8200)
+        gap = RefundDepositDeficit.objects.get(refund__order_id=prior_id)
+        store = get_platform_wallet()
+        recipient = get_wallet(account=profile.account, user_id=profile.user_id)
+        buyer = get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
+        self.convert_fixture_wallets(buyer, recipient, store)
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        with override_settings(BOSS_FUNDING_SELECTION_ENABLED=False):
+            for sequence, repaid, remaining, paid, available, close_reason in (
+                    (1, 1395, 605, 399395, 0, 'INCOME_SETTLED'), (2, 605, 0, 400000, 790, 'GAP_PAID')):
+                self.login(self.boss)
+                payload = {'service_id': self.service.pk, 'provider_id': profile.account_id, 'expected_amount': 1500,
+                           'coin_units_per_coin': 100, 'client_request_id': f'roi-gap-precise-service-{sequence}'}
+                created = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+                order = Order.objects.get(pk=created['id'])
+                permit = RefundDepositRecoveryPermit.objects.get(order=order, profile=profile)
+                self.assertIsNone(permit.closed_at)
+                self.login(self.provider)
+                for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+                    self.ok(self.client.post(f'/api/orders/orders/{order.pk}/{action}/', {field: image()}, format='multipart'))
+                report = ProviderReport.objects.get(order=order, provider=self.provider)
+                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                         {'kind': 'RESULT', 'image': image()}, format='multipart'))
+                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+                self.login(self.staff)
+                with override_settings(REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=sequence != 1,
+                                       REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True):
+                    self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+                    confirm_due_consumption()
+                    self.assertEqual(confirm_due_consumption(), 0)
+                order.refresh_from_db(); permit.refresh_from_db(); gap.refresh_from_db()
+                profile.refresh_from_db(); recipient.refresh_from_db(); store.refresh_from_db()
+                self.assertIsNotNone(order.settled_at)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                                 [('PAY', -1500, 100), ('INCOME', 1395, 100), ('DEPOSIT', -repaid, 100),
+                                  ('DEPOSIT_INCOME', repaid, 100), ('SHOP_INCOME', 105, 100)])
+                app = RefundDepositIncomeApplication.objects.get(source_transaction=order.transactions.get(tx_type='INCOME'))
+                self.assertEqual((app.applied_amount, app.repayments.get().deficit_id, permit.close_reason,
+                                  permit.income_application_id, gap.remaining, profile.deposit_paid_hundredths,
+                                  recipient.balance), (repaid, gap.pk, close_reason, app.pk, remaining, paid, available))
+                self.assertIsNotNone(verify_cash_deposit_balance(profile, recipient, store))
+                detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+                self.assertEqual((detail['settlement_status'], detail['precise_income']['provider_income']), ('SETTLED', 1395))
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=gap.source_store_transaction_id).update(coin_units_per_coin=100)
+                    damaged = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+                    self.assertEqual((damaged['settlement_status'], damaged['precise_income']['provider_income']),
+                                     ('REVIEW', None))
+                    reviewed = self.ok(self.client.get(f'/api/admin/reports/{report.pk}/'))
+                    self.assertEqual((reviewed['settlement_status'], reviewed['precise_income']['posted_income']),
+                                     ('REVIEW', None))
+                    transaction.set_rollback(True)
+                self.login(self.boss)
+                self.assertEqual(self.client.post('/api/orders/create/', payload, format='json').data['fundResult']['data'], created)
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

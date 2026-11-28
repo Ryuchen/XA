@@ -299,12 +299,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     trace_id = trace_id or new_trace_id()
     ids = sorted({item[1] for item in (participants if precision and eligible else eligible)})
     profiles = {profile.user_id: profile for profile in EscortProfile.objects.select_for_update().filter(user_id__in=ids).order_by('user_id')}
+    recovery_accounts = set()
     if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
         from .precise_settlement import lock_recipients
         if hourly_return and eligible:
             from .early_completion_hours import require_cash_deposit
             require_cash_deposit(rows[0], lock=True)
-        lock_recipients(precision, precise_shares, profiles)
+        recovery_accounts = lock_recipients(precision, precise_shares, profiles, allow_cash_recovery=not addon and not hourly_return)
         if addon:
             profile = profiles.get(order.provider_id)
             if not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
@@ -326,7 +327,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         else:
             hold_provider_income(income, profile=profile, hold_hours=0,
                 deposit_percent=order.service_deposit_percent, apply_without_hold=True,
-                allow_precise_earnings_deposit=share is not None and not hourly_return)
+                allow_precise_earnings_deposit=share is not None and not hourly_return,
+                allow_precise_refund_deposit=account_id in recovery_accounts)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
             share.income_transaction = income

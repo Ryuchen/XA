@@ -322,17 +322,43 @@ def verify_plan(order, plan, assignments, *, clock=None):
     return shares
 
 
-def lock_recipients(plan, shares, profiles):
+def lock_recipients(plan, shares, profiles, *, allow_cash_recovery=False):
     from wallet.models import RefundDepositRecoveryPermit
+    from wallet.refund_deposit import enabled as deficit_enabled
+    from wallet.refund_recovery_order import tracking_enabled
+
     pending = sorted((share for share in shares.values() if not share.posted_at), key=lambda row: row.provider_account_id)
     limit = coin_amount_limit(plan.coin_units_per_coin)
+    order = plan.order
+    cash_recovery = (allow_cash_recovery and deficit_enabled() and tracking_enabled() and len(shares) == 1
+                     and order.funding_terms is None and not hasattr(order, 'reservation'))
+    recovery_accounts = set()
     for share in pending:
         account = share.provider_account
         profile = profiles.get(share.provider_id)
         if (not account.is_active or not account.license_membership_active or account.business_cycle != share.provider_business_cycle
-                or not profile or profile.account_id != share.provider_account_id
-                or RefundDepositDeficit.objects.filter(account_id=account.pk, remaining__gt=0).exists()):
+                or not profile or profile.account_id != share.provider_account_id):
             raise SettlementError('陪玩钱包、押金或业务周期待核对')
+        wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
+        if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
+                or wallet.balance + share.current_income > limit):
+            raise SettlementError('陪玩钱包单位或余额范围待核对')
+        gaps = RefundDepositDeficit.objects.filter(Q(account=account) | Q(profile=profile), remaining__gt=0)
+        if gaps.exists():
+            if not cash_recovery or share.commission_type != 'PERCENT' or profile.deposit_mode != 'CASH':
+                raise SettlementError('陪玩钱包、押金或业务周期待核对')
+            current_gaps = list(gaps.select_for_update().order_by('created_at', 'pk'))
+            current_permits = list(RefundDepositRecoveryPermit.objects.select_for_update().filter(
+                Q(profile=profile) | Q(account=account), closed_at__isnull=True).order_by('pk'))
+            shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,
+                                           COIN_HUNDREDTHS) - profile.deposit_paid_hundredths
+            if (len(current_permits) != 1 or (current_permits[0].profile_id, current_permits[0].account_id,
+                    current_permits[0].order_id) != (profile.pk, account.pk, order.pk)
+                    or any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
+                           != (profile.pk, account.pk, share.provider_business_cycle, 'DIRECT') for gap in current_gaps)
+                    or sum(gap.remaining_hundredths for gap in current_gaps) < shortfall):
+                raise SettlementError('陪玩原补差接单凭证或实际缺口待核对')
+            recovery_accounts.add(account.pk)
         if uses_precise_funding(plan.order) and profile.deposit_mode != 'CASH':
             raise SettlementError('选择式资金订单的陪玩现金押金状态已变化，待核对')
         if share.commission_type == 'FIXED':
@@ -343,12 +369,10 @@ def lock_recipients(plan, shares, profiles):
             if RefundDepositRecoveryPermit.objects.filter(
                     profile=profile, closed_at__isnull=True).exists():
                 raise SettlementError('收益抵扣押金的原席位或补差待核对')
-        elif profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
+        elif profile.deposit_mode != 'CASH' or (account.pk not in recovery_accounts
+                                                and profile.deposit_paid < profile.effective_deposit_required):
             raise SettlementError('陪玩押金待核对')
-        wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
-        if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
-                or wallet.balance + share.current_income > limit):
-            raise SettlementError('陪玩钱包单位或余额范围待核对')
     shop = get_platform_wallet(for_update=True)
     if not shop.is_active or shop.coin_units_per_coin != plan.coin_units_per_coin or shop.balance + shop_amount(plan, shares) > limit:
         raise SettlementError('门店钱包单位或余额范围待核对')
+    return recovery_accounts

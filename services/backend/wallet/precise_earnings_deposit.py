@@ -41,6 +41,10 @@ def verify_earnings_deposit(posting):
 
 
 def verify_order_deposits(order, *, income_cycles):
+    from .income import valid_release_transaction
+    from .models import IncomeHold, RefundDepositRecoveryPermit, RefundDepositRepayment
+    from .refund_deposit import _verify_direct_deficit
+
     postings = (PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
                 .select_related(*_POSTING_RELATIONS))
     movements = set()
@@ -49,6 +53,26 @@ def verify_order_deposits(order, *, income_cycles):
             raise ValueError('押金抵扣没有可核对的原席位收益')
         verify_earnings_deposit(posting)
         movements.update((posting.provider_transaction_id, posting.store_transaction_id))
+    repaid = RefundDepositRepayment.objects.filter(application__source_transaction__order=order).select_related(
+        'deficit__profile', 'application__source_transaction', 'provider_transaction__wallet', 'store_transaction__wallet__user')
+    for repayment in repaid:
+        application, gap = repayment.application, repayment.deficit
+        source = application.source_transaction
+        cycle = income_cycles.get(source.pk)
+        if source.tx_type == Transaction.TxType.EARNINGS_RELEASE:
+            hold = IncomeHold.objects.filter(release_transaction=source).select_related(
+                'income_transaction', 'release_transaction').first()
+            if hold and valid_release_transaction(hold):
+                cycle = income_cycles.get(hold.income_transaction_id)
+        permits = list(RefundDepositRecoveryPermit.objects.filter(
+                profile_id=gap.profile_id, account_id=gap.account_id, order=order, income_application=application,
+                closed_at__isnull=False, close_reason__in=('GAP_PAID', 'INCOME_SETTLED')).values_list('created_at', 'closed_at')[:2])
+        if (not cycle or gap.account_business_cycle != cycle or len(permits) != 1
+                or permits[0][0] > source.created_at or permits[0][1] < permits[0][0]
+                or application.created_at < source.created_at):
+            raise ValueError('补押金缺少原席位收入及接单凭证')
+        _verify_direct_deficit(gap, repayment.store_transaction.wallet, lock=False)
+        movements.update((repayment.provider_transaction_id, repayment.store_transaction_id))
     observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
         tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME)).values_list('pk', flat=True))
     if movements != observed:

@@ -149,7 +149,7 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
 
 
 def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None, apply_without_hold=False,
-                         now=None, allow_precise_earnings_deposit=False):
+                         now=None, allow_precise_earnings_deposit=False, allow_precise_refund_deposit=False):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('收益冻结须与收益入账处于同一事务')
     if income_tx is None:
@@ -172,7 +172,7 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                      and income_tx.remark.startswith('订单收入：')
                      and income_tx.order.status in (income_tx.order.Status.IN_SERVICE,
                          income_tx.order.Status.COMPLETED, income_tx.order.Status.CANCELLED))
-        if has_deficit and income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
+        if has_deficit and income_tx.coin_units_per_coin != LEGACY_COIN_UNITS and not allow_precise_refund_deposit:
             raise ValueError('收益补押金的记账单位待核对')
         if has_deficit and (not deficit_enabled() or not supported):
             raise ValueError('退款押金缺口须待该收益可直接释放后补足')
@@ -268,7 +268,8 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                                     amount=held, deposit_amount=deposit,
                                     account_business_cycle=_provider_business_cycle(wallet),
                                     initial_deposit_debit=initial_debit, initial_deposit_credit=initial_credit,
-                                    deferred_deposit_percent=(percent if has_deficit and (priority_wait or hold_hours > 0) else None),
+                                    deferred_deposit_percent=(percent if has_deficit and (priority_wait or hold_hours > 0)
+                                        and (units == LEGACY_COIN_UNITS or profile.deposit_mode == 'EARNINGS') else None),
                                     release_at=clock.at + timedelta(hours=hold_hours))
     freeze = Transaction.objects.create(wallet=wallet, order=income_tx.order, amount=-held,
                                coin_units_per_coin=units,
