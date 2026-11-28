@@ -165,7 +165,7 @@ def _capture(segment, assignment, *, fixed_rule_total, commission_source, share=
 
 
 def _points_shares(order, coverage, assignments, segments):
-    """Verify payment and convert the already-frozen assignment rules to deal basis."""
+    """Verify paid assets and apply the basis for the saved commission rule."""
     from .commission import fixed_specs
     from .models import OrderPointsRedemption
     from .points_service_payment import MARKER, uses_native_payment
@@ -202,15 +202,17 @@ def _points_shares(order, coverage, assignments, segments):
         specs = [{'commission_type': 'PERCENT', 'commission_rate': row.commission_rate} for row in ordered]
     else:
         raise ValueError('抽成规则无法核对')
-    shares = build_provider_shares(receipt.deal_units, specs)
-    if uses_native_payment(order):
+    native = uses_native_payment(order)
+    basis = order.original_amount if native else receipt.deal_units
+    shares = build_provider_shares(basis, specs)
+    if native:
         from .points_service_payment import verify_native_split
         if len(shares) != 1:
             raise ValueError('百分位积分付款的原价份额或抽成待核对')
         verify_native_split(order, receipt, ordered[0], shares[0].provider_income)
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
-                        shares=shares, inviter_rate=rate)
+                        shares=shares, inviter_rate=rate, provider_basis_units=basis if native else None)
     return dict(zip((row.provider_account_id for row in ordered), shares))
 
 

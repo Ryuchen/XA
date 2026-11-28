@@ -174,13 +174,22 @@ def refund_locked(order, *, reason, operator, operator_account, request_id, plan
         raise RefundError('积分或店币退款凭据需要核对') from exc
     if not result.is_final or result.coin_units != persisted.amount or result.points_hundredths != receipt.points_hundredths:
         raise RefundError('积分退款构成不完整')
-    from coupons.benefits import restore_order_coupons
-    from coupons.models import UserCoupon
-    coupons = list(UserCoupon.objects.select_for_update().filter(order_id=persisted.pk, status=UserCoupon.Status.USED)
-                   .select_related('coupon').order_by('pk'))
-    restore_order_coupons(persisted)
-    refund.benefit_effects = {'order_coupon_results': [
-        {'name': row.coupon.name, 'outcome': 'RETURNED' if row.restore_on_refund else 'NOT_RETURNED'} for row in coupons],
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(persisted):
+        from .points_coupon_payment import restore_locked
+        try:
+            coupon_results = restore_locked(persisted)
+        except ValidationError as exc:
+            raise RefundError('原优惠券返还凭证待核对') from exc
+    else:
+        from coupons.benefits import restore_order_coupons
+        from coupons.models import UserCoupon
+        coupons = list(UserCoupon.objects.select_for_update().filter(order_id=persisted.pk, status=UserCoupon.Status.USED)
+                       .select_related('coupon').order_by('pk'))
+        restore_order_coupons(persisted)
+        coupon_results = [{'name': row.coupon.name, 'outcome': 'RETURNED' if row.restore_on_refund else 'NOT_RETURNED'}
+                          for row in coupons]
+    refund.benefit_effects = {'order_coupon_results': coupon_results,
         'points_assigned_prestart_cancel': True, 'points_prestart_cancel_funding': bool(funding_facts)}
     if basis:
         refund.benefit_effects[ASSIGNED_CUTOVER_KEY] = basis

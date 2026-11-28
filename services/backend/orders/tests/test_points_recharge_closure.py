@@ -61,7 +61,8 @@ class PointsRealRechargeClosureTest(TestCase):
         self.action_data = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 300}
 
     def create_paid_order(self, *, recharge_gift=0, commission_rate=None, auto_grab=False, team_grab=False,
-                          wallet_cutover=False, native_price=8000, native_point_value=2000):
+                          wallet_cutover=False, native_price=8000, native_point_value=2000, native_coupon_discount=0,
+                          expect_principal_shortfall=False):
         with store_context(self.second):
             quote_fixture.PointsServiceQuoteTest.setUp(self)
             # The shared quote fixture sets a balance directly. Replace it with
@@ -116,6 +117,11 @@ class PointsRealRechargeClosureTest(TestCase):
                 self.account.save(update_fields=['boss_type'])
                 self.service.price = native_price
                 self.service.save(update_fields=['price'])
+                if native_coupon_discount:
+                    from coupons.models import Coupon, UserCoupon
+                    coupon = Coupon.objects.create(name='原价积分单测试券', discount_type=Coupon.DiscountType.DIRECT,
+                                                   amount=native_coupon_discount)
+                    self.native_coupon = UserCoupon.objects.create(account=self.account, coupon=coupon)
                 options = self.client.post('/api/orders/discount-options-preview/',
                     {'service_id': self.service.pk}, format='json')
                 self.assertEqual(options.data['code'], 0, options.data)
@@ -138,6 +144,13 @@ class PointsRealRechargeClosureTest(TestCase):
                 self.assertTrue(resume_wallet_writes('native-points-payment-fixture', expected_coin_units=100))
                 payload['coin_units_per_coin'] = 100
             quote = self.client.post('/api/orders/quote/', payload, format='json')
+            if expect_principal_shortfall:
+                self.assertEqual(quote.status_code, 409, quote.data)
+                self.assertIn('实付本金不足', quote.data['msg'])
+                self.assertFalse(Order.objects.filter(customer_account=self.account).exists())
+                self.assertFalse(Transaction.objects.filter(wallet=self.wallet, tx_type='PAY').exists())
+                self.assertFalse(PointLedger.objects.filter(account=self.account, kind='ORDER_POINTS_REDEEM').exists())
+                return
             self.assertEqual(quote.status_code, 200, quote.data)
             self.assertEqual(quote.data['code'], 0, quote.data)
             token = quote.data['data']['points_preview']['checkout_test_token']
@@ -147,12 +160,13 @@ class PointsRealRechargeClosureTest(TestCase):
                 preview = quote.data['data']['points_preview']
                 self.assertEqual((preview['discount_units'], preview['estimated_payable_units'],
                                   preview['coin_units_per_coin']), (native_point_value * 10,
-                                      (native_price - native_point_value) * 10, 100))
+                                      (native_price - native_coupon_discount - native_point_value) * 10, 100))
                 create_data['expected_amount'] = quote.data['data']['amount']
             create_data['points_checkout_test_token'] = token
             created = self.client.post('/api/orders/create/', create_data, format='json')
             self.assertEqual(created.data['code'], 0, created.data)
             if wallet_cutover:
+                self.native_create_data = create_data
                 self.assertEqual(created.data['data']['points_payment'], {'state': 'CONFIRMED', 'points_hundredths': 10000,
                     'discount_units': native_point_value * 10, 'coin_units_per_coin': 100})
                 retry = self.client.post('/api/orders/create/', create_data, format='json')
@@ -481,6 +495,65 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10)
         self.assert_native_settlement(basis=150, paid=1400, provider=1395, shop=5)
 
+    def test_new_selected_points_order_pays_original_share_after_coupon_discount(self):
+        self.create_paid_order(commission_rate=20, wallet_cutover=True, native_price=150, native_point_value=10,
+                               native_coupon_discount=10)
+        self.assert_native_settlement(basis=150, paid=1300, provider=1200, shop=100)
+
+    def test_new_selected_discounted_points_quote_rejects_unfunded_provider_share(self):
+        self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10,
+                               native_coupon_discount=10, expect_principal_shortfall=True)
+
+    def test_new_selected_discounted_points_order_returns_paid_assets_and_coupon_before_start(self):
+        from coupons.models import UserCoupon
+        from stores.db import transaction
+
+        self.create_paid_order(commission_rate=20, wallet_cutover=True, native_price=150, native_point_value=10,
+                               native_coupon_discount=10)
+        with store_context(self.second):
+            admin = self.native_points_staff('order:view', 'order:refund')
+            path = f'/api/admin/orders/{self.order.pk}/'
+            preview = admin.get(path + 'refund-preview/').data['data']
+            self.assertEqual((preview['refund_equivalent_units'], preview['refund_coin_units'],
+                              preview['refund_points_hundredths']), (1400, 1300, 10000))
+            data = {'reason': '开打前全退实付本金和积分', 'client_request_id': 'native-discount-points-full-refund',
+                    'refund_amount': 1300, 'coin_units_per_coin': 100, 'plan_token': preview['plan_token']}
+            with transaction.atomic():
+                UserCoupon.objects.filter(pk=self.native_coupon.pk).update(order=None)
+                blocked = admin.post(path + 'refund/', data, format='json')
+                self.assertNotEqual(blocked.data['code'], 0, blocked.data)
+                self.assertFalse(self.order.refund_records.exists())
+                self.assertFalse(self.order.transactions.filter(tx_type='REFUND').exists())
+                transaction.set_rollback(True)
+            result = admin.post(path + 'refund/', data, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            self.assertEqual(admin.post(path + 'refund/', data, format='json').data['code'], 0)
+            ledger = list(self.order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin'))
+            self.assertEqual(ledger, [('PAY', -1300, 100), ('REFUND', 1300, 100)])
+            self.native_coupon.refresh_from_db()
+            self.assertEqual(self.native_coupon.status, UserCoupon.Status.UNUSED)
+            self.profile.refresh_from_db()
+            self.assertEqual(self.profile.points_balance, 15000)
+            reuse = self.client.post('/api/orders/create/', {**self.native_create_data,
+                'client_request_id': 'native-points-coupon-reused'}, format='json')
+            self.assertEqual(reuse.data['code'], 0, reuse.data)
+            self.native_coupon.refresh_from_db()
+            self.assertEqual((self.native_coupon.status, self.native_coupon.order_id),
+                             (UserCoupon.Status.USED, reuse.data['data']['id']))
+            self.assertEqual(admin.post(path + 'refund/', data, format='json').data['code'], 0)
+            with transaction.atomic():
+                UserCoupon.objects.filter(pk=self.native_coupon.pk).update(order=self.order)
+                occupied = admin.post(path + 'refund/', data, format='json')
+                self.assertEqual(occupied.data['errorCode'], 'REFUND_LEDGER_INCOMPLETE', occupied.data)
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                saved = self.order.refund_records.get()
+                saved.benefit_effects['order_coupon_results'] = []
+                saved.save(update_fields=['benefit_effects'])
+                damaged = admin.post(path + 'refund/', data, format='json')
+                self.assertEqual(damaged.data['errorCode'], 'REFUND_LEDGER_INCOMPLETE', damaged.data)
+                transaction.set_rollback(True)
+
     def assert_native_settlement(self, *, basis, paid, provider, shop):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
@@ -561,7 +634,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 current.funding_terms.pop(NATIVE_SPLIT_MARKER)
                 current.save(update_fields=['funding_terms'])
                 payout = admin.get(report_url).data['data']['payout_amount']
-                self.assertEqual(payout, provider if provider % 10 == 0 else None)
+                legacy_equivalent = provider % 10 == 0 and self.order.original_amount == settlement.redemption.deal_units
+                self.assertEqual(payout, provider if legacy_equivalent else None)
                 transaction.set_rollback(True)
 
     def test_assigned_points_refund_uses_current_wallet_and_preserves_original_composition(self):

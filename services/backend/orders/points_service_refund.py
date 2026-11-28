@@ -80,7 +80,14 @@ def _cutover_principal_basis(order, receipt, wallet, *, refund=None, seats=1, na
 def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
     if not order.provider_account_id:
         raise ValidationError('旧积分单原指派陪玩待核对')
-    return _cutover_principal_basis(order, receipt, wallet, refund=refund, native_allowed=True)
+    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund, native_allowed=True)
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from .points_coupon_payment import verify as verify_coupon
+        coupon = verify_coupon(order, refund=refund, lock=refund is None)
+        if coupon:
+            basis['original_coupon'] = coupon
+    return basis
 
 
 def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):

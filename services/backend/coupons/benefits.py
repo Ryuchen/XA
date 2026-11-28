@@ -45,11 +45,13 @@ def validate_qualification_coupon(coupon, service, units):
         raise ValidationError('资格券每次仅可购买一份套餐')
 
 
-def restore_order_coupons(order):
+def restore_order_coupons(order, *, user_coupon_id=None):
     """在订单退款事务中调用；已核销的资格券保留使用时间和订单关联。"""
     coupons = UserCoupon.objects.filter(
         order=order, status=UserCoupon.Status.USED, restore_on_refund=True,
     )
+    if user_coupon_id is not None:
+        coupons = coupons.filter(pk=user_coupon_id)
     coupon_ids = list(coupons.values_list('coupon_id', flat=True).distinct())
     restored = coupons.update(status=UserCoupon.Status.UNUSED, order=None, used_at=None)
     if restored:

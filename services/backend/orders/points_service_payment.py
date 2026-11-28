@@ -43,8 +43,8 @@ def native_provider_entitlement(data, account, payable):
     if (not permits(account=account, service=data['service'], phase='checkout', kind='service')
             or data['dispatch_mode'] != 'BOSS_SELECT' or data['dispatch_route'] != Order.DispatchRoute.PUBLIC
             or data['required_provider_count'] != 1 or len(providers) != 1
-            or data['amount'] != data['original_amount'] or spec.get('commission_type') != 'PERCENT'
-            or any(data.get(key) for key in ('promotion', 'user_coupon', 'gift_balance_amount',
+            or spec.get('commission_type') != 'PERCENT'
+            or any(data.get(key) for key in ('gift_balance_amount',
                 'compensation_balance_amount', 'inviter', 'inviter_account', 'inviter_commission_rate'))):
         raise ValidationError('当前百分位积分付款需指定一名陪玩，且只使用本金和积分')
     from users.models import EscortProfile
@@ -78,7 +78,8 @@ def _native_split(order, receipt, assignment):
             or (assignment.provider_id, assignment.provider_account_id) != (order.provider_id, order.provider_account_id)
             or assignment.commission_type != 'PERCENT' or assignment.commission_fixed
             or type(assignment.commission_rate) is not int or not 0 <= assignment.commission_rate <= 100
-            or receipt.order_id != order.pk or receipt.deal_units != order.original_amount
+            or receipt.order_id != order.pk
+            or receipt.deal_units != order.original_amount - order.boss_discount - order.promo_discount - order.coupon_discount
             or receipt.paid_units != order.amount or order.inviter_id or order.inviter_account_id):
         raise ValidationError('百分位积分分账的原价份额或抽成快照待核对')
     base = convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
@@ -95,7 +96,7 @@ def _native_split(order, receipt, assignment):
             'provider_income': provider, 'store_income': paid - provider}
 
 
-def record_native_split(order, assignment, expected_provider):
+def record_native_split(order, assignment, expected_provider, *, coupon=None):
     if (not transaction.get_connection().in_atomic_block or not uses_native_payment(order)
             or NATIVE_SPLIT_MARKER in order.funding_terms):
         raise ValidationError('百分位积分分账记录状态待核对')
@@ -103,13 +104,20 @@ def record_native_split(order, assignment, expected_provider):
     if split['provider_income'] != expected_provider:
         raise ValidationError('积分付款的陪玩抽成已变化，请重新报价')
     order.funding_terms = {**order.funding_terms, NATIVE_SPLIT_MARKER: split}
+    from .points_coupon_payment import MARKER as COUPON_MARKER, capture
+    coupon_facts = capture(order, coupon)
+    if coupon_facts:
+        order.funding_terms[COUPON_MARKER] = coupon_facts
     order.save(update_fields=['funding_terms'])
 
 
 def verify_native_split(order, receipt, assignment, legacy_income):
+    from .points_coupon_payment import verify as verify_coupon
+    verify_coupon(order)
     split = _native_split(order, receipt, assignment)
     if NATIVE_SPLIT_MARKER not in order.funding_terms:
-        if split['provider_income'] != convert_coin_units(legacy_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+        if (receipt.deal_units != order.original_amount
+                or split['provider_income'] != convert_coin_units(legacy_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
             raise ValidationError('百分位积分分账精确凭证缺失')
     elif order.funding_terms[NATIVE_SPLIT_MARKER] != split:
         raise ValidationError('百分位积分分账精确凭证不一致')

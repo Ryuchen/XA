@@ -41,15 +41,17 @@ def _integer(value, name, *, minimum=0, maximum=None):
 
 
 def plan_service_funding(*, deal_units, point_discount_units, shares, inviter_rate,
-                         principal_units=None, gift_units=0, compensation_units=0):
+                         principal_units=None, gift_units=0, compensation_units=0, provider_basis_units=None):
     """Reconcile provider shares, referral and store top-up to actual coin.
 
-    ``shares`` are individually verified, already-allocated deal-price
-    snapshots. In particular, callers must use the correct fixed-fee policy
+    ``shares`` are individually verified, already-allocated snapshots.
+    Their basis is the deal price unless an independently verified original
+    price is supplied. Callers must use the correct fixed-fee policy
     and transfer/seat allocations before invoking this function; the function
     does not guess which participants or portions should receive income.
     """
     deal = _integer(deal_units, '成交金额', minimum=10)
+    provider_basis = deal if provider_basis_units is None else _integer(provider_basis_units, '陪玩原价基数', minimum=deal)
     discount = _integer(point_discount_units, '积分抵扣等值')
     rate = _integer(inviter_rate, '推荐佣金比例', maximum=100)
     if deal % 10 or discount % 10 or discount > deal - 10:
@@ -71,7 +73,7 @@ def plan_service_funding(*, deal_units, point_discount_units, shares, inviter_ra
             raise PointsFundingPlanError('陪玩抽成快照与收益不一致')
         total_base += base
         total_income += income
-    if total_base != deal or total_income > deal:
+    if total_base != provider_basis or total_income > deal:
         raise PointsFundingPlanError('陪玩成交份额与订单成交额不一致')
     customer_coin = deal - discount
     gift = _integer(gift_units, '赠送余额支付')
@@ -176,7 +178,8 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     plan = plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
                                shares=ordered_shares, inviter_rate=rate,
                                principal_units=sources.get('PREPAID', 0), gift_units=sources.get('GIFT', 0),
-                               compensation_units=sources.get('COMPENSATION', 0))
+                               compensation_units=sources.get('COMPENSATION', 0),
+                               provider_basis_units=order.original_amount if native else None)
     if native:
         split = verify_native_split(order, receipt, assignments[0], ordered_shares[0].provider_income)
         return replace(plan, wallet_provider_income=split['provider_income'], wallet_store_income=split['store_income'])
