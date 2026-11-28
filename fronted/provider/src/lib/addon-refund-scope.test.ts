@@ -4,7 +4,7 @@ import test from "node:test"
 import * as bossScope from "../../../boss/src/business/addon-refund-scope.ts"
 import * as providerScope from "./addon-refund-scope.ts"
 
-type ScopeModule = typeof providerScope
+type ScopeModule = Omit<typeof providerScope, "ownAddonRefundWalletDebit">
 type Proposal = providerScope.AddonRefundProposal
 
 function memoryStorage(initial: Record<string, string> = {}) {
@@ -70,6 +70,27 @@ const implementations: [string, ScopeModule][] = [
   ["boss", bossScope],
   ["provider", providerScope],
 ]
+
+test("陪玩确认绑定已核对的百分位钱包扣款金额", async () => {
+  const withWalletDebit = (wallet_deduction_raw: number) => proposal({
+    coin_units_per_coin: 100,
+    participants: [{ account_id: 7, wallet_deduction_raw,
+      share_plan: [{ segment_id: 101, basis: 100, refund_basis: 50, burden: 50 }] }],
+  })
+  const reviewed = withWalletDebit(1)
+  const rows = providerScope.proposalScope(reviewed, "provider", 7)
+  const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundWalletDebit(reviewed, "provider", 7))
+  const changed = clientWith(() => withWalletDebit(2))
+  const same = clientWith(() => reviewed, () => ({ ...reviewed, decisions: reviewed.decisions.map(row =>
+    row.account_id === 7 ? { ...row, accepted: true } : row) }))
+  const args = { storage: memoryStorage(), key: "decision", orderId: 5, accountId: 7, role: "provider" as const,
+    decision: { paymentId: 11, proposalId: 21, accepted: true }, scopeKey }
+  assert.throws(() => providerScope.proposalScope(withWalletDebit(-1), "provider", 7), /钱包扣款/)
+  await assert.rejects(providerScope.recordAddonRefundDecision({ ...args, client: changed.client }), /钱包扣款已变化/)
+  assert.equal(changed.posts.length, 0)
+  await providerScope.recordAddonRefundDecision({ ...args, client: same.client })
+  assert.equal(same.posts.length, 1)
+})
 
 for (const [name, scope] of implementations) {
   test(`${name}: 老板看到全部责任段，陪玩只看到本人责任段`, () => {

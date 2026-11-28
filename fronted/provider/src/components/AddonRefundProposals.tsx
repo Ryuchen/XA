@@ -14,6 +14,7 @@ import {
   loadAddonRefundProposal,
   loadAddonRefundProposalTargets,
   ownAddonRefundDecision,
+  ownAddonRefundWalletDebit,
   proposalScope,
   proposalScopeKey,
   readPendingAddonRefundDecision,
@@ -141,6 +142,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
   const own = proposal ? ownAddonRefundDecision(proposal, accountId, role) : null
   const selected = proposal && choice?.paymentId === proposal.payment_id && choice.proposalId === proposal.id ? choice : null
   const amountsKnown = proposal ? addonRefundAmountsKnown(proposal, role) : false
+  const walletDebit = proposal ? ownAddonRefundWalletDebit(proposal, role, accountId) : 0
   let scopeRows: ProposalScopeRow[] = []
   let scopeError = ""
   if (proposal) {
@@ -164,7 +166,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
     setNotice("")
     try {
       const recorded = await recordAddonRefundDecision({ client: api, storage, key: storageKey, orderId, accountId, role, decision,
-        scopeKey: recoveringRecorded ? original.scopeKey : proposalScopeKey(scopeRows) })
+        scopeKey: recoveringRecorded ? original.scopeKey : proposalScopeKey(scopeRows, walletDebit) })
       setChoice(null)
       setNotice(recoveringRecorded
         ? `原决定已核对。${recorded.refund_executed ? "退款已由客服执行，实际到账请查看钱包流水。" : "退款尚未执行。"}`
@@ -196,6 +198,11 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
         {role === "provider" && <>
           <p>本人承担 · {amount(proposal.provider_burden_raw, proposal.coin_units_per_coin)}</p>
           <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw, proposal.coin_units_per_coin)}</p>
+          {amountsKnown && !scopeError && walletDebit > 0 && (proposal.refund_executed || ["PENDING", "ACCEPTED"].includes(proposal.status)) && <p>
+            {proposal.refund_executed ? "可用钱包已扣款" : "拟从可用钱包扣款"} · {walletDebit < 100
+              ? `不足 1 ${coinUnit()}`
+              : `${amount(walletDebit, proposal.coin_units_per_coin)}${walletDebit % 100 ? `（含不足 1 ${coinUnit()}的尾额）` : ""}`}
+          </p>}
         </>}
         <p className="whitespace-pre-wrap break-words">{proposal.explanation}</p>
       </div>

@@ -147,6 +147,7 @@ def verify_addon_refund_wallet_event(refund):
     """Prove the add-on customer credit and its event period."""
     from orders.addon_payment import requires_mixed_precise_receipt
     from orders.addon_refund import _execution_receipt
+    from orders.points_native_addon import requires_refund_history_scope
     paid_at, tx = addon_payment_time(refund.payment), refund.buyer_transaction
     if (paid_at > refund.created_at or refund.payment.buyer_transaction.created_at > refund.created_at
             or refund.payment.intent.order_id != refund.order_id
@@ -157,7 +158,7 @@ def verify_addon_refund_wallet_event(refund):
             or paid_at > tx.created_at
             or tx.reversal_of_id or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount):
         raise ValidationError('加购退款钱包流水或发生月份待核对，不能核算工资')
-    if (requires_mixed_precise_receipt(refund.payment)
+    if ((requires_mixed_precise_receipt(refund.payment) or requires_refund_history_scope(refund.order))
             and not _execution_receipt(refund.proposal, refund)):
         raise ValidationError('百分位加购退款与原凭证不一致，不能核算工资')
     return tx

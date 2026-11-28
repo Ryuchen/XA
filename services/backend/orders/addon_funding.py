@@ -131,6 +131,8 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
             net_principal = exact['amount'] - exact['returned_amount']
             if (payment.handovers.exists() or len(responsibilities) != int(bool(net_principal))
                     or sources['PREPAID'] != net_principal
+                    or (net_principal + exact['wallet_recovery'] + exact['main_pending_deduction']
+                        != exact['provider_income'] + exact['shop_income'])
                     or sources['GIFT'] or sources['COMPENSATION']):
                 raise PointsFundingPlanError('积分加购的百分位资金待核对')
             sources['PREPAID'] = convert_coin_units(sources['PREPAID'], COIN_HUNDREDTHS, LEGACY_COIN_UNITS)

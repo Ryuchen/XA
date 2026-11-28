@@ -218,6 +218,15 @@ def addon_clearance(profile, wallet, *, now=None):
         person = refund.proposal.participants.select_related('provider_transaction__wallet').get(account_id=account_id)
         buyer = refund.buyer_transaction
         debit = person.provider_transaction
+        plan = refund.proposal.precise_pending_plan
+        native_wallet = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') == 4)
+        if native_wallet:
+            from orders.addon_refund import _execution_receipt
+
+            if not _execution_receipt(refund.proposal, refund):
+                needs_review = True
+                continue
+        wallet_due = plan['wallet_deduction'] if native_wallet else person.wallet_deduction
         deficits = list(RefundDepositDeficit.objects.filter(addon_refund=refund, profile=profile,
             account_id=account_id).select_related('source_store_transaction__wallet__user'))
         if (refund.proposal.payment_id != refund.payment_id or refund.payment.intent.order_id != refund.order_id
@@ -228,7 +237,7 @@ def addon_clearance(profile, wallet, *, now=None):
                 or buyer.tx_type != Transaction.TxType.REFUND or buyer.status != Transaction.Status.SUCCESS
                 or not refund.matches_buyer_credit_amount() or buyer.balance_after != buyer.balance_before + buyer.amount
                 or buyer.reversal_of_id or buyer.reversals.exists()
-                or bool(debit) != bool(person.wallet_deduction)
+                or bool(debit) != bool(wallet_due)
                 or len(deficits) != (1 if person.deposit_deduction else 0)
                 or not refund.created_at or timezone.is_naive(refund.created_at)
                 or refund.created_at > now or refund.created_at < refund.payment.paid_at):
@@ -236,7 +245,7 @@ def addon_clearance(profile, wallet, *, now=None):
             continue
         if debit and (not wallet or debit.wallet_id != wallet.pk or debit.wallet.account_id != account_id
                 or (user_id is not None and debit.wallet.user_id != user_id) or debit.tx_type != Transaction.TxType.REFUND
-                or debit.status != Transaction.Status.SUCCESS or debit.amount != -person.wallet_deduction
+                or debit.status != Transaction.Status.SUCCESS or debit.amount != -wallet_due
                 or debit.balance_after != debit.balance_before + debit.amount
                 or debit.reversal_of_id or debit.reversals.exists()):
             needs_review = True

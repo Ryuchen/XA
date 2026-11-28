@@ -459,6 +459,8 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
             for person in data['participants']:
                 person['addon_pending_deduction_raw'] = precise_plan['addon_pending_deduction']
                 person['main_pending_deduction_raw'] = precise_plan['main_pending_deduction']
+                if precise_plan['version'] == 4:
+                    person['wallet_deduction_raw'] = precise_plan['wallet_deduction']
                 for share in person['share_plan']:
                     if share['segment_id'] == precise_plan['segment_id']:
                         share['income'] = precise_plan['provider_income_before']
@@ -475,6 +477,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
         data['provider_income_raw'] = data['provider_income_retained_raw'] = None
         for person in data['participants']:
             person['addon_pending_deduction_raw'] = person['main_pending_deduction_raw'] = None
+            person['wallet_deduction_raw'] = None
             person['addon_deductions'] = None
             for share in person['share_plan']:
                 share['income'] = None

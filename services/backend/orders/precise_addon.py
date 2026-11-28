@@ -163,6 +163,16 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
             'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
             'amount': raw, 'refunded_before': previously_refunded, 'provider_income_before': available,
             'addon_pending_deduction': addon, 'main_pending_deduction': raw - addon}
+    from .points_service_payment import uses_native_payment
+    if raw > addon and uses_native_payment(payment.intent.order):
+        from .points_native_addon import original_main_income
+
+        main_before = max(original_main_income(payment.intent.order)
+                          - max(previously_refunded - split['provider_income'], 0), 0)
+        main = min(raw - addon, main_before)
+        if raw > addon + main:
+            plan.update(version=4, main_pending_deduction=main, main_income_before=main_before,
+                        wallet_deduction=raw - addon - main)
     if contribution and addon == raw:
         plan.update(version=3, prior_cross_deduction_id=contribution.pk,
                     addon_deductions=[[payment.pk, payment.intent.segment_id, raw]])
@@ -304,15 +314,15 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         return None
     from .points_service_payment import uses_native_payment
     if uses_native_payment(payment.intent.order):
-        from .points_native_addon import original_main_income
+        from .points_native_addon import legacy_income_projection, original_main_income
 
         split = original_principal_split(payment)
-        total = refunded_before + amount
-        if (not split or refunded_before < 0
-                or _hundredths(total) > split['provider_income'] + original_main_income(payment.intent.order)):
+        if not split or refunded_before < 0:
             return None
         addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
-        return addon_pending, amount - addon_pending
+        main_available = max(legacy_income_projection(original_main_income(payment.intent.order))
+                             - max(refunded_before - payment.provider_income, 0), 0)
+        return addon_pending, min(amount - addon_pending, main_available)
     if has_other_paid_addons(payment):
         if not _principal_intent(payment.intent):
             return None

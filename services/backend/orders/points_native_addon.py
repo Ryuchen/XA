@@ -155,8 +155,7 @@ def refundable(order, payment, *, case=None):
         verify_main_deduction_history(order, payment.intent, ())
         split = original_principal_split(payment)
         returned = credited_amount(payment)
-        return bool(split and returned + COIN_HUNDREDTHS <= split['amount']
-                    and returned + COIN_HUNDREDTHS <= split['provider_income'] + original_main_income(order))
+        return bool(split and returned + COIN_HUNDREDTHS <= split['amount'])
     except ValidationError:
         return False
 

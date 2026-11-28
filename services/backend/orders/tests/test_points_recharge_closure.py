@@ -711,6 +711,16 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_native_points_addon_full_refund_can_use_exactly_all_pending_income(self):
         self.exercise_native_points_addon_refunds(first_amount=3900, main_price=210, addon_price=390, commission_rate=35)
 
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_native_points_addon_full_refund_debits_exact_available_wallet_shortfall(self):
+        self.exercise_native_points_addon_refunds(first_amount=1700, commission_rate=53)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_native_points_addon_full_refund_records_sub_tenth_wallet_debit(self):
+        self.exercise_native_points_addon_refunds(first_amount=2500, main_price=240, addon_price=250, commission_rate=49)
+
     def exercise_native_points_addon_refunds(self, *, first_amount=500, followup=0,
                                           main_price=150, addon_price=170, commission_rate=7):
         from datetime import timedelta
@@ -741,13 +751,36 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         returned = first_amount + followup
         addon_retained = max(addon_original_income - returned, 0)
         first_retained = max(addon_original_income - first_amount, 0)
-        main_retained = main_original_income - max(returned - addon_original_income, 0)
+        main_retained = max(main_original_income - max(returned - addon_original_income, 0), 0)
+        provider_wallet_due = max(returned - addon_original_income - main_original_income, 0)
         fees = (main_original + addon_paid - returned) // 100
         PlatformServiceFeeTests.authorize_store(self)
         self.create_paid_order(commission_rate=commission_rate, wallet_cutover=True, native_price=main_price, native_point_value=10)
         with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
             player, payment, _, _ = self.buy_native_points_principal_addon(price=addon_price)
             order = self.order
+            if provider_wallet_due:
+                assignment = order.providers.get()
+                provider_wallet = get_wallet(account=assignment.provider_account, user=assignment.provider, create=False)
+
+                def seed_available(amount, *, freeze=False):
+                    # A brought-forward wallet credit in the isolated store.
+                    if not amount:
+                        return
+                    with transaction.atomic():
+                        provider_wallet.refresh_from_db()
+                        before = provider_wallet.balance
+                        provider_wallet.balance += amount
+                        provider_wallet.save(update_fields=['balance'])
+                        income = Transaction.objects.create(wallet=provider_wallet, coin_units_per_coin=100,
+                            tx_type=Transaction.TxType.INCOME, amount=amount, balance_before=before,
+                            balance_after=provider_wallet.balance, remark='隔离测试的期初陪玩余额')
+                        if freeze:
+                            from wallet.income import hold_provider_income
+                            hold_provider_income(income, profile=None, hold_hours=1, deposit_percent=0)
+
+                seed_available(provider_wallet_due - 1)
+                seed_available(500, freeze=True)
             admin = self.native_points_staff('order:view', 'order:refund', 'order:settle', 'support:edit',
                 'report:view', 'report:audit', 'order:platform_fee_view')
             case_request = 'native-points-addon-refund-case'
@@ -771,11 +804,30 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertEqual(result.data['code'], 0, result.data)
             proposal_id = result.data['data']['id']
             decision = f'/api/orders/{stem}{proposal_id}/'
+            if provider_wallet_due:
+                terms = player.get(decision)
+                self.assertEqual(terms.data['code'], 0, terms.data)
+                details = terms.data['data']
+                self.assertFalse(details['refund_executed'])
+                self.assertEqual((details['coin_units_per_coin'], details['participants'][0]['wallet_deduction_raw']),
+                                 (100, provider_wallet_due))
             for actor in (self.client, player):
                 result = actor.post(decision, {'accepted': True}, format='json')
                 self.assertEqual(result.data['code'], 0, result.data)
             execution = f'{proposals}{proposal_id}/execute/'
             receipt_url = f'{proposals}{proposal_id}/execution-receipt/'
+            if provider_wallet_due:
+                allocations = list(payment.allocations.values_list('pk', 'refunded_amount', 'lot__remaining'))
+                withheld = admin.post(execution, {}, format='json')
+                self.assertEqual(withheld.status_code, 400, withheld.data)
+                self.assertFalse(payment.refund_records.exists())
+                self.assertEqual(list(payment.allocations.values_list('pk', 'refunded_amount', 'lot__remaining')),
+                                 allocations)
+                self.wallet.refresh_from_db()
+                provider_wallet.refresh_from_db()
+                self.assertEqual((self.wallet.balance, provider_wallet.balance), (buyer_remaining, provider_wallet_due - 1))
+                self.assertEqual(provider_wallet.frozen_amount, 500)
+                seed_available(1)
             result = admin.post(execution, {}, format='json')
             self.assertEqual(result.data['code'], 0, result.data)
             receipt = result.data['data']['execution_receipt']
@@ -783,6 +835,13 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                              (first_amount, first_amount, 100))
             self.assertEqual(admin.get(receipt_url).data['data']['execution_receipt'], receipt)
             refund = payment.refund_records.get()
+            if provider_wallet_due:
+                debit = refund.provider_transaction
+                self.assertEqual((debit.wallet_id, debit.amount, debit.coin_units_per_coin, debit.tx_type),
+                                 (provider_wallet.pk, -provider_wallet_due, 100, 'REFUND'))
+                self.assertEqual((debit.balance_before, debit.balance_after), (provider_wallet_due, 0))
+                self.assertEqual(result.data['data']['participants'][0]['wallet_deduction_raw'], provider_wallet_due)
+                self.assertEqual(refund.proposal.participants.get().provider_transaction_id, debit.pk)
             self.assertEqual((refund.buyer_transaction.amount, refund.buyer_transaction.coin_units_per_coin), (first_amount, 100))
             self.assertEqual(payment.allocations.get().refunded_amount, first_amount)
             run = OrderAddonFundingReleaseRun.objects.get(refund=refund)
@@ -921,6 +980,28 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                                  (next_receipt, addon_retained))
             self.assertTrue(resume_wallet_writes('native-points-addon-refund-replay', expected_coin_units=100))
             self.assertEqual(payment.refund_records.count(), 2 if followup else 1)
+            if provider_wallet_due:
+                provider_wallet.refresh_from_db()
+                self.assertEqual(provider_wallet.balance, 0)
+                self.assertEqual(provider_wallet.frozen_amount, 500)
+                self.assertEqual(provider_wallet.transactions.filter(tx_type='REFUND').count(), 1)
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=debit.pk).update(coin_units_per_coin=10)
+                    self.assertIsNone(admin.get(receipt_url).data['data']['execution_receipt'])
+                    self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    with patch('django.utils.timezone.now', return_value=debit.created_at):
+                        orphan = Transaction.objects.create(wallet=provider_wallet, amount=-1, coin_units_per_coin=100,
+                            tx_type=Transaction.TxType.REFUND, balance_before=1, balance_after=0, remark=debit.remark)
+                    self.assertIsNone(admin.get(receipt_url).data['data']['execution_receipt'])
+                    self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                    orphaned_at = debit.created_at + timedelta(days=31)
+                    Transaction.objects.filter(pk=orphan.pk).update(created_at=orphaned_at)
+                    self.assertEqual(admin.get(receipt_url).data['data']['execution_receipt'], receipt)
+                    self.assertEqual(period_revenue(orphaned_at, orphaned_at + timedelta(seconds=1))['invalid_order_ids'],
+                                     [order.pk])
+                    transaction.set_rollback(True)
             paid_at, refunded_at = payment.buyer_transaction.created_at, refund.buyer_transaction.created_at
             self.assertEqual(service_payment_cost(order, paid_at, refunded_at)['provider'], addon_original_income)
             first_end = second.buyer_transaction.created_at if followup else refunded_at + timedelta(seconds=1)
