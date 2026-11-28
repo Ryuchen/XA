@@ -39,19 +39,23 @@ def points_cutover_refund_ids(refunds):
         Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=SINGLE_GRAB_TIMEOUT_KEY)
         | Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_TIMEOUT_KEY)
     )
+    from .points_service_payment import NATIVE_WALLET_MARKER
     return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]).filter(
         Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | timeout_return
+        | Q(refund__order__funding_terms__has_key=NATIVE_WALLET_MARKER)
     ).values_list('refund_id', flat=True))
 
 
-def _cutover_principal_basis(order, receipt, wallet, *, refund=None, seats=1):
+def _cutover_principal_basis(order, receipt, wallet, *, refund=None, seats=1, native_allowed=False):
     """Bind a first full pre-service return to the original principal and points."""
     from .models import OrderPointsFundingAllocation, OrderPrestartHandoff, Reservation
 
     allocations = list(order.funding_allocations.select_for_update().select_related('lot').order_by('pk'))
     validate_order_funding_sources(order, allocations)
+    from .points_service_payment import verify_payment_source_units
+    source_units = verify_payment_source_units(order, receipt.payment, allocations)
     credits = order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
-    if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
+    if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or (source_units != LEGACY_COIN_UNITS and not native_allowed)
             or receipt.payment.wallet_id != wallet.pk or (wallet.account_id, wallet.user_id) != (order.customer_account_id, order.customer_id)
             or order.required_provider_count != seats or not order.business_cycle
             or order.source_order_id or order.is_gift_snapshot or order.in_service_at or order.completed_at or order.settled_at
@@ -61,7 +65,7 @@ def _cutover_principal_basis(order, receipt, wallet, *, refund=None, seats=1):
             or OrderPointsFundingAllocation.objects.filter(redemption=receipt).exists()
             or not receipt.paid_units or not receipt.points_hundredths or not allocations
             or credits.count() != (1 if refund else 0)
-            or sum(row.amount for row in allocations) != receipt.paid_units
+            or sum(row.amount for row in allocations) != convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, source_units)
             or any(row.kind != OrderFundingAllocation.Kind.PREPAID or row.lot.coin_units_per_coin != COIN_HUNDREDTHS
                    or row.refunded_amount != (row.amount if refund else 0) for row in allocations)):
         raise ValidationError('旧积分单的原本金、积分或当前钱包待核对')
@@ -69,13 +73,14 @@ def _cutover_principal_basis(order, receipt, wallet, *, refund=None, seats=1):
             'wallet_id': wallet.pk, 'buyer_cycle': order.business_cycle, 'wallet_units': COIN_HUNDREDTHS,
             'paid_units': receipt.paid_units, 'deal_units': receipt.deal_units, 'discount_units': receipt.discount_units,
             'points_hundredths': receipt.points_hundredths, 'points_config_version': receipt.config_version,
+            **({'source_units': source_units} if source_units != LEGACY_COIN_UNITS else {}),
             'sources': [[row.pk, row.lot_id, row.amount] for row in allocations]}
 
 
 def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
     if not order.provider_account_id:
         raise ValidationError('旧积分单原指派陪玩待核对')
-    return _cutover_principal_basis(order, receipt, wallet, refund=refund)
+    return _cutover_principal_basis(order, receipt, wallet, refund=refund, native_allowed=True)
 
 
 def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):
@@ -194,13 +199,16 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
     receipt = OrderPointsRedemption.objects.select_for_update().select_related('ledger', 'payment').filter(order=order).first()
     if not receipt:
         raise ValidationError('原积分付款凭据缺失，请先核对')
+    from .points_service_payment import uses_native_payment, verify_payment_source_units
+    units = COIN_HUNDREDTHS if uses_native_payment(order) else LEGACY_COIN_UNITS
     if (receipt.ledger.account_id != order.customer_account_id or receipt.ledger.order_id != order.pk
             or receipt.ledger.amount != -receipt.points_hundredths
             or receipt.ledger.kind != 'ORDER_POINTS_REDEEM'
             or receipt.ledger.event_key != f'order:{order.pk}:points-redemption'
             or receipt.payment.order_id != order.pk
-            or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
-            or receipt.payment.amount != -receipt.paid_units or receipt.paid_units != order.amount
+            or receipt.payment.coin_units_per_coin != units
+            or receipt.payment.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, units)
+            or receipt.paid_units != order.amount
             or receipt.payment.tx_type != Transaction.TxType.PAY or receipt.payment.status != Transaction.Status.SUCCESS
             or receipt.payment.wallet.account_id != order.customer_account_id
             or receipt.payment.wallet.user_id != order.customer_id
@@ -246,9 +254,15 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
             raise ValidationError('历史积分退款流水不一致，请先核对')
     allocations = list(OrderFundingAllocation.objects.select_for_update().select_related('lot').filter(order=order))
     validate_order_funding_sources(order, allocations)
+    verify_payment_source_units(order, receipt.payment, allocations)
     kinds = OrderFundingAllocation.Kind.values
-    paid = {kind: sum(row.amount for row in allocations if row.kind == kind) for kind in kinds}
-    returned = {kind: sum(row.refunded_amount for row in allocations if row.kind == kind) for kind in kinds}
+    try:
+        paid = {kind: convert_coin_units(sum(row.amount for row in allocations if row.kind == kind),
+                    units, LEGACY_COIN_UNITS) for kind in kinds}
+        returned = {kind: convert_coin_units(sum(row.refunded_amount for row in allocations if row.kind == kind),
+                        units, LEGACY_COIN_UNITS) for kind in kinds}
+    except ValueError as exc:
+        raise ValidationError('原积分单的各类本金归集单位待核对') from exc
     recorded = {'PREPAID': sum(row.prepaid_units for row in previous), 'GIFT': sum(row.gift_units for row in previous),
                 'COMPENSATION': sum(row.compensation_units for row in previous)}
     if (not allocations or sum(paid.values()) != receipt.paid_units or returned != recorded

@@ -60,7 +60,8 @@ class PointsRealRechargeClosureTest(TestCase):
         from uuid import uuid4
         self.action_data = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 300}
 
-    def create_paid_order(self, *, recharge_gift=0, commission_rate=None, auto_grab=False, team_grab=False):
+    def create_paid_order(self, *, recharge_gift=0, commission_rate=None, auto_grab=False, team_grab=False,
+                          wallet_cutover=False):
         with store_context(self.second):
             quote_fixture.PointsServiceQuoteTest.setUp(self)
             # The shared quote fixture sets a balance directly. Replace it with
@@ -84,16 +85,18 @@ class PointsRealRechargeClosureTest(TestCase):
             staff.admin_membership.save(update_fields=['account'])
             admin = APIClient(HTTP_HOST=self.admin_host,
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff_account)[0])
-            quote = admin.get('/api/admin/wallets/recharge-quote/', {'amount': 8000})
-            self.assertEqual(quote.status_code, 200, quote.data)
-            result = admin.post('/api/admin/wallets/recharge/', {
-                'account_id': self.account.pk, 'amount': 8000, 'gift_amount': recharge_gift,
-                'trade_no': 'isolated-points-closure', 'client_request_id': 'isolated-points-closure',
-                'bonus_version': quote.data['data']['version'],
-            }, format='json')
-            self.assertEqual(result.status_code, 200, result.data)
-            self.assertEqual(RechargeRecord.objects.filter(account=self.account).count(), 1)
-            self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='TOPUP').count(), 1)
+            recharges = (3000, 5000) if wallet_cutover else (8000,)
+            for position, amount in enumerate(recharges, start=1):
+                key = f'isolated-points-closure-{position}'
+                quote = admin.get('/api/admin/wallets/recharge-quote/', {'amount': amount})
+                self.assertEqual(quote.status_code, 200, quote.data)
+                result = admin.post('/api/admin/wallets/recharge/', {
+                    'account_id': self.account.pk, 'amount': amount, 'gift_amount': recharge_gift,
+                    'trade_no': key, 'client_request_id': key, 'bonus_version': quote.data['data']['version'],
+                }, format='json')
+                self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual(RechargeRecord.objects.filter(account=self.account).count(), len(recharges))
+            self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='TOPUP').count(), len(recharges))
             self.client = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
             save_points_terms(group_point_hundredths=10000, group_coin_units=2000,
@@ -108,21 +111,52 @@ class PointsRealRechargeClosureTest(TestCase):
                 if team_grab:
                     self.service.fulfillment_provider_count = 2
                     self.service.save(update_fields=['fulfillment_provider_count'])
-            payload = {**self.payload(), 'dispatch_mode': 'BOSS_SELECT', 'dispatch_route': 'PUBLIC',
+            if wallet_cutover:
+                self.account.boss_type = None
+                self.account.save(update_fields=['boss_type'])
+                self.service.price = 8000
+                self.service.save(update_fields=['price'])
+                options = self.client.post('/api/orders/discount-options-preview/',
+                    {'service_id': self.service.pk}, format='json')
+                self.assertEqual(options.data['code'], 0, options.data)
+                checkout = {'service_id': self.service.pk, 'preview_points_hundredths': 15000,
+                    'client_request_id': 'native-points-payment',
+                    'discount_selection_token': options.data['data']['options'][0]['selection_token']}
+            else:
+                checkout = self.payload()
+            payload = {**checkout, 'dispatch_mode': 'BOSS_SELECT', 'dispatch_route': 'PUBLIC',
                        'provider_ids': [provider_account.pk]}
             if auto_grab:
                 payload['dispatch_mode'] = 'AUTO_GRAB'
                 payload.pop('provider_ids')
             if recharge_gift:
                 payload['gift_balance_amount'] = recharge_gift
+            if wallet_cutover:
+                from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+                self.assertTrue(pause_wallet_writes('native-points-payment-fixture'))
+                self.assertTrue(convert_live_wallets(pause_request_id='native-points-payment-fixture')['changed'])
+                self.assertTrue(resume_wallet_writes('native-points-payment-fixture', expected_coin_units=100))
+                payload['coin_units_per_coin'] = 100
             quote = self.client.post('/api/orders/quote/', payload, format='json')
             self.assertEqual(quote.status_code, 200, quote.data)
             self.assertEqual(quote.data['code'], 0, quote.data)
             token = quote.data['data']['points_preview']['checkout_test_token']
             create_data = {key: value for key, value in payload.items() if key != 'preview_points_hundredths'}
-            created = self.client.post('/api/orders/create/',
-                {**create_data, 'points_checkout_test_token': token}, format='json')
+            if wallet_cutover:
+                self.assertEqual(quote.data['data']['coin_units_per_coin'], 100)
+                preview = quote.data['data']['points_preview']
+                self.assertEqual((preview['discount_units'], preview['estimated_payable_units'],
+                                  preview['coin_units_per_coin']), (20000, 60000, 100))
+                create_data['expected_amount'] = quote.data['data']['amount']
+            create_data['points_checkout_test_token'] = token
+            created = self.client.post('/api/orders/create/', create_data, format='json')
             self.assertEqual(created.data['code'], 0, created.data)
+            if wallet_cutover:
+                self.assertEqual(created.data['data']['points_payment'], {'state': 'CONFIRMED', 'points_hundredths': 10000,
+                    'discount_units': 20000, 'coin_units_per_coin': 100})
+                retry = self.client.post('/api/orders/create/', create_data, format='json')
+                self.assertEqual(retry.data.get('errorCode'), 'FUND_ALREADY_PROCESSED', retry.data)
+                self.assertEqual(retry.data['fundResult'], created.data)
             self.order = Order.objects.get(pk=created.data['data']['id'])
             if auto_grab:
                 self.assertEqual(self.order.status, Order.Status.PENDING)
@@ -370,6 +404,131 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             rules={'scopes': [{'provider_kind': 'GUARD', 'platform': 'PC', 'security_level': 'TOP_SECRET',
                               'grade': 'MASTER', 'gameplay_id': None, 'rate': 22}]})
         save_grab_window(60, current_rules()['version'], lambda *_: None)
+
+    def test_new_selected_points_order_debits_principal_in_hundredths(self):
+        from datetime import timedelta
+        from console.roi_period import period_revenue
+        from stores.db import transaction
+
+        self.create_paid_order(commission_rate=40, wallet_cutover=True)
+        with store_context(self.second):
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            redemption = self.order.points_redemption
+            self.assertEqual((self.order.amount, redemption.paid_units, redemption.points_hundredths), (6000, 6000, 10000))
+            self.assertEqual((redemption.payment.amount, redemption.payment.coin_units_per_coin), (-60000, 100))
+            self.assertEqual((self.wallet.balance, self.profile.points_balance), (20000, 5000))
+            sources = list(self.order.funding_allocations.select_related('lot').order_by('lot_id'))
+            self.assertEqual([(row.kind, row.amount, row.lot.coin_units_per_coin, row.lot.remaining) for row in sources],
+                             [('PREPAID', 30000, 100, 0), ('PREPAID', 30000, 100, 20000)])
+            self.assertEqual(self.order.transactions.filter(tx_type='PAY').count(), 1)
+            self.assertEqual(PointLedger.objects.filter(order=self.order, kind='ORDER_POINTS_REDEEM').count(), 1)
+            paid_at = redemption.payment.created_at
+            end = paid_at + timedelta(seconds=1)
+            self.assertEqual(period_revenue(paid_at, end)['paid_units'], 6000)
+            with transaction.atomic():
+                source = sources[0]
+                source.lot.account_id = self.order.provider_account_id
+                source.lot.save(update_fields=['account'])
+                detail = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']
+                self.assertEqual(detail['points_payment'], {'state': 'REVIEW'})
+                self.assertIsNone(period_revenue(paid_at, end)['paid_units'])
+                transaction.set_rollback(True)
+
+    def test_new_selected_points_order_restores_original_principal_and_points_once(self):
+        from orders.points_service_refund import verify_refund_history_locked
+        from stores.db import transaction
+
+        self.create_paid_order(commission_rate=40, wallet_cutover=True)
+        with store_context(self.second):
+            admin = self.native_points_staff('order:refund', 'order:view')
+            path = f'/api/admin/orders/{self.order.pk}/'
+            preview = admin.get(path + 'refund-preview/').data['data']
+            self.assertEqual((preview['wallet_credit_amount'], preview['refund_points_hundredths'],
+                              preview['coin_units_per_coin']), (60000, 10000, 100))
+            data = {'reason': '开打前退回原支付', 'client_request_id': 'native-points-full-refund',
+                    'refund_amount': 60000, 'coin_units_per_coin': 100, 'plan_token': preview['plan_token']}
+            result = admin.post(path + 'refund/', data, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            self.assertEqual(admin.post(path + 'refund/', data, format='json').data['code'], 0)
+            self.order.refresh_from_db()
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.assertEqual((self.order.status, self.wallet.balance, self.profile.points_balance),
+                             ('CANCELLED', 80000, 15000))
+            refund = self.order.refund_records.get()
+            with transaction.atomic():
+                posting = verify_refund_history_locked(refund.pk)
+                self.assertEqual((posting.coin_transaction.amount, posting.coin_transaction.coin_units_per_coin,
+                                  posting.points_hundredths), (60000, 100, 10000))
+            sources = self.order.funding_allocations.select_related('lot').order_by('lot_id')
+            self.assertEqual([(row.amount, row.refunded_amount, row.lot.remaining) for row in sources],
+                             [(30000, 30000, 30000), (30000, 30000, 50000)])
+
+    def native_points_staff(self, *permissions):
+        staff = make_console_user(permissions)
+        account = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = account
+        staff.admin_membership.save(update_fields=['account'])
+        return APIClient(HTTP_HOST=self.admin_host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+
+    def test_new_selected_points_order_posts_provider_and_shop_credits_in_hundredths(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from rest_framework.exceptions import ValidationError
+        from common.mysql_test_support import mysql_settlement_time
+        from console.roi_period import service_payment_cost
+        from engagement.confirmation import process_order
+        from orders.models import OrderPointsSettlement
+        from orders.points_business_access import service_order
+        from orders.points_report_test import verified_report_snapshot
+        from orders.points_transfer_refund_access import transfer_capture
+        from orders.tests.test_release_flow import screenshot
+        from stores.db import transaction
+        from wallet.models import ProviderReport
+
+        self.create_paid_order(commission_rate=40, wallet_cutover=True)
+        with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            assignment = self.order.providers.get()
+            with transaction.atomic(), service_order(self.order.pk, phase='report'):
+                share = verified_report_snapshot(self.order, assignment.provider_account_id, assignment.provider_id)
+                self.assertEqual((share.incoming_basis, share.income_at_entry), (8000, 4800))
+            player = APIClient(HTTP_HOST='xa.esports.club',
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
+            for action, key in (('start', 'entry_image'), ('complete', 'completion_image')):
+                result = player.post(f'/api/orders/orders/{self.order.pk}/{action}/', {key: screenshot()}, format='multipart')
+                self.assertEqual(result.data['code'], 0, (action, result.data))
+                if action == 'start':
+                    with self.assertRaisesMessage(ValidationError, '百分位转单分账尚未接通'):
+                        with transaction.atomic(), transfer_capture(self.order.pk):
+                            self.fail('原生百分位积分单不能从旧转单入口修改资金份额')
+            report = ProviderReport.objects.get(order=self.order)
+            result = player.post(f'/api/wallet/reports/{report.pk}/images/',
+                                 {'kind': 'RESULT', 'image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+            result = player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            admin = self.native_points_staff('dashboard:view', 'report:view', 'report:audit')
+            report_url = f'/api/admin/reports/{report.pk}/'
+            result = admin.post(report_url + 'approve/', {}, format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+            report.refresh_from_db()
+            matured = report.submitted_at + timedelta(hours=73)
+            with mysql_settlement_time(matured), patch('django.utils.timezone.now', return_value=matured):
+                process_order(self.order.pk)
+                process_order(self.order.pk)
+            ledger = list(self.order.transactions.filter(tx_type__in=['PAY', 'INCOME', 'SHOP_INCOME'])
+                          .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin'))
+            self.assertEqual(ledger, [('PAY', -60000, 100), ('INCOME', 48000, 100), ('SHOP_INCOME', 12000, 100)])
+            settlement = OrderPointsSettlement.objects.get(order=self.order)
+            self.assertEqual((settlement.persons.get().income_transaction.amount, settlement.store_transaction.amount),
+                             (48000, 12000))
+            paid_at = settlement.redemption.payment.created_at
+            self.assertEqual(service_payment_cost(self.order, paid_at, paid_at + timedelta(seconds=1)),
+                             {'provider': 48000, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+            console = admin.get(report_url).data['data']
+            self.assertEqual((console['payout_amount'], console['coin_units_per_coin']), (48000, 100))
 
     def test_assigned_points_refund_uses_current_wallet_and_preserves_original_composition(self):
         from concurrent.futures import ThreadPoolExecutor

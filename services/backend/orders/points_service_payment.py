@@ -21,6 +21,7 @@ from engagement.services import change_points
 from stores.context import current_store
 from stores.db import transaction
 from wallet.models import SystemConfig, Transaction, Wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import Order, OrderPointsRedemption
 from .points_redemption_config import CONFIG_KEY, current_rules, parse_rules
 from .points_redemption_math import PointsRedemptionError, quote_points_redemption
@@ -29,6 +30,73 @@ from .purchase_benefits import is_experience
 SALT = 'orders.service-points-receipt.v1'
 PRICE_FIELDS = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount')
 MARKER = 'points_redemption_v1'
+NATIVE_WALLET_MARKER = 'points_wallet_payment_v1'
+
+
+def native_provider_entitlement(data, account, payable):
+    from .points_business_access import permits
+    from .settlement import compute_provider_income
+
+    spec = data['commission_spec']
+    providers = data['provider_profiles']
+    if (not permits(account=account, service=data['service'], phase='checkout', kind='service')
+            or data['dispatch_mode'] != 'BOSS_SELECT' or data['dispatch_route'] != Order.DispatchRoute.PUBLIC
+            or data['required_provider_count'] != 1 or len(providers) != 1
+            or data['amount'] != data['original_amount'] or spec.get('commission_type') != 'PERCENT'
+            or any(data.get(key) for key in ('promotion', 'user_coupon', 'gift_balance_amount',
+                'compensation_balance_amount', 'inviter', 'inviter_account', 'inviter_commission_rate'))):
+        raise ValidationError('当前百分位积分付款需指定一名陪玩，且只使用本金和积分')
+    from users.models import EscortProfile
+    from wallet.deposit_amounts import precise_cash_deposit_ready
+    from wallet.models import RefundDepositDeficit
+    profile = EscortProfile.objects.get(pk=providers[0].pk)
+    if (profile.deposit_mode == 'CASH' and not precise_cash_deposit_ready(profile)
+            or RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0).exists()):
+        raise ValidationError('指定陪玩的现金押金或退款补差待核对')
+    wallets = Wallet.objects.filter(is_active=True, coin_units_per_coin=COIN_HUNDREDTHS)
+    if (not wallets.filter(account_id=profile.account_id, user_id=profile.user_id).exists()
+            or not wallets.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME).exists()):
+        raise ValidationError('指定陪玩或门店的收款钱包待核对')
+    basis = data['original_amount']
+    income = compute_provider_income(basis, commission_rate=spec['commission_rate'])
+    raw_income = compute_provider_income(convert_coin_units(basis, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
+                                         commission_rate=spec['commission_rate'])
+    if raw_income != convert_coin_units(income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) or income > payable:
+        raise ValidationError('当前积分结算凭证无法按此抽成和本金组合入账')
+    return raw_income
+
+
+def uses_native_payment(order):
+    terms = order.funding_terms
+    return isinstance(terms, dict) and NATIVE_WALLET_MARKER in terms
+
+
+def native_payment_evidence(order, payment, sources):
+    return {
+        'coin_units_per_coin': COIN_HUNDREDTHS,
+        'order_id': order.pk,
+        'account_id': order.customer_account_id,
+        'business_cycle': order.business_cycle,
+        'payment_id': payment.pk,
+        'wallet_id': payment.wallet_id,
+        'sources': [[row.pk, row.lot_id, row.kind, row.amount] for row in sorted(sources, key=lambda row: row.pk)],
+    }
+
+
+def verify_payment_source_units(order, payment, sources):
+    """Read the native source records and keep the original points economics separate."""
+    if not uses_native_payment(order):
+        if payment.coin_units_per_coin != LEGACY_COIN_UNITS:
+            raise ValidationError('积分原付款单位缺少对应凭证')
+        return LEGACY_COIN_UNITS
+    from engagement.funding_wallet import validate_order_funding_sources
+    validate_order_funding_sources(order, sources)
+    if (not sources or payment.coin_units_per_coin != COIN_HUNDREDTHS
+            or any(row.kind != 'PREPAID' or row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in sources)
+            or sum(row.amount for row in sources) != -payment.amount
+            or order.funding_terms[NATIVE_WALLET_MARKER] != native_payment_evidence(order, payment, sources)):
+        raise ValidationError('积分百分位原付款或原本金批次待核对')
+    return COIN_HUNDREDTHS
 
 
 def points_receipt_table_exists():
@@ -110,7 +178,7 @@ def _eligible(service):
         raise ValidationError('此服务不支持积分抵扣')
 
 
-def _calculate(account, service, price, selected, gift, compensation, balance, rules):
+def _calculate(account, service, price, selected, gift, compensation, balance, rules, *, wallet_units=LEGACY_COIN_UNITS):
     _eligible(service)
     if not rules['version']:
         raise ValidationError('本店尚未配置积分抵扣')
@@ -129,12 +197,17 @@ def _calculate(account, service, price, selected, gift, compensation, balance, r
         raise ValidationError(str(exc)) from None
     if not quote.selected_groups or gift + compensation > quote.payable_units:
         raise ValidationError('积分或支付来源不足，请重新核对')
-    return {'store': _store(), 'account': account.pk, 'business_cycle': account.business_cycle,
+    result = {'store': _store(), 'account': account.pk, 'business_cycle': account.business_cycle,
             'service': service.pk, 'price': price, 'selected': selected, 'gift': gift,
             'compensation': compensation, 'rules': rules, 'calculation': asdict(quote)}
+    if wallet_units == COIN_HUNDREDTHS:
+        result['wallet_coin_units_per_coin'] = wallet_units
+    elif wallet_units != LEGACY_COIN_UNITS:
+        raise ValidationError('积分报价的钱包单位待核对')
+    return result
 
 
-def quote(account, service, price, selected, gift=0, compensation=0):
+def quote(account, service, price, selected, gift=0, compensation=0, *, wallet_units=LEGACY_COIN_UNITS):
     """Sign already server-validated pricing; does not reserve any funds."""
     if not _enabled() or account.account_type != ClubAccount.AccountType.BOSS:
         raise ValidationError('服务订单积分支付暂未开放')
@@ -144,7 +217,7 @@ def quote(account, service, price, selected, gift=0, compensation=0):
             raise ValidationError('本店积分使用暂时暂停')
         profile = MemberProfile.objects.filter(account_id=account.pk).first()
         result = _calculate(account, service, price, selected, gift, compensation,
-                            profile.points_balance if profile else 0, current_rules())
+                            profile.points_balance if profile else 0, current_rules(), wallet_units=wallet_units)
     except ValueError as exc:
         raise ValidationError(str(exc)) from None
     return result, signing.dumps(result, salt=SALT, compress=True)
@@ -192,17 +265,22 @@ def record_locked(*, order_id, payment_id, token):
     try:
         rules = parse_rules(row.value if row else None)
         actual = _calculate(account, order.service, price, expected['selected'], expected.get('gift'),
-                            expected.get('compensation'), profile.points_balance, rules)
+                            expected.get('compensation'), profile.points_balance, rules,
+                            wallet_units=wallet.coin_units_per_coin)
     except (ValueError, TypeError) as exc:
         raise ValidationError('积分报价或配置无效，请重新核对') from exc
     if expected != actual or order.business_cycle != account.business_cycle:
         raise ValidationError('订单价格、积分余额或规则已变化，请重新核对报价')
     calc = actual['calculation']
     payment = Transaction.objects.select_for_update().get(pk=payment_id)
+    units = wallet.coin_units_per_coin
+    native = units == COIN_HUNDREDTHS
     if (not wallet.is_active or order.payment_status != Order.PaymentStatus.PAID or order.amount != calc['payable_units']
             or payment.order_id != order.pk or payment.wallet_id != wallet.pk
             or payment.tx_type != Transaction.TxType.PAY or payment.status != Transaction.Status.SUCCESS
-            or payment.amount != -order.amount or payment.balance_after != payment.balance_before + payment.amount
+            or payment.coin_units_per_coin != units
+            or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+            or payment.balance_after != payment.balance_before + payment.amount
             or payment.balance_after != wallet.balance
             or payment.reversal_of_id or payment.reversals.exists()
             or Transaction.objects.filter(order=order, tx_type=Transaction.TxType.PAY,
@@ -214,8 +292,10 @@ def record_locked(*, order_id, payment_id, token):
     totals = {kind: sum(row.amount for row in sources if row.kind == kind)
               for kind in OrderFundingAllocation.Kind.values}
     if (not sources or any(row.lot.account_id != account.pk or row.refunded_amount for row in sources)
-            or sum(totals.values()) != order.amount or totals['GIFT'] != actual['gift']
-            or totals['COMPENSATION'] != actual['compensation']):
+            or sum(totals.values()) != convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+            or totals['GIFT'] != convert_coin_units(actual['gift'], LEGACY_COIN_UNITS, units)
+            or totals['COMPENSATION'] != convert_coin_units(actual['compensation'], LEGACY_COIN_UNITS, units)
+            or (native and any(row.kind != 'PREPAID' or row.lot.coin_units_per_coin != units for row in sources))):
         raise ValidationError('订单资金来源不一致，请先核对')
     key = f'order:{order.pk}:points-redemption'
     if (OrderPointsRedemption.objects.filter(order=order).exists() or PointLedger.objects.filter(event_key=key).exists()
@@ -235,5 +315,7 @@ def record_locked(*, order_id, payment_id, token):
     # old refund/settlement/benefit paths fail closed after a flag rollback;
     # it does not enable checkout or the unfinished integration.
     order.funding_terms = {**order.funding_terms, MARKER: {'receipt_id': receipt.pk}}
+    if native:
+        order.funding_terms[NATIVE_WALLET_MARKER] = native_payment_evidence(order, payment, sources)
     order.save(update_fields=['funding_terms'])
     return receipt

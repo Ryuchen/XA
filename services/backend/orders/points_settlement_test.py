@@ -9,6 +9,7 @@ from django.utils import timezone
 from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import ProviderReport, Transaction
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .ordinary_funding_continuation import finalized_read_active
@@ -19,6 +20,7 @@ from .points_business_access import formal_service_read_candidate, formal_servic
 from .points_checkout_test import ordinary_settlement_enabled, settlement_enabled
 from .points_funding_evidence import verify_order_funding
 from .points_funding_plan import PointsFundingPlanError, plan_verified_order
+from .points_service_payment import uses_native_payment
 from .settlement import SettlementError
 
 
@@ -65,9 +67,11 @@ def _verify_person(order, person, snapshot, assignment, *, deduction=0):
         if tx or credits:
             raise SettlementError('零收益不应产生收入流水')
         return
+    units = COIN_HUNDREDTHS if uses_native_payment(order) else LEGACY_COIN_UNITS
     if (not tx or tx.order_id != order.pk or tx.wallet.user_id != assignment.provider_id
             or tx.wallet.account_id != assignment.provider_account_id or tx.tx_type != Transaction.TxType.INCOME
-            or tx.status != Transaction.Status.SUCCESS or tx.amount != person.amount or tx.reversal_of_id
+            or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != units
+            or tx.amount != convert_coin_units(person.amount, LEGACY_COIN_UNITS, units) or tx.reversal_of_id
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversals.exists() or credits != {tx.pk}):
         raise SettlementError('已结算陪玩收入流水待核对')
 
@@ -152,6 +156,10 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         raise SettlementError(str(exc)) from exc
     if not funding.fully_funded:
         return []
+    native = uses_native_payment(order)
+    if native and (addon or plan.additional_store_funding_units or order.inviter_id or order.inviter_account_id):
+        raise SettlementError('百分位积分订单的补资、加购或推荐收益待核对')
+    units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     main_deductions = dict(addon.main_deductions) if addon else {}
 
     redemption = OrderPointsRedemption.objects.get(order=order) if is_points else None
@@ -285,11 +293,12 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         if not profile or profile.account_id != assignment.provider_account_id:
             raise SettlementError('陪玩档案归属待核对')
         amount = snapshot.income_at_entry - main_deductions.get(assignment.provider_account_id, 0)
-        income = _credit_wallet(order=order, amount=amount, tx_type=Transaction.TxType.INCOME,
+        income = _credit_wallet(order=order, amount=convert_coin_units(amount, LEGACY_COIN_UNITS, units),
+            tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'订单收入：{order.order_no}', event='order.points_settle.provider', trace_id=trace_id,
-            user_id=assignment.provider_id, account_id=assignment.provider_account_id, log_after_commit=bool(addon))
+            user_id=assignment.provider_id, account_id=assignment.provider_account_id, log_after_commit=bool(addon) or native)
         hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
-                             apply_without_hold=True)
+                             apply_without_hold=True, allow_precise_earnings_deposit=native)
         person = OrderPointsSettlementPerson.objects.create(settlement=settlement, segment=snapshot.segment, report=report,
             income_transaction=income, amount=amount, settled_at=now)
         if addon:
@@ -330,9 +339,10 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         addon_rounding = sum(row.rounding_surplus for row in addon_refunds)
         if addon_rounding > facts[8] or any(row.rounding_transaction_id for row in addon_refunds):
             raise SettlementError('加购退款取整差额资金待核对')
-        settlement.store_transaction = _credit_wallet(order=order, amount=facts[8] - addon_rounding,
-            tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
-            event='order.points_settle.store', trace_id=trace_id, platform=True, log_after_commit=bool(addon))
+        settlement.store_transaction = _credit_wallet(order=order,
+            amount=convert_coin_units(facts[8] - addon_rounding, LEGACY_COIN_UNITS, units),
+            tx_type=Transaction.TxType.SHOP_INCOME, coin_units_per_coin=units, remark=f'平台收入：{order.order_no}',
+            event='order.points_settle.store', trace_id=trace_id, platform=True, log_after_commit=bool(addon) or native)
         for refund in addon_refunds:
             refund.rounding_transaction = _credit_wallet(order=order, amount=refund.rounding_surplus,
                 tx_type=Transaction.TxType.SHOP_INCOME, remark=f'加购退款取整差额：{order.order_no}（退款 {refund.pk}）',
@@ -477,6 +487,7 @@ def verified_person_settlement_display(report):
             addon_rounding = sum(row.rounding_surplus for row in addon_refunds)
             if addon_rounding > facts[8]:
                 return 'REVIEW', None
+            units = COIN_HUNDREDTHS if uses_native_payment(order) else LEGACY_COIN_UNITS
             for tx, amount, kind in ((settlement.inviter_transaction, facts[7], Transaction.TxType.INCOME),
                                      (settlement.store_transaction, facts[8] - addon_rounding, Transaction.TxType.SHOP_INCOME)):
                 if not final or not amount:
@@ -484,7 +495,8 @@ def verified_person_settlement_display(report):
                         return 'REVIEW', None
                     continue
                 if (not tx or tx.order_id != order.pk or tx.tx_type != kind or tx.status != Transaction.Status.SUCCESS
-                        or tx.amount != amount or tx.reversal_of_id or tx.reversals.exists()
+                        or tx.coin_units_per_coin != units or tx.amount != convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+                        or tx.reversal_of_id or tx.reversals.exists()
                         or tx.balance_after != tx.balance_before + tx.amount):
                     return 'REVIEW', None
                 if kind == Transaction.TxType.SHOP_INCOME:

@@ -503,13 +503,15 @@ def _process_order(order_id, *, lifecycle=None):
             return False
         if decision and decision.outcome != 'ALLOW':
             if decision.outcome == 'UNKNOWN':
+                from orders.points_service_payment import uses_native_payment
                 from .license_refund_vip_review import record_deferred_points
                 principal = OrderFundingAllocation.objects.filter(order=order, kind='PREPAID').aggregate(
                     paid=Sum('amount'), returned=Sum('refunded_amount'))
                 net_principal = (principal['paid'] or 0) - (principal['returned'] or 0)
                 record_deferred_points(order, decision, principal=net_principal,
                     terms=order.funding_terms, points_enabled=operation.points_enabled,
-                    coin_units_per_coin=COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS)
+                    coin_units_per_coin=(COIN_HUNDREDTHS if uses_precise_funding(order) or uses_native_payment(order)
+                                         else LEGACY_COIN_UNITS))
             notify_changed_order()
             return False
         award_order_points(order, service_confirmed=True, operation=operation)

@@ -32,6 +32,7 @@ def _verify_review(review):
 def _principal(order, decision):
     """Return paid, refunded and payment-time points factor from order evidence."""
     if order.funding_terms is not None:
+        from orders.points_service_payment import uses_native_payment
         terms = order.funding_terms
         totals = OrderFundingAllocation.objects.filter(order=order, kind='PREPAID').aggregate(
             paid=Sum('amount'), refunded=Sum('refunded_amount'))
@@ -39,7 +40,7 @@ def _principal(order, decision):
         baseline = order.funding_award_refunded_principal
         if not order.funding_benefits_resolved_at or baseline is None:
             raise ValidationError('原订单实销快照不完整')
-        if uses_precise_funding(order):
+        if uses_precise_funding(order) or uses_native_payment(order):
             paid, refunded, baseline = (_order_units(value, COIN_HUNDREDTHS) for value in (paid, refunded, baseline))
     elif not order.is_gift_snapshot:
         from .models import DefaultPaymentPointsSnapshot
@@ -69,6 +70,7 @@ def _principal(order, decision):
 
 def _verify_award_sources(order):
     """Prove payment and refund facts before issuing any reviewed points."""
+    from orders.points_service_payment import uses_native_payment
     from wallet.models import Transaction
     if (not order.settled_at or not order.completed_at or order.amount <= 0
             or order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED')):
@@ -91,7 +93,11 @@ def _verify_award_sources(order):
         from .funding_wallet import validate_order_funding_sources
         sources = list(OrderFundingAllocation.objects.select_for_update().filter(order=order).select_related('lot'))
         validate_order_funding_sources(order, sources)
-        if uses_precise_funding(order):
+        if uses_native_payment(order):
+            from orders.points_service_refund import _plan
+            _plan(order, None, None, history_only=True)
+            source_units = COIN_HUNDREDTHS
+        elif uses_precise_funding(order):
             source_units = COIN_HUNDREDTHS
             refunds = list(order.refund_records.all()[:2])
             if refunds:

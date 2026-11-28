@@ -220,15 +220,22 @@ def points_consumption_enabled():
 
 
 def quote_for_checkout(account, data, selected):
+    from wallet.money import LEGACY_COIN_UNITS
+    from wallet.models import Wallet
+    from .points_business_access import permits
     from .points_service_payment import PRICE_FIELDS, quote
+
     price = {key: data[key] for key in PRICE_FIELDS}
     price.update(promotion_id=getattr(data.get('promotion'), 'pk', None), game_rounds=data['game_rounds'])
+    formal = permits(account=account, service=data.get('service'), phase='checkout', kind='service')
+    units = (Wallet.objects.filter(account=account).values_list('coin_units_per_coin', flat=True).first()
+             if formal else None)
     calculation, token = quote(account, data['service'], price, selected,
-                               gift=data['gift_balance_amount'], compensation=data['compensation_balance_amount'])
+        gift=data['gift_balance_amount'], compensation=data['compensation_balance_amount'],
+        wallet_units=units if units is not None else LEGACY_COIN_UNITS)
     envelope = {'receipt_quote': token, 'coupon_id': getattr(data.get('user_coupon'), 'pk', None),
                 'discount_selection_token': data.get('discount_selection_token')}
-    from .points_business_access import permits
-    if permits(account=account, service=data.get('service'), phase='checkout', kind='service'):
+    if formal:
         if calculation['calculation']['payable_units'] <= 0:
             raise ValidationError('积分付款当前须保留大于零的店币实付')
         envelope['formal_assignment'] = {

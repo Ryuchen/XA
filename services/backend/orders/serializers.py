@@ -14,7 +14,7 @@ from club_accounts.services import (
     get_or_create_account_for_legacy_user,
     link_legacy_relations,
 )
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import Evaluation, Order, OrderStatusLog, ServiceFavorite, ServiceItem
 from .catalog import visible_service_q
 
@@ -347,7 +347,7 @@ class OrderSerializer(EntityNumberModelSerializer):
         account = getattr(self.context.get('request'), 'account', None)
         if not account or account.account_type != 'BOSS' or obj.customer_account_id != account.pk:
             return None
-        from .points_service_payment import MARKER
+        from .points_service_payment import MARKER, uses_native_payment, verify_payment_source_units
         terms = obj.funding_terms
         if not isinstance(terms, dict) or MARKER not in terms:
             present = self._has_points_evidence(obj)
@@ -382,6 +382,13 @@ class OrderSerializer(EntityNumberModelSerializer):
         from wallet.models import Transaction
         from club_accounts.models import LegacyAccountMap
         payment, ledger = receipt.payment, receipt.ledger
+        units = LEGACY_COIN_UNITS
+        if uses_native_payment(obj) or payment.coin_units_per_coin != LEGACY_COIN_UNITS:
+            from rest_framework.exceptions import ValidationError
+            try:
+                units = verify_payment_source_units(obj, payment, list(obj.funding_allocations.select_related('lot')))
+            except ValidationError:
+                return review
         if facts is not None:
             reversed_payment = payment.pk in facts['reversed_ids']
             mapping_exists = (account.pk, obj.customer_id) in facts['mappings']
@@ -402,7 +409,8 @@ class OrderSerializer(EntityNumberModelSerializer):
                 or receipt.discount_units != receipt.groups * receipt.group_coin_units
                 or payment.order_id != obj.pk or payment.wallet.account_id != account.pk
                 or payment.wallet.user_id != obj.customer_id or payment.tx_type != Transaction.TxType.PAY
-                or payment.status != Transaction.Status.SUCCESS or payment.amount != -receipt.paid_units
+                or payment.status != Transaction.Status.SUCCESS
+                or payment.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, units)
                 or payment.balance_after != payment.balance_before + payment.amount or payment.reversal_of_id
                 or reversed_payment or ledger.order_id != obj.pk or ledger.account_id != account.pk
                 or ledger.kind != 'ORDER_POINTS_REDEEM' or ledger.amount != -receipt.points_hundredths

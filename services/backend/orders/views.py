@@ -839,7 +839,7 @@ class CreateOrderView(APIView):
             current_owner = Q(account_id=request.account.pk)
             if request.legacy_user:
                 current_owner |= Q(user_id=request.legacy_user.pk)
-            if native_subsidy_checkout or (len(provider_accounts) == 1 and not points_quote
+            if native_subsidy_checkout or (len(provider_accounts) == 1
                     and (data.get('coin_units_per_coin') == COIN_HUNDREDTHS
                          or Wallet.objects.filter(current_owner, coin_units_per_coin=COIN_HUNDREDTHS).exists())):
                 from .financial_lock import lock_order_money
@@ -1024,7 +1024,16 @@ class CreateOrderView(APIView):
                     if principal < checkout_entitlement:
                         return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                          'msg': '本单本金不足以覆盖陪玩收益'}, status=409)
-            if units != LEGACY_COIN_UNITS and (points_quote or funding_allocated and precise_provider is None):
+            native_points_provider = None
+            if points_quote and units == COIN_HUNDREDTHS and funding_allocated:
+                from .points_service_payment import native_provider_entitlement
+                if (expected_amount is None or submitted_units != units
+                        or points_quote.get('wallet_coin_units_per_coin') != units):
+                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                     'msg': '请按当前钱包记账单位确认积分订单金额'}, status=409)
+                native_points_provider = native_provider_entitlement(data, request.account, amount)
+            if units != LEGACY_COIN_UNITS and native_points_provider is None and (
+                    points_quote or funding_allocated and precise_provider is None):
                 return Response({'code': 409, 'msg': '该付款方式的钱包记账单位待核对'}, status=409)
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             if wallet.balance < wallet_amount:
@@ -1159,7 +1168,8 @@ class CreateOrderView(APIView):
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
-                                              points_checkout=bool(points_quote), precise_provider=precise_provider)
+                                              points_checkout=bool(points_quote), precise_provider=precise_provider,
+                                              precise_points_provider=native_points_provider)
             else:
                 from engagement.services import allocate_order_points
                 allocate_order_points(order, wallet, balance_before, units=units)
@@ -1283,7 +1293,7 @@ class CreateOrderView(APIView):
                     record_native_subsidy_entitlement(order, payment)
                 except SettlementError as exc:
                     raise rest_serializers.ValidationError(str(exc)) from exc
-            elif units != LEGACY_COIN_UNITS:
+            elif units != LEGACY_COIN_UNITS and not points_quote:
                 from .precise_settlement import capture_selected_service
                 try:
                     plan = capture_selected_service(order, payment, fixed_rule=fixed_rule)
@@ -1421,6 +1431,8 @@ class OrderQuoteView(APIView):
         amount = data['amount']
         points_preview = None
         formal_payable = None
+        points_wallet_units = None
+        native_points_provider = None
         if preview_requested:
             from .points_redemption_preview import preview_service_points
             try:
@@ -1457,9 +1469,13 @@ class OrderQuoteView(APIView):
                                     lock_provider_dispatch([item.pk for item in data['provider_accounts']])
                                 verify_formal_points_checkout(data, account=request.account, service=locked_service)
                             calculation, token = quote_for_checkout(request.account, data, selected_points)
+                            formal_payable = calculation['calculation']['payable_units']
+                            points_wallet_units = calculation.get('wallet_coin_units_per_coin', LEGACY_COIN_UNITS)
+                            if points_wallet_units == COIN_HUNDREDTHS:
+                                from .points_service_payment import native_provider_entitlement
+                                native_points_provider = native_provider_entitlement(data, request.account, formal_payable)
                     except rest_serializers.ValidationError as exc:
                         return Response({'code': 409, 'msg': _format_serializer_errors(exc.detail)}, status=409)
-                    formal_payable = calculation['calculation']['payable_units']
                     points_preview.update(checkout_test_token=token, checkout_test_only=False, preview_only=False,
                         notice='报价按当前余额与规则计算，付款时会重新核对')
         gift = data['gift_balance_amount']
@@ -1475,8 +1491,12 @@ class OrderQuoteView(APIView):
                     wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
                 units = wallet.coin_units_per_coin
                 if formal_payable is not None:
+                    if points_wallet_units != units:
+                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                         'msg': '钱包记账单位已变化，请重新试算积分'}, status=409)
                     try:
-                        points_funding = funding_quote(wallet, formal_payable, gift, compensation, account_id=account_id)
+                        points_funding = funding_quote(wallet, formal_payable, gift, compensation,
+                                                       precise_provider=native_points_provider, account_id=account_id)
                     except rest_serializers.ValidationError as exc:
                         return Response({'code': 409, 'msg': _format_serializer_errors(exc.detail)}, status=409)
                     points_preview['payment_available'] = points_funding['balance_sufficient']
@@ -1496,7 +1516,8 @@ class OrderQuoteView(APIView):
                         return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                             'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
                 funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
-                                        precise_provider=precise_provider, account_id=account_id)
+                    precise_provider=native_points_provider if formal_payable is not None else precise_provider,
+                    account_id=account_id)
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise
@@ -1516,6 +1537,13 @@ class OrderQuoteView(APIView):
         if recommended and units != LEGACY_COIN_UNITS:
             recommended.update({key: convert_coin_units(recommended[key], LEGACY_COIN_UNITS, units)
                                 for key in amount_fields})
+        if points_preview and points_preview.get('applicable') and units == COIN_HUNDREDTHS:
+            for key in ('discount_units', 'estimated_payable_units'):
+                points_preview[key] = convert_coin_units(points_preview[key], LEGACY_COIN_UNITS, units)
+            rules = points_preview['config']
+            points_preview['config'] = {**rules, 'group_coin_units': convert_coin_units(
+                rules['group_coin_units'], LEGACY_COIN_UNITS, units)}
+            points_preview['coin_units_per_coin'] = units
         return Response({'code': 0, 'data': {
             **quoted_amounts,
             **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
@@ -2316,7 +2344,7 @@ class CompleteOrderView(APIView):
             with transaction.atomic(), ExitStack() as scopes:
                 def check_completion(order):
                     pre_check(order)
-                    enter_points_report_scope(scopes, order)
+                    enter_points_report_scope(scopes, order, include_untransferred=order.payment_status == Order.PaymentStatus.PAID)
 
                 order = transition(
                     order_id,

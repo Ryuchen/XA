@@ -247,7 +247,9 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 raise IllegalTransitionError('当前百分位改派仅适用于普通单陪')
         if order.is_gift_snapshot or order.settled_at or DirectPaymentIntent.objects.filter(order=order).exists():
             raise IllegalTransitionError('该订单暂不支持开始前改派，请先核对')
-        from .points_service_payment import needs_integrated_processing
+        from .points_service_payment import needs_integrated_processing, uses_native_payment
+        if uses_native_payment(order):
+            raise IllegalTransitionError('该积分订单的百分位改派分账尚未接通')
         points_order = needs_integrated_processing(order)
         if points_order:
             from .points_business_access import configured, service_order

@@ -168,7 +168,7 @@ def _points_shares(order, coverage, assignments, segments):
     """Verify payment and convert the already-frozen assignment rules to deal basis."""
     from .commission import fixed_specs
     from .models import OrderPointsRedemption
-    from .points_service_payment import MARKER
+    from .points_service_payment import MARKER, uses_native_payment
     from .points_service_refund import _plan as validate_payment_assets
     from .points_funding_plan import plan_points_funding
     from .settlement import build_provider_shares
@@ -203,6 +203,15 @@ def _points_shares(order, coverage, assignments, segments):
     else:
         raise ValueError('抽成规则无法核对')
     shares = build_provider_shares(receipt.deal_units, specs)
+    if uses_native_payment(order):
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        from .settlement import compute_provider_income
+        if (len(shares) != 1 or modes != {'PERCENT'} or receipt.deal_units != order.original_amount
+                or shares[0].provider_income > receipt.paid_units or order.inviter_id or order.inviter_account_id
+                or compute_provider_income(convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
+                                           commission_rate=shares[0].commission_rate)
+                   != convert_coin_units(shares[0].provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+            raise ValueError('百分位积分付款的原价份额或抽成待核对')
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
                         shares=shares, inviter_rate=rate)

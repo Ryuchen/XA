@@ -164,6 +164,11 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     from django.db.models import Sum
     sources = {row['kind']: row['total'] for row in order.funding_allocations.values('kind').annotate(total=Sum('amount'))}
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        sources = {kind: convert_coin_units(amount, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+                   for kind, amount in sources.items()}
     return plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
                                shares=[shares[segment.provider_account_id] for segment in segments], inviter_rate=rate,
                                principal_units=sources.get('PREPAID', 0), gift_units=sources.get('GIFT', 0),

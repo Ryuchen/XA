@@ -142,7 +142,8 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None):
     order.save(update_fields=['funding_terms'])
 
 
-def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False, precise_provider=None):
+def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False,
+                                  precise_provider=None, precise_points_provider=None):
     """Record and deduct sources while the caller holds the enclosing txn.
 
     Wallet remains unchanged: the caller must debit it before committing.
@@ -164,12 +165,15 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
     with transaction.atomic():
         wallet = _owned_wallet(order, wallet)
         units = wallet.coin_units_per_coin
-        if units != LEGACY_COIN_UNITS and (precise_provider is None or points_checkout):
+        required_principal = precise_points_provider if points_checkout else precise_provider
+        if units != LEGACY_COIN_UNITS and required_principal is None:
             raise ValidationError('订单资金来源的付款单位待核对')
+        if precise_points_provider is not None and (not points_checkout or units != COIN_HUNDREDTHS or gift or compensation):
+            raise ValidationError('积分百分位付款的本金来源待核对')
         amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
         gift = convert_coin_units(gift, LEGACY_COIN_UNITS, units)
         compensation = convert_coin_units(compensation, LEGACY_COIN_UNITS, units)
-        if precise_provider is not None and amount - gift - compensation < precise_provider:
+        if required_principal is not None and amount - gift - compensation < required_principal:
             raise ValidationError('本单本金不足以覆盖陪玩收益')
         if not wallet.is_active or amount <= 0 or wallet.balance < amount:
             raise ValidationError('钱包不可用或余额不足')
@@ -224,7 +228,9 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
     with transaction.atomic():
         wallet = _owned_wallet(order, wallet)
         from .selected_funding_precision import uses_precise_funding, verify_principal_for_negotiation
-        source_units = COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS
+        from orders.points_service_payment import uses_native_payment, verify_payment_source_units
+        native_points = uses_native_payment(order)
+        source_units = COIN_HUNDREDTHS if uses_precise_funding(order) or native_points else LEGACY_COIN_UNITS
         principal_negotiation = selected_principal_payment is not None
         if legacy_signed_principal and (source_units != LEGACY_COIN_UNITS
                 or wallet.coin_units_per_coin != COIN_HUNDREDTHS or not 0 < amount < order.amount
@@ -243,6 +249,10 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
         rows = (verify_principal_for_negotiation(order, selected_principal_payment, lock=True,
                                                 allow_mixed=allow_mixed_principal_refund)
                 if principal_negotiation else list(order.funding_allocations.select_for_update().order_by('id')))
+        if native_points:
+            if not verified_precise_wallet or amount != order.amount or any(row.refunded_amount for row in rows):
+                raise ValidationError('百分位积分订单须按原付款全额退回本金')
+            verify_payment_source_units(order, order.points_redemption.payment, rows)
         if not rows or sum(row.amount for row in rows) != convert_coin_units(order.amount, LEGACY_COIN_UNITS, source_units):
             raise ValidationError('订单资金来源不完整，请先核对')
         if legacy_signed_principal and any(row.kind != 'PREPAID' or row.refunded_amount for row in rows):

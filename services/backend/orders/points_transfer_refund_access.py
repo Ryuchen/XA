@@ -938,6 +938,9 @@ def transfer_capture(order_id, *, addon_handover=False, pending_payment_id=None,
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if not order:
         raise ValidationError('积分转单订单不存在')
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        raise ValidationError('该积分订单的百分位转单分账尚未接通')
     lock_order_money()
     from users.models import PassRefundRepaymentReceipt
     from users.receipt_usage_guard import isolated_allocation_state_locked

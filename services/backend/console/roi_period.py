@@ -239,6 +239,7 @@ def period_revenue(start, end):
                 actual_period[row.order_id][(amount, row.operator_id, row.operator_account_id)] += 1
     orders = Order.objects.filter(pk__in=ids).in_bulk()
     from engagement.selected_funding_precision import needs_precise_source_proof, verify_sources as verify_selected_sources
+    from orders.points_service_payment import uses_native_payment
     for order_id in ids:
         rows = original[order_id]
         order = orders[order_id]
@@ -253,6 +254,16 @@ def period_revenue(start, end):
         if (payment_invalid or expected[order_id] != actual[order_id]
                 or expected_period[order_id] != actual_period[order_id]):
             invalid.add(order_id)
+        elif rows and not expected[order_id] and uses_native_payment(order):
+            from orders.points_service_refund import _plan as verify_points_payment
+            try:
+                with transaction.atomic():
+                    locked = Order.objects.select_for_update().get(pk=order_id)
+                    receipt, _, _ = verify_points_payment(locked, None, None, history_only=True)
+                    if receipt.payment_id != rows[0].pk:
+                        invalid.add(order_id)
+            except ValidationError:
+                invalid.add(order_id)
         elif rows and not expected[order_id] and needs_precise_source_proof(order, rows[0]):
             try:
                 verify_selected_sources(order, rows[0])
@@ -567,6 +578,9 @@ def _precise_service_payment_cost(order_id, start, end):
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
     from orders.financial_lock import lock_order_money
+    from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
+    from orders.points_service_payment import uses_native_payment
+    from orders.points_settlement_test import verified_order_settlement_display
     from orders.precise_settlement import verify_plan
     from orders.precise_settlement_models import OrderPreciseSettlement
     from orders.settlement import SettlementError
@@ -579,6 +593,14 @@ def _precise_service_payment_cost(order_id, start, end):
                 lock_payment_refund_events()
             order = Order.objects.select_for_update().get(pk=order_id)
             lock_order_money()
+            if uses_native_payment(order):
+                funding = plan_verified_order(order.pk, allow_finalized=True)
+                if order.settled_at and verified_order_settlement_display(order) != 'SETTLED':
+                    return None
+                payment = order.points_redemption.payment
+                return {'provider': convert_coin_units(funding.provider_income_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                            if start <= payment.created_at < end else 0,
+                        'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0, 'gift_compensation': 0}
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None
@@ -607,7 +629,7 @@ def _precise_service_payment_cost(order_id, start, end):
             return {'provider': main + costs['provider'],
                     'coin_units_per_coin': units, 'referral': 0,
                     'gift_compensation': gift_compensation + costs['gift_compensation']}
-    except (SettlementError, ValidationError, ValueError):
+    except (SettlementError, ValidationError, PointsFundingPlanError, ValueError):
         return None
 
 

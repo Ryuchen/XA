@@ -57,6 +57,10 @@ def project_order_amounts(data, context):
 
     _project_fields(data, ORDER_AMOUNTS)
     data['coin_units_per_coin'] = COIN_HUNDREDTHS
+    points = data.get('points_payment')
+    if points is not None and points.get('state') == 'CONFIRMED':
+        _project_fields(points, ('discount_units',))
+        points['coin_units_per_coin'] = COIN_HUNDREDTHS
     precise = data.get('precise_income')
     if 'expected_income' in data and precise is not None:
         amount = precise['expected_income']

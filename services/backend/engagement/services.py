@@ -175,7 +175,8 @@ def award_order_points(order, *, service_confirmed=False, operation=None):
         net = (principal['amount'] or 0) - (principal['refunded'] or 0)
         terms = order.funding_terms
         from .selected_funding_precision import uses_precise_funding
-        units = COIN_HUNDREDTHS if uses_precise_funding(order) else LEGACY_COIN_UNITS
+        from orders.points_service_payment import uses_native_payment
+        units = COIN_HUNDREDTHS if uses_precise_funding(order) or uses_native_payment(order) else LEGACY_COIN_UNITS
         points = net * terms['points_rate'] * terms['birthday_multiplier'] // (10 * units)
         if points:
             _award_license_checked_points(profile, points, key, '订单本金消费积分（按付款时会员及生日倍率）', order)
