@@ -26,6 +26,8 @@ def current_refund_staff(actor):
 
 
 def _recover_precise_refund(request, order_id, payment_id, proposal_id):
+    from wallet.services import resolve_identity
+    from .addon_payment import _verify_intent, verify_order_debit_links
     from .addon_refund import _data
     from .addon_refund_execution import verify_precise_execution
     from .models import OrderAddonRefund
@@ -46,11 +48,20 @@ def _recover_precise_refund(request, order_id, payment_id, proposal_id):
             if refund.payment.coin_units_per_coin != COIN_HUNDREDTHS or not hasattr(order, 'precise_settlement'):
                 raise ValidationError('原加购付款单位或分账凭证待核对')
             current = current_refund_staff(request.account)
+            payment = refund.payment
+            wallet = payment.buyer_transaction.wallet
+            _verify_intent(payment.intent, order)
+            if (wallet.account_id, wallet.user_id) != resolve_identity(
+                    account_id=order.customer_account_id, user_id=order.customer_id):
+                raise ValidationError('原加购退款钱包归属待核对')
+            verify_order_debit_links(order, table_exists=True)
             verify_precise_execution(refund)
-            request._request._business_audit_recorded = True
-            return Response({'code': 0, 'data': _data(refund.proposal, account=current, include_execution_receipt=True)})
+            data = _data(refund.proposal, account=current, include_execution_receipt=True)
     except (DatabaseError, ValueError) as exc:
         raise WalletBookGateUnavailable() from exc
+    current_refund_staff(request.account)
+    request._request._business_audit_recorded = True
+    return Response({'code': 0, 'data': data})
 
 
 def protect_addon_refund(fn):

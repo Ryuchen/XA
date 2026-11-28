@@ -2223,13 +2223,18 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                  [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
 
     def test_addon_refund_waits_for_wallet_and_replays_the_original_proposal(self):
+        from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import patch
 
         from django.test import override_settings
         from rest_framework.test import APIClient
 
         from console.models import AdminAuditLog
+        from console.payroll_models import PayrollEventBarrier
         from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.addon_refund_execution import verify_precise_execution
         from orders.models import OrderAddonRefund
         from site_messages.models import AddonRefundNotice
         from stores.models import StoreDomain
@@ -2241,7 +2246,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
             ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
             ORDINARY_SERVICE_FUNDING_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
-            ADDON_REFUND_NOTICE_RECOVERY_ENABLED=True,
+            ADDON_REFUND_NOTICE_RECOVERY_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
             BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
@@ -2253,11 +2258,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.addCleanup(fixture.doCleanups)
             with store_context(store):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
                 self.assertTrue(pause_wallet_writes('addon-refund-original-conversion'))
                 self.assertTrue(convert_live_wallets(pause_request_id='addon-refund-original-conversion')['changed'])
                 self.assertTrue(resume_wallet_writes('addon-refund-original-conversion', expected_coin_units=100))
                 fixture.setUp()
-                order, payment, buyer, _, _, _, _ = fixture._buy_precise_addon(addon_price=150)
+                order, payment, buyer, _, _, _, _ = fixture._buy_precise_addon(
+                    addon_price=150 if store == left else 200)
                 fixture.login(fixture.admin)
                 case_request = 'cutover-addon-refund-case'
                 case = fixture.ok(fixture.client.post('/api/admin/aftersales/open-negotiation/', {
@@ -2302,9 +2309,32 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         with store_context(right):
             role = right_fixture.admin.admin_membership.roles.get()
             permissions = role.permissions
-            role.permissions = [permission for permission in permissions if permission != 'order:refund']
-            role.save(update_fields=['permissions'])
-        self.assertEqual(execute(right).status_code, 403)
+        verified, resume_read = Event(), Event()
+
+        def wait_after_verification(refund):
+            result = verify_precise_execution(refund)
+            verified.set()
+            if not resume_read.wait(10):
+                raise TimeoutError('等待店内撤权测试完成')
+            return result
+
+        def replay_in_worker():
+            try:
+                return execute(right)
+            finally:
+                connections.close_all()
+
+        with patch('orders.addon_refund_execution.verify_precise_execution', side_effect=wait_after_verification):
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                replay = worker.submit(replay_in_worker)
+                try:
+                    self.assertTrue(verified.wait(10))
+                    with store_context(right):
+                        role.permissions = [permission for permission in permissions if permission != 'order:refund']
+                        role.save(update_fields=['permissions'])
+                finally:
+                    resume_read.set()
+                self.assertEqual(replay.result(timeout=10).status_code, 403)
         with store_context(right):
             role.permissions = permissions
             role.save(update_fields=['permissions'])
@@ -2313,6 +2343,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertNotEqual(execute(right).status_code, 200)
         with store_context(right):
             Transaction.objects.filter(pk=right_credit).update(amount=1400)
+            buyer_id = proposals[right.slug][3]
+            buyer = Wallet.objects.get(pk=buyer_id)
+            Wallet.objects.filter(pk=buyer_id).update(user_id=None)
+        self.assertNotEqual(execute(right).status_code, 200)
+        with store_context(right):
+            Wallet.objects.filter(pk=buyer_id).update(user_id=buyer.user_id)
         with store_context(left):
             self.assertTrue(resume_wallet_writes('addon-refund-execute-stop', expected_coin_units=100))
         original_left = left_fixture.ok(execute(left))
