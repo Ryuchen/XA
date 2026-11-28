@@ -10,8 +10,8 @@ from django.utils import timezone
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from orders.models import Order
-from orders.state_machine import transition
 from orders.tests.factories import make_order, make_user, make_wallet
+from orders.timeout import cancel_expired_wallet_order
 from wallet.models import Transaction
 
 
@@ -24,22 +24,19 @@ class TimeoutManagementCommandTests(TestCase):
                                 payment_status='PAID',
                                 auto_cancel_at=timezone.now() - timedelta(minutes=1))
 
-    @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
-                '资金来源多店结算开放/付款来源快照/抢单窗口/补贴三方结算/VIP折扣重定价/店币消息属正式契约深水区（18-盘点 资金来源/结算/补贴/VIP待联调）；最终联调启用')
     def test_refreshed_pending_deadline_survives_old_scan(self):
         fresh_deadline = timezone.now() + timedelta(minutes=30)
 
-        def rejection_between_scan_and_lock(*args, **kwargs):
-            # Emulate an order grabbed and rejected after the expired queryset
-            # was read, but before the command enters transition's row lock.
+        def rejection_between_scan_and_lock(order_id):
+            # Refresh the deadline outside the cancellation savepoint.
             Order.objects.filter(pk=self.order.pk).update(status=Order.Status.GRABBED)
             Order.objects.filter(pk=self.order.pk).update(
                 status=Order.Status.PENDING, auto_cancel_at=fresh_deadline,
             )
-            return transition(*args, **kwargs)
+            return cancel_expired_wallet_order(order_id)
 
         output = StringIO()
-        with patch('orders.management.commands.check_order_timeout.transition', side_effect=rejection_between_scan_and_lock):
+        with patch('orders.timeout.cancel_expired_wallet_order', side_effect=rejection_between_scan_and_lock):
             call_command('check_order_timeout', stdout=output)
 
         self.order.refresh_from_db()
@@ -54,7 +51,7 @@ class TimeoutManagementCommandTests(TestCase):
                 '资金来源多店结算开放/付款来源快照/抢单窗口/补贴三方结算/VIP折扣重定价/店币消息属正式契约深水区（18-盘点 资金来源/结算/补贴/VIP待联调）；最终联调启用')
     def test_expired_order_is_refunded_once(self):
         output = StringIO()
-        with patch('orders.management.commands.check_order_timeout.notify_order_update'):
+        with patch('orders.notifier.notify_order_update'):
             call_command('check_order_timeout', stdout=output)
             call_command('check_order_timeout', stdout=StringIO())
         self.order.refresh_from_db()

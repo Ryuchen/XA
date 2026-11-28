@@ -65,6 +65,54 @@ def order_timeout_minutes(order):
     return order.pending_timeout_minutes or DEFAULT_TIMEOUT_MINUTES
 
 
+def cancel_expired_wallet_order(order_id):
+    """Cancel an expired order whose funds are handled by the store wallet."""
+    from django.conf import settings
+    from wallet.book_write_gate import admit_wallet_write
+    from .direct_payment_models import DirectPaymentIntent
+    from .grab_round_facts import pool_exists
+    from .models import Order, OrderGrabPoolOpeningIntent, OrderStatusLog
+    from .notifier import notify_order_update
+    from .points_service_payment import needs_integrated_processing
+    from .services import refund_to_customer
+    from .settlement import SettlementError
+    from .state_machine import IllegalTransitionError, transition
+
+    def pre_check(order):
+        if order.status != Order.Status.PENDING:
+            raise IllegalTransitionError('订单已离开待接单池')
+        if pool_exists(order.pk) or OrderGrabPoolOpeningIntent.objects.filter(order=order).exists():
+            raise IllegalTransitionError('订单须由当前抢单轮次处理')
+        if DirectPaymentIntent.objects.filter(order=order).exists():
+            raise IllegalTransitionError('订单须按原渠道处理退款')
+        if not order.auto_cancel_at or order.auto_cancel_at > timezone.now():
+            raise IllegalTransitionError('当前接单期限尚未到达')
+
+    def side_effect(order):
+        points_paid = needs_integrated_processing(order)
+        if points_paid:
+            from .points_service_timeout import refund_expired_locked
+            refund = refund_expired_locked(order)
+        else:
+            refund = refund_to_customer(order, reason='超时未接单自动退款')
+        order.cancel_reason = '超时未接单自动取消'
+        record_timeout_notice(order, refund=refund, refunded_to_wallet=bool(refund and refund.amount), refunded_points=points_paid)
+
+    try:
+        with transaction.atomic():
+            admit_wallet_write()
+            if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
+                from console.payroll_event_barrier import lock_payment_refund_events
+                lock_payment_refund_events()
+            order = transition(order_id, Order.Status.CANCELLED, operator=None, action=OrderStatusLog.Action.AUTO_CANCEL,
+                reason='超时未接单', pre_check=pre_check, side_effect=side_effect,
+                update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
+    except (Order.DoesNotExist, IllegalTransitionError, SettlementError):
+        return None
+    transaction.on_commit(lambda: notify_order_update(order))
+    return order
+
+
 def reserve_expired_direct_refund(order_id):
     """Test-only: cancel an expired direct order and reserve its refund, no network.
 

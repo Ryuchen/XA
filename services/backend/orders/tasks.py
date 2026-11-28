@@ -8,7 +8,7 @@ from stores.db import transaction
 from django.conf import settings
 from django.utils import timezone
 
-from .models import KookDispatchRecord, Order, OrderStatusLog
+from .models import KookDispatchRecord, Order
 
 
 @shared_task
@@ -76,16 +76,13 @@ def auto_cancel_pending_order(self, order_id: int) -> str:
     from .models import OrderGrabPoolOpeningIntent
     if OrderGrabPoolOpeningIntent.objects.filter(order_id=order_id, order__grab_pool_snapshot__isnull=True).exists():
         return 'pending_grab_opening'
-    # 退款实现已收口到领域服务层，异步任务不再需要 import 视图模块
-    # （那会把 DRF/序列化器这一整条依赖拖进 worker 进程）。
-    from .services import refund_to_customer
-    from .state_machine import IllegalTransitionError, transition
-    from .settlement import SettlementError
+    from wallet.book_write_gate import WalletBookWritePaused
+    from .state_machine import IllegalTransitionError
     from .notifier import notify_order_update
     from .direct_payment_models import DirectPaymentIntent
     from .direct_payment import DirectPaymentError
     from .direct_refund import DirectRefundError
-    from .timeout import reserve_expired_direct_refund
+    from .timeout import cancel_expired_wallet_order, reserve_expired_direct_refund
 
     try:
         current = Order.objects.only('id', 'status', 'auto_cancel_at').get(id=order_id)
@@ -114,50 +111,10 @@ def auto_cancel_pending_order(self, order_id: int) -> str:
         transaction.on_commit(lambda: notify_order_update(order))
         return 'refund_reserved'
 
-    def side_effect(order):
-        from .points_service_payment import needs_integrated_processing
-        points_paid = needs_integrated_processing(order)
-        if points_paid:
-            from .points_service_timeout import refund_expired_locked
-            refund = refund_expired_locked(order)
-        else:
-            refund = refund_to_customer(order, reason='超时未接单自动退款')
-        order.cancel_reason = '超时未接单自动取消'
-        from .timeout import record_timeout_notice
-        record_timeout_notice(order, refunded_to_wallet=bool(refund and refund.amount), refunded_points=points_paid)
-
-    def pre_check(order):
-        # 扫描结果可能已过时：必须在订单行锁内重新核对接单状态与本轮期限。
-        if order.status != Order.Status.PENDING:
-            raise IllegalTransitionError('订单已离开待接单池')
-        if OrderGrabPoolOpeningIntent.objects.filter(order=order, order__grab_pool_snapshot__isnull=True).exists():
-            raise IllegalTransitionError('订单等待抢单池初始化')
-        from .grab_round_facts import pool_exists
-        if pool_exists(order.pk):
-            raise IllegalTransitionError('抢单订单须由本轮仲裁处理')
-        if not order.auto_cancel_at or order.auto_cancel_at > timezone.now():
-            raise IllegalTransitionError('当前接单期限尚未到达')
-
     try:
-        with transaction.atomic():
-            if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
-                from console.payroll_event_barrier import lock_payment_refund_events
-                lock_payment_refund_events()
-            order = transition(
-                order_id,
-                Order.Status.CANCELLED,
-                operator=None,
-                action=OrderStatusLog.Action.AUTO_CANCEL,
-                reason='超时未接单',
-                pre_check=pre_check,
-                side_effect=side_effect,
-                update_fields=['cancel_reason', 'payment_status', 'refunded_at'],
-            )
-    except (Order.DoesNotExist, IllegalTransitionError, SettlementError):
-        return 'skip'
-
-    transaction.on_commit(lambda: notify_order_update(order))
-    return 'cancelled'
+        return 'cancelled' if cancel_expired_wallet_order(order_id) else 'skip'
+    except WalletBookWritePaused:
+        return 'wallet_book_paused'
 
 
 @shared_task

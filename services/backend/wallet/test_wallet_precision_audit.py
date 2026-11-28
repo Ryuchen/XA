@@ -1632,6 +1632,106 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     [('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100), ('INCOME', 930, 100), ('SHOP_INCOME', 70, 100)])
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
+    def test_unpooled_timeout_wallet_refund_waits_for_store_book_and_retries_from_command(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.grab_round_facts import pool_exists
+        from orders.models import Order, OrderGrabPoolOpeningIntent
+        from orders.tasks import auto_cancel_pending_order
+        from site_messages.models import OrderTimeoutNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, ORDER_TIMEOUT_NOTICE_RECOVERY_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        orders = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_order_matures_once_and_all_roles_see_settlement')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                fixture.ok(fixture.recharge(trade_no='book-timeout-recharge', request_id='book-timeout-recharge'))
+                fixture.login(fixture.boss)
+                response = fixture.ok(fixture.client.post('/api/orders/create/', {
+                    'service_id': fixture.service.pk, 'support_contact_id': fixture.card.pk, 'dispatch_route': 'PUBLIC',
+                    'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'book-timeout-payment',
+                }, format='json'))
+                order = Order.objects.get(pk=response['id'])
+                self.assertEqual((order.status, order.payment_status, order.requires_boss_selection), ('PENDING', 'PAID', True))
+                self.assertIsNotNone(order.auto_cancel_at)
+                self.assertFalse(pool_exists(order.pk))
+                self.assertFalse(OrderGrabPoolOpeningIntent.objects.filter(order=order).exists())
+                orders[store.slug] = (order.pk, order.auto_cancel_at)
+
+        def run_task(store):
+            order_id, deadline = orders[store.slug]
+            with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
+                auto_cancel_pending_order.push_request(headers={'store_slug': store.slug}, called_directly=False)
+                try:
+                    return auto_cancel_pending_order(order_id)
+                finally:
+                    auto_cancel_pending_order.pop_request()
+
+        def run_command(store):
+            _, deadline = orders[store.slug]
+            output = StringIO()
+            with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
+                call_command('store_command', '--store', store.slug, 'check_order_timeout', stdout=output)
+            return output.getvalue()
+
+        left_order, left_deadline = orders[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-timeout-cutover'))
+        self.assertEqual(run_task(left), 'wallet_book_paused')
+        self.assertIn('已取消 0 笔，暂停待处理 1 笔', run_command(left))
+        self.assertEqual(run_task(right), 'cancelled')
+        with store_context(left):
+            order = Order.objects.get(pk=left_order)
+            self.assertEqual((order.status, order.auto_cancel_at), ('PENDING', left_deadline))
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(order.status_logs.filter(action='AUTO_CANCEL').exists())
+            self.assertFalse(OrderTimeoutNotice.objects.filter(order=order).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='book-timeout-cutover')['changed'])
+        self.assertEqual(run_task(left), 'wallet_book_paused')
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('book-timeout-cutover', expected_coin_units=100))
+        self.assertIn('已取消 1 笔', run_command(left))
+        self.assertEqual(run_task(left), 'skip:status=CANCELLED')
+        self.assertIn('共 0 笔，已取消 0 笔', run_command(left))
+
+        for store, units in ((left, 100), (right, 10)):
+            order_id, _ = orders[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                self.assertEqual((order.status, order.payment_status), ('CANCELLED', 'REFUNDED'))
+                refund = order.refund_records.get()
+                source = DefaultPaymentSource.objects.get(snapshot__order=order)
+                original = order.transactions.get(tx_type='PAY')
+                self.assertEqual((original.amount, original.coin_units_per_coin), (-10000, 10))
+                self.assertEqual((source.amount, source.refunded_amount, source.snapshot.coin_units_per_coin), (10000, 10000, 10))
+                self.assertEqual((refund.amount, refund.customer_transaction.amount,
+                                  refund.customer_transaction.coin_units_per_coin), (10000, 1000 * units, units))
+                self.assertEqual((source.allocation.lot.remaining, source.allocation.lot.coin_units_per_coin), (2100 * units, units))
+                self.assertEqual(order.status_logs.filter(action='AUTO_CANCEL').count(), 1)
+                notice = OrderTimeoutNotice.objects.get(order=order)
+                self.assertEqual((notice.refund_id, notice.refunded_to_wallet), (refund.pk, True))
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
