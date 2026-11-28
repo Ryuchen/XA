@@ -86,6 +86,7 @@ from users.models import (
     Achievement, BossType, CheckinGift, CheckinMonthProgress, CheckinRuleConfig,
     EscortLevel, EscortProfile, EscortSchedule, ProviderRegistration,
 )
+from wallet.book_snapshot import wallet_book_read
 from wallet.models import (
     COMMISSION_RATE_KEY,
     MIN_WITHDRAW_AMOUNT_KEY,
@@ -109,7 +110,7 @@ from common.media import build_media_url
 from .ban_utils import active_ban_for, apply_ban, lift_ban
 from .deposit_refund import refund_deposit
 from .dashboard import DashboardRangeSerializer, player_order_metrics
-from .mixins import EnvelopeViewSetMixin
+from .mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
 from .models import AccountBan, AdminAuditLog, AdminMembership, AdminRole
 from .permissions import (
     PERMISSION_GROUPS,
@@ -3827,7 +3828,7 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
 
 # ---------------- 钱包 ----------------
-class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
+class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = AdminWalletSerializer
     default_perm = 'wallet:view'
     required_perms = {'adjust': 'wallet:adjust', 'recharge': 'wallet:recharge', 'recharge_packages': 'wallet:recharge', 'recharge_quote': 'wallet:recharge',
@@ -3837,7 +3838,12 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def platform_funds(self, request):
         if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             return Response({'code': 0, 'data': {'enabled': False}})
+        return self._platform_funds(request)
+
+    @wallet_book_read
+    def _platform_funds(self, request):
         from orders.subsidies import pending_subsidy_shares, subsidy_funds, with_subsidy_obligation
+        from wallet.models import new_wallet_coin_units
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
         unpaid = with_subsidy_obligation(pending_subsidy_shares())
         totals = unpaid.aggregate(orders=Count('subsidy__order_id', distinct=True), amount=Sum('obligation_hundredths'),
@@ -3858,17 +3864,17 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 'service_name': row['subsidy__order__service_name_snapshot'], 'status': row['subsidy__order__status'],
                 'amount': None if row['unknown'] else row['amount']} for row in rows]
         wallet = Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
-        if not wallet:
-            return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': None,
-                'funds_status': 'NOT_INITIALIZED', 'balance': None, 'deposits': None,
-                'available': None, 'pending': pending, 'coin_units_per_coin': COIN_HUNDREDTHS}})
-        units = wallet.coin_units_per_coin
+        units = wallet.coin_units_per_coin if wallet else new_wallet_coin_units()
         for row in [pending, *pending['orders']]:
             try:
                 row['amount'] = (None if row['amount'] is None else
                                  convert_coin_units(row['amount'], COIN_HUNDREDTHS, units))
             except ValueError:
                 row['amount'] = None
+        if not wallet:
+            return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': None,
+                'funds_status': 'NOT_INITIALIZED', 'balance': None, 'deposits': None,
+                'available': None, 'pending': pending, 'coin_units_per_coin': units}})
         return Response({'code': 0, 'data': {'enabled': True, 'wallet_id': wallet.pk,
             'funds_status': 'AVAILABLE', **subsidy_funds(wallet), 'pending': pending,
             **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}})
@@ -4505,7 +4511,7 @@ class RechargeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return qs
 
 
-class DisposeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
+class DisposeRecordViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     """奖励罚款记录：列表 / 筛选。"""
 
     serializer_class = AdminDisposeRecordSerializer
@@ -4534,7 +4540,7 @@ class DisposeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return qs
 
 
-class TransactionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
+class TransactionViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = AdminTransactionSerializer
     default_perm = 'transaction:view'
 

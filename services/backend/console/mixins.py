@@ -3,6 +3,7 @@ from stores.db import transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
+from wallet.book_snapshot import wallet_book_read
 
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm
@@ -78,3 +79,13 @@ class EnvelopeViewSetMixin:
         except (ProtectedError, RestrictedError):
             raise ValidationError('该记录仍被业务数据引用，无法删除；请先停用或处理关联记录') from None
         return Response({'code': 0, 'msg': 'deleted'})
+
+
+class WalletBookReadViewSetMixin(EnvelopeViewSetMixin):
+    @wallet_book_read
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
+
+    @wallet_book_read
+    def retrieve(self, request, *args, **kwargs):
+        return super().retrieve(request, *args, **kwargs)

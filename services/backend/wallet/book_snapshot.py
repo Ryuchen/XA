@@ -1,6 +1,10 @@
 """Read the wallet book in one physical store snapshot."""
 from contextlib import contextmanager
+from functools import wraps
 
+from django.conf import settings
+from django.db import DatabaseError, InterfaceError
+from rest_framework.response import Response
 from club_accounts.models import LegacyAccountMap
 from stores.db import connection, transaction
 from .services import WalletAddressingError, get_wallet
@@ -17,6 +21,20 @@ def read_wallet_book():
         cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
     with transaction.atomic():
         yield
+
+
+def wallet_book_read(view):
+    @wraps(view)
+    def read(self, request, *args, **kwargs):
+        if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            return view(self, request, *args, **kwargs)
+        try:
+            with read_wallet_book():
+                return view(self, request, *args, **kwargs)
+        except (DatabaseError, InterfaceError, ValueError, WalletAddressingError):
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+    return read
 
 
 def read_addressed_wallet(*, account, user):

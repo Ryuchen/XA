@@ -1,12 +1,10 @@
 from datetime import timedelta
-from functools import wraps
 
 from django.utils import timezone
 from django.conf import settings
 from stores.db import transaction
 from stores.context import current_currency_name
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import DatabaseError
 from django.db.models import BigIntegerField, Case, Count, Exists, F, Max, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -19,7 +17,7 @@ from orders.models import Order, OrderProvider
 from orders.points_business_access import scoped_report_action
 from users.models import EscortProfile
 
-from .book_snapshot import read_addressed_wallet, read_wallet_book
+from .book_snapshot import read_addressed_wallet, wallet_book_read
 from .book_write_gate import admit_wallet_write
 from .models import (
     DepositPaymentSnapshot,
@@ -41,7 +39,7 @@ from .models import (
 )
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from .serializers import ReportSerializer, WithdrawRequestSerializer
-from .services import WalletAddressingError, claim_fund_write, get_wallet, peek_fund_write
+from .services import claim_fund_write, get_wallet, peek_fund_write
 from .receipts import fund_success, recover_fund_result, recover_withdrawal_result
 from .payees import validate_payee
 from .report_lifecycle import provider_report_operation
@@ -62,20 +60,6 @@ def _get_wallet(request, *, for_update=False):
         user=request.legacy_user,
         for_update=for_update,
     ), False
-
-
-def _wallet_book_read(view):
-    @wraps(view)
-    def read(self, request):
-        if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-            return view(self, request)
-        try:
-            with read_wallet_book():
-                return view(self, request)
-        except (DatabaseError, ValueError, WalletAddressingError):
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
-    return read
 
 
 def _wallet_for_overview(request):
@@ -107,7 +91,7 @@ def _income_total(wallet):
 class WalletInfoView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
-    @_wallet_book_read
+    @wallet_book_read
     def get(self, request):
         wallet, account_id = _wallet_for_overview(request)
         return Response({'code': 0, 'data': _wallet_overview(wallet, account_id=account_id)})
@@ -128,7 +112,7 @@ class TopupView(APIView):
 class IncomeRecordsView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
-    @_wallet_book_read
+    @wallet_book_read
     def get(self, request):
         wallet, _ = _wallet_for_overview(request)
         transactions = wallet.transactions.filter(
@@ -167,7 +151,10 @@ class ProviderBenefitRecordsView(APIView):
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可查看此记录'})
+        return self._benefits(request)
 
+    @wallet_book_read
+    def _benefits(self, request):
         try:
             page_size = _withdraw_integer(request.query_params.get('page_size', 20), maximum=100)
             dispose_page = _withdraw_integer(request.query_params.get('dispose_page', 1), maximum=1000000)
@@ -408,7 +395,7 @@ class WithdrawView(APIView):
 
     permission_classes = [IsClubAccountAuthenticated]
 
-    @_wallet_book_read
+    @wallet_book_read
     def get(self, request):
         """返回提现配置与我的申请记录；带 ``?amount=`` 时附带一次服务端试算。
 
@@ -697,7 +684,7 @@ class TransactionsView(APIView):
     """统一钱包流水：支持按类型筛选 + 分页。"""
     permission_classes = [IsClubAccountAuthenticated]
 
-    @_wallet_book_read
+    @wallet_book_read
     def get(self, request):
         wallet, account_id = _wallet_for_overview(request)
         qs = wallet.transactions.all()
@@ -1249,7 +1236,7 @@ class DepositView(APIView):
             **service_clock_overview(),
         }
 
-    @_wallet_book_read
+    @wallet_book_read
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可查看押金'})

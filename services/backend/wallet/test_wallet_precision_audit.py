@@ -1469,7 +1469,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from tempfile import TemporaryDirectory
 
         from django.test import override_settings
+        from rest_framework.test import APIClient
 
+        from club_accounts.tokens import issue_account_tokens
         from common.mysql_test_support import mysql_settlement_time
         from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
         from stores.models import StoreDomain
@@ -1486,7 +1488,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=False,
             REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
             CELERY_TASK_ALWAYS_EAGER=False))
-        rows = {}
+        rows, providers = {}, {}
         for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
             gift = GiftLifecycleMySQLTest._store(self, store, host)
@@ -1501,6 +1503,15 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 hold = IncomeHold.objects.get(income_transaction__order_id=sent.data['data']['id'])
                 self.assertEqual((hold.amount, hold.income_transaction.coin_units_per_coin), (1680, 10))
                 rows[store.slug] = (hold.pk, hold.wallet_id, hold.release_at)
+                token, _ = issue_account_tokens(gift['provider'])
+            providers[store.slug] = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {token}')
+
+        def gift_status(store):
+            response = providers[store.slug].get('/api/wallet/provider-benefits/')
+            self.assertEqual(response.data['code'], 0, response.data)
+            self.assertEqual(response.data['data']['pagination']['gift']['total'], 1)
+            record, = response.data['data']['gift_records']
+            return record['settlement_status'], record['frozen_income'], record['coin_units_per_coin']
 
         def scan(store):
             deadline = rows[store.slug][2]
@@ -1513,6 +1524,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
         with store_context(left):
             self.assertTrue(pause_wallet_writes('book-gift-release'))
+        self.assertEqual(gift_status(left), ('FROZEN', 1680, 10))
         self.assertEqual(scan(left), 0)
         self.assertEqual(scan(right), 1)
         self.assertEqual(scan(right), 0)
@@ -1530,6 +1542,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(resume_wallet_writes('book-gift-release', expected_coin_units=100))
         self.assertEqual(scan(left), 1)
         self.assertEqual(scan(left), 0)
+        self.assertEqual(gift_status(left), ('SETTLED', 0, 10))
+        self.assertEqual(gift_status(right), ('SETTLED', 0, 10))
 
         for store, amount, units in ((left, 16800, 100), (right, 1680, 10)):
             hold_id, wallet_id, deadline = rows[store.slug]
@@ -2702,7 +2716,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
-        orders = {}
+        orders, operators = {}, {}
         for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
             fixture = SafeBoxSettlementApiTest(
@@ -2731,6 +2745,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     'amount': 80010, 'coin_units_per_coin': 100,
                 }, format='json'))
                 orders[store.slug] = (order.pk, account.pk)
+                operators[store.slug] = operator
 
         order_id, _ = orders[left.slug]
         with store_context(left):
@@ -2741,6 +2756,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNone(order.platform_subsidy.shares.get().paid_at)
             self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
             self.assertEqual(get_platform_wallet().balance, 80010)
+        funds_path = '/api/admin/wallets/platform-funds/'
+        original = operators[left.slug].get(funds_path)
+        self.assertEqual(original.data['code'], 0, original.data)
+        pending = original.data['data']['pending']
+        self.assertEqual((original.data['data']['balance'], pending['order_count'], pending['amount']),
+                         (80010, 1, 80000))
+        self.assertEqual([(row['id'], row['amount']) for row in pending['orders']], [(order_id, 80000)])
         with store_context(right):
             self.assertEqual(retry_completion_subsidies.run(), 1)
             self.assertEqual(retry_completion_subsidies.run(), 0)
@@ -2751,6 +2773,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from orders.subsidies import _direct_subject_id
         for store in (left, right):
             order_id, provider_id = orders[store.slug]
+            current = operators[store.slug].get(funds_path)
+            self.assertEqual(current.data['code'], 0, current.data)
+            funds = current.data['data']
+            self.assertEqual((funds['balance'], funds['pending']['order_count'], funds['pending']['orders']), (10, 0, []))
             with store_context(store):
                 order = Order.objects.get(pk=order_id)
                 subsidy = order.platform_subsidy
@@ -3650,6 +3676,201 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         with store_context(left):
             self.assertFalse(Wallet.objects.filter(account=unknown).exists())
             self.assertIsNone(Wallet.objects.get(user=legacy_user).account_id)
+
+    def test_admin_funds_and_provider_benefits_keep_their_original_snapshot_during_cutover(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event, current_thread
+        from unittest.mock import patch
+
+        from django.db import InterfaceError
+        from django.db.models.query import QuerySet
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.subsidies import subsidy_funds
+        from orders.tests.factories import make_console_user, make_provider
+        from stores.models import StoreDomain
+        from wallet.models import DisposeRecord, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            VIP_SAFE_BOX_SUBSIDY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+        funds_path = '/api/admin/wallets/platform-funds/'
+        benefits_path = '/api/wallet/provider-benefits/'
+        staff, providers, profiles, wallets = {}, {}, {}, {}
+        for store, hostname in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                user = make_console_user(['wallet:view', 'wallet:adjust', 'transaction:view', 'dispose:view',
+                                          'escort:view', 'escort:dispose', 'escort:deposit_topup'])
+                account = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = account
+                user.admin_membership.save(update_fields=['account'])
+                operator_token, _ = issue_account_tokens(account)
+                provider_user = make_provider(pk=62001, deposit_mode='CASH', deposit_paid=0)
+                provider = get_or_create_account_for_legacy_user(provider_user)
+                profile = provider_user.escort_profile
+                profile.account = provider
+                profile.save(update_fields=['account'])
+                profiles[store.slug] = profile
+                provider_token, _ = issue_account_tokens(provider)
+            staff[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {operator_token}')
+            providers[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {provider_token}')
+
+        def ok(response):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']
+
+        old_topup = {'amount': 200, 'coin_units_per_coin': 10, 'reference': 'isolated-platform-funds-before',
+                     'client_request_id': 'isolated-platform-funds-before'}
+        old_reward = {'amount': 20, 'coin_units_per_coin': 10, 'dispose_type': 'REWARD', 'reason': '切换前奖罚快照',
+                      'client_request_id': 'isolated-dispose-before'}
+        for store in self.stores:
+            operator = staff[store.slug]
+            ok(operator.post('/api/admin/wallets/platform-topup/', old_topup, format='json'))
+            profile = profiles[store.slug]
+            ok(operator.post(f'/api/admin/escorts/{profile.pk}/dispose/', old_reward, format='json'))
+            with store_context(store):
+                wallets[store.slug] = Wallet.objects.get(user_id=profile.user_id).pk
+
+        funds_observed, benefits_observed, continue_reads = Event(), Event(), Event()
+        page_observed = {Wallet: Event(), Transaction: Event()}
+        original_count = QuerySet.count
+        original_aggregate = QuerySet.aggregate
+        wallet_id = wallets[left.slug]
+        wallet_list = '/api/admin/wallets/'
+        ledger_list = '/api/admin/transactions/'
+        wallet_query = {'account_type': 'PROVIDER'}
+        ledger_query = {'wallet_id': wallet_id, 'tx_type': 'REWARD'}
+
+        def after_funds_balance(wallet):
+            if current_thread().name.startswith('wallet-snapshot'):
+                funds_observed.set()
+                if not continue_reads.wait(15):
+                    raise TimeoutError('平台资金快照测试等待超时')
+            return subsidy_funds(wallet)
+
+        def after_benefits_totals(queryset, *args, **kwargs):
+            totals = original_aggregate(queryset, *args, **kwargs)
+            if queryset.model is DisposeRecord and current_thread().name.startswith('wallet-snapshot'):
+                benefits_observed.set()
+                if not continue_reads.wait(15):
+                    raise TimeoutError('奖罚快照测试等待超时')
+            return totals
+
+        def after_page_count(queryset):
+            count = original_count(queryset)
+            if queryset.model in page_observed and current_thread().name.startswith('wallet-snapshot'):
+                page_observed[queryset.model].set()
+                if not continue_reads.wait(15):
+                    raise TimeoutError('钱包或流水分页快照测试等待超时')
+            return count
+
+        def read(client, path, query=None):
+            try:
+                return APIClient(**client.defaults).get(path, query)
+            finally:
+                connections.close_all()
+
+        with (patch('orders.subsidies.subsidy_funds', side_effect=after_funds_balance),
+              patch.object(QuerySet, 'aggregate', autospec=True, side_effect=after_benefits_totals),
+              patch.object(QuerySet, 'count', autospec=True, side_effect=after_page_count),
+              ThreadPoolExecutor(max_workers=4, thread_name_prefix='wallet-snapshot') as workers):
+            left_staff = staff[left.slug]
+            old_funds = workers.submit(read, left_staff, funds_path)
+            old_benefits = workers.submit(read, providers[left.slug], benefits_path)
+            old_wallets = workers.submit(read, left_staff, wallet_list, wallet_query)
+            old_ledger = workers.submit(read, left_staff, ledger_list, ledger_query)
+            try:
+                self.assertTrue(funds_observed.wait(10))
+                self.assertTrue(benefits_observed.wait(10))
+                for event in page_observed.values():
+                    self.assertTrue(event.wait(10))
+                with store_context(left):
+                    switch = 'admin-funds-provider-benefits-cutover'
+                    self.assertTrue(pause_wallet_writes(switch))
+                    self.assertTrue(convert_live_wallets(pause_request_id=switch)['changed'])
+                    self.assertTrue(resume_wallet_writes(switch, expected_coin_units=100))
+                profile = profiles[left.slug]
+                ok(left_staff.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                    'amount': 40, 'reference': 'isolated-snapshot-cash-deposit', 'reason': '切换后实缴押金',
+                    'client_request_id': 'isolated-snapshot-cash-deposit',
+                }, format='json'))
+                ok(left_staff.post(f'/api/admin/escorts/{profile.pk}/dispose/', {
+                    **old_reward, 'amount': 7, 'coin_units_per_coin': 100, 'client_request_id': 'isolated-dispose-after',
+                }, format='json'))
+            finally:
+                continue_reads.set()
+            before_funds = ok(old_funds.result(timeout=10))
+            before_benefits = ok(old_benefits.result(timeout=10))
+            before_wallets = ok(old_wallets.result(timeout=10))
+            before_ledger = ok(old_ledger.result(timeout=10))
+
+        def ledger_rows(page):
+            return [(row['amount'], row['coin_units_per_coin'], row['balance_after']) for row in page['list']]
+
+        self.assertEqual([(row['id'], row['balance'], row['coin_units_per_coin']) for row in before_wallets['list']],
+                         [(wallet_id, 20, 10)])
+        self.assertEqual((before_ledger['total'], ledger_rows(before_ledger)), (1, [(20, 10, 20)]))
+        current_wallet = ok(left_staff.get(f'{wallet_list}{wallet_id}/', wallet_query))
+        self.assertEqual((current_wallet['balance'], current_wallet['coin_units_per_coin']), (207, 100))
+        current_ledger = ok(left_staff.get(ledger_list, ledger_query))
+        self.assertEqual((current_ledger['total'], ledger_rows(current_ledger)), (2, [(7, 100, 207), (20, 10, 20)]))
+        historic_tx = current_ledger['list'][-1]['id']
+        historic_entry = ok(left_staff.get(f'{ledger_list}{historic_tx}/'))
+        self.assertEqual((historic_entry['amount'], historic_entry['coin_units_per_coin']), (20, 10))
+        disposes = ok(left_staff.get('/api/admin/dispose-records/'))
+        self.assertEqual([(row['amount'], row.get('coin_units_per_coin', 10)) for row in disposes['list']],
+                         [(7, 100), (20, 10)])
+        for old in (before_funds, ok(staff[right.slug].get(funds_path))):
+            self.assertEqual((old['balance'], old['deposits'], old['available'], old.get('coin_units_per_coin', 10)),
+                             (200, 0, 200, 10))
+        for old in (before_benefits, ok(providers[right.slug].get(benefits_path))):
+            self.assertEqual((old['summary']['total_reward'], old['summary'].get('dispose_coin_units_per_coin', 10),
+                              old['pagination']['dispose']['total']), (20, 10, 1))
+            self.assertEqual([(r['amount'], r.get('coin_units_per_coin', 10)) for r in old['dispose_records']], [(20, 10)])
+        current_funds = ok(left_staff.get(funds_path))
+        self.assertEqual((current_funds['balance'], current_funds['deposits'], current_funds['available'],
+                          current_funds['coin_units_per_coin']), (2400, 400, 2000, 100))
+        current_benefits = ok(providers[left.slug].get(benefits_path))
+        self.assertEqual((current_benefits['summary']['total_reward'],
+                          current_benefits['summary']['dispose_coin_units_per_coin'],
+                          current_benefits['pagination']['dispose']['total']), (207, 100, 2))
+        self.assertEqual([(r['amount'], r.get('coin_units_per_coin', 10))
+                          for r in current_benefits['dispose_records']], [(7, 100), (20, 10)])
+        self.assertEqual(providers[left.slug].get(funds_path).status_code, 403)
+        with store_context(right):
+            right_wallet_id = wallets[right.slug]
+            Wallet.objects.filter(pk=right_wallet_id).update(account=None)
+        legacy_wallet = ok(staff[right.slug].get(f'{wallet_list}{right_wallet_id}/', wallet_query))
+        self.assertEqual((legacy_wallet['account_id'], legacy_wallet['balance'], legacy_wallet['coin_units_per_coin']),
+                         (None, 20, 10))
+        with store_context(right):
+            self.assertIsNone(Wallet.objects.get(pk=right_wallet_id).account_id)
+        with override_settings(PLATFORM_SYSTEM_USERNAME='isolated-missing-platform-wallet'):
+            for store, expected_unit in ((left, 100), (right, 10)):
+                unknown = ok(staff[store.slug].get(funds_path))
+                self.assertEqual((unknown['funds_status'], unknown['wallet_id'], unknown['available'],
+                                  unknown['coin_units_per_coin']), ('NOT_INITIALIZED', None, None, expected_unit))
+                with store_context(store):
+                    self.assertFalse(Wallet.objects.filter(user__username='isolated-missing-platform-wallet').exists())
+        with patch('wallet.book_snapshot.read_wallet_book', side_effect=InterfaceError('隔离测试连接不可用')):
+            for response in (left_staff.get(funds_path), left_staff.get(ledger_list, ledger_query),
+                             left_staff.get(f'{wallet_list}{wallet_id}/', wallet_query),
+                             providers[left.slug].get(benefits_path)):
+                self.assertEqual((response.status_code, response.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
+            self.assertEqual(left_staff.get(benefits_path).data['code'], 403)
+            with override_settings(VIP_SAFE_BOX_SUBSIDY_ENABLED=False):
+                self.assertEqual(ok(left_staff.get(funds_path)), {'enabled': False})
 
     def test_provider_wallet_reads_preserve_units_and_do_not_bind_legacy_wallet(self):
         from tempfile import TemporaryDirectory
