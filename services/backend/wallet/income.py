@@ -110,8 +110,6 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
             if outstanding and (not deficit_enabled() or not profile):
                 raise ValueError('礼物收益对应的退款押金缺口待处理')
             if deficit_enabled() and profile and profile.account_id:
-                if outstanding and income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
-                    raise ValueError('礼物收益补押金的记账单位待核对')
                 wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
                 if outstanding:
                     from .refund_priority import require_current_priority_read
@@ -297,6 +295,29 @@ def _legacy_service_aftersale_waiting(order, now):
     return deadline is None or now < deadline
 
 
+def _repayment_evidence_ready(wallet_id, now):
+    """Skip an unverifiable exact repayment before counting the release limit."""
+    from users.models import EscortProfile
+    from .cash_deposits import verify_cash_deposit_balance
+
+    wallet = Wallet.objects.filter(pk=wallet_id).first()
+    if wallet is None:
+        return False
+    if wallet.coin_units_per_coin == LEGACY_COIN_UNITS:
+        return True
+    profile = EscortProfile.objects.filter(account_id=wallet.account_id, user_id=wallet.user_id, deposit_mode='CASH').first()
+    platform = Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME,
+        coin_units_per_coin=COIN_HUNDREDTHS, is_active=True).select_related('user').first()
+    if not profile or not platform:
+        return False
+    try:
+        verify_cash_deposit_balance(profile, wallet, platform, now=now)
+    except ValueError as exc:
+        logging.getLogger(__name__).warning('收益补押金候选待核对 wallet_id=%s reason=%s', wallet_id, exc)
+        return False
+    return True
+
+
 def _due_income_candidates(now, limit, *, wallet_id=None):
     clock = require_clock(now, scoped_datetime=True)
     now = clock.at
@@ -336,7 +357,11 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
             _refund_profile=Exists(EscortProfile.objects.filter(
                 account_id=OuterRef('wallet__account_id'), user_id=OuterRef('wallet__user_id'))))
         if enabled():
-            candidates = candidates.exclude(_refund_gap=True, wallet__coin_units_per_coin=COIN_HUNDREDTHS).exclude(
+            candidates = candidates.annotate(_unsupported_refund_gap=Exists(RefundDepositDeficit.objects.filter(
+                account_id=OuterRef('wallet__account_id'), remaining__gt=0).exclude(
+                source_kind='DIRECT', profile__deposit_mode='CASH', profile__account_id=OuterRef('wallet__account_id'),
+                profile__user_id=OuterRef('wallet__user_id')))).exclude(
+                _unsupported_refund_gap=True, wallet__coin_units_per_coin=COIN_HUNDREDTHS).exclude(
                 _refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_debit__isnull=True).exclude(_refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_credit__isnull=True).exclude(
@@ -395,6 +420,9 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
             elif enabled() and account_id and RefundDepositDeficit.objects.filter(
                     account_id=account_id, remaining__gt=0).exists():
                 if candidate_wallet_id not in checked_wallets:
+                    if not _repayment_evidence_ready(candidate_wallet_id, now):
+                        checked_wallets[candidate_wallet_id] = None
+                        continue
                     from .refund_priority import earliest_safe_hold
                     from rest_framework.exceptions import ValidationError
                     try:
@@ -404,6 +432,8 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
                     checked_wallets[candidate_wallet_id] = (first, reason)
                     if reason:
                         logging.getLogger(__name__).warning('%s wallet_id=%s', reason, candidate_wallet_id)
+                if checked_wallets[candidate_wallet_id] is None:
+                    continue
                 first, reason = checked_wallets[candidate_wallet_id]
                 # An unresolved preview is only a scheduling hint. Let the
                 # locked release path retry same-connection evidence recovery;
@@ -566,7 +596,9 @@ def release_due_income(*, now=None, limit=500):
                 continue
             if deficit_protected() or deferred_deposit:
                 outstanding = RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exists() if wallet.account_id else False
-                if outstanding and units != LEGACY_COIN_UNITS:
+                if (outstanding and units == COIN_HUNDREDTHS and RefundDepositDeficit.objects.filter(
+                        account_id=wallet.account_id, remaining__gt=0).exclude(
+                        source_kind='DIRECT', profile=profile, profile__deposit_mode='CASH').exists()):
                     continue
                 # The unlocked candidate list can race with order changes. A
                 # service hold deferred during partial settlement is eligible
@@ -612,9 +644,16 @@ def release_due_income(*, now=None, limit=500):
             deficit_repayment = 0
             if deficit_enabled() and profile and profile.account_id and order_id and remaining:
                 from .refund_deposit import apply_released_income
-                deficit_repayment = apply_released_income(
-                    source=released_tx, profile=profile, wallet=wallet, hold=hold, now=release_clock,
-                )
+                try:
+                    deficit_repayment = apply_released_income(
+                        source=released_tx, profile=profile, wallet=wallet, hold=hold, now=release_clock,
+                    )
+                except (ValueError, ClockConflict, ClockUnavailable) as exc:
+                    if units == LEGACY_COIN_UNITS:
+                        raise
+                    logging.getLogger(__name__).warning('收益补押金释放待核对 hold_id=%s reason=%s', hold.pk, exc)
+                    transaction.set_rollback(True)
+                    continue
             if hold.deferred_deposit_percent is not None:
                 percent = hold.deferred_deposit_percent
                 if not profile or type(percent) is not int or not 0 <= percent <= 100:

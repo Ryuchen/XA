@@ -259,15 +259,17 @@ def _settle_locked_clocked(order, *, clock):
     from .models import RefundRecoveryLine
     from wallet.refund_deposit import enabled as deficit_enabled
     from wallet.models import RefundDepositDeficit
+    from wallet.money import legacy_coin_units_to_hundredths
+    from wallet.refund_deposit_models import remaining_hundredths_expression
     account_ids = [person.account_id for person in due]
     profiles = {profile.account_id:profile for profile in EscortProfile.objects.select_for_update()
                 .filter(account_id__in=account_ids).order_by('user_id')}
     if len(profiles) != len(due):
         raise SettlementError('安全箱陪玩资料待核对')
     for profile in profiles.values():
-        if profile.deposit_mode != 'EARNINGS' and profile.deposit_paid < profile.effective_deposit_required:
-            gap = profile.effective_deposit_required - profile.deposit_paid
-            recorded = (RefundDepositDeficit.objects.filter(profile=profile).aggregate(v=Sum('remaining'))['v'] or 0
+        gap = legacy_coin_units_to_hundredths(profile.effective_deposit_required) - profile.deposit_paid_hundredths
+        if profile.deposit_mode != 'EARNINGS' and gap > 0:
+            recorded = (RefundDepositDeficit.objects.filter(profile=profile).aggregate(v=Sum(remaining_hundredths_expression()))['v'] or 0
                         if deficit_enabled() else 0)
             if recorded < gap:
                 raise SettlementError('现金押金不足，补足情况待核对')

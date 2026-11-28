@@ -64,6 +64,7 @@ def _uncontested_gift_hold(hold, *, now, allow_resolved=False):
     from orders.models import Order
     from .income import PRIORITY_GIFT_FREEZE_REMARK
     from .models import Transaction
+    from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
     from .settlement_clocks import MAX_HOURS
     source, wallet = hold.income_transaction, hold.wallet
     order = source.order
@@ -81,7 +82,7 @@ def _uncontested_gift_hold(hold, *, now, allow_resolved=False):
             or order.completed_at > order.created_at or order.created_at > now
             or any(type(value) is not int or not 0 <= value <= MAX_HOURS for value in clocks)
             or hold.release_at != order.completed_at + timedelta(hours=max(clocks))
-            or hold.deposit_amount or hold.recovered_amount or hold.amount != order.provider_income
+            or hold.deposit_amount or hold.recovered_amount
             or hold.created_at > now or source.wallet_id != wallet.pk or source.order_id != order.pk
             or source.tx_type != Transaction.TxType.GIFT or source.status != Transaction.Status.SUCCESS
             or source.amount != hold.amount or source.amount <= 0 or source.created_at < order.created_at
@@ -96,10 +97,19 @@ def _uncontested_gift_hold(hold, *, now, allow_resolved=False):
     if len(payments) != 1 or len(freezes) != 1 or hold.freeze_transaction_id != freezes[0].pk:
         return False
     payment, freeze = payments[0], freezes[0]
+    if source.coin_units_per_coin == COIN_HUNDREDTHS:
+        from orders.gift_wallet_evidence import precise_gift_posting
+        proof = precise_gift_posting(order)
+        if not proof or (proof.payment.pk, proof.income.pk) != (payment.pk, source.pk):
+            return False
+    elif (source.coin_units_per_coin != LEGACY_COIN_UNITS or hold.amount != order.provider_income
+          or payment.amount != -order.amount):
+        return False
     if any(value is None or timezone.is_naive(value) for value in (payment.created_at, freeze.created_at)):
         return False
     return bool(payment.wallet.account_id == order.customer_account_id and payment.wallet.user_id == order.customer_id
-        and payment.amount == -order.amount and payment.balance_after == payment.balance_before + payment.amount
+        and payment.coin_units_per_coin == source.coin_units_per_coin == freeze.coin_units_per_coin
+        and payment.balance_after == payment.balance_before + payment.amount
         and not payment.reversal_of_id and not payment.reversals.exists()
         and order.created_at <= payment.created_at <= source.created_at <= hold.created_at <= freeze.created_at <= now
         and freeze.amount == -hold.amount and freeze.balance_after == freeze.balance_before + freeze.amount

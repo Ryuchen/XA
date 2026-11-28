@@ -1279,10 +1279,12 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         raise SettlementError('陪玩资料与业务账号映射待核对')
     from wallet.refund_deposit import enabled as deficit_enabled
     from wallet.models import RefundDepositDeficit
+    from wallet.money import legacy_coin_units_to_hundredths
+    from wallet.refund_deposit_models import remaining_hundredths_expression
     for profile in profiles.values():
-        if profile.deposit_mode != 'EARNINGS' and profile.deposit_paid < profile.effective_deposit_required:
-            gap = profile.effective_deposit_required - profile.deposit_paid
-            recorded = (RefundDepositDeficit.objects.filter(profile=profile).aggregate(v=Sum('remaining'))['v'] or 0
+        gap = legacy_coin_units_to_hundredths(profile.effective_deposit_required) - profile.deposit_paid_hundredths
+        if profile.deposit_mode != 'EARNINGS' and gap > 0:
+            recorded = (RefundDepositDeficit.objects.filter(profile=profile).aggregate(v=Sum(remaining_hundredths_expression()))['v'] or 0
                         if deficit_enabled() else 0)
             if recorded < gap:
                 raise SettlementError('现金押金不足，补足情况待核对')

@@ -403,10 +403,12 @@ class EscortProfile(models.Model):
 
     def open_refund_deficits(self, *, lock=False):
         from wallet.models import RefundDepositDeficit
+        from wallet.refund_deposit_models import remaining_hundredths_expression
         rows = RefundDepositDeficit.objects.filter(account_id=self.account_id, remaining__gt=0)
         if lock:
             rows = rows.select_for_update().order_by('created_at', 'pk')
-        return list(rows.values('profile_id', 'remaining', 'created_at'))
+        return list(rows.annotate(remaining_hundredths=remaining_hundredths_expression()).values(
+            'profile_id', 'remaining_hundredths', 'created_at'))
 
     def order_acceptance_error(self, service=None, *, club_rules_enabled=None, provider_gender="ANY", allow_refund_recovery=False,
                                refund_recovery_order_id=None, deposit_required_override=None, reservation_confirmed_at=None,
@@ -435,6 +437,7 @@ class EscortProfile(models.Model):
             if reason:
                 return reason
         from wallet.refund_deposit import protection_enabled
+        from wallet.money import legacy_coin_units_to_hundredths
         recovery_eligible = False
         if protection_enabled() and self.account_id:
             deficits = refund_deficits
@@ -451,9 +454,10 @@ class EscortProfile(models.Model):
                         and all(row['profile_id'] == self.pk and row['created_at'] > reservation_confirmed_at
                                 for row in deficits)
                         and (self.deposit_mode == 'EARNINGS' or
-                             max((self.effective_deposit_required if deposit_required_override is None
-                                  else deposit_required_override) - self.deposit_paid, 0) <=
-                             sum(row['remaining'] for row in deficits))):
+                             max(legacy_coin_units_to_hundredths(self.effective_deposit_required
+                                  if deposit_required_override is None else deposit_required_override)
+                                 - self.deposit_paid_hundredths, 0) <=
+                             sum(row['remaining_hundredths'] for row in deficits))):
                     recovery_eligible = True
                 elif not allow_refund_recovery:
                     return '退款押金缺口待补，补差接单功能尚未开放'

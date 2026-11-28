@@ -1699,8 +1699,12 @@ class TipOrderView(APIView):
             split = compute_split(amount, commission_rate)
             posting = split if units == LEGACY_COIN_UNITS else compute_split(wallet_amount, commission_rate)
             if units != LEGACY_COIN_UNITS:
+                from wallet.refund_deposit import enabled as deficit_enabled
                 from wallet.models import RefundDepositDeficit
-                if RefundDepositDeficit.objects.filter(account=provider_account, remaining__gt=0).exists():
+                gaps = RefundDepositDeficit.objects.filter(
+                    Q(account=provider_account) | Q(profile=profile), remaining__gt=0)
+                if gaps.exists() and (not deficit_enabled() or profile.deposit_mode != 'CASH'
+                                      or gaps.exclude(source_kind='DIRECT', profile=profile, account=provider_account).exists()):
                     return Response({'code': 409, 'msg': '收礼陪玩的收益补押金待核对'})
             provider_wallet = get_wallet(user=provider, account=provider_account, for_update=True)
             if provider_wallet.coin_units_per_coin != units:
@@ -1824,8 +1828,20 @@ class TipOrderView(APIView):
                 remark=f'收到礼物：{gift_service.name}',
             )
             from wallet.income import hold_gift_income
-            hold_gift_income(gift_income, paid_at=now, aftersale_hours=gift_order.gift_aftersale_hours,
-                             freeze_hours=gift_order.gift_freeze_hours)
+            from wallet.settlement_clocks import ClockConflict, ClockUnavailable
+            try:
+                hold_gift_income(gift_income, paid_at=now, aftersale_hours=gift_order.gift_aftersale_hours,
+                                 freeze_hours=gift_order.gift_freeze_hours)
+            except ClockUnavailable as exc:
+                if units == LEGACY_COIN_UNITS:
+                    raise
+                transaction.set_rollback(True)
+                return Response({'code': 503, 'msg': str(exc)}, status=503)
+            except (ClockConflict, ValueError, rest_serializers.ValidationError) as exc:
+                if units == LEGACY_COIN_UNITS:
+                    raise
+                transaction.set_rollback(True)
+                return Response({'code': 409, 'msg': str(exc)}, status=409)
             changed_wallets = [customer_wallet, provider_wallet]
             if posting.shop_income:
                 platform_wallet = get_platform_wallet(for_update=True)

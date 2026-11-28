@@ -992,9 +992,11 @@ class TeammateListView(APIView):
         deficits = None
         if protection_enabled():
             from wallet.models import RefundDepositDeficit
+            from wallet.refund_deposit_models import remaining_hundredths_expression
             deficits = {profile.account_id: [] for profile in profiles}
-            for row in RefundDepositDeficit.objects.filter(account_id__in=deficits, remaining__gt=0).values(
-                    'account_id', 'profile_id', 'remaining', 'created_at'):
+            for row in RefundDepositDeficit.objects.filter(account_id__in=deficits, remaining__gt=0).annotate(
+                    remaining_hundredths=remaining_hundredths_expression()).values(
+                    'account_id', 'profile_id', 'remaining_hundredths', 'created_at'):
                 deficits[row['account_id']].append(row)
         cash_target = None
         if any(profile.deposit_mode != 'EARNINGS' for profile in profiles):

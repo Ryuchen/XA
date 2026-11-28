@@ -7,7 +7,9 @@ from django.utils import timezone
 from stores.db import transaction
 
 from .models import RefundDepositDeficit, RefundDepositRecoveryPermit
+from .money import legacy_coin_units_to_hundredths
 from .refund_deposit import enabled as deficit_enabled
+from .refund_deposit_models import remaining_hundredths_expression
 from .settlement_clocks import require_clock
 
 
@@ -29,7 +31,7 @@ def annotate_recovery_offer(profiles, *, allow_recovery):
     open_permit = Value(False)
     if allow_recovery:
         own_deficits = deficits.filter(profile_id=OuterRef('pk')).order_by().values('profile_id')
-        remaining = Subquery(own_deficits.annotate(total=Sum('remaining')).values('total'))
+        remaining = Subquery(own_deficits.annotate(total=Sum(remaining_hundredths_expression())).values('total'))
         open_permit = Exists(RefundDepositRecoveryPermit.objects.filter(
             account_id=OuterRef('account_id'), closed_at__isnull=True,
         ))
@@ -56,7 +58,7 @@ def _atomic():
 
 def _remaining(profile):
     return RefundDepositDeficit.objects.filter(profile=profile, account_id=profile.account_id).aggregate(
-        value=Sum('remaining'))['value'] or 0
+        value=Sum(remaining_hundredths_expression()))['value'] or 0
 
 
 def eligibility_error(profile, *, existing_order_id=None, lock_current=False, offer_read=None,
@@ -73,7 +75,7 @@ def eligibility_error(profile, *, existing_order_id=None, lock_current=False, of
             account_id=profile.account_id, remaining__gt=0).order_by('created_at', 'pk'))
         if any(row.profile_id != profile.pk for row in deficits):
             raise ValueError('退款押金缺口与陪玩资料不匹配')
-        remaining = sum(row.remaining for row in deficits)
+        remaining = sum(row.remaining_hundredths for row in deficits)
     else:
         remaining = _remaining(profile)
     if not remaining:
@@ -94,7 +96,7 @@ def eligibility_error(profile, *, existing_order_id=None, lock_current=False, of
     if profile.deposit_mode != 'EARNINGS':
         required = (deposit_required_override if use_offer_read and deposit_required_override is not None
                     else profile.effective_deposit_required)
-        if max(required - profile.deposit_paid, 0) > remaining:
+        if max(legacy_coin_units_to_hundredths(required) - profile.deposit_paid_hundredths, 0) > remaining:
             return '陪玩存在非退款造成的押金不足，请先补缴'
     return ''
 
@@ -116,7 +118,7 @@ def reserve(profile, order, *, allow_in_service=False):
         account_id=profile.account_id, remaining__gt=0).order_by('created_at', 'pk'))
     if any(row.profile_id != profile.pk for row in deficits):
         raise ValueError('退款押金缺口与陪玩资料不匹配')
-    remaining = sum(row.remaining for row in deficits)
+    remaining = sum(row.remaining_hundredths for row in deficits)
     if not remaining:
         return None
     existing = list(RefundDepositRecoveryPermit.objects.select_for_update().filter(
@@ -125,7 +127,7 @@ def reserve(profile, order, *, allow_in_service=False):
                          and existing[0].order_id == order.pk):
         raise RecoveryIneligible('补差订单尚未完成结算，暂不能再接新单')
     if (profile.deposit_mode != 'EARNINGS'
-            and max(profile.effective_deposit_required - profile.deposit_paid, 0) > remaining):
+            and max(legacy_coin_units_to_hundredths(profile.effective_deposit_required) - profile.deposit_paid_hundredths, 0) > remaining):
         raise RecoveryIneligible('陪玩存在非退款造成的押金不足，请先补缴')
     primary = order.provider_account_id == profile.account_id and order.provider_id == profile.user_id
     assigned = order.providers.filter(provider_account_id=profile.account_id, provider_id=profile.user_id,

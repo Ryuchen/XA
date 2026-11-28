@@ -1,6 +1,16 @@
 """Audited refund-caused deposit deficits and income-funded repayments."""
 from django.db import models
 
+from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, convert_coin_units
+
+
+def remaining_hundredths_expression():
+    return models.Case(
+        models.When(remaining_coin_units_per_coin=COIN_HUNDREDTHS, then=models.F('remaining')),
+        default=models.F('remaining') * COIN_HUNDREDTHS_PER_LEGACY_UNIT,
+        output_field=models.BigIntegerField(),
+    )
+
 
 class RefundDepositDeficit(models.Model):
     refund = models.ForeignKey('orders.OrderRefund', on_delete=models.PROTECT, related_name='deposit_deficits',
@@ -11,7 +21,8 @@ class RefundDepositDeficit(models.Model):
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     account_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
     amount = models.PositiveIntegerField()
-    remaining = models.PositiveIntegerField()
+    remaining = models.PositiveBigIntegerField()
+    remaining_coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     source_provider_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+',
                                                        null=True, blank=True)
     source_store_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
@@ -20,10 +31,18 @@ class RefundDepositDeficit(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     closed_at = models.DateTimeField(null=True, blank=True)
 
+    @property
+    def remaining_hundredths(self):
+        return convert_coin_units(self.remaining, self.remaining_coin_units_per_coin, COIN_HUNDREDTHS)
+
     class Meta:
         indexes = [models.Index(fields=['account', 'remaining', 'id'], name='refund_deposit_due_idx')]
         constraints = [models.CheckConstraint(condition=models.Q(amount__gt=0), name='refund_deposit_amount_positive'),
-            models.CheckConstraint(condition=models.Q(remaining__lte=models.F('amount')), name='refund_deposit_remaining_valid'),
+            models.CheckConstraint(condition=(
+                models.Q(remaining_coin_units_per_coin=LEGACY_COIN_UNITS, remaining__lte=models.F('amount')) |
+                models.Q(remaining_coin_units_per_coin=COIN_HUNDREDTHS,
+                         remaining__lte=models.F('amount') * COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+            ), name='refund_deposit_remaining_unit_valid'),
             models.CheckConstraint(condition=(models.Q(refund__isnull=False, addon_refund__isnull=True) |
                 models.Q(refund__isnull=True, addon_refund__isnull=False)), name='refund_deposit_refund_kind_valid'),
             models.CheckConstraint(condition=(models.Q(source_kind='PAIRED', source_provider_transaction__isnull=False, direct_key__isnull=True) |
@@ -47,7 +66,7 @@ class RefundDepositIncomeApplication(models.Model):
 class RefundDepositRepayment(models.Model):
     application = models.ForeignKey(RefundDepositIncomeApplication, on_delete=models.PROTECT, related_name='repayments')
     deficit = models.ForeignKey(RefundDepositDeficit, on_delete=models.PROTECT, related_name='repayments')
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()  # 应用来源及配对流水的单位
     provider_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
     store_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -61,12 +80,15 @@ class RefundDepositCashRepayment(models.Model):
     """Allocation of an audited offline top-up to an existing refund deficit."""
     topup = models.ForeignKey('wallet.CashDepositTopup', on_delete=models.PROTECT, related_name='refund_gap_repayments')
     deficit = models.ForeignKey(RefundDepositDeficit, on_delete=models.PROTECT, related_name='cash_repayments')
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['topup', 'deficit'], name='refund_deposit_cash_once'),
-            models.CheckConstraint(condition=models.Q(amount__gt=0), name='refund_deposit_cash_positive')]
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name='refund_deposit_cash_positive'),
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=(LEGACY_COIN_UNITS, COIN_HUNDREDTHS)),
+                                   name='refund_deposit_cash_unit_valid')]
 
 
 class RefundDepositRecoveryPermit(models.Model):

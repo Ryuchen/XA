@@ -49,7 +49,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     login = negotiation_flow.NegotiationTerminationActualOrderTest.login
     ok = negotiation_flow.NegotiationTerminationActualOrderTest.ok
 
-    def refund_with_cash_deposit_deduction(self):
+    def refund_with_cash_deposit_deduction(self, *, refund_units=9000):
         seed_payroll_fixture()
         profile = self.provider.escort_profile
         profile.deposit_mode = 'CASH'
@@ -72,7 +72,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             'affected_provider_account_ids': [self.accounts[self.provider.pk].pk], 'reason': '押金承担退款',
             'client_request_id': 'roi-deposit-case'}, format='json'))
         proposal = self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/negotiation-proposal/", {
-            'request_id': 'roi-deposit-plan', 'expected_version': 0, 'refund_units': 9000,
+            'request_id': 'roi-deposit-plan', 'expected_version': 0, 'refund_units': refund_units,
             'provider_terms': [{'account_id': self.accounts[self.provider.pk].pk, 'retained_units': 0}],
             'explanation': '收益和押金承担退款'}, format='json'))
         for user in (self.boss, self.provider):
@@ -84,7 +84,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         execution_request = {'proposal_id': proposal['id'], 'client_request_id': 'roi-deposit-refund'}
         execution = self.ok(self.client.post(execution_path, execution_request, format='json'))
         profile.refresh_from_db()
-        self.assertEqual(profile.deposit_paid, 39000)
+        self.assertEqual(profile.deposit_paid, 40000 - (refund_units - 8000))
         return profile, order_id, execution_path, execution_request, execution
 
     @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
@@ -155,6 +155,148 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         self.assertEqual(self.ok(self.client.post(execution_path, execution_request, format='json')), original)
         self.assertIsNotNone(verify_cash_deposit_balance(profile, wallet, store_wallet))
         self.assertEqual(Transaction.objects.get(pk=old.pk).coin_units_per_coin, 10)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True)
+    def test_precise_gift_income_repays_a_verified_old_deposit_gap_down_to_its_tail(self):
+        from common.mysql_test_support import mysql_settlement_time
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from django.db.models import F
+        from engagement.models import PointFundingLot
+        from orders.tests.factories import make_provider, make_service, make_service_category
+        from stores.db import transaction
+        from wallet.cash_deposits import verify_cash_deposit_balance
+        from wallet.income import release_due_income
+        from wallet.models import IncomeHold, RefundDepositDeficit, RefundDepositIncomeApplication, SystemConfig, Wallet, get_platform_wallet
+        from wallet.refund_recovery_order import eligibility_error
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        profile, order_id, execution_path, execution_request, original = self.refund_with_cash_deposit_deduction(refund_units=10000)
+        gap = RefundDepositDeficit.objects.get(refund__order_id=order_id)
+        old = gap.source_store_transaction
+        store = get_platform_wallet()
+        recipient = get_wallet(account=profile.account, user_id=profile.user_id)
+        buyer_account = self.accounts[self.boss.pk]
+        buyer = get_wallet(account=buyer_account, user=self.boss)
+        self.assertEqual((gap.source_kind, gap.amount, gap.remaining, old.amount, old.coin_units_per_coin),
+                         ('DIRECT', 2000, 2000, -2000, 10))
+        Wallet.objects.filter(pk__in=(buyer.pk, recipient.pk, store.pk)).update(coin_units_per_coin=100,
+            balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10,
+            total_recharge=F('total_recharge') * 10, total_gift=F('total_gift') * 10)
+        PointFundingLot.objects.filter(account=buyer_account).update(coin_units_per_coin=100,
+            remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10)
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        category = make_service_category(is_gift=True)
+        first = make_service(price=2007, service_category=category, commission_rate=7)
+        second = make_service(price=200, service_category=category)
+        other = make_provider(deposit_mode='CASH')
+        other_account = get_or_create_account_for_legacy_user(other)
+        other.escort_profile.account = other_account
+        other.escort_profile.save(update_fields=['account'])
+        other_wallet = get_wallet(user=other, account=other_account)
+        Wallet.objects.filter(pk=other_wallet.pk).update(coin_units_per_coin=100)
+        self.login(self.boss)
+
+        def send(gift, request_id, target=recipient):
+            path = '/api/orders/gifts/send/'
+            body = {'gift_service_id': gift.pk, 'provider_id': target.account_id, 'expected_amount': gift.price * 10,
+                    'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': request_id}
+            result = self.ok(self.client.post(path, body, format='json'))
+            self.assertEqual(self.client.post(path, body, format='json').data['fundResult']['data'], result)
+            return Transaction.objects.get(wallet=target, order_id=result['id'], tx_type='GIFT')
+
+        def check_repayment(source, expected):
+            application = RefundDepositIncomeApplication.objects.get(source_transaction=source)
+            repayment = application.repayments.get(deficit=gap)
+            self.assertEqual((source.coin_units_per_coin, application.available_amount, application.applied_amount),
+                             (100, source.amount, expected))
+            self.assertEqual((repayment.amount, repayment.provider_transaction.amount, repayment.store_transaction.amount,
+                              repayment.provider_transaction.coin_units_per_coin, repayment.store_transaction.coin_units_per_coin),
+                             (expected, -expected, expected, 100, 100))
+            return repayment
+
+        first_repayment = check_repayment(send(first, 'roi-gap-precise-gift-first'), 18666)
+        gap.refresh_from_db(); profile.refresh_from_db(); recipient.refresh_from_db()
+        self.assertEqual((gap.amount, gap.remaining, gap.remaining_coin_units_per_coin, gap.closed_at,
+                          profile.deposit_paid_hundredths, recipient.balance), (2000, 1334, 100, None, 398666, 0))
+        self.assertEqual(eligibility_error(profile), '')
+        profile.deposit_paid_tail_hundredths -= 1
+        self.assertIn('非退款造成', eligibility_error(profile))
+        profile.refresh_from_db()
+        with transaction.atomic():
+            Transaction.objects.filter(pk=first_repayment.store_transaction_id).update(coin_units_per_coin=10)
+            count = Transaction.objects.count()
+            rejected = self.client.post('/api/orders/gifts/send/', {
+                'gift_service_id': second.pk, 'provider_id': profile.account_id, 'expected_amount': 2000,
+                'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': 'roi-gap-mismatched-pair',
+            }, format='json')
+            self.assertEqual(rejected.status_code, 409)
+            self.assertEqual(Transaction.objects.count(), count)
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            RefundDepositDeficit.objects.filter(pk=gap.pk).update(profile=other.escort_profile)
+            count = Transaction.objects.count()
+            rejected = self.client.post('/api/orders/gifts/send/', {
+                'gift_service_id': second.pk, 'provider_id': profile.account_id, 'expected_amount': 2000,
+                'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': 'roi-gap-mismatched-profile',
+            }, format='json')
+            self.assertEqual(rejected.data['code'], 409)
+            self.assertEqual(Transaction.objects.count(), count)
+            transaction.set_rollback(True)
+        self.login(self.staff)
+        topup_path = f'/api/admin/escorts/{profile.pk}/deposit-topups/'
+        with transaction.atomic():
+            cash = {'amount': 133, 'reference': 'roi-precise-gap-tail', 'client_request_id': 'roi-precise-gap-tail',
+                    'reason': '按真实线下实收分补差'}
+            exact_cash = self.ok(self.client.post(topup_path, cash, format='multipart'))
+            self.assertEqual(self.ok(self.client.post(topup_path, cash, format='multipart')), exact_cash)
+            gap.refresh_from_db(); profile.refresh_from_db()
+            allocation = gap.cash_repayments.get()
+            self.assertEqual((gap.remaining, gap.closed_at, allocation.amount, allocation.coin_units_per_coin,
+                              profile.deposit_paid_hundredths), (4, None, 1330, 100, 399996))
+            self.assertEqual(eligibility_error(profile), '')
+            extra = self.client.post(topup_path, {**cash, 'amount': 1, 'reference': 'roi-precise-gap-excess',
+                                                 'client_request_id': 'roi-precise-gap-excess'}, format='multipart')
+            self.assertEqual(extra.status_code, 400)
+            transaction.set_rollback(True)
+        gap.refresh_from_db(); profile.refresh_from_db()
+        self.login(self.boss)
+        with transaction.atomic():
+            SystemConfig.objects.filter(key=CONFIG_KEY).update(
+                value='{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 2}')
+            earlier = IncomeHold.objects.get(income_transaction=send(second, 'roi-gap-delayed-earlier'))
+            later = IncomeHold.objects.get(income_transaction=send(second, 'roi-gap-delayed-later'))
+            unrelated = IncomeHold.objects.get(income_transaction=send(second, 'roi-gap-delayed-unrelated', other_wallet))
+            with mysql_settlement_time(unrelated.release_at + timedelta(seconds=2)):
+                Transaction.objects.filter(pk=first_repayment.store_transaction_id).update(coin_units_per_coin=10)
+                self.assertEqual(release_due_income(limit=1), 1)
+                earlier.refresh_from_db(); unrelated.refresh_from_db()
+                self.assertIsNone(earlier.released_at)
+                self.assertEqual(unrelated.release_transaction.amount, 2000)
+                Transaction.objects.filter(pk=first_repayment.store_transaction_id).update(coin_units_per_coin=100)
+                self.assertEqual(release_due_income(limit=1), 1)
+                earlier.refresh_from_db(); later.refresh_from_db()
+                check_repayment(earlier.release_transaction, 1334)
+                self.assertIsNone(later.released_at)
+                self.assertEqual(release_due_income(limit=1), 1)
+                self.assertEqual(release_due_income(limit=1), 0)
+                later.refresh_from_db()
+                self.assertEqual(RefundDepositIncomeApplication.objects.get(
+                    source_transaction=later.release_transaction).applied_amount, 0)
+            transaction.set_rollback(True)
+        gap.refresh_from_db(); profile.refresh_from_db()
+        check_repayment(send(second, 'roi-gap-precise-gift-final'), 1334)
+        gap.refresh_from_db(); profile.refresh_from_db(); recipient.refresh_from_db(); store.refresh_from_db()
+        self.assertEqual((gap.remaining, profile.deposit_paid_hundredths, recipient.balance, recipient.frozen_amount),
+                         (0, 400000, 666, 0))
+        self.assertIsNotNone(gap.closed_at)
+        self.assertIsNotNone(verify_cash_deposit_balance(profile, recipient, store))
+        old.refresh_from_db()
+        self.assertEqual((old.amount, old.coin_units_per_coin), (-2000, 10))
+        self.login(self.staff)
+        self.assertEqual(self.ok(self.client.post(execution_path, execution_request, format='json')), original)
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

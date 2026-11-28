@@ -2,7 +2,7 @@
 from django.conf import settings
 from django.utils import timezone
 
-from .models import CashDepositTopup, DepositPaymentSnapshot, RefundDepositDeficit, Transaction
+from .models import CashDepositTopup, DepositPaymentSnapshot, RefundDepositDeficit, RefundDepositRepayment, Transaction
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
 from .precise_earnings_deposit import verify_deposit_refund_pair
 
@@ -82,18 +82,31 @@ def verify_cash_deposit_balance(profile, wallet, store_wallet, *, now=None):
         movements.append((row.platform_transaction_id, legacy_coin_units_to_hundredths(row.paid_before),
                           legacy_coin_units_to_hundredths(row.amount), row.created_at, row.paid_after == row.target_snapshot))
 
-    from .refund_deposit import direct_deficit_debit
+    from .refund_deposit import _verify_direct_deficit, verify_income_repayment
     direct = RefundDepositDeficit.objects.filter(profile=profile, account_business_cycle=cycle, source_kind='DIRECT'
         ).select_related('profile', 'source_store_transaction', 'refund', 'addon_refund__payment__intent')
     for gap in direct:
-        debit = direct_deficit_debit(gap, store_wallet)
+        _verify_direct_deficit(gap, store_wallet, lock=False)
+        debit = gap.source_store_transaction
         if timezone.is_naive(debit.created_at) or debit.created_at > now:
             raise ValueError('退款押金直接扣款时间待核对')
         movements.append((debit.pk, None, -legacy_coin_units_to_hundredths(gap.amount), None, False))
 
     deposits = wallet.transactions.filter(tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS,
         deposit_owner_id=profile.account_id, deposit_business_cycle=cycle).exclude(pk__in=debits).select_related('wallet')
+    repayments = {row.provider_transaction_id: row for row in RefundDepositRepayment.objects.filter(
+        deficit__profile=profile, deficit__account_business_cycle=cycle).select_related(
+        'deficit__profile', 'provider_transaction__wallet', 'store_transaction', 'application__source_transaction')}
     for refund in deposits:
+        repayment = repayments.pop(refund.pk, None)
+        if repayment:
+            amount = verify_income_repayment(repayment, store_wallet)
+            credit = repayment.store_transaction
+            if (repayment.application.source_transaction.created_at > refund.created_at
+                    or refund.created_at > credit.created_at or credit.created_at > now):
+                raise ValueError('收益补押金配对时间待核对')
+            movements.append((credit.pk, None, amount, None, False))
+            continue
         credit = store_wallet.transactions.filter(deposit_pair=refund).select_related('wallet__user').first()
         amount = verify_deposit_refund_pair(refund, credit, account_id=profile.account_id, cycle=cycle,
                                            units=refund.coin_units_per_coin)
@@ -101,6 +114,8 @@ def verify_cash_deposit_balance(profile, wallet, store_wallet, *, now=None):
             raise ValueError('现金押金退还时间待核对')
         movements.append((credit.pk, None, -convert_coin_units(amount, refund.coin_units_per_coin, COIN_HUNDREDTHS),
                           None, False))
+    if repayments:
+        raise ValueError('收益补押金缺少原陪玩钱包流水')
 
     balance = 0
     completed_at = None

@@ -190,6 +190,8 @@ def _verified_ordinary_negotiated_person(order, assignment):
 
 def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reservation_evidence=None):
     from wallet.cash_deposits import valid_cash_topup
+    from wallet.money import legacy_coin_units_to_hundredths
+    from wallet.refund_deposit import cash_repayment_hundredths, income_repayment_hundredths, verify_income_repayment
     from orders.aftersale_scope import applies_to
     from orders.models import (AfterSale, Order, OrderPlatformSubsidyShare, OrderProvider,
                                OrderRefund, OrderSegmentPersonSettlement)
@@ -235,27 +237,26 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
     for deficit in RefundDepositDeficit.objects.filter(profile=profile, account_id=account_id).iterator():
         has_business = True
         income_rows = list(deficit.repayments.select_related(
-            'application__source_transaction', 'provider_transaction__wallet', 'store_transaction'))
+            'application__source_transaction', 'provider_transaction__wallet', 'store_transaction__wallet__user'))
         cash_rows = list(deficit.cash_repayments.select_related('topup__platform_transaction'))
+        try:
+            repaid = sum(income_repayment_hundredths(row) for row in income_rows) + sum(
+                cash_repayment_hundredths(row) for row in cash_rows)
+        except ValueError:
+            invalid = True
+            continue
         if (deficit.remaining or not deficit.closed_at or not deficit.account_business_cycle
-                or sum(row.amount for row in income_rows + cash_rows) != deficit.amount):
+                or repaid != legacy_coin_units_to_hundredths(deficit.amount)):
             invalid = True
             continue
         record(deficit.closed_at, no_earlier_than=deficit.created_at)
         for row in income_rows:
             application, debit, credit = row.application, row.provider_transaction, row.store_transaction
-            if (application.profile_id != profile.pk or application.account_id != account_id
-                    or not wallet or debit.wallet_id != wallet.pk or debit.amount != -row.amount
-                    or debit.tx_type != Transaction.TxType.DEPOSIT or debit.status != Transaction.Status.SUCCESS
-                    or credit.deposit_pair_id != debit.pk or credit.amount != row.amount
-                    or credit.tx_type != Transaction.TxType.DEPOSIT_INCOME or credit.status != Transaction.Status.SUCCESS
-                    or debit.deposit_owner_id != account_id or credit.deposit_owner_id != account_id
-                    or debit.deposit_business_cycle != deficit.account_business_cycle
-                    or credit.deposit_business_cycle != deficit.account_business_cycle
-                    or debit.balance_after != debit.balance_before + debit.amount
-                    or credit.balance_after != credit.balance_before + credit.amount
-                    or debit.reversal_of_id or credit.reversal_of_id
-                    or debit.reversals.exists() or credit.reversals.exists()):
+            try:
+                if not wallet or debit.wallet_id != wallet.pk:
+                    raise ValueError('收益补差陪玩钱包待核对')
+                verify_income_repayment(row, credit.wallet)
+            except ValueError:
                 invalid = True
                 continue
             record(application.source_transaction.created_at)
@@ -266,7 +267,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             topup, credit = row.topup, row.topup.platform_transaction
             if (topup.profile_id != profile.pk or topup.account_id != account_id
                     or topup.account_business_cycle != deficit.account_business_cycle
-                    or topup.kind != 'SUPPLEMENT' or not credit or not 0 < row.amount <= topup.amount
+                    or topup.kind != 'SUPPLEMENT' or not credit
+                    or not 0 < cash_repayment_hundredths(row) <= legacy_coin_units_to_hundredths(topup.amount)
                     or not valid_cash_topup(topup)):
                 invalid = True
                 continue
