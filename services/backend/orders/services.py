@@ -1138,6 +1138,8 @@ def _report_edit_error(report, *, points_evidence=None):
 
 
 def approve_order_report(report_id, *, operator, operator_account):
+    from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+
     lifecycle = None
     if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
         from club_accounts.provider_lifecycle import ProviderLifecycleError
@@ -1151,18 +1153,26 @@ def approve_order_report(report_id, *, operator, operator_account):
             raise SettlementError('结算陪玩账号待核对') from exc
     from .points_business_access import report_scope
     with transaction.atomic():
+        wallet_pause = None
+        try:
+            admit_wallet_write()
+        except WalletBookWritePaused as exc:
+            wallet_pause = exc
         if lifecycle is not None:
             from engagement.settlement_lifecycle import lock
             try:
                 lock(lifecycle)
             except ProviderLifecycleError as exc:
                 raise SettlementError('结算陪玩账号待核对') from exc
+        if wallet_pause is not None:
+            return _approve_order_report(report_id, operator=operator, operator_account=operator_account,
+                                         lifecycle=lifecycle, wallet_pause=wallet_pause)
         with report_scope(report_id):
             return _approve_order_report(report_id, operator=operator, operator_account=operator_account,
                                          lifecycle=lifecycle)
 
 
-def _approve_order_report(report_id, *, operator, operator_account, lifecycle=None):
+def _approve_order_report(report_id, *, operator, operator_account, lifecycle=None, wallet_pause=None):
     initial = ProviderReport.objects.only('order_id').get(pk=report_id)
     # 所有入口统一先锁订单、再锁报单，双陪同时审核不会互相反向等待。
     order = Order.objects.select_for_update().get(pk=initial.order_id)
@@ -1173,8 +1183,19 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
         except ValueError as exc:
             raise SettlementError('结算参与人或账号周期已变化，请重试') from exc
     report = ProviderReport.objects.select_for_update().get(pk=report_id)
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        from club_accounts.models import ClubAccount
+        from console.permissions import get_account_permissions
+        from rest_framework.exceptions import PermissionDenied
+        operator_account = ClubAccount.objects.filter(pk=operator_account.pk, business_cycle=operator_account.business_cycle,
+            account_type=ClubAccount.AccountType.STAFF).first() if (
+                operator_account and operator_account._state.db == transaction.get_connection().alias) else None
+        if 'report:audit' not in get_account_permissions(operator_account):
+            raise PermissionDenied('报单审核权限已变化，请重新登录核对')
     from .points_service_payment import needs_integrated_processing
     points_order = needs_integrated_processing(order)
+    if points_order and wallet_pause is not None:
+        raise wallet_pause
     snapshot = None
     if points_order:
         from .points_funding_plan import PointsFundingPlanError
@@ -1264,7 +1285,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
                 except (SettlementError, WalletAddressingError, ValueError):
                     settlement_failed = True
                     order.refresh_from_db()
-        if (not points_order and not is_direct_payment and order.customer_account_id
+        if (wallet_pause is None and not points_order and not is_direct_payment and order.customer_account_id
                 and ((aftersale_wait_elapsed(order, clock=clock) or negotiated_partial) if partial
                      else settlement_ready(order, clock=clock))
                 and (partial or (provider_ids.issubset(approved_ids)
@@ -1289,8 +1310,10 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
         provider_id=report.provider_id, settled_at__isnull=False).exists())
     from site_messages.order_cycle import recipient_cycle
     report_cycle = recipient_cycle(order, report.provider_account_id)
+    pending_preview = ('凭证已通过，钱包恢复后继续核对结算' if wallet_pause is not None
+                       else '凭证已通过，报单审核及适用等待期结束后自动结算')
     report_preview = ('凭证已通过，收益待核对，请联系客服' if needs_review else
-        '凭证已通过，结算结果请查看钱包流水。' if own_share_settled else '凭证已通过，报单审核及适用等待期结束后自动结算')
+        '凭证已通过，结算结果请查看钱包流水。' if own_share_settled else pending_preview)
     from site_messages.report_approval_notice import enabled as report_notice_enabled, record as record_report_notice
     if report_notice_enabled():
         record_report_notice(report, order, report_cycle, report_preview)

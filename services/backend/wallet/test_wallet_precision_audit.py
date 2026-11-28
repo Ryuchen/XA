@@ -1840,6 +1840,88 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(ReportApprovalNotice.objects.filter(account=account, status='SENT').count(), len(expected))
                 self.assertEqual(Message.objects.filter(recipient_account=account, title='报单审核通过').count(), len(expected))
 
+    def test_linked_report_review_keeps_audited_evidence_while_wallet_is_paused(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.tasks import confirm_due_consumption
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import Order
+        from orders.tests.test_release_flow import screenshot
+        from stores.models import StoreDomain
+        from wallet.models import ProviderReport, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        reports = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_precise_single_addon_settles_actual_principal_and_original_commission')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('linked-review-conversion'))
+                self.assertTrue(convert_live_wallets(pause_request_id='linked-review-conversion')['changed'])
+                self.assertTrue(resume_wallet_writes('linked-review-conversion', expected_coin_units=100))
+                fixture.setUp()
+                order, _, _, recipient, shop, _, _ = fixture._buy_precise_addon(settlement_hours=1)
+                fixture.login(fixture.provider)
+                fixture.ok(fixture.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+                    'completion_image': screenshot(),
+                }, format='multipart'))
+                report = ProviderReport.objects.get(order=order, provider=fixture.provider)
+                fixture.ok(fixture.client.post(f'/api/wallet/reports/{report.pk}/images/', {
+                    'image': screenshot(), 'kind': 'RESULT',
+                }, format='multipart'))
+                fixture.ok(fixture.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+                report.refresh_from_db()
+                order.refresh_from_db()
+                self.assertEqual(report.status, 'PENDING')
+                self.assertIsNone(order.settled_at)
+                due = max(order.completed_at, report.submitted_at) + timedelta(hours=1, seconds=1)
+                reports[store.slug] = (fixture, order.pk, report.pk, recipient.pk, shop.pk, due)
+
+        def approve(store):
+            fixture, _, report_id, _, _, at = reports[store.slug]
+            with store_context(store), mysql_settlement_time(at):
+                fixture.login(fixture.admin)
+                result = fixture.ok(fixture.client.post(f'/api/admin/reports/{report_id}/approve/', {}, format='json'))
+                self.assertEqual(result['status'], 'APPROVED')
+
+        left_fixture, order_id, report_id, recipient_id, shop_id, left_due = reports[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('linked-review-stop'))
+        approve(left)
+        with store_context(left):
+            self.assertIsNone(Order.objects.get(pk=order_id).settled_at)
+            report = ProviderReport.objects.get(pk=report_id)
+            self.assertEqual((report.status, report.auditor_account_id), ('APPROVED', left_fixture.accounts[left_fixture.admin.pk].pk))
+            self.assertFalse(Wallet.objects.filter(pk__in=(recipient_id, shop_id)).exclude(balance=0).exists())
+        approve(right)
+        with store_context(left), mysql_settlement_time(left_due + timedelta(seconds=1)):
+            self.assertEqual(confirm_due_consumption(), 0)
+            self.assertTrue(resume_wallet_writes('linked-review-stop', expected_coin_units=100))
+            self.assertEqual(confirm_due_consumption(), 1)
+            self.assertEqual(confirm_due_consumption(), 0)
+
+        for store in (left, right):
+            _, order_id, _, recipient_id, shop_id, _ = reports[store.slug]
+            with store_context(store):
+                self.assertIsNotNone(Order.objects.get(pk=order_id).settled_at)
+                self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
+                self.assertEqual(Transaction.objects.filter(order_id=order_id, tx_type__in=('INCOME', 'SHOP_INCOME')).count(), 4)
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
