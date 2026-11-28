@@ -73,6 +73,10 @@ def _verify_award_sources(order):
     if (not order.settled_at or not order.completed_at or order.amount <= 0
             or order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED')):
         raise ValidationError('订单付款或实销状态待核对')
+    precise_refund = uses_precise_funding(order) and order.refund_records.exists()
+    if precise_refund:
+        from orders.financial_lock import lock_existing_order_money
+        lock_existing_order_money()
     tx_type = Transaction.TxType.GIFT if order.is_gift_snapshot else Transaction.TxType.PAY
     payments = list(Transaction.objects.select_for_update().filter(order=order, tx_type=tx_type,
         status=Transaction.Status.SUCCESS, amount__lt=0).select_related('wallet').order_by('pk')[:2])
@@ -89,7 +93,14 @@ def _verify_award_sources(order):
         validate_order_funding_sources(order, sources)
         if uses_precise_funding(order):
             source_units = COIN_HUNDREDTHS
-            verify_selected_sources(order, payments[0])
+            refunds = list(order.refund_records.all()[:2])
+            if refunds:
+                from orders.precise_negotiation import verified_precise_refund_credit
+                if len(refunds) != 1:
+                    raise ValidationError('选择式本金原退款凭证待核对')
+                verified_precise_refund_credit(refunds[0], basis_key='selected_principal', money_locked=True)
+            else:
+                verify_selected_sources(order, payments[0])
     elif order.is_gift_snapshot:
         from orders.gift_wallet_evidence import gift_wallet_units, precise_gift_history
         source_units = gift_wallet_units(order)

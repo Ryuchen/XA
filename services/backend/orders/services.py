@@ -581,6 +581,12 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
         return []
     from engagement.selected_funding_precision import uses_precise_funding
     from .early_completion_hours import has_posted_return
+    if uses_precise_funding(order) and order.refund_records.exists():
+        from .negotiation_settlement import execution_for_order, settle_due_negotiated
+        execution = execution_for_order(order)
+        if execution and (execution.proposal.precise_basis or {}).get('selected_principal'):
+            return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
+                                         trace_id=trace_id)
     if uses_precise_funding(order) or (order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
                                       and has_posted_return(order)):
         from .service_settlement import settle_due_service_shares

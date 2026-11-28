@@ -1,7 +1,7 @@
 """Immutable License growth decisions for already-settled refunded services."""
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import LicenseRefundVipDecision, LicenseRefundVipReview
 from .selected_funding_precision import uses_precise_funding
@@ -236,15 +236,26 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
         from orders.precise_settlement_models import OrderPreciseSettlement
         from orders.settlement import SettlementError
         lock_order_money()
-        plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at=order.settled_at).first()
-        if (not plan or not order.settled_at or order.refund_records.exists() or decision.refunded_units
-                or decision.paid_units != order.amount or order.funding_benefits_resolved_at != decision.decided_at
+        if (not order.settled_at or decision.paid_units != order.amount
+                or order.funding_benefits_resolved_at != decision.decided_at
                 or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
             raise ValidationError('百分位订单会员授权凭证待核对')
-        try:
-            verify_plan(order, plan, list(order.providers.order_by('pk')))
-        except SettlementError as exc:
-            raise ValidationError('百分位订单分账凭证待核对') from exc
+        refunds = list(order.refund_records.all()[:2])
+        if refunds:
+            from orders.precise_negotiation import verified_precise_refund_credit
+            if (len(refunds) != 1 or decision.refunded_units != refunds[0].amount
+                    or order.funding_award_refunded_principal != convert_coin_units(
+                        refunds[0].amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+                raise ValidationError('原选择式本金退款及会员净额待核对')
+            verified_precise_refund_credit(refunds[0], basis_key='selected_principal', money_locked=True)
+        else:
+            plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at=order.settled_at).first()
+            if not plan or decision.refunded_units:
+                raise ValidationError('百分位订单会员授权凭证待核对')
+            try:
+                verify_plan(order, plan, list(order.providers.order_by('pk')))
+            except SettlementError as exc:
+                raise ValidationError('百分位订单分账凭证待核对') from exc
     elif order.funding_terms is not None:
         # Ordinary wallet payment with one closed, verified negotiation.
         from orders.financial_lock import lock_order_money

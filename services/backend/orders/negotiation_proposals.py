@@ -702,13 +702,14 @@ def decide(case_id, *, actor, proposal_id, accepted):
     mine = next((row for row in decisions if actor and row.account_id == actor.pk), None)
     if not mine or actor.account_type != mine.role or not actor.is_active or not actor.can_login:
         raise ValidationError('无权确认此方案')
-    fixed = (proposal.precise_basis or {}).get('fixed_commission')
-    if fixed:
+    from .precise_negotiation import agreement_cycles
+    cycles = agreement_cycles(proposal.precise_basis)
+    if cycles:
         from club_accounts.models import ClubAccount
         key = 'customer_business_cycle' if mine.role == 'BOSS' else 'provider_business_cycle'
         if not ClubAccount.objects.select_for_update().filter(pk=actor.pk, account_type=mine.role,
-                business_cycle=fixed[key], is_active=True, can_login=True, license_membership_active=True).exists():
-            raise ValidationError('账号业务周期已变化，不能确认原固定抽成方案')
+                business_cycle=cycles[key], is_active=True, can_login=True, license_membership_active=True).exists():
+            raise ValidationError('账号业务周期已变化，不能确认原方案')
     if mine.accepted is not None:
         if mine.accepted != accepted:
             raise ValidationError('本次确认已记录，如需修改请联系客户服务')

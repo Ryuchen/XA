@@ -4,6 +4,7 @@ import json
 
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 
 def digest(snapshot):
@@ -127,7 +128,8 @@ def verify_locked(event):
                         credit = execution.customer_transaction
                 if refund.amount and (not credit or credit.order_id != order.pk
                         or credit.wallet.account_id != event.account_id or credit.tx_type != Transaction.TxType.REFUND
-                        or credit.status != Transaction.Status.SUCCESS or credit.amount != refund.amount
+                        or credit.status != Transaction.Status.SUCCESS
+                        or credit.amount != convert_coin_units(refund.amount, LEGACY_COIN_UNITS, credit.coin_units_per_coin)
                         or credit.balance_after != credit.balance_before + credit.amount
                         or credit.created_at > event.decided_at):
                     raise ValidationError('成就主单逐笔退款流水待核对')

@@ -61,7 +61,7 @@ def fingerprint_rows(rows):
     return [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]
 
 
-def verify_sources(order, payment, *, lock=False, fully_refunded=False):
+def _paid_rows(order, payment, *, lock):
     from orders.models import OrderPlatformSubsidy, OrderPointsFundingAllocation
     from wallet.models import Transaction
 
@@ -79,7 +79,31 @@ def verify_sources(order, payment, *, lock=False, fully_refunded=False):
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()):
         raise ValidationError('百分位订单原付款或资金单位待核对')
     rows = source_facts(order, lock=lock)
-    if (fingerprint_rows(rows) != terms.get('sources') or sum(row.amount for row in rows) != -payment.amount
-            or any(row.refunded_amount != (row.amount if fully_refunded else 0) for row in rows)):
+    if fingerprint_rows(rows) != terms.get('sources') or sum(row.amount for row in rows) != -payment.amount:
+        raise ValidationError('百分位原付款来源待核对')
+    return rows
+
+
+def verify_sources(order, payment, *, lock=False, fully_refunded=False):
+    rows = _paid_rows(order, payment, lock=lock)
+    if any(row.refunded_amount != (row.amount if fully_refunded else 0) for row in rows):
         raise ValidationError('百分位原付款来源或已退金额待核对')
     return {kind: sum(row.amount for row in rows if row.kind == kind) for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
+
+
+def verify_principal_for_negotiation(order, payment, *, returned=0, lock=False):
+    """Check the paid receipt and the exact FIFO prefix already restored."""
+    from .funding_plan import FundingPlanError, RefundablePart, plan_refund
+    rows = _paid_rows(order, payment, lock=lock)
+    if any(row.kind != 'PREPAID' for row in rows):
+        raise ValidationError('当前百分位选择式协商只支持原付款全部来自本金')
+    if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in rows):
+        raise ValidationError('已实扣的原本金批次记账单位待核对')
+    try:
+        expected = plan_refund([RefundablePart(row.pk, row.kind, row.amount) for row in rows],
+                               returned, units=COIN_HUNDREDTHS)
+    except FundingPlanError as exc:
+        raise ValidationError('百分位本金已退金额待核对') from exc
+    if any(row.refunded_amount != expected[row.pk] for row in rows):
+        raise ValidationError('百分位原本金的逐批退回顺序或金额待核对')
+    return rows

@@ -110,6 +110,9 @@ def ordinary_refund_production_order(order, *, allow_open=False):
     from .ordinary_funding_continuation import refunded_continuation_active
     if (not ordinary_production_enabled() and not refunded_continuation_active(order)) or not order or order.is_gift_snapshot or order.source_order_id:
         return False
+    from engagement.selected_funding_precision import uses_precise_funding
+    if uses_precise_funding(order):
+        return False
     from .models import NegotiationExecution, OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .points_service_payment import needs_integrated_processing
     refunds = list(order.refund_records.all()[:2])

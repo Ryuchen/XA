@@ -234,6 +234,9 @@ def confirm_due_consumption():
     payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=False,
                         funding_benefits_resolved_at__isnull=True,
                         points_redemption__refunds__negotiation_posting__termination_processed_at__isnull=False)
+    payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=False,
+                        funding_benefits_resolved_at__isnull=True,
+                        refund_records__negotiation_execution__proposal__precise_basis__selected_principal__isnull=False)
     pending_addon = OrderAddonPayment.objects.filter(intent__order_id=OuterRef('pk'), consumption__isnull=True)
     payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=False, _pending_addon=True)
     # A final benefits decision can leave consumption unconfirmed. Only

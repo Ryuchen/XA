@@ -12,6 +12,7 @@ from .settlement import SettlementError, compute_provider_income
 
 
 FIXED_REFUND_VERSION = 'precise_fixed_refund_version'
+SELECTED_PRINCIPAL_REFUND_VERSION = 'precise_selected_principal_refund_version'
 
 
 def applies(order):
@@ -38,6 +39,10 @@ def terms_unit(basis):
     return COIN_HUNDREDTHS if exact_terms(basis) else LEGACY_COIN_UNITS
 
 
+def agreement_cycles(basis):
+    return (basis.get('selected_principal') or basis.get('fixed_commission')) if isinstance(basis, dict) else None
+
+
 def project_amounts(result, basis, *, amount_fields=(), row_field=None, row_amount_fields=()):
     if basis is None:
         return result
@@ -56,6 +61,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_settlement import verify_plan
+    from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     assignments = list(order.providers.order_by('pk'))
@@ -72,24 +78,34 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     assignment = assignments[0]
     mode = assignment.commission_type
     fixed = mode == 'FIXED'
+    selected = order.funding_terms is not None
     legacy_deduction = assignment.commission_fixed if fixed else 0
     rate = assignment.commission_rate
     requested = refund.amount if refund else refund_amount
     if requested is None:
         requested = order.amount
     partial = requested < order.amount
-    if partial and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
+    if (partial or selected) and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
             operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
             to_status=order.Status.GRABBED, reason='老板指定陪玩').exists():
         raise ValidationError('当前百分位部分退款须核对原老板指定席位')
     if (assignment.settlement_base != order.amount or mode not in ('PERCENT', 'FIXED')
-            or (fixed and (rate != 0 or order.funding_terms is not None))
+            or (fixed and rate != 0)
             or not 0 <= rate < 100 or not assignment.provider_business_cycle
             or assignment.provider_income != compute_provider_income(order.amount, mode, rate, legacy_deduction)
             or order.provider_income != assignment.provider_income or order.shop_income != order.amount - order.provider_income
-            or ((rate or partial or fixed) and
+            or ((rate or partial or fixed or selected) and
                 (order.original_amount != order.amount or order.inviter_account_id or order.inviter_id))):
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
+    requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    to_reconcile = requested_hundredths if refund else 0
+    sources = None
+    if selected:
+        from engagement.models import PointLedger
+        if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
+                event_key=f'order:{order.pk}:points').exists()):
+            raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
+        sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock)
     if not refund:
         try:
             verify_plan(order, plan, assignments)
@@ -98,7 +114,6 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed_deduction = convert_coin_units(legacy_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     provider_amount = compute_provider_income(paid, mode, rate, fixed_deduction)
-    requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     retained = provider_amount - requested_hundredths
     if partial and retained < 0:
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
@@ -120,36 +135,42 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             verify_rule(order, assignment, share, payment)
         except SettlementError as exc:
             raise ValidationError('百分位协商的原固定抽成凭证待核对') from exc
-    snapshot = verify_default_principal_posting(order, payment.wallet)
-    sources = verified_sources(order, snapshot, lock=lock)
-    if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS or payment.wallet.coin_units_per_coin != COIN_HUNDREDTHS
+    if (payment.wallet.coin_units_per_coin != COIN_HUNDREDTHS
             or payment.wallet.user_id != order.customer_id or payment.amount != -paid
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
             or order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME', 'GIFT'), status='SUCCESS')
-                .exclude(pk__in=settlement_transactions).exists()
-            or not sources or any(source.kind != 'PREPAID' for source in sources)):
+                .exclude(pk__in=settlement_transactions).exists()):
         raise ValidationError('百分位协商付款或原本金流水待核对')
-    to_reconcile = requested_hundredths if refund else 0
-    for source in sources:
-        expected = min(source.amount, to_reconcile)
-        if source.refunded_amount != expected:
-            raise ValidationError('百分位协商的原本金返还顺序或金额待核对')
-        to_reconcile -= expected
-    if to_reconcile:
-        raise ValidationError('百分位协商的原本金返还金额待核对')
     result = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': share.pk,
             'scope': share.provider_account_id, 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
-            'snapshot_id': snapshot.pk, 'started_at': order.in_service_at.isoformat(),
-            'sources': [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]}
-    if fixed:
+            'started_at': order.in_service_at.isoformat()}
+    if fixed or selected:
         if not order.business_cycle:
             raise ValidationError('原付款缺少老板业务周期')
-        result['fixed_commission'] = {'deduction': fixed_deduction, 'rule': share.fixed_rule,
-            'customer_business_cycle': order.business_cycle, 'provider_business_cycle': assignment.provider_business_cycle}
+        cycles = {'customer_business_cycle': order.business_cycle, 'provider_business_cycle': assignment.provider_business_cycle}
+        if fixed:
+            result['fixed_commission'] = {'deduction': fixed_deduction, 'rule': share.fixed_rule, **cycles}
+    if selected:
+        result['selected_principal'] = {'version': 1, **cycles}
+        result['sources'] = fingerprint_rows(sources)
+    else:
+        snapshot = verify_default_principal_posting(order, payment.wallet)
+        sources = verified_sources(order, snapshot, lock=lock)
+        if snapshot.coin_units_per_coin != COIN_HUNDREDTHS or not sources or any(source.kind != 'PREPAID' for source in sources):
+            raise ValidationError('百分位协商付款或原本金流水待核对')
+        for source in sources:
+            expected = min(source.amount, to_reconcile)
+            if source.refunded_amount != expected:
+                raise ValidationError('百分位协商的原本金返还顺序或金额待核对')
+            to_reconcile -= expected
+        if to_reconcile:
+            raise ValidationError('百分位协商的原本金返还金额待核对')
+        result['snapshot_id'] = snapshot.pk
+        result['sources'] = [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]
     if partial:
         result['partial_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
             'shop_income': plan.shop_income, 'retained_income': retained, 'refund_hundredths': requested_hundredths}
-    elif rate or fixed:
+    elif rate or fixed or selected:
         result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
                                                'shop_income': plan.shop_income}
     return result
@@ -207,9 +228,12 @@ def verify_refund(execution):
     basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
+    selected = bool(basis.get('selected_principal'))
     effects = refund.benefit_effects
     if (basis != proposal.precise_basis or not isinstance(effects, dict)
-            or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)):
+            or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)
+            or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != 1 if selected
+                else SELECTED_PRINCIPAL_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     expected_refund_ids = {tx.pk}
@@ -264,7 +288,7 @@ def verify_refund(execution):
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
         elif shop or share.income_transaction_id or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
             raise ValidationError('百分位协商未成熟时出现门店流水')
-        if (basis.get('partial_refund') or basis.get('fixed_commission')) and order.transactions.exclude(
+        if (basis.get('partial_refund') or fixed or selected) and order.transactions.exclude(
                 pk__in={basis['payment_id'], *expected_refund_ids, *settlement_transactions}).exists():
             raise ValidationError('百分位协商退款存在未核对的资金流水')
     expected_status = order.PaymentStatus.REFUNDED if refund.amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
@@ -291,9 +315,6 @@ def settled_refund_evidence(order):
     from stores.db import transaction
     from .financial_lock import lock_existing_order_money
     from .models import NegotiationExecution, Order
-    from .negotiation_execution import verify_execution
-    from .negotiation_termination import verify_termination_evidence
-    from .negotiation_settlement import _verify_settled_assignment
 
     if not NegotiationExecution.objects.filter(refund__order=order, proposal__precise_basis__isnull=False).exists():
         return None
@@ -301,21 +322,32 @@ def settled_refund_evidence(order):
         order = Order.objects.select_for_update().get(pk=order.pk)
         try:
             lock_existing_order_money()
-            receipt = NegotiationExecution.objects.select_for_update().get(
-                refund__order=order, proposal__precise_basis__isnull=False)
-            shares = verify_execution(receipt)
-            verify_termination_evidence(receipt)
-            if len(shares) != 1:
-                return None
-            share = shares[0]
-            if receipt.finalized_at:
-                _verify_settled_assignment(order, receipt, share.assignment, share, share.settled_report)
-            elif share.settled_at or share.assignment.settled_at:
-                return None
-            return share
-        except (ValidationError, SettlementError, ValueError, NegotiationExecution.DoesNotExist,
-                NegotiationExecution.MultipleObjectsReturned):
+            return _verified_share_under_money_lock(order)
+        except (ValidationError, SettlementError, ValueError):
             return None
+
+
+def _verified_share_under_money_lock(order):
+    """Replay the receipt without acquiring another order lock."""
+    from .models import NegotiationExecution
+    from .negotiation_execution import verify_execution
+    from .negotiation_termination import verify_termination_evidence
+    from .negotiation_settlement import _verify_settled_assignment
+    receipts = list(NegotiationExecution.objects.select_for_update().filter(
+        refund__order=order, proposal__precise_basis__isnull=False)[:2])
+    if len(receipts) != 1:
+        raise ValidationError('百分位协商退款缺少唯一执行凭证')
+    receipt = receipts[0]
+    shares = verify_execution(receipt)
+    verify_termination_evidence(receipt)
+    if len(shares) != 1:
+        raise ValidationError('退款缺少唯一陪玩承担凭证')
+    share = shares[0]
+    if receipt.finalized_at:
+        _verify_settled_assignment(order, receipt, share.assignment, share, share.settled_report)
+    elif share.settled_at or share.assignment.settled_at:
+        raise ValidationError('陪玩和整单结算凭证待核对')
+    return share
 
 
 def requires_fixed_refund_proof(refund):
@@ -326,9 +358,23 @@ def requires_fixed_refund_proof(refund):
                 tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
 
 
-def verified_fixed_refund_credit(refund):
-    share = settled_refund_evidence(refund.order)
+def requires_selected_principal_refund_proof(refund, order=None):
+    order = order or refund.order
+    effects = refund.benefit_effects
+    return (isinstance(effects, dict) and SELECTED_PRINCIPAL_REFUND_VERSION in effects
+            or order.funding_terms is not None and order.in_service_at and bool(refund.negotiated_allocation)
+            and order.transactions.filter(tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
+
+
+def verified_precise_refund_credit(refund, *, basis_key, money_locked=False):
+    if money_locked:
+        try:
+            share = _verified_share_under_money_lock(refund.order)
+        except (SettlementError, ValueError) as exc:
+            raise ValidationError('原百分位退款凭证待核对') from exc
+    else:
+        share = settled_refund_evidence(refund.order)
     if (not share or share.execution.refund_id != refund.pk
-            or not share.execution.proposal.precise_basis.get('fixed_commission')):
-        raise ValidationError('固定抽成的原协议、实退和承担流水待核对')
+            or not share.execution.proposal.precise_basis.get(basis_key)):
+        raise ValidationError('原百分位协议、实退和承担流水待核对')
     return share.execution.customer_transaction

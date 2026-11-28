@@ -18,6 +18,9 @@ def evidence_key(basis):
 
 def requires_proof(refund, order=None):
     order = order or refund.order
+    from .precise_negotiation import requires_selected_principal_refund_proof
+    if requires_selected_principal_refund_proof(refund, order):
+        return False
     effects = refund.benefit_effects if isinstance(refund.benefit_effects, dict) else {}
     return (EVIDENCE_KEY in effects or PRECISE_EVIDENCE_KEY in effects or order.funding_terms is not None and (
         effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS

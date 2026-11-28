@@ -14,7 +14,7 @@ from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
-from .precise_negotiation import exact_terms, terms_unit
+from .precise_negotiation import FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION, agreement_cycles, exact_terms, terms_unit
 from .refunds import authorized_refund
 
 
@@ -78,11 +78,11 @@ def prepare_locked(case_id, proposal_id, *, operator):
             account_id=order.customer_account_id, user_id=order.customer_id).first()
         if not customer or customer.pk != proposal.precise_basis.get('wallet_id'):
             raise ValidationError('原付款钱包的账号归属待核对')
-        fixed = proposal.precise_basis.get('fixed_commission')
-        if fixed and not ClubAccount.objects.select_for_update().filter(pk=order.customer_account_id, account_type='BOSS',
-                business_cycle=fixed['customer_business_cycle'], is_active=True, can_login=True,
+        cycles = agreement_cycles(proposal.precise_basis)
+        if cycles and not ClubAccount.objects.select_for_update().filter(pk=order.customer_account_id, account_type='BOSS',
+                business_cycle=cycles['customer_business_cycle'], is_active=True, can_login=True,
                 license_membership_active=True).exists():
-            raise ValidationError('老板业务周期已变化，固定抽成退款须先核对')
+            raise ValidationError('老板业务周期已变化，原协商退款须先核对')
     calculation = preview(order, scope, proposal.refund_units, lock=True)
     if (calculation['provider_terms'] != proposal.provider_terms
             or calculation.get('precise_basis') != proposal.precise_basis):
@@ -102,7 +102,7 @@ def prepare_locked(case_id, proposal_id, *, operator):
     if (not payment.wallet.is_active or payment.wallet.account_id != order.customer_account_id
             or payment.wallet.user_id != order.customer_id):
         raise ValidationError('原付款钱包的账号归属不完整，请先核对')
-    if order.funding_terms is not None:
+    if order.funding_terms is not None and not (proposal.precise_basis or {}).get('selected_principal'):
         from engagement.funding_wallet import validate_order_funding_sources
         from engagement.models import PointFundingLot
         allocations = list(order.funding_allocations.select_for_update().select_related('lot').order_by('pk'))
@@ -227,7 +227,7 @@ def verify_execution(execution):
             or tx.operator_id != refund.operator_id or tx.reversal_of_id or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount):
         raise ValidationError('协商退款凭证不一致，请联系管理员核对')
-    if case.order.funding_terms is not None:
+    if case.order.funding_terms is not None and not (proposal.precise_basis or {}).get('selected_principal'):
         from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
         from engagement.funding_wallet import validate_order_funding_sources
         from engagement.models import PointFundingLot
@@ -431,6 +431,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
+    selected_principal = precise and proposal.precise_basis.get('selected_principal')
     burden_units = terms_unit(proposal.precise_basis)
     if order.funding_terms is None and order.point_allocations.exists() and not precise:
         raise ValidationError('历史付款来源须先核对，暂不能自动退款')
@@ -472,7 +473,11 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         coin_units_per_coin=units,
         balance_before=before, balance_after=customer.balance, operator=legacy_operator, operator_account=operator,
         remark=f'协商退款：{order.order_no}')
-    if precise:
+    if selected_principal:
+        from engagement.funding_wallet import refund_locked_order_funding
+        refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment)
+        refund.customer_transaction = customer_tx
+    elif precise:
         from engagement.default_funding_refunds import refund_default_sources
         refund_default_sources(order, refund.amount, wallet_units=units)
         refund.customer_transaction = customer_tx
@@ -487,8 +492,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if precise:
         refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
         if proposal.precise_basis.get('fixed_commission'):
-            from .precise_negotiation import FIXED_REFUND_VERSION
             refund.benefit_effects[FIXED_REFUND_VERSION] = 1
+        if selected_principal:
+            refund.benefit_effects[SELECTED_PRINCIPAL_REFUND_VERSION] = 1
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
     if proposal.refund_units == order.amount:

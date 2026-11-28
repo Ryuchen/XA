@@ -409,7 +409,8 @@ def _process_order(order_id, *, lifecycle=None):
         confirm_addon_consumption(order)
     if order.funding_terms is not None:
         from .selected_funding_precision import uses_precise_funding
-        if uses_precise_funding(order):
+        selected_refund = negotiated and (negotiated.proposal.precise_basis or {}).get('selected_principal')
+        if uses_precise_funding(order) and not selected_refund:
             from orders.precise_settlement import verify_plan
             from orders.precise_settlement_models import OrderPreciseSettlement
             plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at__isnull=False).first()
