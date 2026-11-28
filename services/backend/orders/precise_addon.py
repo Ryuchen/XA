@@ -84,6 +84,17 @@ class AddonAmounts:
     main_deduction: int
 
 
+def first_refund_deductions(payment, amount):
+    """Return the add-on and main pending deductions supported for the first refund."""
+    if amount <= 0 or amount % LEGACY_COIN_UNITS:
+        return None
+    if amount == payment.intent.amount:
+        return payment.provider_income, payment.store_income
+    if amount < payment.intent.amount and amount <= payment.provider_income:
+        return amount, 0
+    return None
+
+
 def amounts_for_order(order, plan):
     """Verify the part added to the main split, keeping the original share unchanged."""
     payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
@@ -113,14 +124,14 @@ def amounts_for_order(order, plan):
     refund = refunds[0]
     from .addon_refund import _execution_receipt, case_opening_records
     from .addon_refund_share_allocation import verify as verify_share_allocations
-    if (len(refunds) != 1 or refund.amount != payment.intent.amount
-            or refund.addon_pending_deduction != payment.provider_income
-            or refund.main_pending_deduction != payment.store_income
+    deductions = first_refund_deductions(payment, refund.amount)
+    if (len(refunds) != 1 or not deductions
+            or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions
             or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
             or refund.buyer_coin_units_per_coin != COIN_HUNDREDTHS
             or _hundredths(refund.main_pending_deduction) >= share.provider_income > 0
             or not _execution_receipt(refund.proposal, refund)):
-        raise SettlementError('百分位加购全退或原待结收益凭证待核对')
+        raise SettlementError('百分位加购首笔退款或原待结收益凭证待核对')
     proposal = refund.proposal
     if not proposal.case_opened_at:
         raise SettlementError('百分位加购退款缺少原售后时点')
@@ -135,7 +146,9 @@ def amounts_for_order(order, plan):
         verify_share_allocations(refund)
     except DjangoValidationError as exc:
         raise SettlementError('百分位加购退款的原份额待核对') from exc
-    return AddonAmounts(payment, 0, 0, _hundredths(refund.main_pending_deduction))
+    provider = payment.provider_income - refund.addon_pending_deduction
+    shop = payment.store_income if refund.amount < payment.intent.amount else 0
+    return AddonAmounts(payment, _hundredths(provider), _hundredths(shop), _hundredths(refund.main_pending_deduction))
 
 
 def refundable(order, payment):

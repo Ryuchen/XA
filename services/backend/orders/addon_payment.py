@@ -243,10 +243,17 @@ def verify_receipt(payment):
     if sum(row.refunded_amount for row in rows) != payment.funding_amount(sum(row.amount for row in refunds)):
         raise ValidationError('加购退款与原资金来源不一致')
     if units == COIN_HUNDREDTHS and refunds:
-        original = [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': row.amount, 'coin_units_per_coin': units}
-                    for row in rows]
-        if (len(refunds) != 1 or refunds[0].amount != intent.amount
-                or refunds[0].proposal.source_plan != original or any(row.refunded_amount != row.amount for row in rows)):
+        from .addon_refund import _source_plan
+        from .precise_addon import first_refund_deductions
+        first = refunds[0]
+        deductions = first_refund_deductions(payment, first.amount)
+        if (len(refunds) != 1 or not deductions or first.buyer_coin_units_per_coin != units
+                or (first.addon_pending_deduction, first.main_pending_deduction) != deductions):
+            raise ValidationError('百分位加购首笔退款金额或承担待核对')
+        original = _source_plan(payment, first.amount, original_allocations=rows)
+        original_amounts = {entry['allocation_id']: entry['amount_raw'] for entry in original}
+        if (first.proposal.source_plan != original
+                or any(row.refunded_amount != original_amounts.get(row.pk, 0) for row in rows)):
             raise ValidationError('百分位加购退款的原本金批次待核对')
     for refund in refunds:
         customer_tx = refund.buyer_transaction
@@ -258,6 +265,12 @@ def verify_receipt(payment):
             raise ValidationError('加购退款流水待核对')
         people = list(refund.proposal.participants.select_related('provider_transaction__wallet'))
         deductions = list(refund.earning_deductions.select_related('payment__intent', 'segment', 'participant'))
+        if units == COIN_HUNDREDTHS:
+            original_deduction = ([(payment.pk, intent.segment_id, refund.addon_pending_deduction)]
+                                  if refund.addon_pending_deduction else [])
+            if ([person.account_id for person in people] != [intent.provider_id]
+                    or [(row.payment_id, row.segment_id, row.amount) for row in deductions] != original_deduction):
+                raise ValidationError('百分位加购退款须核对原履约人与原履约段')
         expected_decisions = {(intent.buyer_id, 'BOSS', True)} | {(row.account_id, 'PROVIDER', True) for row in people}
         decisions = set(refund.proposal.decisions.values_list('account_id', 'role', 'accepted'))
         if (not people or sum(row.burden for row in people) != refund.amount + refund.rounding_surplus
@@ -277,7 +290,8 @@ def verify_receipt(payment):
             main_parts = list(person.main_segment_deductions.select_related('segment__attribution'))
             if (sum(part.amount for part in main_parts) != person.main_pending_deduction
                     or any(part.segment.attribution.order_id != intent.order_id
-                           or part.segment.provider_account_id != person.account_id for part in main_parts)):
+                           or part.segment.provider_account_id != person.account_id for part in main_parts)
+                    or (units == COIN_HUNDREDTHS and any(part.segment_id != intent.segment_id for part in main_parts))):
                 raise ValidationError('加购退款主单履约段扣减凭证异常')
             from .models import OrderParticipationSegment
             segments = {row.pk: row.provider_account_id for row in OrderParticipationSegment.objects.filter(

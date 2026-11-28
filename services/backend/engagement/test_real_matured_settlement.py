@@ -1554,10 +1554,19 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_single_addon_returns_exact_principal_and_settles_net_main_share(self):
+        self._exercise_precise_addon_refund(1000)
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_single_addon_partial_refund_preserves_main_and_shop_earnings(self):
+        self._exercise_precise_addon_refund(500)
+
+    def _exercise_precise_addon_refund(self, amount):
         from console.deposit_addon_clearance import addon_clearance
         from console.roi_period import _verified_addon_costs
         from engagement.license_addon_review import _denial_baseline, _verify_payment_and_refund_history
-        from orders.models import OrderAddonRefundProposal
+        from orders.models import OrderAddonRefundProposal, OrderParticipationSegment
+        from stores.db import transaction
 
         order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon()
         self.login(self.admin)
@@ -1571,33 +1580,37 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(case['addon_payment_coin_units_per_coin'], 100)
         self.assertEqual(self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', case_body, format='json')), case)
         path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
-        payload = {'case_id': case['id'], 'request_id': 'precise-addon-full-refund', 'create_only': True,
+        payload = {'case_id': case['id'], 'request_id': 'precise-addon-refund', 'create_only': True,
                    'case_request_id': case_body['client_request_id'],
-                   'amount_raw': 1000, 'explanation': '加购未交付，原路全退', 'coin_units_per_coin': 100}
+                   'amount_raw': amount, 'explanation': '双方确认退回加购未交付部分', 'coin_units_per_coin': 100}
         self.assertEqual(self.client.post(path, {key: value for key, value in payload.items() if key != 'coin_units_per_coin'},
                                           format='json').status_code, 409)
-        self.assertNotEqual(self.client.post(path, {**payload, 'amount_raw': 500}, format='json').status_code, 200)
         proposal = self.ok(self.client.post(path, payload, format='json'))
-        self.assertEqual((proposal['amount_raw'], proposal['coin_units_per_coin']), (1000, 100))
+        self.assertEqual((proposal['amount_raw'], proposal['coin_units_per_coin']), (amount, 100))
         self.assertEqual([(row['amount_raw'], row['coin_units_per_coin']) for row in proposal['refund_sources']],
-                         [(1, 100), (999, 100)])
+                         [(1, 100), (amount - 1, 100)])
         decide = f'/api/orders/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
         for user in (self.boss, self.provider):
             self.login(user)
-            self.ok(self.client.post(decide, {'accepted': True}, format='json'))
+            signed = self.ok(self.client.post(decide, {'accepted': True}, format='json'))
+            self.assertEqual((signed['amount_raw'], signed['coin_units_per_coin']), (amount, 100))
         self.login(self.admin)
+        ready = self.ok(self.client.get(path))[0]
+        self.assertTrue(ready['execution_available'])
+        self.assertEqual(ready['provider_income_retained_raw'], max(930 - amount, 0))
         execute = f'{path}{proposal["id"]}/execute/'
         result = self.ok(self.client.post(execute, {}, format='json'))
         receipt = result['execution_receipt']
-        self.assertEqual((receipt['amount_raw'], receipt['wallet_amount'], receipt['coin_units_per_coin']), (1000, 1000, 100))
+        self.assertEqual((receipt['amount_raw'], receipt['wallet_amount'], receipt['coin_units_per_coin']), (amount, amount, 100))
         refund = payment.refund_records.get()
+        addon_recovery, main_recovery = min(930, amount), max(amount - 930, 0)
         self.assertEqual((refund.addon_pending_deduction, refund.main_pending_deduction,
-                          refund.wallet_deduction, refund.deposit_deduction), (93, 7, 0, 0))
+                          refund.wallet_deduction, refund.deposit_deduction), (addon_recovery // 10, main_recovery // 10, 0, 0))
         self.assertEqual(list(payment.allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
-                         [(1, 1), (999, 999)])
+                         [(1, 1), (amount - 1, amount - 1)])
         buyer.refresh_from_db()
-        self.assertEqual(buyer.balance, 1000)
-        self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '加购全退'}, format='json'))
+        self.assertEqual(buyer.balance, amount)
+        self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '加购原路退款'}, format='json'))
         self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
         stored_sources = refund.proposal.source_plan
         wrong_sources = [{**part, 'amount_raw': part['amount_raw'] + delta} for part, delta in zip(stored_sources, (1, -1))]
@@ -1605,6 +1618,33 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
         self.assertNotEqual(self.client.post(execute, {}, format='json').status_code, 200)
         OrderAddonRefundProposal.objects.filter(pk=refund.proposal_id).update(source_plan=stored_sources)
+        if amount < 1000:
+            with transaction.atomic():
+                first, second = payment.allocations.order_by('pk')
+                payment.allocations.filter(pk=first.pk).update(refunded_amount=0)
+                payment.allocations.filter(pk=second.pk).update(refunded_amount=amount)
+                self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
+                transaction.set_rollback(True)
+            with self.subTest(evidence='another order segment'), transaction.atomic():
+                self.service.price = 40
+                self.service.save(update_fields=['price'])
+                self.login(self.boss)
+                another = self.ok(self.client.post('/api/orders/create/', {
+                    'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+                    'support_contact_id': self.card.pk, 'client_request_id': 'precise-addon-other-segment',
+                }, format='json'))['id']
+                other_segment = OrderParticipationSegment.objects.get(attribution__order_id=another)
+                refund.earning_deductions.update(segment=other_segment)
+                self.login(self.admin)
+                self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
+                transaction.set_rollback(True)
+            with self.subTest(evidence='refund and credit unit'), transaction.atomic():
+                credit = refund.buyer_transaction
+                type(refund).objects.filter(pk=refund.pk).update(buyer_coin_units_per_coin=10)
+                Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10,
+                    amount=amount // 10, balance_after=credit.balance_before + amount // 10)
+                self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
+                transaction.set_rollback(True)
         self.login(self.provider)
         self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
             'completion_image': flow.screenshot(),
@@ -1616,22 +1656,36 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(confirm_due_consumption(), 0)
         recipient.refresh_from_db()
         shop.refresh_from_db()
-        self.assertEqual((recipient.balance, shop.balance), (1325, 175))
-        self.assertEqual(payment.settlements.get().amount, 0)
+        self.assertEqual((recipient.balance, shop.balance), (2325 - amount, 175))
+        addon_settlement = payment.settlements.get()
+        self.assertEqual(addon_settlement.amount, 930 - addon_recovery)
+        if amount == 500:
+            self.assertEqual((addon_settlement.income_transaction.amount, addon_settlement.shop_income_transaction.amount),
+                             (430, 70))
+            main_settlement = order.precise_settlement.shares.get()
+            self.assertEqual(main_settlement.income_transaction.amount, 1395)
         self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
         self.assertEqual(_verified_addon_costs([payment], payment.paid_at, timezone.now() + timedelta(seconds=1)),
-                         {'provider': -7, 'gift_compensation': 0})
+                         {'provider': (930 - amount) // 10, 'gift_compensation': 0})
         consumption = payment.consumption
         _verify_payment_and_refund_history(consumption)
-        self.assertEqual(_denial_baseline(consumption)[2], 100)
+        self.assertEqual((consumption.paid_units, consumption.refunded_units, consumption.refunded_principal_units),
+                         (100, amount // 10, amount // 10))
+        if amount == 1000:
+            self.assertEqual(_denial_baseline(consumption)[2], 100)
+        else:
+            points = consumption.license_decisions['points']
+            self.assertEqual(points['refunded_principal_at_decision'], 50)
+            self.assertGreater(consumption.awarded_points, 0)
+            self.assertEqual(consumption.awarded_points, points['points_at_decision_hundredths'])
         day = timezone.localdate().isoformat()
         roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
         self.assertEqual((roi['provider_cost_fen'], roi['realized_shop_income_fen'], roi['unknown_cost_order_ids']),
-                         (132, 17, []))
+                         ((2325 - amount) // 10, 17, []))
         self.login(self.provider)
         breakdown = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
-        self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', 1325))
-        self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], 0)
+        self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', 2325 - amount))
+        self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], 930 - addon_recovery)
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
 
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True)

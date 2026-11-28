@@ -109,12 +109,13 @@ def _remaining(payment):
     return payment.business_amount(total)
 
 
-def _source_plan(payment, amount):
+def _source_plan(payment, amount, *, original_allocations=None):
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
-    allocations = list(payment.allocations.order_by('pk'))
+    allocations = list(payment.allocations.order_by('pk')) if original_allocations is None else original_allocations
     units = payment.coin_units_per_coin
     try:
-        planned = plan_refund([RefundablePart(row.pk, row.kind, row.amount, row.refunded_amount)
+        planned = plan_refund([RefundablePart(row.pk, row.kind, row.amount,
+                                            row.refunded_amount if original_allocations is None else 0)
                                for row in allocations], payment.funding_amount(amount))
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
@@ -311,9 +312,9 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
     production = production or (transferred and 0 < proposal.amount <= _remaining(payment))
     units = payment.coin_units_per_coin
     if units != LEGACY_COIN_UNITS:
-        from .precise_addon import refundable
+        from .precise_addon import first_refund_deductions, refundable
         production = (proposal.case.addon_payment_id == payment.pk
-                      and proposal.amount == payment.intent.amount and refundable(order, payment))
+                      and first_refund_deductions(payment, proposal.amount) is not None and refundable(order, payment))
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
@@ -464,10 +465,10 @@ class StaffAddonRefundProposalView(APIView):
         if amount > _remaining(payment):
             raise ValidationError('退款金额超过加购未退款金额')
         if units != LEGACY_COIN_UNITS:
-            from .precise_addon import refundable
+            from .precise_addon import first_refund_deductions, refundable
             if (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]
-                    or amount != payment.intent.amount or not refundable(order, payment)):
-                raise ValidationError('当前百分位加购仅支持未结算的原本金全退')
+                    or first_refund_deductions(payment, amount) is None or not refundable(order, payment)):
+                raise ValidationError('当前退款须为未结算的原本金首退，部分退款须由本笔加购待结收益覆盖')
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible
