@@ -242,16 +242,18 @@ def _manifest_main(order, account, segments, unknowns):
     record_valid = False
     if settlement:
         amount = _integer(settlement.amount)
-        tx = settlement.income_transaction
-        tx_valid = (amount == 0 and tx is None) or (
-            amount is not None and amount > 0 and _valid_income_tx(
-                tx, order=order, account_id=account.pk, amount=amount))
+        from .segment_settlement import verify_person_posting
+        try:
+            verify_person_posting(order, settlement)
+            tx_valid = amount is not None
+        except SettlementError:
+            tx_valid = False
         record_valid = bool(hash_valid and person_plan and amount == person_income
             and settlement.segment_ids == person_segment_ids and _report_versions_match(settlement)
             and tx_valid)
-        if tx_valid:
+        if tx_valid and (record_valid or manifest.legacy_wallet_cutover is None):
             posted = amount
-        else:
+        if not tx_valid:
             unknowns.append(_unknown('PERSON_INCOME_TRANSACTION_INVALID',
                 '本人主单收益入账流水待核对'))
         if not record_valid:
@@ -818,7 +820,7 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
     status = _status(totals['net_income_raw'], totals['pending_income_raw'],
         totals['frozen_income_raw'], totals['posted_income_raw'], unknowns)
     store = current_store()
-    return {
+    data = {
         'order_id': order.pk,
         'order_no': order.order_no,
         'store_slug': store.slug if store else None,
@@ -852,6 +854,15 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
         'transaction_refs': person_transactions,
         'unknown_items': unknowns,
     }
+    if manifest and manifest.legacy_wallet_cutover is not None:
+        from .amount_contract import order_amount_units
+        if order_amount_units() == COIN_HUNDREDTHS:
+            data['coin_units_per_coin'] = COIN_HUNDREDTHS
+            for row in (data['totals'], data['person_settlement'], *data['main_segments'], *data['addon_earnings']):
+                for field, amount in row.items():
+                    if field.endswith('_raw') and amount is not None:
+                        row[field] = convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    return data
 
 
 def _response(payload, *, status=200):

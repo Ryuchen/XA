@@ -1009,6 +1009,7 @@ class OrderSegmentSettlementManifest(models.Model):
     order = models.OneToOneField(Order, on_delete=models.PROTECT, related_name='segment_settlement_manifest')
     plan = models.JSONField()
     plan_hash = models.CharField(max_length=64)
+    legacy_wallet_cutover = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     finalized_at = models.DateTimeField(null=True, blank=True)
     inviter_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,

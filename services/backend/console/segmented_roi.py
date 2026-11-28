@@ -62,12 +62,14 @@ def _costs(order_id, start, end, *, points_addon_refund=False):
             payments = list(order.transactions.filter(tx_type='PAY', status='SUCCESS', amount__lt=0,
                 reversal_of__isnull=True).select_related('wallet'))
             sources = list(OrderFundingAllocation.objects.filter(order=order).select_related('lot').order_by('pk'))
+            cutover = manifest.legacy_wallet_cutover
+            default_verified = bool(order.settled_at and cutover and cutover['funding']['source_kind'] == 'default')
             if (len(payments) != 1 or payments[0].amount != -order.amount
                     or payments[0].wallet.account_id != order.customer_account_id
                     or payments[0].wallet.user_id != order.customer_id or payments[0].reversals.exists()
                     or payments[0].balance_after != payments[0].balance_before + payments[0].amount
-                    or order.funding_terms is None or not sources
-                    or sum(row.amount for row in sources) != order.amount or any(row.refunded_amount for row in sources)):
+                    or (not default_verified and (order.funding_terms is None or not sources
+                        or sum(row.amount for row in sources) != order.amount or any(row.refunded_amount for row in sources)))):
                 return None
             validate_order_funding_sources(order, sources)
             referral = paid_referral_credits(order, list(order.transactions.filter(status='SUCCESS',

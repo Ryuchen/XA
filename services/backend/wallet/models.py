@@ -278,6 +278,7 @@ class SettlementClockEvidence(models.Model):
         REVIEW = 'REVIEW', '报单审核'
         PLAN = 'PLAN', '结算计划'
         PERSON = 'PERSON', '逐人结算'
+        CUTOVER = 'CUTOVER', '钱包入账单位切换'
         ADDON = 'ADDON', '加购逐段结算'
         FINALIZE = 'FINALIZE', '整单结算'
         FREEZE = 'FREEZE', '收益冻结'

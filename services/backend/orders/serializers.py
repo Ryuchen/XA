@@ -477,7 +477,10 @@ class OrderSerializer(EntityNumberModelSerializer):
         if segmented:
             return 'SETTLED' if amount is not None else 'REVIEW'
         if transfer_income_pending(obj, account_id):
-            return 'REVIEW'
+            from .models import OrderSegmentSettlementManifest
+            if account_id or not OrderSegmentSettlementManifest.objects.filter(
+                    order=obj, legacy_wallet_cutover__isnull=False).exists():
+                return 'REVIEW'
         return order_settlement_status(obj)
     cancel_coupon_nonrefundable = serializers.SerializerMethodField()
     def get_cancel_coupon_nonrefundable(self, obj):

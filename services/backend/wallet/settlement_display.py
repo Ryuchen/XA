@@ -112,6 +112,10 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             if expected_account_users:
                 legacy_accounts = dict(LegacyAccountMap.objects.filter(legacy_user_id__in=expected_account_users)
                                        .values_list('legacy_user_id', 'account_id'))
+        from orders.models import OrderSegmentSettlementManifest
+        matured_ids = [order.pk for order in chunk if order.settled_at and order.pk in eligible_ids]
+        cutover_manifests = {row.order_id: row for row in OrderSegmentSettlementManifest.objects.filter(
+            order_id__in=matured_ids, legacy_wallet_cutover__isnull=False)}
         for order in chunk:
             if hasattr(order, '_display_precise_projection'):
                 del order._display_precise_projection
@@ -124,6 +128,7 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             order._display_completion_return = order.pk in completion_return_ids
             order._display_legacy_accounts = legacy_accounts
             order._display_subsidies = subsidies[order.pk]
+            order._display_segment_cutover_manifest = cutover_manifests.get(order.pk)
             order._display_order_only = bool(order_list_only and order.pk in eligible_ids and order.pk not in detailed_ids)
 
 
@@ -185,7 +190,7 @@ def order_settlement_status(order):
     try:
         return _order_settlement_status(order)
     finally:
-        for name in ('_display_has_direct', '_display_shares', '_display_entries', '_display_has_refund', '_display_legacy_accounts', '_display_subsidies', '_display_points_evidence', '_display_order_only'):
+        for name in ('_display_has_direct', '_display_shares', '_display_entries', '_display_has_refund', '_display_legacy_accounts', '_display_subsidies', '_display_points_evidence', '_display_order_only', '_display_segment_cutover_manifest'):
             delattr(order, name)
 
 
@@ -398,6 +403,15 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
 
 
 def _order_settlement_status(order):
+    manifest = order._display_segment_cutover_manifest
+    if manifest is not None:
+        from orders.segment_settlement import verify_finalized
+        from orders.settlement import SettlementError
+        try:
+            verify_finalized(order, manifest)
+        except SettlementError:
+            return REVIEW
+        return SETTLED
     refunded = _precise_refunded_share(order)
     if refunded:
         return SETTLED if refunded.settled_at else WAITING

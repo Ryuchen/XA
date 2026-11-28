@@ -1632,6 +1632,160 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     [('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100), ('INCOME', 930, 100), ('SHOP_INCOME', 70, 100)])
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
+    def test_transferred_service_finishes_after_the_wallet_cutover(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from common.mysql_test_support import mysql_settlement_time
+        from console.segmented_roi import costs
+        from engagement.models import ConsumptionConfirmation
+        from engagement.tasks import confirm_due_consumption
+        from orders.models import Order, OrderSegmentSettlementManifest
+        from orders.segment_settlement import settle_due_segment_people, verify_finalized
+        from orders.tests.test_segment_settlement_credit import SegmentSettlementCreditTest
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.models import PreciseEarningsDeposit, WalletBookWriteGate, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+            SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
+            PRESTART_SCOPE_SNAPSHOT_ENABLED=True, PRESTART_HANDOFF_ENABLED=True,
+            ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, DEFAULT_PRINCIPAL_SERVICE_FUNDING_ENABLED=True,
+            DEFAULT_PRINCIPAL_SEGMENTS_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+            PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+        for store, host, partly_paid in ((left, 'sl.esports.club', True), (right, 'xa.esports.club', False)):
+            with self.subTest(store=store.slug):
+                StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+                fixture = SegmentSettlementCreditTest(methodName='test_income_deposit_uses_payment_snapshot_and_links_both_ledger_sides')
+                fixture.client = APIClient(HTTP_HOST=host)
+                self.addCleanup(fixture.doCleanups)
+                with store_context(store):
+                    WalletBookWriteGate.objects.get_or_create(pk=1)
+                    fixture.setUp()
+                    profile = fixture.provider.escort_profile
+                    profile.deposit_paid = 0
+                    profile.save(update_fields=['deposit_paid'])
+                    with override_settings(DEFAULT_PRINCIPAL_SERVICE_FUNDING_ENABLED=partly_paid):
+                        order, replacement, old, new = fixture.finished_order()
+                    original_payment = order.transactions.values_list('id', 'amount', 'coin_units_per_coin').get(tx_type='PAY')
+                    self.assertEqual(original_payment[1:], (-10000, 10))
+                    if partly_paid:
+                        self.assertEqual(list(order.funding_allocations.values_list('kind', 'amount')), [('PREPAID', 10000)])
+                    else:
+                        self.assertEqual(order.default_points_snapshot.coin_units_per_coin, 10)
+                        self.assertFalse(order.funding_allocations.exists())
+                    fixture.submit_and_approve(order, old, fixture.provider)
+                    if partly_paid:
+                        fixture.mature(order)
+                        with mysql_settlement_time(fixture.settlement_time), transaction.atomic():
+                            locked = Order.objects.select_for_update().get(pk=order.pk)
+                            self.assertEqual(settle_due_segment_people(locked), [fixture.provider.pk])
+                        original_manifest = OrderSegmentSettlementManifest.objects.get(order=order)
+                        self.assertEqual(original_manifest.people.get().income_transaction.amount, 3200)
+                        self.assertIsNone(original_manifest.finalized_at)
+                    fixture.submit_and_approve(order, new, replacement)
+                    fixture.mature(order)
+                    self.assertTrue(pause_wallet_writes('segment-wallet-cutover'))
+                    self.assertTrue(convert_live_wallets(pause_request_id='segment-wallet-cutover')['changed'])
+                    self.assertTrue(resume_wallet_writes('segment-wallet-cutover', expected_coin_units=100))
+                    with mysql_settlement_time(fixture.settlement_time):
+                        if partly_paid:
+                            with transaction.atomic():
+                                paid = original_manifest.people.get()
+                                Transaction.objects.filter(pk=paid.income_transaction_id).update(coin_units_per_coin=100)
+                                with self.assertLogs('engagement.tasks', level='ERROR'):
+                                    self.assertEqual(confirm_due_consumption(), 0)
+                                self.assertEqual(original_manifest.people.count(), 1)
+                                self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+                                transaction.set_rollback(True)
+                            with transaction.atomic():
+                                platform_wallet = get_platform_wallet()
+                                Transaction.objects.create(wallet=platform_wallet, order=order, tx_type='DEPOSIT_INCOME',
+                                    coin_units_per_coin=10, amount=1, balance_before=1920, balance_after=1921)
+                                with self.assertLogs('engagement.tasks', level='ERROR'):
+                                    self.assertEqual(confirm_due_consumption(), 0)
+                                self.assertEqual(original_manifest.people.count(), 1)
+                                self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+                                transaction.set_rollback(True)
+                        self.assertEqual(confirm_due_consumption(), 1)
+                        self.assertEqual(confirm_due_consumption(), 0)
+                        order.refresh_from_db()
+                        manifest = OrderSegmentSettlementManifest.objects.get(order=order)
+                        proof = manifest.legacy_wallet_cutover
+                        self.assertEqual(proof['funding']['payment_id'], original_payment[0])
+                        self.assertEqual(proof['funding']['source_kind'], 'selected' if partly_paid else 'default')
+                        self.assertEqual(proof['legacy_people'], [original_manifest.people.order_by('pk').first().pk] if partly_paid else [])
+                        if partly_paid:
+                            self.assertEqual((manifest.pk, manifest.plan_hash), (original_manifest.pk, original_manifest.plan_hash))
+                        with transaction.atomic():
+                            verify_finalized(order, manifest)
+                        self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 10000)
+                        self.assertEqual(order.transactions.values_list('id', 'amount', 'coin_units_per_coin').get(tx_type='PAY'), original_payment)
+                        self.assertEqual(list(order.transactions.filter(tx_type__in=('INCOME', 'DEPOSIT', 'DEPOSIT_INCOME', 'SHOP_INCOME'))
+                            .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                            ([('INCOME', 3200, 10), ('DEPOSIT', -1920, 10), ('DEPOSIT_INCOME', 1920, 10)] if partly_paid
+                             else [('INCOME', 32000, 100), ('DEPOSIT', -19200, 100), ('DEPOSIT_INCOME', 19200, 100)]) + [
+                             ('INCOME', 48000, 100), ('DEPOSIT', -28800, 100), ('DEPOSIT_INCOME', 28800, 100),
+                             ('SHOP_INCOME', 20000, 100)])
+                        new_wallet = Wallet.objects.get(user=replacement)
+                        self.assertEqual((new_wallet.balance, get_platform_wallet().balance), (19200, 68000))
+                        posting = PreciseEarningsDeposit.objects.get(income_transaction__order=order, profile__user=replacement)
+                        self.assertEqual((posting.paid_before, posting.paid_after), (0, 28800))
+                        paid_at = order.transactions.get(tx_type='PAY').created_at
+                        period = (paid_at, paid_at + timedelta(days=1))
+                        self.assertEqual(costs(order.pk, *period), {'provider': 8000, 'referral': 0, 'gift_compensation': 0})
+                        fixture.login(replacement)
+                        detail_path = f'/api/orders/orders/{order.pk}/'
+                        booked = fixture.ok(fixture.client.get(detail_path))
+                        self.assertEqual((booked['settlement_status'], booked['expected_income'], booked['coin_units_per_coin']),
+                                         ('SETTLED', 48000, 100))
+                        breakdown_path = f'{detail_path}settlement-breakdown/'
+                        breakdown = fixture.ok(fixture.client.get(breakdown_path))
+                        self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw'],
+                                          breakdown['person_settlement']['income_transaction']['amount_raw']), (100, 48000, 48000))
+                        with transaction.atomic():
+                            Transaction.objects.filter(pk=posting.income_transaction_id).update(coin_units_per_coin=10)
+                            damaged = fixture.ok(fixture.client.get(detail_path))
+                            self.assertEqual((damaged['settlement_status'], damaged['expected_income']), ('REVIEW', None))
+                            self.assertIsNone(costs(order.pk, *period))
+                            transaction.set_rollback(True)
+                        with transaction.atomic():
+                            Transaction.objects.filter(pk=posting.income_transaction_id).update(created_at=paid_at - timedelta(seconds=1))
+                            self.assertEqual(fixture.ok(fixture.client.get(detail_path))['settlement_status'], 'REVIEW')
+                            self.assertIsNone(costs(order.pk, *period))
+                            transaction.set_rollback(True)
+                        with transaction.atomic():
+                            Transaction.objects.create(wallet=new_wallet, order=order, tx_type='INCOME',
+                                coin_units_per_coin=100, amount=1, balance_before=19200, balance_after=19201)
+                            self.assertEqual(fixture.ok(fixture.client.get(detail_path))['settlement_status'], 'REVIEW')
+                            self.assertIsNone(costs(order.pk, *period))
+                            transaction.set_rollback(True)
+                        fixture.login(fixture.boss)
+                        boss_view = fixture.ok(fixture.client.get(detail_path))
+                        self.assertEqual((boss_view['settlement_status'], boss_view['amount'], boss_view['coin_units_per_coin']),
+                                         ('SETTLED', 100000, 100))
+                        fixture.login(fixture.admin)
+                        admin_path = f'/api/admin/orders/{order.pk}/'
+                        staff_view = fixture.ok(fixture.client.get(admin_path))
+                        self.assertEqual((staff_view['settlement_status'], staff_view['shop_income']), ('SETTLED', 20000))
+                        with transaction.atomic():
+                            Transaction.objects.filter(pk=manifest.store_transaction_id).update(coin_units_per_coin=10)
+                            damaged = fixture.ok(fixture.client.get(admin_path))
+                            self.assertEqual((damaged['settlement_status'], damaged['shop_income']), ('REVIEW', None))
+                            self.assertIsNone(costs(order.pk, *period))
+                            transaction.set_rollback(True)
+
     def test_open_single_grab_timeout_waits_for_store_book_and_recovers_the_same_round(self):
         self.exercise_open_grab_timeout()
 

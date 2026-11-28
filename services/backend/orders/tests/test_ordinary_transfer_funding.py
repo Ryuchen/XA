@@ -1,4 +1,5 @@
 from unittest import skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.conf import settings
@@ -115,10 +116,11 @@ class OrdinaryTransferFundingTest(APITransactionTestCase):
         with store_context(resolve_store()):
             self.assertEqual(actual_settle(), [])
             self.mature(order)
-            self.assertCountEqual(actual_settle(), [self.provider.pk, replacement.pk])
-            self.assertEqual(actual_settle(), [])
-            from engagement.confirmation import process_order
-            self.assertTrue(process_order(order.pk))
+            with patch('django.utils.timezone.now', return_value=self.settlement_time):
+                self.assertCountEqual(actual_settle(), [self.provider.pk, replacement.pk])
+                self.assertEqual(actual_settle(), [])
+                from engagement.confirmation import process_order
+                self.assertTrue(process_order(order.pk))
         self.assertEqual(Transaction.objects.filter(order=order, tx_type='INCOME').count(), 2)
 
     def test_transfer_rebuilds_gift_funding_and_waits_before_any_wallet_credit(self):
@@ -157,11 +159,12 @@ class OrdinaryTransferFundingTest(APITransactionTestCase):
             self.assertEqual((order.provider_income, order.shop_income, order.settlement_store_funding),
                              (8000, 1000, 0))
             from orders.segment_settlement import verify_finalized
-            with transaction.atomic():
-                verify_finalized(order, OrderSegmentSettlementManifest.objects.get(order=order))
-            from engagement.confirmation import process_order
+            with patch('django.utils.timezone.now', return_value=self.settlement_time):
+                with transaction.atomic():
+                    verify_finalized(order, OrderSegmentSettlementManifest.objects.get(order=order))
+                from engagement.confirmation import process_order
+                self.assertTrue(process_order(order.pk))
             from engagement.models import ConsumptionConfirmation
-            self.assertTrue(process_order(order.pk))
             self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 10000)
         self.assertEqual(Transaction.objects.filter(order=order, tx_type='INCOME').count(), 2)
 

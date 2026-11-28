@@ -1,0 +1,151 @@
+"""Tie new wallet credits to an unchanged legacy segment settlement plan."""
+
+from django.utils.dateparse import parse_datetime
+from rest_framework.exceptions import ValidationError
+
+from engagement.default_funding_refunds import verified_sources
+from engagement.models import DefaultPaymentPointsSnapshot
+from wallet.models import (PreciseEarningsDeposit, RefundDepositDeficit, RefundDepositRecoveryPermit,
+                           Transaction, new_wallet_coin_units)
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from wallet.settlement_clocks import record, require_clock, verify as verify_clock
+
+from .models import OrderParticipationSegment, OrderPlatformSubsidy, OrderSegmentFinancialCoverage
+from .settlement import SettlementError
+
+
+def _original_principal(order):
+    from .direct_payment_models import DirectPaymentIntent
+    from .negotiation_zero import marked_execution_id
+    from .points_service_payment import needs_integrated_processing
+    from .principal_segments import enabled_for_order
+
+    if (order.settlement_mode != order.SettlementMode.REPORT_APPROVAL or order.is_gift_snapshot
+            or order.amount <= 0 or order.original_amount != order.amount or order.source_order_id
+            or not order.customer_account_id or not order.business_cycle or order.inviter_account_id
+            or order.inviter_id or order.inviter_commission or order.payment_status != order.PaymentStatus.PAID
+            or needs_integrated_processing(order) or order.refund_records.exists() or marked_execution_id(order)
+            or order.transactions.filter(status=Transaction.Status.SUCCESS,
+                tx_type__in=(Transaction.TxType.REFUND, Transaction.TxType.EARNINGS_FREEZE,
+                             Transaction.TxType.EARNINGS_RELEASE)).exists()
+            or order.addon_intents.filter(payment__isnull=False).exists()
+            or OrderPlatformSubsidy.objects.filter(order=order).exists()
+            or DirectPaymentIntent.objects.filter(order=order).exists()
+            or not OrderSegmentFinancialCoverage.objects.filter(attribution__order=order,
+                source='WALLET_NO_POINTS', deal_amount=order.amount).exists()):
+        return None
+    payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY).select_related('wallet')[:2])
+    if len(payments) != 1:
+        return None
+    payment = payments[0]
+    if (payment.coin_units_per_coin != LEGACY_COIN_UNITS or payment.amount != -order.amount
+            or payment.status != Transaction.Status.SUCCESS or payment.wallet.account_id != order.customer_account_id
+            or payment.wallet.user_id != order.customer_id or payment.balance_after < 0
+            or payment.balance_before + payment.amount != payment.balance_after
+            or payment.reversal_of_id or payment.reversals.exists()):
+        return None
+    if order.funding_terms is not None:
+        if (not isinstance(order.funding_terms, dict)
+                or order.funding_terms.get('coin_units_per_coin', LEGACY_COIN_UNITS) != LEGACY_COIN_UNITS
+                or not enabled_for_order(order)):
+            return None
+        source_kind = 'selected'
+        sources = list(order.funding_allocations.order_by('pk').values_list('pk', 'lot_id', 'amount'))
+    else:
+        snapshot = DefaultPaymentPointsSnapshot.objects.filter(order=order, coin_units_per_coin=LEGACY_COIN_UNITS).first()
+        if not snapshot or order.funding_allocations.exists():
+            return None
+        try:
+            rows = verified_sources(order, snapshot, lock=False)
+        except (ValidationError, ValueError):
+            return None
+        if any(row.kind != 'PREPAID' or row.refunded_amount for row in rows):
+            return None
+        source_kind = 'default'
+        sources = [(row.pk, row.allocation.lot_id, row.amount) for row in rows]
+    return {'payment_id': payment.pk, 'payment_units': payment.coin_units_per_coin,
+            'paid_amount': -payment.amount, 'payment_at': payment.created_at.isoformat(),
+            'buyer_account_id': order.customer_account_id,
+            'buyer_cycle': order.business_cycle, 'source_kind': source_kind, 'sources': [list(row) for row in sources]}
+
+
+def supports_cutover(order):
+    return _original_principal(order) is not None
+
+
+def verify_cutover(order, manifest):
+    """Return the IDs of already paid legacy recipients, or None for an old plan."""
+    proof = manifest.legacy_wallet_cutover
+    if proof is None:
+        return None
+    funding = _original_principal(order)
+    if (not isinstance(proof, dict) or proof.get('version') != 1 or proof.get('funding') != funding
+            or not funding or manifest.order_id != order.pk or proof.get('plan_hash') != manifest.plan_hash
+            or not isinstance(manifest.plan, dict)
+            or 'points_funding' in manifest.plan or 'ordinary_transfer_funding' in manifest.plan):
+        raise SettlementError('逐段结算的原付款与钱包切换凭证待核对')
+    at = proof.get('recorded_at')
+    prior = proof.get('legacy_people')
+    try:
+        observed = parse_datetime(at) if isinstance(at, str) else None
+    except ValueError:
+        observed = None
+    if (not observed or observed.utcoffset() is None or observed < parse_datetime(funding['payment_at'])
+            or not isinstance(prior, list)
+            or any(type(pk) is not int or pk <= 0 for pk in prior) or len(set(prior)) != len(prior)):
+        raise SettlementError('逐段结算的钱包切换时点或原到账记录待核对')
+    rows = manifest.people.order_by('pk').values_list('pk', 'settled_at')
+    if ([pk for pk, _ in rows if pk in prior] != prior
+            or any(posted > observed if pk in prior else posted < observed for pk, posted in rows)):
+        raise SettlementError('逐段结算的原到账记录与钱包切换时点不一致')
+    verify_clock(order, 'MANIFEST', manifest.pk, 'CUTOVER', observed, require_clock())
+    return set(prior)
+
+
+def capture_cutover(order, manifest, clock):
+    """Append the posting unit boundary without changing the original plan or credits."""
+    if manifest.legacy_wallet_cutover is not None:
+        return verify_cutover(order, manifest) is not None
+    if new_wallet_coin_units() != COIN_HUNDREDTHS:
+        return False
+    if 'points_funding' in manifest.plan or 'ordinary_transfer_funding' in manifest.plan:
+        return False
+    funding = _original_principal(order)
+    if not funding:
+        return False
+    manifest.legacy_wallet_cutover = {'version': 1, 'funding': funding, 'plan_hash': manifest.plan_hash,
+        'recorded_at': clock.at.isoformat(), 'legacy_people': list(manifest.people.order_by('pk').values_list('pk', flat=True))}
+    manifest.save(update_fields=['legacy_wallet_cutover'])
+    record(order, 'MANIFEST', manifest.pk, 'CUTOVER', clock)
+    return True
+
+
+def require_recipient(order, person, profile, cycle):
+    segments = list(OrderParticipationSegment.objects.filter(pk__in=person.segment_ids,
+        attribution__order=order, provider_account_id=person.account_id).values_list('provider_business_cycle', flat=True))
+    if (not cycle or segments != [cycle] * len(person.segment_ids)
+            or RefundDepositDeficit.objects.filter(account_id=person.account_id, remaining__gt=0).exists()
+            or RefundDepositRecoveryPermit.objects.filter(profile=profile, closed_at__isnull=True).exists()):
+        raise SettlementError('逐段结算陪玩原周期或押金补差待核对')
+
+
+def precise_deposit_pair(order, income, segment_ids):
+    """Read the deduction already made alongside this exact credit."""
+    if not income:
+        return None, None
+    posting = PreciseEarningsDeposit.objects.filter(income_transaction=income).select_related(
+        'profile', 'provider_transaction', 'store_transaction__wallet__user').first()
+    if not posting:
+        return None, None
+    from wallet.precise_earnings_deposit import verify_earnings_deposit
+    cycles = set(OrderParticipationSegment.objects.filter(pk__in=segment_ids,
+        attribution__order=order, provider_account_id=income.wallet.account_id).values_list('provider_business_cycle', flat=True))
+    if cycles != {posting.account_business_cycle}:
+        raise SettlementError('逐段收益抵扣押金的原履约周期待核对')
+    if not income.created_at <= posting.provider_transaction.created_at <= posting.store_transaction.created_at:
+        raise SettlementError('逐段收益抵扣押金的配对时点待核对')
+    try:
+        verify_earnings_deposit(posting)
+    except ValueError as exc:
+        raise SettlementError('逐段收益抵扣押金的配对流水待核对') from exc
+    return posting.provider_transaction, posting.store_transaction

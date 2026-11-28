@@ -774,6 +774,12 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
                 or getattr(settings, 'ORDINARY_TRANSFER_REFUND_SETTLEMENT_INTERNAL_TESTING', False)):
             return []
         return settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
+    if has_service_transfer and order.funding_terms is not None:
+        from .segment_wallet_cutover import supports_cutover
+        if supports_cutover(order):
+            from .segment_settlement import enabled as segment_enabled, settle_due_segment_people
+            return (settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
+                    if segment_enabled(order) else [])
     from .points_checkout_test import ordinary_settlement_enabled
     if order.funding_terms is not None and not order.is_gift_snapshot and not order.source_order_id:
         from .points_settlement_test import settle_points_order

@@ -553,8 +553,11 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
         data = super().to_representation(obj)
         from orders.segment_financial_capture import transfer_income_pending
         if transfer_income_pending(obj):
-            for field in ('provider_income', 'inviter_commission', 'shop_income'):
-                data[field] = None
+            from orders.models import OrderSegmentSettlementManifest
+            if data['settlement_status'] != 'SETTLED' or not OrderSegmentSettlementManifest.objects.filter(
+                    order=obj, legacy_wallet_cutover__isnull=False).exists():
+                for field in ('provider_income', 'inviter_commission', 'shop_income'):
+                    data[field] = None
         from orders.amount_contract import project_order_amounts
         data = project_order_amounts(data, self.context)
         from orders.points_service_payment import uses_native_payment
