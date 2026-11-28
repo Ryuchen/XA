@@ -205,6 +205,135 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 get_wallet(account=account)
             self.assertFalse(Wallet.objects.filter(account=account).exists())
 
+    def test_live_wallet_conversion_preserves_old_postings_and_restores_the_same_freeze(self):
+        from tempfile import TemporaryDirectory
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+        from club_accounts.tokens import issue_account_tokens
+        from stores.models import StoreDomain
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY, WithdrawalRelease
+        from wallet.precision_upgrade import convert_live_wallets
+
+        left, right = self.stores
+        self.seed(left)
+        self.seed(right, damaged=True)
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+        StoreDomain.objects.update_or_create(hostname='sl.esports.club', defaults={'store': left, 'active': True})
+        with store_context(left):
+            account = ClubAccount.objects.create_account(username='before-unit-upgrade', password='test-only', account_type='PROVIDER')
+            provider_wallet = Wallet.objects.create(pk=61003, account=account, balance=2999, frozen_amount=1001)
+            original = Transaction.objects.create(wallet=provider_wallet, tx_type=Transaction.TxType.WITHDRAW,
+                amount=-1001, balance_before=4000, balance_after=2999, status=Transaction.Status.PENDING)
+            withdrawal = WithdrawRequest.objects.create(account=account, amount=1001, actual_amount=1001,
+                payee_method='WECHAT', payee_account='test', payee_name='隔离用例', transaction=original,
+                account_business_cycle=account.business_cycle, workflow_version=2)
+            Wallet.objects.filter(pk=61001).update(total_recharge=85, total_gift=5)
+            empty_lot = PointFundingLot.objects.create(account_id=Wallet.objects.get(pk=61001).account_id,
+                source_key='empty-old-lot', kind=PointFundingLot.Kind.RECHARGE, remaining=0, gift_remaining=None)
+            observed = self.audit(left)
+            self.assertTrue(observed['balances_verified'])
+            result = convert_live_wallets()
+            self.assertTrue(result['changed'])
+            self.assertEqual(self.audit(left)['wallet_totals'], observed['wallet_totals'])
+            self.assertEqual(SystemConfig.objects.get(key=WALLET_COIN_UNITS_KEY).value, '100')
+            owner_wallet = Wallet.objects.get(pk=61001)
+            lot = PointFundingLot.objects.get(pk=62001)
+            self.assertEqual((owner_wallet.balance, owner_wallet.total_recharge, owner_wallet.total_gift,
+                              lot.remaining, lot.gift_remaining, lot.coin_units_per_coin), (790, 850, 50, 790, 30, 100))
+            empty_lot.refresh_from_db()
+            self.assertEqual((empty_lot.remaining, empty_lot.gift_remaining, empty_lot.coin_units_per_coin), (0, None, 100))
+            self.assertEqual(Wallet.objects.get(pk=61002).balance, 1999)
+            original.refresh_from_db(); withdrawal.refresh_from_db()
+            self.assertEqual((original.amount, original.balance_before, original.balance_after, original.coin_units_per_coin,
+                              withdrawal.amount, withdrawal.coin_units_per_coin), (-1001, 4000, 2999, 10, 1001, 10))
+            self.assertFalse(convert_live_wallets()['changed'])
+            token, _ = issue_account_tokens(account)
+            client = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
+            path = f'/api/wallet/withdraw/{withdrawal.pk}/cancel/'
+            body = {'client_request_id': 'cancel-original-after-wallet-conversion'}
+            with override_settings(ALLOWED_HOSTS=['sl.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+                                   LEGACY_FORCE_AUTH_COMPAT=False):
+                response = client.post(path, body, format='json')
+                self.assertEqual(response.data['code'], 0, response.data)
+                replay = client.post(path, body, format='json')
+                self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED')
+                self.assertEqual(replay.data['fundResult']['data'], response.data['data'])
+            released = WithdrawalRelease.objects.get(withdrawal=withdrawal)
+            provider_wallet.refresh_from_db()
+            self.assertEqual((released.amount, released.coin_units_per_coin, provider_wallet.balance, provider_wallet.frozen_amount),
+                             (10010, 100, 40000, 0))
+            self.assertTrue(self.audit(left)['balances_verified'])
+        with store_context(right):
+            with self.assertRaisesMessage(ValueError, '门店资金余额待核对'):
+                convert_live_wallets()
+            self.assertFalse(SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).exists())
+            self.assertEqual(Wallet.objects.get(pk=61001).coin_units_per_coin, 10)
+            self.assertEqual(PointFundingLot.objects.get(pk=62001).coin_units_per_coin, 10)
+
+    def test_live_wallet_conversion_rolls_back_after_post_write_failure(self):
+        from unittest.mock import patch
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        from wallet.precision_preflight import _snapshot_balances
+        from wallet.precision_upgrade import convert_live_wallets
+
+        left, _ = self.stores
+        self.seed(left)
+        with store_context(left):
+            def check(review_limit):
+                observed = _snapshot_balances(review_limit)
+                if not observed['wallet_counts_by_unit'].get(10):
+                    raise ValueError('测试转换后异常')
+                return observed
+
+            with patch('wallet.precision_upgrade._snapshot_balances', side_effect=check):
+                with self.assertRaisesMessage(ValueError, '测试转换后异常'):
+                    convert_live_wallets()
+            self.assertFalse(SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).exists())
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (79, 10))
+            self.assertEqual(PointFundingLot.objects.values_list('remaining', 'gift_remaining', 'coin_units_per_coin')
+                             .get(pk=62001), (79, 3, 10))
+
+    def test_concurrent_wallet_conversions_apply_the_amount_factor_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from wallet.precision_upgrade import convert_live_wallets
+
+        left, _ = self.stores
+        self.seed(left)
+        ready = Barrier(2, timeout=10)
+
+        def convert():
+            with store_context(left):
+                try:
+                    ready.wait()
+                    return convert_live_wallets()
+                finally:
+                    connections[left.database_alias].close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [future.result(timeout=15) for future in (executor.submit(convert), executor.submit(convert))]
+        self.assertEqual(sorted(item['changed'] for item in results), [False, True])
+        with store_context(left):
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (790, 100))
+            self.assertEqual(PointFundingLot.objects.values_list('remaining', 'gift_remaining', 'coin_units_per_coin')
+                             .get(pk=62001), (790, 30, 100))
+
+    def test_live_wallet_conversion_checks_the_supported_balance_range(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        from wallet.precision_upgrade import convert_live_wallets
+
+        left, _ = self.stores
+        self.seed(left)
+        too_large = 2_147_483_648
+        with store_context(left):
+            Wallet.objects.filter(pk=61001).update(balance=too_large)
+            PointFundingLot.objects.filter(pk=62001).update(remaining=too_large)
+            with self.assertRaisesMessage(ValueError, '钱包或批次余额超出百分位业务范围'):
+                convert_live_wallets()
+            self.assertFalse(SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).exists())
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (too_large, 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):
