@@ -556,12 +556,20 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
             for field in ('provider_income', 'inviter_commission', 'shop_income'):
                 data[field] = None
         from orders.amount_contract import project_order_amounts
-        return project_order_amounts(data, self.context)
+        data = project_order_amounts(data, self.context)
+        from orders.points_service_payment import uses_native_payment
+        precise = data.get('precise_income')
+        if uses_native_payment(obj) and precise and data.get('coin_units_per_coin') == precise['coin_units_per_coin']:
+            data.update(provider_income=precise['provider_income'], shop_income=precise['shop_income'])
+        return data
 
     def get_prestart_handoff_available(self, obj):
         from django.conf import settings
         if (not getattr(settings, 'PRESTART_HANDOFF_ENABLED', False) or obj.status != Order.Status.GRABBED
                 or obj.payment_status != Order.PaymentStatus.PAID or obj.in_service_at or obj.is_gift_snapshot):
+            return False
+        from orders.points_service_payment import uses_native_payment
+        if uses_native_payment(obj):
             return False
         if obj.amount == 0 and getattr(obj, 'platform_subsidy', None):
             from orders.subsidy_wallet import requires_native_subsidy

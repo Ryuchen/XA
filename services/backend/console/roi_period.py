@@ -255,14 +255,16 @@ def period_revenue(start, end):
                 or expected_period[order_id] != actual_period[order_id]):
             invalid.add(order_id)
         elif rows and not expected[order_id] and uses_native_payment(order):
+            from orders.financial_lock import lock_existing_order_money
             from orders.points_service_refund import _plan as verify_points_payment
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order_id)
+                    lock_existing_order_money()
                     receipt, _, _ = verify_points_payment(locked, None, None, history_only=True)
                     if receipt.payment_id != rows[0].pk:
                         invalid.add(order_id)
-            except ValidationError:
+            except (ValidationError, SettlementError):
                 invalid.add(order_id)
         elif rows and not expected[order_id] and needs_precise_source_proof(order, rows[0]):
             try:
@@ -598,8 +600,7 @@ def _precise_service_payment_cost(order_id, start, end):
                 if order.settled_at and verified_order_settlement_display(order) != 'SETTLED':
                     return None
                 payment = order.points_redemption.payment
-                return {'provider': convert_coin_units(funding.provider_income_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-                            if start <= payment.created_at < end else 0,
+                return {'provider': funding.wallet_provider_income if start <= payment.created_at < end else 0,
                         'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0, 'gift_compensation': 0}
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:

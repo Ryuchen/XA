@@ -204,14 +204,10 @@ def _points_shares(order, coverage, assignments, segments):
         raise ValueError('抽成规则无法核对')
     shares = build_provider_shares(receipt.deal_units, specs)
     if uses_native_payment(order):
-        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
-        from .settlement import compute_provider_income
-        if (len(shares) != 1 or modes != {'PERCENT'} or receipt.deal_units != order.original_amount
-                or shares[0].provider_income > receipt.paid_units or order.inviter_id or order.inviter_account_id
-                or compute_provider_income(convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
-                                           commission_rate=shares[0].commission_rate)
-                   != convert_coin_units(shares[0].provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+        from .points_service_payment import verify_native_split
+        if len(shares) != 1:
             raise ValueError('百分位积分付款的原价份额或抽成待核对')
+        verify_native_split(order, receipt, ordered[0], shares[0].provider_income)
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
                         shares=shares, inviter_rate=rate)

@@ -61,7 +61,7 @@ class PointsRealRechargeClosureTest(TestCase):
         self.action_data = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 300}
 
     def create_paid_order(self, *, recharge_gift=0, commission_rate=None, auto_grab=False, team_grab=False,
-                          wallet_cutover=False):
+                          wallet_cutover=False, native_price=8000, native_point_value=2000):
         with store_context(self.second):
             quote_fixture.PointsServiceQuoteTest.setUp(self)
             # The shared quote fixture sets a balance directly. Replace it with
@@ -99,7 +99,7 @@ class PointsRealRechargeClosureTest(TestCase):
             self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='TOPUP').count(), len(recharges))
             self.client = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
-            save_points_terms(group_point_hundredths=10000, group_coin_units=2000,
+            save_points_terms(group_point_hundredths=10000, group_coin_units=native_point_value,
                               max_ratio_basis_points=5000, version=1, audit=lambda *_: None)
             provider = make_provider(deposit_mode='EARNINGS')
             provider_account = get_or_create_account_for_legacy_user(provider)
@@ -114,7 +114,7 @@ class PointsRealRechargeClosureTest(TestCase):
             if wallet_cutover:
                 self.account.boss_type = None
                 self.account.save(update_fields=['boss_type'])
-                self.service.price = 8000
+                self.service.price = native_price
                 self.service.save(update_fields=['price'])
                 options = self.client.post('/api/orders/discount-options-preview/',
                     {'service_id': self.service.pk}, format='json')
@@ -146,14 +146,15 @@ class PointsRealRechargeClosureTest(TestCase):
                 self.assertEqual(quote.data['data']['coin_units_per_coin'], 100)
                 preview = quote.data['data']['points_preview']
                 self.assertEqual((preview['discount_units'], preview['estimated_payable_units'],
-                                  preview['coin_units_per_coin']), (20000, 60000, 100))
+                                  preview['coin_units_per_coin']), (native_point_value * 10,
+                                      (native_price - native_point_value) * 10, 100))
                 create_data['expected_amount'] = quote.data['data']['amount']
             create_data['points_checkout_test_token'] = token
             created = self.client.post('/api/orders/create/', create_data, format='json')
             self.assertEqual(created.data['code'], 0, created.data)
             if wallet_cutover:
                 self.assertEqual(created.data['data']['points_payment'], {'state': 'CONFIRMED', 'points_hundredths': 10000,
-                    'discount_units': 20000, 'coin_units_per_coin': 100})
+                    'discount_units': native_point_value * 10, 'coin_units_per_coin': 100})
                 retry = self.client.post('/api/orders/create/', create_data, format='json')
                 self.assertEqual(retry.data.get('errorCode'), 'FUND_ALREADY_PROCESSED', retry.data)
                 self.assertEqual(retry.data['fundResult'], created.data)
@@ -473,27 +474,36 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         return APIClient(HTTP_HOST=self.admin_host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
 
     def test_new_selected_points_order_posts_provider_and_shop_credits_in_hundredths(self):
+        self.create_paid_order(commission_rate=40, wallet_cutover=True)
+        self.assert_native_settlement(basis=8000, paid=60000, provider=48000, shop=12000)
+
+    def test_new_selected_points_order_posts_fractional_provider_and_shop_income(self):
+        self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10)
+        self.assert_native_settlement(basis=150, paid=1400, provider=1395, shop=5)
+
+    def assert_native_settlement(self, *, basis, paid, provider, shop):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
 
         from rest_framework.exceptions import ValidationError
         from common.mysql_test_support import mysql_settlement_time
+        from console.deposit_points_clearance import verified_initial_person
         from console.roi_period import service_payment_cost
         from engagement.confirmation import process_order
         from orders.models import OrderPointsSettlement
         from orders.points_business_access import service_order
         from orders.points_report_test import verified_report_snapshot
+        from orders.points_service_payment import NATIVE_SPLIT_MARKER
         from orders.points_transfer_refund_access import transfer_capture
         from orders.tests.test_release_flow import screenshot
         from stores.db import transaction
         from wallet.models import ProviderReport
 
-        self.create_paid_order(commission_rate=40, wallet_cutover=True)
         with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
             assignment = self.order.providers.get()
             with transaction.atomic(), service_order(self.order.pk, phase='report'):
                 share = verified_report_snapshot(self.order, assignment.provider_account_id, assignment.provider_id)
-                self.assertEqual((share.incoming_basis, share.income_at_entry), (8000, 4800))
+                self.assertEqual(share.incoming_basis, basis)
             player = APIClient(HTTP_HOST='xa.esports.club',
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
             for action, key in (('start', 'entry_image'), ('complete', 'completion_image')):
@@ -509,7 +519,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertEqual(result.data['code'], 0, result.data)
             result = player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json')
             self.assertEqual(result.data['code'], 0, result.data)
-            admin = self.native_points_staff('dashboard:view', 'report:view', 'report:audit')
+            admin = self.native_points_staff('dashboard:view', 'report:view', 'report:audit', 'order:view')
             report_url = f'/api/admin/reports/{report.pk}/'
             result = admin.post(report_url + 'approve/', {}, format='json')
             self.assertEqual(result.data['code'], 0, result.data)
@@ -520,15 +530,39 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 process_order(self.order.pk)
             ledger = list(self.order.transactions.filter(tx_type__in=['PAY', 'INCOME', 'SHOP_INCOME'])
                           .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin'))
-            self.assertEqual(ledger, [('PAY', -60000, 100), ('INCOME', 48000, 100), ('SHOP_INCOME', 12000, 100)])
+            self.assertEqual(ledger, [('PAY', -paid, 100), ('INCOME', provider, 100), ('SHOP_INCOME', shop, 100)])
             settlement = OrderPointsSettlement.objects.get(order=self.order)
             self.assertEqual((settlement.persons.get().income_transaction.amount, settlement.store_transaction.amount),
-                             (48000, 12000))
+                             (provider, shop))
+            self.order.refresh_from_db()
+            self.assertEqual(verified_initial_person(self.order, assignment), (True, settlement.persons.get()))
             paid_at = settlement.redemption.payment.created_at
             self.assertEqual(service_payment_cost(self.order, paid_at, paid_at + timedelta(seconds=1)),
-                             {'provider': 48000, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+                             {'provider': provider, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
             console = admin.get(report_url).data['data']
-            self.assertEqual((console['payout_amount'], console['coin_units_per_coin']), (48000, 100))
+            self.assertEqual((console['payout_amount'], console['coin_units_per_coin']), (provider, 100))
+            report_list = player.get('/api/wallet/reports/', {'order_id': self.order.pk}).data['data']
+            self.assertEqual((report_list[0]['payout_amount'], report_list[0]['coin_units_per_coin']), (provider, 100))
+            order_url = f'/api/admin/orders/{self.order.pk}/'
+            shown = admin.get(order_url).data['data']
+            self.assertEqual((shown['provider_income'], shown['shop_income'], shown['coin_units_per_coin']),
+                             (provider, shop, 100))
+            with transaction.atomic():
+                current = Order.objects.get(pk=self.order.pk)
+                current.funding_terms[NATIVE_SPLIT_MARKER]['provider_income'] += 1
+                current.save(update_fields=['funding_terms'])
+                self.assertIsNone(admin.get(report_url).data['data']['payout_amount'])
+                self.assertIsNone(admin.get(order_url).data['data']['shop_income'])
+                self.assertIsNone(service_payment_cost(current, paid_at, paid_at + timedelta(seconds=1)))
+                self.assertEqual(verified_initial_person(current, assignment), (True, None))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                current = Order.objects.get(pk=self.order.pk)
+                current.funding_terms.pop(NATIVE_SPLIT_MARKER)
+                current.save(update_fields=['funding_terms'])
+                payout = admin.get(report_url).data['data']['payout_amount']
+                self.assertEqual(payout, provider if provider % 10 == 0 else None)
+                transaction.set_rollback(True)
 
     def test_assigned_points_refund_uses_current_wallet_and_preserves_original_composition(self):
         from concurrent.futures import ThreadPoolExecutor

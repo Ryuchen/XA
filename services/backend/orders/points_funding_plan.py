@@ -5,7 +5,7 @@ an order, or replace the transaction and settlement state machines. Callers
 must supply the actual locked price, redemption and per-person snapshots.
 All amounts are integer internal units; ten units are one store coin.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Sequence
 
 from .settlement import ProviderShare, compute_provider_income
@@ -30,6 +30,8 @@ class PointsFundingPlan:
     inviter_income_units: int
     store_income_units: int
     additional_store_funding_units: int
+    wallet_provider_income: int | None = None
+    wallet_store_income: int | None = None
 
 
 def _integer(value, name, *, minimum=0, maximum=None):
@@ -164,15 +166,21 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     from django.db.models import Sum
     sources = {row['kind']: row['total'] for row in order.funding_allocations.values('kind').annotate(total=Sum('amount'))}
-    from .points_service_payment import uses_native_payment
-    if uses_native_payment(order):
+    from .points_service_payment import uses_native_payment, verify_native_split
+    native = uses_native_payment(order)
+    if native:
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
         sources = {kind: convert_coin_units(amount, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
                    for kind, amount in sources.items()}
-    return plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
-                               shares=[shares[segment.provider_account_id] for segment in segments], inviter_rate=rate,
+    ordered_shares = [shares[segment.provider_account_id] for segment in segments]
+    plan = plan_points_funding(deal_units=receipt.deal_units, point_discount_units=receipt.discount_units,
+                               shares=ordered_shares, inviter_rate=rate,
                                principal_units=sources.get('PREPAID', 0), gift_units=sources.get('GIFT', 0),
                                compensation_units=sources.get('COMPENSATION', 0))
+    if native:
+        split = verify_native_split(order, receipt, assignments[0], ordered_shares[0].provider_income)
+        return replace(plan, wallet_provider_income=split['provider_income'], wallet_store_income=split['store_income'])
+    return plan
 
 
 def verified_person_income(order_id, account_id, *, allow_finalized=False):

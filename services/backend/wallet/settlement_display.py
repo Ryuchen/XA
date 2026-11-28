@@ -254,6 +254,28 @@ def _precise_direct_subsidy(order):
 
 
 def precise_order_income(order):
+    from orders.points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from django.db import DatabaseError
+        from rest_framework.exceptions import ValidationError
+        from orders.financial_lock import lock_existing_order_money
+        from orders.models import Order
+        from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
+        from orders.points_settlement_test import verified_order_settlement_display
+        from orders.settlement import SettlementError
+        from stores.db import transaction
+
+        data = {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': None, 'shop_income': None}
+        try:
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=order.pk)
+                lock_existing_order_money()
+                plan = plan_verified_order(locked.pk, allow_finalized=True)
+                if locked.settled_at and verified_order_settlement_display(locked) != SETTLED:
+                    return data
+                return {**data, 'provider_income': plan.wallet_provider_income, 'shop_income': plan.wallet_store_income}
+        except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist):
+            return data
     if order.is_gift_snapshot:
         from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
         if gift_uses_precise_wallet(order):
@@ -309,6 +331,10 @@ def precise_report_income(report, *, include_addons=True):
 
 
 def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):
+    from orders.points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from orders.points_settlement_test import native_provider_income_display
+        return native_provider_income_display(order, account_id, user_id, report=report)
     funded = _precise_direct_subsidy(order)
     if funded and (funded.assignment.provider_account_id, funded.assignment.provider_id) == (account_id, user_id):
         from .reporting import report_has_valid_order_share

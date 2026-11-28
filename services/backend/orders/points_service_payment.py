@@ -31,6 +31,7 @@ SALT = 'orders.service-points-receipt.v1'
 PRICE_FIELDS = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount')
 MARKER = 'points_redemption_v1'
 NATIVE_WALLET_MARKER = 'points_wallet_payment_v1'
+NATIVE_SPLIT_MARKER = 'points_wallet_split_v1'
 
 
 def native_provider_entitlement(data, account, payable):
@@ -58,17 +59,61 @@ def native_provider_entitlement(data, account, payable):
             or not wallets.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME).exists()):
         raise ValidationError('指定陪玩或门店的收款钱包待核对')
     basis = data['original_amount']
-    income = compute_provider_income(basis, commission_rate=spec['commission_rate'])
     raw_income = compute_provider_income(convert_coin_units(basis, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
                                          commission_rate=spec['commission_rate'])
-    if raw_income != convert_coin_units(income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) or income > payable:
-        raise ValidationError('当前积分结算凭证无法按此抽成和本金组合入账')
+    if raw_income > convert_coin_units(payable, LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+        raise ValidationError('当前实付本金不足以支付原价份额的陪玩收益')
     return raw_income
 
 
 def uses_native_payment(order):
     terms = order.funding_terms
     return isinstance(terms, dict) and NATIVE_WALLET_MARKER in terms
+
+
+def _native_split(order, receipt, assignment):
+    from .settlement import compute_provider_income
+
+    if (assignment.order_id != order.pk or assignment.released_at or not assignment.provider_business_cycle
+            or (assignment.provider_id, assignment.provider_account_id) != (order.provider_id, order.provider_account_id)
+            or assignment.commission_type != 'PERCENT' or assignment.commission_fixed
+            or type(assignment.commission_rate) is not int or not 0 <= assignment.commission_rate <= 100
+            or receipt.order_id != order.pk or receipt.deal_units != order.original_amount
+            or receipt.paid_units != order.amount or order.inviter_id or order.inviter_account_id):
+        raise ValidationError('百分位积分分账的原价份额或抽成快照待核对')
+    base = convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    deal = convert_coin_units(receipt.deal_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    paid = convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    provider = compute_provider_income(base, commission_rate=assignment.commission_rate)
+    if paid < provider:
+        raise ValidationError('百分位积分分账的实付本金不足')
+    return {'coin_units_per_coin': COIN_HUNDREDTHS, 'redemption_id': receipt.pk, 'payment_id': receipt.payment_id,
+            'assignment_id': assignment.pk, 'provider_id': assignment.provider_id,
+            'provider_account_id': assignment.provider_account_id,
+            'provider_cycle': assignment.provider_business_cycle, 'commission_rate': assignment.commission_rate,
+            'original_share': base, 'deal': deal, 'points_discount': deal - paid, 'paid_principal': paid,
+            'provider_income': provider, 'store_income': paid - provider}
+
+
+def record_native_split(order, assignment, expected_provider):
+    if (not transaction.get_connection().in_atomic_block or not uses_native_payment(order)
+            or NATIVE_SPLIT_MARKER in order.funding_terms):
+        raise ValidationError('百分位积分分账记录状态待核对')
+    split = _native_split(order, order.points_redemption, assignment)
+    if split['provider_income'] != expected_provider:
+        raise ValidationError('积分付款的陪玩抽成已变化，请重新报价')
+    order.funding_terms = {**order.funding_terms, NATIVE_SPLIT_MARKER: split}
+    order.save(update_fields=['funding_terms'])
+
+
+def verify_native_split(order, receipt, assignment, legacy_income):
+    split = _native_split(order, receipt, assignment)
+    if NATIVE_SPLIT_MARKER not in order.funding_terms:
+        if split['provider_income'] != convert_coin_units(legacy_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+            raise ValidationError('百分位积分分账精确凭证缺失')
+    elif order.funding_terms[NATIVE_SPLIT_MARKER] != split:
+        raise ValidationError('百分位积分分账精确凭证不一致')
+    return split
 
 
 def native_payment_evidence(order, payment, sources):

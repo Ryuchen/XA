@@ -1236,6 +1236,9 @@ class CreateOrderView(APIView):
                     )
                     if selected_shares is None:
                         sync_single_provider_share(o)
+                        if native_points_provider is not None:
+                            from .points_service_payment import record_native_split
+                            record_native_split(o, o.providers.get(released_at__isnull=True), native_points_provider)
                     else:
                         for index, (selected, selected_account, share) in enumerate(zip(providers, provider_accounts, selected_shares)):
                             OrderProvider.objects.create(

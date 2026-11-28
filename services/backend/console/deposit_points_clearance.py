@@ -148,9 +148,10 @@ def verified_unaffected_points_refund(refund, account_id):
 def _matches_initial_snapshot(order, settlement, snapshot, assignment):
     """Compare the paid assignment and the pre-points provider share."""
     from orders.commission import fixed_specs
-    from orders.points_service_payment import MARKER
+    from orders.points_service_payment import MARKER, uses_native_payment, verify_payment_source_units
     from orders.settlement import compute_provider_income, split_settlement_bases
     from orders.team_rules import required_team_size
+    from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
     if not settlement.redemption_id:
         return (snapshot.incoming_basis == assignment.settlement_base
@@ -162,6 +163,9 @@ def _matches_initial_snapshot(order, settlement, snapshot, assignment):
 
     receipt = settlement.redemption
     payment, ledger = receipt.payment, receipt.ledger
+    native = uses_native_payment(order)
+    sources = list(order.funding_allocations.select_related('lot')) if native else []
+    units = verify_payment_source_units(order, payment, sources)
     count = required_team_size(order)
     slot = snapshot.segment.slot - 1
     if (receipt.order_id != order.pk or receipt.paid_units != order.amount
@@ -172,7 +176,9 @@ def _matches_initial_snapshot(order, settlement, snapshot, assignment):
             or order.funding_terms.get(MARKER) != {'receipt_id': receipt.pk}
             or payment.order_id != order.pk or payment.wallet.account_id != order.customer_account_id
             or payment.wallet.user_id != order.customer_id or payment.tx_type != 'PAY'
-            or payment.status != 'SUCCESS' or payment.amount != -receipt.paid_units
+            or payment.status != 'SUCCESS'
+            or payment.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, units)
+            or any(row.refunded_amount for row in sources)
             or payment.balance_after != payment.balance_before + payment.amount
             or payment.reversal_of_id or payment.reversals.exists()
             or ledger.order_id != order.pk or ledger.account_id != order.customer_account_id
@@ -184,7 +190,7 @@ def _matches_initial_snapshot(order, settlement, snapshot, assignment):
             or snapshot.commission_rate != assignment.commission_rate
             or snapshot.game_commission_snapshot != assignment.game_commission_snapshot):
         return False
-    deal = split_settlement_bases(receipt.deal_units, count)[slot]
+    deal = split_settlement_bases(order.original_amount if native else receipt.deal_units, count)[slot]
     paid = split_settlement_bases(receipt.paid_units, count)[slot]
     if snapshot.commission_type == 'PERCENT':
         if snapshot.commission_fixed or assignment.commission_fixed or snapshot.fixed_rule_total is not None:
@@ -236,6 +242,7 @@ def verified_initial_person(order, assignment):
                                OrderPointsSettlementPerson, OrderPrestartHandoff,
                                OrderSegmentFinancialSnapshot)
     from orders.addon_main_deduction import deductions_at
+    from orders.points_service_payment import uses_native_payment, verify_native_split
     from orders.points_settlement_test import _verify_person
     from orders.settlement import SettlementError
 
@@ -269,7 +276,13 @@ def verified_initial_person(order, assignment):
         if not _matches_initial_snapshot(order, settlement, snapshot, assignment):
             return True, None
         deduction = deductions_at(order).get(assignment.provider_account_id, 0)
-        _verify_person(order, person, snapshot, assignment, deduction=deduction)
+        wallet_income = None
+        if uses_native_payment(order):
+            if not settlement.redemption_id or deduction or order.addon_intents.filter(payment__isnull=False).exists():
+                return True, None
+            split = verify_native_split(order, settlement.redemption, assignment, snapshot.income_at_entry)
+            wallet_income = split['provider_income']
+        _verify_person(order, person, snapshot, assignment, deduction=deduction, wallet_income=wallet_income)
         return True, person
     except (ValidationError, SettlementError, ObjectDoesNotExist,
             TypeError, ValueError, AttributeError, KeyError):
