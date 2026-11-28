@@ -3422,6 +3422,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 refund_amount_units=request.data.get('coin_units_per_coin'),
                 client_request_id=request.data.get('client_request_id'),
                 book_admitted=getattr(request, '_admin_refund_book_admitted', False),
+                gift_direct_request=request,
             )
         except RefundError as exc:
             if exc.code in ('GRAB_ROUND_REVIEW', 'GRAB_CANCEL_REVIEW_PENDING', 'REFUND_RECEIPT_REVIEW'):
@@ -3619,12 +3620,13 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         refund_amount_units=None,
         client_request_id=None,
         book_admitted=False,
+        gift_direct_request=None,
     ):
         if action == OrderStatusLog.Action.REFUND:
             from orders.refunds import apply_admin_refund
             order = apply_admin_refund(order_id,reason=reason,operator=operator,operator_account=operator_account,
                 plan_token=plan_token,refund_amount=refund_amount,client_request_id=client_request_id,notify=False,
-                refund_amount_units=refund_amount_units, book_admitted=book_admitted)
+                refund_amount_units=refund_amount_units, book_admitted=book_admitted, gift_direct_request=gift_direct_request)
             if not getattr(order,'_refund_replayed',False):
                 transaction.on_commit(lambda:notify_order_update(order))
             return order

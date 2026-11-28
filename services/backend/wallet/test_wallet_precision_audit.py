@@ -1555,6 +1555,140 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_gift_refund_replays_after_original_income_release(self):
         self._legacy_frozen_gift_cutover(prior_amount=501, provider_remainder=12790, release_before_cutover=True)
 
+    def test_audited_direct_legacy_gift_refund_remainder_posts_in_hundredths(self):
+        self._audited_direct_legacy_gift_refund(prior_compat=False)
+
+    def test_legacy_compat_gift_refund_replay_audit_cannot_prove_admin_origin(self):
+        self._audited_direct_legacy_gift_refund(prior_compat=True)
+
+    def _audited_direct_legacy_gift_refund(self, *, prior_compat):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from console.models import AdminAuditLog
+        from orders.direct_gift_refund import COMPAT_REASON_PREFIX, RECEIPT, recover_direct_refund
+        from orders.models import Order, OrderRefund
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            ORDER_REFUND_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+
+        def ok(response):
+            self.assertEqual((response.status_code, response.data['code']), (200, 0), response.data)
+            return response.data['data']
+
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            gift = GiftLifecycleMySQLTest._store(self, store, host)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                employee = make_console_user(['order:view', 'order:refund'])
+                staff = get_or_create_account_for_legacy_user(employee)
+                employee.admin_membership.account = staff
+                employee.admin_membership.save(update_fields=['account'])
+                auth, _ = issue_account_tokens(staff)
+            operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {auth}')
+            order_id = ok(gift['client'].post('/api/orders/gifts/send/',
+                GiftLifecycleMySQLTest.single(gift, 'gift-direct-cutover-pay'), format='json'))['id']
+            preview_path = f'/api/admin/orders/{order_id}/refund-preview/'
+            direct_path = f'/api/admin/orders/{order_id}/refund/'
+            alternate_path = f'/api/orders/orders/{order_id}/refund/'
+            old = ok(operator.get(preview_path, {'refund_amount': 501, 'coin_units_per_coin': 10}))
+            original_request = {'refund_amount': 501, 'coin_units_per_coin': 10, 'plan_token': old['plan_token'],
+                'reason': '按原记录先退部分礼物本金', 'client_request_id': 'gift-direct-prior'}
+            if prior_compat:
+                self.assertEqual(ok(operator.post(alternate_path, original_request, format='json'))['payment_status'],
+                                 'PARTIALLY_REFUNDED')
+                original_request = {**original_request, 'reason': COMPAT_REASON_PREFIX + original_request['reason']}
+            self.assertEqual(ok(operator.post(direct_path, original_request, format='json'))['payment_status'],
+                             'PARTIALLY_REFUNDED')
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                self.assertFalse(order.aftersales.exists())
+                prior = order.refund_records.get()
+                self.assertEqual((prior.customer_transaction.amount, prior.customer_transaction.coin_units_per_coin), (501, 10))
+                audit = AdminAuditLog.objects.get(resource='orders', object_id=str(order.pk), path=direct_path,
+                                                    request_body__client_request_id=prior.client_request_id)
+                deadline = IncomeHold.objects.get(income_transaction__order=order).release_at
+                self.assertTrue(pause_wallet_writes('direct-gift-cutover'))
+                self.assertTrue(convert_live_wallets(pause_request_id='direct-gift-cutover')['changed'])
+                if prior_compat:
+                    self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                    ambiguous = operator.post(direct_path, original_request, format='json')
+                    self.assertEqual((ambiguous.status_code, ambiguous.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+                    self.assertEqual(order.refund_records.count(), 1)
+                    continue
+                quote = ok(operator.get(preview_path, {'refund_amount': 15990, 'coin_units_per_coin': 100}))
+                self.assertEqual((quote['eligible'], quote['refund_amount'], quote['refunded_amount']), (True, 15990, 5010))
+                self.assertEqual(ok(operator.post(direct_path, original_request, format='json'))['payment_status'],
+                                 'PARTIALLY_REFUNDED')
+                for wrong_path, payload in ((alternate_path, original_request),
+                                            (direct_path, {**original_request, 'plan_token': 'changed'})):
+                    replay = operator.post(wrong_path, payload, format='json')
+                    self.assertEqual((replay.status_code, replay.data['errorCode']), (409, 'REFUND_REQUEST_CONFLICT'))
+                missed_first_read = iter((True,))
+
+                def recover_after_commit(*args):
+                    if next(missed_first_read, False):
+                        return None
+                    return recover_direct_refund(*args)
+
+                with patch('orders.direct_gift_refund.recover_direct_refund', side_effect=recover_after_commit):
+                    replay = operator.post(direct_path, {**original_request, 'plan_token': 'changed'}, format='json')
+                self.assertEqual((replay.status_code, replay.data['errorCode']), (409, 'REFUND_REQUEST_CONFLICT'))
+                self.assertEqual(AdminAuditLog.objects.filter(path=direct_path,
+                                 request_body__client_request_id=prior.client_request_id).count(), 1)
+                self.assertTrue(resume_wallet_writes('direct-gift-cutover', expected_coin_units=100))
+                with mysql_settlement_time(deadline + timedelta(seconds=1)):
+                    self.assertFalse(ok(operator.get(preview_path))['eligible'])
+                AdminAuditLog.objects.filter(pk=audit.pk).update(path=f'/api/admin/orders/{order.pk}/cancel/')
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                AdminAuditLog.objects.filter(pk=audit.pk).update(path=direct_path)
+                AdminAuditLog.objects.filter(pk=audit.pk).update(request_body={**audit.request_body, 'plan_token': 'changed'})
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=audit.request_body)
+                self.assertEqual(order.refund_records.count(), 1)
+                closing = {'refund_amount': 15990, 'coin_units_per_coin': 100, 'reason': '退清旧礼物余款',
+                           'client_request_id': 'gift-direct-final', 'plan_token': quote['plan_token']}
+                bypass = operator.post(alternate_path, closing, format='json')
+                self.assertEqual(bypass.data.get('errorCode'), 'REFUND_CASE_REQUIRED')
+                self.assertEqual(order.refund_records.count(), 1)
+                self.assertEqual(ok(operator.post(direct_path, closing, format='json'))['payment_status'], 'REFUNDED')
+                last = OrderRefund.objects.get(order=order, client_request_id='gift-direct-final')
+                self.assertEqual((last.customer_transaction.amount, last.customer_transaction.coin_units_per_coin), (15990, 100))
+                self.assertCountEqual(last.recovery_lines.values_list('source', 'amount'),
+                                      [('HOLD', 12790), ('INCOME', -12790), ('COMMISSION', -3200)])
+                self.assertEqual(order.refund_records.count(), 2)
+                self.assertEqual(Wallet.objects.get(pk=gift['wallet'].pk).balance, 1000000)
+                last_audit = AdminAuditLog.objects.get(resource='direct-gift-refund', object_id=str(last.pk))
+                self.assertEqual(last_audit.request_body, last.benefit_effects[RECEIPT])
+                self.assertCountEqual(last.notice_intents.values_list('wallet_transaction_id', flat=True),
+                                      [last.customer_transaction_id, last.customer_transaction_id])
+                summary = ok(gift['client'].get(f'/api/orders/orders/{order_id}/'))['refund_summary']
+                self.assertEqual([(row['wallet_credit']['amount'], row['wallet_credit']['coin_units_per_coin'])
+                                  for row in summary['records']], [(15990, 100), (501, 10)])
+                self.assertTrue(pause_wallet_writes('direct-gift-replay'))
+                self.assertEqual(ok(operator.post(direct_path, closing, format='json'))['payment_status'], 'REFUNDED')
+                self.assertEqual(ok(operator.post(direct_path, original_request, format='json'))['payment_status'], 'REFUNDED')
+                AdminAuditLog.objects.filter(pk=last_audit.pk).update(request_body={})
+                damaged = operator.post(direct_path, closing, format='json')
+                self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+                self.assertEqual(order.refund_records.count(), 2)
+
     def _legacy_frozen_gift_cutover(self, *, prior_amount, provider_remainder, release_before_cutover=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

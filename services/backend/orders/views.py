@@ -2577,12 +2577,13 @@ class RefundOrderView(APIView):
             return Response({'code': 400, 'msg': '请填写退款原因'})
 
         try:
+            from .direct_gift_refund import COMPAT_REASON_PREFIX
             from .refunds import apply_admin_refund
-            order = apply_admin_refund(order_id,reason=f'客服强制退款：{reason}',operator=request.legacy_user,
+            order = apply_admin_refund(order_id,reason=f'{COMPAT_REASON_PREFIX}{reason}',operator=request.legacy_user,
                 operator_account=request.account,plan_token=request.data.get('plan_token'),
                 refund_amount=request.data.get('refund_amount'),client_request_id=request.data.get('client_request_id'),notify=False,
                 refund_amount_units=request.data.get('coin_units_per_coin'),
-                book_admitted=getattr(request, '_admin_refund_book_admitted', False))
+                book_admitted=getattr(request, '_admin_refund_book_admitted', False), gift_direct_request=request)
         except Order.DoesNotExist:
             return Response({'code': 404, 'msg': '订单不存在'})
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:

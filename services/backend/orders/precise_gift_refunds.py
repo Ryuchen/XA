@@ -49,6 +49,7 @@ def _prior_facts(recoveries):
         'shop_amount': item.shop_amount,
         'reversal_ids': list(item.refund.recovery_lines.order_by('pk').values_list('reversal_transaction_id', flat=True)),
         'case_receipt': item.refund.benefit_effects.get(MARKER),
+        **({'direct_evidence': item.direct_evidence} if item.direct_evidence else {}),
     } for item in recoveries]
 
 
@@ -151,11 +152,16 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                    'case': [case.pk, case.created_at.isoformat(), case.client_request_id] if case else None}
         if proof.recoveries:
             cutover['prior'] = _prior_facts(proof.recoveries)
-            if not case or any(not row['case_receipt'] or row['case_receipt']['case_id'] != case.pk for row in cutover['prior']):
+            case_receipts = [row['case_receipt'] for row in cutover['prior'] if row['case_receipt']]
+            if case_receipts and (not case or any(row['case_id'] != case.pk for row in case_receipts)):
                 raise RefundError('请从原售后轮次办理跨单位余款', code='REFUND_CASE_REQUIRED')
-            latest_closure = parse_datetime(cutover['prior'][-1]['case_receipt']['case_resolved_at'])
-            if case.created_at < latest_closure:
+            last = proof.recoveries[-1].refund
+            last_case = cutover['prior'][-1]['case_receipt']
+            latest_closure = parse_datetime(last_case['case_resolved_at']) if last_case else last.customer_transaction.created_at
+            if case and case.created_at < latest_closure:
                 raise RefundError('原礼物售后轮次先后待核对', code='REFUND_LEDGER_INCOMPLETE')
+            if not case:
+                cutover['direct'] = True
     if not ClubAccount.objects.filter(pk=original.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER,
             license_membership_active=True, business_cycle=original.gift_provider_business_cycle).exists():
         raise RefundError('收礼陪玩业务周期待核对', code='REFUND_INCOME_CYCLE_REVIEW')
@@ -296,6 +302,9 @@ def _legacy_refund_closed_at(order, refund, cutoff, *, earliest, full, cutover):
 
 
 def verify_refunds(order, refunds):
+    from .case_wallet_refund import MARKER
+    from .direct_gift_refund import RECEIPT, legacy_admin_evidence, verify_remainder
+
     source_units = gift_wallet_units(order)
     legacy = source_units == LEGACY_COIN_UNITS
     proof = precise_gift_posting(order, posted_refunds=refunds, allow_legacy=legacy)
@@ -333,6 +342,7 @@ def verify_refunds(order, refunds):
         units = payment.coin_units_per_coin if payment else None
         historical = legacy and units == LEGACY_COIN_UNITS
         full = prior + amount == paid
+        direct_evidence = None
         if (refund.order_id != order.pk or not refund.plan_fingerprint or refund.recovered_amount != refund.amount
                 or refund.recovered_coin_units_per_coin != LEGACY_COIN_UNITS
                 or not 0 < amount <= paid - prior
@@ -356,6 +366,18 @@ def verify_refunds(order, refunds):
                         or cutover.get('original_coin_units_per_coin') != LEGACY_COIN_UNITS or 'case' not in cutover
                         or cutover.get('sources') != gift_source_evidence(proof.sources)
                         or cutover.get('prior', []) != _prior_facts(reports)))):
+                return None
+            if historical and MARKER not in effects:
+                direct_evidence = legacy_admin_evidence(order, refund, full=full)
+                if direct_evidence is None:
+                    return None
+            if not historical:
+                direct = bool(reports and cutover['case'] is None)
+                if (direct != (cutover.get('direct') is True)
+                        or (direct and (any(not row.direct_evidence for row in reports) or not verify_remainder(order, refund)))
+                        or (not direct and RECEIPT in effects)):
+                    return None
+            if refund.created_at < earliest_opening:
                 return None
             earliest_opening = _legacy_refund_closed_at(
                 order, refund, cutoff, earliest=earliest_opening, full=full, cutover=cutover)
@@ -390,7 +412,7 @@ def verify_refunds(order, refunds):
         provider_total += provider
         if provider and provider_total == hold.amount:
             exhausted = refund
-        reports.append(GiftRecovery(refund, provider, shop))
+        reports.append(GiftRecovery(refund, provider, shop, direct_evidence))
         previous = payment.created_at
     if set(Transaction.objects.filter(reversal_of_id__in=original_ids).values_list('pk', flat=True)) != accounted_reversals:
         return None

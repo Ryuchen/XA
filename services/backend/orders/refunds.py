@@ -727,7 +727,7 @@ def schedule_refund_notices(order, amount, *, partial):
 
 @transaction.atomic
 def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
-                       refund_amount_units=None,book_admitted=False, gift_case_id=None):
+                       refund_amount_units=None,book_admitted=False, gift_case_id=None, gift_direct_request=None):
     from .points_service_payment import needs_integrated_processing
     candidate = Order.objects.filter(pk=order_id).first()
     formal_enabled = getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
@@ -761,11 +761,12 @@ def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount
                     refund_amount_units=refund_amount_units, points_book_admitted=points_book_admitted)
     return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
         refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
-        refund_amount_units=refund_amount_units, points_book_admitted=points_book_admitted, gift_case_id=gift_case_id)
+        refund_amount_units=refund_amount_units, points_book_admitted=points_book_admitted, gift_case_id=gift_case_id,
+        gift_direct_request=gift_direct_request)
 
 
 def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
-                        refund_amount_units=None,points_book_admitted=False, gift_case_id=None):
+                        refund_amount_units=None,points_book_admitted=False, gift_case_id=None, gift_direct_request=None):
     from .services import refund_to_customer,refresh_escort_status
     from .state_machine import transition,log_only
     from .notifier import notify_order_update
@@ -789,6 +790,11 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     if zero_subsidy and (refund_amount is None or type(refund_amount) is int and refund_amount == 0
                          or refund_amount == '0'):
         refund_amount = None
+    if verify_wallet_book and gift_direct_request is not None and order.is_gift_snapshot and isinstance(client_request_id, str):
+        from .direct_gift_refund import DirectGiftRefundReplayNeeded, requires_direct_recovery
+        committed = order.refund_records.select_related('customer_transaction').filter(client_request_id=client_request_id).first()
+        if committed and requires_direct_recovery(order, committed):
+            raise DirectGiftRefundReplayNeeded()
     replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account,
                             verify_legacy_prestart=verify_wallet_book, case_id=gift_case_id)
     if replayed:
@@ -918,6 +924,12 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
             transaction.on_commit(lambda: notify_order_update(order))
         return order
     partial = amount < order.amount-refunded_amount(order)
+    if order.is_gift_snapshot and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED and gift_case_id is None:
+        from .direct_gift_refund import is_admin_refund_path
+        from .gift_wallet_evidence import gift_refund_uses_hundredths, gift_wallet_units
+        if (gift_wallet_units(order) == LEGACY_COIN_UNITS and not is_admin_refund_path(gift_direct_request, order)
+                and gift_refund_uses_hundredths(order)):
+            raise RefundError('请从原后台订单或售后入口办理礼物余款', code='REFUND_CASE_REQUIRED')
     kwargs = dict(reason=reason,operator=operator,operator_account=operator_account,allow_settled_recovery=True,
                   plan_token=plan_token,refund_amount=amount,client_request_id=client_request_id, gift_case_id=gift_case_id)
     if verify_wallet_book:
@@ -940,6 +952,13 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         refresh_escort_status(provider_ids=[order.provider_id,*order.providers.values_list('provider_id',flat=True)],
             account_ids=[order.provider_account_id,*order.providers.values_list('provider_account_id',flat=True)],exclude_order_ids=[order.pk])
     if gift_case_id is None:
+        if order.is_gift_snapshot and client_request_id:
+            from .gift_wallet_evidence import GIFT_REFUND_CUTOVER
+            gift_refund = order.refund_records.get(client_request_id=client_request_id)
+            cutover = gift_refund.benefit_effects.get(GIFT_REFUND_CUTOVER)
+            if cutover and cutover.get('direct') is True:
+                from .direct_gift_refund import record_remainder
+                record_remainder(gift_direct_request, order, gift_refund, operator_account)
         schedule_refund_notices(order, amount, partial=partial)
     if notify:
         transaction.on_commit(lambda:notify_order_update(order))

@@ -13,18 +13,37 @@ def protect_gift_refund(kind, *, protect_book=False):
     def decorate(method):
         @wraps(method)
         def wrapped(self, request, *args, **kwargs):
-            if kind != 'case' or not protect_book or not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            if not protect_book or not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
                 return protected(self, request, *args, **kwargs)
-            from .case_wallet_refund import recover_case_refund
-            case = self.get_object()
-            request_id = request.data.get('client_request_id')
-            replay = recover_case_refund(self, request, case.pk, request_id)
+            from .direct_gift_refund import DirectGiftRefundReplayNeeded, DirectGiftRefundReview
+
+            if kind == 'case':
+                from .case_wallet_refund import recover_case_refund
+                case_id = self.get_object().pk
+                def recover():
+                    return recover_case_refund(self, request, case_id, request.data.get('client_request_id'))
+            else:
+                from django.db import DatabaseError
+                from .direct_gift_refund import recover_direct_refund
+                order_id = (self.get_object().pk if kind == 'order'
+                            else kwargs.get('order_id') or (args[0] if args else None))
+                def recover():
+                    try:
+                        return recover_direct_refund(self, request, kind, order_id)
+                    except (DatabaseError, ValueError) as exc:
+                        raise book_write_gate.WalletBookGateUnavailable() from exc
+            replay = recover()
             if replay is not None:
                 return replay
             try:
                 return protected(self, request, *args, **kwargs)
+            except DirectGiftRefundReplayNeeded:
+                replay = recover()
+                if replay is None:
+                    raise DirectGiftRefundReview()
+                return replay
             except book_write_gate.WalletBookWritePaused:
-                replay = recover_case_refund(self, request, case.pk, request_id)
+                replay = recover()
                 if replay is not None:
                     return replay
                 raise

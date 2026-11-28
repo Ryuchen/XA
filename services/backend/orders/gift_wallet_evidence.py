@@ -22,6 +22,7 @@ class GiftRecovery:
     refund: 'OrderRefund'
     provider_amount: int
     shop_amount: int
+    direct_evidence: dict | None = None
 
 
 @dataclass(frozen=True)
