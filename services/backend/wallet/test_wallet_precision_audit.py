@@ -1544,8 +1544,21 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertFalse(Wallet.objects.filter(account=missing).exists())
 
     def test_legacy_frozen_gift_full_refund_uses_current_wallet_and_original_sources(self):
+        self._legacy_frozen_gift_cutover(prior_amount=0, provider_remainder=16800)
+
+    def test_legacy_frozen_gift_remainder_replays_both_wallet_units(self):
+        self._legacy_frozen_gift_cutover(prior_amount=501, provider_remainder=12790)
+
+    def test_legacy_frozen_gift_equal_refunds_deliver_distinct_notices(self):
+        self._legacy_frozen_gift_cutover(prior_amount=1050, provider_remainder=8400)
+
+    def test_legacy_gift_refund_replays_after_original_income_release(self):
+        self._legacy_frozen_gift_cutover(prior_amount=501, provider_remainder=12790, release_before_cutover=True)
+
+    def _legacy_frozen_gift_cutover(self, *, prior_amount, provider_remainder, release_before_cutover=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
+        from unittest.mock import patch
 
         from django.test import override_settings
         from rest_framework.test import APIClient
@@ -1553,8 +1566,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from club_accounts.tokens import issue_account_tokens
         from common.mysql_test_support import mysql_settlement_time
+        from console.models import AdminMembership
         from engagement.models import ClubOperationConfig, ConsumptionConfirmation, PointLedger
         from orders.models import AfterSale, Order, OrderRefund
+        from orders.precise_gift_refunds import build_plan
         from orders.tests.factories import make_console_user
         from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
         from stores.models import StoreDomain
@@ -1599,30 +1614,82 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         store, gift, operator, order_id, case_id = orders[0]
         preview_path = f'/api/admin/orders/{order_id}/refund-preview/'
         case_path = f'/api/admin/aftersales/{case_id}/refund/'
+        prior_request = None
+        prior_refund = None
+        if prior_amount:
+            first = ok(operator.get(preview_path, {'refund_amount': prior_amount, 'coin_units_per_coin': 10}))
+            prior_request = {'resolution': '先退一部分原礼物本金', 'client_request_id': 'gift-before-cutover-refund',
+                'refund_amount': prior_amount, 'coin_units_per_coin': 10, 'plan_token': first['plan_token']}
+            # Leave the notice pending until both wallet receipts are posted.
+            with patch('site_messages.order_refund_notice.deliver'):
+                self.assertEqual(ok(operator.post(case_path, prior_request, format='json'))['status'], 'PARTIALLY_REFUNDED')
+            if not release_before_cutover:
+                reopened = ok(gift['client'].post(f'/api/orders/orders/{order_id}/aftersale/', {
+                    'reason': '继续核对原礼物剩余本金', 'client_request_id': 'gift-cutover-next-case',
+                }, format='json'))
+                self.assertEqual(reopened['id'], case_id)
+            with store_context(store):
+                prior_refund = OrderRefund.objects.get(order_id=order_id, client_request_id=prior_request['client_request_id'])
+                self.assertFalse(prior_refund.notice_intents.filter(completed_at__isnull=False).exists())
+        remaining = 2100 - prior_amount
         old = ok(operator.get(preview_path))
-        self.assertEqual(old['refund_amount'], 2100)
+        self.assertEqual(old['refund_amount'], remaining)
         with store_context(store):
             order = Order.objects.get(pk=order_id)
             original = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
-            deadline = IncomeHold.objects.get(income_transaction__order=order).release_at
+            hold = IncomeHold.objects.get(income_transaction__order=order)
+            deadline = hold.release_at
+            if release_before_cutover:
+                clock_at = deadline + timedelta(seconds=1)
+                with mysql_settlement_time(clock_at), patch('django.utils.timezone.now', return_value=clock_at + timedelta(microseconds=1)):
+                    self.assertEqual(release_due_income(), 1)
+                hold.refresh_from_db()
+                self.assertGreater(hold.release_transaction.created_at, hold.released_at)
             self.assertTrue(pause_wallet_writes('legacy-gift-cutover'))
             self.assertTrue(convert_live_wallets(pause_request_id='legacy-gift-cutover')['changed'])
+            if prior_request:
+                status = 'PARTIALLY_REFUNDED' if release_before_cutover else 'OPEN'
+                self.assertEqual(ok(operator.post(case_path, prior_request, format='json'))['status'], status)
+                with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+                    self.assertEqual(ok(operator.post(case_path, prior_request, format='json'))['status'], status)
             self.assertTrue(resume_wallet_writes('legacy-gift-cutover', expected_coin_units=100))
+        if release_before_cutover:
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            self.assertEqual(ok(operator.post(case_path, prior_request, format='json'))['status'], 'PARTIALLY_REFUNDED')
+            with store_context(store):
+                self.assertEqual(order.refund_records.count(), 1)
+            return
 
         intent = {'resolution': '按原本金和冻结办理', 'client_request_id': 'gift-cutover-refund'}
         with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
             self.assertEqual(release_due_income(), 0)
-            quote = ok(operator.get(preview_path, {'refund_amount': 21000, 'coin_units_per_coin': 100}))
-            self.assertEqual((quote['eligible'], quote['refund_amount'], quote['coin_units_per_coin']), (True, 21000, 100))
-            stale = operator.post(case_path, {**intent, 'refund_amount': 2100, 'coin_units_per_coin': 10,
+            quote = ok(operator.get(preview_path, {'refund_amount': remaining * 10, 'coin_units_per_coin': 100}))
+            self.assertEqual((quote['eligible'], quote['refund_amount'], quote['coin_units_per_coin'], quote['refunded_amount']),
+                             (True, remaining * 10, 100, prior_amount * 10))
+            stale = operator.post(case_path, {**intent, 'refund_amount': remaining, 'coin_units_per_coin': 10,
                                              'plan_token': old['plan_token']}, format='json')
             self.assertEqual(stale.data.get('errorCode'), 'REFUND_PLAN_CHANGED', stale.data)
-            request = {**intent, 'refund_amount': 21000, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token']}
+            request = {**intent, 'refund_amount': remaining * 10, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token']}
             case = AfterSale.objects.get(pk=case_id)
             AfterSale.objects.filter(pk=case_id).update(history=[*case.history,
                 {**case.history[-1], 'status': 'RESOLVED', 'resolved_at': deadline.isoformat()}])
             self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
             AfterSale.objects.filter(pk=case_id).update(history=case.history)
+            if prior_refund:
+                from orders.case_wallet_refund import MARKER
+
+                earlier_opening = prior_refund.created_at - timedelta(microseconds=1)
+                self.assertGreater(earlier_opening, order.completed_at)
+                AfterSale.objects.filter(pk=case_id).update(created_at=earlier_opening, history=[
+                    *case.history[:-1], {**case.history[-1], 'created_at': earlier_opening.isoformat()},
+                ])
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                AfterSale.objects.filter(pk=case_id).update(created_at=case.created_at, history=case.history)
+                OrderRefund.objects.filter(pk=prior_refund.pk).update(benefit_effects={
+                    key: value for key, value in prior_refund.benefit_effects.items() if key != MARKER
+                })
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                OrderRefund.objects.filter(pk=prior_refund.pk).update(benefit_effects=prior_refund.benefit_effects)
             bypass = operator.post(f'/api/admin/orders/{order_id}/refund/', {
                 key: value for key, value in {**request, 'reason': intent['resolution']}.items() if key != 'resolution'
             }, format='json')
@@ -1637,19 +1704,33 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             PointFundingLot.objects.filter(pk=source.lot_id).update(coin_units_per_coin=10)
             self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
             PointFundingLot.objects.filter(pk=source.lot_id).update(coin_units_per_coin=100)
-            self.assertFalse(order.refund_records.exists())
+            self.assertEqual(order.refund_records.count(), int(bool(prior_amount)))
+            if prior_amount == 501:
+                def revoke_after_wallet_locks(*args, **kwargs):
+                    plan = build_plan(*args, **kwargs)
+                    if kwargs.get('lock'):
+                        AdminMembership.objects.filter(account_id=prior_refund.operator_account_id).update(is_active=False)
+                    return plan
+
+                before = list(order.transactions.values_list('pk', flat=True))
+                with patch('orders.precise_gift_refunds.build_plan', side_effect=revoke_after_wallet_locks):
+                    denied = operator.post(case_path, request, format='json')
+                self.assertEqual(denied.status_code, 403, denied.data)
+                self.assertEqual(list(order.transactions.values_list('pk', flat=True)), before)
+                self.assertEqual(order.refund_records.count(), 1)
             self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
         with store_context(store):
-            refund = OrderRefund.objects.get(order_id=order_id)
+            refund = OrderRefund.objects.get(order_id=order_id, client_request_id=intent['client_request_id'])
             self.assertEqual((refund.amount, refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
-                             (2100, 21000, 100))
+                             (remaining, remaining * 10, 100))
             self.assertEqual(list(order.transactions.filter(pk__in=[row[0] for row in original]).order_by('pk')
                                   .values_list('pk', 'amount', 'coin_units_per_coin')), original)
             hold = IncomeHold.objects.get(income_transaction__order_id=order_id)
             self.assertEqual((hold.amount, hold.recovered_amount, hold.wallet.frozen_amount), (1680, 1680, 0))
             self.assertCountEqual(list(refund.recovery_lines.values_list('source', 'amount',
                               'original_transaction__coin_units_per_coin', 'reversal_transaction__coin_units_per_coin')),
-                                  [('HOLD', 16800, 10, 100), ('INCOME', -16800, 10, 100), ('COMMISSION', -4200, 10, 100)])
+                [('HOLD', provider_remainder, 10, 100), ('INCOME', -provider_remainder, 10, 100),
+                 ('COMMISSION', provider_remainder - remaining * 10, 10, 100)])
             source = order.point_allocations.select_related('lot').get()
             self.assertEqual((source.amount, source.refunded_amount, source.lot.remaining, source.lot.coin_units_per_coin),
                              (2100, 2100, 1000000, 100))
@@ -1657,30 +1738,40 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(ConsumptionConfirmation.objects.get(order_id=order_id).reversed_by_refund_id, refund.pk)
             points = PointLedger.objects.get(order_id=order_id, event_key=f'order:{order_id}:points').amount
             self.assertGreater(points, 0)
-            self.assertEqual(list(PointLedger.objects.filter(order_id=order_id, kind='REFUND').values_list('amount', flat=True)), [-points])
+            point_returns = list(PointLedger.objects.filter(order_id=order_id, kind='REFUND').values_list('amount', flat=True))
+            self.assertEqual((sum(point_returns), len(point_returns)), (-points, 1 + bool(prior_amount)))
             from console.gift_roi import costs
             from site_messages.order_refund_notice import deliver
 
             order.refresh_from_db()
-            self.assertEqual(costs(order_id, order.created_at - timedelta(seconds=1), deadline)['provider'], 16800)
-            self.assertEqual(costs(order_id, deadline, deadline + timedelta(days=1))['provider'], -16800)
-            notices = list(refund.notice_intents.order_by('account_id'))
-            self.assertCountEqual([notice.account_id for notice in notices], [gift['boss'].pk, gift['provider'].pk])
-            for notice in notices:
-                self.assertEqual(notice.wallet_transaction_id, refund.customer_transaction_id)
-                deliver(notice.pk)
-                notice.refresh_from_db()
-                self.assertIsNotNone(notice.message_id)
-                original_message_id = notice.message_id
-                deliver(notice.pk)
-                notice.refresh_from_db()
-                self.assertEqual(notice.message_id, original_message_id)
+            self.assertEqual(costs(order_id, order.created_at - timedelta(seconds=1), deadline)['provider'], provider_remainder)
+            self.assertEqual(costs(order_id, deadline, deadline + timedelta(days=1))['provider'], -provider_remainder)
+            message_ids = set()
+            for posted in (prior_refund, refund) if prior_refund else (refund,):
+                notices = list(posted.notice_intents.order_by('account_id'))
+                self.assertCountEqual([notice.account_id for notice in notices], [gift['boss'].pk, gift['provider'].pk])
+                for notice in notices:
+                    self.assertEqual(notice.wallet_transaction_id, posted.customer_transaction_id)
+                    deliver(notice.pk)
+                    notice.refresh_from_db()
+                    self.assertIsNotNone(notice.message_id)
+                    self.assertNotIn(notice.message_id, message_ids)
+                    message_ids.add(notice.message_id)
+                    original_message_id = notice.message_id
+                    deliver(notice.pk)
+                    notice.refresh_from_db()
+                    self.assertEqual(notice.message_id, original_message_id)
             self.assertTrue(pause_wallet_writes('legacy-gift-replay'))
         self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+        if prior_request:
+            self.assertEqual(ok(operator.post(case_path, prior_request, format='json'))['status'], 'REFUNDED')
         detail = ok(gift['client'].get(f'/api/orders/orders/{order_id}/'))
-        self.assertEqual(detail['refund_summary']['records'][0]['wallet_credit']['amount'], 21000)
+        self.assertEqual(detail['refund_summary']['records'][0]['wallet_credit']['amount'], remaining * 10)
+        if prior_amount:
+            prior_credit = detail['refund_summary']['records'][1]['wallet_credit']
+            self.assertEqual((prior_credit['amount'], prior_credit['coin_units_per_coin']), (prior_amount, 10))
         staff_detail = ok(operator.get(f'/api/admin/orders/{order_id}/'))
-        self.assertEqual(staff_detail['refund_summary']['records'][0]['wallet_credit']['amount'], 21000)
+        self.assertEqual(staff_detail['refund_summary']['records'][0]['wallet_credit']['amount'], remaining * 10)
         with store_context(store):
             provider_token, _ = issue_account_tokens(gift['provider'])
         provider = APIClient(HTTP_HOST=operator.defaults['HTTP_HOST'], HTTP_AUTHORIZATION=f'Bearer {provider_token}')

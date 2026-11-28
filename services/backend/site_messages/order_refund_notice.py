@@ -3,7 +3,6 @@ from django.conf import settings
 from django.db.models import F
 from django.utils import timezone
 from stores.db import transaction
-from wallet.money import COIN_HUNDREDTHS
 
 
 def enabled():
@@ -17,8 +16,8 @@ def _precise_gift_wallet_transaction(order, refund):
 
 
 def _is_precise_gift(order, refund):
-    return bool(order and refund and order.is_gift_snapshot and isinstance(refund.benefit_effects, dict)
-                and refund.benefit_effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
+    from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence
+    return bool(order and refund and order.is_gift_snapshot and gift_uses_exact_refund_evidence(order))
 
 
 def _hourly_refund_wallet_transaction(order, refund):

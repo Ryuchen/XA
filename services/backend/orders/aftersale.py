@@ -1730,14 +1730,15 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         row = AfterSale.objects.select_for_update().get(pk=initial.pk)
         if row.addon_payment_id is not None:
             raise serializers.ValidationError('该售后仅适用于指定加购，不能退款主单')
-        from .case_wallet_refund import MARKER, audits_for, record_case_refund, verify_case_origin, verify_gift_case_origin
-        from .gift_wallet_evidence import gift_uses_exact_refund_evidence
+        from .case_wallet_refund import (MARKER, audits_for, record_case_refund, uses_gift_case_receipt,
+                                         verify_case_origin, verify_gift_case_origin)
+        from .gift_wallet_evidence import gift_refund_uses_hundredths
         from .refunds import apply_admin_refund, current_refund_staff, refund_amount_in_order_units, replay_refund
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
-        precise_gift = order.is_gift_snapshot and gift_uses_exact_refund_evidence(order)
         actor = current_refund_staff(request.account) if book_enabled else request.account
         resolution = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
         try:
+            precise_gift = order.is_gift_snapshot and gift_refund_uses_hundredths(order)
             request_id = request.data.get('client_request_id')
             original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id,
                                                            units=request.data.get('coin_units_per_coin'))
@@ -1748,7 +1749,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             effects = existing.benefit_effects
             if book_enabled or (isinstance(effects, dict) and MARKER in effects) or audits_for(existing).exists():
                 actor = current_refund_staff(request.account)
-                (verify_gift_case_origin if precise_gift else verify_case_origin)(row, existing, request, actor)
+                verify = verify_gift_case_origin if uses_gift_case_receipt(row, existing) else verify_case_origin
+                verify(row, existing, request, actor)
                 request._request._business_audit_recorded = True
             return Response({'code':0,'data':self.get_serializer(row).data})
         if row.status != 'OPEN':

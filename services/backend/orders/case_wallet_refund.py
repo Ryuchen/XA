@@ -177,6 +177,22 @@ def verify_gift_case_origin(case, refund, request, actor):
     return marker
 
 
+def uses_gift_case_receipt(case, refund):
+    from wallet.models import new_wallet_coin_units
+    from .gift_wallet_evidence import gift_refund_uses_hundredths
+
+    if not case.order.is_gift_snapshot:
+        return False
+    marker = refund.benefit_effects.get(MARKER) if isinstance(refund.benefit_effects, dict) else None
+    if isinstance(marker, dict) and marker.get('case_id') == case.pk:
+        opened = (marker.get('case_opened_at'), marker.get('case_request_id'))
+        if opened != (case.created_at.isoformat(), case.client_request_id):
+            return True
+        if new_wallet_coin_units() == COIN_HUNDREDTHS:
+            return True
+    return gift_refund_uses_hundredths(case.order)
+
+
 def _verify_full_refund(case, refund):
     order, credit = case.order, refund.customer_transaction
     if (order.status != order.Status.CANCELLED or order.payment_status != order.PaymentStatus.REFUNDED
@@ -210,8 +226,7 @@ def recover_case_refund(view, request, case_id, request_id):
                 order=case.order, client_request_id=request_id).first()
             if refund is None:
                 return None
-            from .gift_wallet_evidence import gift_uses_exact_refund_evidence
-            precise_gift = case.order.is_gift_snapshot and gift_uses_exact_refund_evidence(case.order)
+            precise_gift = uses_gift_case_receipt(case, refund)
             marker = (verify_gift_case_origin if precise_gift else verify_case_origin)(case, refund, request, actor)
             if not precise_gift and (case.status != 'REFUNDED' or case.affected_provider_account_ids
                                      or case.affected_segment_ids or not _supports_full_restoration(case.order)):

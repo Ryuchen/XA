@@ -1445,7 +1445,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
     if units != LEGACY_COIN_UNITS and customer_wallet.balance + wallet_amount > coin_amount_limit(units):
         raise SettlementError('退款后钱包余额超过系统范围，请先核对')
-    if before_post is not None:
+    if before_post is not None and not settled:
         before_post()
     # Refunds may downgrade VIP even when the optional transition switch is
     # off. Keep the existing wallet -> configuration -> coupon lock order so
@@ -1462,7 +1462,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     changed_wallets = [customer_wallet] if customer_wallet else []
     if settled:
         changed_wallets += recover_settlement(order,refund,plan_token=plan_token,operator=operator,operator_account=operator_account,
-                                              negotiated=negotiated, gift_case_id=gift_case_id)
+                                              negotiated=negotiated, gift_case_id=gift_case_id, before_post=before_post)
         customer_wallet.refresh_from_db()
     if customer_wallet:
         before = customer_wallet.balance

@@ -15,7 +15,7 @@ from wallet.settlement_clocks import SettlementClockError, receipt, sample, vali
 
 from .gift_wallet_evidence import (GIFT_REFUND_CUTOVER, GiftRecovery, gift_source_evidence, gift_wallet_units, precise_gift_history,
                                    precise_gift_posting)
-from .refunds import PLAN_SALT, RefundError, parse_refund_amount, proportional_targets
+from .refunds import PLAN_SALT, RefundError, parse_refund_amount, proportional_targets, request_fingerprint
 
 
 def _original_amount(order):
@@ -39,6 +39,19 @@ def _credit_deltas(credits, prior, amount):
     return {key: after[key] - before[key] for key in weights}
 
 
+def _prior_facts(recoveries):
+    from .case_wallet_refund import MARKER
+
+    return [{
+        'refund_id': item.refund.pk,
+        'credit_id': item.refund.customer_transaction_id,
+        'provider_amount': item.provider_amount,
+        'shop_amount': item.shop_amount,
+        'reversal_ids': list(item.refund.recovery_lines.order_by('pk').values_list('reversal_transaction_id', flat=True)),
+        'case_receipt': item.refund.benefit_effects.get(MARKER),
+    } for item in recoveries]
+
+
 def _freeze_receipt(order, proof, hold):
     row = receipt(order, 'HOLD', hold.pk, 'FREEZE')
     if (not row or not valid_evidence(row.clock_evidence, row.observed_at) or row.deadline_at != hold.release_at
@@ -57,6 +70,7 @@ def _case_episode(case):
 
 
 def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_id=None):
+    from django.utils.dateparse import parse_datetime
     from club_accounts.models import ClubAccount
     from engagement.confirmation import refund_within_aftersale_window
     from users.models import EscortProfile
@@ -64,31 +78,31 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
 
     # A transition may already have set CANCELLED on its in-memory instance.
     original = Order.objects.get(pk=order.pk) if draft_refund_id else order
-    legacy = gift_wallet_units(original) == LEGACY_COIN_UNITS
-    if legacy:
-        proof = precise_gift_posting(original, draft_refund_id=draft_refund_id, allow_legacy=True)
-        if proof and requested is not None:
-            requested = convert_coin_units(parse_refund_amount(requested, original.amount), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    else:
-        proof = precise_gift_history(original, draft_refund_id=draft_refund_id)
+    original_units = gift_wallet_units(original)
+    legacy = original_units == LEGACY_COIN_UNITS
+    proof = precise_gift_history(original, draft_refund_id=draft_refund_id, allow_legacy=legacy)
+    if legacy and requested is not None:
+        requested = convert_coin_units(parse_refund_amount(requested, original.amount), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     if (not proof or not current_store() or proof.income.amount <= 0
             or original.transactions.filter(status=Transaction.Status.SUCCESS,
                 tx_type__in=[Transaction.TxType.EARNINGS_RELEASE, Transaction.TxType.DEPOSIT,
                             Transaction.TxType.DEPOSIT_INCOME]).exists()):
         raise RefundError('原礼物分账或收益冻结待核对', code='REFUND_LEDGER_INCOMPLETE')
     paid = _original_amount(original)
-    prior = sum(row.provider_amount + row.shop_amount for row in proof.recoveries)
+    original_prior = sum(row.provider_amount + row.shop_amount for row in proof.recoveries)
+    prior = convert_coin_units(original_prior, original_units, COIN_HUNDREDTHS)
     remaining = paid - prior
     amount = parse_refund_amount(requested, remaining)
-    if legacy and amount != paid:
-        raise RefundError('跨单位旧礼物目前须按原凭证全退', code='REFUND_INVALID_AMOUNT')
+    if legacy and amount != remaining:
+        raise RefundError('跨单位旧礼物目前须按原凭证退清余款', code='REFUND_INVALID_AMOUNT')
     if not amount or (amount < remaining and amount % COIN_HUNDREDTHS):
         raise RefundError('礼物部分退款须按整数店币，最后全退补齐原付款', code='REFUND_INVALID_AMOUNT')
     # Keep the existing refund lock order: owner wallet, profile, provider
     # wallet, store wallet and then the original income hold.
     credits = [proof.income] + ([proof.shop] if proof.shop else [])
-    deltas = ({entry.pk: convert_coin_units(entry.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) for entry in credits}
-              if legacy else _credit_deltas(credits, prior, amount))
+    original_amount = convert_coin_units(amount, COIN_HUNDREDTHS, original_units)
+    deltas = {key: convert_coin_units(delta, original_units, COIN_HUNDREDTHS)
+              for key, delta in _credit_deltas(credits, original_prior, original_amount).items()}
     wallet_ids = [proof.payment.wallet_id, *[entry.wallet_id for entry in credits]]
     if len(set(wallet_ids)) != len(wallet_ids):
         raise RefundError('原礼物收付款钱包归属待核对', code='REFUND_LEDGER_INCOMPLETE')
@@ -135,6 +149,13 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
             raise RefundError('请从该礼物的原售后工单办理退款', code='REFUND_CASE_REQUIRED')
         cutover = {'original_coin_units_per_coin': LEGACY_COIN_UNITS, 'sources': source_evidence,
                    'case': [case.pk, case.created_at.isoformat(), case.client_request_id] if case else None}
+        if proof.recoveries:
+            cutover['prior'] = _prior_facts(proof.recoveries)
+            if not case or any(not row['case_receipt'] or row['case_receipt']['case_id'] != case.pk for row in cutover['prior']):
+                raise RefundError('请从原售后轮次办理跨单位余款', code='REFUND_CASE_REQUIRED')
+            latest_closure = parse_datetime(cutover['prior'][-1]['case_receipt']['case_resolved_at'])
+            if case.created_at < latest_closure:
+                raise RefundError('原礼物售后轮次先后待核对', code='REFUND_LEDGER_INCOMPLETE')
     if not ClubAccount.objects.filter(pk=original.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER,
             license_membership_active=True, business_cycle=original.gift_provider_business_cycle).exists():
         raise RefundError('收礼陪玩业务周期待核对', code='REFUND_INCOME_CYCLE_REVIEW')
@@ -213,37 +234,72 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                     'referral_funding': None, 'fingerprint': fingerprint, 'signed': signed, 'gift_cutover': cutover}
 
 
-def verify_refunds(order, refunds):
-    legacy = gift_wallet_units(order) == LEGACY_COIN_UNITS
-    if legacy:
-        if len(refunds) != 1 or refunds[0].amount != order.amount or not isinstance(refunds[0].benefit_effects, dict):
-            return None
-        cutover = refunds[0].benefit_effects.get(GIFT_REFUND_CUTOVER)
-        if not isinstance(cutover, dict) or cutover.get('original_coin_units_per_coin') != LEGACY_COIN_UNITS:
-            return None
-        from engagement.confirmation import aftersale_deadline
-        from .case_wallet_refund import MARKER
+def _legacy_refund_closed_at(order, refund, cutoff, *, earliest, full, cutover):
+    from django.urls import reverse
+    from django.utils import timezone
+    from django.utils.dateparse import parse_datetime
+    from .case_wallet_refund import MARKER, audits_for
 
-        case = refunds[0].benefit_effects.get(MARKER)
-        case_identity = ([case.get('case_id'), case.get('case_opened_at'), case.get('case_request_id')]
-                         if isinstance(case, dict) else None)
-        deadline = aftersale_deadline(order)
-        if ('case' not in cutover or cutover['case'] != case_identity
-                or not deadline or (case_identity is None and refunds[0].created_at >= deadline)):
-            return None
-        if case_identity:
-            if type(case_identity[0]) is not int or case_identity[0] <= 0:
-                return None
-            original_case = order.aftersales.filter(pk=case_identity[0], status='REFUNDED',
-                account_id=order.customer_account_id, created_at__lt=deadline).first()
-            if (not original_case or original_case.addon_payment_id or original_case.affected_provider_account_ids
-                    or original_case.affected_segment_ids or not original_case.resolved_at
-                    or [original_case.created_at.isoformat(), original_case.client_request_id] != case_identity[1:]
-                    or not order.completed_at <= original_case.created_at <= refunds[0].created_at <= original_case.resolved_at
-                    or [row.get('status') for row in _case_episode(original_case)] != ['OPEN', 'REFUNDED']):
-                return None
+    marker = refund.benefit_effects.get(MARKER)
+    if MARKER not in refund.benefit_effects:
+        if (refund.created_at < cutoff and (cutover is None or cutover['case'] is None)
+                and not audits_for(refund).exists()):
+            return refund.customer_transaction.created_at
+        return None
+    if not isinstance(marker, dict):
+        return None
+    identity = [marker.get('case_id'), marker.get('case_opened_at'), marker.get('case_request_id')]
+    resolved_at = marker.get('case_resolved_at')
+    if (type(identity[0]) is not int or identity[0] <= 0
+            or not all(isinstance(value, str) for value in (*identity[1:], resolved_at))
+            or type(marker.get('operator_cycle')) is not int or marker['operator_cycle'] <= 0
+            or not isinstance(marker.get('request_fingerprint'), str) or not marker['request_fingerprint']
+            or 'original_sources' not in marker or marker['original_sources'] is not None
+            or not refund.operator_account_id
+            or (cutover is not None and cutover['case'] != identity)
+            or (marker.get('order_id'), marker.get('refund_id'), marker.get('client_request_id'),
+                marker.get('credit_id'), marker.get('credit_units')) != (order.pk, refund.pk, refund.client_request_id,
+                    refund.customer_transaction_id, refund.customer_transaction.coin_units_per_coin)):
+        return None
+    try:
+        opened, closed = (parse_datetime(value) for value in (identity[1], resolved_at))
+    except ValueError:
+        return None
+    if (not opened or not closed or timezone.is_naive(opened) or timezone.is_naive(closed)
+            or not earliest <= opened < cutoff
+            or not opened <= refund.created_at <= refund.customer_transaction.created_at <= closed):
+        return None
+    case = order.aftersales.filter(pk=identity[0], account_id=order.customer_account_id, addon_payment__isnull=True).first()
+    if not case or not isinstance(case.history, list) or any(not isinstance(row, dict) for row in case.history):
+        return None
+    if full and (case.status != 'REFUNDED' or case.created_at != opened or case.resolved_at != closed
+                 or case.client_request_id != identity[2] or case.operator_id != refund.operator_account_id
+                 or case.resolution != refund.reason or case.affected_provider_account_ids or case.affected_segment_ids):
+        return None
+    episode = [row for row in case.history if row.get('created_at') == identity[1]
+               and row.get('client_request_id') == identity[2]]
+    if len(episode) != 2 or any(any(row.get(key) for key in ('addon_payment_id', 'affected_provider_account_ids',
+                                                           'affected_segment_ids')) for row in episode):
+        return None
+    before, after = episode
+    if (before.get('status') != 'OPEN' or before.get('resolved_at') or before.get('reason') != after.get('reason')
+            or after.get('status') != ('REFUNDED' if full else 'PARTIALLY_REFUNDED')
+            or after.get('resolved_at') != resolved_at or after.get('operator_id') != refund.operator_account_id
+            or after.get('resolution') != refund.reason):
+        return None
+    audit_path = reverse('aftersale-refund', kwargs={'pk': case.pk})
+    audits = list(audits_for(refund).values_list('operator_id', 'operator_account_id', 'path', 'method',
+                                              'status_code', 'request_body')[:2])
+    if audits == [(refund.operator_id, refund.operator_account_id, audit_path, 'POST', 200, marker)]:
+        return closed
+    return None
+
+
+def verify_refunds(order, refunds):
+    source_units = gift_wallet_units(order)
+    legacy = source_units == LEGACY_COIN_UNITS
     proof = precise_gift_posting(order, posted_refunds=refunds, allow_legacy=legacy)
-    if not proof or (legacy and cutover.get('sources') != gift_source_evidence(proof.sources)):
+    if not proof:
         return None
     hold = IncomeHold.objects.filter(income_transaction=proof.income).select_related(
         'freeze_transaction', 'income_transaction', 'release_transaction').first()
@@ -267,24 +323,45 @@ def verify_refunds(order, refunds):
     reports = []
     exhausted = None
     previous = max(proof.payment.created_at, hold.freeze_transaction.created_at)
+    earliest_opening = proof.payment.created_at
+    from engagement.confirmation import aftersale_deadline
+    cutoff = aftersale_deadline(order) if legacy else None
+    paid = -proof.payment.amount
     for refund in refunds:
         effects, payment = refund.benefit_effects, refund.customer_transaction
-        amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+        amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, source_units)
+        units = payment.coin_units_per_coin if payment else None
+        historical = legacy and units == LEGACY_COIN_UNITS
+        full = prior + amount == paid
         if (refund.order_id != order.pk or not refund.plan_fingerprint or refund.recovered_amount != refund.amount
                 or refund.recovered_coin_units_per_coin != LEGACY_COIN_UNITS
-                or not 0 < amount <= _original_amount(order) - prior
-                or (amount < _original_amount(order) - prior and amount % COIN_HUNDREDTHS)
-                or not isinstance(effects, dict) or effects.get('wallet_coin_units_per_coin') != COIN_HUNDREDTHS
+                or not 0 < amount <= paid - prior
+                or (not legacy and not full and amount % COIN_HUNDREDTHS)
+                or not isinstance(effects, dict) or (not historical and units != COIN_HUNDREDTHS)
+                or effects.get('wallet_coin_units_per_coin', LEGACY_COIN_UNITS) != units
                 or not payment or payment.order_id != order.pk or payment.wallet_id != proof.payment.wallet_id
                 or payment.tx_type != Transaction.TxType.REFUND or payment.status != Transaction.Status.SUCCESS
-                or payment.amount != amount or payment.coin_units_per_coin != COIN_HUNDREDTHS
+                or payment.amount != convert_coin_units(amount, source_units, units)
                 or payment.balance_before + payment.amount != payment.balance_after
                 or payment.reversal_of_id or payment.reversals.exists()
                 or not previous <= refund.created_at <= payment.created_at
                 or (payment.operator_account_id, payment.operator_id) != (refund.operator_account_id, refund.operator_id)):
             return None
-        deltas = ({entry.pk: convert_coin_units(entry.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) for entry in credits}
-                  if legacy else _credit_deltas(credits, prior, amount))
+        if legacy:
+            cutover = effects.get(GIFT_REFUND_CUTOVER)
+            if (not cutoff or refund.negotiated_allocation or (refund.client_request_id
+                    and refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason))
+                    or (historical and GIFT_REFUND_CUTOVER in effects)
+                    or (not historical and (not full or not isinstance(cutover, dict)
+                        or cutover.get('original_coin_units_per_coin') != LEGACY_COIN_UNITS or 'case' not in cutover
+                        or cutover.get('sources') != gift_source_evidence(proof.sources)
+                        or cutover.get('prior', []) != _prior_facts(reports)))):
+                return None
+            earliest_opening = _legacy_refund_closed_at(
+                order, refund, cutoff, earliest=earliest_opening, full=full, cutover=cutover)
+            if earliest_opening is None:
+                return None
+        deltas = _credit_deltas(credits, prior, amount)
         provider, shop = deltas[proof.income.pk], deltas[proof.shop.pk] if proof.shop else 0
         expected = {}
         if provider:
@@ -297,11 +374,12 @@ def verify_refunds(order, refunds):
             return None
         for line in lines:
             original, delta, source = expected[line.original_transaction_id]
+            delta = convert_coin_units(delta, source_units, units)
             tx = line.reversal_transaction
             if (line.amount != delta or line.source != source or line.wallet_id != original.wallet_id
                     or tx.order_id != order.pk or tx.wallet_id != original.wallet_id
                     or tx.reversal_of_id != original.pk or tx.tx_type != original.tx_type
-                    or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != COIN_HUNDREDTHS
+                    or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != units
                     or tx.amount != delta or tx.balance_before + tx.amount != tx.balance_after
                     or not refund.created_at <= tx.created_at <= payment.created_at
                     or (tx.operator_account_id, tx.operator_id) != (refund.operator_account_id, refund.operator_id)
@@ -309,11 +387,10 @@ def verify_refunds(order, refunds):
                 return None
             accounted_reversals.add(tx.pk)
         prior += amount
-        provider_total += convert_coin_units(provider, COIN_HUNDREDTHS, proof.income.coin_units_per_coin)
+        provider_total += provider
         if provider and provider_total == hold.amount:
             exhausted = refund
-        reports.append(GiftRecovery(refund, convert_coin_units(provider, COIN_HUNDREDTHS, proof.income.coin_units_per_coin),
-                                    convert_coin_units(shop, COIN_HUNDREDTHS, proof.income.coin_units_per_coin)))
+        reports.append(GiftRecovery(refund, provider, shop))
         previous = payment.created_at
     if set(Transaction.objects.filter(reversal_of_id__in=original_ids).values_list('pk', flat=True)) != accounted_reversals:
         return None
@@ -327,13 +404,15 @@ def verify_refunds(order, refunds):
         Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME)).values_list('pk', flat=True))
     release_receipt = receipt(order, 'HOLD', hold.pk, 'RELEASE')
     if hold.released_at:
+        release_tx = hold.release_transaction
         if (exhausted or releases != [hold.release_transaction_id] or not valid_release_transaction(hold)
                 or not release_receipt or not valid_evidence(release_receipt.clock_evidence, release_receipt.observed_at)
                 or release_receipt.clock_evidence['database_identity'] != freeze_receipt.clock_evidence['database_identity']
                 or release_receipt.deadline_at != hold.release_at or release_receipt.observed_at != hold.released_at
-                or hold.release_transaction.coin_units_per_coin != COIN_HUNDREDTHS
-                or hold.released_at < hold.release_at or hold.release_transaction.created_at != hold.released_at
-                or hold.release_transaction.created_at < previous):
+                or release_tx.coin_units_per_coin < source_units or hold.released_at < hold.release_at
+                or (legacy and not earliest_opening <= hold.released_at <= release_tx.created_at <= release_receipt.created_at)
+                or (not legacy and release_tx.created_at != hold.released_at)
+                or release_tx.created_at < previous):
             return None
         from wallet.refund_deposit import verify_gift_release_repayment
 

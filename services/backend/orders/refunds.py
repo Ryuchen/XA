@@ -191,8 +191,9 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
                 or posting.balance_after != posting.balance_before + posting.amount
                 or posting.reversal_of_id or posting.reversals.exists()):
             raise RefundError('原退款回执与钱包流水不一致，请先核对', code='REFUND_RECEIPT_REVIEW')
-        from .gift_wallet_evidence import gift_uses_exact_refund_evidence
-        if order.is_gift_snapshot and gift_uses_exact_refund_evidence(order):
+        from .gift_wallet_evidence import gift_refund_uses_hundredths, gift_uses_exact_refund_evidence
+        if order.is_gift_snapshot and (gift_uses_exact_refund_evidence(order)
+                                      or (case_id is not None and gift_refund_uses_hundredths(order))):
             from .precise_gift_refunds import posted_gift_refund
             if not operator_account or existing.operator_account_id != operator_account.pk:
                 raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
@@ -568,7 +569,7 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
                   'deposit_pairs':deposit_pairs,'fingerprint':fingerprint,'referral_funding':referral_funding}
 
 def recover_settlement(order,refund,*,plan_token,operator,operator_account,negotiated=None,funded_recovery=None,
-                       gift_case_id=None):
+                       gift_case_id=None,before_post=None):
     if not authorized_refund(operator_account):
         raise RefundError('仅有退款权限的后台账号可追回已结算资金')
     from .gift_wallet_evidence import gift_refund_uses_hundredths, gift_uses_precise_wallet
@@ -594,6 +595,8 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         # Do not record that old ordering as a compliant refund deficit.
         raise RefundError('旧退款方案未先使用陪玩可用余额，须按新顺序重新核对',
                           code='REFUND_DEPOSIT_ORDER_REVIEW')
+    if before_post is not None:
+        before_post()
     refund.plan_fingerprint = state['fingerprint']
     if state.get('gift_cutover'):
         refund._gift_cutover = state['gift_cutover']
@@ -1161,8 +1164,14 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         elif provider:
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
-            item['recovered_amount'] = sum(-r.amount for r in own_income if not r.original_transaction.remark.startswith(('推荐分佣：', '礼物推荐分佣：')))
-            item['referral_recovered_amount'] = sum(-r.amount for r in own_income if r.original_transaction.remark.startswith(('推荐分佣：', '礼物推荐分佣：')))
+            item['recovered_amount'] = item['referral_recovered_amount'] = 0
+            for line in own_income:
+                key = ('referral_recovered_amount' if line.original_transaction.remark.startswith(('推荐分佣：', '礼物推荐分佣：'))
+                       else 'recovered_amount')
+                amount = -line.amount
+                if precise_gift:
+                    amount = convert_coin_units(amount, line.reversal_transaction.coin_units_per_coin, COIN_HUNDREDTHS)
+                item[key] += amount
             own_allocations = [allocation for allocation in row.negotiated_allocation
                 if allocation.get('role') == 'PROVIDER' and
                 (allocation.get('account_id') == account.pk or

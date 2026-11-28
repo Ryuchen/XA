@@ -181,9 +181,9 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     return GiftWalletEvidence(payment, income, shop, tuple(sources))
 
 
-def precise_gift_history(order, *, draft_refund_id=None):
+def precise_gift_history(order, *, draft_refund_id=None, allow_legacy=False):
     if order.payment_status == order.PaymentStatus.PAID:
-        return precise_gift_posting(order, draft_refund_id=draft_refund_id)
+        return precise_gift_posting(order, draft_refund_id=draft_refund_id, allow_legacy=allow_legacy)
     refunds = getattr(order, '_gift_wallet_refunds', None)
     if refunds is None or draft_refund_id:
         refunds = list(order.refund_records.exclude(pk=draft_refund_id).select_related('customer_transaction').order_by('pk'))
