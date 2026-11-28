@@ -2351,8 +2351,9 @@ class MaturedSettlementRealTest(APITestCase):
         body = {'case_id': case['id'], 'case_request_id': opening['client_request_id'],
                 'request_id': 'first-multi-addon-proposal', 'create_only': True, 'coin_units_per_coin': 100,
                 'explanation': '双方确认本笔加购的部分本金返还'}
-        over_income = (first_income // 100 + 1) * 100
-        refused = self.client.post(path, {**body, 'amount_raw': over_income}, format='json')
+        # Other pending earnings can cover a shortfall, but this payment
+        # can never return more than its own original principal.
+        refused = self.client.post(path, {**body, 'amount_raw': original + 100}, format='json')
         self.assertNotEqual(refused.data['code'], 0, refused.data)
         self.assertFalse(first.refund_proposals.exists())
         proposal = self.ok(self.client.post(path, {**body, 'amount_raw': returned}, format='json'))

@@ -36,10 +36,11 @@ def addon_clearance(profile, wallet, *, now=None):
         native = uses_native_payment(order) and payment.coin_units_per_coin == COIN_HUNDREDTHS
         try:
             if native:
+                from orders.points_native_addon_refund import credited_amount
                 from orders.precise_addon import original_principal_split
 
                 verify_receipt(payment)
-                precise_amount = original_principal_split(payment)['provider_income']
+                precise_amount = original_principal_split(payment)['provider_income'] - credited_amount(payment)
                 shares = [{'segment_id': payment.intent.segment_id}]
             elif payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from orders.precise_addon import amounts_for_order

@@ -116,6 +116,18 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
     return result
 
 
+def _unlinked_native_addon_refund_orders(start, end, linked_ids):
+    from orders.points_service_payment import uses_native_payment
+
+    prefix, suffix = '订单 ', ' 加购退款'
+    remarks = Transaction.objects.filter(order__isnull=True, tx_type=Transaction.TxType.REFUND,
+        status=Transaction.Status.SUCCESS, amount__gt=0, created_at__gte=start, created_at__lt=end,
+        remark__startswith=prefix, remark__endswith=suffix).exclude(pk__in=linked_ids).values_list('remark', flat=True)
+    numbers = {remark[len(prefix):-len(suffix)] for remark in remarks}
+    return {order.pk for order in Order.objects.filter(order_no__in=numbers, direct_payment__isnull=True)
+            if uses_native_payment(order)}
+
+
 def period_revenue(start, end):
     """Sum verified store-coin movements at their own event times.
 
@@ -136,22 +148,20 @@ def period_revenue(start, end):
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('intent__order', 'buyer_transaction__wallet'))
     addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True,
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
-    addon_refund_receipts = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True,
-        buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end)
-        .select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
+    unlinked_addons = _unlinked_native_addon_refund_orders(start, end, {row.buyer_transaction_id for row in addon_refunds})
     points_refunds = list(OrderPointsRefund.objects.filter(refund__order__direct_payment__isnull=True,
         points_ledger__created_at__gte=start, points_ledger__created_at__lt=end)
         .select_related('redemption__order', 'refund', 'points_ledger'))
     ids = ({row.order_id for row in payments} | {row.order_id for row in refunds}
            | set(refund_transactions) | {row.intent.order_id for row in addons}
-           | {row.order_id for row in addon_refunds} | {row.order_id for row in addon_refund_receipts}
+           | {row.order_id for row in addon_refunds} | unlinked_addons
            | {row.refund.order_id for row in points_refunds})
     original = defaultdict(list)
     for row in Transaction.objects.filter(payment_kind, order_id__in=ids, status='SUCCESS',
                                           reversal_of__isnull=True, amount__lt=0).select_related('order', 'wallet'):
         original[row.order_id].append(row)
     expected, expected_period = defaultdict(Counter), defaultdict(Counter)
-    invalid = set()
+    invalid = set(unlinked_addons)
     from orders.legacy_funding_refunds import requires_proof, verify_posted as verify_mixed_return
     from orders.refunds import RefundError
     from orders.subsidy_prestart_cancel import verify_native_cancellation
@@ -280,13 +290,17 @@ def period_revenue(start, end):
     from rest_framework.exceptions import ValidationError
     from orders.addon_payment import requires_mixed_precise_receipt, verify_original_payment
     from orders.addon_refund import _execution_receipt
+    from orders.points_native_addon_refund import credited_amount
     related_addons = {row.pk: row for row in addons}
     related_addons.update({row.payment_id: row.payment for row in addon_refunds})
     for row in related_addons.values():
         tx = row.buyer_transaction
-        if requires_mixed_precise_receipt(row):
+        native_addon = uses_native_payment(row.intent.order)
+        if native_addon or requires_mixed_precise_receipt(row):
             try:
                 verify_original_payment(row)
+                if native_addon:
+                    credited_amount(row)
             except ValidationError:
                 invalid.add(row.intent.order_id)
                 continue
@@ -328,7 +342,8 @@ def period_revenue(start, end):
             'payment_order_ids': {row.order_id for row in payments},
             'refund_order_ids': {row.order_id for row in refunds if row.pk not in zero_cancellation_ids}
                 | {row.refund.order_id for row in points_refunds},
-            'addon_order_ids': {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds},
+            'addon_order_ids': {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds}
+                | unlinked_addons,
             'invalid_order_ids': sorted(invalid),
             'refunded_points_hundredths': None if invalid_points else sum(row.points_hundredths for row in points_refunds),
             'refunded_points_value_units': None if invalid_points else sum(row.equivalent_units - row.coin_units for row in points_refunds),
@@ -602,9 +617,11 @@ def _precise_service_payment_cost(order_id, start, end):
                     return None
                 payment = order.points_redemption.payment
                 main = funding.wallet_provider_income if start <= payment.created_at < end else 0
-                addon = sum(split['provider_income'] for row, split in verified_purchases(order)
-                            if start <= row.buyer_transaction.created_at < end)
-                return {'provider': main + addon, 'coin_units_per_coin': COIN_HUNDREDTHS,
+                buys = [row for row, _ in verified_purchases(order)]
+                addons = _verified_addon_costs(buys, start, end, provider_units=COIN_HUNDREDTHS)
+                if addons is None:
+                    return None
+                return {'provider': main + addons['provider'], 'coin_units_per_coin': COIN_HUNDREDTHS,
                         'referral': 0, 'gift_compensation': 0}
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:

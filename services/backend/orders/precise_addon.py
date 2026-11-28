@@ -302,6 +302,13 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(payment.intent.order):
+        split = original_principal_split(payment)
+        if (not split or refunded_before or _hundredths(amount) > split['provider_income']
+                or amount == payment.intent.amount):
+            return None
+        return amount, 0
     if has_other_paid_addons(payment):
         if not _principal_intent(payment.intent):
             return None
@@ -357,7 +364,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             raise ValidationError('各笔加购退款的原付款、售后顺序或待结承担待核对')
     if payment.intent.gift or payment.intent.compensation or precise_plan:
         from console.models import AdminAuditLog
-        from .addon_refund import _execution_receipt
+        from .addon_refund import _wallet_execution_receipt
         decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
         verify_precise_refund_decisions(proposal, decisions, before=refund.buyer_transaction.created_at)
         path = f'/api/admin/orders/{refund.order_id}/addons/payments/{payment.pk}/refund-proposals/{proposal.pk}/execute/'
@@ -367,7 +374,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                     'amount': refund.amount, 'buyer_transaction_id': refund.buyer_transaction_id,
                     'coin_units_per_coin': COIN_HUNDREDTHS,
                     **({'precise_pending_plan': precise_plan} if precise_plan else {})}
-        if audit != [(refund.operator_id, expected)] or not _execution_receipt(proposal, refund, verify_payment=False):
+        if audit != [(refund.operator_id, expected)] or not _wallet_execution_receipt(proposal, refund, verify_payment=False):
             raise ValidationError('百分位加购原退款流水及操作凭证待核对')
     entries = case_opening_records(case, payment.pk, proposal.case_request_id, opened)
     if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
@@ -504,6 +511,10 @@ def refundable(order, payment, *, case=None):
                           or payment.refund_records.filter(proposal__case=case,
                               proposal__case_opened_at=case.created_at).exists()))):
         return False
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from .points_native_addon import refundable as native_refundable
+        return native_refundable(order, payment, case=case)
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
         if (order.addon_refunds.filter(

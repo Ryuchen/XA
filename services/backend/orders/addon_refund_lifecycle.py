@@ -19,7 +19,7 @@ def _recover_precise_refund(request, order_id, payment_id, proposal_id):
     from .addon_refund import _data
     from .addon_refund_execution import verify_precise_execution
     from .models import OrderAddonRefund
-    from .points_service_payment import needs_integrated_processing
+    from .points_service_payment import needs_integrated_processing, uses_native_payment
 
     try:
         with read_wallet_book():
@@ -31,9 +31,10 @@ def _recover_precise_refund(request, order_id, payment_id, proposal_id):
             if refund is None:
                 return None
             order = refund.payment.intent.order
-            if needs_integrated_processing(order):
+            native = uses_native_payment(order)
+            if needs_integrated_processing(order) and not native:
                 return None
-            if refund.payment.coin_units_per_coin != COIN_HUNDREDTHS or not hasattr(order, 'precise_settlement'):
+            if refund.payment.coin_units_per_coin != COIN_HUNDREDTHS or (not native and not hasattr(order, 'precise_settlement')):
                 raise ValidationError('原加购付款单位或分账凭证待核对')
             current = current_refund_staff(request.account)
             payment = refund.payment

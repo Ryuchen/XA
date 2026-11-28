@@ -251,6 +251,21 @@ def _participants(payment, case, amount, selected):
 
 
 def _execution_receipt(proposal, refund, *, verify_payment=True):
+    receipt = _wallet_execution_receipt(proposal, refund, verify_payment=verify_payment)
+    from .points_service_payment import uses_native_payment
+
+    if receipt and uses_native_payment(refund.order):
+        from .points_native_addon_refund import credited_amount
+
+        try:
+            if credited_amount(refund.payment) != receipt['amount_raw']:
+                return None
+        except ValidationError:
+            return None
+    return receipt
+
+
+def _wallet_execution_receipt(proposal, refund, *, verify_payment=True):
     """Read back the wallet credit linked to this proposal's posted refund."""
     if refund is None:
         return None

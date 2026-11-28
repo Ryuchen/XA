@@ -123,12 +123,16 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
                    for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
         exact = None
         if native:
+            from .points_native_addon_refund import credited_amount
+
             exact = original_principal_split(payment)
-            if (not exact or refunds or deductions or payment.handovers.exists()
-                    or len(responsibilities) != 1 or sources['PREPAID'] != exact['amount']
+            returned = credited_amount(payment)
+            if (not exact or payment.handovers.exists() or len(responsibilities) != 1
+                    or sources['PREPAID'] != exact['amount'] - returned
                     or sources['GIFT'] or sources['COMPENSATION']):
                 raise PointsFundingPlanError('积分加购的百分位资金待核对')
-            sources['PREPAID'] = convert_coin_units(exact['amount'], COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+            sources['PREPAID'] = convert_coin_units(sources['PREPAID'], COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+            exact = {**exact, 'provider_income': exact['provider_income'] - returned}
             wallet_addon_shop_income += exact['shop_income']
         net_principal = sources['PREPAID']
         net_coin = payment.intent.amount - sum(row.amount for row in refunds)

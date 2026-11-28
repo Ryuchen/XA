@@ -913,8 +913,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                 or main_pending != expected_main):
             raise ValidationError('百分位加购的原履约待结承担待核对')
     from .models import OrderPointsFundingAllocation
+    from .points_service_payment import uses_native_payment
+    native_points = uses_native_payment(order)
     if (source_units > buyer_units or (buyer_units != LEGACY_COIN_UNITS and (
-            not production_addon or transferred_addon or needs_integrated_processing(order)
+            not production_addon or transferred_addon or (needs_integrated_processing(order) and not native_points)
             or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
             or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
             or payment.handovers.exists()

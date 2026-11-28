@@ -1,5 +1,6 @@
 """Original principal and exact add-on splits for native points payments."""
 from django.conf import settings
+from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction, Wallet
@@ -19,7 +20,7 @@ def original_split(order, intent):
             or order.providers.count() != 1 or order.service_clock_version is None
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or OrderPrestartHandoff.objects.filter(order=order).exists()
-            or order.refund_records.exists() or order.addon_refunds.exists()
+            or order.refund_records.exists()
             or intent.confirmation_coin_units_per_coin != COIN_HUNDREDTHS or intent.principal != intent.amount
             or intent.gift or intent.compensation or intent.buyer_id != order.customer_account_id
             or (segment.attribution.order_id, segment.provider_account_id, segment.provider_business_cycle)
@@ -56,7 +57,7 @@ def verify_purchase(order, intent, wallet):
             or wallet.coin_units_per_coin != COIN_HUNDREDTHS or wallet.user_id != order.customer_id
             or wallet.account_id != intent.buyer_id or order.aftersales.filter(status='OPEN').exists()
             or order.addon_intents.filter(payment__isnull=False).exists()
-            or OrderPointsFundingAllocation.objects.filter(redemption__order=order).exists()):
+            or has_additional_funding(order)):
         raise ValidationError('积分订单尚不能按百分位支付加购')
     split = original_split(order, intent)
     try:
@@ -72,10 +73,34 @@ def verify_purchase(order, intent, wallet):
     return split
 
 
+def has_additional_funding(order):
+    return OrderPointsFundingAllocation.objects.filter(Q(redemption__order=order) | Q(service_order=order)).exists()
+
+
+def refundable(order, payment, *, case=None):
+    if (payment.intent.order_id != order.pk or payment.handovers.exists()
+            or order.addon_refunds.exists() or payment.settlements.exists()
+            or order.providers.filter(settled_at__isnull=False).exists()
+            or has_additional_funding(order)
+            or (case and (case.affected_provider_account_ids != [payment.intent.provider_id]
+                          or case.affected_segment_ids != [payment.intent.segment_id]))):
+        return False
+    try:
+        from .addon_payment import verify_original_payment
+        from .precise_addon import verify_multi_refund_links
+
+        verify_original_payment(payment)
+        verify_multi_refund_links(order)
+    except ValidationError:
+        return False
+    return True
+
+
 def verified_purchases(order):
     """Read the individual paid add-ons under the caller's order and money locks."""
     from .addon_payment import verify_order_debit_links, verify_receipt
     from .models import OrderAddonPayment
+    from .points_native_addon_refund import credited_amount
     from .precise_addon import original_principal_split
 
     verify_order_debit_links(order, table_exists=True, lock=True)
@@ -87,5 +112,6 @@ def verified_purchases(order):
         split = original_principal_split(payment)
         if not split or payment.handovers.exists():
             raise ValidationError('积分加购付款或履约凭证待核对')
-        result.append((payment, split))
+        returned = credited_amount(payment)
+        result.append((payment, {**split, 'provider_income': split['provider_income'] - returned}))
     return result

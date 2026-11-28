@@ -21,6 +21,13 @@ def _same_funding_record(current, verified):
 
 
 def verify_run(run, *, _skip_usage=False, witness_receipt_id=None, _verified_first_release=None, _verified_rows=None):
+    from .points_service_payment import uses_native_payment
+    if run.refund_id and uses_native_payment(run.refund.order):
+        from .points_native_addon_refund import verify_run as verify_native_run
+
+        if witness_receipt_id is not None:
+            raise ValidationError('积分加购退款的零补资凭证不应使用到账记录')
+        return verify_native_run(run)
     reuse_first_release = witness_receipt_id is None and _verified_first_release is not None
     from .models import PointsThirdAddonFundingRevision
     if PointsThirdAddonFundingRevision.objects.filter(run=run).exists():
@@ -341,7 +348,11 @@ def record_addon_funding_release(order, refund):
     previous_run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
     if previous_run:
         return verify_run(previous_run)
-    from .points_service_payment import needs_integrated_processing
+    from .points_service_payment import needs_integrated_processing, uses_native_payment
+    if uses_native_payment(order):
+        from .points_native_addon_refund import record
+
+        return record(order, refund)
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_refund import record_locked
         return record_locked(order, refund)
