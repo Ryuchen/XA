@@ -268,7 +268,7 @@ def precise_order_income(order):
             'provider_income': provider_total, 'shop_income': shop_total}
 
 
-def precise_report_income(report):
+def precise_report_income(report, *, include_addons=True):
     if not report.order_id:
         if not report.transaction_id or report.transaction.coin_units_per_coin != COIN_HUNDREDTHS:
             return None
@@ -278,7 +278,8 @@ def precise_report_income(report):
                 'posted_at': credit.created_at if credit else None}
     if not report.provider_account_id:
         return None
-    return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report)
+    return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report,
+                                   include_addons=include_addons)
 
 
 def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):

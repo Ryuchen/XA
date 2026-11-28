@@ -894,6 +894,18 @@ class MaturedSettlementRealTest(APITestCase):
         submitted = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['id'] == report.pk)
         self.assertEqual(submitted['precise_income']['posted_income'], retained)
         self.assertEqual(submitted['payout_amount'], retained // 10 if retained % 10 == 0 else None)
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+            submitted = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['id'] == report.pk)
+            refund = submitted['refund_summary']
+            self.assertEqual((refund['amount'], refund['coin_units_per_coin'], refund['income_coin_units_per_coin'],
+                              refund['records'][0]['negotiated_provider_retained']), (200, 100, 100, retained))
+            self.assertNotIn('wallet_credit', refund['records'][0])
+            self.login(self.admin)
+            reviewed = self.ok(self.client.get(f'/api/admin/reports/{report.pk}/'))
+            for row in (submitted, reviewed):
+                self.assertEqual((row['amount'], row['coin_units_per_coin'], row['expected_income'], row['payout_amount'],
+                                  row['commission_fixed']), (1500, 100, retained, retained, (fixed_commission or 0) * 10))
         self.login(self.boss)
         detail = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))
         self.assertEqual((detail['settlement_status'], detail['refund_summary']['records'][0]['wallet_credit']['amount']),
@@ -1518,6 +1530,16 @@ class MaturedSettlementRealTest(APITestCase):
                           breakdown['totals']['posted_income_raw']), ('POSTED', 100, 2325))
         self.assertEqual([breakdown['main_segments'][0]['posted_income_raw'],
                           breakdown['addon_earnings'][0]['posted_income_raw']], [1395, 930])
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+            report = ProviderReport.objects.get(order=order, provider=self.provider)
+            submitted = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['id'] == report.pk)
+            self.login(self.admin)
+            reviewed = self.ok(self.client.get(f'/api/admin/reports/{report.pk}/'))
+            for row in (submitted, reviewed):
+                self.assertEqual((row['amount'], row['expected_income'], row['payout_amount'],
+                                  row['precise_income']['posted_income']), (1500, 1395, 1395, 2325))
+            self.login(self.provider)
         addon_evidence = addon_clearance(self.provider.escort_profile, recipient)
         self.assertEqual((addon_evidence['pending'], addon_evidence['needs_review'],
                           addon_evidence['income_transaction_ids']), (0, False, [payment.settlements.get().income_transaction_id]))

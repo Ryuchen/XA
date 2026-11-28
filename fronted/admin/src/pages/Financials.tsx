@@ -221,7 +221,7 @@ export function ReportsPage() {
 { key: "provider_name", label: "陪玩", render: row => <div className="fin-identity"><span className="fin-avatar">{(row.provider_name || "?").slice(0, 1)}</span><div><p className="font-medium">{row.provider_name}</p><small>{row.provider_no}</small><small>{row.provider_username}</small></div></div> },
 { key: "order_no", label: "关联订单", className: "text-xs leading-4", render: row => { const orderNo = row.order_entity_no || row.order_no; return orderNo && auth.hasPerm("order:view") ? <Link className="inline-flex min-h-6 items-center text-primary hover:underline" to={"/orders?keyword=" + encodeURIComponent(orderNo)}>{orderNo}</Link> : orderNo || "独立报单" } },
 { key: "game_name", label: "服务 / 玩法", className: "text-xs leading-4" },
-{ key: "amount", label: "报单金额", className: "text-xs leading-4", render: row => <span className="fin-inline-amount">{displayCoin(row.amount)} {coinUnit()}</span> },
+{ key: "amount", label: "报单金额", className: "text-xs leading-4", render: row => <span className="fin-inline-amount">{displayCoin(row.amount, row.coin_units_per_coin)} {coinUnit()}</span> },
 { key: "payout_amount", label: "预计 / 核定收益", className: "text-xs leading-4 [&_span]:whitespace-nowrap", render: reportPayoutDisplay },
 { key: "commission_source_label", label: "抽成来源", className: "text-xs leading-4", render: row => <span className="text-xs text-muted-foreground">{row.commission_source_label || "以分账快照为准"}</span> },
 { key: "created_at", label: "提交时间", className: "text-xs leading-4 whitespace-nowrap text-muted-foreground", render: row => formatDateTime(row.submitted_at || row.created_at) },
@@ -434,7 +434,7 @@ export function ReportsPage() {
                   ? action.row.precise_income
                     ? "请确认该陪玩的入队、结单和战绩截图完整有效。报单通过且本人结算条件满足后，系统按原分账快照入账。"
                     : "请确认该陪玩的入队、结单和战绩截图完整有效。全体报单通过、售后窗口结束且无未结客诉后，系统按订单分账快照结算。"
-                  : `核定收益 ${amountToXaCoin(action.row.expected_income ?? action.row.payout_amount)} ${coinUnit()}，实际入账以结算记录为准。`}
+                  : `核定收益 ${displayCoin(action.row.expected_income ?? action.row.payout_amount, action.row.coin_units_per_coin)} ${coinUnit()}，实际入账以结算记录为准。`}
               </p>
               {action.kind === "reject" && (
                 <div className="space-y-2">

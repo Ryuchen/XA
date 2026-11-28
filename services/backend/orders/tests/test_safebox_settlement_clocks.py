@@ -330,7 +330,7 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
         from engagement.models import VipTier
         from engagement.tasks import retry_completion_subsidies
         from orders.tests.factories import make_boss_type
-        from wallet.models import SystemConfig, Wallet
+        from wallet.models import SystemConfig, Wallet, WALLET_COIN_UNITS_KEY
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
@@ -413,6 +413,11 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
                               {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
         self.ok(provider.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
         self.ok(operator.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+            reviewed = self.ok(operator.get(f'/api/admin/reports/{report.pk}/'))
+            self.assertEqual((reviewed['coin_units_per_coin'], reviewed['platform_subsidy_income'],
+                              reviewed['expected_income'], reviewed['payout_amount']), (100, 1395, 1395, 1395))
         topup = '/api/admin/wallets/platform-topup/'
         self.ok(operator.post(topup, {'reference': 'native-safebox-first', 'client_request_id': 'native-safebox-first',
                                     'amount': 1390, 'coin_units_per_coin': 100}, format='json'))
@@ -431,6 +436,10 @@ class SafeBoxSettlementApiTest(APITransactionTestCase):
             pending = self.ok(provider.get(f'/api/orders/orders/{order.pk}/'))
             self.assertEqual(pending['settlement_status'], 'REVIEW')
             self.assertIsNone(pending['precise_income']['expected_income'])
+            with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+                reviewed = self.ok(operator.get(f'/api/admin/reports/{report.pk}/'))
+                self.assertEqual((reviewed['platform_subsidy_income'], reviewed['expected_income'],
+                                  reviewed['payout_amount']), (None, None, None))
             self.assertEqual(retry_completion_subsidies.run(), 0)
             self.assertEqual(order.transactions.count(), 1)
             transaction.set_rollback(True)

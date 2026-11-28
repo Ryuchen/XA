@@ -77,11 +77,12 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
         self.assertEqual((dashboard['pending_report_total'], dashboard['pending_report_order_blocked_total']), (1, 0))
         self.ok(self.client.post(f'/api/admin/reports/{self.manual.pk}/approve/', {}, format='json'))
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_legacy_manual_report_posts_original_payout_to_hundredth_wallet(self):
         from club_accounts.models import LegacyAccountMap
         from site_messages.models import Message
         from stores.db import transaction
-        from wallet.models import SystemConfig, Transaction, Wallet
+        from wallet.models import SystemConfig, Transaction, Wallet, WALLET_COIN_UNITS_KEY
         from wallet.services import get_wallet
 
         provider = self.accounts[self.provider.pk]
@@ -92,6 +93,13 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
                                                amount=151, status='PENDING', commission_rate=20)
         self.login(self.admin)
         path = f'/api/admin/reports/{report.pk}/'
+        old = self.ok(self.client.get(path))
+        self.assertNotIn('coin_units_per_coin', old)
+        self.assertEqual((old['amount'], old['expected_income']), (151, 120))
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        pending = self.ok(self.client.get(path))
+        self.assertEqual((pending['coin_units_per_coin'], pending['amount'], pending['expected_income']),
+                         (100, 1510, 1200))
         observed = self.ok(self.client.post(path + 'approve/', {}, format='json'))
         report.refresh_from_db()
         wallet.refresh_from_db()
@@ -100,6 +108,8 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
                          (151, 120, 1200, 100, 1219))
         self.assertEqual((credit.balance_before, credit.balance_after, credit.order_id), (19, 1219, None))
         self.assertEqual((observed['settlement_status'], observed['precise_income']['posted_income']), ('SETTLED', 1200))
+        self.assertEqual((observed['coin_units_per_coin'], observed['amount'], observed['expected_income'],
+                          observed['payout_amount']), (100, 1510, 1200, 1200))
         self.assertNotEqual(self.client.post(path + 'approve/', {}).data['code'], 0)
         self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='INCOME').count(), 1)
         notice = Message.objects.get(recipient_account=provider, title='报单审核通过')
@@ -110,13 +120,32 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
         self.login(self.provider)
         displayed = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['id'] == report.pk)
         self.assertEqual((displayed['settlement_status'], displayed['precise_income']['posted_income']), ('SETTLED', 1200))
+        self.assertEqual((displayed['coin_units_per_coin'], displayed['amount'], displayed['expected_income'],
+                          displayed['payout_amount']), (100, 1510, 1200, 1200))
         self.login(self.admin)
         with transaction.atomic():
             Transaction.objects.filter(pk=credit.pk).update(amount=1199, balance_after=1218)
             damaged = self.ok(self.client.get(path))
             self.assertEqual((damaged['settlement_status'], damaged['precise_income']['posted_income']), ('REVIEW', None))
+            self.assertEqual((damaged['amount'], damaged['expected_income'], damaged['payout_amount']), (1510, None, None))
             transaction.set_rollback(True)
+        for missing_transaction in (False, True):
+            with self.subTest(missing_transaction=missing_transaction), transaction.atomic():
+                if missing_transaction:
+                    ProviderReport.objects.filter(pk=report.pk).update(transaction=None)
+                else:
+                    Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+                self.login(self.admin)
+                detail = self.ok(self.client.get(path))
+                self.login(self.provider)
+                row = next(item for item in self.ok(self.client.get('/api/wallet/reports/')) if item['id'] == report.pk)
+                for current in (detail, row):
+                    self.assertEqual((current['settlement_status'], current['precise_income'], current['amount'],
+                                      current['expected_income'], current['payout_amount']),
+                                     ('REVIEW', None, 1510, None, None))
+                transaction.set_rollback(True)
         with transaction.atomic():
+            self.login(self.admin)
             LegacyAccountMap.objects.filter(account=provider, legacy_user_id=self.provider.pk).delete()
             damaged = self.ok(self.client.get(path))
             self.assertEqual((damaged['settlement_status'], damaged['precise_income']['posted_income'],

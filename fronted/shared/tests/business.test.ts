@@ -1005,6 +1005,16 @@ test("refunded order and report retain the verified unit for net and frozen inco
   assert.equal(negotiated.netIncome, -105);
 });
 
+test("current report displays the main payout and order display keeps the add-on income", () => {
+  const row = { status: "APPROVED", coin_units_per_coin: 100, expected_income: 1395, payout_amount: 1395,
+    precise_income: { coin_units_per_coin: 100, expected_income: 2325, posted_income: 2325 } };
+  const report = providerReportPresentation(row);
+  const order = providerOrderPresentation(row);
+  assert.equal(formatXaCoin(report.displayIncome, report.incomeCoinUnits), "13");
+  assert.equal(formatXaCoin(order.displayIncome, order.incomeCoinUnits), "23");
+  assert.equal(providerReportPresentation({ ...row, expected_income: null, payout_amount: null }).displayIncome, null);
+});
+
 test("current order projections use their own unit and keep unknown refund balances unknown", () => {
   const legacy = { amount: 300, expected_income: 139, refund_summary: { amount: 50 } };
   const precise = { amount: 3000, coin_units_per_coin: 100, expected_income: 1395,

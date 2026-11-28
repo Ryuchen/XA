@@ -362,13 +362,13 @@ function providerPreciseIncome(precise: BusinessRecord) {
   };
 }
 
-function providerIncomeDisplay(record: BusinessRecord, refund: ReturnType<typeof providerRefundBalances>) {
+function providerIncomeDisplay(record: BusinessRecord, refund: ReturnType<typeof providerRefundBalances>, precise = record.precise_income) {
   const adjusted =
     record.status === "CANCELLED" ||
     record.order_status === "CANCELLED" ||
     ["REFUNDED", "PARTIALLY_REFUNDED"].includes(record.payment_status);
-  if (!adjusted && record.precise_income != null) {
-    return { adjusted, ...providerPreciseIncome(record.precise_income) };
+  if (!adjusted && precise != null) {
+    return { adjusted, ...providerPreciseIncome(precise) };
   }
   return {
     adjusted,
@@ -380,9 +380,13 @@ function providerIncomeDisplay(record: BusinessRecord, refund: ReturnType<typeof
 
 export function providerReportPresentation(report: BusinessRecord) {
   const refund = providerRefundBalances(report.refund_summary);
-  const income = providerIncomeDisplay(report, refund);
-  const retainedIncome = report.precise_income != null
-    ? providerPreciseIncome(report.precise_income)
+  const precise = report.precise_income && report.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+    ? { ...report.precise_income, expected_income: report.expected_income,
+        posted_income: report.precise_income.posted_income != null ? report.payout_amount : null }
+    : report.precise_income;
+  const income = providerIncomeDisplay(report, refund, precise);
+  const retainedIncome = precise != null
+    ? providerPreciseIncome(precise)
     : { displayIncome: report.expected_income ?? null, incomeCoinUnits: report.coin_units_per_coin ?? COIN_UNIT };
   const display = report.negotiated_settlement === true ? retainedIncome : income;
   const missing = [

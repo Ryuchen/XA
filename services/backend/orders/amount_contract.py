@@ -25,18 +25,33 @@ def _project_fields(data, fields):
             data[field] = convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
 
 
-def order_amount_units():
+def _store_order_amount_units():
     if getattr(settings, 'WALLET_HUNDREDTHS_API_ENABLED', False):
         return new_wallet_coin_units()
     return LEGACY_COIN_UNITS
 
 
+def order_amount_units(context=None):
+    if context is None:
+        return _store_order_amount_units()
+    if '_order_amount_units' not in context:
+        context['_order_amount_units'] = _store_order_amount_units()
+    return context['_order_amount_units']
+
+
+def _project_refund_summary(data):
+    refund = data.get('refund_summary')
+    if refund is not None:
+        _project_fields(refund, ('amount', 'original_amount', 'remaining_amount'))
+        refund['coin_units_per_coin'] = COIN_HUNDREDTHS
+        for record in refund['records']:
+            _project_fields(record, ('amount',))
+
+
 def project_order_amounts(data, context):
     units = context.get('_receipt_coin_units_per_coin')
     if units is None:
-        if '_order_amount_units' not in context:
-            context['_order_amount_units'] = order_amount_units()
-        units = context['_order_amount_units']
+        units = order_amount_units(context)
     if units != COIN_HUNDREDTHS:
         return data
 
@@ -47,12 +62,35 @@ def project_order_amounts(data, context):
         amount = precise['expected_income']
         data['expected_income'] = (convert_coin_units(amount, precise['coin_units_per_coin'], COIN_HUNDREDTHS)
                                    if amount is not None else None)
-    refund = data.get('refund_summary')
-    if refund is not None:
-        _project_fields(refund, ('amount', 'original_amount', 'remaining_amount'))
-        refund['coin_units_per_coin'] = COIN_HUNDREDTHS
-        for record in refund['records']:
-            _project_fields(record, ('amount',))
+    _project_refund_summary(data)
+    return data
+
+
+def project_report_amounts(data, context, report):
+    if order_amount_units(context) != COIN_HUNDREDTHS:
+        return data
+
+    _project_fields(data, ('amount', 'commission_fixed', 'platform_subsidy_income'))
+    data['coin_units_per_coin'] = COIN_HUNDREDTHS
+    if data['status'] == 'APPROVED' and data['settlement_status'] == 'REVIEW':
+        data.update(expected_income=None, payout_amount=None)
+        if 'platform_subsidy_income' in data:
+            data['platform_subsidy_income'] = None
+    elif data.get('precise_income') is None:
+        _project_fields(data, ('expected_income', 'payout_amount'))
+    else:
+        from wallet.settlement_display import precise_report_income
+        precise = precise_report_income(report, include_addons=False)
+        units = precise['coin_units_per_coin']
+        expected, posted = precise['expected_income'], precise['posted_income']
+        data['expected_income'] = convert_coin_units(expected, units, COIN_HUNDREDTHS) if expected is not None else None
+        if data.get('platform_subsidy_income') is not None:
+            # The direct subsidy is the provider's whole entitlement on a zero-payment order.
+            data['platform_subsidy_income'] = data['expected_income']
+        award = posted if posted is not None else expected
+        data['payout_amount'] = (convert_coin_units(award, units, COIN_HUNDREDTHS)
+                                 if data['status'] == 'APPROVED' and award is not None else None)
+    _project_refund_summary(data)
     return data
 
 

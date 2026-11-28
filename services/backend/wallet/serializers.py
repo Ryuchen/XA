@@ -17,7 +17,8 @@ class PointsReportReadMixin:
             from .reporting import formal_points_report_fields
             self._formal_points_fields = formal_points_report_fields(instance, check_approval=self.check_formal_approval)
         try:
-            return super().to_representation(instance)
+            from orders.amount_contract import project_report_amounts
+            return project_report_amounts(super().to_representation(instance), self.context, instance)
         finally:
             self._formal_points_fields = None
             self._report_financial_snapshot = None
