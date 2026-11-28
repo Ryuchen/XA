@@ -149,6 +149,9 @@ def deliver(intent_id):
         receipt_valid = (not intent.receipt_id or bool(order and OrderGrabReceiptProbe.objects.filter(
             pk=intent.receipt_id, round__pool__order=order, actor_id=intent.account_id,
             kind='BOSS_CANCEL', state='BEFORE').exists()))
+        if order and refund and intent.receipt_id and receipt_valid and not points:
+            from orders.grab_customer_wallet_refund import verify_timed_notice
+            receipt_valid = verify_timed_notice(order, refund, intent.receipt_id)
         operator_id = (_review_operator_id(intent, order, refund, points)
                        if intent.review_audit_id else intent.account_id)
         log_facts = {'from_status': 'PENDING', 'to_status': 'CANCELLED', 'action': 'CANCEL',

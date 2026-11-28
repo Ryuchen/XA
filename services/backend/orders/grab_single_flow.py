@@ -165,6 +165,8 @@ def _cancel_order(order, state, *, receipt=None):
         reason=reason, side_effect=refund, update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
     state.status = 'CANCELLED'
     state.save(update_fields=['status', 'updated_at'])
+    from .grab_customer_wallet_refund import record_wallet_refund
+    record_wallet_refund(cancelled, state, receipt, refund_fact.get('refund'))
     if not receipt:
         from .timeout import record_timeout_notice
         record_timeout_notice(cancelled, refund=refund_fact.get('refund'))

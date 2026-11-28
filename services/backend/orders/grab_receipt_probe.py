@@ -310,6 +310,9 @@ def record_intent(round_id, actor_id, kind, request_key, payload, *, single_flow
         if kind == 'BOSS_CANCEL':
             if actor.account_type != 'BOSS' or order.customer_account_id != actor_id:
                 raise ValueError('只能登记本人订单取消')
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED and (
+                    not actor.license_membership_active or actor.business_cycle != order.business_cycle):
+                raise GrabRequestConflict('取消登记的老板账号周期已变化')
         elif actor.account_type != 'PROVIDER':
             raise ValueError('仅陪玩可登记抢单意向')
         matching = OrderGrabReceiptProbe.objects.select_for_update().filter(actor_id=actor_id, request_key=request_key)

@@ -1868,6 +1868,98 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual((broken.status_code, broken.data.get('errorCode')),
                              (409, 'REFUND_RECEIPT_REVIEW'), broken.data)
 
+    def test_timed_single_grab_wallet_return_retains_the_original_buyer_request(self):
+        self.exercise_timed_grab_wallet_return()
+
+    def test_timed_team_grab_wallet_return_retains_the_original_buyer_request(self):
+        self.exercise_timed_grab_wallet_return(team=True)
+
+    def exercise_timed_grab_wallet_return(self, *, team=False):
+        from datetime import timedelta
+        from time import sleep
+
+        from django.test import override_settings
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import DefaultPaymentSource
+        from orders.models import OrderGrabReceiptProbe
+        from site_messages.models import CustomerCancellationNotice
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        rounds = self.prepare_paid_grab_orders(team=team)
+        self.enterContext(override_settings(CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True))
+        body = {'reason': '原付款限时申请取消', 'client_request_id': 'original-buyer-grab-request'}
+
+        def submit(store, payload=body):
+            fixture, round_, _ = rounds[store.slug]
+            return fixture.client.post(f'/api/orders/orders/{round_.pool.order_id}/cancel/', payload, format='json')
+
+        sleep(.075)
+        right_fixture, right_round, _ = rounds[right.slug]
+        with store_context(right):
+            buyer = right_fixture.accounts[right_fixture.boss.pk]
+            original_cycle = buyer.business_cycle
+            ClubAccount.objects.filter(pk=buyer.pk).update(business_cycle=original_cycle + 1)
+            buyer.refresh_from_db()
+            right_fixture.login(right_fixture.boss)
+        wrong_buyer = submit(right)
+        self.assertEqual((wrong_buyer.status_code, wrong_buyer.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'))
+        with store_context(right):
+            self.assertFalse(OrderGrabReceiptProbe.objects.filter(round=right_round, kind='BOSS_CANCEL').exists())
+            ClubAccount.objects.filter(pk=buyer.pk).update(business_cycle=original_cycle)
+            buyer.refresh_from_db()
+            right_fixture.login(right_fixture.boss)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('timed-grab-wallet-conversion'))
+        paused = submit(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        _, left_round, _ = rounds[left.slug]
+        with store_context(left):
+            left_order = left_round.pool.order
+            probe = OrderGrabReceiptProbe.objects.get(round=left_round, request_key=body['client_request_id'])
+            self.assertEqual((probe.kind, probe.state, probe.actor_business_cycle),
+                             ('BOSS_CANCEL', 'BEFORE', left_order.business_cycle))
+            self.assertFalse(left_order.refund_records.exists())
+            self.assertFalse(CustomerCancellationNotice.objects.filter(order=left_order).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='timed-grab-wallet-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('timed-grab-wallet-conversion', expected_coin_units=100))
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False):
+            self.assertEqual(submit(right).data.get('data', {}).get('status'), 'CANCELLED')
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('timed-grab-legacy-receipt'))
+            self.assertTrue(convert_live_wallets(pause_request_id='timed-grab-legacy-receipt')['changed'])
+        with store_context(left), mysql_settlement_time(left_round.total_deadline + timedelta(seconds=1)):
+            result = submit(left)
+        self.assertEqual((result.status_code, result.data.get('code')), (200, 0), result.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('timed-grab-original-receipt'))
+        self.assertEqual(submit(left).data, result.data)
+
+        for store, round_, units in ((left, left_round, 100), (right, right_round, 10)):
+            data = submit(store).data.get('data', {})
+            with store_context(store):
+                order = round_.pool.order
+                refund = order.refund_records.get()
+                credit = refund.customer_transaction
+                self.assertEqual(data, {'id': order.pk, 'status': 'CANCELLED', 'payment_status': 'REFUNDED',
+                    'amount': 10000, 'coin_units_per_coin': 10, 'client_request_id': body['client_request_id'],
+                    'wallet_credit': {'amount': 1000 * units, 'coin_units_per_coin': units, 'transaction_id': credit.pk}})
+                source = DefaultPaymentSource.objects.get(snapshot__order=order)
+                self.assertEqual((source.refunded_amount, source.allocation.lot.remaining), (10000, 210000))
+                self.assertEqual(order.status_logs.filter(action='CANCEL').count(), 1)
+                self.assertFalse(order.status_logs.filter(action='AUTO_CANCEL').exists())
+
+        other = submit(left, {**body, 'client_request_id': 'new-grab-request'})
+        self.assertEqual(other.data.get('data'), {'status': 'CANCELLED'})
+        changed = submit(left, {**body, 'reason': '不同取消说明'})
+        self.assertEqual((changed.status_code, changed.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'))
+        with store_context(left):
+            OrderGrabReceiptProbe.objects.filter(pk=probe.pk).update(actor_business_cycle=left_order.business_cycle + 1)
+        broken = submit(left)
+        self.assertEqual((broken.status_code, broken.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'))
+
     def test_unpooled_timeout_wallet_refund_waits_for_store_book_and_retries_from_command(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

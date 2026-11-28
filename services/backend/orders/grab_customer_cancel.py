@@ -1,4 +1,5 @@
 """Handle the buyer's timed cancellation of a single or team grab order."""
+from django.conf import settings
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 
@@ -11,7 +12,8 @@ from .settlement import SettlementError
 
 
 def _cancelled():
-    return Response({'code': 0, 'msg': '订单已取消，资金及权益已按规则退回', 'data': {'status': 'CANCELLED'}})
+    message = '订单已取消' if settings.WALLET_BOOK_WRITE_GATE_ENABLED else '订单已取消，资金及权益已按规则退回'
+    return Response({'code': 0, 'msg': message, 'data': {'status': 'CANCELLED'}})
 
 
 def _cutover_result(order_id, account_id, result, key):
@@ -53,9 +55,6 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
         return request_cancellation(request, order_id, request_key=request.data.get('client_request_id'))
     if state.round.pool.order.customer_account_id != request.account.pk:
         return Response({'code': 404, 'msg': '订单不存在'}, status=404)
-    if not enabled:
-        return Response({'code': 503, 'msg': '订单取消暂需客服核对，请联系客服'}, status=503)
-
     request_key = request.data.get('client_request_id')
     if team and not request_key:
         request_key = None
@@ -67,11 +66,18 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     reason = request.data.get('reason') or ''
     if not isinstance(reason, str):
         return Response({'code': 400, 'msg': '取消原因无效'}, status=400)
+    reason = reason.strip()[:255]
+    from .grab_customer_wallet_refund import recover_wallet_refund
+    replay = recover_wallet_refund(request, order_id, key, reason)
+    if replay is not None:
+        return replay
+    if not enabled:
+        return Response({'code': 503, 'msg': '订单取消暂需客服核对，请联系客服'}, status=503)
 
     active = state.status in ('OPEN', 'PARKED')
     try:
         result = record_intent(state.round_id, request.account.pk, 'BOSS_CANCEL', key,
-                               {'reason': reason.strip()[:255]}, single_flow=not team, team_flow=team,
+                               {'reason': reason}, single_flow=not team, team_flow=team,
                                replay_only=not active)
     except GrabRequestConflict as exc:
         return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
@@ -105,6 +111,9 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
         return request_cancellation(request, order_id, request_key=request_key)
     if outcome != 'CANCELLED':
         return Response({'code': 409, 'msg': '取消请求已登记，请查看订单状态'}, status=409)
+    replay = recover_wallet_refund(request, order_id, key, reason)
+    if replay is not None:
+        return replay
     if not team:
         verified = _cutover_result(order_id, request.account.pk, result, key)
         if verified is not None:
