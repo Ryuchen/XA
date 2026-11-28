@@ -198,8 +198,11 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
         ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_COMPLETION_INTERNAL_TESTING=False)
+    def settle_single_provider_paid_addon(self, *, addon_refund=0):
+        return self.exercise_paid_addon_without_refund(single=True, addon_refund=addon_refund)
+
     def test_single_provider_paid_addon_without_refund(self):
-        self.exercise_paid_addon_without_refund(single=True)
+        self.settle_single_provider_paid_addon()
 
     @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
         SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
@@ -319,14 +322,17 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
     def exercise_paid_addon_without_refund(self, *, single=False, addon_refund=0, prefunded=False,
                                          concurrent_refund=False, deposit_case=False, gift_funded=False,
                                          precise_buyer_refund=False):
+        from contextlib import nullcontext
         from datetime import timedelta
         from unittest.mock import patch
         from django.utils import timezone
         from club_accounts.services import get_or_create_account_for_legacy_user
+        from common.mysql_test_support import mysql_settlement_time
         from engagement.confirmation import process_order
         from orders.models import GameCategory, Order, OrderAddonConsumption, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.tests.factories import make_provider, make_service
         from stores.context import current_store, resolve_store, store_context
+        from stores.db import transaction
         from wallet.models import ProviderReport
         from wallet.services import get_wallet
         second = None
@@ -708,11 +714,14 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
             report.refresh_from_db()
             reports.append(report)
-        with store_context(current_store() or resolve_store()), patch('django.utils.timezone.now',
-                return_value=max(report.submitted_at for report in reports) + timedelta(hours=73)):
-            process_order(order_id)
-            process_order(order_id)
-        self.assertIsNotNone(Order.objects.get(pk=order_id).settled_at)
+        mature = max(report.submitted_at for report in reports) + timedelta(hours=73)
+        with store_context(current_store() or resolve_store()):
+            clock = mysql_settlement_time(mature) if transaction.get_connection().vendor == 'mysql' else nullcontext()
+            with clock, patch('django.utils.timezone.now', return_value=mature):
+                process_order(order_id)
+                process_order(order_id)
+        order = Order.objects.get(pk=order_id)
+        self.assertIsNotNone(order.settled_at)
         self.assertEqual(get_wallet(user=self.provider, account=self.accounts[self.provider.pk]).balance,
                          8000 if second else 8800 - total_addon_refund)
         if second:
@@ -729,6 +738,7 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             now = timezone.localdate()
             monthly = monthly_performance_bases(date(now.year, now.month, 1))
             self.assertEqual(monthly['store_fen'], (21000 if second else 11000) - total_addon_refund)
+        return order, consumption.payment
 
     @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
         SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
@@ -825,6 +835,86 @@ class OrdinaryAddonProductionRefundTest(APITestCase):
             self.login = bound_login
             self.exercise_paid_addon_without_refund(single=True, addon_refund=500, prefunded=True)
         self.assertEqual((Order.objects.using('default').count(), Transaction.objects.using('default').count()), before)
+
+
+@override_settings(**prior.OrdinaryRefundWithoutAddonFundingTest._overridden_settings)
+class FundedLegacyAddonFeeTest(APITestCase):
+    databases = {'default', 'store_b'}
+    login = flow.ReleaseFlowTest.login
+    ok = flow.ReleaseFlowTest.ok
+    recharge = flow.ReleaseFlowTest.recharge
+    exercise_paid_addon_without_refund = OrdinaryAddonProductionRefundTest.exercise_paid_addon_without_refund
+    settle_single_provider_paid_addon = OrdinaryAddonProductionRefundTest.settle_single_provider_paid_addon
+
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+
+        from stores.context import store_context
+        from stores.models import StoreDomain
+        from stores.tests_hosts import xinan_store
+
+        self.store = xinan_store()
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+        StoreDomain.objects.update_or_create(hostname='xa.esports.club', defaults={'store': self.store, 'active': True})
+        self.enterContext(store_context(self.store))
+        flow.ReleaseFlowTest.setUp(self)
+        self.client.defaults['HTTP_HOST'] = 'xa.esports.club'
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True)
+    def test_funded_legacy_addon_accrues_on_its_own_paid_price(self):
+        from stores.db import transaction
+
+        order, addon, detail = self.assert_settled_fee(0, 100, 'ACCRUED')
+        settled = addon.settlements.get()
+        self.assertEqual(settled.order_settlement_id, order.points_settlement.pk)
+        self.assertEqual((detail['fee_coins'], detail['fee_coin_hundredths']), (11, 1100))
+        with transaction.atomic():
+            type(settled.income_transaction).objects.filter(pk=settled.income_transaction_id).update(coin_units_per_coin=100)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True)
+    def test_funded_legacy_addon_fee_uses_actual_partial_refund(self):
+        _, addon, detail = self.assert_settled_fee(500, 50, 'ACCRUED')
+        self.assertEqual(addon.refund_records.get().buyer_transaction.amount, 500)
+        self.assertEqual((detail['fee_coins'], detail['fee_coin_hundredths']), (10, 1050))
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True)
+    def test_funded_legacy_addon_fully_refunded_without_income_has_no_fee(self):
+        from orders.tests.factories import make_order
+        from stores.db import transaction
+
+        order, addon, detail = self.assert_settled_fee(1000, 0, 'NOT_DUE')
+        self.assertFalse(addon.settlements.exists())
+        self.assertEqual((detail['fee_coins'], detail['fee_coin_hundredths']), (10, 1000))
+        with transaction.atomic():
+            other = make_order(self.boss, self.service, self.provider)
+            type(addon.intent).objects.filter(pk=addon.intent_id).update(order=other)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
+    def assert_settled_fee(self, returned, addon_fee, addon_status):
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+
+        license_ = PlatformServiceFeeTests.authorize_store(self)
+        order, addon = self.settle_single_provider_paid_addon(addon_refund=returned)
+        self.assertEqual(addon.buyer_transaction.coin_units_per_coin, 10)
+        self.assertEqual(list(order.platform_service_fees.order_by('payment_id').values_list(
+            'payment_id', 'original_coin_hundredths', 'net_original_coin_hundredths',
+            'fee_coin_hundredths', 'license_reference', 'status')), [
+                (order.transactions.get(tx_type='PAY').pk, 100000, 100000, 1000, str(license_.pk), 'ACCRUED'),
+                (addon.buyer_transaction_id, 10000, 10000 - returned * 10, addon_fee,
+                 str(license_.pk) if addon_fee else '', addon_status),
+        ])
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+        self.assertEqual(detail['status'], 'ACCRUED', detail)
+        return order, addon, detail
 
 
 @override_settings(**prior.OrdinaryRefundWithoutAddonFundingTest._overridden_settings)

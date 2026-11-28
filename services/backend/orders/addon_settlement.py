@@ -7,6 +7,7 @@ from .models import OrderAddonPayment, OrderAddonSettlement
 from .points_funding_plan import PointsFundingPlanError
 from .settlement import SettlementError
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS
 
 
 def enabled(order=None):
@@ -77,12 +78,16 @@ def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None)
         part, tx = expected.get((row.payment_id, row.segment_id)), row.income_transaction
         if (not part or row.amount != part.provider_income_units or row.report_id not in main_by_report
                 or row.report.order_id != order.pk or row.report.provider_account_id != part.provider_account_id
-                or main_by_report[row.report_id].segment_id != part.segment_id):
+                or main_by_report[row.report_id].segment_id != part.segment_id
+                or main_by_report[row.report_id].settled_at != row.settled_at):
             raise SettlementError('已结算加购收益已变化，请核对')
         if row.amount:
             if (not tx or tx.order_id != order.pk or tx.wallet.account_id != part.provider_account_id
+                    or tx.wallet.user_id != row.report.provider_id or tx.coin_units_per_coin != LEGACY_COIN_UNITS
                     or tx.tx_type != Transaction.TxType.INCOME or tx.status != Transaction.Status.SUCCESS
-                    or tx.amount != row.amount or tx.balance_after != tx.balance_before + tx.amount):
+                    or tx.remark != f'订单收入：{order.order_no} 加购 {part.payment_id}'
+                    or tx.amount != row.amount or tx.balance_after != tx.balance_before + tx.amount
+                    or tx.reversal_of_id or tx.reversals.exists()):
                 raise SettlementError('加购收益流水待核对')
         elif tx:
             raise SettlementError('零收益加购不应产生收入流水')

@@ -137,20 +137,23 @@ def _supported_solo_payment(order):
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
 
 
-def record_at_settlement(order, payment, clock, *, addon_settlement=None, negotiated_refund=None):
+def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, negotiated_refund=None,
+                         funded_settlement=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     store = current_store()
     if (not store or order._state.db != current_database() or payment.reversals.exists()
-            or not _supported_solo_payment(order) or (order.funding_terms is not None and negotiated_refund is None)):
+            or not _supported_solo_payment(order) or (order.funding_terms is not None
+                                                     and negotiated_refund is None and funded_settlement is None)):
         return
     paid_addons = order.addon_intents.filter(payment__isnull=False)
     addon = None
     if addon_settlement is not None:
         addon = addon_settlement.payment
-        if (addon.intent.order_id != order.pk or addon_settlement.settled_at != clock.at
-                or not addon_settlement.precise_settlement_id
-                or addon_settlement.precise_settlement.payment_id != payment.pk
+        correct_parent = (addon_settlement.order_settlement_id == funded_settlement.pk if funded_settlement else
+                          addon_settlement.precise_settlement_id
+                          and addon_settlement.precise_settlement.payment_id == payment.pk)
+        if (addon.intent.order_id != order.pk or addon_settlement.settled_at != settled_at or not correct_parent
                 or paid_addons.exclude(payment=addon).exists()):
             raise SettlementError('加购平台服务费的原付款和结算待核对')
     elif paid_addons.exists():
@@ -163,28 +166,124 @@ def record_at_settlement(order, payment, clock, *, addon_settlement=None, negoti
 
         if original is not None:
             try:
-                net = primary_cash_basis(payment, clock.at, original, [negotiated_refund])
+                net = primary_cash_basis(payment, settled_at, original, [negotiated_refund])
             except (SettlementError, ValidationError, ValueError):
                 net = None
-    _accrue(store, order, payment, clock.at, original=original, net_original=net)
+    _accrue(store, order, payment, settled_at, original=original, net_original=net)
     if addon:
-        original, net = _addon_basis(addon, clock.at)
-        _accrue(store, order, addon.buyer_transaction, clock.at, original=original, net_original=net,
+        original, net = _addon_basis(addon, settled_at)
+        _accrue(store, order, addon.buyer_transaction, settled_at, original=original, net_original=net,
                 addon_settlement=addon_settlement)
+
+
+def _original_cash_payment(order):
+    payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+                                              reversal_of__isnull=True).select_related('wallet')[:2])
+    if len(payments) != 1:
+        return None
+    payment = payments[0]
+    if (payment.coin_units_per_coin != LEGACY_COIN_UNITS or payment.amount != -order.amount
+            or payment.amount >= 0 or payment.wallet.account_id != order.customer_account_id
+            or payment.wallet.user_id != order.customer_id or payment.reversals.exists()
+            or payment.balance_after != payment.balance_before + payment.amount):
+        return None
+    return payment
+
+
+def record_funded_at_settlement(order, settlement):
+    if (not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED or settlement.redemption_id
+            or settlement.order_id != order.pk or settlement.finalized_at != order.settled_at
+            or not order.settled_at or not _supported_solo_payment(order) or order.refund_records.exists()):
+        return
+    store = current_store()
+    if not store or order._state.db != current_database():
+        return
+    addons = list(order.addon_intents.filter(payment__isnull=False).select_related('payment')[:2])
+    if (len(addons) != 1 or addons[0].payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or addons[0].payment.handovers.exists()):
+        return
+    addon = addons[0].payment
+    rows = list(settlement.addon_settlements.all()[:2])
+    payment = _original_cash_payment(order)
+    if payment is None:
+        return
+    if not rows:
+        addon_original, addon_net = _addon_basis(addon, settlement.finalized_at)
+        if addon_net == 0:
+            original = _original_order_basis(order)
+            _accrue(store, order, payment, settlement.finalized_at, original=original, net_original=original)
+            _accrue(store, order, addon.buyer_transaction, settlement.finalized_at,
+                    original=addon_original, net_original=addon_net)
+        return
+    if len(rows) != 1 or rows[0].payment_id != addon.pk or rows[0].settled_at != settlement.finalized_at:
+        return
+    record_at_settlement(order, payment, settlement.finalized_at, addon_settlement=rows[0],
+                         funded_settlement=settlement)
+
+
+def _verify_funded_addon(origin, plan, addons):
+    from stores.db import transaction
+    from .addon_funding import AddonFundingPart
+    from .addon_handover import current_responsibilities
+    from .addon_settlement import verify_addon_records
+    from .financial_lock import lock_existing_order_money
+    from .models import OrderSegmentFinancialSnapshot
+    from .points_settlement_test import _verify_person
+
+    if len(addons) != 1 or addons[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+        return False
+    try:
+        with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=origin.pk)
+            lock_existing_order_money()
+            addon = addons[0]
+            if order.settled_at != plan.finalized_at or addon.handovers.exists():
+                return False
+            _, shares = current_responsibilities(addon, before=plan.finalized_at)
+            parts = [AddonFundingPart(addon.pk, row['provider_id'], row['segment_id'], row['income'])
+                     for row in shares]
+            persons = list(plan.persons.select_related('report', 'income_transaction__wallet')[:2])
+            if len(persons) != 1:
+                return False
+            person = persons[0]
+            snapshot = OrderSegmentFinancialSnapshot.objects.filter(segment_id=person.segment_id,
+                segment__attribution__order=order).first()
+            assignments = list(order.providers.filter(provider_account_id=order.provider_account_id,
+                provider_id=order.provider_id, released_at__isnull=True)[:2])
+            if not snapshot or len(assignments) != 1 or person.settled_at != plan.finalized_at:
+                return False
+            main_deduction = sum(addon.refund_records.filter(created_at__lt=plan.finalized_at).values_list(
+                'main_pending_deduction', flat=True))
+            _verify_person(order, person, snapshot, assignments[0], deduction=main_deduction)
+            return verify_addon_records(order, plan, parts, persons) == {
+                (part.payment_id, part.segment_id) for part in parts
+            }
+    except (SettlementError, ValidationError, ValueError):
+        return False
 
 
 def _addon_fee_scope(order, addons, fees):
     from .addon_payment import verify_receipt
 
     plan = getattr(order, 'precise_settlement', None)
-    if plan is None or plan.finalized_at != order.settled_at:
+    funded = plan is None
+    payment_id = plan.payment_id if plan else None
+    if plan is None:
+        plan = getattr(order, 'points_settlement', None)
+        if plan is None or plan.redemption_id:
+            return False
+        payment = _original_cash_payment(order)
+        if payment is None or not _verify_funded_addon(order, plan, addons):
+            return False
+        payment_id = payment.pk
+    if plan.finalized_at != order.settled_at:
         return False
     settlements = list(plan.addon_settlements.all())
     settlement_ids = {row.payment_id: row.pk for row in settlements if row.settled_at == plan.finalized_at}
-    if len(settlement_ids) != len(settlements) or set(settlement_ids) != {addon.pk for addon in addons}:
+    if len(settlement_ids) != len(settlements) or set(settlement_ids) - {addon.pk for addon in addons}:
         return False
-    expected = {plan.payment_id: None}
-    expected.update({addon.buyer_transaction_id: settlement_ids[addon.pk] for addon in addons})
+    expected = {payment_id: None}
+    expected.update({addon.buyer_transaction_id: settlement_ids.get(addon.pk) for addon in addons})
     if ({fee.payment_id: fee.addon_settlement_id for fee in fees} != expected
             or any(fee.settled_at != plan.finalized_at for fee in fees)):
         return False
@@ -196,6 +295,9 @@ def _addon_fee_scope(order, addons, fees):
         except (SettlementError, ValidationError):
             return False
         original, net = _addon_basis(addon, plan.finalized_at)
+        if addon.pk not in settlement_ids and not (funded and net == 0
+                                                   and fee.status == PlatformServiceFeeAccrual.Status.NOT_DUE):
+            return False
         recorded_net = fee.net_original_coin_hundredths
         if recorded_net is None and fee.status == PlatformServiceFeeAccrual.Status.ACCRUED:
             recorded_net = fee.original_coin_hundredths  # Accruals before refund basis was saved.
@@ -223,7 +325,7 @@ class PlatformServiceFeeView(APIView):
         if not current_store() or request.account._state.db != current_database():
             raise PermissionDenied('无法核验本店订单服务费查看权限')
         order = get_object_or_404(Order, pk=order_id)
-        fees = list(order.platform_service_fees.order_by('pk'))
+        fees = list(order.platform_service_fees.select_related('payment').order_by('pk'))
         fee = fees[0] if fees else None
         data = {'status': 'UNVERIFIED', 'original_coins': None, 'fee_coins': None}
         amounts = {item.pk: fee_after_refunds(item) for item in fees}
@@ -236,7 +338,7 @@ class PlatformServiceFeeView(APIView):
                     'coin_units_per_coin': COIN_HUNDREDTHS}
         addons = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
             'intent', 'buyer_transaction__wallet')) if fees and order.settled_at else []
-        if addons or any(item.addon_settlement_id is not None for item in fees):
+        if addons or any(item.addon_settlement_id is not None or item.payment.order_id != order.pk for item in fees):
             verified = _addon_fee_scope(order, addons, fees)
             original = (sum(item.original_coin_hundredths for item in fees)
                         if verified and all(item.original_coin_hundredths is not None for item in fees) else None)

@@ -162,7 +162,7 @@ def record_after_refund(refund):
         scope = scope.filter(addon_settlement__payment_id=refund.payment_id)
         source, credit = 'addon_refund', refund.buyer_transaction
     else:
-        scope = scope.filter(addon_settlement__isnull=True)
+        scope = scope.filter(addon_settlement__isnull=True, payment__order_id=refund.order_id)
         source, credit = 'order_refund', refund.customer_transaction
     fee = scope.first()
     if fee is None or (fee.addon_settlement_id and credit and credit.created_at <= fee.settled_at
@@ -181,6 +181,11 @@ def record_after_refund(refund):
 
 
 def fee_after_refunds(fee):
+    if (not fee.addon_settlement_id and fee.status == PlatformServiceFeeAccrual.Status.NOT_DUE
+            and fee.payment.order_id is None):
+        # A fully refunded addon has no payout row. The order detail verifies
+        # the original addon payment and zero net basis together.
+        return 0, None
     if not fee.addon_settlement_id and hasattr(fee.order, 'points_redemption'):
         from .platform_service_fee_points import fee_for_settled_points
         return fee_for_settled_points(fee)

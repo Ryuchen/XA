@@ -362,6 +362,9 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         if is_points:
             from .platform_service_fee_points import record_points_at_settlement
             record_points_at_settlement(order, redemption)
+        elif addon:
+            from .platform_service_fee import record_funded_at_settlement
+            record_funded_at_settlement(order, settlement)
     return settled
 
 
