@@ -346,6 +346,11 @@ def verify_receipt(payment, *, through_refund=None):
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
                 raise ValidationError('百分位加购退款金额或原待结承担待核对')
             main_pending = precise['main_pending_deduction'] if precise else refund.main_pending_deduction
+            if intent.gift or intent.compensation:
+                parts = list(refund.proposal.participants.filter(main_segment_deductions__isnull=False).values_list(
+                    'account_id', 'main_segment_deductions__segment_id', 'main_segment_deductions__amount'))
+                if parts != ([(intent.provider_id, intent.segment_id, main_pending)] if main_pending else []):
+                    raise ValidationError('混合加购退款的主单待结承担待核对')
             if main_pending:
                 main_usage.append(refund)
             next_opened_at = None

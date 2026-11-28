@@ -972,7 +972,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or any((deposit_deduction and not native_deposit_due) or (wallet_deduction and not native_wallet_due)
                    for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or (source_units == LEGACY_COIN_UNITS and payment.allocations.exclude(kind='PREPAID').exists())
-            or any(part['kind'] != 'PREPAID' for part in proposal.source_plan)
+            or (not mixed_precise and any(part['kind'] != 'PREPAID' for part in proposal.source_plan))
             or buyer.pk != payment.buyer_transaction.wallet_id
             or buyer.balance + wallet_amount > coin_amount_limit(buyer_units)))):
         raise ValidationError('加购退款的本金或钱包单位待核对')

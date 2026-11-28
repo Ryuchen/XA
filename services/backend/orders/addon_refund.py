@@ -358,9 +358,9 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
             if principal_receipt and not executed:
                 verify_receipt(payment)
             precise_plan = verify_pending_plan(proposal, refunded_before=sum(earlier.values_list('amount', flat=True)))
+            if executed and not _execution_receipt(proposal, refund):
+                raise ValidationError('原加购退款流水待核对')
             if precise_plan:
-                if executed and not _execution_receipt(proposal, refund):
-                    raise ValidationError('原加购退款流水待核对')
                 if not executed and proposal.status == 'ACCEPTED':
                     decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
                     verify_precise_refund_decisions(proposal, decisions, before=timezone.now())
@@ -373,7 +373,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 raise AddonRefundProposalConflict('加购退款凭证待核对')
         production = (not executed and pending_refund_deductions(payment, proposal.amount) is not None
                       and not unverified_precise_plan and refundable(order, payment, case=proposal.case))
-        if executed and execution_income is None:
+        if executed and not unverified_precise_plan and execution_income is None:
             used = sum(payment.refund_records.filter(pk__lte=refund.pk).values_list('addon_pending_deduction', flat=True))
             execution_income = payment.provider_income - used
     from .points_service_payment import needs_integrated_processing

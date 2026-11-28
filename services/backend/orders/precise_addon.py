@@ -333,10 +333,24 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         plan = precise_pending_plan(payment, amount, refunded_before=refunded_before, before=before)
         return (amount, 0) if not plan['main_pending_deduction'] else None
     if payment.intent.gift or payment.intent.compensation:
-        if (refunded_before or amount >= payment.intent.amount or amount > payment.principal
-                or amount > payment.provider_income or payment.funding_required):
+        if refunded_before < 0 or payment.funding_required:
             return None
-        return amount, 0
+        addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
+        main_pending = amount - addon_pending
+        if main_pending:
+            intent = payment.intent
+            plan = OrderPreciseSettlement.objects.filter(
+                order_id=intent.order_id, coin_units_per_coin=COIN_HUNDREDTHS).first()
+            if not plan:
+                return None
+            try:
+                share = _original_provider(intent.order, intent, plan)
+            except SettlementError:
+                return None
+            cumulative = _hundredths(refunded_before + amount - payment.provider_income)
+            if cumulative >= share.current_income:
+                return None
+        return addon_pending, main_pending
     addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
     return addon_pending, amount - addon_pending
 
@@ -538,7 +552,16 @@ def _payment_amounts(order, plan, payment):
             raise SettlementError('百分位加购退款的原份额待核对') from exc
     addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if split
                           else _hundredths(refund.addon_pending_deduction) for refund in refunds)
-    return AddonAmounts(payment, original_provider - addon_deduction, original_shop - main_deduction, main_deduction)
+    provider = original_provider - addon_deduction
+    shop = original_shop - main_deduction
+    if payment.intent.gift or payment.intent.compensation:
+        # Only principal was cash backing. Refunding gift or compensation
+        # restores that liability and must not subtract cash a second time.
+        sources = payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount')
+        shop = sum(paid - returned for paid, returned in sources) - provider
+    if min(provider, shop) < 0:
+        raise SettlementError('百分位加购退款后的本金分账待核对')
+    return AddonAmounts(payment, provider, shop, main_deduction)
 
 
 def refundable(order, payment, *, case=None):
