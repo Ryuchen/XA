@@ -1,6 +1,7 @@
 """Exact source restoration for first-release default wallet payments."""
 from collections import defaultdict
 
+from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
@@ -161,7 +162,8 @@ def verify_staff_prestart_refund(refund, order=None):
         raise ValidationError('开工前主单退款及原钱包流水待核对')
     if list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]:
         raise ValidationError('开工前退款须核对唯一返款记录')
-    actions = list(order.status_logs.filter(action='REFUND', from_status__in=['PENDING', 'GRABBED'],
+    actions = list(order.status_logs.filter(
+        Q(action='REFUND', from_status__in=['PENDING', 'GRABBED']) | Q(action='CANCEL', from_status='PENDING'),
         to_status=order.Status.CANCELLED, operator_id=refund.operator_id,
         operator_account_id=refund.operator_account_id).values_list('created_at', flat=True)[:2])
     if len(actions) != 1 or actions[0] < order.refunded_at:

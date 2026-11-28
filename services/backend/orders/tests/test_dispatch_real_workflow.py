@@ -1412,6 +1412,33 @@ class DispatchRealWorkflowTest(APITestCase):
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 100000)
         self.assertEqual(Transaction.objects.filter(order=order, tx_type='REFUND').count(), 1)
 
+    @override_settings(PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
+    def test_staff_cancel_of_paid_pending_order_verifies_hundredth_refund(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+
+        Wallet.objects.filter(user=self.boss).update(account=self.boss_account, coin_units_per_coin=100, balance=1000000)
+        quote = self.quote()
+        self.assertEqual((quote['amount'], quote['coin_units_per_coin']), (100000, 100))
+        created = self.client.post('/api/admin/orders/dispatch/', {
+            **self.payload(quote['amount']), 'coin_units_per_coin': 100,
+        }, format='json')
+        self.assertEqual(created.data['code'], 0, created.data)
+        order = Order.objects.get(pk=created.data['data']['id'])
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-100000, 100))
+        url = f'/api/admin/orders/{order.pk}/cancel/'
+        cancelled = self.client.post(url, {'reason': '隔离取消待接单主单'}, format='json')
+        self.assertEqual(cancelled.data['code'], 0, cancelled.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status_logs.filter(action='CANCEL', from_status='PENDING', to_status='CANCELLED').count(), 1)
+        refund = order.refund_records.get()
+        credit = verify_refund_wallet_event(refund)
+        self.assertEqual((credit.amount, credit.coin_units_per_coin), (100000, 100))
+        self.assertEqual(period_revenue(payment.created_at, credit.created_at + timedelta(seconds=1))['net_units'], 0)
+        self.assertNotEqual(self.client.post(url, {}, format='json').data['code'], 0)
+        self.assertEqual(order.transactions.filter(tx_type='REFUND').count(), 1)
+
     @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
     @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',
                 '客服指派旅程已被抢单池取代（18-盘点客服安排抢单）；迁移到 grab 旅程留最终联调，断言保留')
