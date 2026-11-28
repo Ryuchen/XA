@@ -21,6 +21,14 @@ def record_timeout_notice(order, *, refund=None, refunded_to_wallet=None, refund
     from .points_payment_models import OrderPointsRefund
     points = OrderPointsRefund.objects.filter(refund_id=refund.pk).first() if refund else None
     if points is not None:
+        from rest_framework.exceptions import ValidationError
+        from .points_service_refund import GRAB_TIMEOUT_KEYS, verify_refund_history_locked
+        from .settlement import SettlementError
+        if set(GRAB_TIMEOUT_KEYS.values()).intersection(refund.benefit_effects):
+            try:
+                verify_refund_history_locked(refund.pk)
+            except ValidationError as exc:
+                raise SettlementError('积分超时退款的完整凭据待核对') from exc
         refunded_to_wallet = bool(points.coin_units)
         refunded_points = bool(points.points_hundredths)
     elif refunded_points is None:

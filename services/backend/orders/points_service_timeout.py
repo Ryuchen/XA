@@ -124,10 +124,10 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     refund_key = None
     fingerprint = ''
     timeout_at = None
-    timed_out_single = not customer_cancel and grab_single_state is not None
-    from .points_service_refund import (SINGLE_GRAB_CUTOVER_KEY, SINGLE_GRAB_TIMEOUT_KEY, refund_assets_locked,
-                                        single_grab_cutover_basis, single_timeout_cutover_basis)
-    if formal and grab_single_state is not None and (grab_cancel_probe is not None or timed_out_single):
+    timeout_state = (grab_single_state or grab_team_state) if not customer_cancel else None
+    from .points_service_refund import (GRAB_TIMEOUT_KEYS, SINGLE_GRAB_CUTOVER_KEY, grab_timeout_cutover_basis,
+                                        refund_assets_locked, single_grab_cutover_basis)
+    if formal and (timeout_state or (grab_single_state and grab_cancel_probe)):
         from club_accounts.models import ClubAccount
         from wallet.models import Wallet
         from wallet.money import COIN_HUNDREDTHS
@@ -140,14 +140,14 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
         if wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS:
             if not buyer:
                 raise SettlementError('老板或原取消登记周期待核对')
-            if timed_out_single:
+            if timeout_state:
                 from .grab_receipt_probe import _db_clock
                 timeout_at, _, _ = _db_clock()
                 try:
-                    basis = single_timeout_cutover_basis(persisted, receipt, wallet, observed_at=timeout_at)
+                    basis = grab_timeout_cutover_basis(persisted, receipt, wallet, observed_at=timeout_at)
                 except ValidationError as exc:
                     raise SettlementError('积分订单原超时轮次或付款凭据需要核对') from exc
-                if not isinstance(grab_single_state.ranking_snapshot, dict):
+                if not isinstance(timeout_state.ranking_snapshot, dict):
                     raise SettlementError('积分订单原超时轮次待核对')
             else:
                 if not operator_account or operator_account.pk != buyer.pk or grab_cancel_probe.actor_id != buyer.pk:
@@ -180,12 +180,13 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     refund.benefit_effects = {'order_coupon_results': [
         {'name': row.coupon.name, 'outcome': 'RETURNED' if row.restore_on_refund else 'NOT_RETURNED'}
         for row in coupons], 'points_prestart_cancel_funding': bool(funding_facts)}
-    if basis:
-        kind = SINGLE_GRAB_TIMEOUT_KEY if timeout_at else SINGLE_GRAB_CUTOVER_KEY
-        refund.benefit_effects[kind] = basis
     if timeout_at:
-        grab_single_state.ranking_snapshot = {**grab_single_state.ranking_snapshot, SINGLE_GRAB_TIMEOUT_KEY: refund.pk}
-        grab_single_state.save(update_fields=['ranking_snapshot'])
+        timeout_key = GRAB_TIMEOUT_KEYS[order.required_provider_count]
+        refund.benefit_effects[timeout_key] = basis
+        timeout_state.ranking_snapshot = {**timeout_state.ranking_snapshot, timeout_key: refund.pk}
+        timeout_state.save(update_fields=['ranking_snapshot'])
+    elif basis:
+        refund.benefit_effects[SINGLE_GRAB_CUTOVER_KEY] = basis
     refund.save(update_fields=['benefit_effects'])
     if funding_facts:
         from .points_prestart_cancel_funding import record_locked
