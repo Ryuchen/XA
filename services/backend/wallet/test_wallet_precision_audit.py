@@ -683,6 +683,112 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             wallet = get_platform_wallet()
             self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (20, 10))
 
+    def test_wallet_read_keeps_balance_batches_and_transactions_in_one_snapshot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user, make_user
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.views import _wallet_overview
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        owners = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            self.seed(store)
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                token, _ = issue_account_tokens(Wallet.objects.get(pk=61001).account)
+            owners[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+        with store_context(left):
+            user = make_console_user(['wallet:adjust'])
+            staff = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = staff
+            user.admin_membership.save(update_fields=['account'])
+            staff_token, _ = issue_account_tokens(staff)
+        operator = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+        adjustment = '/api/admin/wallets/61001/adjust/'
+        previous = operator.post(adjustment, {'amount': 1, 'coin_units_per_coin': 10, 'balance_kind': 'PREPAID',
+            'remark': '切换前的原流水', 'client_request_id': 'wallet-read-before-cutover'}, format='json')
+        self.assertEqual(previous.data['code'], 0, previous.data)
+
+        history_path = '/api/wallet/transactions/'
+        wallet_read, continue_reading = Event(), Event()
+
+        def wait_before_parts(wallet, *args, **kwargs):
+            if wallet._state.db == left.database_alias:
+                wallet_read.set()
+                if not continue_reading.wait(10):
+                    raise TimeoutError('余额构成读取等待超时')
+            return _wallet_overview(wallet, *args, **kwargs)
+
+        def read_original():
+            try:
+                return owners[left.slug].get(history_path)
+            finally:
+                connections.close_all()
+
+        with patch('wallet.views._wallet_overview', side_effect=wait_before_parts), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(read_original)
+            try:
+                self.assertTrue(wallet_read.wait(10))
+                unrelated = owners[right.slug].get('/api/wallet/info/')
+                self.assertEqual((unrelated.data['data']['balance'], unrelated.data['data']['coin_units_per_coin']), (79, 10))
+                with store_context(left):
+                    self.assertTrue(pause_wallet_writes('isolation-wallet-read-cutover'))
+                    self.assertTrue(convert_live_wallets(pause_request_id='isolation-wallet-read-cutover')['changed'])
+                    self.assertTrue(resume_wallet_writes('isolation-wallet-read-cutover', expected_coin_units=100))
+                adjusted = operator.post(adjustment, {'amount': 1, 'coin_units_per_coin': 100, 'balance_kind': 'GIFT',
+                    'remark': '切换后精确到百分位', 'client_request_id': 'wallet-read-after-cutover'}, format='json')
+                self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+            finally:
+                continue_reading.set()
+            original = pending.result(timeout=10)
+        data = original.data['data']
+        self.assertEqual((data['balance'], data['prepaid_balance'], data['gift_balance'],
+                          data['coin_units_per_coin'], data['total']), (80, 77, 3, 10, 1))
+        self.assertEqual([(row['amount'], row['coin_units_per_coin']) for row in data['transactions']], [(1, 10)])
+        current = owners[left.slug].get(history_path).data['data']
+        self.assertEqual((current['balance'], current['prepaid_balance'], current['gift_balance'],
+                          current['coin_units_per_coin'], current['total']), (801, 770, 31, 100, 2))
+        self.assertEqual([(row['amount'], row['coin_units_per_coin']) for row in current['transactions']], [(1, 100), (1, 10)])
+
+        with store_context(left):
+            unknown = ClubAccount.objects.create_account(username='wallet-read-without-a-book', account_type='BOSS')
+            unknown_token, _ = issue_account_tokens(unknown)
+            provider_token, _ = issue_account_tokens(Wallet.objects.get(pk=61002).account)
+            legacy_user = make_user()
+            mapped = get_or_create_account_for_legacy_user(legacy_user)
+            mapped_token, _ = issue_account_tokens(mapped)
+            Wallet.objects.filter(user=legacy_user).update(balance=301)
+            PointFundingLot.objects.create(account=mapped, source_key='wallet-read-mapped-principal',
+                kind=PointFundingLot.Kind.PREPAID, remaining=200, coin_units_per_coin=100)
+            PointFundingLot.objects.create(account=mapped, source_key='wallet-read-mapped-gift',
+                kind=PointFundingLot.Kind.GIFT, remaining=101, coin_units_per_coin=100)
+        for path in ('/api/wallet/info/', history_path):
+            missing = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {unknown_token}').get(path)
+            self.assertEqual((missing.status_code, missing.data.get('errorCode')), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
+        legacy = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {mapped_token}').get('/api/wallet/info/')
+        self.assertEqual((legacy.data['data']['prepaid_balance'], legacy.data['data']['gift_balance']), (200, 101))
+        provider = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {provider_token}').get('/api/wallet/info/')
+        self.assertEqual((provider.data['data']['balance'], provider.data['data']['frozen_amount'],
+                          provider.data['data']['coin_units_per_coin']), (1999, 1111, 100))
+        with store_context(left):
+            self.assertFalse(Wallet.objects.filter(account=unknown).exists())
+            self.assertIsNone(Wallet.objects.get(user=legacy_user).account_id)
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

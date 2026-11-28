@@ -7,8 +7,8 @@ from django.db.models import Exists, OuterRef, Prefetch
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from engagement.models import PointFundingLot
-from stores.db import connection, transaction
 
+from .book_snapshot import read_wallet_book
 from .income import valid_freeze_transaction
 from .closure_return_sources import CASH_LOT_KINDS
 from .models import ClosureReturnCase, ClosureReturnLot, IncomeHold, Transaction, Wallet, WithdrawalRelease, WithdrawRequest
@@ -22,14 +22,7 @@ OPEN_WITHDRAWALS = (WithdrawRequest.Status.PENDING, WithdrawRequest.Status.STORE
 
 
 def inspect_live_balances(*, review_limit):
-    if connection.vendor != 'mysql' or connection.in_atomic_block or not connection.get_autocommit():
-        raise ValueError('整店余额预检需要独立 MySQL 连接')
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT DATABASE()')
-        if cursor.fetchone()[0] != connection.settings_dict['NAME']:
-            raise ValueError('当前连接与门店数据库不一致')
-        cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-    with transaction.atomic():
+    with read_wallet_book():
         return _snapshot_balances(review_limit)
 
 

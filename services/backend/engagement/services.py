@@ -277,7 +277,7 @@ def _restore_legacy_funding_lot(lot, amount, gift_amount=0, *, units=None):
     lot.save(update_fields=fields)
 
 
-def wallet_funding_parts(wallet):
+def wallet_funding_parts(wallet, *, account_id=None):
     """返回与钱包可用余额严格相加相等的预存、赠送和赔款余额。
 
     支付仍由 ``allocate_order_points`` 按批次 FIFO 抵扣，退款仍由
@@ -285,9 +285,12 @@ def wallet_funding_parts(wallet):
     批次的余额作为预存处理， tracked 超过余额时按既有顺序先行冲减展示。
     """
     empty = {'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
-    if not wallet.account_id:
+    if account_id is not None and wallet.account_id not in (None, account_id):
+        raise ValueError('钱包与资金批次归属待核对')
+    source_account_id = account_id or wallet.account_id
+    if not source_account_id:
         return {**empty, 'prepaid_balance': wallet.balance}
-    lots = list(PointFundingLot.objects.filter(account_id=wallet.account_id, remaining__gt=0).order_by('id'))
+    lots = list(PointFundingLot.objects.filter(account_id=source_account_id, remaining__gt=0).order_by('id'))
     units = wallet.coin_units_per_coin
     recharge_ids = []
     for lot in lots:
