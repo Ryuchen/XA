@@ -501,12 +501,14 @@ class SegmentStandardTransferTest(APITransactionTestCase):
         SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
         path = f'/api/admin/orders/{order.pk}/transfer/'
         move = {'old_provider_id': provider.pk, 'new_provider_id': self.accounts[replacement.pk].pk,
-                'penalty_amount': 109, 'reason': '核对转单罚款',
+                'penalty_amount': 109, 'reason': '原' * 254 + ' 核对转单罚款',
                 'original_share': {'retained': 4000, 'transferred': 6000, 'agreement': '双方确认原价份额'}}
         payload = {'reason': '协调更换陪玩', 'transfers': [move], 'penalty_coin_units_per_coin': 100,
                    'client_request_id': 'transfer-penalty-hundredths'}
         self.login(self.admin)
-        self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['coin_units_per_coin'], 100)
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual(detail['coin_units_per_coin'], 100)
+        self.assertIs(detail['native_wallet_transfer'], False)
         short = self.client.post(path, {**payload, 'transfers': [{**move, 'penalty_amount': 210}]}, format='json')
         self.assertNotEqual(short.data['code'], 0)
         self.assertFalse(OrderTransferSeatEvent.objects.filter(seat__order=order).exists())

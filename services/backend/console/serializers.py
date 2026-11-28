@@ -525,6 +525,7 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
 
 class AdminOrderSerializer(EntityNumberModelSerializer):
     prestart_handoff_available = serializers.SerializerMethodField()
+    native_wallet_transfer = serializers.SerializerMethodField()
     prestart_handoffs = serializers.SerializerMethodField()
     prestart_legacy_minimum = serializers.SerializerMethodField()
     original_attribution = serializers.SerializerMethodField()
@@ -582,6 +583,13 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
             from orders.subsidy_wallet import requires_native_subsidy
             return not requires_native_subsidy(obj)
         return True
+
+    def get_native_wallet_transfer(self, obj):
+        if obj.status != Order.Status.IN_SERVICE or getattr(self.context.get('view'), 'action', None) != 'retrieve':
+            return False
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from wallet.money import COIN_HUNDREDTHS
+        return OrderPreciseSettlement.objects.filter(order=obj, coin_units_per_coin=COIN_HUNDREDTHS).exists()
 
     def get_prestart_legacy_minimum(self, obj):
         if (not self.get_prestart_handoff_available(obj) or
@@ -804,7 +812,8 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
             'unit_price_snapshot', 'customer', 'customer_name', 'customer_username', 'customer_entity_no',
             'customer_nickname', 'customer_phone', 'customer_phone_snapshot',
             'provider', 'provider_name', 'commission_type', 'commission_fixed', 'commission_override', 'commission_source', 'commission_rate', 'commission_allocation_pending', 'provider_income',
-            'providers', 'team_progress', 'application_progress', 'prestart_handoff_available', 'prestart_handoffs', 'prestart_legacy_minimum', 'original_attribution',
+            'providers', 'team_progress', 'application_progress', 'prestart_handoff_available', 'prestart_handoffs',
+            'prestart_legacy_minimum', 'native_wallet_transfer', 'original_attribution',
             'inviter', 'inviter_name', 'inviter_commission', 'shop_income',
             'settlement_store_funding', 'settlement_addon_contribution', 'precise_income',
             'original_amount', 'boss_discount', 'promo_discount', 'coupon_discount',

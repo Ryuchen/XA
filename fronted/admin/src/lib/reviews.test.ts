@@ -84,6 +84,59 @@ test("a transfer penalty preserves its request until the original seat and debit
   }
 })
 
+test("a percentage wallet transfer verifies the settlement and any linked penalty", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const { pendingReviews } = await import("./reviews.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 38 } })
+  const path = "/admin/orders/111/transfer/"
+  const intent = { client_request_id: "service-transfer-original", penalty_coin_units_per_coin: 100,
+    transfers: [{old_provider_id: 21, new_provider_id: 34, penalty_amount: 0}] }
+  const plain = {order_id: 111, client_request_id: intent.client_request_id, transfer_log_id: 29,
+    operator_cycle: 1, event_id: 18}
+  const combined = {...intent, client_request_id: "service-transfer-with-penalty", native_wallet_transfer: true,
+    transfers: [{...intent.transfers[0], penalty_amount: 100}]}
+  const native = {...plain, client_request_id: combined.client_request_id}
+  const penalty = {order_id: 111, client_request_id: combined.client_request_id, coin_units_per_coin: 100,
+    transfer_log_id: 29, operator_cycle: 1,
+    penalties: [{seat_event_id: 17, dispose_id: 28, transaction_id: 83, account_id: 21, new_account_id: 34, amount: 100}]}
+  const confirmed = {id: 111, native_transfer_receipt: native, transfer_penalty_receipt: penalty}
+  const replies = [
+    {id: 111, native_transfer_receipt: plain},
+    {id: 111, transfer_penalty_receipt: penalty},
+    {id: 111, native_transfer_receipt: native},
+    {...confirmed, transfer_penalty_receipt: {...penalty, transfer_log_id: 30}},
+    confirmed,
+  ]
+  const submitted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      submitted.push(JSON.parse(String(init?.body)))
+      return new Response(JSON.stringify({code: 0, data: replies.shift()}),
+        {status: 200, headers: {"Content-Type": "application/json"}})
+    }
+    assert.deepEqual(await reviewedFundRequest(path, intent, "capture"), {id: 111, native_transfer_receipt: plain})
+    assert.deepEqual(pendingReviews(), [])
+    await assert.rejects(reviewedFundRequest(path, combined, "capture"), /暂不可核对/)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(pendingReviews()[0].originalPayload, combined)
+      await assert.rejects(reviewedFundRequest(path, pendingReviews()[0].originalPayload!, "resume"), /暂不可核对/)
+    }
+    assert.deepEqual(await reviewedFundRequest(path, pendingReviews()[0].originalPayload!, "resume"), confirmed)
+    assert.deepEqual(pendingReviews(), [])
+    assert.deepEqual(submitted, [intent, combined, combined, combined, combined])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("a mixed refund retains its original request until the wallet credit is verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

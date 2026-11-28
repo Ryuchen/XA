@@ -1664,6 +1664,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         from wallet.notifier import notify_wallet_update
         requested_handoff = request.data.get('prestart_handoff') is True
+        requested_native = request.data.get('native_wallet_transfer') is True
         original_id = request.data.get('client_request_id')
         original_penalty = replay_penalty(order, request)
         if original_penalty is not None:
@@ -1687,6 +1688,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if requested_handoff and order.status != Order.Status.GRABBED:
             return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_STATE_CHANGED',
                              'msg': '订单当前已不可开工前改派，请重新读取'}, status=409)
+        if requested_native and order.status != Order.Status.IN_SERVICE:
+            return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_STATE_CHANGED',
+                             'msg': '订单当前已不可服务中转单，请重新读取'}, status=409)
         if order.status == Order.Status.GRABBED:
             if not getattr(settings, 'PRESTART_HANDOFF_ENABLED', False):
                 return Response({'code': 400, 'msg': '服务开始前的改派尚未开放'})
@@ -1815,14 +1819,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             except User.DoesNotExist:
                 return Response({'code': 404, 'msg': '转入打手兼容映射不存在'})
             new_profile = getattr(new_provider_account, 'escort_profile', None)
-            if new_profile is None or new_profile.status == EscortProfile.Status.OFFLINE:
+            if new_profile is None:
                 return Response({'code': 400, 'msg': f'{new_provider.nickname or new_provider.username} 当前不可接单'})
-            if not EscortSchedule.provider_is_scheduled_now(new_provider):
-                return Response({'code': 400, 'msg': f'{new_provider.nickname or new_provider.username} 当前不在接单档期'})
-            from orders.paid_service_scope import acceptance_error
-            if acceptance_error(new_profile, order, allow_refund_recovery=recovery_transfer_enabled,
-                                refund_recovery_order_id=order.pk if recovery_transfer_enabled else None):
-                return Response({'code': 400, 'msg': f'{new_provider.nickname or new_provider.username} 当前不符合原订单接单要求'})
             seen_old.add(old_provider_id)
             seen_new.add(new_provider_id)
             parsed.append({
@@ -1873,6 +1871,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from orders.financial_lock import lock_order_money
                 lock_order_money()
                 precise_plan = OrderPreciseSettlement.objects.select_for_update().filter(order=locked_order).first()
+                if requested_native and precise_plan is None:
+                    raise IllegalTransitionError('原百分位付款或分账已变化，请刷新订单')
                 if precise_plan is None and locked_order.transactions.filter(
                         tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists():
                     raise IllegalTransitionError('百分位转单的原付款分账待核对')
@@ -2098,6 +2098,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     new_profile = cmd['new_profile']
                     new_provider = cmd['new_provider']
                     new_profile.refresh_from_db()
+                    new_name = new_provider.nickname or new_provider.username
+                    if new_profile.status == EscortProfile.Status.OFFLINE:
+                        raise IllegalTransitionError(f'{new_name} 当前不可接单')
+                    if not EscortSchedule.provider_is_scheduled_now(new_provider):
+                        raise IllegalTransitionError(f'{new_name} 当前不在接单档期')
                     from orders.paid_service_scope import acceptance_error
                     reject = acceptance_error(new_profile, locked_order, allow_refund_recovery=recovery_transfer_enabled,
                                               refund_recovery_order_id=locked_order.pk if recovery_transfer_enabled else None)
@@ -2132,7 +2137,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     from orders.segment_native_wallet import prepare
                     if not request_key(original_id):
                         raise IllegalTransitionError('百分位转单须提供原操作编号')
-                    native_transfer = prepare(locked_order, precise_plan, list(rows.values()), parsed, locked_profiles)
+                    native_transfer = prepare(locked_order, precise_plan, list(rows.values()), parsed, locked_profiles,
+                                              penalty_units=penalty_units)
                 from orders.transfer_limit import record_locked
                 penalty_operator = request.account
                 outgoing_wallets = {}
@@ -2143,13 +2149,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             raise IllegalTransitionError('所选原打手不在本单未结算打手中')
                         outgoing_wallets[account_id] = get_wallet(user_id=assignment.provider_id,
                             account_id=account_id, for_update=True)
+                receipt_scope = NATIVE_TRANSFER_SCOPE if native_transfer else penalty_scope
+                if native_transfer or precise_penalty:
                     penalty_operator = current_transfer_staff(request.account)
-                    allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=penalty_scope)
-                    if not allowed:
-                        raise TransferPenaltyConflict(duplicate)
-                if native_transfer:
-                    native_operator = current_transfer_staff(request.account)
-                    allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=NATIVE_TRANSFER_SCOPE)
+                    allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=receipt_scope)
                     if not allowed:
                         raise TransferPenaltyConflict(duplicate)
                 seat_events = record_locked(locked_order, [(cmd['old_provider_account_id'], cmd['new_provider_account'].pk)
@@ -2452,22 +2455,27 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 )
                 if native_transfer:
                     from orders.segment_native_wallet import record as record_native_transfer
-                    native_event = record_native_transfer(locked_order, native_transfer, transfer_at, seat_events[0], transfer_log)
+                    penalty = {'line': penalty_receipts[0], 'reason': parsed[0]['reason']} if penalty_receipts else None
+                    native_event = record_native_transfer(locked_order, native_transfer, transfer_at, seat_events[0],
+                                                          transfer_log, penalty=penalty)
                 from site_messages.service_transfer_assignment_notice import record_or_schedule
                 record_or_schedule(locked_order, transfer_log, seat_events, rows,
                                    transferred_at=transfer_at, subsidy_segment=subsidy_segment)
                 order = locked_order
                 transaction.on_commit(lambda: notify_order_update(order))
-                if native_transfer:
-                    data = {**self.get_serializer(order).data, 'native_transfer_receipt': {
-                        'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': native_operator.business_cycle,
-                        'transfer_log_id': transfer_log.pk, 'event_id': native_event.pk}}
-                    return fund_success(request, NATIVE_TRANSFER_SCOPE, data=data, msg='转单成功')
-                if precise_penalty:
-                    data = {**self.get_serializer(order).data, 'transfer_penalty_receipt': {
-                        'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': penalty_operator.business_cycle,
-                        'coin_units_per_coin': penalty_units, 'transfer_log_id': transfer_log.pk, 'penalties': penalty_receipts}}
-                    return fund_success(request, penalty_scope, data=data, msg='转单成功')
+                if native_transfer or precise_penalty:
+                    data = dict(self.get_serializer(order).data)
+                    if native_transfer:
+                        data['native_transfer_receipt'] = {
+                            'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': penalty_operator.business_cycle,
+                            'transfer_log_id': transfer_log.pk, 'event_id': native_event.pk}
+                    if precise_penalty:
+                        data['transfer_penalty_receipt'] = {
+                            'order_id': order.pk, 'client_request_id': original_id,
+                            'operator_cycle': penalty_operator.business_cycle, 'coin_units_per_coin': penalty_units,
+                            'transfer_log_id': transfer_log.pk, 'penalties': penalty_receipts,
+                        }
+                    return fund_success(request, receipt_scope, data=data, msg='转单成功')
         except TransferPenaltyUnitChanged as exc:
             return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': str(exc)}, status=409)
         except TransferPenaltyConflict as exc:
@@ -2487,7 +2495,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             status=409)
         except IllegalTransitionError as exc:
             return Response({'code': 400, 'msg': str(exc) or '转单失败',
-                             **({'errorCode': 'TRANSFER_PENALTY_REFUSED'} if precise_penalty else {})})
+                             **({'errorCode': 'TRANSFER_PENALTY_REFUSED'} if precise_penalty else
+                                {'errorCode': 'SERVICE_TRANSFER_REFUSED'} if requested_native else {})})
 
         return Response({'code': 0, 'data': self.get_serializer(order).data, 'msg': '转单成功'})
 

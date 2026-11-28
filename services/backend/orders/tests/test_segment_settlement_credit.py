@@ -64,6 +64,11 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
     def test_native_principal_transfer_credits_each_frozen_rate_in_hundredths(self):
         self.exercise_native_principal_transfer()
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_service_transfer_posts_penalty_and_keeps_service_shares(self):
+        self.exercise_native_principal_transfer(with_penalty=True)
+
     @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
                        PLATFORM_PASS_REPAYMENT_ENABLED=True, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False)
@@ -106,7 +111,7 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         self.exercise_native_principal_transfer(fixed_case='promotion')
 
     def exercise_native_principal_transfer(self, *, converted_store=False, selected=False, defer_benefits=False,
-                                           fixed_case=None):
+                                           fixed_case=None, with_penalty=False):
         from common.mysql_test_support import mysql_settlement_time
         from console.roi_period import period_revenue
         from console.segmented_roi import costs
@@ -119,9 +124,9 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         from engagement.tasks import confirm_due_consumption
         from orders.commission import FIXED_KEY, TYPE_KEY
         from orders.models import (Order, OrderOriginalShareTransfer, OrderParticipationSegment,
-                                   OrderSegmentFinancialSnapshot, OrderSegmentTransferBasis)
+                                   OrderSegmentFinancialSnapshot, OrderSegmentTransferBasis, OrderTransferSeatEvent)
         from orders.tests.test_release_flow import screenshot
-        from wallet.models import SystemConfig, Wallet, WALLET_COIN_UNITS_KEY, get_platform_wallet
+        from wallet.models import DisposeRecord, IdempotencyKey, SystemConfig, Wallet, WALLET_COIN_UNITS_KEY, get_platform_wallet
 
         replacement = self.replacement()
         wallets = [get_platform_wallet()]
@@ -228,13 +233,46 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             self.service.save(update_fields=['commission_type', 'commission_rate', 'updated_at'])
         self.login(self.admin)
         transfer_path = f'/api/admin/orders/{order.pk}/transfer/'
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertIs(detail['native_wallet_transfer'], True)
+        penalty = 109 if with_penalty else 0
         payload = {'reason': '客服协调更换', 'client_request_id': 'native-transfer-confirmed',
                    'penalty_coin_units_per_coin': 100, 'transfers': [{
                        'old_provider_id': self.accounts[self.provider.pk].pk,
                        'new_provider_id': self.accounts[replacement.pk].pk,
-                       'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
+                       'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': penalty,
+                       'reason': '本' * 254 + ' 次服务转单罚款' if with_penalty else '',
                        'original_share': {'retained': old_base, 'transferred': new_base, 'agreement': '双方确认原价份额'},
                    }]}
+        if with_penalty:
+            payload['native_wallet_transfer'] = True
+            outgoing_profile = self.provider.escort_profile
+            deposit_before = outgoing_profile.deposit_paid
+            role = self.admin.admin_membership.roles.get()
+            role.permissions = [*role.permissions, 'escort:view', 'escort:dispose']
+            role.save(update_fields=['permissions'])
+            self.ok(self.client.post(f'/api/admin/escorts/{outgoing_profile.pk}/dispose/', {
+                'dispose_type': 'REWARD', 'coin_units_per_coin': 100, 'amount': 209, 'reason': '隔离测试奖励',
+                'client_request_id': 'native-penalty-initial-wallet-funds',
+            }, format='json'))
+            stale = self.client.post(transfer_path, {**payload, 'penalty_coin_units_per_coin': 10}, format='json')
+            self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+            move = payload['transfers'][0]
+            insufficient = self.client.post(transfer_path, {**payload, 'transfers': [{**move, 'penalty_amount': 210}]},
+                                            format='json')
+            self.assertEqual(insufficient.data['code'], 400)
+            self.assertFalse(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
+            self.assertFalse(OrderTransferSeatEvent.objects.filter(seat__order=order).exists())
+            self.assertFalse(order.transactions.filter(tx_type='PENALTY').exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+            self.assertEqual(Wallet.objects.get(account_id=outgoing_profile.account_id).balance, 209)
+            incoming_profile = replacement.escort_profile
+            with transaction.atomic():
+                type(incoming_profile).objects.filter(pk=incoming_profile.pk).update(status=incoming_profile.Status.OFFLINE)
+                offline = self.client.post(transfer_path, payload, format='json')
+                self.assertEqual(offline.data['errorCode'], 'TRANSFER_PENALTY_REFUSED')
+                self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+                transaction.set_rollback(True)
         with transaction.atomic():
             Wallet.objects.filter(account=self.accounts[self.provider.pk]).update(coin_units_per_coin=10)
             response = self.client.post(transfer_path, payload, format='json')
@@ -257,7 +295,93 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                 self.assertEqual((response.data['code'], response.data['msg']),
                                  (400, '百分位转单的原价与抽成凭证待核对'))
                 self.assertEqual(OrderParticipationSegment.objects.filter(attribution__order=order).count(), 1)
-        receipt = self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt']
+        if with_penalty and converted_store:
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+
+            from django.db import connections
+            from rest_framework.test import APIClient
+
+            from club_accounts.tokens import issue_account_tokens
+            from stores.context import current_store, store_context
+
+            store = current_store()
+            host = self.client.defaults['HTTP_HOST']
+            token, _ = issue_account_tokens(self.accounts[self.admin.pk])
+            ready = Barrier(2, timeout=10)
+
+            def submit():
+                try:
+                    with store_context(store):
+                        client = APIClient(HTTP_HOST=host)
+                        client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
+                        ready.wait()
+                        return client.post(transfer_path, payload, format='json')
+                finally:
+                    for conn in connections.all(initialized_only=True):
+                        conn.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = [pool.submit(submit), pool.submit(submit)]
+                result, concurrent = [self.ok(reply.result(timeout=25)) for reply in replies]
+            self.assertEqual(result, concurrent)
+        else:
+            result = self.ok(self.client.post(transfer_path, payload, format='json'))
+        receipt = result['native_transfer_receipt']
+        if with_penalty:
+            debit = order.transactions.get(tx_type='PENALTY')
+            record = DisposeRecord.objects.get(transaction=debit)
+            proof = result['transfer_penalty_receipt']
+            event = OrderOriginalShareTransfer.objects.get(pk=receipt['event_id'])
+            seat_event = OrderTransferSeatEvent.objects.get(seat__order=order)
+            line = {'seat_event_id': seat_event.pk, 'dispose_id': record.pk, 'transaction_id': debit.pk,
+                    'account_id': self.accounts[self.provider.pk].pk, 'new_account_id': self.accounts[replacement.pk].pk,
+                    'amount': penalty}
+            self.assertEqual(proof['penalties'], [line])
+            stored_reason = move['reason'].strip()[:255]
+            self.assertEqual(event.native_wallet_proof['transfer']['penalty'], {'line': line, 'reason': stored_reason})
+            self.assertEqual((debit.amount, debit.coin_units_per_coin, debit.balance_before, debit.balance_after),
+                             (-109, 100, 209, 100))
+            self.assertEqual((proof['transfer_log_id'], proof['operator_cycle']),
+                             (receipt['transfer_log_id'], receipt['operator_cycle']))
+            outgoing_profile.refresh_from_db()
+            self.assertEqual((record.reason, outgoing_profile.total_penalty, outgoing_profile.total_penalty_tail_hundredths,
+                              outgoing_profile.deposit_paid),
+                             (stored_reason, 10, 9, deposit_before))
+            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            original_key = IdempotencyKey.objects.get(request_id=payload['client_request_id'])
+            self.assertEqual(original_key.scope, 'admin.transfer.native')
+            with transaction.atomic():
+                IdempotencyKey.objects.filter(pk=original_key.pk).update(scope='admin.transfer.penalty')
+                wrong_scope = self.client.post(transfer_path, payload, format='json')
+                self.assertEqual((wrong_scope.status_code, wrong_scope.data['errorCode']), (409, 'TRANSFER_PENALTY_RECEIPT_REVIEW'))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                DisposeRecord.objects.filter(pk=record.pk).update(reason='与原罚单不符')
+                damaged = self.client.post(transfer_path, payload, format='json')
+                self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'SERVICE_TRANSFER_RECEIPT_REVIEW'))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                DisposeRecord.objects.create(transaction=debit, account_id=record.account_id, user_id=record.user_id,
+                    dispose_type=record.dispose_type, amount=record.amount, coin_units_per_coin=record.coin_units_per_coin,
+                    reason=record.reason, operator_id=record.operator_id, operator_account_id=record.operator_account_id)
+                duplicate = self.client.post(transfer_path, payload, format='json')
+                self.assertEqual((duplicate.status_code, duplicate.data['errorCode']), (409, 'SERVICE_TRANSFER_RECEIPT_REVIEW'))
+                transaction.set_rollback(True)
+            if converted_store:
+                key = 'native-service-transfer-receipt-during-pause'
+                self.assertTrue(pause_wallet_writes(key))
+                try:
+                    self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json')), result)
+                finally:
+                    self.assertTrue(resume_wallet_writes(key, expected_coin_units=100))
+            else:
+                self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json')), result)
+            self.login(self.provider)
+            overview = self.ok(self.client.get('/api/wallet/provider-benefits/'))
+            self.assertEqual([(row['signed_amount'], row['coin_units_per_coin']) for row in overview['dispose_records']
+                              if row['id'] == record.pk], [(-109, 100)])
+            self.login(self.admin)
         if fixed_case:
             event = OrderOriginalShareTransfer.objects.get(pk=receipt['event_id'])
             proof = event.native_wallet_proof
@@ -319,6 +443,13 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
 
         with observed(), transaction.atomic():
             locked = Order.objects.select_for_update().get(pk=order.pk)
+            if with_penalty:
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=debit.pk).update(balance_after=101)
+                    with self.assertRaises(SettlementError):
+                        settle_due_segment_people(locked)
+                    self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                    transaction.set_rollback(True)
             self.assertEqual(settle_due_segment_people(locked), [self.provider.pk])
             self.assertEqual(settle_due_segment_people(locked), [])
         self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
@@ -349,7 +480,11 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                                                side_effect=DatabaseError('isolated control-plane outage')))
                 self.assertEqual(confirm_due_consumption(), 0 if defer_benefits else 1)
             self.assertEqual(confirm_due_consumption(), 0)
-        entries = [('PAY', -price * 10, 100), ('INCOME', old_income, 100)]
+        entries = [('PAY', -price * 10, 100)]
+        if with_penalty:
+            entries.append(('PENALTY', -109, 100))
+            self.assertEqual(Wallet.objects.get(account_id=outgoing_profile.account_id).balance, 100 + old_income)
+        entries.append(('INCOME', old_income, 100))
         if new_income:
             entries.append(('INCOME', new_income, 100))
         entries.append(('SHOP_INCOME', store_income, 100))

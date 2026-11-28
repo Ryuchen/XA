@@ -81,6 +81,39 @@ def post_penalty(order, wallet, profile, event, *, amount, units, reason, operat
             'account_id': event.old_account_id, 'new_account_id': event.new_account_id, 'amount': amount}
 
 
+def matches_posted_penalty(order, line, event, log, *, reason, provider_id=None, transferred_at=None):
+    units = COIN_HUNDREDTHS
+    if (not isinstance(line, dict) or not isinstance(reason, str) or len(reason) > 255
+            or any(type(line.get(key)) is not int or line[key] <= 0
+                   for key in ('amount', 'seat_event_id', 'dispose_id', 'transaction_id', 'account_id', 'new_account_id'))
+            or line['amount'] > coin_amount_limit(units)
+            or (line['seat_event_id'], line['account_id'], line['new_account_id'])
+               != (event.pk, event.old_account_id, event.new_account_id)
+            or event.seat.order_id != order.pk or log.order_id != order.pk):
+        return False
+    amount = line['amount']
+    records = list(DisposeRecord.objects.select_related('transaction__wallet')
+                   .filter(transaction_id=line['transaction_id']).order_by('pk')[:2])
+    if len(records) != 1:
+        return False
+    record = records[0]
+    if ((record.pk, record.account_id, record.amount, record.coin_units_per_coin, record.dispose_type, record.operator_account_id)
+            != (line['dispose_id'], event.old_account_id, amount, units, DisposeRecord.DisposeType.PENALTY, log.operator_account_id)
+            or record.reason != (reason or '转单罚款')):
+        return False
+    debit = record.transaction
+    return bool(debit.order_id == order.pk and debit.wallet.account_id == event.old_account_id
+        and debit.wallet.user_id == record.user_id and (provider_id is None or record.user_id == provider_id)
+        and debit.tx_type == Transaction.TxType.PENALTY and debit.status == Transaction.Status.SUCCESS
+        and debit.coin_units_per_coin == units and debit.amount == -amount and debit.balance_after >= 0
+        and debit.balance_before - amount == debit.balance_after and not debit.reversal_of_id
+        and not debit.reversals.filter(status=Transaction.Status.SUCCESS).exists()
+        and event.created_at <= debit.created_at <= record.created_at <= log.created_at
+        and (transferred_at is None or transferred_at <= debit.created_at)
+        and debit.operator_account_id == log.operator_account_id and record.operator_id == debit.operator_id == log.operator_id
+        and debit.remark == (reason or f'转单罚款：{order.order_no}'))
+
+
 def replay(order, request):
     request_id = request_key(request.data.get('client_request_id'))
     if not request_id:
@@ -107,7 +140,7 @@ def replay(order, request):
     if not verified:
         if native:
             return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_RECEIPT_REVIEW',
-                             'msg': '原转单分账凭证待核对'}, status=409)
+                             'msg': '原转单及资金凭证待核对'}, status=409)
         return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_RECEIPT_REVIEW',
                          'msg': '原转单罚款凭证待核对'}, status=409)
     current_staff(request.account)
@@ -116,55 +149,64 @@ def replay(order, request):
 
 def _verified(order, request, request_id, response, *, native=False):
     data = response.get('data') if isinstance(response, dict) and response.get('code') == 0 else None
+    moves = request.data.get('transfers')
+    if not isinstance(data, dict) or data.get('id') != order.pk or not isinstance(moves, list):
+        return False
+    penalty_receipt = data.get('transfer_penalty_receipt')
     if native:
-        proof = data.get('native_transfer_receipt') if isinstance(data, dict) and data.get('id') == order.pk else None
+        proof = data.get('native_transfer_receipt')
         if not isinstance(proof, dict):
             return False
         from .segment_native_wallet import verify
         terms = verify(order)
-        return bool(terms and proof == {
+        if not terms or proof != {
             'order_id': order.pk, 'client_request_id': request_id, 'operator_cycle': request.account.business_cycle,
             'transfer_log_id': terms['transfer']['status_log_id'], 'event_id': terms['transfer']['event_id'],
-        } and terms['transfer']['operator_id'] == request.account.pk)
-    proof = data.get('transfer_penalty_receipt') if isinstance(data, dict) and data.get('id') == order.pk else None
-    moves = request.data.get('transfers')
-    if not isinstance(proof, dict) or not isinstance(moves, list):
+        } or terms['transfer']['operator_id'] != request.account.pk:
+            return False
+        posted = terms['transfer'].get('penalty')
+        if not posted:
+            return penalty_receipt is None and all(not int(move.get('penalty_amount', 0)) for move in moves)
+        if (len(moves) != 1 or posted['line']['amount'] != int(moves[0].get('penalty_amount', 0))
+                or posted['line']['account_id'] != participant_id(moves[0].get('old_provider_id'))
+                or posted['line']['new_account_id'] != participant_id(moves[0].get('new_provider_id'))
+                or posted['reason'] != (moves[0].get('reason') or '').strip()[:255]):
+            return False
+        return str(request.data.get('penalty_coin_units_per_coin')) == str(COIN_HUNDREDTHS) and penalty_receipt == {
+            'order_id': order.pk, 'client_request_id': request_id, 'operator_cycle': request.account.business_cycle,
+            'coin_units_per_coin': COIN_HUNDREDTHS, 'transfer_log_id': proof['transfer_log_id'], 'penalties': [posted['line']],
+        }
+    if not isinstance(penalty_receipt, dict):
         return False
-    units, penalties, log_id = proof.get('coin_units_per_coin'), proof.get('penalties'), proof.get('transfer_log_id')
+    from .precise_settlement_models import OrderPreciseSettlement
+    from .segment_native_wallet import has_transfer
+    if (request.data.get('native_wallet_transfer') is True or data.get('native_transfer_receipt') is not None
+            or OrderPreciseSettlement.objects.filter(order=order).exists() or has_transfer(order)):
+        return False
+    proof = penalty_receipt
+    units, lines, log_id = proof.get('coin_units_per_coin'), proof.get('penalties'), proof.get('transfer_log_id')
     if (proof.get('order_id') != order.pk or proof.get('client_request_id') != request_id
             or units != COIN_HUNDREDTHS or str(units) != str(request.data.get('penalty_coin_units_per_coin'))
             or proof.get('operator_cycle') != request.account.business_cycle
-            or not isinstance(penalties, list) or type(log_id) is not int):
+            or not isinstance(lines, list) or type(log_id) is not int):
         return False
     log = OrderStatusLog.objects.filter(pk=log_id, order=order, action=OrderStatusLog.Action.TRANSFER,
         operator_account=request.account, reason=(request.data.get('reason') or '转单').strip()[:255],
         from_status=order.Status.IN_SERVICE, to_status=order.Status.IN_SERVICE).first()
     if not log:
         return False
-    requested = [(participant_id(row['old_provider_id']), participant_id(row['new_provider_id']), int(row['penalty_amount']))
+    requested = [(participant_id(row['old_provider_id']), participant_id(row['new_provider_id']), int(row['penalty_amount']),
+                  (row.get('reason') or '').strip()[:255])
                  for row in moves if int(row.get('penalty_amount', 0))]
-    if len(penalties) != len(requested) or not penalties:
+    if len(lines) != len(requested) or not lines:
         return False
-    for line, (account, replacement, amount) in zip(penalties, requested, strict=True):
+    for line, (account, replacement, amount, reason) in zip(lines, requested, strict=True):
         if (not isinstance(line, dict) or (line.get('account_id'), line.get('new_account_id'), line.get('amount'))
                 != (account, replacement, amount)
                 or any(type(line.get(key)) is not int for key in ('seat_event_id', 'dispose_id', 'transaction_id'))):
             return False
-        event = OrderTransferSeatEvent.objects.filter(pk=line['seat_event_id'], seat__order=order,
+        event = OrderTransferSeatEvent.objects.select_related('seat').filter(pk=line['seat_event_id'], seat__order=order,
             old_account_id=account, new_account_id=replacement).first()
-        record = DisposeRecord.objects.select_related('transaction__wallet').filter(pk=line['dispose_id'],
-            account_id=account, transaction_id=line['transaction_id'], amount=amount, coin_units_per_coin=units,
-            dispose_type=DisposeRecord.DisposeType.PENALTY, operator_account=request.account).first()
-        if not event or not record:
-            return False
-        debit = record.transaction
-        if (debit.order_id != order.pk or debit.wallet.account_id != account or debit.wallet.user_id != record.user_id
-                or debit.tx_type != Transaction.TxType.PENALTY or debit.status != Transaction.Status.SUCCESS
-                or debit.coin_units_per_coin != units or debit.amount != -amount or debit.balance_after < 0
-                or debit.balance_before - amount != debit.balance_after or debit.reversal_of_id
-                or debit.reversals.filter(status=Transaction.Status.SUCCESS).exists()
-                or not event.created_at <= debit.created_at <= record.created_at <= log.created_at
-                or debit.operator_account_id != request.account.pk or record.operator_id != debit.operator_id
-                or debit.operator_id != log.operator_id):
+        if not event or not matches_posted_penalty(order, line, event, log, reason=reason):
             return False
     return True

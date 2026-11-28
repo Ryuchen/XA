@@ -116,7 +116,7 @@ def _original_terms(order, plan, share):
     return terms
 
 
-def prepare(order, plan, assignments, commands, profiles):
+def prepare(order, plan, assignments, commands, profiles, *, penalty_units):
     from .segment_reports import enabled as reports_enabled
     from .segment_settlement import enabled as settlement_enabled
     from wallet.deposit_amounts import precise_cash_deposit_ready
@@ -131,10 +131,13 @@ def prepare(order, plan, assignments, commands, profiles):
         raise IllegalTransitionError('当前订单的百分位逐段分账条件待核对')
     cmd, assignment = commands[0], assignments[0]
     if (cmd['old_provider_account_id'] != assignment.provider_account_id
-            or cmd['penalty'] or cmd['split_value'] or not isinstance(cmd.get('original_share'), dict)
+            or cmd['split_value'] or not isinstance(cmd.get('original_share'), dict)
             or assignment.settled_at or assignment.released_at
             or cmd['new_provider_account'].pk == assignment.provider_account_id):
         raise IllegalTransitionError('百分位转单须使用原未结席位和双方确认的原价份额')
+    if cmd['penalty'] and penalty_units != COIN_HUNDREDTHS:
+        from .transfer_penalties import TransferPenaltyUnitChanged
+        raise TransferPenaltyUnitChanged('转单罚款须按当前钱包百分位重新确认')
     try:
         shares = verify_plan(order, plan, assignments)
         terms = _original_terms(order, plan, shares[assignment.pk])
@@ -249,20 +252,41 @@ def _event_terms(order, event, old, new, seat, log, funding):
     return terms
 
 
-def record(order, original, at, seat, log):
+def record(order, original, at, seat, log, *, penalty=None):
     events = list(_order_events(order).select_related('previous_segment__financial_snapshot',
                                                       'next_segment__financial_snapshot')[:2])
     try:
         if len(events) != 1 or events[0].created_at != at:
             raise SettlementError('百分位转单的原事务凭证缺失')
         event = events[0]
-        event.native_wallet_proof = {'version': 1, 'funding': original, 'transfer': _event_terms(
-            order, event, event.previous_segment.financial_snapshot, event.next_segment.financial_snapshot, seat, log, original)}
+        transfer = _event_terms(order, event, event.previous_segment.financial_snapshot,
+                                event.next_segment.financial_snapshot, seat, log, original)
+        if penalty is not None:
+            transfer['penalty'] = penalty
+        event.native_wallet_proof = {'version': 1, 'funding': original, 'transfer': transfer}
         event.save(update_fields=['native_wallet_proof'])
         verify(order, events)
         return event
     except (SettlementError, AttributeError) as exc:
         raise IllegalTransitionError('百分位转单的原价与抽成凭证待核对') from exc
+
+
+def _verify_penalty(order, penalty, event, seat, log, provider_id):
+    from wallet.models import Transaction
+    from .transfer_penalties import matches_posted_penalty
+
+    debits = order.transactions.filter(tx_type=Transaction.TxType.PENALTY)
+    if penalty is None:
+        if debits.exists():
+            raise SettlementError('百分位转单存在未归属的罚款流水')
+        return
+    if not isinstance(penalty, dict) or set(penalty) != {'line', 'reason'}:
+        raise SettlementError('百分位转单的原罚款凭证待核对')
+    line = penalty['line']
+    if (not matches_posted_penalty(order, line, seat, log, reason=penalty['reason'], provider_id=provider_id,
+                                   transferred_at=event.created_at)
+            or debits.exclude(pk=line['transaction_id']).exists()):
+        raise SettlementError('百分位转单的原罚单及实扣流水待核对')
 
 
 def verify(order, events=None):
@@ -302,7 +326,12 @@ def verify(order, events=None):
     if not seat or not log:
         raise SettlementError('百分位转单的席位或操作审计待核对')
     funding = _original_terms(order, plan, share)
-    terms = {'version': 1, 'funding': funding, 'transfer': _event_terms(order, event, old, new, seat, log, funding)}
+    transfer = _event_terms(order, event, old, new, seat, log, funding)
+    penalty = saved_event.get('penalty')
+    _verify_penalty(order, penalty, event, seat, log, share.provider_id)
+    if penalty is not None:
+        transfer['penalty'] = penalty
+    terms = {'version': 1, 'funding': funding, 'transfer': transfer}
     if terms != proof:
         raise SettlementError('百分位转单的原始凭证已变化')
     return terms

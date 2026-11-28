@@ -1647,7 +1647,15 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_native_fixed_service_transfer_checks_promotion_window_and_fee_cap(self):
         self.exercise_native_service_transfer_in_converted_stores(fixed_cases=('promotion', 'capped'))
 
-    def exercise_native_service_transfer_in_converted_stores(self, *, selected=False, fixed_cases=(None, None)):
+    def test_native_service_transfer_penalty_reconciles_in_both_converted_store_books(self):
+        self.exercise_native_service_transfer_in_converted_stores(with_penalty=True)
+
+    def test_native_selected_fixed_transfer_penalty_uses_the_original_funding(self):
+        self.exercise_native_service_transfer_in_converted_stores(
+            selected=True, fixed_cases=('changed', 'fixed_to_percent'), with_penalty=True)
+
+    def exercise_native_service_transfer_in_converted_stores(self, *, selected=False, fixed_cases=(None, None),
+                                                            with_penalty=False):
         from tempfile import TemporaryDirectory
 
         from django.test import override_settings
@@ -1682,7 +1690,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     fixture.setUp()
                     fixture.exercise_native_principal_transfer(
                         converted_store=True, selected=selected, defer_benefits=selected and host == 'xa.esports.club',
-                        fixed_case=fixed_case)
+                        fixed_case=fixed_case, with_penalty=with_penalty)
 
     def test_transferred_service_finishes_after_the_wallet_cutover(self):
         from datetime import timedelta

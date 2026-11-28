@@ -1666,7 +1666,7 @@ function TransferDialog({
           )
         const preciseHandoff = beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
         const precisePenalty = hasPenalty && latest.coin_units_per_coin === HUNDREDTH_COIN_UNIT
-        const preciseTransfer = !beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+        const preciseTransfer = !beforeStart && latest.native_wallet_transfer === true
         const base = {
           reason: reason.trim(),
           ...(needsMinimumReview ? { legacy_minimum_review: {
@@ -1693,6 +1693,7 @@ function TransferDialog({
               coin_units_per_coin: HUNDREDTH_COIN_UNIT, client_request_id: requestId("prestart-handoff")}, "capture")
           } else if (precisePenalty || preciseTransfer) {
             await reviewedFundRequest(transferPath(order.id), {...base, penalty_coin_units_per_coin: HUNDREDTH_COIN_UNIT,
+              ...(preciseTransfer ? {native_wallet_transfer: true} : {}),
               client_request_id: requestId(precisePenalty ? "transfer-penalty" : "service-transfer")}, "capture")
           } else {
             await request({url: `/orders/${order.id}/transfer/`, method: "POST", data: base})
