@@ -559,7 +559,8 @@ def _native_points_addon_parts(order, account, segment, legacy_user, unknowns):
                 main_transaction = settlement.persons.get(segment=segment).income_transaction
                 credits = {row.payment_id: row.income_transaction
                            for row in settlement.addon_settlements.select_related('income_transaction__wallet')}
-            entries = [(None, funding.wallet_provider_income, main_transaction)]
+            main_income = funding.wallet_provider_income - sum(split['main_pending_deduction'] for _, split in purchases)
+            entries = [(None, main_income, main_transaction)]
             entries.extend((payment, split['provider_income'], credits.get(payment.pk)) for payment, split in purchases)
             return _precise_credit_lines(locked, account, segment, assignment.pk, locked.settled_at,
                                          COIN_HUNDREDTHS, entries, unknowns)

@@ -53,14 +53,19 @@ def settlement_facts(main, combined):
         return (main.customer_coin_units, main.principal_units, 0, main.gift_units,
                 main.compensation_units, main.additional_store_funding_units,
                 main.provider_income_units, main.inviter_income_units, main.store_income_units)
+    main_provider_income = main.provider_income_units - sum(amount for _, amount in combined.main_deductions)
+    if combined.wallet_main_pending_deduction:
+        from .points_native_addon import legacy_income_projection
+
+        main_provider_income = legacy_income_projection(
+            main.wallet_provider_income - combined.wallet_main_pending_deduction)
     return (main.customer_coin_units + combined.addon_paid_units,
             main.principal_units + combined.addon_principal_units,
             combined.addon_provider_recovery_units,
             main.gift_units + combined.addon_gift_units,
             main.compensation_units + combined.addon_compensation_units,
             combined.additional_store_funding_units,
-            main.provider_income_units - sum(amount for _, amount in combined.main_deductions)
-                + combined.addon_provider_income_units,
+            main_provider_income + combined.addon_provider_income_units,
             main.inviter_income_units + combined.addon_inviter_income_units,
             combined.store_income_units)
 

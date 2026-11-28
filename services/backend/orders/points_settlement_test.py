@@ -45,9 +45,11 @@ def _ordinary_snapshots_verified(order, snapshots, assignments):
 
 def _verify_person(order, person, snapshot, assignment, *, deduction=0, wallet_income=None):
     from .services import missing_report_evidence
+    from .points_native_addon import legacy_income_projection
     from engagement.confirmation import aftersale_deadline
     deadline = aftersale_deadline(order)
-    if (person.segment_id != snapshot.segment_id or person.amount != snapshot.income_at_entry - deduction
+    expected = snapshot.income_at_entry - deduction if wallet_income is None else legacy_income_projection(wallet_income)
+    if (person.segment_id != snapshot.segment_id or person.amount != expected
             or person.report.order_id != order.pk or person.report.provider_id != assignment.provider_id
             or person.report.provider_account_id != assignment.provider_account_id
             or person.report.status != ProviderReport.Status.APPROVED
@@ -63,16 +65,17 @@ def _verify_person(order, person, snapshot, assignment, *, deduction=0, wallet_i
     tx = person.income_transaction
     credits = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
         remark=f'订单收入：{order.order_no}', wallet__user_id=assignment.provider_id).values_list('pk', flat=True))
-    if not person.amount:
+    posted = person.amount if wallet_income is None else wallet_income
+    if not posted:
         if tx or credits:
             raise SettlementError('零收益不应产生收入流水')
         return
     units = LEGACY_COIN_UNITS if wallet_income is None else COIN_HUNDREDTHS
-    posted = person.amount if wallet_income is None else wallet_income
     if (not tx or tx.order_id != order.pk or tx.wallet.user_id != assignment.provider_id
             or tx.wallet.account_id != assignment.provider_account_id or tx.tx_type != Transaction.TxType.INCOME
             or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != units
             or tx.amount != posted or tx.reversal_of_id
+            or (wallet_income is not None and tx.created_at < person.settled_at)
             or tx.balance_after != tx.balance_before + tx.amount or tx.reversals.exists() or credits != {tx.pk}):
         raise SettlementError('已结算陪玩收入流水待核对')
 
@@ -163,6 +166,9 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         raise SettlementError('百分位积分订单的补资或推荐收益待核对')
     units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     main_deductions = dict(addon.main_deductions) if addon else {}
+    wallet_income = plan.wallet_provider_income
+    if native and addon:
+        wallet_income -= addon.wallet_main_pending_deduction
 
     redemption = OrderPointsRedemption.objects.get(order=order) if is_points else None
     snapshots = list(OrderSegmentFinancialSnapshot.objects.select_for_update()
@@ -214,7 +220,7 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
                     raise SettlementError('已结算陪玩履约份额待核对')
                 _verify_person(order, person, snapshot, assignment,
                                deduction=main_deductions.get(assignment.provider_account_id, 0),
-                               wallet_income=plan.wallet_provider_income)
+                               wallet_income=wallet_income)
             recorded_addons = verify_addon_records(order, settlement, addon.addon_parts, prior_people)
             paid_segments = {person.segment_id for person in prior_people}
             expected_addons = {(part.payment_id, part.segment_id) for part in addon.addon_parts
@@ -269,7 +275,7 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         if person:
             _verify_person(order, person, snapshot, assignment,
                            deduction=main_deductions.get(assignment.provider_account_id, 0),
-                           wallet_income=plan.wallet_provider_income)
+                           wallet_income=wallet_income)
             continue
         if order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
                 remark=f'订单收入：{order.order_no}', wallet__user_id=assignment.provider_id).exists():
@@ -292,12 +298,14 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
     profiles = {row.user_id: row for row in EscortProfile.objects.select_for_update()
                 .filter(user_id__in=sorted(item[1].provider_id for item in eligible)).order_by('user_id')}
     settled = []
+    from .points_native_addon import legacy_income_projection
     for snapshot, assignment, report in eligible:
         profile = profiles.get(assignment.provider_id)
         if not profile or profile.account_id != assignment.provider_account_id:
             raise SettlementError('陪玩档案归属待核对')
-        amount = snapshot.income_at_entry - main_deductions.get(assignment.provider_account_id, 0)
-        income = _credit_wallet(order=order, amount=plan.wallet_provider_income if native else amount,
+        amount = (legacy_income_projection(wallet_income) if native
+                  else snapshot.income_at_entry - main_deductions.get(assignment.provider_account_id, 0))
+        income = _credit_wallet(order=order, amount=wallet_income if native else amount,
             tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'订单收入：{order.order_no}', event='order.points_settle.provider', trace_id=trace_id,
             user_id=assignment.provider_id, account_id=assignment.provider_account_id, log_after_commit=bool(addon) or native)
@@ -442,6 +450,9 @@ def verified_person_settlement_display(report):
             from .addon_settlement import combined_terms, settlement_facts, verify_addon_records
             addon = combined_terms(order, plan)
             main_deductions = dict(addon.main_deductions) if addon else {}
+            wallet_income = plan.wallet_provider_income
+            if wallet_income is not None and addon:
+                wallet_income -= addon.wallet_main_pending_deduction
             funding = verify_order_funding(order.pk, allow_finalized=True)
             facts = settlement_facts(plan, addon)
             if (not funding.fully_funded
@@ -481,7 +492,7 @@ def verified_person_settlement_display(report):
                     return 'REVIEW', None
                 _verify_person(order, person, snapshot, assignment,
                                deduction=main_deductions.get(assignment.provider_account_id, 0),
-                               wallet_income=plan.wallet_provider_income)
+                               wallet_income=wallet_income)
             if is_points and (not addon or uses_native_payment(order)):
                 income_ids = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME,
                     status=Transaction.Status.SUCCESS, remark=f'订单收入：{order.order_no}').values_list('pk', flat=True))
@@ -631,9 +642,10 @@ def native_provider_income_display(order, account_id, user_id, *, report=None, i
             status, posted_at = verified_person_settlement_display(current) if current else ('WAITING', None)
             if status == 'REVIEW' or (locked.settled_at and not posted_at):
                 return data
-            expected = plan.wallet_provider_income
+            purchases = verified_purchases(locked)
+            expected = plan.wallet_provider_income - sum(split['main_pending_deduction'] for _, split in purchases)
             if include_addons:
-                expected += sum(split['provider_income'] for _, split in verified_purchases(locked))
+                expected += sum(split['provider_income'] for _, split in purchases)
             return {**data, 'expected_income': expected, 'posted_income': expected if posted_at else None,
                     'posted_at': posted_at}
     except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist,

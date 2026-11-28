@@ -9,17 +9,21 @@ from .points_service_payment import uses_native_payment
 def _facts(refund, split, *, prior, returned):
     from .addon_refund import _wallet_execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
+    from .points_native_addon import original_main_income
+
     order, payment = refund.order, refund.payment
     receipt = _wallet_execution_receipt(refund.proposal, refund, verify_payment=False)
     if not receipt or receipt.get('wallet_coin_units_per_coin') != COIN_HUNDREDTHS:
         raise ValidationError('积分加购的原本金返款待核对')
     plan = refund.proposal.precise_pending_plan
+    amount = receipt['amount_raw']
+    addon_available = max(split['provider_income'] - returned, 0)
+    addon_due = min(amount, addon_available)
+    main_due = amount - addon_due
     if (not isinstance(plan, dict) or plan.get('version') != 1 or plan.get('refunded_before') != returned
-            or plan.get('provider_income_before') != split['provider_income'] - returned
-            or plan.get('addon_pending_deduction') != receipt['amount_raw'] or plan.get('main_pending_deduction') != 0
-            or receipt.get('wallet_amount') != receipt['amount_raw']
-            or returned + receipt['amount_raw'] > split['provider_income']
-            or returned + receipt['amount_raw'] >= split['amount']):
+            or plan.get('provider_income_before') != addon_available
+            or plan.get('addon_pending_deduction') != addon_due or plan.get('main_pending_deduction') != main_due
+            or receipt.get('wallet_amount') != amount or returned + amount > split['amount']):
         raise ValidationError('积分加购退款的精确承担待核对')
     if order.settled_at and refund.created_at >= order.settled_at:
         raise ValidationError('积分加购返款时点晚于结算')
@@ -33,6 +37,11 @@ def _facts(refund, split, *, prior, returned):
             'source_plan': refund.proposal.source_plan}
     if prior:
         facts.update(kind='NATIVE_PRINCIPAL_V2', previous_refund_id=prior.refund_id, refunded_before=returned)
+    if main_due:
+        main_before = original_main_income(order) - max(returned - split['provider_income'], 0)
+        if main_due > main_before:
+            raise ValidationError('积分加购退款超过原主单的剩余待结')
+        facts.update(kind='NATIVE_PRINCIPAL_V3', main_pending_deduction=main_due, main_income_before=main_before)
     return facts
 
 
@@ -108,6 +117,13 @@ def verify_run(run):
 def credited_amount(payment):
     """Require the immutable refund proof before changing any payout or cost."""
     return _verified_history(payment)[0]
+
+
+def retained_split(payment, split):
+    returned = credited_amount(payment)
+    return {**split, 'provider_income': max(split['provider_income'] - returned, 0),
+            'main_pending_deduction': max(returned - split['provider_income'], 0),
+            'returned_amount': returned}
 
 
 def original_receipt(proposal, refund):

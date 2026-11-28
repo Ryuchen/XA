@@ -278,10 +278,16 @@ def verified_initial_person(order, assignment):
         deduction = deductions_at(order).get(assignment.provider_account_id, 0)
         wallet_income = None
         if uses_native_payment(order):
-            if not settlement.redemption_id or deduction:
+            if not settlement.redemption_id:
                 return True, None
             split = verify_native_split(order, settlement.redemption, assignment, snapshot.income_at_entry)
             wallet_income = split['provider_income']
+            from orders.models import OrderAddonPayment
+            from orders.points_native_addon_refund import retained_split
+            from orders.precise_addon import original_principal_split
+
+            for payment in OrderAddonPayment.objects.filter(intent__order=order):
+                wallet_income -= retained_split(payment, original_principal_split(payment))['main_pending_deduction']
         _verify_person(order, person, snapshot, assignment, deduction=deduction, wallet_income=wallet_income)
         return True, person
     except (ValidationError, SettlementError, ObjectDoesNotExist,

@@ -304,11 +304,15 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         return None
     from .points_service_payment import uses_native_payment
     if uses_native_payment(payment.intent.order):
+        from .points_native_addon import original_main_income
+
         split = original_principal_split(payment)
         total = refunded_before + amount
-        if not split or refunded_before < 0 or _hundredths(total) > split['provider_income'] or total >= payment.intent.amount:
+        if (not split or refunded_before < 0
+                or _hundredths(total) > split['provider_income'] + original_main_income(payment.intent.order)):
             return None
-        return amount, 0
+        addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
+        return addon_pending, amount - addon_pending
     if has_other_paid_addons(payment):
         if not _principal_intent(payment.intent):
             return None

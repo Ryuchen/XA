@@ -283,7 +283,8 @@ def precise_order_income(order):
                     return data
                 purchases = verified_purchases(locked)
                 return {**data,
-                        'provider_income': plan.wallet_provider_income + sum(split['provider_income'] for _, split in purchases),
+                        'provider_income': plan.wallet_provider_income + sum(
+                            split['provider_income'] - split['main_pending_deduction'] for _, split in purchases),
                         'shop_income': plan.wallet_store_income + sum(split['shop_income'] for _, split in purchases)}
         except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist):
             return data

@@ -4,7 +4,7 @@ from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction, Wallet
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, convert_coin_units
 from .models import OrderPointsFundingAllocation, OrderPrestartHandoff
 from .points_funding_plan import PointsFundingPlanError, plan_verified_order
 from .points_service_payment import uses_native_payment, verify_native_split, verify_payment_source_units
@@ -77,6 +77,42 @@ def has_additional_funding(order):
     return OrderPointsFundingAllocation.objects.filter(Q(redemption__order=order) | Q(service_order=order)).exists()
 
 
+def original_main_income(order):
+    assignment = order.providers.filter(released_at__isnull=True).first()
+    receipt = getattr(order, 'points_redemption', None)
+    if not assignment or receipt is None:
+        raise ValidationError('积分主单缺少原待结收益')
+    legacy = compute_provider_income(order.original_amount, commission_rate=assignment.commission_rate)
+    return verify_native_split(order, receipt, assignment, legacy)['provider_income']
+
+
+def legacy_income_projection(wallet_income):
+    """Project the exact retained share into existing tenth-unit settlement fields."""
+    return (wallet_income + COIN_HUNDREDTHS_PER_LEGACY_UNIT - 1) // COIN_HUNDREDTHS_PER_LEGACY_UNIT
+
+
+def verify_main_deduction_history(order, intent, refunds):
+    from .models import OrderPointsSettlementPerson
+
+    people = list(OrderPointsSettlementPerson.objects.filter(settlement__order=order)
+                  .select_related('income_transaction', 'settlement')[:2])
+    credits = set(order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
+        remark=f'订单收入：{order.order_no}').values_list('pk', flat=True))
+    if not people and not order.settled_at:
+        if credits:
+            raise ValidationError('积分加购退款缺少已到账的原主单结算')
+        return
+    if len(people) != 1:
+        raise ValidationError('积分加购退款缺少原主单个人结算')
+    person = people[0]
+    credit = person.income_transaction
+    if (person.segment_id != intent.segment_id or person.settlement.redemption_id != order.points_redemption.pk
+            or credits != ({credit.pk} if credit else set())
+            or any(refund.created_at >= person.settled_at or (credit and (
+                refund.buyer_transaction_id >= credit.pk or refund.created_at > credit.created_at)) for refund in refunds)):
+        raise ValidationError('积分加购退款时主单已入账或履约段待核对')
+
+
 def requires_refund_history_scope(order):
     from .models import OrderAddonPayment, OrderPointsRedemption
     from .precise_addon import PRECISE_PRINCIPAL_SPLIT
@@ -116,10 +152,11 @@ def refundable(order, payment, *, case=None):
         from .points_native_addon_refund import credited_amount
         from .precise_addon import original_principal_split
 
+        verify_main_deduction_history(order, payment.intent, ())
         split = original_principal_split(payment)
         returned = credited_amount(payment)
-        return bool(split and returned + COIN_HUNDREDTHS <= split['provider_income']
-                    and returned + COIN_HUNDREDTHS < split['amount'])
+        return bool(split and returned + COIN_HUNDREDTHS <= split['amount']
+                    and returned + COIN_HUNDREDTHS <= split['provider_income'] + original_main_income(order))
     except ValidationError:
         return False
 
@@ -128,7 +165,7 @@ def verified_purchases(order):
     """Read the individual paid add-ons under the caller's order and money locks."""
     from .addon_payment import verify_order_debit_links, verify_receipt
     from .models import OrderAddonPayment
-    from .points_native_addon_refund import credited_amount
+    from .points_native_addon_refund import retained_split
     from .precise_addon import original_principal_split
 
     verify_order_debit_links(order, table_exists=True, lock=True)
@@ -140,6 +177,5 @@ def verified_purchases(order):
         split = original_principal_split(payment)
         if not split or payment.handovers.exists():
             raise ValidationError('积分加购付款或履约凭证待核对')
-        returned = credited_amount(payment)
-        result.append((payment, {**split, 'provider_income': split['provider_income'] - returned}))
+        result.append((payment, retained_split(payment, split)))
     return result

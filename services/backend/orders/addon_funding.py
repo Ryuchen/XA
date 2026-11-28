@@ -42,6 +42,7 @@ class CombinedAddonFunding:
     store_income_units: int
     additional_store_funding_units: int
     wallet_addon_shop_income: int = 0
+    wallet_main_pending_deduction: int = 0
 
 
 def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_aftersale=False):
@@ -85,7 +86,7 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
     native = uses_native_payment(order)
     parts = []
     paid = principal = gift = compensation = inviter_income = recovery = 0
-    wallet_addon_shop_income = 0
+    wallet_addon_shop_income = wallet_main_pending_deduction = 0
     main_deductions = defaultdict(int)
     deduction_events = []
     for payment in payments:
@@ -123,17 +124,18 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
                    for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
         exact = None
         if native:
-            from .points_native_addon_refund import credited_amount
+            from .points_native_addon_refund import retained_split
 
-            exact = original_principal_split(payment)
-            returned = credited_amount(payment)
-            if (not exact or payment.handovers.exists() or len(responsibilities) != 1
-                    or sources['PREPAID'] != exact['amount'] - returned
+            original = original_principal_split(payment)
+            exact = retained_split(payment, original)
+            net_principal = exact['amount'] - exact['returned_amount']
+            if (payment.handovers.exists() or len(responsibilities) != int(bool(net_principal))
+                    or sources['PREPAID'] != net_principal
                     or sources['GIFT'] or sources['COMPENSATION']):
                 raise PointsFundingPlanError('积分加购的百分位资金待核对')
             sources['PREPAID'] = convert_coin_units(sources['PREPAID'], COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
-            exact = {**exact, 'provider_income': exact['provider_income'] - returned}
             wallet_addon_shop_income += exact['shop_income']
+            wallet_main_pending_deduction += exact['main_pending_deduction']
         net_principal = sources['PREPAID']
         net_coin = payment.intent.amount - sum(row.amount for row in refunds)
         retained = sum(row['income'] for row in responsibilities)
@@ -145,6 +147,8 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
         for row in responsibilities:
             key = (row['segment_id'], row['provider_id'])
             grouped[key] = grouped.get(key, 0) + row['income']
+        if exact and not net_coin:
+            grouped[(exact['segment_id'], exact['provider_account_id'])] = 0
         parts.extend(AddonFundingPart(payment.pk, account_id, segment_id, amount,
                                       wallet_income=exact['provider_income'] if exact else None)
                      for (segment_id, account_id), amount in grouped.items())
@@ -199,8 +203,14 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
             raise PointsFundingPlanError('加购退款的主单待结算收益待核对')
     # The main order may already require funds, or may have cash remaining
     # after its own provider and inviter shares. Both belong to the same order.
+    main_recovery = sum(main_deductions.values())
+    if wallet_main_pending_deduction:
+        from .points_native_addon import legacy_income_projection
+
+        main_recovery = main_plan.provider_income_units - legacy_income_projection(
+            main_plan.wallet_provider_income - wallet_main_pending_deduction)
     cash_margin = (main_plan.store_income_units - main_plan.additional_store_funding_units
-                   + principal + recovery - provider_income - inviter_income + sum(main_deductions.values()))
+                   + principal + recovery - provider_income - inviter_income + main_recovery)
     from .points_service_payment import needs_integrated_processing
     ordinary_rounding = (sum(order.addon_refunds.values_list('rounding_surplus', flat=True))
                          if not needs_integrated_processing(order) else 0)
@@ -213,4 +223,5 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
         addon_inviter_income_units=inviter_income, addon_provider_recovery_units=recovery,
         main_deductions=tuple(sorted(main_deductions.items())),
         store_income_units=cash_margin + funding,
-        additional_store_funding_units=funding, wallet_addon_shop_income=wallet_addon_shop_income)
+        additional_store_funding_units=funding, wallet_addon_shop_income=wallet_addon_shop_income,
+        wallet_main_pending_deduction=wallet_main_pending_deduction)

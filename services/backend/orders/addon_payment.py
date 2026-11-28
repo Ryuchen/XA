@@ -315,6 +315,7 @@ def verify_receipt(payment, *, through_refund=None):
         raise ValidationError('加购退款与原资金来源不一致')
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
+        from .points_service_payment import uses_native_payment
         from .precise_addon import pending_refund_deductions, verify_pending_plan, verify_refund_episode
         refunded_actual = defaultdict(int)
         refunded_before = 0
@@ -347,7 +348,11 @@ def verify_receipt(payment, *, through_refund=None):
         if any(not refunded_actual[row.pk] <= row.refunded_amount <= row.amount
                or (not later_refunds and row.refunded_amount != refunded_actual[row.pk]) for row in rows):
             raise ValidationError('百分位加购退款的原本金批次待核对')
-        if main_usage:
+        if main_usage and uses_native_payment(intent.order):
+            from .points_native_addon import verify_main_deduction_history
+
+            verify_main_deduction_history(intent.order, intent, main_usage)
+        elif main_usage:
             from .precise_settlement_models import OrderPreciseSettlementShare
             main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
                         .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
