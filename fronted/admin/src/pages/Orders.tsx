@@ -1199,8 +1199,8 @@ function OrderDetail({
                             转单
                           </Button>
                         )}
-                      {auth.hasPerm("order:dispatch") && pendingPrestartHandoff(row.id) && (
-                        <Button size="sm" variant="outline" onClick={() => onOperation("transfer", row)}>核对原改派</Button>
+                      {auth.hasPerm("order:dispatch") && pendingTransfer(row.id) && (
+                        <Button size="sm" variant="outline" onClick={() => onOperation("transfer", row)}>核对原转单</Button>
                       )}
                       {auth.hasPerm("order:dispatch") &&
                         row.status === "GRABBED" && (
@@ -1484,14 +1484,15 @@ function OrderAction({
     </MutationDialog>
   )
 }
-function prestartHandoffPath(orderId: number) {
+function transferPath(orderId: number) {
   return `/admin/orders/${orderId}/transfer/`
 }
 
-function pendingPrestartHandoff(orderId: number) {
-  const pending = pendingReviews().find(item => item.key === storeReviewKey(prestartHandoffPath(orderId)))
+function pendingTransfer(orderId: number) {
+  const pending = pendingReviews().find(item => item.key === storeReviewKey(transferPath(orderId)))
   const payload = pending?.originalPayload
-  return payload?.prestart_handoff === true && payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+  return payload && ((payload.prestart_handoff === true && payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT) ||
+    payload.penalty_coin_units_per_coin === HUNDREDTH_COIN_UNIT) &&
     payload.client_request_id === pending?.requestId ? payload : null
 }
 
@@ -1544,9 +1545,10 @@ function TransferDialog({
   const needsMinimumReview = beforeStart && !!order.prestart_legacy_minimum?.required
   const needsOriginalAgreement = !beforeStart && order.original_attribution?.status === "ACTIVE"
   const segmentCapture = !beforeStart && (!!order.original_attribution?.financial_capture || order.provider_income == null)
+  const integerPenalty = order.coin_units_per_coin === HUNDREDTH_COIN_UNIT
   const [reviewed, setReviewed] = useState(false)
   const [unknown, setUnknown] = useState(false)
-  const [pendingHandoff, setPendingHandoff] = useState(() => pendingPrestartHandoff(order.id))
+  const [pending, setPending] = useState(() => pendingTransfer(order.id))
   const selected = rows.filter((row) => row.enabled)
   function change(index: number, patch: Row) {
     setRows((previous) =>
@@ -1554,18 +1556,18 @@ function TransferDialog({
     )
     setReviewed(false)
   }
-  if (pendingHandoff) return <MutationDialog title="核对原改派" onClose={onClose} submitText="重试原请求"
-    description="按原订单、接替人员和原因核对同一次改派。"
+  if (pending) return <MutationDialog title="核对原转单" onClose={onClose} submitText="重试原请求"
+    description="按原操作编号核对接替人员和资金记录。"
     onSubmit={async () => {
       try {
-        await reviewedFundRequest(prestartHandoffPath(order.id), pendingHandoff, "resume")
-        toast.success("原改派已核对")
+        await reviewedFundRequest(transferPath(order.id), pending, "resume")
+        toast.success("原转单已核对")
         onSaved()
       } catch (error) {
-        setPendingHandoff(pendingPrestartHandoff(order.id))
+        setPending(pendingTransfer(order.id))
         throw error
       }
-    }}><p role="status">原改派结果待核对。</p></MutationDialog>
+    }}><p role="status">原转单结果待核对。</p></MutationDialog>
   return (
     <MutationDialog
       contentClassName="sm:max-w-4xl"
@@ -1604,15 +1606,16 @@ function TransferDialog({
           )
         if (
           selected.some(
-            (row) =>
-              !Number.isFinite(Number(row.penalty)) ||
-              row.penalty < 0 ||
-              amountToCoinNumber(xaCoinToAmount(row.penalty)) !==
-                Number(row.penalty)
+            (row) => row.penalty < 0 || (integerPenalty
+              ? !Number.isInteger(Number(row.penalty)) || !Number.isSafeInteger(Number(row.penalty) * HUNDREDTH_COIN_UNIT)
+              : !Number.isFinite(Number(row.penalty)) || amountToCoinNumber(xaCoinToAmount(row.penalty)) !== Number(row.penalty))
           )
         )
-          throw new Error(coinText("处罚金额须为非负浪花，最多一位小数。"))
+          throw new Error(coinText(integerPenalty ? "请输入非负整数浪花作为罚款金额。" : "处罚金额须为非负浪花，最多一位小数。"))
         const latest = (await request({ url: `/orders/${order.id}/` })).data
+        const hasPenalty = !beforeStart && selected.some(row => Number(row.penalty) > 0)
+        if (hasPenalty && latest.coin_units_per_coin !== order.coin_units_per_coin)
+          throw new Error("钱包记账单位已变化，请重新打开订单核对。")
         if (beforeStart && !!latest.prestart_legacy_minimum?.required !== needsMinimumReview)
           throw new Error("历史等级核对状态已变化，请重新打开订单核对。")
         if (needsOriginalAgreement && (latest.original_attribution?.status !== "ACTIVE" || selected.some((row) => {
@@ -1662,6 +1665,7 @@ function TransferDialog({
             "陪玩人员或可分配收益已变化，请重新打开转单窗口核对。"
           )
         const preciseHandoff = beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+        const precisePenalty = hasPenalty && latest.coin_units_per_coin === HUNDREDTH_COIN_UNIT
         const base = {
           reason: reason.trim(),
           ...(needsMinimumReview ? { legacy_minimum_review: {
@@ -1675,7 +1679,7 @@ function TransferDialog({
             new_provider_id: row.new_provider_id,
             split_type: row.split_type,
             split_value: row.split_type === "FIXED" ? xaCoinToAmount(row.split_value) : row.split_value,
-            penalty_amount: xaCoinToAmount(row.penalty),
+            penalty_amount: precisePenalty ? Number(row.penalty) * HUNDREDTH_COIN_UNIT : xaCoinToAmount(row.penalty),
             ...(needsOriginalAgreement ? {original_share: {
               retained: xaCoinToAmount(row.original_retained), transferred: xaCoinToAmount(row.original_transferred),
               agreement: row.original_agreement.trim(),
@@ -1684,15 +1688,18 @@ function TransferDialog({
         }
         try {
           if (preciseHandoff) {
-            await reviewedFundRequest(prestartHandoffPath(order.id), {...base, prestart_handoff: true,
+            await reviewedFundRequest(transferPath(order.id), {...base, prestart_handoff: true,
               coin_units_per_coin: HUNDREDTH_COIN_UNIT, client_request_id: requestId("prestart-handoff")}, "capture")
+          } else if (precisePenalty) {
+            await reviewedFundRequest(transferPath(order.id), {...base, penalty_coin_units_per_coin: HUNDREDTH_COIN_UNIT,
+              client_request_id: requestId("transfer-penalty")}, "capture")
           } else {
             await request({url: `/orders/${order.id}/transfer/`, method: "POST", data: base})
           }
           toast.success("转单已完成")
           onSaved()
         } catch (cause: any) {
-          if (preciseHandoff) setPendingHandoff(pendingPrestartHandoff(order.id))
+          if (preciseHandoff || precisePenalty) setPending(pendingTransfer(order.id))
           if (!cause.status || cause.status >= 500) setUnknown(true)
           throw cause
         }
@@ -1780,7 +1787,7 @@ function TransferDialog({
                       label: coinText("处罚金额（浪花）"),
                       type: "number",
                       min: 0,
-                      step: 0.1,
+                      step: integerPenalty ? 1 : 0.1,
                     }}
                     value={row.penalty}
                     onChange={(value) => change(index, { penalty: value })}

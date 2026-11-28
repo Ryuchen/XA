@@ -483,6 +483,91 @@ class SegmentStandardTransferTest(APITransactionTestCase):
                          [(10000, 4000, 20, 8000), (6000, 2000, 30, 4200), (4000, None, 40, 2400)])
         self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())
 
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=False,
+                       WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_service_transfer_penalty_posts_to_the_upgraded_wallet_once(self):
+        from orders.models import OrderStatusLog, OrderTransferSeatEvent
+        from stores.db import transaction
+        from wallet.models import DisposeRecord, IdempotencyKey, SystemConfig, WALLET_COIN_UNITS_KEY
+
+        replacement = self.replacement()
+        order = self.new_order()
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/start/',
+                                 {'entry_image': flow.screenshot()}, format='multipart'))
+        provider = self.accounts[self.provider.pk]
+        wallet = Wallet.objects.get(user=self.provider)
+        Wallet.objects.filter(pk=wallet.pk).update(balance=209, frozen_amount=300, coin_units_per_coin=100)
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        path = f'/api/admin/orders/{order.pk}/transfer/'
+        move = {'old_provider_id': provider.pk, 'new_provider_id': self.accounts[replacement.pk].pk,
+                'penalty_amount': 109, 'reason': '核对转单罚款',
+                'original_share': {'retained': 4000, 'transferred': 6000, 'agreement': '双方确认原价份额'}}
+        payload = {'reason': '协调更换陪玩', 'transfers': [move], 'penalty_coin_units_per_coin': 100,
+                   'client_request_id': 'transfer-penalty-hundredths'}
+        self.login(self.admin)
+        self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['coin_units_per_coin'], 100)
+        short = self.client.post(path, {**payload, 'transfers': [{**move, 'penalty_amount': 210}]}, format='json')
+        self.assertNotEqual(short.data['code'], 0)
+        self.assertFalse(OrderTransferSeatEvent.objects.filter(seat__order=order).exists())
+        self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+        self.assertFalse(DisposeRecord.objects.filter(account=provider).exists())
+        stale = self.client.post(path, {**payload, 'penalty_coin_units_per_coin': 10}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        fractional = self.client.post(path, {**payload, 'transfers': [{**move, 'penalty_amount': 1.09}]}, format='json')
+        self.assertEqual(fractional.data['errorCode'], 'TRANSFER_PENALTY_REFUSED')
+        miskeyed = self.client.post(path, {**payload, 'client_request_id': 'x' * 65}, format='json')
+        self.assertEqual(miskeyed.data['errorCode'], 'TRANSFER_PENALTY_REFUSED')
+        invalid_actor = self.client.post(path, {**payload, 'transfers': [{**move, 'old_provider_id': f'{provider.pk}.0'}]}, format='json')
+        self.assertEqual(invalid_actor.data['errorCode'], 'TRANSFER_PENALTY_REFUSED')
+        with patch('orders.transfer_penalties.get_account_permissions', return_value=set()):
+            denied = self.client.post(path, payload, format='json')
+            self.assertEqual(denied.status_code, 403)
+        self.assertFalse(OrderTransferSeatEvent.objects.filter(seat__order=order).exists())
+
+        result = self.ok(self.client.post(path, payload, format='json'))
+        event = OrderTransferSeatEvent.objects.get(seat__order=order)
+        debit = Transaction.objects.get(order=order, tx_type='PENALTY')
+        penalty = DisposeRecord.objects.get(transaction=debit)
+        wallet.refresh_from_db()
+        profile = self.provider.escort_profile
+        profile.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.frozen_amount, profile.total_penalty,
+                          profile.total_penalty_tail_hundredths), (100, 300, 10, 9))
+        self.assertEqual((debit.wallet_id, debit.amount, debit.coin_units_per_coin, debit.balance_before,
+                          debit.balance_after, debit.operator_account_id),
+                         (wallet.pk, -109, 100, 209, 100, self.accounts[self.admin.pk].pk))
+        self.assertEqual((penalty.account_id, penalty.amount, penalty.coin_units_per_coin), (provider.pk, 109, 100))
+        receipt = result['transfer_penalty_receipt']
+        self.assertEqual((receipt['order_id'], receipt['client_request_id'], receipt['coin_units_per_coin']),
+                         (order.pk, payload['client_request_id'], 100))
+        self.assertEqual(receipt['transfer_log_id'], order.status_logs.get(action=OrderStatusLog.Action.TRANSFER).pk)
+        self.assertEqual(receipt['penalties'], [{'seat_event_id': event.pk, 'dispose_id': penalty.pk,
+            'transaction_id': debit.pk, 'account_id': provider.pk, 'new_account_id': event.new_account_id, 'amount': 109}])
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(self.ok(self.client.post(path, payload, format='json')), result)
+        changed = self.client.post(path, {**payload, 'transfers': [{**move, 'penalty_amount': 110}]}, format='json')
+        self.assertEqual(changed.status_code, 409)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=debit.pk).update(balance_after=101)
+            damaged = self.client.post(path, payload, format='json')
+            self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'TRANSFER_PENALTY_RECEIPT_REVIEW'))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.create(wallet=wallet, order=order, amount=109, coin_units_per_coin=100,
+                tx_type='PENALTY', balance_before=100, balance_after=209, reversal_of=debit)
+            reversed_receipt = self.client.post(path, payload, format='json')
+            self.assertEqual(reversed_receipt.data['errorCode'], 'TRANSFER_PENALTY_RECEIPT_REVIEW')
+            transaction.set_rollback(True)
+        self.assertEqual(self.ok(self.client.post(path, payload, format='json')), result)
+        self.assertEqual(OrderTransferSeatEvent.objects.filter(seat__order=order).count(), 1)
+        self.assertEqual(Transaction.objects.filter(order=order, tx_type='PENALTY').count(), 1)
+        self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())
+        self.login(self.provider)
+        overview = self.ok(self.client.get('/api/wallet/provider-benefits/'))
+        self.assertEqual([(row['id'], row['signed_amount'], row['coin_units_per_coin']) for row in overview['dispose_records']],
+                         [(penalty.pk, -109, 100)])
+
     def test_fixed_rule_change_records_incoming_rounding_from_whole_deal(self):
         self.service.price = 9000; self.service.commission_override = True
         self.service.commission_type = 'FIXED'; self.service.commission_fixed = 2000

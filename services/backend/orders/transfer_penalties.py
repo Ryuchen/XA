@@ -1,0 +1,151 @@
+"""Post and reread the wallet debit attached to a service transfer."""
+
+from django.db import DatabaseError
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.response import Response
+
+from club_accounts.models import ClubAccount
+from console.permissions import get_account_permissions
+from stores.db import connection
+from wallet.book_snapshot import read_wallet_book
+from wallet.book_write_gate import WalletBookGateUnavailable
+from wallet.models import DisposeRecord, IdempotencyKey, Transaction
+from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
+                          coin_amount_limit, convert_coin_units)
+from wallet.receipts import fingerprint_for
+from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
+
+from .models import OrderStatusLog, OrderTransferSeatEvent
+from .state_machine import IllegalTransitionError
+
+
+SCOPE = 'admin.transfer.penalty'
+
+
+class TransferPenaltyUnitChanged(IllegalTransitionError):
+    pass
+
+
+class TransferPenaltyConflict(IllegalTransitionError):
+    pass
+
+
+def request_key(value):
+    key = normalize_request_id(value) if isinstance(value, str) else ''
+    return key if key and key == value and not key.startswith(DERIVED_KEY_PREFIX) else None
+
+
+def participant_id(value):
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdigit():
+        value = int(value)
+    if type(value) is not int or not 0 < value <= 2**63 - 1:
+        raise ValueError('转单陪玩编号无效')
+    return value
+
+
+def current_staff(actor):
+    if actor._state.db != connection.alias:
+        raise PermissionDenied('无权办理本店转单罚款')
+    account = ClubAccount.objects.filter(pk=actor.pk, account_type=ClubAccount.AccountType.STAFF,
+        business_cycle=actor.business_cycle, is_active=True, can_login=True, license_membership_active=True).first()
+    if not account or 'order:dispatch' not in get_account_permissions(account):
+        raise PermissionDenied('转单权限已变化，请重新登录核对')
+    return account
+
+
+def post_penalty(order, wallet, profile, event, *, amount, units, reason, operator, operator_user):
+    if wallet.coin_units_per_coin != units:
+        raise TransferPenaltyUnitChanged('原陪玩钱包记账单位已变化，请刷新后重新确认')
+    if wallet.account_id != event.old_account_id or profile.account_id != wallet.account_id or profile.user_id != wallet.user_id:
+        raise IllegalTransitionError('转单罚款的钱包归属待核对')
+    if not wallet.is_active or wallet.balance < amount:
+        raise IllegalTransitionError('原陪玩可用余额不足以扣除罚款，转单失败')
+    total = (convert_coin_units(profile.total_penalty, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+             + profile.total_penalty_tail_hundredths + convert_coin_units(amount, units, COIN_HUNDREDTHS))
+    if total > coin_amount_limit(COIN_HUNDREDTHS):
+        raise IllegalTransitionError('罚款累计超过系统范围')
+    before = wallet.balance
+    wallet.balance -= amount
+    wallet.save(update_fields=['balance'])
+    debit = Transaction.objects.create(wallet=wallet, order=order, amount=-amount, coin_units_per_coin=units,
+        tx_type=Transaction.TxType.PENALTY, balance_before=before, balance_after=wallet.balance,
+        remark=reason or f'转单罚款：{order.order_no}', operator=operator_user, operator_account=operator)
+    record = DisposeRecord.objects.create(user_id=wallet.user_id, account_id=wallet.account_id,
+        dispose_type=DisposeRecord.DisposeType.PENALTY, amount=amount, coin_units_per_coin=units,
+        reason=reason or '转单罚款', operator=operator_user, operator_account=operator, transaction=debit)
+    profile.total_penalty, profile.total_penalty_tail_hundredths = divmod(total, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+    profile.save(update_fields=['total_penalty', 'total_penalty_tail_hundredths'])
+    return {'seat_event_id': event.pk, 'dispose_id': record.pk, 'transaction_id': debit.pk,
+            'account_id': event.old_account_id, 'new_account_id': event.new_account_id, 'amount': amount}
+
+
+def replay(order, request):
+    request_id = request_key(request.data.get('client_request_id'))
+    if not request_id:
+        return None
+    found = IdempotencyKey.objects.filter(account=request.account, request_id=request_id).first()
+    if found is None:
+        return None
+    if found.scope != SCOPE and 'penalty_coin_units_per_coin' not in request.data:
+        return None
+    if found.scope != SCOPE or found.request_fingerprint != fingerprint_for(request.path, request.data):
+        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '操作编号已用于其他请求'}, status=409)
+    try:
+        if connection.vendor == 'mysql' and not connection.in_atomic_block:
+            with read_wallet_book():
+                verified = _verified(order, request, request_id, found.response)
+        else:
+            verified = _verified(order, request, request_id, found.response)
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
+    if not verified:
+        return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_RECEIPT_REVIEW',
+                         'msg': '原转单罚款凭证待核对'}, status=409)
+    current_staff(request.account)
+    return Response(found.response)
+
+
+def _verified(order, request, request_id, response):
+    data = response.get('data') if isinstance(response, dict) and response.get('code') == 0 else None
+    proof = data.get('transfer_penalty_receipt') if isinstance(data, dict) and data.get('id') == order.pk else None
+    moves = request.data.get('transfers')
+    if not isinstance(proof, dict) or not isinstance(moves, list):
+        return False
+    units, penalties, log_id = proof.get('coin_units_per_coin'), proof.get('penalties'), proof.get('transfer_log_id')
+    if (proof.get('order_id') != order.pk or proof.get('client_request_id') != request_id
+            or units != COIN_HUNDREDTHS or str(units) != str(request.data.get('penalty_coin_units_per_coin'))
+            or proof.get('operator_cycle') != request.account.business_cycle
+            or not isinstance(penalties, list) or type(log_id) is not int):
+        return False
+    log = OrderStatusLog.objects.filter(pk=log_id, order=order, action=OrderStatusLog.Action.TRANSFER,
+        operator_account=request.account, reason=(request.data.get('reason') or '转单').strip()[:255],
+        from_status=order.Status.IN_SERVICE, to_status=order.Status.IN_SERVICE).first()
+    if not log:
+        return False
+    requested = [(participant_id(row['old_provider_id']), participant_id(row['new_provider_id']), int(row['penalty_amount']))
+                 for row in moves if int(row.get('penalty_amount', 0))]
+    if len(penalties) != len(requested) or not penalties:
+        return False
+    for line, (account, replacement, amount) in zip(penalties, requested, strict=True):
+        if (not isinstance(line, dict) or (line.get('account_id'), line.get('new_account_id'), line.get('amount'))
+                != (account, replacement, amount)
+                or any(type(line.get(key)) is not int for key in ('seat_event_id', 'dispose_id', 'transaction_id'))):
+            return False
+        event = OrderTransferSeatEvent.objects.filter(pk=line['seat_event_id'], seat__order=order,
+            old_account_id=account, new_account_id=replacement).first()
+        record = DisposeRecord.objects.select_related('transaction__wallet').filter(pk=line['dispose_id'],
+            account_id=account, transaction_id=line['transaction_id'], amount=amount, coin_units_per_coin=units,
+            dispose_type=DisposeRecord.DisposeType.PENALTY, operator_account=request.account).first()
+        if not event or not record:
+            return False
+        debit = record.transaction
+        if (debit.order_id != order.pk or debit.wallet.account_id != account or debit.wallet.user_id != record.user_id
+                or debit.tx_type != Transaction.TxType.PENALTY or debit.status != Transaction.Status.SUCCESS
+                or debit.coin_units_per_coin != units or debit.amount != -amount or debit.balance_after < 0
+                or debit.balance_before - amount != debit.balance_after or debit.reversal_of_id
+                or debit.reversals.filter(status=Transaction.Status.SUCCESS).exists()
+                or not event.created_at <= debit.created_at <= record.created_at <= log.created_at
+                or debit.operator_account_id != request.account.pk or record.operator_id != debit.operator_id
+                or debit.operator_id != log.operator_id):
+            return False
+    return True

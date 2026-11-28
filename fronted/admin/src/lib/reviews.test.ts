@@ -48,6 +48,42 @@ test("pre-service reassignment keeps its original request until participants and
   }
 })
 
+test("a transfer penalty preserves its request until the original seat and debit agree", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const { pendingReviews } = await import("./reviews.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 38 } })
+  const path = "/admin/orders/111/transfer/"
+  const intent = { client_request_id: "original-transfer-penalty", penalty_coin_units_per_coin: 100,
+    transfers: [{old_provider_id: 21, new_provider_id: 34, penalty_amount: 100}] }
+  const original = {order_id: 111, client_request_id: intent.client_request_id, coin_units_per_coin: 100, transfer_log_id: 29,
+    penalties: [{seat_event_id: 17, dispose_id: 28, transaction_id: 83, account_id: 21, new_account_id: 34, amount: 100}]}
+  const submitted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      submitted.push(JSON.parse(String(init?.body)))
+      const proof = submitted.length === 1 ? {...original, penalties: [{...original.penalties[0], amount: 10}]} : original
+      return new Response(JSON.stringify({code: 0, data: {id: 111, transfer_penalty_receipt: proof}}),
+        {status: 200, headers: {"Content-Type": "application/json"}})
+    }
+    await assert.rejects(reviewedFundRequest(path, intent, "capture"), /暂不可核对/)
+    const pending = pendingReviews()[0]
+    assert.deepEqual(pending.originalPayload, intent)
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), {id: 111, transfer_penalty_receipt: original})
+    assert.deepEqual(pendingReviews(), [])
+    assert.deepEqual(submitted, [intent, intent])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("a mixed refund retains its original request until the wallet credit is verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

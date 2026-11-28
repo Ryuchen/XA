@@ -1658,8 +1658,16 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """
         order = self.get_object()
         from orders.precise_prestart_handoff import HandoffReceiptReview, HandoffRequestConflict
+        from orders.transfer_penalties import (SCOPE as penalty_scope, TransferPenaltyConflict, TransferPenaltyUnitChanged,
+            current_staff as current_transfer_staff, participant_id, post_penalty, replay as replay_penalty, request_key)
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
+        from wallet.notifier import notify_wallet_update
         requested_handoff = request.data.get('prestart_handoff') is True
         original_id = request.data.get('client_request_id')
+        original_penalty = replay_penalty(order, request)
+        if original_penalty is not None:
+            return original_penalty
         if isinstance(original_id, str) and original_id and order.prestart_handoffs.filter(client_request_id=original_id).exists():
             from orders.prestart_handoff import _commands
             from orders.precise_prestart_handoff import replay
@@ -1750,28 +1758,45 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         transfers = request.data.get('transfers')
         if not isinstance(transfers, list) or not transfers:
             return Response({'code': 400, 'msg': '请至少选择一名要转出的打手'})
+        try:
+            penalty_units = submitted_coin_units(request.data.get('penalty_coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': str(exc)}, status=400)
 
         # ---- 解析并校验每条转单指令 ----
         parsed = []
         seen_old = set()
         seen_new = set()
         for item in transfers:
-            old_provider_id = item.get('old_provider_id')
-            new_provider_id = item.get('new_provider_id')
-            if not old_provider_id or not new_provider_id:
-                return Response({'code': 400, 'msg': '请完整选择转出与转入打手'})
+            if not isinstance(item, dict):
+                return Response({'code': 400, 'msg': '转单席位格式无效'})
+            try:
+                old_provider_id = participant_id(item.get('old_provider_id'))
+                new_provider_id = participant_id(item.get('new_provider_id'))
+            except ValueError:
+                return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '请完整选择转出与转入打手'})
             if old_provider_id in seen_old:
                 return Response({'code': 400, 'msg': '同一打手不能重复转出'})
-            if int(old_provider_id) == int(new_provider_id):
+            if old_provider_id == new_provider_id:
                 return Response({'code': 400, 'msg': '新打手不能与原打手相同'})
-            split_type = (item.get('split_type') or OrderProvider.CommissionType.PERCENT).upper()
-            if split_type not in OrderProvider.CommissionType.values:
-                return Response({'code': 400, 'msg': '分钱方式不合法'})
+            split_type = item.get('split_type') or OrderProvider.CommissionType.PERCENT
+            item_reason = item.get('reason') or ''
+            if not isinstance(split_type, str) or split_type.upper() not in OrderProvider.CommissionType.values:
+                return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '分钱方式不合法'})
+            if not isinstance(item_reason, str):
+                return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '罚款原因须为文本'})
+            split_type = split_type.upper()
             try:
                 split_value = int(item.get('split_value', 0))
-                penalty = int(item.get('penalty_amount', 0))
+                raw_penalty = item.get('penalty_amount', 0)
+                if penalty_units == COIN_HUNDREDTHS and type(raw_penalty) is not int and not (
+                        isinstance(raw_penalty, str) and raw_penalty.isascii() and raw_penalty.isdigit()):
+                    raise ValueError('罚款须按整数百分位填写')
+                penalty = int(raw_penalty)
+                if penalty > coin_amount_limit(penalty_units):
+                    raise ValueError('罚款金额超出范围')
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '请输入合法的分钱比例/金额'})
+                return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '请输入合法的分钱比例和罚款金额'})
             if split_value < 0 or penalty < 0:
                 return Response({'code': 400, 'msg': '分钱与罚款金额不能为负'})
             if split_type == OrderProvider.CommissionType.PERCENT and split_value > 100:
@@ -1799,20 +1824,26 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                 refund_recovery_order_id=order.pk if recovery_transfer_enabled else None):
                 return Response({'code': 400, 'msg': f'{new_provider.nickname or new_provider.username} 当前不符合原订单接单要求'})
             seen_old.add(old_provider_id)
-            seen_new.add(int(new_provider_id))
+            seen_new.add(new_provider_id)
             parsed.append({
-                'old_provider_account_id': int(old_provider_id),
+                'old_provider_account_id': old_provider_id,
                 'new_provider': new_provider,
                 'new_provider_account': new_provider_account,
                 'new_profile': new_profile,
                 'split_type': split_type,
                 'split_value': split_value,
                 'penalty': penalty,
-                'reason': (item.get('reason') or '').strip()[:255],
+                'reason': item_reason.strip()[:255],
                 'original_share': item.get('original_share'),
             })
 
-        reason = (request.data.get('reason') or '转单').strip()[:255]
+        reason = request.data.get('reason') or '转单'
+        if not isinstance(reason, str):
+            return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '转单原因须为文本'})
+        reason = reason.strip()[:255]
+        precise_penalty = penalty_units == COIN_HUNDREDTHS and any(cmd['penalty'] for cmd in parsed)
+        if precise_penalty and not request_key(original_id):
+            return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '罚款须提供原操作编号'}, status=400)
         ensure_provider_dispatch_locks(cmd['new_provider_account'].pk for cmd in parsed)
 
         try:
@@ -1823,6 +1854,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 (cmd['old_provider_account_id'], cmd['new_provider_account'].pk) for cmd in parsed
             ])
             with transaction.atomic(), ExitStack() as scopes:
+                admit_wallet_write()
                 # The formal points scope already locks the order and store funds.
                 lock_transfer_lifecycle(lifecycle)
                 scopes.enter_context(revision_scope(order.pk,
@@ -1830,6 +1862,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
                                     if lifecycle is not None else None)
                 locked_order = Order.objects.select_for_update().get(pk=order.pk)
+                original_penalty = replay_penalty(locked_order, request)
+                if original_penalty is not None:
+                    return original_penalty
                 if locked_order.status != Order.Status.IN_SERVICE:
                     raise IllegalTransitionError('订单状态已变更，无法转单')
                 from orders.precise_settlement_models import OrderPreciseSettlement
@@ -1840,8 +1875,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from orders.financial_lock import lock_order_money
                 lock_order_money()
                 incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
-                incoming_cycles = lifecycle_cycles if lifecycle_cycles is not None else lock_incoming_cycles(incoming_ids)
-                if any(type(incoming_cycles.get(pk)) is not int or incoming_cycles[pk] <= 0 for pk in incoming_ids):
+                penalty_ids = {cmd['old_provider_account_id'] for cmd in parsed if precise_penalty and cmd['penalty']}
+                provider_cycles = lifecycle_cycles if lifecycle_cycles is not None else lock_incoming_cycles(incoming_ids | penalty_ids)
+                if any(type(provider_cycles.get(pk)) is not int or provider_cycles[pk] <= 0 for pk in incoming_ids | penalty_ids):
                     raise IllegalTransitionError('转入陪玩业务周期待核对')
                 from orders.points_addon_receipt_usage import prelock as prelock_order_receipts
                 prelock_order_receipts(locked_order)
@@ -2091,12 +2127,26 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         for cmd in parsed:
                             cmd['_segment_commission_plan'] = plans[cmd['new_provider_account'].pk]
                 from orders.transfer_limit import record_locked
+                penalty_operator = request.account
+                outgoing_wallets = {}
+                if precise_penalty:
+                    for account_id in sorted(penalty_ids):
+                        assignment = rows.get(account_id)
+                        if assignment is None or assignment.settled_at or assignment.released_at:
+                            raise IllegalTransitionError('所选原打手不在本单未结算打手中')
+                        outgoing_wallets[account_id] = get_wallet(user_id=assignment.provider_id,
+                            account_id=account_id, for_update=True)
+                    penalty_operator = current_transfer_staff(request.account)
+                    allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=penalty_scope)
+                    if not allowed:
+                        raise TransferPenaltyConflict(duplicate)
                 seat_events = record_locked(locked_order, [(cmd['old_provider_account_id'], cmd['new_provider_account'].pk)
                                                            for cmd in parsed])
                 last_new_provider = None
                 last_new_provider_account = None
                 transfer_at = timezone.now()
-                for cmd in parsed:
+                penalty_receipts = []
+                for cmd, seat_event in zip(parsed, seat_events, strict=True):
                     old_row = rows.get(cmd['old_provider_account_id'])
                     if old_row is None or old_row.settled_at or old_row.released_at:
                         raise IllegalTransitionError('所选原打手不在本单未结算打手中')
@@ -2127,16 +2177,15 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     transferred_base = old_row.settlement_base - old_base_kept
 
                     # 旧打手：结算入账应得份额
-                    old_wallet = get_wallet(
+                    old_wallet = outgoing_wallets.get(old_row.provider_account_id) or get_wallet(
                         user_id=old_row.provider_id,
                         account_id=old_row.provider_account_id,
                         for_update=True,
                     )
                     post_old_income = (old_income and locked_order.settlement_mode == Order.SettlementMode.COMPLETION
                                        and not completion_transfer_test)
-                    from wallet.money import LEGACY_COIN_UNITS
-                    if old_wallet.coin_units_per_coin != LEGACY_COIN_UNITS and (post_old_income or cmd['penalty']):
-                        raise IllegalTransitionError('原陪玩收益或罚款的记账单位待核对')
+                    if old_wallet.coin_units_per_coin != LEGACY_COIN_UNITS and post_old_income:
+                        raise IllegalTransitionError('原陪玩收益的记账单位待核对')
                     if post_old_income:
                         before = old_wallet.balance
                         old_wallet.balance += old_income
@@ -2153,35 +2202,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     # 旧打手：扣罚款（余额不足则整笔失败）
                     penalty = cmd['penalty']
                     if penalty:
-                        if old_wallet.balance < penalty:
-                            raise IllegalTransitionError('旧打手余额不足以扣除罚款，转单失败')
-                        before = old_wallet.balance
-                        old_wallet.balance -= penalty
-                        old_wallet.save(update_fields=['balance'])
-                        tx = Transaction.objects.create(
-                            wallet=old_wallet,
-                            order=locked_order,
-                            amount=-penalty,
-                            tx_type=Transaction.TxType.PENALTY,
-                            balance_before=before,
-                            balance_after=old_wallet.balance,
-                            remark=cmd['reason'] or f'转单罚款：{locked_order.order_no}',
-                        )
-                        DisposeRecord.objects.create(
-                            user_id=old_row.provider_id,
-                            account_id=old_row.provider_account_id,
-                            dispose_type=DisposeRecord.DisposeType.PENALTY,
-                            amount=penalty,
-                            reason=cmd['reason'] or '转单罚款',
-                            operator=request.legacy_user,
-                            operator_account=request.account,
-                            transaction=tx,
-                        )
-                        old_profile = EscortProfile.objects.select_for_update().get(
-                            account_id=old_row.provider_account_id,
-                        )
-                        old_profile.total_penalty += penalty
-                        old_profile.save(update_fields=['total_penalty'])
+                        old_profile = locked_profiles.get(old_row.provider_id)
+                        if not old_profile or (precise_penalty and old_row.provider_business_cycle != provider_cycles.get(
+                                old_row.provider_account_id)):
+                            raise IllegalTransitionError('转单罚款的原陪玩档案或周期待核对')
+                        penalty_receipts.append(post_penalty(locked_order, old_wallet, old_profile, seat_event,
+                            amount=penalty, units=penalty_units, reason=cmd['reason'], operator=penalty_operator,
+                            operator_user=request.legacy_user))
+                        transaction.on_commit(lambda wallet=old_wallet: notify_wallet_update(wallet))
 
                     # 旧打手行：定格已结算份额与对应基数，并标记已结算
                     old_row.provider_income = old_income
@@ -2215,7 +2243,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         provider_account=cmd['new_provider_account'],
                         defaults={
                             'provider': new_provider,
-                            'provider_business_cycle': incoming_cycles[cmd['new_provider_account'].pk],
+                            'provider_business_cycle': provider_cycles[cmd['new_provider_account'].pk],
                             'provider_name_snapshot': new_name,
                             'settlement_base': transferred_base,
                             'commission_type': OrderProvider.CommissionType.FIXED if locked_order.commission_type == 'FIXED' else OrderProvider.CommissionType.PERCENT,
@@ -2241,7 +2269,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             new_row.commission_fixed = new_row.settlement_base - new_row.provider_income
                         new_row.settled_at = None
                         new_row.released_at = None
-                        new_row.provider_business_cycle = incoming_cycles[cmd['new_provider_account'].pk]
+                        new_row.provider_business_cycle = provider_cycles[cmd['new_provider_account'].pk]
                         new_row.save(update_fields=[
                             'provider_income', 'settlement_base', 'settled_at', 'released_at', 'commission_type', 'commission_rate', 'commission_fixed', 'team_completion_pending', 'provider_business_cycle',
                         ])
@@ -2415,8 +2443,31 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                    transferred_at=transfer_at, subsidy_segment=subsidy_segment)
                 order = locked_order
                 transaction.on_commit(lambda: notify_order_update(order))
+                if precise_penalty:
+                    data = {**self.get_serializer(order).data, 'transfer_penalty_receipt': {
+                        'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': penalty_operator.business_cycle,
+                        'coin_units_per_coin': penalty_units, 'transfer_log_id': transfer_log.pk, 'penalties': penalty_receipts}}
+                    return fund_success(request, penalty_scope, data=data, msg='转单成功')
+        except TransferPenaltyUnitChanged as exc:
+            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': str(exc)}, status=409)
+        except TransferPenaltyConflict as exc:
+            original_penalty = replay_penalty(order, request)
+            if original_penalty is not None:
+                return original_penalty
+            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
+        except WalletBookWritePaused:
+            original_penalty = replay_penalty(order, request)
+            if original_penalty is not None:
+                return original_penalty
+            raise
+        except WalletAddressingError:
+            if not precise_penalty:
+                raise
+            return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '转单罚款的钱包归属待核对'},
+                            status=409)
         except IllegalTransitionError as exc:
-            return Response({'code': 400, 'msg': str(exc) or '转单失败'})
+            return Response({'code': 400, 'msg': str(exc) or '转单失败',
+                             **({'errorCode': 'TRANSFER_PENALTY_REFUSED'} if precise_penalty else {})})
 
         return Response({'code': 0, 'data': self.get_serializer(order).data, 'msg': '转单成功'})
 
