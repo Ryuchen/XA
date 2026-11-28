@@ -152,6 +152,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertTrue(snapshot['balances_verified'])
         self.assertEqual(snapshot['frozen_coin_hundredths']['closure_returns'], 210)
         with store_context(left):
+            ClosureReturnCase.objects.filter(pk=case.pk).update(business_cycle=case.business_cycle + 1)
+        stale_cycle = self.audit(left)
+        self.assertFalse(stale_cycle['balances_verified'])
+        self.assertEqual(stale_cycle['review_reasons']['CLOSURE_FREEZE_SOURCE_UNKNOWN'], 1)
+        self.assertIsNone(stale_cycle['frozen_coin_hundredths']['closure_returns'])
+        with store_context(left):
+            ClosureReturnCase.objects.filter(pk=case.pk).update(business_cycle=case.business_cycle)
             PointFundingLot.objects.filter(pk=lot.pk).update(source_key='different-cutover-source')
         damaged = self.audit(left)
         self.assertFalse(damaged['balances_verified'])

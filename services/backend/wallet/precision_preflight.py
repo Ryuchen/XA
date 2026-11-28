@@ -59,7 +59,7 @@ def _snapshot_balances(review_limit):
     units_by_wallet = Counter()
     legacy_owners = dict(LegacyAccountMap.objects.order_by().values_list('legacy_user_id', 'account_id'))
     wallet_rows = Wallet.objects.select_related('account', 'user').only(
-        'coin_units_per_coin', *WALLET_FIELDS, 'account__account_type', 'user__username').order_by('pk')
+        'coin_units_per_coin', *WALLET_FIELDS, 'account__account_type', 'account__business_cycle', 'user__username').order_by('pk')
     for wallet in wallet_rows.iterator(chunk_size=CHUNK_SIZE):
         wallets[wallet.pk] = wallet
         units_by_wallet[wallet.coin_units_per_coin] += 1
@@ -132,7 +132,8 @@ def _snapshot_balances(review_limit):
                                   to_attr='_preflight_lots')).order_by('pk'))
     for item in closures.iterator(chunk_size=CHUNK_SIZE):
         wallet = wallets[item.wallet_id]
-        if (item.account_id != wallet.account_id or item.reversed or item.migration_review_required
+        if (item.account_id != wallet.account_id or wallet.account.account_type != ClubAccount.AccountType.BOSS
+                or item.business_cycle != wallet.account.business_cycle or item.reversed or item.migration_review_required
                 or not _valid_debit(item.freeze_transaction, wallet, item.coin_units_per_coin, item.principal_units,
                                      Transaction.TxType.CLOSURE_FREEZE, Transaction.Status.SUCCESS)):
             issue('CLOSURE_RETURN', str(item.pk), 'CLOSURE_FREEZE_SOURCE_UNKNOWN')
