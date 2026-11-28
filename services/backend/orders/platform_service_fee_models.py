@@ -10,6 +10,8 @@ class PlatformServiceFeeAccrual(models.Model):
 
     order = models.ForeignKey('orders.Order', on_delete=models.PROTECT, related_name='platform_service_fees')
     payment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='platform_service_fee')
+    addon_settlement = models.OneToOneField('orders.OrderAddonSettlement', on_delete=models.PROTECT,
+                                            related_name='platform_service_fee', null=True, blank=True)
     original_coin_hundredths = models.PositiveBigIntegerField(null=True)
     fee_coin_hundredths = models.PositiveBigIntegerField(null=True)
     rate_bps = models.PositiveSmallIntegerField()

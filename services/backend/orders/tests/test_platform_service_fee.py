@@ -34,8 +34,15 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             fixture.ProviderAfterSaleStatusTest.setUp(self)
 
     def settle(self, order_id):
+        from common.mysql_test_support import mysql_settlement_time
+        from stores.db import transaction
+
+        mature_at = timezone.now() + timedelta(hours=73)
         with store_context(self.store):
-            fixture.ProviderAfterSaleStatusTest.settle(self, order_id)
+            clock = (mysql_settlement_time(mature_at) if transaction.get_connection().vendor == 'mysql'
+                     else patch('django.utils.timezone.now', return_value=mature_at))
+            with clock:
+                self.assertTrue(process_order(order_id))
 
     def authorize_store(self):
         store = self.store

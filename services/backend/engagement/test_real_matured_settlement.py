@@ -1922,6 +1922,70 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(events, [400, -50])
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_main_and_addon_each_accrue_on_their_own_payment(self):
+        from orders.models import PlatformServiceFeeAccrual
+        from stores.db import transaction
+
+        license_ = self.authorize_platform_service_fee_store()
+        order, payment, _, _, _, _, _ = self._buy_precise_addon(addon_price=900)
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(confirm_due_consumption(), 0)
+        settlement = payment.settlements.get()
+        fees = list(PlatformServiceFeeAccrual.objects.filter(order=order).order_by('payment_id'))
+        self.assertEqual([(fee.payment_id, fee.original_coin_hundredths, fee.fee_coin_hundredths)
+                          for fee in fees], [(order.transactions.get(tx_type='PAY').pk, 1500, 15),
+                                            (payment.buyer_transaction_id, 9000, 90)])
+        self.assertEqual([fee.license_reference for fee in fees], [str(license_.pk)] * 2)
+        self.assertEqual([fee.addon_settlement_id for fee in fees], [None, settlement.pk])
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        data = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+        self.assertEqual((data['original_coins'], data['fee_coins'], data['fee_coin_hundredths']), (105, 1, 105))
+        self.assertEqual([row['fee_coins'] for row in data['items']], [0, 0])
+        for fee in fees:
+            with transaction.atomic():
+                PlatformServiceFeeAccrual.objects.filter(pk=fee.pk).delete()
+                missing = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+                self.assertEqual((missing['status'], missing['fee_coins']), ('REVIEW', None), missing)
+                transaction.set_rollback(True)
+
+    def authorize_platform_service_fee_store(self):
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from stores.context import resolve_store
+
+        self.store = resolve_store()
+        return PlatformServiceFeeTests.authorize_store(self)
+
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_continuation_accrues_on_its_own_original_price(self):
+        from orders.models import OrderContinuation, PlatformServiceFeeAccrual
+        from orders.tasks import award_continuations
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True)
+        claim = OrderContinuation.objects.get(pk=claim_id)
+        prior = claim.original_order.platform_service_fees.get()
+        renewed = order.platform_service_fees.get()
+        self.assertEqual((prior.original_coin_hundredths, prior.fee_coin_hundredths), (10000, 100))
+        self.assertEqual((renewed.original_coin_hundredths, renewed.fee_coin_hundredths), (189000, 1890))
+        self.assertEqual(renewed.payment_id, order.transactions.get(tx_type='PAY').pk)
+        self.assertEqual(award_continuations(), 1)
+        self.assertEqual(award_continuations(), 0)
+        self.assertEqual(PlatformServiceFeeAccrual.objects.filter(order_id__in=(claim.original_order_id, order.pk)).count(), 2)
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_single_addon_settles_actual_principal_and_original_commission(self):
         from console.deposit_addon_clearance import addon_clearance
