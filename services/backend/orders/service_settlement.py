@@ -363,7 +363,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 from .referral_evidence import record_referral_principal
                 record_referral_principal(inviter)
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
-        shop = _credit_wallet(order=order, amount=shop_amount(precision, precise_shares) + main_deduction if precision else order.shop_income,
+        current_shop = shop_amount(precision, precise_shares) if precision else order.shop_income
+        shop = _credit_wallet(order=order, amount=current_shop + main_deduction if precision else current_shop,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
@@ -372,7 +373,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             precision.shop_transaction = shop
             precision.finalized_at = now
             precision.finalized_handoff_id = next((share.handoff_id for share in precise_shares.values() if share.handoff_id), None)
-            precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff'])
+            if hourly_return and rows[0].commission_rate:
+                precision.finalized_hourly_shop_income = current_shop
+            precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff', 'finalized_hourly_shop_income'])
         if addon:
             from .precise_addon import post_addon
             post_addon(order, precision, addon, reports[order.provider_id], trace_id)

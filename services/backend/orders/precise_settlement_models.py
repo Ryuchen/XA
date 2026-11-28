@@ -16,15 +16,21 @@ class OrderPreciseSettlement(models.Model):
     finalized_handoff = models.OneToOneField('orders.OrderPrestartHandoff', on_delete=models.PROTECT,
                                              null=True, editable=False, related_name='+')
     finalized_at = models.DateTimeField(null=True, blank=True)
+    finalized_hourly_shop_income = models.PositiveBigIntegerField(null=True, editable=False)
 
     class Meta:
         constraints = [
             models.CheckConstraint(condition=models.Q(coin_units_per_coin=COIN_HUNDREDTHS, paid_amount__gt=0)
                                    & models.Q(shop_income__lte=models.F('paid_amount')), name='precise_settlement_amount_shape'),
-            models.CheckConstraint(condition=models.Q(finalized_at__isnull=True, shop_transaction__isnull=True, finalized_handoff__isnull=True)
+            models.CheckConstraint(condition=(models.Q(finalized_hourly_shop_income__isnull=True) & (
+                models.Q(finalized_at__isnull=True, shop_transaction__isnull=True, finalized_handoff__isnull=True)
                 | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=False)
                 | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income=0, shop_transaction__isnull=True)
-                | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income__gt=0, shop_transaction__isnull=False),
+                | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=True, shop_income__gt=0, shop_transaction__isnull=False)))
+                | (models.Q(finalized_hourly_shop_income__isnull=False, finalized_at__isnull=False, finalized_handoff__isnull=True,
+                            finalized_hourly_shop_income__lte=models.F('shop_income')) & (
+                    models.Q(finalized_hourly_shop_income=0, shop_transaction__isnull=True)
+                    | models.Q(finalized_hourly_shop_income__gt=0, shop_transaction__isnull=False))),
                 name='precise_settlement_shop_posting'),
         ]
 
@@ -49,8 +55,16 @@ class OrderPreciseSettlementShare(models.Model):
     posted_at = models.DateTimeField(null=True, blank=True)
 
     @property
+    def current_settlement_base(self):
+        return self.settlement_base - getattr(self, '_verified_hourly_refund', 0)
+
+    @property
     def current_income(self):
-        return self.provider_income - getattr(self, '_verified_hourly_refund', 0)
+        if self.current_settlement_base == self.settlement_base:
+            return self.provider_income
+        from .settlement import compute_provider_income
+        return compute_provider_income(self.current_settlement_base, self.commission_type, self.commission_rate,
+                                       self.commission_fixed)
 
     class Meta:
         constraints = [

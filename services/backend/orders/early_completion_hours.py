@@ -26,7 +26,7 @@ from .early_completion_rounds import EarlyCompletionConflict, _assignment, _body
 from .models import Order, OrderOriginalShareTransfer, OrderRefund, OrderStatusLog, Reservation
 from .precise_settlement import _valid_credit
 from .reservation_pricing import DEFAULT_EARLY_COMPLETION_THRESHOLD_SECONDS, HOURLY_UNITS, HOUR_SECONDS, early_completion_seconds
-from .settlement import SettlementError
+from .settlement import SettlementError, compute_provider_income
 
 
 SCOPE = 'order.early-completion.hours'
@@ -66,6 +66,8 @@ class Basis:
     stint: object
     payment: Transaction
     purchased_seconds: int
+    plan_id: int
+    share_id: int
 
 
 def _basis(order, *, agreement=None, returned=0):
@@ -75,7 +77,7 @@ def _basis(order, *, agreement=None, returned=0):
             or order.room_required_snapshot or order.experience_kind or order.funding_terms is not None
             or order.boss_discount or order.promo_discount or order.coupon_discount
             or order.inviter_id or order.inviter_account_id or order.inviter_commission
-            or order.commission_allocation_pending or order.commission_rate != 0 or order.shop_income != 0
+            or order.commission_allocation_pending or order.commission_type != 'PERCENT'
             or order.settlement_mode != Order.SettlementMode.REPORT_APPROVAL or order.service_clock_version is None
             or order.addon_intents.filter(payment__isnull=False).exists()
             or Order.objects.filter(source_order=order, is_gift_snapshot=False).exists()
@@ -95,26 +97,30 @@ def _basis(order, *, agreement=None, returned=0):
         assignment = _assignment(order)
     except EarlyCompletionConflict as exc:
         raise SettlementError('原陪玩席位待核对') from exc
+    legacy_income = compute_provider_income(order.amount, commission_rate=assignment.commission_rate)
     stints = list(order.work_stints.all()[:2])
     if (len(stints) != 1 or stints[0].account_id != assignment.provider_account_id or stints[0].incoming_id
             or stints[0].released_at or stints[0].started_at != order.in_service_at
             or (reservation.provider_id, reservation.provider_account_id, reservation.provider_business_cycle)
                != (assignment.provider_id, assignment.provider_account_id, assignment.provider_business_cycle)
             or assignment.provider_id != order.provider_id or assignment.commission_type != 'PERCENT'
-            or assignment.commission_rate != 0 or assignment.provider_income != order.amount
-            or assignment.settlement_base != order.amount or order.provider_income != order.amount):
+            or assignment.commission_rate != order.commission_rate or assignment.provider_income != legacy_income
+            or assignment.settlement_base != order.amount or order.provider_income != legacy_income
+            or order.shop_income != order.amount - legacy_income):
         raise SettlementError('原陪玩席位、入队时点或分成凭证待核对')
     paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    provider_income = compute_provider_income(paid_amount, commission_rate=assignment.commission_rate)
     plan = getattr(order, 'precise_settlement', None)
     if (not plan or plan.order_id != order.pk or plan.coin_units_per_coin != COIN_HUNDREDTHS
-            or plan.paid_amount != paid_amount or plan.shop_income):
+            or plan.paid_amount != paid_amount or plan.shop_income != paid_amount - provider_income):
         raise SettlementError('缺少原百分位分账快照')
     original = list(plan.shares.all()[:2])
     if (len(original) != 1 or original[0].version or original[0].handoff_id or original[0].transfer_event_id
+            or original[0].commission_type != 'PERCENT'
             or (original[0].assignment_id, original[0].provider_id, original[0].provider_account_id,
                 original[0].provider_business_cycle, original[0].settlement_base, original[0].commission_rate,
                 original[0].provider_income) != (assignment.pk, assignment.provider_id, assignment.provider_account_id,
-                    assignment.provider_business_cycle, paid_amount, 0, paid_amount)):
+                    assignment.provider_business_cycle, paid_amount, assignment.commission_rate, provider_income)):
         raise SettlementError('预约小时单原席位百分位分账待核对')
     payment = plan.payment
     if (not _valid_credit(payment, order_id=order.pk, amount=-paid_amount, kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
@@ -134,7 +140,7 @@ def _basis(order, *, agreement=None, returned=0):
         if row.kind != 'PREPAID' or row.refunded_amount != min(row.amount, max(0, returned - prefix)):
             raise SettlementError('原预约本金及已退来源待核对')
         prefix += row.amount
-    baseline = Basis(reservation, assignment, stints[0], payment, reservation.duration_minutes * 60)
+    baseline = Basis(reservation, assignment, stints[0], payment, reservation.duration_minutes * 60, plan.pk, original[0].pk)
     if agreement and (agreement.reservation_id, agreement.assignment_id, agreement.work_stint_id,
                       agreement.payment_id, agreement.purchased_seconds) != (
             reservation.pk, assignment.pk, stints[0].pk, payment.pk, baseline.purchased_seconds):
@@ -220,6 +226,21 @@ def require_cash_deposit(assignment, *, lock=False):
         raise SettlementError('预约小时单陪玩的现金押金待核对')
 
 
+def _refund_effects(baseline, data):
+    rate = baseline.assignment.commission_rate
+    effects = {'wallet_coin_units_per_coin': COIN_HUNDREDTHS, 'hourly_completion_version': 2 if rate else 1}
+    if rate:
+        retained = -baseline.payment.amount - data['refund_amount']
+        provider_income = compute_provider_income(retained, commission_rate=rate)
+        effects['hourly_retained_split'] = {
+            'plan_id': baseline.plan_id, 'share_id': baseline.share_id, 'commission_rate': rate,
+            'boss_confirmation_id': data['boss_confirmation']['id'],
+            'provider_confirmation_id': data['provider_confirmation']['id'],
+            'retained_amount': retained, 'provider_income': provider_income, 'shop_income': retained - provider_income,
+        }
+    return effects
+
+
 def verify_applied(order, agreement):
     refund = agreement.refund
     returned = refund.customer_transaction.amount if refund and refund.customer_transaction_id else 0
@@ -230,11 +251,11 @@ def verify_applied(order, agreement):
         raise SettlementError('预约小时单提前完成的时长或退款凭证待核对')
     if returned:
         tx = refund.customer_transaction
+        effects = _refund_effects(baseline, data)
         if (order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED or order.refunded_at != agreement.applied_at
                 or refund.order_id != order.pk or refund.recovered_amount or refund.negotiated_allocation
                 or not isinstance(refund.benefit_effects, dict)
-                or refund.benefit_effects.get('hourly_completion_version') != 1
-                or refund.benefit_effects.get('wallet_coin_units_per_coin') != COIN_HUNDREDTHS
+                or any(refund.benefit_effects.get(key) != value for key, value in effects.items())
                 or refund.amount != convert_coin_units(returned, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
                 or refund.created_at != agreement.applied_at
                 or (refund.operator_id, refund.operator_account_id) != (
@@ -345,7 +366,7 @@ def apply_locked(order, *, operator, actor):
         refund = OrderRefund.objects.create(order=order,
             amount=convert_coin_units(returned, COIN_HUNDREDTHS, LEGACY_COIN_UNITS),
             reason=reason, operator=operator, operator_account=actor, created_at=order.completed_at,
-            benefit_effects={'wallet_coin_units_per_coin': COIN_HUNDREDTHS, 'hourly_completion_version': 1})
+            benefit_effects=_refund_effects(baseline, data))
         refund_default_sources(order, refund.amount, wallet_units=COIN_HUNDREDTHS)
         credit = _credit_wallet(order=order, amount=returned, tx_type=Transaction.TxType.REFUND,
             remark=f'{reason}：{order.order_no}', event='order.refund.hourly_completion', trace_id=new_trace_id(),

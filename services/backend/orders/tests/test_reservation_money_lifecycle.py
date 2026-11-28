@@ -113,12 +113,12 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
     def test_precise_hourly_booking_notifies_wallet_and_settles_original_provider_share(self):
         self.exercise_booking_lifecycle(precise=True)
 
-    def start_precise_hourly_order(self):
+    def start_precise_hourly_order(self, *, commission_rate=0):
         from wallet.models import SystemConfig, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
-        self.service.price_unit, self.service.price, self.service.commission_rate = '小时', 100, 0
+        self.service.price_unit, self.service.price, self.service.commission_rate = '小时', 100, commission_rate
         self.service.save(update_fields=['price_unit', 'price', 'commission_rate'])
         profile = self.provider.escort_profile
         profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
@@ -291,6 +291,73 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
             DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=499)
             self.assertEqual(period_revenue(start, end)['invalid_order_ids'], [order.pk])
             self.assertIsNone(ordinary_negotiation_cost(order, start, end))
+
+    @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
+    def test_hourly_early_completion_recalculates_original_percentage_on_retained_service(self):
+        from console.roi_period import ordinary_negotiation_cost, period_revenue
+        from engagement.confirmation import process_order
+        from stores.db import transaction
+        from wallet.models import get_platform_wallet
+
+        order, prefix = self.start_precise_hourly_order(commission_rate=7)
+        plan = order.precise_settlement
+        share = plan.shares.get()
+        self.assertEqual((share.provider_income, plan.shop_income), (930, 70))
+        self.service.commission_rate = 35
+        self.service.save(update_fields=['commission_rate'])
+        url = prefix + 'early-completion/hours/'
+        actual = 35 * 60
+        self.confirm_hours(url, actual, 'provider-confirms-retained-hourly-service')
+        self.login(self.boss)
+        agreed = self.confirm_hours(url, actual, 'boss-confirms-retained-hourly-service')
+        self.assertEqual((agreed['billable_seconds'], agreed['refund_amount']), (1800, 500))
+        self.login(self.provider)
+        payload = {'completion_image': flow.screenshot(), 'client_request_id': 'complete-commissioned-hourly'}
+        completed = self.ok(self.client.post(prefix + 'complete/', payload, format='multipart'))
+        self.assertEqual(completed['precise_income']['expected_income'], 465)
+        self.assertFalse(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).exists())
+        report = ProviderReport.objects.get(order=order, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+            {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/'))
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
+        process_order(order.pk)
+        process_order(order.pk)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1000, 100), ('REFUND', 500, 100), ('INCOME', 465, 100), ('SHOP_INCOME', 35, 100)])
+        self.assertEqual(Wallet.objects.get(account=order.provider_account_id).balance, 465)
+        self.assertEqual(get_platform_wallet().balance, 35)
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual((detail['settlement_status'], detail['precise_income']),
+                         ('SETTLED', {'coin_units_per_coin': 100, 'provider_income': 465, 'shop_income': 35}))
+        self.login(self.provider)
+        own = self.ok(self.client.get(prefix))
+        self.assertEqual(own['precise_income']['posted_income'], 465)
+        self.login(self.boss)
+        customer = self.ok(self.client.get(prefix))
+        self.assertIsNone(customer['precise_income'])
+        self.assertEqual(customer['early_completion_hours']['refund_amount'], 500)
+        plan.refresh_from_db()
+        share.refresh_from_db()
+        self.assertEqual((share.provider_income, plan.shop_income), (930, 70))
+        self.assertEqual(plan.finalized_hourly_shop_income, 35)
+
+        credit = order.refund_records.get().customer_transaction
+        start, end = plan.payment.created_at - timedelta(seconds=1), credit.created_at + timedelta(seconds=1)
+        self.assertEqual(ordinary_negotiation_cost(order, start, credit.created_at)['provider'], 930)
+        self.assertEqual(ordinary_negotiation_cost(order, credit.created_at, end)['provider'], -465)
+        self.assertEqual(ordinary_negotiation_cost(order, start, end)['provider'], 465)
+        self.assertEqual(period_revenue(start, end)['net_units'], 50)
+        self.login(self.admin)
+        with transaction.atomic():
+            type(plan).objects.filter(pk=plan.pk).update(finalized_hourly_shop_income=0, shop_transaction=None)
+            invalid = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+            self.assertEqual(invalid['settlement_status'], 'REVIEW')
+            self.assertIsNone(ordinary_negotiation_cost(order, start, end))
+            transaction.set_rollback(True)
 
     @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
     def test_hourly_draft_does_not_block_ordinary_completion(self):

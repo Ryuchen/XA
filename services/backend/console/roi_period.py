@@ -540,7 +540,7 @@ def _precise_service_payment_cost(order_id, start, end):
             if not plan:
                 return None
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
-            returned = sum(share.provider_income - share.current_income for share in shares.values())
+            returned = sum(share.settlement_base - share.current_settlement_base for share in shares.values())
             gift_compensation = 0
             if uses_precise_funding(order):
                 original = verify_selected_sources(order, plan.payment)
@@ -560,7 +560,7 @@ def _precise_service_payment_cost(order_id, start, end):
             units = plan.coin_units_per_coin
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
             if returned and start <= order.early_completion_hours.refund.customer_transaction.created_at < end:
-                main -= returned
+                main -= sum(share.provider_income - share.current_income for share in shares.values())
             return {'provider': main + convert_coin_units(costs['provider'], LEGACY_COIN_UNITS, units),
                     'coin_units_per_coin': units, 'referral': 0,
                     'gift_compensation': gift_compensation + costs['gift_compensation']}
