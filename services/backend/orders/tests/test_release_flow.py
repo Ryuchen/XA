@@ -116,10 +116,14 @@ class ReleaseFlowTest(APITestCase):
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 8000)
 
     def test_receipt_and_request_replay_cannot_credit_again(self):
-        self.ok(self.recharge())
-        self.assertEqual(self.recharge(request_id='different-request').data['code'], 409)
+        original = self.ok(self.recharge())
+        recovered = self.ok(self.recharge(request_id='different-request'))
+        self.assertTrue(recovered['replayed'])
+        self.assertEqual(recovered['record'], original['record'])
         self.assertEqual(self.recharge(trade_no='different-receipt').data['code'], 409)
-        self.assertEqual(self.recharge(account=self.accounts[self.provider.pk], request_id='other-boss').data['code'], 403)
+        self.assertEqual(self.recharge(account=self.accounts[self.provider.pk], request_id='other-boss').data['code'], 409)
+        fresh = self.recharge(account=self.accounts[self.provider.pk], request_id='new-other-boss', trade_no='new-receipt')
+        self.assertEqual(fresh.data['code'], 403, fresh.data)
         self.assertEqual(RechargeRecord.objects.count(), 1)
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 21000)
 

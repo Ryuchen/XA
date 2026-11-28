@@ -149,7 +149,7 @@ def verify_staff_prestart_refund(refund, order=None):
             or order.status_logs.filter(action='START', to_status=order.Status.IN_SERVICE).exists()
             or order.work_stints.filter(started_at__isnull=False).exists()
             or order.addon_intents.filter(payment__isnull=False).exists()
-            or not order.customer_account_id or not order.customer_id
+            or not order.customer_account_id
             or refund.amount != order.amount or refund.recovered_amount or refund.negotiated_allocation
             or refund.recovery_lines.exists()
             or not tx or tx.order_id != order.pk or tx.tx_type != Transaction.TxType.REFUND
