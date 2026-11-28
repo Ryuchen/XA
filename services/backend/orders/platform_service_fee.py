@@ -120,31 +120,43 @@ def _addon_basis(payment, settled_at):
 
 def _original_order_basis(order, *, deal_units=None):
     original = order.original_amount
+    quantity = order.game_rounds
+    reservation = getattr(order, 'reservation', None)
+    if reservation:
+        from .early_completion_hours import HOURLY_UNITS
+
+        if order.price_unit_snapshot in HOURLY_UNITS:
+            quantity, remainder = divmod(reservation.duration_minutes, 60)
+            if remainder or quantity <= 0:
+                return None
     if deal_units is None:
         deal_units = order.amount
-    if (not 0 < original == order.unit_price_snapshot * order.game_rounds
+    if (not 0 < original == order.unit_price_snapshot * quantity
             or original - order.boss_discount - order.promo_discount - order.coupon_discount != deal_units):
         return None
     return convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
 
 
-def _supported_solo_payment(order):
+def _supported_solo_payment(order, *, hourly_return=False):
     return not (order.required_provider_count != 1 or order.escort_mode != Order.EscortMode.SINGLE
             or order.is_gift_snapshot or order.experience_kind or order.source_order_id
-            or hasattr(order, 'reservation')
+            or (hasattr(order, 'reservation') and not hourly_return)
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
 
 
-def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, negotiated_refund=None,
+def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, prior_refund=None,
                          funded_settlement=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
+    from .early_completion_hours import is_hourly_refund
+
     store = current_store()
+    hourly_return = bool(prior_refund and is_hourly_refund(prior_refund))
     if (not store or order._state.db != current_database() or payment.reversals.exists()
-            or not _supported_solo_payment(order) or (order.funding_terms is not None
-                                                     and negotiated_refund is None and funded_settlement is None)):
+            or not _supported_solo_payment(order, hourly_return=hourly_return)
+            or (order.funding_terms is not None and prior_refund is None and funded_settlement is None)):
         return
     paid_addons = order.addon_intents.filter(payment__isnull=False)
     addon = None
@@ -161,12 +173,12 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, n
 
     original = _original_order_basis(order)
     net = original
-    if negotiated_refund is not None:
+    if prior_refund is not None:
         from .platform_service_fee_refunds import primary_cash_basis
 
         if original is not None:
             try:
-                net = primary_cash_basis(payment, settled_at, original, [negotiated_refund])
+                net = primary_cash_basis(payment, settled_at, original, [prior_refund])
             except (SettlementError, ValidationError, ValueError):
                 net = None
     _accrue(store, order, payment, settled_at, original=original, net_original=net)

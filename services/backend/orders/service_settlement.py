@@ -385,10 +385,11 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if addon:
             from .precise_addon import post_addon
             addon_settlement = post_addon(order, precision, addon, reports[order.provider_id], trace_id)
-        from .platform_service_fee import record_at_settlement
-        record_at_settlement(order, payments[0], clock.at, addon_settlement=addon_settlement)
         order.settled_at = now
         order.save(update_fields=['settled_at'])
+        from .platform_service_fee import record_at_settlement
+        record_at_settlement(order, payments[0], clock.at, addon_settlement=addon_settlement,
+                             prior_refund=order.refund_records.get() if hourly_return else None)
         if precision and any(share.commission_type == 'FIXED' for share in precise_shares.values()):
             verify_plan(order, precision, rows, clock=clock)
         from engagement.services import award_order_points

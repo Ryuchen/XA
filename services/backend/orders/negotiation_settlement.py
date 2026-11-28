@@ -719,7 +719,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                 if settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
                     from .platform_service_fee import record_at_settlement
                     record_at_settlement(order, order.precise_settlement.payment, clock.at,
-                                         negotiated_refund=execution.refund)
+                                         prior_refund=execution.refund)
     return settled_users
 
 

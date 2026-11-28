@@ -299,7 +299,7 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
             self.assertIsNone(ordinary_negotiation_cost(order, start, end))
 
     @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
-    def test_hourly_early_completion_recalculates_original_percentage_on_retained_service(self):
+    def exercise_hourly_retained_service(self):
         from console.roi_period import ordinary_negotiation_cost, period_revenue
         from engagement.confirmation import process_order
         from stores.db import transaction
@@ -322,6 +322,7 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
         completed = self.ok(self.client.post(prefix + 'complete/', payload, format='multipart'))
         self.assertEqual(completed['precise_income']['expected_income'], 465)
         self.assertFalse(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).exists())
+        self.assertFalse(order.platform_service_fees.exists())
         report = ProviderReport.objects.get(order=order, provider=self.provider)
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
             {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
@@ -363,6 +364,43 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
             invalid = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
             self.assertEqual(invalid['settlement_status'], 'REVIEW')
             self.assertIsNone(ordinary_negotiation_cost(order, start, end))
+            transaction.set_rollback(True)
+        return order
+
+    def test_hourly_early_completion_recalculates_original_percentage_on_retained_service(self):
+        self.exercise_hourly_retained_service()
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True)
+    def test_hourly_fee_accrues_on_the_retained_original_service(self):
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from stores.context import resolve_store
+        from stores.db import transaction
+
+        self.store = resolve_store()
+        with patch('django.utils.timezone.now', return_value=timezone.now() - timedelta(hours=1)):
+            license_ = PlatformServiceFeeTests.authorize_store(self)
+        order = self.exercise_hourly_retained_service()
+        fee = order.platform_service_fees.get()
+        self.assertEqual(fee.license_reference, str(license_.pk))
+        self.assertEqual((fee.payment_id, fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths), (order.precise_settlement.payment_id, 1000, 500, 5))
+        self.assertFalse(fee.reversals.exists())
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+        detail = self.ok(self.client.get(path))
+        self.assertEqual((detail['status'], detail['fee_coins'], detail['fee_coin_hundredths']), ('ACCRUED', 0, 5))
+        with transaction.atomic():
+            order.transactions.filter(tx_type=Transaction.TxType.SHOP_INCOME).update(coin_units_per_coin=10)
+            detail = self.ok(self.client.get(path))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            order.platform_service_fees.update(settled_at=fee.settled_at + timedelta(seconds=1))
+            detail = self.ok(self.client.get(path))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
 
     @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
