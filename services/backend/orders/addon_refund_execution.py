@@ -1195,6 +1195,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                 raise ValidationError('无到账加购退款资金事实待核对') from exc
     from site_messages.addon_refund_notice import record_all as record_refund_notices
     record_refund_notices(refund)
+    if order.settled_at:
+        from .platform_service_fee_refunds import record_after_refund
+        record_after_refund(refund)
     from wallet.notifier import notify_wallet_update
     from .notifier import notify_order_update
     transaction.on_commit(lambda: notify_wallet_update(buyer))

@@ -8,7 +8,7 @@ from rest_framework.test import APITransactionTestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
 from engagement.confirmation import process_order
-from orders.models import Order
+from orders.models import Order, OrderRefund
 from orders.tests import test_provider_aftersale_status as fixture
 from orders.tests.factories import make_boss_type
 from stores.context import resolve_store, store_context
@@ -129,3 +129,84 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual(fee_hundredths(25600), 256)
         self.assertEqual(whole_coins(256), 2)
         self.assertEqual(whole_coins(fee_hundredths(25600) * 2), 5)
+
+    def test_late_legacy_refund_with_original_case_reverses_only_the_retained_fee(self):
+        from engagement.confirmation import aftersale_deadline
+        from stores.db import transaction
+
+        self.authorize_store()
+        self.service.price = 10100
+        self.service.save(update_fields=['price'])
+        buyer = self.accounts[self.boss.pk]
+        buyer.boss_type = make_boss_type(discount_rate=90)
+        buyer.save(update_fields=['boss_type'])
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:refund', 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        order_id, _ = self.prepare()
+        self.settle(order_id)
+        order = Order.objects.get(pk=order_id)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.fee_coin_hundredths), (101000, 1010))
+        # Use a separate refund month. The controlled settlement clock created
+        # original legacy credits. A timely original case models overlap in
+        # historical records without bypassing either refund authorization.
+        fee_month = timezone.localtime(fee.settled_at).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        first_of_refund_month = (fee_month + timedelta(days=32)).replace(day=1)
+        base = f'/api/admin/orders/{order_id}/'
+        partial_request = {'reason': '按原售后退部分店币', 'refund_amount': 40000,
+                           'coin_units_per_coin': 100, 'client_request_id': 'platform-fee-partial'}
+        with patch('django.utils.timezone.now', return_value=first_of_refund_month):
+            self.assertNotEqual(self.client.post(base + 'refund/', partial_request, format='json').data['code'], 0)
+        self.assertFalse(order.refund_records.exists())
+        self.login(self.boss)
+        case = self.ok(self.client.post(f'/api/orders/orders/{order_id}/aftersale/', {
+            'reason': '原售后期内提交的核对申请', 'client_request_id': 'platform-fee-original-case',
+        }, format='json'))
+        self.assertLess(order.aftersales.get(pk=case['id']).created_at, aftersale_deadline(order))
+
+        self.login(self.staff)
+        refund_time_default = OrderRefund._meta.get_field('created_at')
+        for offset, amount, net, retained, reversed_fee, request_id in (
+            (0, 40000, 61000, 610, 400, 'platform-fee-partial'),
+            (1, 50900, 0, 0, 610, 'platform-fee-final'),
+        ):
+            refund_at = first_of_refund_month + timedelta(seconds=offset)
+            with (patch('django.utils.timezone.now', return_value=refund_at),
+                  patch.object(refund_time_default, '_get_default', return_value=refund_at)):
+                preview = self.ok(self.client.get(base + 'refund-preview/', {
+                    'refund_amount': amount, 'coin_units_per_coin': 100,
+                }))
+                self.assertTrue(preview['eligible'], preview)
+                payload = {**partial_request, 'refund_amount': amount, 'client_request_id': request_id,
+                           'plan_token': preview['plan_token']}
+                self.ok(self.client.post(base + 'refund/', payload, format='json'))
+                self.ok(self.client.post(base + 'refund/', payload, format='json'))
+            refund = order.refund_records.get(client_request_id=request_id)
+            reversal = fee.reversals.get(order_refund=refund)
+            self.assertEqual((reversal.net_original_coin_hundredths, reversal.retained_fee_coin_hundredths,
+                              reversal.reversed_fee_coin_hundredths), (net, retained, reversed_fee))
+            self.assertEqual((reversal.refunded_at, reversal.refund_month),
+                             (refund.customer_transaction.created_at, first_of_refund_month.date()))
+            self.assertEqual(reversal.refund_transaction_id, refund.customer_transaction_id)
+            data = self.ok(self.client.get(base + 'platform-service-fee/'))
+            self.assertEqual((data['status'], data['fee_coins'], data['fee_coin_hundredths']),
+                             ('ACCRUED', retained // 100, retained))
+            with transaction.atomic():
+                fee.reversals.filter(pk=reversal.pk).update(refund_month=fee_month.date())
+                data = self.ok(self.client.get(base + 'platform-service-fee/'))
+                self.assertEqual((data['status'], data['fee_coin_hundredths']), ('REVIEW', None))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                fee.reversals.filter(pk=reversal.pk).delete()
+                data = self.ok(self.client.get(base + 'platform-service-fee/'))
+                self.assertEqual((data['status'], data['fee_coin_hundredths']), ('REVIEW', None))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                order.platform_service_fees.update(original_coin_hundredths=fee.original_coin_hundredths + 40000)
+                data = self.ok(self.client.get(base + 'platform-service-fee/'))
+                self.assertEqual((data['status'], data['fee_coin_hundredths']), ('REVIEW', None))
+                transaction.set_rollback(True)
+        fee.refresh_from_db()
+        self.assertEqual((fee.original_coin_hundredths, fee.fee_coin_hundredths, fee.reversals.count()),
+                         (101000, 1010, 2))

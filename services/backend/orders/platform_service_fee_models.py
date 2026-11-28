@@ -42,3 +42,36 @@ class PlatformServiceFeeAccrual(models.Model):
                            net_original_coin_hundredths__lte=models.F('original_coin_hundredths'))
             ), name='platform_service_fee_net_basis_valid'),
         ]
+
+
+class PlatformServiceFeeReversal(models.Model):
+    """Append-only adjustment to one original fee in the actual refund month."""
+
+    accrual = models.ForeignKey(PlatformServiceFeeAccrual, on_delete=models.PROTECT, related_name='reversals')
+    order_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
+                                       related_name='+', null=True)
+    addon_refund = models.OneToOneField('orders.OrderAddonRefund', on_delete=models.PROTECT,
+                                       related_name='+', null=True)
+    refund_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
+                                             related_name='+', null=True)
+    refunded_at = models.DateTimeField(null=True)
+    refund_month = models.DateField(null=True, db_index=True)
+    net_original_coin_hundredths = models.PositiveBigIntegerField(null=True)
+    retained_fee_coin_hundredths = models.PositiveBigIntegerField(null=True)
+    reversed_fee_coin_hundredths = models.PositiveBigIntegerField(null=True)
+    review_reason = models.CharField(max_length=32, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=(
+                models.Q(order_refund__isnull=False, addon_refund__isnull=True)
+                | models.Q(order_refund__isnull=True, addon_refund__isnull=False)
+            ), name='platform_fee_reversal_one_refund'),
+            models.CheckConstraint(condition=(
+                models.Q(refund_transaction__isnull=False, refunded_at__isnull=False, refund_month__isnull=False,
+                         net_original_coin_hundredths__isnull=False, retained_fee_coin_hundredths__isnull=False,
+                         reversed_fee_coin_hundredths__isnull=False, review_reason='')
+                | models.Q(net_original_coin_hundredths__isnull=True, retained_fee_coin_hundredths__isnull=True,
+                           reversed_fee_coin_hundredths__isnull=True) & ~models.Q(review_reason='')
+            ), name='platform_fee_reversal_evidence'),
+        ]

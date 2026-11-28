@@ -1511,6 +1511,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if coupon_results:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])
+    if settled:
+        from .platform_service_fee_refunds import record_after_refund
+        record_after_refund(refund)
     for wallet in {row.pk:row for row in changed_wallets}.values():
         transaction.on_commit(lambda wallet=wallet:notify_wallet_update(wallet))
     # Refunds also change the settlement display of approved reports. Refresh
