@@ -53,6 +53,7 @@ def verify_refund_wallet_event(refund):
     from orders.legacy_funding_refunds import requires_proof, verify_posted
     from orders.refunds import RefundError
     from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.precise_negotiation import requires_fixed_refund_proof, verified_fixed_refund_credit
     from orders.settlement import SettlementError
 
     if is_hourly_refund(refund):
@@ -60,6 +61,8 @@ def verify_refund_wallet_event(refund):
             return verify_refund(refund.order, refund)
         except SettlementError as exc:
             raise ValidationError('预约小时单退款流水待核对，不能核算工资') from exc
+    if requires_fixed_refund_proof(refund):
+        return verified_fixed_refund_credit(refund)
 
     if requires_proof(refund):
         try:

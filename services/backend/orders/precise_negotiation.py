@@ -11,6 +11,9 @@ from .precise_settlement_models import OrderPreciseSettlement
 from .settlement import SettlementError, compute_provider_income
 
 
+FIXED_REFUND_VERSION = 'precise_fixed_refund_version'
+
+
 def applies(order):
     return OrderPreciseSettlement.objects.filter(order=order).exists()
 
@@ -67,6 +70,9 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()):
         raise ValidationError('当前百分位订单的协商资金待核对')
     assignment = assignments[0]
+    mode = assignment.commission_type
+    fixed = mode == 'FIXED'
+    legacy_deduction = assignment.commission_fixed if fixed else 0
     rate = assignment.commission_rate
     requested = refund.amount if refund else refund_amount
     if requested is None:
@@ -76,11 +82,13 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
             to_status=order.Status.GRABBED, reason='老板指定陪玩').exists():
         raise ValidationError('当前百分位部分退款须核对原老板指定席位')
-    if (assignment.settlement_base != order.amount or assignment.commission_type != 'PERCENT'
+    if (assignment.settlement_base != order.amount or mode not in ('PERCENT', 'FIXED')
+            or (fixed and (rate != 0 or order.funding_terms is not None))
             or not 0 <= rate < 100 or not assignment.provider_business_cycle
-            or assignment.provider_income != compute_provider_income(order.amount, 'PERCENT', rate)
+            or assignment.provider_income != compute_provider_income(order.amount, mode, rate, legacy_deduction)
             or order.provider_income != assignment.provider_income or order.shop_income != order.amount - order.provider_income
-            or ((rate or partial) and (order.original_amount != order.amount or order.inviter_account_id or order.inviter_id))):
+            or ((rate or partial or fixed) and
+                (order.original_amount != order.amount or order.inviter_account_id or order.inviter_id))):
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
     if not refund:
         try:
@@ -88,7 +96,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         except SettlementError as exc:
             raise ValidationError('百分位原分账待核对') from exc
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    provider_amount = compute_provider_income(paid, 'PERCENT', rate)
+    fixed_deduction = convert_coin_units(legacy_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    provider_amount = compute_provider_income(paid, mode, rate, fixed_deduction)
     requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     retained = provider_amount - requested_hundredths
     if partial and retained < 0:
@@ -98,12 +107,19 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             or plan.shop_income != paid - provider_amount or plan.shop_transaction_id or plan.finalized_at
             or plan.paid_amount != paid
             or share.posted_at or share.income_transaction_id or share.settlement_base != paid
+            or share.commission_type != mode or share.commission_fixed != fixed_deduction
             or share.commission_rate != rate or share.provider_income != provider_amount
             or (share.provider_id, share.provider_account_id, share.provider_business_cycle) != (
                 assignment.provider_id, assignment.provider_account_id, assignment.provider_business_cycle)
             or (order.provider_id, order.provider_account_id) != (share.provider_id, share.provider_account_id)):
         raise ValidationError('百分位协商原分账待核对')
     payment = plan.payment
+    if fixed:
+        from .fixed_wallet_commission import verify_rule
+        try:
+            verify_rule(order, assignment, share, payment)
+        except SettlementError as exc:
+            raise ValidationError('百分位协商的原固定抽成凭证待核对') from exc
     snapshot = verify_default_principal_posting(order, payment.wallet)
     sources = verified_sources(order, snapshot, lock=lock)
     if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS or payment.wallet.coin_units_per_coin != COIN_HUNDREDTHS
@@ -125,10 +141,15 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             'scope': share.provider_account_id, 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
             'snapshot_id': snapshot.pk, 'started_at': order.in_service_at.isoformat(),
             'sources': [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]}
+    if fixed:
+        if not order.business_cycle:
+            raise ValidationError('原付款缺少老板业务周期')
+        result['fixed_commission'] = {'deduction': fixed_deduction, 'rule': share.fixed_rule,
+            'customer_business_cycle': order.business_cycle, 'provider_business_cycle': assignment.provider_business_cycle}
     if partial:
         result['partial_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
             'shop_income': plan.shop_income, 'retained_income': retained, 'refund_hundredths': requested_hundredths}
-    elif rate:
+    elif rate or fixed:
         result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
                                                'shop_income': plan.shop_income}
     return result
@@ -185,7 +206,10 @@ def verify_refund(execution):
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
     basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    if basis != proposal.precise_basis:
+    fixed = bool(basis.get('fixed_commission'))
+    effects = refund.benefit_effects
+    if (basis != proposal.precise_basis or not isinstance(effects, dict)
+            or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     expected_refund_ids = {tx.pk}
@@ -240,9 +264,9 @@ def verify_refund(execution):
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
         elif shop or share.income_transaction_id or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
             raise ValidationError('百分位协商未成熟时出现门店流水')
-        if basis.get('partial_refund') and order.transactions.exclude(
+        if (basis.get('partial_refund') or basis.get('fixed_commission')) and order.transactions.exclude(
                 pk__in={basis['payment_id'], *expected_refund_ids, *settlement_transactions}).exists():
-            raise ValidationError('百分位部分退款存在未核对的资金流水')
+            raise ValidationError('百分位协商退款存在未核对的资金流水')
     expected_status = order.PaymentStatus.REFUNDED if refund.amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     if (not 0 < refund.amount <= order.amount or refund.customer_transaction_id != tx.pk
             or order.payment_status != expected_status or refund.recovered_amount != recovery
@@ -292,3 +316,19 @@ def settled_refund_evidence(order):
         except (ValidationError, SettlementError, ValueError, NegotiationExecution.DoesNotExist,
                 NegotiationExecution.MultipleObjectsReturned):
             return None
+
+
+def requires_fixed_refund_proof(refund):
+    order = refund.order
+    effects = refund.benefit_effects
+    return (isinstance(effects, dict) and FIXED_REFUND_VERSION in effects
+            or order.in_service_at and order.commission_type == 'FIXED' and order.transactions.filter(
+                tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
+
+
+def verified_fixed_refund_credit(refund):
+    share = settled_refund_evidence(refund.order)
+    if (not share or share.execution.refund_id != refund.pk
+            or not share.execution.proposal.precise_basis.get('fixed_commission')):
+        raise ValidationError('固定抽成的原协议、实退和承担流水待核对')
+    return share.execution.customer_transaction

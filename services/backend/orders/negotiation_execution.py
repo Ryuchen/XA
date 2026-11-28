@@ -5,7 +5,7 @@ import hashlib
 import json
 from rest_framework.exceptions import ValidationError
 
-from club_accounts.models import LegacyAccountMap
+from club_accounts.models import ClubAccount, LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -78,6 +78,11 @@ def prepare_locked(case_id, proposal_id, *, operator):
             account_id=order.customer_account_id, user_id=order.customer_id).first()
         if not customer or customer.pk != proposal.precise_basis.get('wallet_id'):
             raise ValidationError('原付款钱包的账号归属待核对')
+        fixed = proposal.precise_basis.get('fixed_commission')
+        if fixed and not ClubAccount.objects.select_for_update().filter(pk=order.customer_account_id, account_type='BOSS',
+                business_cycle=fixed['customer_business_cycle'], is_active=True, can_login=True,
+                license_membership_active=True).exists():
+            raise ValidationError('老板业务周期已变化，固定抽成退款须先核对')
     calculation = preview(order, scope, proposal.refund_units, lock=True)
     if (calculation['provider_terms'] != proposal.provider_terms
             or calculation.get('precise_basis') != proposal.precise_basis):
@@ -481,6 +486,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     refund.benefit_effects['negotiation_execution_version'] = 1
     if precise:
         refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
+        if proposal.precise_basis.get('fixed_commission'):
+            from .precise_negotiation import FIXED_REFUND_VERSION
+            refund.benefit_effects[FIXED_REFUND_VERSION] = 1
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
     if proposal.refund_units == order.amount:

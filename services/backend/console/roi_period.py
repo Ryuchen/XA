@@ -163,12 +163,19 @@ def period_revenue(start, end):
     originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.precise_negotiation import requires_fixed_refund_proof, verified_fixed_refund_credit
+    from rest_framework.exceptions import ValidationError
     from orders.settlement import SettlementError
     for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
         if is_hourly_refund(row):
             try:
                 verify_refund(row.order, row)
             except SettlementError:
+                invalid.add(row.order_id)
+        elif requires_fixed_refund_proof(row):
+            try:
+                verified_fixed_refund_credit(row)
+            except ValidationError:
                 invalid.add(row.order_id)
         elif requires_proof(row):
             try:
@@ -194,7 +201,6 @@ def period_revenue(start, end):
                 actual_period[row.order_id][(amount, row.operator_id, row.operator_account_id)] += 1
     orders = Order.objects.filter(pk__in=ids).in_bulk()
     from engagement.selected_funding_precision import needs_precise_source_proof, verify_sources as verify_selected_sources
-    from rest_framework.exceptions import ValidationError
     for order_id in ids:
         rows = original[order_id]
         order = orders[order_id]
