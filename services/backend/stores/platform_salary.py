@@ -317,13 +317,16 @@ class PlatformLedgerView(APIView):
                 pass
             rows.append(row)
         complete = bool(rows) and salary_complete and not missing and all(row['status'] == 'OK' for row in rows)
-        # Recheck live access after the cross-database scan.
+        from .platform_service_fee_ledger import platform_fee_period
+        fees = platform_fee_period(request.platform_account, request.auth, first)
+        # Recheck global access after both cross-database scans.
         if not can_access(request, 'platform_ledger:view'):
             return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
         total_cost = store_cost + public_salary if complete else None
         profit = store_profit - public_salary if complete else None
         response = Response({'code': 0, 'data': {'month': first.strftime('%Y-%m'), 'currency': 'CNY',
             'stores': rows, 'platform_salary_confirmed_fen': public_salary,
+            'platform_service_fee': fees,
             'platform_salary_supplement_fen': supplemental_salary,
             'platform_salary_roster_recorded': bool(period and period.roster_recorded),
             'platform_salary_missing_plans': missing_plans, 'platform_salary_unconfirmed_accounts': missing,

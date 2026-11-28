@@ -46,7 +46,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
 
     def authorize_store(self):
         store = self.store
-        actor = PlatformAccount.objects.create(username='service-fee-owner', phone='13800001115', is_phone_verified=True)
+        actor = PlatformAccount.objects.create(username=f'service-fee-owner-{store.slug}',
+                                               phone='13800001115', is_phone_verified=True)
         PlatformRoleGrant.objects.create(account=actor, role=PlatformRoleGrant.Role.SUPER_ADMIN, scope_slug='*')
         token, _ = issue_tokens(actor, 'SMS', actor.phone)
         with store_context(store):

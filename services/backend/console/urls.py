@@ -27,6 +27,7 @@ from stores.platform_domains import PlatformStoreDomainsView
 from stores.platform_license_refund_vip import PlatformLicenseRefundVipReviewView, PlatformLicenseRefundVipResolutionView
 from stores.platform_store_payroll import StorePayrollView
 from stores.platform_salary import PlatformSalaryView, PlatformSalaryConfirmView, PlatformSalaryCloseView, PlatformSalaryRosterView, PlatformLedgerView
+from stores.platform_service_fee_ledger import PlatformServiceFeeLedgerView
 from stores.platform_salary_adjustments import PlatformSalaryAdjustmentView
 from stores.platform_salary_separation import PlatformSalaryPaymentView, PlatformSalarySeparationView
 from stores.platform_salary_supplements import PlatformSalarySupplementView, PlatformSalarySupplementPaymentView
@@ -304,6 +305,7 @@ urlpatterns = [
     path('platform/salaries/<uuid:account_id>/confirm', PlatformSalaryConfirmView.as_view()),
     path('platform/salaries/<uuid:account_id>/separation', PlatformSalarySeparationView.as_view()),
     path('platform/ledger', PlatformLedgerView.as_view()),
+    path('platform/service-fees', PlatformServiceFeeLedgerView.as_view()),
     path('platform/store-management', PlatformStoreManagementView.as_view()),
     path('platform/store-management/<int:pk>', PlatformStoreManagementDetailView.as_view()),
     path('platform/store-management/<int:pk>/content-compliance-receipts', PlatformStoreContentComplianceReceiptsView.as_view()),
