@@ -11,7 +11,7 @@ from engagement.models import ConsumptionConfirmation
 from engagement.tasks import confirm_due_consumption
 from orders.models import Order
 from orders.tests import test_release_flow as flow
-from wallet.models import ProviderReport, SettlementClockEvidence, SystemConfig, Transaction, Wallet
+from wallet.models import ProviderReport, SettlementClockEvidence, SystemConfig, Transaction, WALLET_COIN_UNITS_KEY, Wallet
 
 
 @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
@@ -97,6 +97,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((created['amount'], old_posting.amount, old_posting.coin_units_per_coin), (10000, -10000, 10))
 
         with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
             ids = [get_platform_wallet().pk, *(get_wallet(account=self.accounts[user.pk], user=user).pk
                                              for user in (self.boss, self.provider))]
             Wallet.objects.filter(pk__in=ids).update(
@@ -200,6 +201,7 @@ class MaturedSettlementRealTest(APITestCase):
         request = {'reason': '核对上个版本的原确认', 'client_request_id': 'legacy-refund-confirmation',
                    'plan_token': original['plan_token'], 'refund_amount': 10000}
         with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
             fresh = self.ok(self.client.get(f'{path}-preview/'))
             self.assertEqual((fresh['refund_amount'], fresh['coin_units_per_coin']), (100000, 100))
             self.ok(self.client.post(f'{path}/', request, format='json'))
@@ -221,6 +223,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(started['amount'], 10000)
         self.assertNotIn('coin_units_per_coin', started)
         with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
             replayed_start = operate('start', 'entry_image')
             self.assertTrue(replayed_start['request_replayed'])
             self.assertEqual(replayed_start['amount'], 10000)

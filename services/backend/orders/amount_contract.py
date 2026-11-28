@@ -2,6 +2,7 @@
 
 from django.conf import settings
 
+from wallet.models import new_wallet_coin_units
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
@@ -25,11 +26,18 @@ def _project_fields(data, fields):
 
 
 def order_amount_units():
-    return COIN_HUNDREDTHS if getattr(settings, 'WALLET_HUNDREDTHS_API_ENABLED', False) else LEGACY_COIN_UNITS
+    if getattr(settings, 'WALLET_HUNDREDTHS_API_ENABLED', False):
+        return new_wallet_coin_units()
+    return LEGACY_COIN_UNITS
 
 
-def project_order_amounts(data, *, units=None):
-    if (order_amount_units() if units is None else units) != COIN_HUNDREDTHS:
+def project_order_amounts(data, context):
+    units = context.get('_receipt_coin_units_per_coin')
+    if units is None:
+        if '_order_amount_units' not in context:
+            context['_order_amount_units'] = order_amount_units()
+        units = context['_order_amount_units']
+    if units != COIN_HUNDREDTHS:
         return data
 
     _project_fields(data, ORDER_AMOUNTS)

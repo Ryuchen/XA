@@ -334,6 +334,38 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertFalse(SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).exists())
             self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (too_large, 10))
 
+    def test_order_api_only_switches_for_the_store_with_a_converted_book(self):
+        from tempfile import TemporaryDirectory
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_order, make_user
+        from stores.models import StoreDomain
+        from wallet.precision_upgrade import convert_live_wallets
+
+        left, right = self.stores
+        self.seed(left)
+        self.seed(right)
+        with store_context(left):
+            convert_live_wallets()
+        self.enterContext(override_settings(WALLET_HUNDREDTHS_API_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        for store, hostname, expected in ((left, 'sl.esports.club', 1500), (right, 'xa.esports.club', 150)):
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                boss = make_user()
+                account = get_or_create_account_for_legacy_user(boss)
+                row = make_order(boss, customer_account=account, amount=150, original_amount=150, payment_status='UNPAID')
+                token, _ = issue_account_tokens(account)
+            client = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+            response = client.get(f'/api/orders/orders/{row.pk}/')
+            self.assertEqual(response.data['code'], 0, response.data)
+            data = response.data['data']
+            self.assertEqual(data['amount'], expected)
+            self.assertEqual(data.get('coin_units_per_coin'), 100 if store == left else None)
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

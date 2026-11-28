@@ -122,6 +122,8 @@ class StaffOrderExportViewTest(APITestCase):
 
     @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_export_keeps_whole_coin_values_after_order_unit_cutover(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
         OrderRefund.objects.create(order=self.completed, amount=108, reason='核对导出的退款金额')
         data, _ = self.parse(self.exporter.get(self.url, {'order_no_exact': self.completed.order_no}))
         self.assertEqual((data['原价（店币）'], data['成交金额（店币）']), ('120', '100'))
