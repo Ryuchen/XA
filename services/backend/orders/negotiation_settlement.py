@@ -568,10 +568,14 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     if set(execution.unaffected_report_evidence) - unaffected_keys:
         raise SettlementError('未受影响陪玩的报单凭证异常')
     unaffected_income = sum(row.provider_income for row in rows if row.provider_account_id not in by_account)
+    net_funding = convert_coin_units(order.amount - refund_amount, LEGACY_COIN_UNITS, burden_units)
+    selected_principal = (execution.proposal.precise_basis or {}).get('selected_principal')
+    if selected_principal and selected_principal['version'] == 2:
+        net_funding = selected_principal['principal_hundredths'] - convert_coin_units(
+            refund_amount, LEGACY_COIN_UNITS, burden_units)
     if (sum(row.retained_income for row in affected) + net_store_income + convert_coin_units(
             unaffected_income + net_inviter_commission + execution.rounding_to_store_units,
-            LEGACY_COIN_UNITS, burden_units) != convert_coin_units(
-                order.amount - refund_amount, LEGACY_COIN_UNITS, burden_units) + recovered_amount):
+            LEGACY_COIN_UNITS, burden_units) != net_funding + recovered_amount):
         raise SettlementError('协商退款后的收益不守恒')
     from .aftersale_scope import applies_to
     open_cases = list(order.aftersales.filter(status='OPEN'))

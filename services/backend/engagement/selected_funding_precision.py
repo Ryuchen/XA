@@ -91,14 +91,16 @@ def verify_sources(order, payment, *, lock=False, fully_refunded=False):
     return {kind: sum(row.amount for row in rows if row.kind == kind) for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
 
 
-def verify_principal_for_negotiation(order, payment, *, returned=0, lock=False):
+def verify_principal_for_negotiation(order, payment, *, returned=0, lock=False, allow_mixed=False):
     """Check the paid receipt and the exact FIFO prefix already restored."""
     from .funding_plan import FundingPlanError, RefundablePart, plan_refund
     rows = _paid_rows(order, payment, lock=lock)
-    if any(row.kind != 'PREPAID' for row in rows):
+    if not allow_mixed and any(row.kind != 'PREPAID' for row in rows):
         raise ValidationError('当前百分位选择式协商只支持原付款全部来自本金')
     if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in rows):
         raise ValidationError('已实扣的原本金批次记账单位待核对')
+    if returned > sum(row.amount for row in rows if row.kind == 'PREPAID'):
+        raise ValidationError('百分位协商实退金额超过原本金')
     try:
         expected = plan_refund([RefundablePart(row.pk, row.kind, row.amount) for row in rows],
                                returned, units=COIN_HUNDREDTHS)

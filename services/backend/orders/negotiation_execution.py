@@ -482,7 +482,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         remark=f'协商退款：{order.order_no}')
     if selected_principal:
         from engagement.funding_wallet import refund_locked_order_funding
-        refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment)
+        refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment,
+                                    allow_mixed_principal_refund=selected_principal['version'] == 2)
         refund.customer_transaction = customer_tx
     elif precise:
         from engagement.default_funding_refunds import refund_default_sources
@@ -503,7 +504,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         if proposal.precise_basis.get('fixed_commission'):
             refund.benefit_effects[FIXED_REFUND_VERSION] = 1
         if selected_principal:
-            refund.benefit_effects[SELECTED_PRINCIPAL_REFUND_VERSION] = 1
+            refund.benefit_effects[SELECTED_PRINCIPAL_REFUND_VERSION] = selected_principal['version']
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
     if proposal.refund_units == order.amount:

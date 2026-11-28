@@ -213,7 +213,8 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
         return plan
 
 
-def refund_locked_order_funding(order, wallet, amount, *, verified_precise_wallet=False, selected_principal_payment=None):
+def refund_locked_order_funding(order, wallet, amount, *, verified_precise_wallet=False, selected_principal_payment=None,
+                                allow_mixed_principal_refund=False):
     """Restore this order's original source lots; caller credits the wallet."""
     _in_transaction()
     with transaction.atomic():
@@ -231,7 +232,8 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
             raise ValidationError('订单资金来源的退款单位待核对')
         if source_units > wallet.coin_units_per_coin:
             raise ValidationError('原付款单位高于当前钱包，请先核对')
-        rows = (verify_principal_for_negotiation(order, selected_principal_payment, lock=True)
+        rows = (verify_principal_for_negotiation(order, selected_principal_payment, lock=True,
+                                                allow_mixed=allow_mixed_principal_refund)
                 if principal_negotiation else list(order.funding_allocations.select_for_update().order_by('id')))
         if not rows or sum(row.amount for row in rows) != convert_coin_units(order.amount, LEGACY_COIN_UNITS, source_units):
             raise ValidationError('订单资金来源不完整，请先核对')
@@ -240,6 +242,8 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
                                    for row in rows], convert_coin_units(amount, LEGACY_COIN_UNITS, source_units), units=source_units)
         except FundingPlanError as exc:
             raise ValidationError(str(exc)) from exc
+        if principal_negotiation and any(targets[row.pk] for row in rows if row.kind != 'PREPAID'):
+            raise ValidationError('百分位协商须按原本金退回，赠送和赔付仍保留原扣款')
         lots = {lot.pk: lot for lot in PointFundingLot.objects.select_for_update().filter(
             pk__in={row.lot_id for row in rows}, account_id=order.customer_account_id).order_by('id')}
         if len(lots) != len({row.lot_id for row in rows}):
@@ -250,6 +254,8 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
         for row in rows:
             row.lot = lots[row.lot_id]
         validate_order_funding_sources(order, rows)
+        if principal_negotiation and any(lot.coin_units_per_coin != source_units for lot in lots.values()):
+            raise ValidationError('原本金批次记账单位待核对')
         for row in rows:
             delta = targets[row.pk]
             if not delta:

@@ -108,19 +108,24 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
     requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     to_reconcile = requested_hundredths if refund else 0
+    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    principal = paid
     sources = None
     if selected:
         from engagement.models import PointLedger
         if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
-        sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock)
+        sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
+                                                   allow_mixed=partial and not fixed)
+        principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
+        if requested_hundredths > principal:
+            raise ValidationError('百分位协商实退金额超过原本金')
     if not refund:
         try:
             verify_plan(order, plan, assignments)
         except SettlementError as exc:
             raise ValidationError('百分位原分账待核对') from exc
-    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed_deduction = convert_coin_units(legacy_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     provider_amount = compute_provider_income(paid, mode, rate, fixed_deduction)
     retained = provider_amount - requested_hundredths
@@ -128,7 +133,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
     share = plan.shares.filter(assignment=assignment).first()
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
-            or plan.shop_income != paid - provider_amount or plan.shop_transaction_id or plan.finalized_at
+            or plan.shop_income != principal - provider_amount or plan.shop_transaction_id or plan.finalized_at
             or plan.paid_amount != paid
             or share.posted_at or share.income_transaction_id or share.settlement_base != paid
             or share.commission_type != mode or share.commission_fixed != fixed_deduction
@@ -161,6 +166,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             result['fixed_commission'] = {'deduction': fixed_deduction, 'rule': share.fixed_rule, **cycles}
     if selected:
         result['selected_principal'] = {'version': 1, **cycles}
+        if principal < paid:
+            result['selected_principal'].update(version=2, principal_hundredths=principal,
+                gift_hundredths=sum(row.amount for row in sources if row.kind == 'GIFT'),
+                compensation_hundredths=sum(row.amount for row in sources if row.kind == 'COMPENSATION'))
         result['sources'] = fingerprint_rows(sources)
     else:
         snapshot = verify_default_principal_posting(order, payment.wallet)
@@ -237,11 +246,11 @@ def verify_refund(execution):
     basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
-    selected = bool(basis.get('selected_principal'))
+    selected = basis.get('selected_principal')
     effects = refund.benefit_effects
     if (basis != proposal.precise_basis or not isinstance(effects, dict)
             or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)
-            or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != 1 if selected
+            or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != selected['version'] if selected
                 else SELECTED_PRINCIPAL_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0

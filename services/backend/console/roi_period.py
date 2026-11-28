@@ -341,9 +341,15 @@ def ordinary_negotiation_cost(order, start, end):
                 units = terms_unit(execution.proposal.precise_basis)
                 original_income = (order.precise_settlement.shares.get().provider_income
                                    if units == COIN_HUNDREDTHS else order.provider_income)
-                return {'provider': (original_income if start <= payment.created_at < end else 0)
+                paid_in_period = start <= payment.created_at < end
+                selected = execution.proposal.precise_basis.get('selected_principal')
+                gift_compensation = 0
+                if paid_in_period and selected and selected['version'] == 2:
+                    gift_compensation = convert_coin_units(selected['gift_hundredths'] + selected['compensation_hundredths'],
+                                                           COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+                return {'provider': (original_income if paid_in_period else 0)
                                     - (sum(share.burden for share in shares) if start <= refund_at < end else 0),
-                        'referral': 0, 'gift_compensation': 0,
+                        'referral': 0, 'gift_compensation': gift_compensation,
                         **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}
         except (ValidationError, DjangoValidationError):
             return None
