@@ -392,9 +392,11 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     from .points_followup_termination import endpoint_available
                     points_followup_execution = endpoint_available(latest.points_terms.prior_refund_id)
             from .precise_negotiation import applies as precise_applies
+            from .legacy_negotiation_wallet import uses_current_proposal_api
             from wallet.money import COIN_HUNDREDTHS
             return Response({'code':0, 'data':{'version':version,
-                **({'coin_units_per_coin': COIN_HUNDREDTHS} if precise_applies(case.order) else {}),
+                **({'coin_units_per_coin': COIN_HUNDREDTHS} if precise_applies(case.order)
+                    or uses_current_proposal_api(case.order) else {}),
                 'proposal':proposals.serialize(latest, actor=request.account, staff=True) if latest else None,
                 'followup_preview_only':followup_only,
                 'execution_available':bool(not followup_only and authorized_refund(request.account) and
@@ -427,6 +429,16 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             result = preview(order, proposals._scope(order, case), amount)
             basis = result.pop('precise_basis')
             return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, basis,
+                amount_fields=('refund_units', 'rounding_to_store_units'), row_field='provider_terms',
+                row_amount_fields=('retained_units', 'original_income_units', 'burden_units', 'additional_units'))})
+        from .legacy_negotiation_wallet import require_pending_coverage, uses_current_proposal_api
+        if uses_current_proposal_api(order):
+            from wallet.money import COIN_HUNDREDTHS
+            units = serializers.IntegerField().run_validation(request.query_params.get('coin_units_per_coin'))
+            amount = precise_negotiation.request_amount(order, requested, units, api_units=COIN_HUNDREDTHS)
+            result = preview(order, proposals._scope(order, case), amount)
+            require_pending_coverage(result)
+            return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, None, api_units=COIN_HUNDREDTHS,
                 amount_fields=('refund_units', 'rounding_to_store_units'), row_field='provider_terms',
                 row_amount_fields=('retained_units', 'original_income_units', 'burden_units', 'additional_units'))})
         from .subsidy_agreement import applies as is_subsidy
@@ -630,6 +642,34 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, calculated['precise_basis'],
                 amount_fields=('refund_units',), row_field='providers',
                 row_amount_fields=('pending_income_units', 'wallet_units', 'deposit_units', 'shortfall_units'))})
+        from .legacy_negotiation_wallet import has_supported_wallet, require_pending_coverage, uses_current_proposal_api
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        raw_units = request.query_params.get('coin_units_per_coin')
+        units = serializers.IntegerField().run_validation(raw_units) if raw_units is not None else LEGACY_COIN_UNITS
+        _, proposal = proposals.latest_for_case(case)
+        original_units = (proposal.api_coin_units_per_coin or LEGACY_COIN_UNITS) if proposal else LEGACY_COIN_UNITS
+        signed = (proposal and proposal.precise_basis is None and proposal.status == 'ACCEPTED'
+                  and units == original_units and requested == convert_coin_units(
+                      proposal.refund_units, LEGACY_COIN_UNITS, original_units)
+                  and (proposal.api_coin_units_per_coin or has_supported_wallet(order)))
+        if signed or uses_current_proposal_api(order):
+            if signed:
+                proposals._verified(case, proposal)
+                proposals._decisions(case, proposal)
+                result = funding_preview(order, proposal.provider_terms)
+                amount, api_units = proposal.refund_units, proposal.api_coin_units_per_coin
+            else:
+                api_units = COIN_HUNDREDTHS
+                amount = precise_negotiation.request_amount(order, requested, units, api_units=api_units)
+                calculated = preview(order, proposals._scope(order, case), amount)
+                require_pending_coverage(calculated)
+                result = funding_preview(order, calculated['provider_terms'])
+            result['refund_units'] = amount
+            return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, None, api_units=api_units,
+                amount_fields=('refund_units',), row_field='providers',
+                row_amount_fields=('pending_income_units', 'wallet_units', 'deposit_units', 'shortfall_units'))})
+        if units != LEGACY_COIN_UNITS:
+            raise serializers.ValidationError('协商金额单位待核对')
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(order):
             from .models import OrderOriginalShareTransfer
@@ -1228,7 +1268,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 result.update(coin_units_per_coin=LEGACY_COIN_UNITS, proposal_id=receipt.proposal_id,
                               customer_transaction_id=credit.pk, wallet_amount=credit.amount,
                               wallet_coin_units_per_coin=credit.coin_units_per_coin)
-        return Response({'code':0, 'data':project_amounts(result, basis, amount_fields=('refund_units',)),
+        return Response({'code':0, 'data':project_amounts(result, basis, api_units=receipt.proposal.api_coin_units_per_coin,
+            amount_fields=('refund_units',)),
             'msg':'协商终止已完成' if zero else '协商退款已完成'})
 
     @action(detail=False, methods=['post'], url_path='open-negotiation')

@@ -16,6 +16,7 @@ class NegotiationProposal(models.Model):
     ordinary_segment_pending_plan = models.JSONField(null=True, blank=True)
     ordinary_paid_settlement_snapshot = models.JSONField(null=True, blank=True)
     precise_basis = models.JSONField(null=True, editable=False)
+    api_coin_units_per_coin = models.PositiveSmallIntegerField(null=True, editable=False)
     explanation = models.TextField()
     terms_hash = models.CharField(max_length=64)
     status = models.CharField(max_length=12, default='PENDING', choices=[
@@ -28,6 +29,8 @@ class NegotiationProposal(models.Model):
             models.UniqueConstraint(fields=['case', 'version'], name='neg_proposal_case_version_uniq'),
             models.UniqueConstraint(fields=['case', 'request_id'], name='neg_proposal_case_request_uniq'),
             models.CheckConstraint(condition=models.Q(version__gte=1), name='neg_proposal_version_positive'),
+            models.CheckConstraint(condition=models.Q(api_coin_units_per_coin__isnull=True)
+                | models.Q(api_coin_units_per_coin=100, precise_basis__isnull=True), name='neg_proposal_api_coin_units'),
             models.CheckConstraint(condition=models.Q(status__in=['PENDING', 'ACCEPTED', 'REJECTED', 'SUPERSEDED']),
                                    name='neg_proposal_status_valid'),
         ]

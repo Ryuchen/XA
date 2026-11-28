@@ -20,8 +20,8 @@ def applies(order):
     return OrderPreciseSettlement.objects.filter(order=order).exists()
 
 
-def request_amount(order, amount, units):
-    if not applies(order):
+def request_amount(order, amount, units, *, api_units=None):
+    if api_units is None and not applies(order):
         if units not in (None, LEGACY_COIN_UNITS):
             raise ValidationError('协商金额单位待核对')
         return amount
@@ -52,10 +52,10 @@ def agreement_cycles(basis):
     return (basis.get('selected_principal') or basis.get('fixed_commission')) if isinstance(basis, dict) else None
 
 
-def project_amounts(result, basis, *, amount_fields=(), row_field=None, row_amount_fields=()):
-    if basis is None:
+def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_field=None, row_amount_fields=()):
+    if basis is None and api_units is None:
         return result
-    units = basis['coin_units_per_coin']
+    units = api_units if api_units is not None else basis['coin_units_per_coin']
     result = {**result, 'coin_units_per_coin': units}
     for name in amount_fields:
         if name in result:

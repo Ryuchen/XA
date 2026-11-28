@@ -1238,8 +1238,20 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
-                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_legacy_signed_partial_refund_posts_in_hundredths_after_wallet_cutover(self):
+        self.exercise_legacy_partial_refund_after_cutover()
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_legacy_payment_new_proposal_accepts_the_switched_api_amounts(self):
+        self.exercise_legacy_partial_refund_after_cutover(propose_after_cutover=True)
+
+    def exercise_legacy_partial_refund_after_cutover(self, *, propose_after_cutover=False):
         from django.db.models import F
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import period_revenue
@@ -1281,27 +1293,85 @@ class MaturedSettlementRealTest(APITestCase):
             'reason': '钱包升级前的原协商', 'client_request_id': 'old-wallet-agreement-case',
         }, format='json'))
         endpoint = f'/api/admin/aftersales/{case["id"]}/'
-        proposal = self.ok(self.client.post(endpoint + 'negotiation-proposal/', {
-            'request_id': 'old-wallet-agreement', 'expected_version': 0, 'refund_units': 20,
-            'provider_terms': [{'account_id': profile.account_id, 'retained_units': 120}],
-            'explanation': '按原本金退回实际未提供的服务',
-        }, format='json'))
-        for user in (self.boss, self.provider):
-            self.login(user)
-            self.ok(self.client.post(prefix + 'negotiation-proposal/', {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
-        signed = NegotiationProposal.objects.get(pk=proposal['id'])
-        self.assertIsNone(signed.precise_basis)
-
         recipient = get_wallet(account_id=profile.account_id, user_id=profile.user_id)
         shop = get_platform_wallet()
         shop_before = shop.balance * 10
-        Wallet.objects.filter(pk__in=(pay.wallet_id, recipient.pk, shop.pk)).update(coin_units_per_coin=100,
-            balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10,
-            total_recharge=F('total_recharge') * 10, total_gift=F('total_gift') * 10)
-        PointFundingLot.objects.filter(account_id=order.customer_account_id).update(coin_units_per_coin=100,
-            remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10)
-        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+
+        def switch_wallets():
+            Wallet.objects.filter(pk__in=(pay.wallet_id, recipient.pk, shop.pk)).update(coin_units_per_coin=100,
+                balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10,
+                total_recharge=F('total_recharge') * 10, total_gift=F('total_gift') * 10)
+            PointFundingLot.objects.filter(account_id=order.customer_account_id).update(coin_units_per_coin=100,
+                remaining=F('remaining') * 10, gift_remaining=F('gift_remaining') * 10)
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+
+        proposal_path = endpoint + 'negotiation-proposal/'
+        unit_params = {'coin_units_per_coin': 100} if propose_after_cutover else {}
+        display_amount = 200 if propose_after_cutover else 20
+        display_income = 1200 if propose_after_cutover else 120
+        if propose_after_cutover:
+            switch_wallets()
+            editor = self.ok(self.client.get(proposal_path))
+            self.assertEqual(editor['coin_units_per_coin'], 100)
+            estimate = self.ok(self.client.get(endpoint + 'negotiation-preview/', {'refund_units': 200, **unit_params}))
+            self.assertEqual((estimate['coin_units_per_coin'], estimate['refund_units'],
+                              estimate['provider_terms'][0]['retained_units']), (100, 200, 1200))
+            funding = self.ok(self.client.get(endpoint + 'negotiation-funding/', {'refund_units': 200, **unit_params}))
+            self.assertEqual((funding['coin_units_per_coin'], funding['refund_units'],
+                              funding['providers'][0]['pending_income_units']), (100, 200, 200))
+        proposal_body = {
+            'request_id': 'old-wallet-agreement', 'expected_version': 0, 'refund_units': display_amount,
+            'provider_terms': [{'account_id': profile.account_id, 'retained_units': display_income}],
+            'explanation': '按原本金退回实际未提供的服务',
+            **unit_params,
+        }
+        if propose_after_cutover:
+            wrong_units = self.client.post(proposal_path, {**proposal_body, 'coin_units_per_coin': 10}, format='json')
+            self.assertNotEqual(wrong_units.data['code'], 0, wrong_units.data)
+            self.assertFalse(NegotiationProposal.objects.exists())
+        proposal = self.ok(self.client.post(proposal_path, proposal_body, format='json'))
+        self.assertEqual((proposal['refund_units'], proposal.get('coin_units_per_coin', 10)),
+                         (display_amount, 100 if propose_after_cutover else 10))
+        for user in (self.boss, self.provider):
+            self.login(user)
+            accepted = self.ok(self.client.post(prefix + 'negotiation-proposal/',
+                {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+            self.assertEqual(accepted['refund_units'], display_amount)
+        signed = NegotiationProposal.objects.get(pk=proposal['id'])
+        self.assertIsNone(signed.precise_basis)
+        self.assertEqual(signed.api_coin_units_per_coin, 100 if propose_after_cutover else None)
+        self.assertEqual((signed.refund_units, signed.provider_terms[0]['retained_units']), (20, 120))
+        if not propose_after_cutover:
+            switch_wallets()
         self.login(self.admin)
+        recovered = self.ok(self.client.post(proposal_path, proposal_body, format='json'))
+        self.assertEqual((recovered['id'], recovered['refund_units'], recovered.get('coin_units_per_coin', 10)),
+                         (signed.pk, display_amount, 100 if propose_after_cutover else 10))
+        editor = self.ok(self.client.get(proposal_path))
+        self.assertEqual((editor['coin_units_per_coin'], editor['proposal']['refund_units'],
+                          editor['proposal'].get('coin_units_per_coin', 10)),
+                         (100, display_amount, 100 if propose_after_cutover else 10))
+        funding = self.ok(self.client.get(endpoint + 'negotiation-funding/', {'refund_units': display_amount, **unit_params}))
+        self.assertEqual((funding['refund_units'], funding.get('coin_units_per_coin', 10)),
+                         (display_amount, 100 if propose_after_cutover else 10))
+        with transaction.atomic():
+            SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).update(value='unknown')
+            self.assertEqual(self.ok(self.client.post(proposal_path, proposal_body, format='json')), recovered)
+            self.assertEqual(self.ok(self.client.get(endpoint + 'negotiation-funding/', {
+                'refund_units': display_amount, **unit_params,
+            }))['refund_units'], display_amount)
+            transaction.set_rollback(True)
+        if propose_after_cutover:
+            same_economics = {**proposal_body, 'refund_units': 20, 'coin_units_per_coin': 10,
+                              'provider_terms': [{'account_id': profile.account_id, 'retained_units': 120}]}
+            conflict = self.client.post(proposal_path, same_economics, format='json')
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+            with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+                self.assertEqual(self.ok(self.client.post(proposal_path, proposal_body, format='json')), recovered)
+                persisted_funding = self.ok(self.client.get(endpoint + 'negotiation-funding/', {
+                    'refund_units': 200, **unit_params,
+                }))
+                self.assertEqual((persisted_funding['coin_units_per_coin'], persisted_funding['refund_units']), (100, 200))
         execute = endpoint + 'negotiation-execution/'
         request = {'proposal_id': proposal['id'], 'client_request_id': 'old-wallet-agreement-execute'}
         lot = order.funding_allocations.get().lot
@@ -1317,7 +1387,7 @@ class MaturedSettlementRealTest(APITestCase):
         credit = verify_refund_wallet_event(refund)
         self.assertEqual((refund.amount, credit.amount, credit.coin_units_per_coin), (20, 200, 100))
         self.assertEqual((result['refund_units'], result['coin_units_per_coin'], result['wallet_amount'],
-                          result['wallet_coin_units_per_coin']), (20, 10, 200, 100))
+                          result['wallet_coin_units_per_coin']), (display_amount, 100 if propose_after_cutover else 10, 200, 100))
         self.assertEqual(order.funding_allocations.get().refunded_amount, 20)
         self.assertEqual(Wallet.objects.get(pk=pay.wallet_id).balance, buyer_before + 200)
         self.assertEqual(PointFundingLot.objects.get(pk=lot.pk).remaining, lot.remaining + 200)
@@ -1336,6 +1406,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          [('PAY', -150, 10), ('REFUND', 200, 100), ('INCOME', 1200, 100), ('SHOP_INCOME', 100, 100)])
         self.assertEqual(self.ok(self.client.get(execute, request)), result)
+        self.assertEqual(self.ok(self.client.post(proposal_path, proposal_body, format='json')), recovered)
         end = timezone.now() + timedelta(seconds=1)
         revenue = period_revenue(pay.created_at, end)
         self.assertEqual((revenue['paid_units'], revenue['refunded_units'], revenue['invalid_order_ids']), (150, 20, []))

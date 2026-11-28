@@ -31,29 +31,72 @@ def has_cutover_refund(order):
         negotiation_execution__customer_transaction__coin_units_per_coin=COIN_HUNDREDTHS)).exists()
 
 
-def basis_for(order, proposal, wallet, *, refund=None):
+def _supported_original_order(order):
     from .models import (OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderPointsFundingAllocation,
                          OrderPrestartHandoff, OrderStatusLog)
+    from .points_service_payment import needs_integrated_processing
 
-    amount = proposal.refund_units
-    payments = list(order.transactions.select_for_update().filter(tx_type=Transaction.TxType.PAY).order_by('pk')[:2])
-    assignments = list(order.providers.order_by('pk')[:2])
-    terms = order.funding_terms
-    if (proposal.precise_basis is not None or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL or order.service_clock_version is None
-            or order.required_provider_count != 1 or len(assignments) != 1 or len(payments) != 1
-            or not isinstance(terms, dict) or terms.get('coin_units_per_coin', LEGACY_COIN_UNITS) != LEGACY_COIN_UNITS
-            or not 0 < amount < order.amount or order.original_amount != order.amount or not order.in_service_at
-            or order.is_gift_snapshot or order.source_order_id or order.inviter_id or order.inviter_account_id or order.inviter_commission
+    if (order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED) or not order.in_service_at
+            or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL or not isinstance(order.funding_terms, dict)
+            or order.funding_terms.get('coin_units_per_coin', LEGACY_COIN_UNITS) != LEGACY_COIN_UNITS
+            or order.is_gift_snapshot or order.source_order_id or order.required_provider_count != 1
+            or order.original_amount != order.amount or order.commission_type != 'PERCENT'
+            or order.service_clock_version is None or needs_integrated_processing(order)
+            or order.inviter_account_id or order.inviter_id or order.inviter_commission or hasattr(order, 'reservation')
             or order.point_allocations.exists() or hasattr(order, 'default_points_snapshot') or hasattr(order, 'precise_settlement')
-            or hasattr(order, 'reservation') or order.addon_intents.filter(payment__isnull=False).exists()
+            or order.addon_intents.filter(payment__isnull=False).exists()
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
-            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
-            or not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN, operator_account_id=order.customer_account_id,
-                from_status=order.Status.PENDING, to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()
+            or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()):
+        return False
+    return order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN, operator_account_id=order.customer_account_id,
+        from_status=order.Status.PENDING, to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()
+
+
+def has_supported_wallet(order):
+    """Identify orders eligible for a new first partial refund, independent of editor settings."""
+    if not _supported_original_order(order) or order.settled_at or order.consumption_confirmed_at or order.refund_records.exists():
+        return False
+    payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY).select_related('wallet')[:2])
+    if len(payments) != 1:
+        return False
+    payment = payments[0]
+    sources = list(order.funding_allocations.select_related('lot'))
+    return bool(payment.status == Transaction.Status.SUCCESS and not payment.reversal_of_id and not payment.reversals.exists()
+        and (payment.wallet.account_id, payment.wallet.user_id) == (order.customer_account_id, order.customer_id)
+        and payment.wallet.coin_units_per_coin == COIN_HUNDREDTHS and payment.coin_units_per_coin == LEGACY_COIN_UNITS
+        and payment.amount == -order.amount and payment.balance_after == payment.balance_before + payment.amount
+        and sum(row.amount for row in sources) == order.amount and all(row.kind == 'PREPAID' and not row.refunded_amount
+            and row.lot.account_id == order.customer_account_id and row.lot.coin_units_per_coin == COIN_HUNDREDTHS for row in sources))
+
+
+def uses_current_proposal_api(order):
+    from .amount_contract import order_amount_units
+
+    if not has_supported_wallet(order):
+        return False
+    try:
+        return order_amount_units() == COIN_HUNDREDTHS
+    except ValueError as exc:
+        raise ValidationError('当前门店记账单位待核对') from exc
+
+
+def require_pending_coverage(calculation):
+    terms = calculation['provider_terms']
+    amount = calculation['refund_units']
+    if (len(terms) != 1 or calculation['rounding_to_store_units'] or not 0 < amount < terms[0]['original_income_units']
+            or terms[0]['burden_units'] != amount or terms[0]['additional_units']):
+        raise ValidationError('旧付款的新协商须由本人原待结收益覆盖部分退款')
+
+
+def basis_for(order, proposal, wallet, *, refund=None):
+    amount = proposal.refund_units
+    payments = list(order.transactions.select_for_update().filter(tx_type=Transaction.TxType.PAY).order_by('pk')[:2])
+    assignments = list(order.providers.order_by('pk')[:2])
+    if (proposal.precise_basis is not None or not _supported_original_order(order)
+            or len(assignments) != 1 or len(payments) != 1 or not 0 < amount < order.amount
             or (not refund and (order.settled_at or order.consumption_confirmed_at or order.refund_records.exists()))):
         raise ValidationError('旧协商按百分位返款的原付款范围待核对')
     payment, assignment = payments[0], assignments[0]

@@ -4,7 +4,7 @@ import hashlib
 import json
 from django.conf import settings
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
@@ -14,6 +14,10 @@ from console.permissions import get_account_permissions, is_console_account
 from .points_business_access import scoped_refund_case_operation
 from .models import AfterSale, NegotiationDecision, NegotiationProposal, Order
 from .notifier import notify_order_update
+
+
+class NegotiationProposalConflict(APIException):
+    status_code = 409
 
 
 def enabled():
@@ -204,7 +208,7 @@ def _episode(case, proposal):
 
 
 def _digest(case, version, scope, refund_units, terms, explanation, segments=None, ordinary_segment_plan=None,
-            ordinary_paid_snapshot=None, precise_basis=None):
+            ordinary_paid_snapshot=None, precise_basis=None, api_units=None):
     payload = {'case':case.pk, 'opened_at':case.created_at.isoformat(), 'case_request_id':case.client_request_id,
                'version':version, 'scope':scope, 'refund_units':refund_units,
                'provider_terms':terms, 'explanation':explanation, 'affected_segment_ids':segments}
@@ -214,6 +218,8 @@ def _digest(case, version, scope, refund_units, terms, explanation, segments=Non
         payload['ordinary_paid_settlement_snapshot'] = ordinary_paid_snapshot
     if precise_basis is not None:
         payload['precise_basis'] = precise_basis
+    if api_units is not None:
+        payload['api_coin_units_per_coin'] = api_units
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -225,7 +231,7 @@ def _verified(case, proposal):
             or not _episode(case, proposal) or proposal.terms_hash != _digest(case, proposal.version,
             proposal.affected_accounts, proposal.refund_units, proposal.provider_terms, proposal.explanation,
             proposal.affected_segment_ids, proposal.ordinary_segment_pending_plan,
-            proposal.ordinary_paid_settlement_snapshot, proposal.precise_basis)):
+            proposal.ordinary_paid_settlement_snapshot, proposal.precise_basis, proposal.api_coin_units_per_coin)):
         raise ValidationError('方案内容或所属售后已变化，请联系客户服务核对')
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(case.order):
@@ -352,7 +358,8 @@ def serialize(proposal, *, actor, staff=False):
             **({'request_id':proposal.request_id, 'created_by_id':proposal.created_by_id} if staff else {}),
             'decisions':[{'account_id':row.account_id, 'role':row.role, 'accepted':row.accepted,
                           'decided_at':row.decided_at} for row in visible_decisions]}
-    return project_amounts(result, proposal.precise_basis, amount_fields=('refund_units', 'rounding_to_store_units'),
+    return project_amounts(result, proposal.precise_basis, api_units=proposal.api_coin_units_per_coin,
+                           amount_fields=('refund_units', 'rounding_to_store_units'),
                            row_field='provider_terms', row_amount_fields=(
                                'retained_units', 'original_income_units', 'burden_units', 'additional_units'))
 
@@ -498,6 +505,30 @@ def _proposal_calculation(order, case, scope, refund_units, requested_terms=None
     return preview(order, scope, refund_units), None
 
 
+def _replay_cutover_proposal(case, previous, *, actor, expected_version, refund_units, provider_terms, explanation, units):
+    from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+
+    if not _episode(case, previous) or previous.created_by_id != actor.pk:
+        raise NegotiationProposalConflict('操作凭证已用于其他售后轮次或经办人')
+    _verified(case, previous)
+    original_units = previous.api_coin_units_per_coin or LEGACY_COIN_UNITS
+    if units is None:
+        units = LEGACY_COIN_UNITS
+    if type(units) is not int or units != original_units:
+        raise NegotiationProposalConflict('操作凭证已用于其他金额单位，请按原请求重试')
+    submitted = _terms(provider_terms, previous.affected_accounts, limit=coin_amount_limit(original_units))
+    expected = [{'account_id': item['account_id'], 'retained_units': convert_coin_units(
+        item['retained_units'], LEGACY_COIN_UNITS, original_units)} for item in previous.provider_terms]
+    if (previous.version != expected_version + 1
+            or refund_units != convert_coin_units(previous.refund_units, LEGACY_COIN_UNITS, original_units)
+            or submitted != expected or previous.explanation != explanation.strip()
+            or previous.affected_segment_ids != case.affected_segment_ids
+            or NegotiationProposal.objects.filter(case=case, version__gt=previous.version).exists()):
+        raise NegotiationProposalConflict('操作凭证已用于其他方案，请刷新核对')
+    _decisions(case, previous, lock=True)
+    return previous
+
+
 @transaction.atomic
 @scoped_refund_case_operation
 def create(case_id, *, actor, request_id, expected_version, refund_units, provider_terms, explanation,
@@ -511,13 +542,21 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         raise ValidationError('协商方案格式无效')
     order, case = _lock_case(case_id)
     from .precise_negotiation import applies as precise_applies, request_amount
-    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit
+    from .legacy_negotiation_wallet import (has_cutover_refund, has_supported_wallet,
+        require_pending_coverage, uses_current_proposal_api)
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+    previous = NegotiationProposal.objects.select_for_update().filter(case=case, request_id=request_id).first()
+    if previous and previous.precise_basis is None and (
+            previous.api_coin_units_per_coin or has_cutover_refund(order) or has_supported_wallet(order)):
+        return _replay_cutover_proposal(case, previous, actor=actor, expected_version=expected_version,
+            refund_units=refund_units, provider_terms=provider_terms, explanation=explanation, units=coin_units_per_coin)
+    api_units = COIN_HUNDREDTHS if uses_current_proposal_api(order) else None
     input_units = LEGACY_COIN_UNITS
-    if precise_applies(order):
+    if precise_applies(order) or api_units:
         from .financial_lock import lock_order_money
         lock_order_money()
         input_units = COIN_HUNDREDTHS
-    refund_units = request_amount(order, refund_units, coin_units_per_coin)
+    refund_units = request_amount(order, refund_units, coin_units_per_coin, api_units=api_units)
     if refund_units > 2147483647 or refund_units % 10:
         raise ValidationError('协商方案格式无效')
     from django.conf import settings
@@ -547,15 +586,16 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     terms = _terms(provider_terms, scope, limit=coin_amount_limit(input_units))
     explanation = explanation.strip()
     calculation, assets = _proposal_calculation(order, case, scope, refund_units, terms)
+    if api_units is not None:
+        require_pending_coverage(calculation)
     verified_terms = calculation['provider_terms']
     from .points_service_payment import needs_integrated_processing
     ordinary_segment_plan = (calculation.get('segment_pending_plan') if not needs_integrated_processing(order) else None)
     ordinary_paid_snapshot = (calculation.get('ordinary_paid_settlement_snapshot')
                               if not needs_integrated_processing(order) else None)
     precise_basis = calculation.get('precise_basis')
-    if precise_basis is not None:
+    if precise_basis is not None or api_units is not None:
         from .precise_negotiation import terms_unit
-        from wallet.money import convert_coin_units
         unit = terms_unit(precise_basis)
         if unit != COIN_HUNDREDTHS:
             try:
@@ -566,7 +606,6 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     if terms != [{'account_id':item['account_id'], 'retained_units':item['retained_units']} for item in verified_terms]:
         raise ValidationError('陪玩承担及保留收益已变化，请重新计算方案')
     latest = NegotiationProposal.objects.select_for_update().filter(case=case).order_by('-version').first()
-    previous = NegotiationProposal.objects.select_for_update().filter(case=case, request_id=request_id).first()
     if previous:
         _verified(case, previous)
         from .ordinary_transfer_followup import applies as transfer_followup_applies, verify_draft_locked
@@ -608,8 +647,9 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         provider_terms=verified_terms, explanation=explanation, affected_segment_ids=case.affected_segment_ids,
         ordinary_segment_pending_plan=ordinary_segment_plan,
         ordinary_paid_settlement_snapshot=ordinary_paid_snapshot, precise_basis=precise_basis,
+        api_coin_units_per_coin=api_units,
         terms_hash=_digest(case, expected_version + 1, scope, refund_units, verified_terms, explanation,
-                           case.affected_segment_ids, ordinary_segment_plan, ordinary_paid_snapshot, precise_basis))
+                           case.affected_segment_ids, ordinary_segment_plan, ordinary_paid_snapshot, precise_basis, api_units))
     from .ordinary_transfer_addon_agreement import applies as addon_applies, bind_locked as bind_addons
     from .points_service_payment import needs_integrated_processing
     if not needs_integrated_processing(order) and addon_applies(order):
