@@ -465,7 +465,7 @@ def record_intent(round_id, actor_id, kind, request_key, payload, *, single_flow
                 team = confirm(round_.pk, team.pk, actor_id)
         probe = OrderGrabReceiptProbe.objects.create(round=round_, actor=actor, request_key=request_key,
             kind=kind, payload=payload, fingerprint=fingerprint, lower_at=lower, precision_us=precision,
-            actor_business_cycle=actor.business_cycle if kind in ('SINGLE', 'INVITE', 'CONFIRM') else None,
+            actor_business_cycle=actor.business_cycle if kind in ('SINGLE', 'INVITE', 'CONFIRM', 'BOSS_CANCEL') else None,
             invitee_business_cycle=(next(item.business_cycle for item in lifecycle_accounts
                 if item.pk == payload['partner_id']) if team_cycle_guard and kind == 'INVITE' else None),
             actor_cycle_guarded=lifecycle_guard or team_cycle_guard,

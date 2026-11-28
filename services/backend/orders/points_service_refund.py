@@ -6,6 +6,7 @@ its *coin* amount, then call this in the same tenant transaction. Failure
 must abort the whole transaction. The caller also owns status, coupons, VIP,
 earned-points reversal, provider recovery, notifications and idempotency.
 """
+from django.db.models import F, Q
 from rest_framework.exceptions import ValidationError
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
@@ -20,30 +21,36 @@ from .refund_math import RefundCalculationError, payment_refund, wallet_source_r
 
 
 ASSIGNED_CUTOVER_KEY = 'assigned_points_wallet_cutover_v1'
+SINGLE_GRAB_CUTOVER_KEY = 'single_grab_points_wallet_cutover_v1'
 
 
-def assigned_cutover_refund_ids(refunds):
+def points_cutover_refund_ids(refunds):
     marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
-              and ASSIGNED_CUTOVER_KEY in row.benefit_effects}
-    return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds],
-        coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS).values_list('refund_id', flat=True))
+              and (ASSIGNED_CUTOVER_KEY in row.benefit_effects or SINGLE_GRAB_CUTOVER_KEY in row.benefit_effects)}
+    owner_pool_return = Q(refund__client_request_id__isnull=False, refund__operator_account_id=F('refund__order__customer_account_id'),
+        refund__order__dispatch_route=Order.DispatchRoute.PUBLIC, refund__order__commission_allocation_pending=True,
+        refund__order__grab_pool_snapshot__required_provider_count=1)
+    return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]).filter(
+        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return).values_list('refund_id', flat=True))
 
 
-def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
+def _cutover_principal_basis(order, receipt, wallet, *, refund=None):
     """Bind a first full pre-service return to the original principal and points."""
     from .models import OrderPointsFundingAllocation, OrderPrestartHandoff, Reservation
 
     allocations = list(order.funding_allocations.select_for_update().select_related('lot').order_by('pk'))
     validate_order_funding_sources(order, allocations)
+    credits = order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
     if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
             or receipt.payment.wallet_id != wallet.pk or (wallet.account_id, wallet.user_id) != (order.customer_account_id, order.customer_id)
-            or order.required_provider_count != 1 or not order.provider_account_id or not order.business_cycle
+            or order.required_provider_count != 1 or not order.business_cycle
             or order.source_order_id or order.is_gift_snapshot or order.in_service_at or order.completed_at or order.settled_at
             or order.addon_intents.exists() or Reservation.objects.filter(order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or OrderPointsFundingAllocation.objects.filter(redemption=receipt).exists()
             or not receipt.paid_units or not receipt.points_hundredths or not allocations
+            or credits.count() != (1 if refund else 0)
             or sum(row.amount for row in allocations) != receipt.paid_units
             or any(row.kind != OrderFundingAllocation.Kind.PREPAID or row.lot.coin_units_per_coin != COIN_HUNDREDTHS
                    or row.refunded_amount != (row.amount if refund else 0) for row in allocations)):
@@ -53,6 +60,68 @@ def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
             'paid_units': receipt.paid_units, 'deal_units': receipt.deal_units, 'discount_units': receipt.discount_units,
             'points_hundredths': receipt.points_hundredths, 'points_config_version': receipt.config_version,
             'sources': [[row.pk, row.lot_id, row.amount] for row in allocations]}
+
+
+def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
+    if not order.provider_account_id:
+        raise ValidationError('旧积分单原指派陪玩待核对')
+    return _cutover_principal_basis(order, receipt, wallet, refund=refund)
+
+
+def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):
+    from .grab_receipt_probe import _effective_state
+    from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
+
+    try:
+        state = latest_round_state(order.pk, seats=1, lock=True)
+    except GrabRoundReviewRequired as exc:
+        raise ValidationError('旧积分单的抢单轮次待核对') from exc
+    if (not state or not probe or probe.round_id != state.round_id or probe.kind != 'BOSS_CANCEL'
+            or probe.actor_id != order.customer_account_id or probe.actor_business_cycle != order.business_cycle
+            or order.provider_account_id or order.provider_id or order.providers.exists() or order.aftersales.exists()
+            or not order.commission_allocation_pending or order.requires_boss_selection
+            or order.dispatch_route != Order.DispatchRoute.PUBLIC
+            or state.winner_id or state.status not in (('CANCELLED',) if refund else ('OPEN', 'PARKED'))
+            or _effective_state(probe, None) != 'BEFORE'
+            or (refund and (refund.operator_account_id != probe.actor_id or refund.client_request_id != probe.request_key
+                            or not probe.created_at <= refund.created_at
+                            or refund.reason != (probe.payload.get('reason') or '客户取消')))):
+        raise ValidationError('旧积分单的老板原取消登记待核对')
+    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund)
+    return {**basis, 'cancel_probe_id': probe.pk, 'cancel_round_id': probe.round_id, 'cancel_fingerprint': probe.fingerprint}
+
+
+def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
+    from .models import OrderGrabReceiptProbe
+    from .refunds import request_fingerprint
+
+    credit, refund = row.coin_transaction, row.refund
+    assigned = ASSIGNED_CUTOVER_KEY in effects
+    grabbed = SINGLE_GRAB_CUTOVER_KEY in effects
+    if (assigned == grabbed or not only_refund or not credit or not row.is_final
+            or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
+            or not order.refunded_at
+            or row.coin_units != receipt.paid_units or row.points_hundredths != receipt.points_hundredths
+            or not refund.client_request_id or refund.request_fingerprint != request_fingerprint(row.coin_units, refund.reason)
+            or not refund.created_at <= credit.created_at <= order.refunded_at):
+        raise ValidationError('旧积分单的百分位全退凭证待核对')
+    if assigned:
+        saved = effects[ASSIGNED_CUTOVER_KEY]
+        basis = assigned_cutover_basis(order, receipt, credit.wallet, refund=refund)
+        action, from_status = OrderStatusLog.Action.REFUND, Order.Status.GRABBED
+        if effects.get('points_assigned_prestart_cancel') is not True:
+            raise ValidationError('原积分退款入口待核对')
+    else:
+        saved = effects[SINGLE_GRAB_CUTOVER_KEY]
+        probe_id = saved.get('cancel_probe_id') if isinstance(saved, dict) else None
+        probe = OrderGrabReceiptProbe.objects.select_for_update().filter(pk=probe_id).first()
+        basis = single_grab_cutover_basis(order, receipt, credit.wallet, probe, refund=refund)
+        action, from_status = OrderStatusLog.Action.CANCEL, Order.Status.PENDING
+    if (saved != basis or not order.status_logs.filter(action=action, from_status=from_status,
+            to_status=Order.Status.CANCELLED, operator_id=refund.operator_id,
+            operator_account_id=refund.operator_account_id, reason=refund.reason,
+            created_at__gte=credit.created_at).exists()):
+        raise ValidationError('旧积分单的取消审计待核对')
 
 
 def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
@@ -83,23 +152,14 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
                         .exclude(pk=current_refund_id).values_list('pk', flat=True))
     if other_refunds != {row.refund_id for row in previous}:
         raise ValidationError('历史退款缺少原支付构成记录，请先核对')
+    cutover_ids = points_cutover_refund_ids([row.refund for row in previous])
     for row in previous:
         if row.refund.order_id != order.pk or row.refund.amount != row.coin_units:
             raise ValidationError('历史退款记录不一致，请先核对')
         effects = row.refund.benefit_effects
         credit_units = LEGACY_COIN_UNITS
-        if isinstance(effects, dict) and ASSIGNED_CUTOVER_KEY in effects:
-            if (len(previous) != 1 or not row.coin_transaction_id or not row.is_final
-                    or effects.get('points_assigned_prestart_cancel') is not True
-                    or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
-                    or row.coin_units != receipt.paid_units or row.points_hundredths != receipt.points_hundredths
-                    or row.coin_transaction.created_at < row.refund.created_at
-                    or effects[ASSIGNED_CUTOVER_KEY] != assigned_cutover_basis(order, receipt, row.coin_transaction.wallet, refund=row.refund)
-                    or not order.status_logs.filter(action=OrderStatusLog.Action.REFUND, from_status=Order.Status.GRABBED,
-                        to_status=Order.Status.CANCELLED, operator_id=row.refund.operator_id,
-                        operator_account_id=row.refund.operator_account_id, reason=row.refund.reason,
-                        created_at__gte=row.coin_transaction.created_at).exists()):
-                raise ValidationError('旧积分单的百分位全退凭证待核对')
+        if row.refund_id in cutover_ids:
+            _verify_cutover_refund(order, receipt, row, effects if isinstance(effects, dict) else {}, only_refund=len(previous) == 1)
             credit_units = COIN_HUNDREDTHS
         if row.coin_units and (not row.coin_transaction_id or row.coin_transaction.order_id != order.pk
                 or row.coin_transaction.wallet_id != receipt.payment.wallet_id
@@ -199,7 +259,7 @@ def verify_refund_history_locked(refund_id):
     return found
 
 
-def refund_assets_locked(*, order_id, refund_id, equivalent_units, assigned_wallet_basis=None):
+def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutover_basis=None, grab_cancel_probe=None):
     if not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分订单退款必须在门店事务内执行')
     order = Order.objects.select_for_update().get(pk=order_id)
@@ -222,10 +282,12 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, assigned_wall
         raise ValidationError('退款店币与原支付构成不一致，请重新核对')
     if receipt.payment.wallet_id != wallet.pk:
         raise ValidationError('原付款钱包与退款账号不一致，请先核对')
-    if assigned_wallet_basis is not None:
+    if wallet_cutover_basis is not None:
+        expected = (single_grab_cutover_basis(order, receipt, wallet, grab_cancel_probe)
+                    if grab_cancel_probe is not None else assigned_cutover_basis(order, receipt, wallet))
         if (not wallet.is_active or not plan.is_final or plan.coin_units != receipt.paid_units
                 or plan.point_hundredths != receipt.points_hundredths
-                or assigned_wallet_basis != assigned_cutover_basis(order, receipt, wallet)):
+                or wallet_cutover_basis != expected):
             raise ValidationError('旧积分单的百分位退款方案待核对')
         credit_units = COIN_HUNDREDTHS
     else:
@@ -237,7 +299,7 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, assigned_wall
         raise ValidationError('退款后钱包余额超过系统范围')
     coin_tx = None
     if plan.coin_units:
-        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=assigned_wallet_basis is not None)
+        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None)
         before = wallet.balance
         wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])

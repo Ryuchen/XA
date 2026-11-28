@@ -98,6 +98,8 @@ def deliver(intent_id):
     from engagement.models import PointLedger
     from orders.models import Order, OrderRefund, OrderGrabReceiptProbe
     from orders.points_payment_models import OrderPointsRefund
+    from orders.points_service_refund import SINGLE_GRAB_CUTOVER_KEY, points_cutover_refund_ids, verify_refund_history_locked
+    from rest_framework.exceptions import ValidationError
     from wallet.models import Transaction
     from django.db.models import F
     from .models import CustomerCancellationNotice, Message
@@ -107,8 +109,8 @@ def deliver(intent_id):
     if not initial:
         return
     with transaction.atomic():
-        account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         order = Order.objects.select_for_update().filter(pk=initial['order_id']).first()
+        account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         intent = CustomerCancellationNotice.objects.select_for_update().filter(pk=intent_id,
             account_id=initial['account_id'], order_id=initial['order_id']).first()
         if not intent or intent.completed_at:
@@ -128,6 +130,14 @@ def deliver(intent_id):
             or (points_units and PointLedger.objects.filter(pk=points.points_ledger_id, order=order,
                 account_id=intent.account_id, amount=points_units, kind='ORDER_POINTS_RETURN',
                 event_key=f'order:{order.pk}:points-return:{refund.pk}').exists()))))
+        if points and points_valid and refund.pk in points_cutover_refund_ids([refund]):
+            try:
+                verified = verify_refund_history_locked(refund.pk)
+                basis = verified.refund.benefit_effects.get(SINGLE_GRAB_CUTOVER_KEY)
+                points_valid = (verified.pk == points.pk and isinstance(basis, dict)
+                                and basis.get('cancel_probe_id') == intent.receipt_id)
+            except ValidationError:
+                points_valid = False
         receipt_valid = (not intent.receipt_id or bool(order and OrderGrabReceiptProbe.objects.filter(
             pk=intent.receipt_id, round__pool__order=order, actor_id=intent.account_id,
             kind='BOSS_CANCEL', state='BEFORE').exists()))

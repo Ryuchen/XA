@@ -191,12 +191,15 @@ class PointsServiceOwnerCancelTests(TestCase):
 
     def test_new_grab_pool_requires_its_own_cancellation_receipt_integration(self):
         from orders.grab_pool_models import OrderGrabPoolSnapshot
+        from orders.models import OrderGrabReviewCancellation
         now = timezone.now()
         OrderGrabPoolSnapshot.objects.create(order=self.order, opened_at=now,
             original_total_deadline=now + timedelta(minutes=1), first_deadline=now + timedelta(seconds=30),
             total_deadline=now + timedelta(minutes=1), window_seconds=30, config_version=1,
             visibility_delays={}, required_provider_count=1)
-        self.assertNotEqual(self.client.post(self.url, {}, format='json').data.get('code'), 0)
+        pending = self.client.post(self.url, {}, format='json')
+        self.assertEqual((pending.data.get('code'), pending.data.get('data')), (0, {'status': 'PENDING'}), pending.data)
+        self.assertTrue(OrderGrabReviewCancellation.objects.filter(order=self.order, customer=self.account, status='PENDING').exists())
         self.unchanged()
 
     def test_conflicting_direct_payment_evidence_blocks_cancellation(self):

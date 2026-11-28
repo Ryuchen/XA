@@ -757,9 +757,9 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(order):
             from rest_framework.exceptions import ValidationError
-            from .points_service_refund import assigned_cutover_refund_ids, verify_refund_history_locked
+            from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
             if (replayed.operator_account_id != operator_account.pk
-                    and replayed.pk in assigned_cutover_refund_ids([replayed])):
+                    and replayed.pk in points_cutover_refund_ids([replayed])):
                 raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             try:
                 from .points_prestart_cancel_funding import verify_replay_locked as verify_cancel_funding_replay
@@ -981,14 +981,14 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
-    from .points_service_refund import assigned_cutover_refund_ids, verify_refund_history_locked
+    from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
     from .models import NegotiationExecution
     exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
         Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
         | Q(proposal__precise_basis__partial_refund__isnull=False)
         | Q(shares__coin_units_per_coin=COIN_HUNDREDTHS)
     ).values_list('refund_id', flat=True))
-    points_cutover_refund_ids = assigned_cutover_refund_ids(rows) if detailed or customer_owner else set()
+    cutover_points_ids = points_cutover_refund_ids(rows) if detailed or customer_owner else set()
     precise_recovery = False
     for row in rows:
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
@@ -1024,7 +1024,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                          'transaction_id': credit.pk}
-        if row.pk in points_cutover_refund_ids:
+        if row.pk in cutover_points_ids:
             from rest_framework.exceptions import ValidationError
             try:
                 with transaction.atomic():

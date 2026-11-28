@@ -1,4 +1,4 @@
-import { coinText, coinUnit, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar } from "@xa/shared"
 import { AddonRefundProposals } from "./addon-refund-proposals"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { RoomCompletionPanel } from "./room-completion"
@@ -174,6 +174,11 @@ export function OrderPage() {
       item.provider_account_id
         ? "a:" + item.provider_account_id
         : "u:" + item.provider_legacy_id
+  const cancelScope = "cancel-order-" + id
+  const cancelIntent = id && order ? readIntent(cancelScope) : null
+  const pointsGrab = order?.points_payment?.state === "CONFIRMED" && order.commission_allocation_pending === true &&
+    order.required_provider_count === 1 && order.dispatch_route === "PUBLIC"
+  const canCancel = can("CANCEL") || Boolean(cancelIntent)
   useEffect(
     () =>
       schedulePendingOrderRefresh("boss", order ? [order] : [], load.reload),
@@ -230,9 +235,42 @@ export function OrderPage() {
     setOrderDialog(kind)
   }
   function cancel() {
-    if (!order || !can("CANCEL") || busy || load.loading || load.error) return
+    if (!order || !canCancel || cancelIntent?.blocked || busy || load.loading || load.error) return
+    const path = `/orders/orders/${id}/cancel/`
+    if (pointsGrab || cancelIntent) {
+      const original = cancelIntent || {id: requestId("order-cancel"), path, payload: {reason: cancelReason.trim()},
+        display: {coin_units_per_coin: order.coin_units_per_coin}}
+      if (original.path !== path || !original.id || typeof original.payload.reason !== "string") {
+        toast.error("原取消凭证无法读取，请联系订单客服核对。")
+        return
+      }
+      void run(async () => {
+        storeIntent(cancelScope, original)
+        try {
+          const result = await api.post<Row>(path, {reason: original.payload.reason, client_request_id: original.id})
+          if (result.status === "PENDING") {
+            toast.info("已登记取消请求，退款结果待确认。")
+          } else {
+            const credit = result.wallet_credit
+            const precise = original.display?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+            if (result.status !== "CANCELLED" || ((precise || credit) && (
+                result.client_request_id !== original.id || credit?.coin_units_per_coin !== HUNDREDTH_COIN_UNIT ||
+                !Number.isSafeInteger(credit.amount) || credit.amount <= 0 ||
+                !Number.isSafeInteger(credit.transaction_id) || credit.transaction_id <= 0 ||
+                !Number.isSafeInteger(result.points_return_hundredths) || result.points_return_hundredths <= 0)))
+              throw new Error("取消退款回执待核对，请保留原请求。")
+            storeIntent(cancelScope, null)
+            toast.success("订单已取消")
+          }
+          setOrderDialog(null)
+        } finally {
+          load.reload()
+        }
+      }, "").catch(() => {})
+      return
+    }
     void run(async () => {
-      await mutation(`/orders/orders/${id}/cancel/`, { reason: cancelReason.trim() })
+      await mutation(path, { reason: cancelReason.trim() })
       setOrderDialog(null)
     }, "订单已取消").catch(() => {})
   }
@@ -704,7 +742,7 @@ export function OrderPage() {
             <div className="boss-order-detail-actions">
               <div><p>当前状态</p><strong>{statusText(order)}</strong></div>
               <div className="boss-order-detail-action-buttons">
-                {can("CANCEL") && <Button type="button" variant="outline" className="boss-order-cancel" disabled={busy || load.loading || !!load.error} onClick={() => openOrderDialog("cancel")}>取消订单</Button>}
+                {canCancel && <Button type="button" variant="outline" className="boss-order-cancel" disabled={busy || load.loading || !!load.error} onClick={() => openOrderDialog("cancel")}>{cancelIntent ? "核对原取消" : "取消订单"}</Button>}
                 {!isUnconfirmed(order) && order.refund_summary && <Button asChild variant="outline"><Link to="/wallet?tx_type=REFUND">退款流水</Link></Button>}
                 <Button asChild><Link to={"/support?order_id=" + id}><MessageSquareText size={16} />联系订单客服</Link></Button>
               </div>
@@ -715,10 +753,13 @@ export function OrderPage() {
       <Dialog open={!!orderDialog} onOpenChange={open => { if (!busy && !open) setOrderDialog(null) }}>
         <DialogContent className={"boss-order-form-dialog " + (orderDialog === "cancel" ? "boss-order-cancel-dialog" : "boss-order-aftersale-dialog")} closeDisabled={busy}>
           <DialogHeader>
-            <DialogTitle>{orderDialog === "cancel" ? "确认取消订单？" : aftersaleIntent ? "核对原售后申请" : "提交订单售后"}</DialogTitle>
+            <DialogTitle>{orderDialog === "cancel" ? (cancelIntent ? "核对原取消" : "确认取消订单？") : aftersaleIntent ? "核对原售后申请" : "提交订单售后"}</DialogTitle>
             <DialogDescription>{orderDialog === "cancel" ? <>本单实付 {money(order?.amount, order?.coin_units_per_coin)} {coinUnit()}。{order?.points_payment?.state === "CONFIRMED" ? `另使用 ${order.points_payment.points_hundredths / 100} 积分抵扣 ${money(order.points_payment.discount_units)} ${coinUnit()}。符合取消条件时，店币和积分将分别退回。` : order?.points_payment?.state === "REVIEW" ? "积分付款信息待核对，请联系订单客服。" : bossOrderPresentation(order || {}).zeroPayment ? "实付为 0，无需退回余额。" : "符合取消条件时，已付金额将退回余额。"}{order?.cancel_coupon_nonrefundable ? "本单已核销的券取消后不返还。" : ""}</> : "请说明遇到的问题，提交后可在订单中查看处理进度。"}</DialogDescription>
           </DialogHeader>
-          {orderDialog === "cancel" ? <Field label="取消原因（选填）" value={cancelReason} onChange={setCancelReason} multiline maxLength={255} disabled={busy} placeholder="可填写取消原因" /> : <>
+          {orderDialog === "cancel" ? <>
+            <Field label="取消原因（选填）" value={cancelIntent?.payload.reason ?? cancelReason} onChange={setCancelReason} multiline maxLength={255} disabled={busy || !!cancelIntent} placeholder="可填写取消原因" />
+            {cancelIntent && <p role={cancelIntent.blocked ? "alert" : "status"}>{cancelIntent.blocked ? "原取消凭证无法读取，请联系订单客服核对。" : "退款结果待确认，将沿原取消请求核对。"}</p>}
+          </> : <>
             <p className="boss-muted">{order?.entity_no || order?.order_no}</p>
             {confirmedTerminationIds.length > 0 && <p className="boss-muted">{aftersaleTargets.length
               ? "已确认终止的陪玩不能再次申请售后，请选择其他陪玩。"
@@ -739,7 +780,7 @@ export function OrderPage() {
           {(load.loading || load.error) && <p role="status" className="boss-muted">{load.error ? "订单状态读取失败，请关闭弹窗后刷新状态。" : "正在核对最新订单状态…"}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={() => setOrderDialog(null)}>{orderDialog === "cancel" ? "保留订单" : "取消"}</Button>
-            <Button type="button" variant={orderDialog === "cancel" ? "destructive" : "default"} disabled={busy || load.loading || !!load.error || (orderDialog === "cancel" ? !can("CANCEL") || order?.points_payment?.state === "REVIEW" : !canAftersale || !!aftersaleIntent?.blocked || (!aftersaleIntent && (needsAftersaleScopeReview || (confirmedTerminationIds.length > 0 && aftersaleTargets.length === 0))))} aria-busy={busy} onClick={orderDialog === "cancel" ? cancel : applyAftersale}>{busy ? "正在提交…" : orderDialog === "cancel" ? "确认取消" : aftersaleIntent ? "核对原申请" : "提交问题"}</Button>
+            <Button type="button" variant={orderDialog === "cancel" ? "destructive" : "default"} disabled={busy || load.loading || !!load.error || (orderDialog === "cancel" ? !canCancel || !!cancelIntent?.blocked || (!cancelIntent && order?.points_payment?.state === "REVIEW") : !canAftersale || !!aftersaleIntent?.blocked || (!aftersaleIntent && (needsAftersaleScopeReview || (confirmedTerminationIds.length > 0 && aftersaleTargets.length === 0))))} aria-busy={busy} onClick={orderDialog === "cancel" ? cancel : applyAftersale}>{busy ? "正在提交…" : orderDialog === "cancel" ? (cancelIntent ? "核对原取消" : "确认取消") : aftersaleIntent ? "核对原申请" : "提交问题"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -169,7 +169,7 @@ def refund_locked(order, *, reason, operator, operator_account, request_id, plan
     from .points_service_refund import ASSIGNED_CUTOVER_KEY, refund_assets_locked
     try:
         result = refund_assets_locked(order_id=persisted.pk, refund_id=refund.pk, equivalent_units=receipt.deal_units,
-                                      assigned_wallet_basis=basis)
+                                      wallet_cutover_basis=basis)
     except (ValidationError, ObjectDoesNotExist) as exc:
         raise RefundError('积分或店币退款凭据需要核对') from exc
     if not result.is_final or result.coin_units != persisted.amount or result.points_hundredths != receipt.points_hundredths:
