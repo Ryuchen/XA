@@ -536,7 +536,8 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
 
 def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount, operator, operator_account, cycle, key):
     from orders.models import NegotiationExecution
-    from orders.precise_negotiation import cash_deposit_recovery_allowed
+    from orders.precise_negotiation import cash_deposit_recovery_allowed, is_vip_renewal_full_refund
+    from orders.refunds import current_refund_staff
     from .deposit_amounts import precise_cash_deposit_ready
 
     execution = NegotiationExecution.objects.select_related('proposal', 'customer_transaction').filter(refund=refund).first()
@@ -547,6 +548,8 @@ def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amoun
             or not platform.is_active or platform.coin_units_per_coin != COIN_HUNDREDTHS
             or not precise_cash_deposit_ready(profile)):
         raise ValueError('百分位退款的原协商或现金押金待核对')
+    if is_vip_renewal_full_refund(execution.proposal.precise_basis):
+        current_refund_staff(operator_account)
     term = next((row for row in execution.proposal.provider_terms if row['account_id'] == profile.account_id), None)
     deductions = list(wallet.transactions.filter(order=order, tx_type='REFUND', status='SUCCESS'))
     if (not term or len(deductions) > 1 or any(

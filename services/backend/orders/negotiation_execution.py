@@ -15,8 +15,9 @@ from .models import NegotiationExecution, NegotiationExecutionShare, Negotiation
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
 from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION,
-                                  VIP_RENEWAL_REFUND_VERSION, agreement_cycles, cash_deposit_recovery_allowed,
-                                  exact_terms, terms_unit)
+                                  VIP_RENEWAL_FULL_WALLET_EVIDENCE, VIP_RENEWAL_REFUND_VERSION,
+                                  agreement_cycles, cash_deposit_recovery_allowed, exact_terms,
+                                  is_vip_renewal_full_refund, terms_unit, vip_full_wallet_evidence)
 from .refunds import authorized_refund, current_refund_staff
 
 
@@ -488,6 +489,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
+    vip_full = is_vip_renewal_full_refund(proposal.precise_basis)
     selected_principal = precise and proposal.precise_basis.get('selected_principal')
     burden_units = terms_unit(proposal.precise_basis)
     if order.funding_terms is None and order.point_allocations.exists() and not precise:
@@ -537,7 +539,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             'retained':term['retained_units'] if term else income,
             'settled':bool(assignment.settled_at),
             **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
-    if book_enabled:
+    if book_enabled or vip_full:
         operator = current_refund_staff(operator)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
@@ -605,6 +607,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         persist_locked(execution, transfer_snapshot)
     for item in plan['providers']:
         wallet, wallet_tx, deficit = item['wallet'], None, None
+        if vip_full:
+            refund.benefit_effects[VIP_RENEWAL_FULL_WALLET_EVIDENCE] = vip_full_wallet_evidence(
+                wallet, item['assignment'], execution.created_at)
         if item['wallet_units']:
             before = wallet.balance; wallet.balance -= item['wallet_units']; wallet.save(update_fields=['balance'])
             wallet_tx = Transaction.objects.create(wallet=wallet, order=order, tx_type='REFUND', amount=-item['wallet_units'],

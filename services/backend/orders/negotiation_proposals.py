@@ -259,6 +259,11 @@ def _decisions(case, proposal, *, lock=False):
             or (proposal.status == 'PENDING' and (any(state is False for state in states) or all(state is True for state in states)))
             or (proposal.status == 'REJECTED' and not any(state is False for state in states))):
         raise ValidationError('方案确认状态不一致，请联系管理员')
+    from .precise_negotiation import is_vip_renewal_full_refund
+    if is_vip_renewal_full_refund(proposal.precise_basis):
+        now = timezone.now()
+        if any(row.decided_at and not proposal.created_at <= row.decided_at <= now for row in decisions):
+            raise ValidationError('会员折扣续单全退的双方确认时点待核对')
     return decisions
 
 

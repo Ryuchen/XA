@@ -2962,6 +2962,212 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual(claim.reward_state, 'INELIGIBLE')
             self.assertFalse(OrderContinuationReward.objects.filter(continuation=claim).exists())
 
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       ORDER_CONTINUATION_REWARD_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_vip_continuation_full_refund_uses_exact_cash_deposit_tail(self):
+        self.exercise_vip_continuation_full_refund(available=20001)
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       ORDER_CONTINUATION_REWARD_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_vip_continuation_full_refund_uses_pending_then_available_balance(self):
+        self.exercise_vip_continuation_full_refund(available=21000)
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       ORDER_CONTINUATION_REWARD_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_vip_continuation_full_refund_proves_original_zero_wallet_before_deposit(self):
+        self.exercise_vip_continuation_full_refund(available=0)
+
+    def exercise_vip_continuation_full_refund(self, *, available):
+        from orders.models import NegotiationProposal, OrderContinuation
+        from stores.db import transaction
+        from wallet.models import CashDepositTopup, RefundDepositDeficit, get_platform_wallet
+
+        self.authorize_platform_service_fee_store()
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'CASH', 0
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        paid_deposit = profile.effective_deposit_required
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'support:edit', 'escort:deposit_topup', 'wallet:adjust']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+            'amount': paid_deposit, 'reason': '隔离测试现金押金', 'reference': 'VIP-RENEWAL-FULL-DEP',
+            'client_request_id': 'vip-full-deposit-receipt',
+        }, format='json'))
+        order, _, claim_id = self._prepare_verified_continuation(
+            fixture_wallet_conversion=True, vip_price=21000, before_start=True)
+        claim = OrderContinuation.objects.get(pk=claim_id)
+        wallet = Wallet.objects.get(user=self.provider)
+        buyer = Wallet.objects.get(user=self.boss)
+        store = get_platform_wallet()
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/wallets/{wallet.pk}/adjust/', {
+            'amount': available - wallet.balance, 'coin_units_per_coin': 100, 'remark': '隔离测试续单退款余额',
+            'client_request_id': 'vip-full-provider-wallet',
+        }, format='json'))
+        self.ok(self.client.post(f'/api/admin/continuations/{claim_id}/', {
+            'decision': 'VERIFIED', 'note': '核对原服务与续单', 'client_request_id': 'vip-full-claim-review',
+        }, format='json'))
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/start/',
+                                 {'entry_image': flow.screenshot()}, format='multipart'))
+        self.login(self.admin)
+        account_id = self.accounts[self.provider.pk].pk
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [account_id],
+            'reason': '双方确认续单全退', 'client_request_id': 'vip-full-case',
+        }, format='json'))
+        base = f'/api/admin/aftersales/{case["id"]}/'
+        query = {'refund_units': 189000, 'coin_units_per_coin': 100}
+        preview = self.ok(self.client.get(base + 'negotiation-preview/', query))['provider_terms'][0]
+        self.assertEqual((preview['original_income_units'], preview['additional_units'], preview['burden_units']),
+                         (168000, 21000, 189000))
+        terms = self.ok(self.client.post(base + 'negotiation-proposal/', {
+            **query, 'request_id': 'vip-full-proposal', 'expected_version': 0, 'explanation': '双方确认续单全退',
+            'provider_terms': [{'account_id': account_id, 'retained_units': 0}],
+        }, format='json'))
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
+                {'proposal_id': terms['id'], 'accepted': True}, format='json'))
+        self.login(self.admin)
+        path = base + 'negotiation-execution/'
+        payload = {'proposal_id': terms['id'], 'client_request_id': 'vip-full-refund'}
+        signed = NegotiationProposal.objects.get(pk=terms['id'])
+        with transaction.atomic():
+            signed.decisions.filter(role='BOSS').update(decided_at=signed.created_at - timedelta(seconds=1))
+            rejected = self.client.post(path, payload, format='json')
+            self.assertIn('双方确认时点待核对', rejected.data['msg'])
+            self.assertFalse(order.refund_records.exists())
+            transaction.set_rollback(True)
+        funding = self.ok(self.client.get(base + 'negotiation-funding/', query))['providers'][0]
+        self.assertEqual((funding['pending_income_units'], funding['wallet_units'], funding['deposit_units'],
+                          funding['shortfall_units']), (168000, available, 21000 - available, 0))
+        if available < 21000:
+            with override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=False):
+                refused = self.client.post(path, payload, format='json')
+                self.assertNotEqual(refused.data['code'], 0, refused.data)
+                self.assertFalse(order.refund_records.exists())
+            source = CashDepositTopup.objects.get(profile=profile)
+            with transaction.atomic():
+                Transaction.objects.filter(pk=source.platform_transaction_id).update(coin_units_per_coin=100)
+                rejected = self.client.post(path, payload, format='json')
+                self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+                self.assertFalse(order.refund_records.exists())
+                self.assertEqual(Wallet.objects.get(pk=wallet.pk).balance, available)
+                self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, buyer.balance)
+                self.assertEqual(Wallet.objects.get(pk=store.pk).balance, store.balance)
+                self.assertFalse(RefundDepositDeficit.objects.filter(profile=profile).exists())
+                transaction.set_rollback(True)
+        result = self.ok(self.client.post(path, payload, format='json'))
+        self.assert_vip_full_refund_result(order, claim, path, payload, result, wallet, buyer, store,
+                                           paid_deposit, available)
+
+    def assert_vip_full_refund_result(self, order, claim, path, payload, result, wallet, buyer, store,
+                                      paid_deposit, available):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from orders.models import NegotiationExecution
+        from orders.precise_negotiation import VIP_RENEWAL_FULL_WALLET_EVIDENCE
+        from orders.services import settle_order
+        from orders.tasks import award_continuations
+        from rest_framework.exceptions import ValidationError
+        from stores.db import transaction
+
+        deposit = 21000 - available
+        parent_fee = claim.original_order.platform_service_fees.get()
+        execution = NegotiationExecution.objects.get(pk=result['execution_id'])
+        share = execution.shares.get()
+        self.assertEqual((share.pending_deduction, share.wallet_deduction, share.deposit_deduction, share.retained_income),
+                         (168000, available, deposit, 0))
+        self.assertEqual(Wallet.objects.get(pk=wallet.pk).balance, 0)
+        self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, buyer.balance + 189000)
+        self.assertEqual(list(order.point_allocations.values_list('amount', 'refunded_amount')), [(189000, 189000)])
+        self.assertEqual(verify_refund_wallet_event(execution.refund).amount, 189000)
+        if deposit:
+            gap = execution.refund.deposit_deficits.get()
+            self.assertEqual((gap.amount, gap.remaining, gap.coin_units_per_coin, gap.source_store_transaction.amount),
+                             (deposit, deposit, 100, -deposit))
+            self.assertEqual(gap.profile.deposit_paid_hundredths, paid_deposit * 10 - deposit)
+        self.login(self.provider)
+        report = ProviderReport.objects.get(order=order, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                 {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        if available == 21000:
+            with transaction.atomic():
+                settle_order(Order.objects.select_for_update().get(pk=order.pk))
+            order.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+            self.assertIsNone(order.funding_benefits_resolved_at)
+            refund = execution.refund
+            evidence = refund.benefit_effects[VIP_RENEWAL_FULL_WALLET_EVIDENCE]
+            changed = {**refund.benefit_effects, VIP_RENEWAL_FULL_WALLET_EVIDENCE: {**evidence, 'available_before': 0}}
+            with transaction.atomic():
+                type(refund).objects.filter(pk=refund.pk).update(benefit_effects=changed)
+                transaction_count = order.transactions.count()
+                with self.assertLogs('engagement.tasks', level='ERROR'):
+                    confirm_due_consumption()
+                order.refresh_from_db()
+                self.assertIsNone(order.funding_benefits_resolved_at)
+                self.assertEqual(order.transactions.count(), transaction_count)
+                transaction.set_rollback(True)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.funding_benefits_resolved_at)
+        expected = [('PAY', -189000, 100), ('REFUND', 189000, 100)]
+        if available:
+            expected.append(('REFUND', -available, 100))
+        if deposit:
+            expected.append(('DEPOSIT_INCOME', -deposit, 100))
+        expected.append(('SHOP_INCOME', 21000, 100))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         expected)
+        self.assertEqual(Wallet.objects.get(pk=store.pk).balance, store.balance + 21000 - deposit)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.status, fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths), ('NOT_DUE', 210000, 0, 0))
+        self.assertEqual(claim.original_order.platform_service_fees.get().pk, parent_fee.pk)
+        self.assertEqual(award_continuations(), 0)
+        claim.refresh_from_db()
+        self.assertEqual(claim.reward_state, 'INELIGIBLE')
+        self.login(self.admin)
+        with override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=False, WALLET_BOOK_WRITE_GATE_ENABLED=True), patch(
+                'orders.referral_refund_lifecycle.admit_wallet_write') as admit:
+            self.assertEqual(self.ok(self.client.post(path, payload, format='json')), result)
+            admit.assert_not_called()
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 0)
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        period = '/api/admin/orders/platform-service-fees/'
+        self.assertEqual(self.ok(self.client.get(period, month))['net_coin_hundredths'], parent_fee.fee_coin_hundredths)
+        refund = execution.refund
+        evidence = refund.benefit_effects[VIP_RENEWAL_FULL_WALLET_EVIDENCE]
+        self.assertEqual((evidence['wallet_id'], evidence['available_before']), (wallet.pk, available))
+        with transaction.atomic():
+            changed = {**refund.benefit_effects, VIP_RENEWAL_FULL_WALLET_EVIDENCE: {**evidence, 'available_before': available + 1}}
+            type(refund).objects.filter(pk=refund.pk).update(benefit_effects=changed)
+            self.assertNotEqual(self.client.get(path, payload).status_code, 200)
+            self.assertIsNone(self.ok(self.client.get(period, month))['net_coin_hundredths'])
+            with self.assertRaises(ValidationError):
+                verify_refund_wallet_event(refund)
+            transaction.set_rollback(True)
+        if deposit:
+            for invalid in ({'coin_units_per_coin': 10}, {'balance_before': deposit - 1, 'balance_after': -1}):
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=gap.source_store_transaction_id).update(**invalid)
+                    self.assertNotEqual(self.client.get(path, payload).status_code, 200)
+                    self.assertIsNone(self.ok(self.client.get(period, month))['net_coin_hundredths'])
+                    transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.create(wallet=wallet, order=order, tx_type='EARNINGS_FREEZE', amount=-1,
+                                       coin_units_per_coin=100, balance_before=1, balance_after=0)
+            self.assertNotEqual(self.client.get(path, payload).status_code, 200)
+            self.assertIsNone(self.ok(self.client.get(period, month))['net_coin_hundredths'])
+            transaction.set_rollback(True)
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_vip_wallet_checkout_rolls_back_insufficient_principal_and_refunds_prestart(self):
         from engagement.models import DefaultPaymentSource
