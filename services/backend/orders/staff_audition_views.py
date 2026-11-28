@@ -430,6 +430,7 @@ class StaffAuditionView(StoreAuditionView):
 class StaffAuditionActionView(StoreAuditionView):
     def post(self, request, audition_id, action):
         from club_accounts.provider_lifecycle import ProviderLifecycleError
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 
         account = request.account
         if not staff_allowed(account):
@@ -457,6 +458,12 @@ class StaffAuditionActionView(StoreAuditionView):
                 except (ProviderLifecycleError, ValueError) as exc:
                     raise AuditionConflict(str(exc)) from exc
         with transaction.atomic():
+            paused = None
+            if action == 'execute' and preliminary.status != 'EXECUTED':
+                try:
+                    admit_wallet_write()
+                except WalletBookWritePaused as exc:
+                    paused = exc
             audition, group = locked_audition(audition_id, group_id=data.get('group_id'))
             session = locked_session(audition)
             check_staff(account, session, group, for_write=True)
@@ -465,6 +472,8 @@ class StaffAuditionActionView(StoreAuditionView):
                         account.pk, data['client_request_id'], data['confirmation_id']):
                     raise AuditionConflict('委托已执行，请核对原订单')
                 return ok(summary(audition))
+            if paused is not None:
+                raise paused
             now = store_now(audition)
             if expire_if_due(audition, now):
                 return expired()

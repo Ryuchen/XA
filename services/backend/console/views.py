@@ -2462,6 +2462,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=False, methods=['post'], url_path='dispatch')
     @recover_fund_result('admin.dispatch')
     def quick_dispatch(self, request):
+        from wallet.book_write_gate import admit_wallet_write
+
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
             customer = _business_account(request.data.get('customer_id'), ClubAccount.AccountType.BOSS)
             if not customer:
@@ -2473,11 +2475,16 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             try:
                 snapshot = capture(customer, legacy, [])
                 with transaction.atomic():
+                    admit_wallet_write()
                     lock(snapshot)
                     request._dispatch_referral_lifecycle = (customer.pk, snapshot)
                     return self._quick_dispatch_entry(request)
             except (ProviderLifecycleError, ValueError) as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            with transaction.atomic():
+                admit_wallet_write()
+                return self._quick_dispatch_entry(request)
         return self._quick_dispatch_entry(request)
 
     def _quick_dispatch_entry(self, request):

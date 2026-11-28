@@ -46,13 +46,17 @@ class StaffAuditionMySQLTest(TransactionTestCase):
     def test_double_paid_once(self):
         self.exercise(2)
 
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True)
+    def test_paused_book_defers_confirmed_payment_but_keeps_original_result(self):
+        self.exercise(1, pause_book=True)
+
     def test_timeout_releases_group_without_charging(self):
         self.exercise(1, expired=True)
 
     def test_double_timeout_releases_group_without_charging(self):
         self.exercise(2, expired=True)
 
-    def exercise(self, count, *, expired=False):
+    def exercise(self, count, *, expired=False, pause_book=False):
         for alias in self.databases:
             require_disposable_mysql(connections[alias])
         routes = (('shenglang', 'sl.esports.club', 'store_a'), ('xinan', 'xa.esports.club', 'store_b'))
@@ -61,7 +65,7 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             with self.subTest(store=slug), store_context(stores[slug]):
                 self.client = APIClient(HTTP_HOST=host)
                 release_flow.ReleaseFlowTest.setUp(self)
-                self.scenario(slug, count, expired=expired)
+                self.scenario(slug, count, expired=expired, pause_book=pause_book)
 
     @staticmethod
     def store(slug, alias):
@@ -92,13 +96,17 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             results = [executor.submit(execute, path) for path in paths]
             return [result.result(timeout=15) for result in results]
 
-    def scenario(self, slug, count, *, expired):
+    def scenario(self, slug, count, *, expired, pause_book):
         staff = self.accounts[self.admin.pk]
         boss = self.accounts[self.boss.pk]
         role = self.admin.admin_membership.roles.get()
         role.permissions = [*role.permissions, 'chat:view', 'chat:supervise']
         role.save(update_fields=['permissions'])
         ClubOperationConfig.objects.get_or_create(pk=1)
+        if pause_book:
+            from wallet.models import WalletBookWriteGate
+            from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+            WalletBookWriteGate.objects.get_or_create(pk=1)
         session = ChatSession.objects.create(account=boss, claimed_by=staff)
         self.service.billing_provider_count = count
         self.service.fulfillment_provider_count = count
@@ -205,6 +213,15 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             self.assertEqual(list(wallet.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')), prior_entries)
             print(f'SA05 {slug} audition={item["id"]} expired balance=21000 order=none', flush=True)
         else:
+            if pause_book:
+                self.assertTrue(pause_wallet_writes('audition-execution-pause'))
+                blocked = self.post(f'{work}execute/', execute)
+                self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+                self.assertEqual(StaffAudition.objects.get(pk=item['id']).status, 'CONFIRMED')
+                self.assertFalse(Order.objects.exists())
+                self.assertEqual(list(wallet.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')), prior_entries)
+                self.assertTrue(resume_wallet_writes('audition-execution-pause', expected_coin_units=10))
             self.service.price += 100
             self.service.save(update_fields=['price'])
             self.assertEqual(self.post(f'{work}execute/', execute).status_code, 409)
@@ -214,6 +231,8 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             outcomes = [self.ok(response) for response in self.post_concurrently([f'{work}execute/'] * 2, execute, staff)]
             outcome = outcomes[0]
             self.assertEqual(outcomes[1]['order_id'], outcome['order_id'])
+            if pause_book:
+                self.assertTrue(pause_wallet_writes('audition-execution-replay'))
             self.assertEqual(self.ok(self.post(f'{work}execute/', execute))['order_id'], outcome['order_id'])
             self.assertEqual(self.post(f'{work}execute/', {**execute, 'confirmation_id': previous['id']}).status_code, 409)
             order = Order.objects.get(pk=outcome['order_id'])

@@ -783,6 +783,75 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
 
+    def test_staff_dispatch_waits_for_wallet_book_resume_and_preserves_receipt(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from engagement.services import config
+        from orders.models import Order
+        from orders.tests.factories import make_console_user, make_service
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+            PRESTART_SCOPE_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_COMMITTED_OPENING_ENABLED=True,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False))
+        path = '/api/admin/orders/dispatch/'
+        tenants = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            buyer = GiftLifecycleMySQLTest._store(self, store, host)['boss']
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                config()
+                user = make_console_user(['order:view', 'order:dispatch'])
+                staff = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = staff
+                user.admin_membership.save(update_fields=['account'])
+                token, _ = issue_account_tokens(staff)
+                service = make_service(price=150, commission_rate=7)
+            tenants[store.slug] = (APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {token}'), buyer, staff,
+                                   {'service_id': service.pk, 'customer_id': buyer.pk})
+        operator, buyer, actor, selection = tenants[left.slug]
+        original = {**selection, 'client_request_id': 'book-staff-order-original', 'expected_amount': 150,
+                    'coin_units_per_coin': 10}
+        fresh = {**original, 'client_request_id': 'book-staff-order-next'}
+        old = operator.post(path, original, format='json')
+        self.assertEqual(old.data['code'], 0, old.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-staff-checkout'))
+        paused = operator.post(path, fresh, format='json')
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        replayed = operator.post(path, original, format='json')
+        self.assertEqual((replayed.data.get('errorCode'), replayed.data.get('fundResult')), ('FUND_ALREADY_PROCESSED', old.data))
+        other, other_buyer, _, other_selection = tenants[right.slug]
+        other_result = other.post(path, {**fresh, **other_selection}, format='json')
+        self.assertEqual(other_result.data['code'], 0, other_result.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(account=actor, request_id=fresh['client_request_id']).exists())
+            self.assertEqual(Order.objects.filter(customer_account=buyer).count(), 1)
+            self.assertTrue(convert_live_wallets(pause_request_id='book-staff-checkout')['changed'])
+            self.assertTrue(resume_wallet_writes('book-staff-checkout', expected_coin_units=100))
+        accepted = operator.post(path, {**fresh, 'expected_amount': 1500, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(accepted.data['code'], 0, accepted.data)
+        for store, account, expected, ending in ((left, buyer, [(-150, 10), (-1500, 100)], (997000, 100)),
+                                                  (right, other_buyer, [(-150, 10)], (99850, 10))):
+            with store_context(store):
+                paid = Transaction.objects.filter(wallet__account=account, tx_type='PAY').order_by('pk')
+                self.assertEqual(list(paid.values_list('amount', 'coin_units_per_coin')), expected)
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
+                self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
+
     def test_gift_single_and_basket_wait_for_book_resume_and_replay_original_receipt(self):
         from tempfile import TemporaryDirectory
 
