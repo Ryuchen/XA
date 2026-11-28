@@ -771,6 +771,18 @@ class MaturedSettlementRealTest(APITestCase):
             share = plan.shares.get()
             self.assertEqual((plan.zero_completion_refund_id, share.zero_completion_refund_id), (refund.pk, refund.pk))
             self.assertFalse(_has_unsettled_orders(Order.objects.filter(pk=order.pk)))
+            self.login(self.provider)
+            self.assertEqual(self.ok(self.client.get(base))['settlement_status'], 'SETTLED')
+            with transaction.atomic():
+                order.transactions.filter(pk=refund.customer_transaction_id).update(created_at=fee.settled_at + timedelta(days=1))
+                self.assertEqual(self.ok(self.client.get(base))['settlement_status'], 'REVIEW')
+                self.assertTrue(_has_unsettled_orders(Order.objects.filter(pk=order.pk)))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                order.refund_records.filter(pk=refund.pk).update(benefit_effects={})
+                self.assertEqual(self.ok(self.client.get(base))['settlement_status'], 'REVIEW')
+                self.assertTrue(_has_unsettled_orders(Order.objects.filter(pk=order.pk)))
+                transaction.set_rollback(True)
         cost = ordinary_negotiation_cost(order, order.transactions.get(tx_type='PAY').created_at,
                                          fee.settled_at + timedelta(seconds=1))
         self.assertEqual((cost['provider'], cost['coin_units_per_coin']), (provider_earned, 100))

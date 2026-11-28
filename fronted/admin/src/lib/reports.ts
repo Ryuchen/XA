@@ -1,5 +1,5 @@
 import { coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT } from "@xa/shared"
-import { amountToXaCoin } from "@/lib/format"
+import { amountToXaCoin } from "./format"
 type Report = Record<string, any>
 export function validReportAmount(amount: unknown): number | null {
   if (
@@ -18,13 +18,14 @@ export function reportPayoutValue(row: Report): unknown {
 export function reportPayoutDisplay(row: Report) {
   if (row.status === "REJECTED") return "—"
   if (row.precise_income) {
+    if (row.settlement_status === "REVIEW") return "收益待核对"
     const precise = row.precise_income
     const posted = precise.posted_income != null
     const amount = validReportAmount(row.coin_units_per_coin === HUNDREDTH_COIN_UNIT
       ? (posted ? row.payout_amount : row.expected_income)
       : (precise.posted_income ?? precise.expected_income))
     if (precise.coin_units_per_coin !== HUNDREDTH_COIN_UNIT || amount === null) return "收益待核对"
-    const label = posted ? "已入账" : row.status === "PENDING" ? "预计" : "核定收益"
+    const label = posted ? (amount === 0 ? "已结算" : "已入账") : row.status === "PENDING" ? "预计" : "核定收益"
     return `${label} ${amountToXaCoin(amount, HUNDREDTH_COIN_UNIT)} ${coinUnit()}`
   }
   const value = validReportAmount(
@@ -55,7 +56,7 @@ export function reportSettlementLabel(row: Report) {
   const refunded = ["PARTIALLY_REFUNDED", "REFUNDED"].includes(
     row.order_payment_status
   )
-  if (row.negotiated_settlement !== true && row.platform_subsidy_income == null && refunded)
+  if (!row.precise_income && row.negotiated_settlement !== true && row.platform_subsidy_income == null && refunded)
     return row.order_payment_status === "PARTIALLY_REFUNDED"
       ? "已部分退款，净收益以钱包流水为准"
       : "已退款，收益变动以钱包流水为准"

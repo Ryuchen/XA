@@ -1,7 +1,7 @@
 from stores.db import transaction
 from django.utils import timezone
 from django.core import signing
-from django.db.models import Q
+from django.db.models import F, Q
 from stores.context import current_store
 from rest_framework.exceptions import ValidationError
 from club_accounts.models import ClubAccount, LegacyAccountMap
@@ -24,7 +24,15 @@ def _has_unsettled_orders(orders):
     outstanding |= Q(status='COMPLETED', payment_status='REFUNDED', refund_records__benefit_effects__has_key=RECEIPT)
     outstanding |= Q(status='CANCELLED', payment_status='REFUNDED',
                      refund_records__benefit_effects__subsidy_negotiated=True)
-    return orders.filter(outstanding, settled_at__isnull=True).exists()
+    if orders.filter(outstanding, settled_at__isnull=True).exists():
+        return True
+    round_returns = orders.filter(
+        Q(refund_records__benefit_effects__has_key=RECEIPT) | Q(precise_settlement__zero_completion_refund__isnull=False),
+        status='COMPLETED', payment_status='REFUNDED', settled_at__isnull=False)
+    return round_returns.exclude(
+        precise_settlement__zero_completion_refund__order_id=F('pk'),
+        precise_settlement__zero_completion_refund__benefit_effects__has_key=RECEIPT,
+        precise_settlement__zero_completion_refund__customer_transaction__created_at__lte=F('settled_at')).exists()
 
 
 def retirement_facts(account, wallet, profile):

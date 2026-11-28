@@ -198,6 +198,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     from .reservation_pricing import HOURLY_UNITS
     completion = posted_return(order) if order.refund_records.exists() else None
     returned = completion[1]['refund_amount'] if completion else 0
+    refund_credit_at = order.refund_records.values_list('customer_transaction__created_at', flat=True).get() if returned else None
     zero_refund_id = completion[1].get('refund_id') if completion and returned == paid else None
     commissioned_completion = bool(completion and completion[0].assignment.commission_rate)
     commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
@@ -239,6 +240,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:
         clock = require_clock(clock)
+        if refund_credit_at and refund_credit_at > clock.at:
+            raise SettlementError('提前完成的实际返款晚于结算时钟')
         from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
         if not legacy_report_clock_chain_enabled(order):
             raise SettlementError('百分位分账的原报单结算时钟待核对')
@@ -278,8 +281,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
             report = reports.get(share.provider_id)
             if (not report or not report.submitted_at or not report.audited_at
                     or share.posted_at < max(deadline, report.submitted_at + timedelta(hours=order.service_freeze_hours),
-                                             report.audited_at, payment.created_at)):
-                raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
+                                             report.audited_at, payment.created_at, refund_credit_at or payment.created_at)):
+                raise SettlementError('百分位分账时间早于原付款、实际退款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
         share._verified_completion_refund = returned
         if share.zero_completion_refund_id != (zero_refund_id if share.posted_at else None):

@@ -58,10 +58,13 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
         if refunded_ids:
             from orders.early_completion_models import EarlyCompletionHours
             from orders.precise_round_completion import RECEIPT
+            from orders.precise_settlement_models import OrderPreciseSettlement
             completion_return_ids.update(EarlyCompletionHours.objects.filter(order_id__in=refunded_ids,
                 refund__isnull=False, applied_at__isnull=False).values_list('order_id', flat=True))
             completion_return_ids.update(OrderRefund.objects.filter(order_id__in=refunded_ids,
                 benefit_effects__has_key=RECEIPT).values_list('order_id', flat=True))
+            completion_return_ids.update(OrderPreciseSettlement.objects.filter(order_id__in=refunded_ids,
+                zero_completion_refund__isnull=False).values_list('order_id', flat=True))
             eligible_ids.update(completion_return_ids)
         # An order list's unsettled PENDING status returns before consulting
         # shares or identities. Report displays require the full data even for
