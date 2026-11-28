@@ -849,33 +849,43 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         disputed = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]
         self.assertEqual((disputed['wallet_credit'], disputed['points_return_hundredths']), (None, None))
 
-    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+    def test_owner_cancels_legacy_points_single_grab_after_wallet_conversion(self):
+        self.assert_owner_cancels_legacy_points_grab(team=False)
+
+    def test_owner_cancels_legacy_points_team_grab_after_wallet_conversion(self):
+        self.assert_owner_cancels_legacy_points_grab(team=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_TEAM_WINDOW_ENABLED=True,
         GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True)
-    def test_owner_cancels_legacy_points_single_grab_after_wallet_conversion(self):
+    def assert_owner_cancels_legacy_points_grab(self, *, team):
+        from datetime import timedelta
         from time import sleep
 
-        from orders.models import OrderGrabReceiptProbe, OrderGrabSingleRoundState
-        from orders.points_service_refund import SINGLE_GRAB_CUTOVER_KEY
+        from common.mysql_test_support import mysql_settlement_time
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from orders.models import OrderGrabReceiptProbe, OrderGrabSingleRoundState, OrderGrabTeamRoundState
+        from orders.points_service_refund import GRAB_CANCEL_KEYS
         from orders.tasks import open_committed_grab_order
-        from site_messages.models import CustomerCancellationNotice
+        from site_messages.models import CustomerCancellationNotice, OrderTimeoutNotice
         from wallet.models import get_platform_wallet
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
         with patch.object(open_committed_grab_order, 'delay') as enqueue:
-            self.create_paid_order(auto_grab=True)
+            self.create_paid_order(auto_grab=True, team_grab=team)
         enqueue.assert_called_once_with(self.order.pk)
         with store_context(self.second):
             self.assertTrue(self.order.commission_allocation_pending)
             self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
-            round_state = OrderGrabSingleRoundState.objects.get(round__pool__order=self.order)
+            state_class = OrderGrabTeamRoundState if team else OrderGrabSingleRoundState
+            round_state = state_class.objects.select_related('round').get(round__pool__order=self.order)
             self.assertEqual(round_state.status, 'OPEN')
             original = Transaction.objects.get(order=self.order, tx_type='PAY')
             self.assertEqual((original.amount, original.coin_units_per_coin), (-4000, 10))
             pause_id = 'points-grab-owner-conversion'
             self.assertTrue(pause_wallet_writes(pause_id))
-            self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
         # Let the receipt's conservative clock bound follow the observed opening.
         sleep(.15)
         path = f'/api/orders/orders/{self.order.pk}/cancel/'
@@ -886,9 +896,11 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             receipt = OrderGrabReceiptProbe.objects.get(round_id=round_state.round_id, kind='BOSS_CANCEL')
             self.assertEqual((receipt.request_key, receipt.state), (payload['client_request_id'], 'BEFORE'))
             self.assertFalse(self.order.refund_records.exists())
+            self.assertFalse(CustomerCancellationNotice.objects.filter(order=self.order).exists())
             self.wallet.refresh_from_db()
             self.profile.refresh_from_db()
-            self.assertEqual((self.wallet.balance, self.profile.points_balance), (40000, 5000))
+            self.assertEqual((self.wallet.balance, self.profile.points_balance), (4000, 5000))
+            self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
             self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
             orphan = Transaction.objects.create(order=self.order, wallet=get_platform_wallet(), tx_type='REFUND',
                 amount=1, balance_before=0, balance_after=1, coin_units_per_coin=100)
@@ -897,7 +909,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         with store_context(self.second):
             self.assertFalse(self.order.refund_records.exists())
             Transaction.objects.filter(pk=orphan.pk).update(status=Transaction.Status.FAILED)
-        result = self.client.post(path, payload, format='json')
+        if team:
+            overdue = round_state.round.total_deadline + timedelta(seconds=1)
+            with store_context(self.second), mysql_settlement_time(overdue), patch('django.utils.timezone.now', return_value=overdue):
+                result = self.client.post(path, payload, format='json')
+        else:
+            result = self.client.post(path, payload, format='json')
         self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
         with store_context(self.second):
             self.order.refresh_from_db()
@@ -909,6 +926,13 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertEqual((refund.coin_units, refund.coin_transaction.amount,
                               refund.coin_transaction.coin_units_per_coin, refund.points_hundredths),
                              (4000, 40000, 100, 10000))
+            source = self.order.funding_allocations.select_related('lot').get()
+            self.assertEqual((source.amount, source.refunded_amount, source.lot.remaining), (4000, 4000, 80000))
+            self.assertEqual(verify_refund_wallet_event(refund.refund).pk, refund.coin_transaction_id)
+            revenue = period_revenue(original.created_at, refund.coin_transaction.created_at + timedelta(seconds=1))
+            self.assertEqual((revenue['paid_units'], revenue['refunded_units'], revenue['refunded_points_hundredths']),
+                             (4000, 4000, 10000))
+            self.assertFalse(OrderTimeoutNotice.objects.filter(order=self.order).exists())
             notice = CustomerCancellationNotice.objects.get(order=self.order)
             self.assertEqual((notice.receipt_id, notice.wallet_transaction_id, notice.message.recipient_account_id),
                              (receipt.pk, refund.coin_transaction_id, self.account.pk))
@@ -917,8 +941,36 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                                                                  'transaction_id': refund.coin_transaction_id})
             self.assertEqual(result.data['data']['points_return_hundredths'], 10000)
             self.assertTrue(pause_wallet_writes('points-grab-owner-replay'))
+            if team:
+                round_state.refresh_from_db()
+                key = GRAB_CANCEL_KEYS[2]
+                self.assertEqual(round_state.ranking_snapshot[key], refund.refund_id)
+                round_state.ranking_snapshot[key] = refund.refund_id + 1
+                round_state.save(update_fields=['ranking_snapshot'])
+                try:
+                    bad_round = self.client.post(path, payload, format='json')
+                    self.assertEqual(bad_round.data['errorCode'], 'REFUND_RECEIPT_REVIEW', bad_round.data)
+                finally:
+                    round_state.ranking_snapshot[key] = refund.refund_id
+                    round_state.save(update_fields=['ranking_snapshot'])
+                Transaction.objects.filter(pk=original.pk).update(created_at=refund.coin_transaction.created_at + timedelta(seconds=1))
+                try:
+                    bad_payment = self.client.post(path, payload, format='json')
+                    self.assertEqual(bad_payment.data['errorCode'], 'REFUND_RECEIPT_REVIEW', bad_payment.data)
+                finally:
+                    Transaction.objects.filter(pk=original.pk).update(created_at=original.created_at)
+                from orders.tests.factories import make_order
+                unrelated = make_order(self.order.customer, service=self.order.service)
+                OrderRefund.objects.filter(pk=refund.refund_id).update(order=unrelated)
+                try:
+                    missing = self.client.post(path, payload, format='json')
+                    self.assertEqual(missing.data['errorCode'], 'REFUND_RECEIPT_REVIEW', missing.data)
+                finally:
+                    OrderRefund.objects.filter(pk=refund.refund_id).update(order=self.order)
         repeated = self.client.post(path, payload, format='json')
         self.assertEqual(repeated.data, result.data)
+        with self.settings(GRAB_SINGLE_WINDOW_ENABLED=False, GRAB_TEAM_WINDOW_ENABLED=False):
+            self.assertEqual(self.client.post(path, payload, format='json').data, result.data)
         wrong_reason = self.client.post(path, {**payload, 'reason': '改变原取消原因'}, format='json')
         self.assertEqual((wrong_reason.status_code, wrong_reason.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'))
         wrong_key = self.client.post(path, {**payload, 'client_request_id': 'new-cancel-after-payment'}, format='json')
@@ -931,8 +983,9 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             Order.objects.filter(pk=self.order.pk).update(payment_status=Order.PaymentStatus.REFUNDED)
             credit = refund.coin_transaction
             effects = refund.refund.benefit_effects
+            marker = GRAB_CANCEL_KEYS[self.order.required_provider_count]
             OrderRefund.objects.filter(pk=refund.refund_id).update(
-                benefit_effects={key: value for key, value in effects.items() if key != SINGLE_GRAB_CUTOVER_KEY})
+                benefit_effects={key: value for key, value in effects.items() if key != marker})
             Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10, amount=4000,
                 balance_after=credit.balance_before + 4000)
         misclassified = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]

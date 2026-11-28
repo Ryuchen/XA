@@ -23,6 +23,8 @@ from .refund_math import RefundCalculationError, payment_refund, wallet_source_r
 
 ASSIGNED_CUTOVER_KEY = 'assigned_points_wallet_cutover_v1'
 SINGLE_GRAB_CUTOVER_KEY = 'single_grab_points_wallet_cutover_v1'
+TEAM_GRAB_CUTOVER_KEY = 'team_grab_points_wallet_cutover_v1'
+GRAB_CANCEL_KEYS = {1: SINGLE_GRAB_CUTOVER_KEY, 2: TEAM_GRAB_CUTOVER_KEY}
 SINGLE_GRAB_TIMEOUT_KEY = 'single_grab_timeout_points_wallet_cutover_v1'
 TEAM_GRAB_TIMEOUT_KEY = 'team_grab_timeout_points_wallet_cutover_v1'
 GRAB_TIMEOUT_KEYS = {1: SINGLE_GRAB_TIMEOUT_KEY, 2: TEAM_GRAB_TIMEOUT_KEY}
@@ -31,17 +33,18 @@ GRAB_TIMEOUT_REASON = '超时未接单自动取消'
 
 def points_cutover_refund_ids(refunds):
     marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
-              and {ASSIGNED_CUTOVER_KEY, SINGLE_GRAB_CUTOVER_KEY, *GRAB_TIMEOUT_KEYS.values()}.intersection(row.benefit_effects)}
+              and {ASSIGNED_CUTOVER_KEY, *GRAB_CANCEL_KEYS.values(), *GRAB_TIMEOUT_KEYS.values()}.intersection(row.benefit_effects)}
     owner_pool_return = Q(refund__client_request_id__isnull=False, refund__operator_account_id=F('refund__order__customer_account_id'),
         refund__order__dispatch_route=Order.DispatchRoute.PUBLIC, refund__order__commission_allocation_pending=True,
-        refund__order__grab_pool_snapshot__required_provider_count=1)
+        refund__order__grab_pool_snapshot__required_provider_count__in=GRAB_CANCEL_KEYS.keys())
+    team_return = Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_CUTOVER_KEY)
     timeout_return = (
         Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=SINGLE_GRAB_TIMEOUT_KEY)
         | Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_TIMEOUT_KEY)
     )
     from .points_service_payment import NATIVE_WALLET_MARKER
     return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]).filter(
-        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | timeout_return
+        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | team_return | timeout_return
         | Q(refund__order__funding_terms__has_key=NATIVE_WALLET_MARKER)
     ).values_list('refund_id', flat=True))
 
@@ -90,12 +93,15 @@ def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
     return basis
 
 
-def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):
+def grab_cancel_cutover_basis(order, receipt, wallet, probe, *, refund=None):
     from .grab_receipt_probe import _effective_state
     from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
 
+    seats = order.required_provider_count
+    if seats not in GRAB_CANCEL_KEYS:
+        raise ValidationError('旧积分单的原抢单人数待核对')
     try:
-        state = latest_round_state(order.pk, seats=1, lock=True)
+        state = latest_round_state(order.pk, seats=seats, lock=True)
     except GrabRoundReviewRequired as exc:
         raise ValidationError('旧积分单的抢单轮次待核对') from exc
     if (not state or not probe or probe.round_id != state.round_id or probe.kind != 'BOSS_CANCEL'
@@ -104,12 +110,23 @@ def single_grab_cutover_basis(order, receipt, wallet, probe, *, refund=None):
             or not order.commission_allocation_pending or order.requires_boss_selection
             or order.dispatch_route != Order.DispatchRoute.PUBLIC
             or state.winner_id or state.status not in (('CANCELLED',) if refund else ('OPEN', 'PARKED'))
-            or _effective_state(probe, None) != 'BEFORE'
+            or _effective_state(probe, None, recorded=refund is not None) != 'BEFORE'
             or (refund and (refund.operator_account_id != probe.actor_id or refund.client_request_id != probe.request_key
                             or not probe.created_at <= refund.created_at
                             or refund.reason != (probe.payload.get('reason') or '客户取消')))):
         raise ValidationError('旧积分单的老板原取消登记待核对')
-    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund)
+    if seats == 2:
+        pointer = state.ranking_snapshot
+        opening = getattr(order, 'grab_opening_intent', None)
+        if (not opening or opening.state != 'OBSERVED' or opening.payment_id != receipt.payment_id
+                or opening.paid_amount != receipt.paid_units
+                or max(receipt.payment.created_at, receipt.ledger.created_at) > state.round.opened_at
+                or not isinstance(pointer, dict)
+                or pointer.get(TEAM_GRAB_CUTOVER_KEY) != (refund.pk if refund else None)
+                or (refund and (refund.operator_id or order.cancel_reason != refund.reason
+                               or probe.upper_observed_at > refund.created_at))):
+            raise ValidationError('旧积分双陪的原轮取消回执待核对')
+    basis = _cutover_principal_basis(order, receipt, wallet, refund=refund, seats=seats)
     return {**basis, 'cancel_probe_id': probe.pk, 'cancel_round_id': probe.round_id, 'cancel_fingerprint': probe.fingerprint}
 
 
@@ -154,7 +171,7 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     from .refunds import request_fingerprint
 
     credit, refund = row.coin_transaction, row.refund
-    kinds = {ASSIGNED_CUTOVER_KEY, SINGLE_GRAB_CUTOVER_KEY, *GRAB_TIMEOUT_KEYS.values()}.intersection(effects)
+    kinds = {ASSIGNED_CUTOVER_KEY, *GRAB_CANCEL_KEYS.values(), *GRAB_TIMEOUT_KEYS.values()}.intersection(effects)
     if (len(kinds) != 1 or not only_refund or not credit or not row.is_final
             or refund.customer_transaction_id not in (None, credit.pk)
             or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
@@ -174,11 +191,16 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
         action, from_status = OrderStatusLog.Action.REFUND, Order.Status.GRABBED
         if effects.get('points_assigned_prestart_cancel') is not True:
             raise ValidationError('原积分退款入口待核对')
-    elif kind == SINGLE_GRAB_CUTOVER_KEY:
+    elif kind in GRAB_CANCEL_KEYS.values():
+        if kind != GRAB_CANCEL_KEYS.get(order.required_provider_count):
+            raise ValidationError('旧积分单的取消凭证与原抢单人数不一致')
         probe_id = saved.get('cancel_probe_id') if isinstance(saved, dict) else None
         probe = OrderGrabReceiptProbe.objects.select_for_update().filter(pk=probe_id).first()
-        basis = single_grab_cutover_basis(order, receipt, credit.wallet, probe, refund=refund)
+        basis = grab_cancel_cutover_basis(order, receipt, credit.wallet, probe, refund=refund)
         action, from_status = OrderStatusLog.Action.CANCEL, Order.Status.PENDING
+        if kind == TEAM_GRAB_CUTOVER_KEY and (not row.points_ledger_id
+                or not credit.created_at <= row.points_ledger.created_at <= order.refunded_at):
+            raise ValidationError('旧积分双陪的原积分返还时间待核对')
     else:
         if kind != GRAB_TIMEOUT_KEYS.get(order.required_provider_count):
             raise ValidationError('旧积分单的超时凭证与原抢单人数不一致')
@@ -196,7 +218,7 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     logs = order.status_logs.filter(action=action, from_status=from_status, to_status=Order.Status.CANCELLED,
         operator_id=refund.operator_id, operator_account_id=refund.operator_account_id,
         reason=reason, created_at__gte=credit.created_at)
-    if saved != basis or not logs.exists() or (timed_out and logs.count() != 1):
+    if saved != basis or not logs.exists() or ((timed_out or kind == TEAM_GRAB_CUTOVER_KEY) and logs.count() != 1):
         raise ValidationError('旧积分单的取消审计待核对')
 
 
@@ -372,7 +394,7 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         if grab_timeout_at is not None:
             expected = grab_timeout_cutover_basis(order, receipt, wallet, observed_at=grab_timeout_at)
         elif grab_cancel_probe is not None:
-            expected = single_grab_cutover_basis(order, receipt, wallet, grab_cancel_probe)
+            expected = grab_cancel_cutover_basis(order, receipt, wallet, grab_cancel_probe)
         else:
             expected = assigned_cutover_basis(order, receipt, wallet)
         if (not wallet.is_active or not plan.is_final or plan.coin_units != receipt.paid_units

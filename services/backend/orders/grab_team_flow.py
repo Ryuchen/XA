@@ -427,7 +427,8 @@ def _cancel_order(order, state, *, receipt=None):
         if needs_integrated_processing(locked):
             from .points_service_timeout import refund_customer_cancel_locked, refund_expired_locked
             if receipt:
-                refund_fact['refund'] = refund_customer_cancel_locked(locked, operator_account=receipt.actor, grab_team_state=state)
+                refund_fact['refund'] = refund_customer_cancel_locked(locked, operator_account=receipt.actor,
+                    grab_team_state=state, grab_cancel_probe=receipt)
             else:
                 refund_fact['refund'] = refund_expired_locked(locked, grab_team_state=state)
         else:
@@ -447,6 +448,15 @@ def _cancel_order(order, state, *, receipt=None):
         from .timeout import record_timeout_notice
         record_timeout_notice(cancelled, refund=refund_fact.get('refund'))
     else:
+        from rest_framework.exceptions import ValidationError
+        from .points_service_refund import TEAM_GRAB_CUTOVER_KEY, verify_refund_history_locked
+        from .settlement import SettlementError
+        posted = refund_fact.get('refund')
+        if posted and isinstance(posted.benefit_effects, dict) and TEAM_GRAB_CUTOVER_KEY in posted.benefit_effects:
+            try:
+                verify_refund_history_locked(posted.pk)
+            except ValidationError as exc:
+                raise SettlementError('双陪原取消退款凭证待核对') from exc
         from site_messages.order_customer_cancel_notice import prepare
         prepare(cancelled, refund=refund_fact.get('refund'), receipt=receipt)
     from .models import OrderGrabReviewCancellation

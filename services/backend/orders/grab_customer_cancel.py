@@ -16,20 +16,25 @@ def _cancelled():
     return Response({'code': 0, 'msg': message, 'data': {'status': 'CANCELLED'}})
 
 
-def _cutover_result(order_id, account_id, result, key):
+def _cutover_result(order_id, account_id, result, key, state):
     from .models import OrderRefund
     from .points_service_payment import display_has_points
-    from .points_service_refund import SINGLE_GRAB_CUTOVER_KEY, points_cutover_refund_ids, verify_refund_history_locked
+    from .points_service_refund import (GRAB_CANCEL_KEYS, TEAM_GRAB_CUTOVER_KEY, points_cutover_refund_ids,
+                                        verify_refund_history_locked)
 
     refunds = list(OrderRefund.objects.filter(order_id=order_id, order__customer_account_id=account_id)
                    .select_related('order')[:2])
+    team_return = isinstance(state.ranking_snapshot, dict) and TEAM_GRAB_CUTOVER_KEY in state.ranking_snapshot
+    review = {'code': 409, 'errorCode': 'REFUND_RECEIPT_REVIEW', 'msg': '取消退款或积分凭据待核对'}
     if not refunds or not display_has_points(refunds[0].order):
-        return None
+        return Response(review, status=409) if team_return else None
     refs = points_cutover_refund_ids(refunds)
     if not refs:
-        return None
+        return Response(review, status=409) if team_return else None
     if len(refunds) == 1 and refunds[0].order.status_logs.filter(action='AUTO_CANCEL', from_status='PENDING',
             to_status='CANCELLED', operator_account_id__isnull=True).exists():
+        if team_return or refunds[0].client_request_id:
+            return Response(review, status=409)
         return Response({'code': 0, 'msg': '订单已取消', 'data': {'status': 'CANCELLED'}})
     if len(refunds) != 1 or not result or result.state != 'BEFORE' or refunds[0].client_request_id != key:
         return Response({'code': 409, 'errorCode': 'REFUND_RECEIPT_REVIEW',
@@ -38,13 +43,12 @@ def _cutover_result(order_id, account_id, result, key):
     try:
         with transaction.atomic():
             posted = verify_refund_history_locked(refund.pk)
-            basis = posted.refund.benefit_effects.get(SINGLE_GRAB_CUTOVER_KEY)
+            basis = posted.refund.benefit_effects.get(GRAB_CANCEL_KEYS.get(refund.order.required_provider_count))
             if not isinstance(basis, dict) or basis.get('cancel_probe_id') != result.receipt_id:
                 raise ValidationError('原取消登记和返款不一致')
             credit = posted.coin_transaction
     except ValidationError:
-        return Response({'code': 409, 'errorCode': 'REFUND_RECEIPT_REVIEW',
-                         'msg': '取消退款或积分凭据待核对'}, status=409)
+        return Response(review, status=409)
     return Response({'code': 0, 'msg': '订单已取消，款项及原抵扣积分已退回', 'data': {
         'status': 'CANCELLED', 'client_request_id': key, 'points_return_hundredths': posted.points_hundredths,
         'wallet_credit': {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
@@ -74,7 +78,7 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     replay = recover_wallet_refund(request, order_id, key, reason)
     if replay is not None:
         return replay
-    if not enabled:
+    if not enabled and state.status != 'CANCELLED':
         return Response({'code': 503, 'msg': '订单取消暂需客服核对，请联系客服'}, status=503)
 
     active = state.status in ('OPEN', 'PARKED')
@@ -92,10 +96,9 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     if result and result.state == 'AFTER':
         return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_CLOSED', 'msg': '订单取消时限已到'}, status=409)
     if state.status == 'CANCELLED':
-        if not team:
-            replayed = _cutover_result(order_id, request.account.pk, result, key)
-            if replayed is not None:
-                return replayed
+        replayed = _cutover_result(order_id, request.account.pk, result, key, state)
+        if replayed is not None:
+            return replayed
         review = request_cancellation(request, order_id, request_key=request_key, replay_only=True)
         return review if review is not None else _cancelled()
     if result and not result.current_round:
@@ -117,8 +120,7 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     replay = recover_wallet_refund(request, order_id, key, reason)
     if replay is not None:
         return replay
-    if not team:
-        verified = _cutover_result(order_id, request.account.pk, result, key)
-        if verified is not None:
-            return verified
+    verified = _cutover_result(order_id, request.account.pk, result, key, state)
+    if verified is not None:
+        return verified
     return _cancelled()

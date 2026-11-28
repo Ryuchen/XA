@@ -106,7 +106,7 @@ def deliver(intent_id):
     from engagement.models import PointLedger
     from orders.models import Order, OrderRefund, OrderGrabReceiptProbe
     from orders.points_payment_models import OrderPointsRefund
-    from orders.points_service_refund import SINGLE_GRAB_CUTOVER_KEY, points_cutover_refund_ids, verify_refund_history_locked
+    from orders.points_service_refund import GRAB_CANCEL_KEYS, points_cutover_refund_ids, verify_refund_history_locked
     from rest_framework.exceptions import ValidationError
     from wallet.models import Transaction
     from django.db.models import F
@@ -141,7 +141,7 @@ def deliver(intent_id):
         if points and points_valid and refund.pk in points_cutover_refund_ids([refund]):
             try:
                 verified = verify_refund_history_locked(refund.pk)
-                basis = verified.refund.benefit_effects.get(SINGLE_GRAB_CUTOVER_KEY)
+                basis = verified.refund.benefit_effects.get(GRAB_CANCEL_KEYS.get(order.required_provider_count))
                 points_valid = (verified.pk == points.pk and isinstance(basis, dict)
                                 and basis.get('cancel_probe_id') == intent.receipt_id)
             except ValidationError:

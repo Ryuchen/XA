@@ -125,9 +125,10 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     fingerprint = ''
     timeout_at = None
     timeout_state = (grab_single_state or grab_team_state) if not customer_cancel else None
-    from .points_service_refund import (GRAB_TIMEOUT_KEYS, SINGLE_GRAB_CUTOVER_KEY, grab_timeout_cutover_basis,
-                                        refund_assets_locked, single_grab_cutover_basis)
-    if formal and (timeout_state or (grab_single_state and grab_cancel_probe)):
+    cancel_state = (grab_single_state or grab_team_state) if customer_cancel and grab_cancel_probe else None
+    from .points_service_refund import (GRAB_CANCEL_KEYS, GRAB_TIMEOUT_KEYS, grab_cancel_cutover_basis,
+                                        grab_timeout_cutover_basis, refund_assets_locked)
+    if formal and (timeout_state or cancel_state):
         from club_accounts.models import ClubAccount
         from wallet.models import Wallet
         from wallet.money import COIN_HUNDREDTHS
@@ -153,7 +154,7 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
                 if not operator_account or operator_account.pk != buyer.pk or grab_cancel_probe.actor_id != buyer.pk:
                     raise SettlementError('老板或原取消登记周期待核对')
                 try:
-                    basis = single_grab_cutover_basis(persisted, receipt, wallet, grab_cancel_probe)
+                    basis = grab_cancel_cutover_basis(persisted, receipt, wallet, grab_cancel_probe)
                 except ValidationError as exc:
                     raise SettlementError('积分订单原取消登记或付款凭据需要核对') from exc
                 reason = grab_cancel_probe.payload.get('reason') or '客户取消'
@@ -186,7 +187,11 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
         timeout_state.ranking_snapshot = {**timeout_state.ranking_snapshot, timeout_key: refund.pk}
         timeout_state.save(update_fields=['ranking_snapshot'])
     elif basis:
-        refund.benefit_effects[SINGLE_GRAB_CUTOVER_KEY] = basis
+        cancel_key = GRAB_CANCEL_KEYS[order.required_provider_count]
+        refund.benefit_effects[cancel_key] = basis
+        if order.required_provider_count == 2:
+            cancel_state.ranking_snapshot = {**cancel_state.ranking_snapshot, cancel_key: refund.pk}
+            cancel_state.save(update_fields=['ranking_snapshot'])
     refund.save(update_fields=['benefit_effects'])
     if funding_facts:
         from .points_prestart_cancel_funding import record_locked

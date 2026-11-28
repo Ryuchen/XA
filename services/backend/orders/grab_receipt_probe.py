@@ -60,7 +60,7 @@ def locked_actor_membership_matches(probe):
         can_login=True, license_membership_active=True, business_cycle=probe.actor_business_cycle).exists()
 
 
-def _effective_state(probe, evidence, *, verified_profiles=None):
+def _effective_state(probe, evidence, *, verified_profiles=None, recorded=False):
     """Recheck immutable command, timing and pass facts on every read."""
     if probe.state == 'REVIEW':
         return 'REVIEW'
@@ -70,11 +70,14 @@ def _effective_state(probe, evidence, *, verified_profiles=None):
             return 'REVIEW'
         if probe.state in ('BEFORE', 'AFTER'):
             from .grab_clock_contract import production_enabled, round_identity_valid, valid_bounds
-            production_clock = production_enabled()
+            opening = getattr(probe.round.pool.order, 'grab_opening_intent', None)
+            recorded_clock = (recorded and transaction.get_connection().vendor == 'mysql'
+                              and (opening is not None or probe.clock_evidence is not None))
+            production_clock = production_enabled() or recorded_clock
             if production_clock or not getattr(settings, 'GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY', False):
-                if (not round_identity_valid(probe.round) or not valid_bounds(
+                if (not opening or not round_identity_valid(probe.round, recorded=recorded_clock) or not valid_bounds(
                         probe.lower_at, probe.upper_observed_at, probe.clock_evidence,
-                        identity=probe.round.pool.order.grab_opening_intent.database_identity)):
+                        identity=opening.database_identity)):
                     return 'REVIEW'
             cutoff = probe.cutoff_at or probe.round.deadline
             if probe.cutoff_at is not None:
@@ -341,7 +344,7 @@ def record_intent(round_id, actor_id, kind, request_key, payload, *, single_flow
                         or not all(provider_membership_current(account) for account in lifecycle_accounts)):
                     raise GrabRequestConflict('原组队成员身份已变化，请重新组队')
             evidence = OrderGrabReceiptPassEvidence.objects.select_for_update().filter(receipt=old).first()
-            state = _effective_state(old, evidence)
+            state = _effective_state(old, evidence, recorded=order_cancel and order.status == Order.Status.CANCELLED)
             current = True
             if order_single or (order_cancel and state != 'AFTER' and order.status != Order.Status.CANCELLED):
                 latest_id = pool.rounds.select_for_update().order_by('-number').values_list('pk', flat=True).first()
