@@ -113,7 +113,7 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
     def test_precise_hourly_booking_notifies_wallet_and_settles_original_provider_share(self):
         self.exercise_booking_lifecycle(precise=True)
 
-    def start_precise_hourly_order(self, *, commission_rate=0):
+    def start_precise_hourly_order(self, *, commission_rate=0, native_book=False):
         from wallet.models import SystemConfig, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
@@ -124,15 +124,21 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
         profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
         profile.save(update_fields=['deposit_mode', 'deposit_paid'])
         provider_wallet = get_wallet(account=profile.account, user=self.provider)
-        Wallet.objects.filter(pk__in=(provider_wallet.pk, get_platform_wallet().pk)).update(coin_units_per_coin=100)
+        shop_wallet = get_platform_wallet()
+        if not native_book:
+            Wallet.objects.filter(pk__in=(provider_wallet.pk, shop_wallet.pk)).update(coin_units_per_coin=100)
         self.login(self.admin)
-        self.ok(self.client.post('/api/admin/wallets/recharge/', {
+        recharge = {
             'account_id': self.accounts[self.boss.pk].pk,
             'amount': 20000, 'gift_amount': 0, 'trade_no': 'hourly-recharge',
             'proof_image': flow.screenshot(), 'client_request_id': 'hourly-recharge',
-        }, format='multipart'))
-        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
-            coin_units_per_coin=100, balance=200000, total_recharge=200000)
+        }
+        if native_book:
+            recharge.update(amount=200000, coin_units_per_coin=100)
+        self.ok(self.client.post('/api/admin/wallets/recharge/', recharge, format='multipart'))
+        if not native_book:
+            Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+                coin_units_per_coin=100, balance=200000, total_recharge=200000)
         SystemConfig.objects.create(key=CONFIG_KEY, value='{"aftersale_hours":0,"income_freeze_hours":0,"version":1}')
         self.login(self.boss)
         start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)

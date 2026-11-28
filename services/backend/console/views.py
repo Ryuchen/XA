@@ -3251,6 +3251,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         def pre_check(o):
             if o.payment_status != Order.PaymentStatus.PAID:
                 raise IllegalTransitionError('订单未支付或已退款，不能完成服务')
+            from orders.early_completion_hours import require_provider_completion
+            require_provider_completion(o)
             if not o.provider_id:
                 raise IllegalTransitionError('订单没有履约陪玩，请先核对派单')
             from orders.participation_entry import pending_transfer_segments
@@ -3268,15 +3270,18 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
 
         try:
-            order = transition(
-                order.id,
-                Order.Status.COMPLETED,
-                operator=request.legacy_user,
-                operator_account=request.account,
-                action=OrderStatusLog.Action.COMPLETE,
-                pre_check=pre_check,
-                side_effect=side_effect,
-            )
+            from wallet.book_write_gate import admit_wallet_write
+            with transaction.atomic():
+                admit_wallet_write()
+                order = transition(
+                    order.id,
+                    Order.Status.COMPLETED,
+                    operator=request.legacy_user,
+                    operator_account=request.account,
+                    action=OrderStatusLog.Action.COMPLETE,
+                    pre_check=pre_check,
+                    side_effect=side_effect,
+                )
         except IllegalTransitionError as exc:
             return Response({'code': 400, 'msg': str(exc) or '当前状态不允许完成'})
         except SettlementError as exc:

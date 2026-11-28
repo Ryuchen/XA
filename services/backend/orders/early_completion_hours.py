@@ -160,6 +160,12 @@ def _latest_confirmations(agreement):
             for party in ('BOSS', 'PROVIDER')}
 
 
+def _agreed_confirmations(agreement):
+    confirmations = _latest_confirmations(agreement)
+    boss, provider = confirmations['BOSS'], confirmations['PROVIDER']
+    return confirmations if boss and provider and boss.actual_seconds == provider.actual_seconds else None
+
+
 def _state(order, baseline, agreement, *, rules=None, confirmations=None):
     if agreement:
         rules = {'threshold_seconds': agreement.threshold_seconds, 'version': agreement.threshold_version}
@@ -291,6 +297,24 @@ def is_hourly_refund(refund):
             or hasattr(refund, 'hourly_completion'))
 
 
+def verify_completion_receipt(order):
+    agreement = EarlyCompletionHours.objects.filter(order=order).first()
+    if agreement and agreement.applied_at:
+        verify_applied(order, agreement)
+        return True
+    if ((agreement and _agreed_confirmations(agreement))
+            or order.refund_records.filter(benefit_effects__has_key='hourly_completion_version').exists()):
+        raise SettlementError('原预约结单缺少提前完成的执行凭证')
+    return False
+
+
+def require_provider_completion(order):
+    agreement = EarlyCompletionHours.objects.filter(order=order).first()
+    if agreement and _agreed_confirmations(agreement):
+        from .state_machine import IllegalTransitionError
+        raise IllegalTransitionError('双方已确认提前完成时长，请由本单陪玩提交结单凭证')
+
+
 def verify_refund(order, refund):
     agreement = EarlyCompletionHours.objects.filter(order=order, refund=refund).first()
     if not agreement:
@@ -335,9 +359,8 @@ def apply_locked(order, *, operator, actor):
     agreement = EarlyCompletionHours.objects.filter(order=order).first()
     if not agreement:
         return
-    confirmations = _latest_confirmations(agreement)
-    boss, provider = confirmations['BOSS'], confirmations['PROVIDER']
-    if not boss or not provider or boss.actual_seconds != provider.actual_seconds:
+    confirmations = _agreed_confirmations(agreement)
+    if not confirmations:
         return
     baseline = _open_basis(order, agreement, completing=True)
     if agreement.applied_at or baseline.assignment.provider_account_id != actor.pk:

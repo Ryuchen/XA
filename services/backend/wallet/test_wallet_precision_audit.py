@@ -1922,6 +1922,126 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
                 self.assertEqual(Transaction.objects.filter(order_id=order_id, tx_type__in=('INCOME', 'SHOP_INCOME')).count(), 4)
 
+    def test_hourly_completion_waits_for_wallet_and_replays_the_original_refund(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from engagement.confirmation import process_order
+        from orders.models import Order
+        from orders.tests.test_fulfillment_receipts import picture
+        from orders.tests.test_release_flow import screenshot
+        from orders.tests.test_reservation_money_lifecycle import ReservationMoneyLifecycleTest
+        from site_messages.models import OrderRefundNotice
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, ProviderReport, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+            ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', EARLY_COMPLETION_HOURS_ENABLED=True,
+            WALLET_HUNDREDTHS_API_ENABLED=True,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        order_fixtures = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = ReservationMoneyLifecycleTest(
+                methodName='test_hourly_early_completion_recalculates_original_percentage_on_retained_service')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('hourly-book-conversion'))
+                self.assertTrue(convert_live_wallets(pause_request_id='hourly-book-conversion')['changed'])
+                self.assertTrue(resume_wallet_writes('hourly-book-conversion', expected_coin_units=100))
+                fixture.setUp()
+                order, url = fixture.start_precise_hourly_order(commission_rate=7, native_book=True)
+                fixture.confirm_hours(url + 'early-completion/hours/', 2100, 'hourly-provider-actual')
+                fixture.login(fixture.boss)
+                agreed = fixture.confirm_hours(url + 'early-completion/hours/', 2100, 'hourly-boss-actual')
+                self.assertEqual((agreed['billable_seconds'], agreed['refund_amount']), (1800, 500))
+                fixture.login(fixture.admin)
+                bypass = fixture.client.post(f'/api/admin/orders/{order.pk}/complete/', {}, format='json')
+                self.assertEqual(bypass.data['code'], 400, bypass.data)
+                fixture.login(fixture.provider)
+                self.assertEqual(Wallet.objects.get(account_id=order.customer_account_id).balance, 199000)
+                order_fixtures[store.slug] = (fixture, order.pk, url)
+
+        key = 'hourly-completion-original'
+
+        def complete(store, image=None):
+            fixture, _, url = order_fixtures[store.slug]
+            return fixture.client.post(url + 'complete/', {
+                'client_request_id': key, 'completion_image': image or screenshot(),
+            }, format='multipart')
+
+        _, left_order_id, _ = order_fixtures[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('hourly-refund-stop'))
+        paused = complete(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        with store_context(left):
+            self.assertEqual(Order.objects.get(pk=left_order_id).status, Order.Status.IN_SERVICE)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=key).exists())
+            self.assertFalse(Transaction.objects.filter(order_id=left_order_id, tx_type='REFUND').exists())
+            self.assertFalse(OrderRefundNotice.objects.filter(refund__order_id=left_order_id).exists())
+        fixture, _, _ = order_fixtures[right.slug]
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+            self.assertEqual(fixture.ok(complete(right))['refund_summary']['amount'], 50)
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('hourly-original-legacy-view'))
+        right_replay = fixture.ok(complete(right))
+        self.assertEqual((right_replay['request_replayed'], right_replay['refund_summary']['amount']), (True, 50))
+        with store_context(right):
+            self.assertTrue(resume_wallet_writes('hourly-original-legacy-view', expected_coin_units=100))
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('hourly-refund-stop', expected_coin_units=100))
+        fixture, _, _ = order_fixtures[left.slug]
+        self.assertEqual(fixture.ok(complete(left))['refund_summary']['amount'], 500)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('hourly-refund-recovery'))
+        replay = fixture.ok(complete(left))
+        self.assertTrue(replay['request_replayed'])
+        self.assertEqual((replay['coin_units_per_coin'], replay['refund_summary']['amount']), (100, 500))
+        changed = complete(left, picture('red'))
+        self.assertEqual(changed.status_code, 409, changed.data)
+        with store_context(left):
+            order = Order.objects.get(pk=left_order_id)
+            credit = order.refund_records.get().customer_transaction
+            Transaction.objects.filter(pk=credit.pk).update(amount=499)
+        damaged = complete(left)
+        self.assertEqual(damaged.status_code, 409, damaged.data)
+        with store_context(left):
+            Transaction.objects.filter(pk=credit.pk).update(amount=500)
+            self.assertTrue(resume_wallet_writes('hourly-refund-recovery', expected_coin_units=100))
+
+        for store in (left, right):
+            fixture, order_id, _ = order_fixtures[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                self.assertEqual(Wallet.objects.get(account_id=order.customer_account_id).balance, 199500)
+                refund = order.refund_records.get()
+                delivered = OrderRefundNotice.objects.filter(refund=refund, wallet_transaction=refund.customer_transaction,
+                    message__isnull=False)
+                self.assertCountEqual(delivered.values_list('account_id', flat=True),
+                    [order.customer_account_id, order.provider_account_id])
+                report = ProviderReport.objects.get(order=order, provider=fixture.provider)
+                fixture.ok(fixture.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                    {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+                fixture.ok(fixture.client.post(f'/api/wallet/reports/{report.pk}/submit/'))
+                fixture.login(fixture.admin)
+                fixture.ok(fixture.client.post(f'/api/admin/reports/{report.pk}/approve/'))
+                process_order(order.pk)
+                process_order(order.pk)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                    [('PAY', -1000, 100), ('REFUND', 500, 100), ('INCOME', 465, 100), ('SHOP_INCOME', 35, 100)])
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

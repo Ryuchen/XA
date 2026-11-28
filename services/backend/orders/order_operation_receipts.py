@@ -3,13 +3,71 @@ import hashlib
 import json
 from functools import wraps
 
+from django.conf import settings
+from django.db import DatabaseError
 from stores.db import transaction
 from rest_framework.response import Response
 
+from wallet.book_snapshot import read_wallet_book
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.models import IdempotencyKey
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .amount_contract import order_amount_units
 from .models import Order
+
+
+def _receipt_response(request, order, receipt, scope, action, fingerprint, *, hourly_only=False):
+    if receipt.scope != scope or receipt.request_fingerprint != fingerprint:
+        return Response({'code': 409, 'msg': '订单操作请求编号已用于其他操作，请核对订单'}, status=409)
+    body = receipt.response
+    if not isinstance(body, dict) or (body.get('order_id'), body.get('action')) != (order.pk, action):
+        return Response({'code': 409, 'msg': '上次提交结果待核对，请查看订单'}, status=409)
+    units = body.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    if units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+        return Response({'code': 409, 'msg': '原操作金额单位待核对，请查看订单'}, status=409)
+    if action == 'complete' and settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        from .early_completion_hours import verify_completion_receipt
+        from .settlement import SettlementError
+        try:
+            hourly_applied = verify_completion_receipt(order)
+        except SettlementError:
+            return Response({'code': 409, 'msg': '原预约结单的时长或退款流水待核对'}, status=409)
+        if hourly_only and not hourly_applied:
+            # Other settlement verifiers may lock the order or funds. Keep
+            # their original verification path outside the read-only book.
+            return None
+    from .serializers import OrderSerializer
+    data = dict(OrderSerializer(order, context={
+        'request': request, '_receipt_coin_units_per_coin': units,
+    }).data)
+    data['request_replayed'] = True
+    return Response({'code': 0, 'msg': '本次操作已提交，请核对订单状态', 'data': data})
+
+
+def _recover_completion(request, order_id, fingerprint_for):
+    from club_accounts.provider_lifecycle import provider_membership_current
+    from wallet.report_lifecycle import report_order_cycle_matches
+
+    key = request.data.get('client_request_id')
+    if not isinstance(key, str) or not key or len(key) > 64:
+        return None
+    try:
+        with read_wallet_book():
+            actor = request.account
+            if actor._state.db != transaction.get_connection().alias or not provider_membership_current(actor):
+                return Response({'code': 409, 'msg': '陪玩门店身份已变化，请重新登录'}, status=409)
+            receipt = IdempotencyKey.objects.filter(account=actor, request_id=key).first()
+            if receipt is None:
+                return None
+            order = Order.objects.filter(pk=order_id).first()
+            if order is None:
+                return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            if not report_order_cycle_matches(order, actor):
+                return Response({'code': 409, 'msg': '订单陪玩所属周期待核对，请联系客服'}, status=409)
+            return _receipt_response(request, order, receipt, 'order.fulfillment', 'complete', fingerprint_for(request, order_id),
+                                     hourly_only=True)
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
 
 
 def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=None):
@@ -61,19 +119,7 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                         account=request.account, request_id=request_id,
                         defaults={'scope': scope, 'request_fingerprint': fingerprint})
                     if not created:
-                        if receipt.scope != scope or receipt.request_fingerprint != fingerprint:
-                            return Response({'code': 409, 'msg': '订单操作请求编号已用于其他操作，请核对订单'}, status=409)
-                        if not receipt.response:
-                            return Response({'code': 409, 'msg': '上次提交结果待核对，请查看订单'}, status=409)
-                        units = receipt.response.get('coin_units_per_coin', LEGACY_COIN_UNITS)
-                        if units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
-                            return Response({'code': 409, 'msg': '原操作金额单位待核对，请查看订单'}, status=409)
-                        from .serializers import OrderSerializer
-                        data = dict(OrderSerializer(order, context={
-                            'request': request, '_receipt_coin_units_per_coin': units,
-                        }).data)
-                        data['request_replayed'] = True
-                        return Response({'code': 0, 'msg': '本次操作已提交，请核对订单状态', 'data': data})
+                        return _receipt_response(request, order, receipt, scope, action, fingerprint)
                     result = view(self, request, order_id)
                     if not isinstance(result.data, dict) or result.data.get('code') != 0:
                         transaction.set_rollback(True)
@@ -114,16 +160,28 @@ def fulfillment_receipt(action, image_field):
             before_order=lock_payroll_events_for_completion if action == 'complete' else None)(view)
         from wallet.report_lifecycle import provider_report_operation
         protected_view = provider_report_operation(receipt_view)
+        gated_view = provider_report_operation(receipt_view, before_lock=admit_wallet_write)
 
         @wraps(view)
         def wrapped(self, request, order_id):
-            from django.conf import settings
             # Initializing capacity rows may insert an account FK. Do this in
             # autocommit before the lifecycle/receipt transaction and locks.
             if (getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
                     and action == 'start' and request.account.account_type == 'PROVIDER'):
                 from .services import ensure_provider_dispatch_locks
                 ensure_provider_dispatch_locks([request.account.pk])
+            if (action == 'complete' and settings.WALLET_BOOK_WRITE_GATE_ENABLED
+                    and request.account.account_type == 'PROVIDER'):
+                replay = _recover_completion(request, order_id, fingerprint)
+                if replay is not None:
+                    return replay
+                try:
+                    return gated_view(self, request, order_id)
+                except WalletBookWritePaused:
+                    replay = _recover_completion(request, order_id, fingerprint)
+                    if replay is not None:
+                        return replay
+                    raise
             return protected_view(self, request, order_id)
         return wrapped
     return decorate
