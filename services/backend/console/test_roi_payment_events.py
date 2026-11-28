@@ -413,6 +413,11 @@ class RoiPaymentEventsTest(APITransactionTestCase):
 
     @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
                        REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_cash_gap_service_priority_accounts_for_an_applicable_case_closure(self):
+        self.exercise_native_cash_debit(available=0, competing_services=True, close_priority_case=True)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_already_mature_service_repays_the_gap_before_a_later_instant_gift(self):
         self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(hours=1))
 
@@ -437,7 +442,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         return report
 
     def exercise_native_cash_debit(self, *, available, finish=False, preexisting_service=False, admit_recovery=False,
-                                   competing_services=False, gift_after_maturity=None):
+                                   competing_services=False, gift_after_maturity=None, close_priority_case=False):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from common.mysql_test_support import mysql_settlement_time
         from engagement.tasks import confirm_due_consumption
@@ -458,10 +463,12 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         recipient = get_wallet(account=profile.account, user_id=profile.user_id)
         store = get_platform_wallet()
         self.convert_fixture_wallets(buyer, recipient, store)
-        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={ 'value':
-            '{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 1}'
-            if competing_services or gift_after_maturity is not None
-            else '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}'})
+        from json import dumps
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={'value': dumps({
+            'aftersale_hours': 1 if close_priority_case else 0,
+            'income_freeze_hours': 1 if competing_services or gift_after_maturity is not None else 0,
+            'version': 1,
+        })})
         if available:
             role = self.staff.admin_membership.roles.first()
             role.permissions = [*role.permissions, 'wallet:adjust']
@@ -584,25 +591,57 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         if competing_services:
             for target in (earlier_maturity, later_maturity):
                 self.approve_fixture_report(target, complete=True)
+                if close_priority_case and target == earlier_maturity:
+                    self.login(self.boss)
+                    case = self.ok(self.client.post(f'/api/orders/orders/{target}/aftersale/',
+                                                   {'reason': '核对较早报单的售后问题'}, format='json'))
             self.assertFalse(RefundDepositIncomeApplication.objects.filter(
                 source_transaction__order_id__in=(earlier_maturity, later_maturity)).exists())
             with mysql_settlement_time(timezone.now() + timedelta(hours=2)):
-                with transaction.atomic():
-                    OrderStatusLog.objects.filter(order_id=earlier_maturity, action=OrderStatusLog.Action.ASSIGN).update(
-                        reason='待核对的派单记录')
-                    confirm_due_consumption()
-                    self.assertFalse(RefundDepositIncomeApplication.objects.filter(
-                        source_transaction__order_id__in=(earlier_maturity, later_maturity)).exists())
-                    gap.refresh_from_db()
-                    self.assertEqual(gap.remaining, 105)
-                    transaction.set_rollback(True)
+                if close_priority_case:
+                    from orders.models import AfterSale
+                    from wallet.models import IncomeAfterSaleClosureEvidence
+
+                    self.login(self.staff)
+                    self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/resolve/",
+                                             {'resolution': '售后处理完成'}, format='json'))
+                    self.assertFalse(IncomeHold.objects.filter(income_transaction__order_id=earlier_maturity).exists())
+                    closed = AfterSale.objects.get(pk=case['id'])
+                    evidence = IncomeAfterSaleClosureEvidence.objects.get(case=closed, case_opened_at=closed.created_at)
+                    self.assertIsNotNone(evidence.upper_at)
+                    missing_id = {key: value for key, value in closed.history[-1].items()
+                                  if key != 'income_priority_closure_id'}
+                    different_scope = {**closed.history[-1], 'affected_provider_account_ids': [closed.account_id]}
+                    for last_entry in (missing_id, different_scope):
+                        with transaction.atomic():
+                            AfterSale.objects.filter(pk=closed.pk).update(history=[*closed.history[:-1], last_entry])
+                            confirm_due_consumption()
+                            self.assertFalse(RefundDepositIncomeApplication.objects.filter(
+                                source_transaction__order_id__in=(earlier_maturity, later_maturity)).exists())
+                            transaction.set_rollback(True)
+                    IncomeAfterSaleClosureEvidence.objects.filter(pk=evidence.pk).update(
+                        upper_at=None, clock_evidence={'lower': evidence.clock_evidence['lower']})
+                else:
+                    with transaction.atomic():
+                        OrderStatusLog.objects.filter(order_id=earlier_maturity, action=OrderStatusLog.Action.ASSIGN).update(
+                            reason='待核对的派单记录')
+                        confirm_due_consumption()
+                        self.assertFalse(RefundDepositIncomeApplication.objects.filter(
+                            source_transaction__order_id__in=(earlier_maturity, later_maturity)).exists())
+                        gap.refresh_from_db()
+                        self.assertEqual(gap.remaining, 105)
+                        transaction.set_rollback(True)
                 confirm_due_consumption()
                 confirm_due_consumption()
                 self.assertEqual(confirm_due_consumption(), 0)
+                if close_priority_case:
+                    evidence.refresh_from_db()
+                    self.assertIsNotNone(evidence.upper_at)
             credited = dict(RefundDepositIncomeApplication.objects.filter(
                 source_transaction__order_id__in=(earlier_maturity, later_maturity)).values_list(
                     'source_transaction__order_id', 'applied_amount'))
-            self.assertEqual(credited, {earlier_maturity: 105, later_maturity: 0})
+            self.assertEqual(credited, {earlier_maturity: 0 if close_priority_case else 105,
+                                       later_maturity: 105 if close_priority_case else 0})
         if gift_after_maturity is not None:
             report = self.approve_fixture_report(existing_id, complete=True)
             report.refresh_from_db()

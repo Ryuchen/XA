@@ -117,7 +117,7 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
                     clock = require_clock(now)
                     priority_wait = bool(_due_income_candidates(clock, 1, wallet_id=wallet.pk)) or (
                         income_tx.coin_units_per_coin == COIN_HUNDREDTHS
-                        and cash_gap_service_precedes(profile, paid_at, clock))
+                        and cash_gap_service_precedes(profile, paid_at, clock, recover=True))
                 if not priority_wait:
                     from .refund_deposit import apply_released_income
                     apply_released_income(source=income_tx, profile=profile, wallet=wallet, now=clock or now)
@@ -658,7 +658,7 @@ def release_due_income(*, now=None, limit=500):
                         from rest_framework.exceptions import ValidationError
                         try:
                             require_current_priority_read()
-                            if cash_gap_service_precedes_gift_hold(hold, profile, release_clock):
+                            if cash_gap_service_precedes_gift_hold(hold, profile, release_clock, recover=True):
                                 continue
                         except (ValidationError, ClockConflict, ClockUnavailable) as exc:
                             logging.getLogger(__name__).warning('礼物补差顺序待核对 hold_id=%s reason=%s', hold.pk, exc)

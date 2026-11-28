@@ -59,10 +59,10 @@ def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
     require_current_priority_read()
     first = _first_ready_cash_gap_service(share.provider_account_id, share.provider_id, share.provider_business_cycle,
                                           gaps, permit_order_id, clock, current_order=order)
-    return first is None or first[1] == order.pk
+    return first is None or first[2] == order.pk
 
 
-def cash_gap_service_precedes(profile, available_at, clock):
+def cash_gap_service_precedes(profile, available_at, clock, *, recover=False):
     """Compare a gift's actual availability to the earliest waiting service."""
     from django.db.models import Q
     from .models import RefundDepositDeficit, RefundDepositRecoveryPermit
@@ -78,11 +78,12 @@ def cash_gap_service_precedes(profile, available_at, clock):
             (permits[0].profile_id, permits[0].account_id) != (profile.pk, profile.account_id)):
         raise ValidationError('退款押金缺口账号和补差许可待核对')
     first = _first_ready_cash_gap_service(profile.account_id, profile.user_id, profile.deposit_business_cycle,
-                                          gaps, permits[0].order_id if permits else None, clock)
-    return first is not None and first[0] <= available_at
+                                          gaps, permits[0].order_id if permits else None, clock, recover=recover)
+    return bool(first and _service_precedes_gift(first[0], first[1], available_at))
 
 
-def _first_ready_cash_gap_service(account_id, user_id, cycle, gaps, permit_order_id, clock, *, current_order=None):
+def _first_ready_cash_gap_service(account_id, user_id, cycle, gaps, permit_order_id, clock, *, current_order=None,
+                                  recover=False):
     from orders.aftersale_scope import applies_to
     from orders.models import Order
     from orders.precise_settlement import assignment_precedes_deposit_gap
@@ -132,16 +133,82 @@ def _first_ready_cash_gap_service(account_id, user_id, cycle, gaps, permit_order
             continue
         if not candidates[source_order.pk]:
             raise ValidationError('同一陪玩的到期主单缺少可核对的原派单凭证')
-        if cases:
-            raise ValidationError('有售后记录的主单收益成熟先后待核对')
         _verify_legacy_report_review(source_order, report, clock)
-        ready.append((eligible_at, source_order.pk))
-    return min(ready) if ready else None
+        lower, upper = _service_maturity_bounds(source_order, account_id, cases, eligible_at, clock,
+                                                recover=recover or current_order is not None)
+        ready.append((lower, upper, source_order.pk))
+    if not ready:
+        return None
+    first = min(ready)
+    if any((first[1], first[2]) > (other[0], other[2]) for other in ready if other is not first):
+        raise ValidationError('同一陪玩的主单成熟时间区间重叠，先后待核对')
+    return first
 
 
 def _service_eligible_at(order, report):
     return max(order.completed_at + timedelta(hours=order.service_aftersale_hours),
                report.submitted_at + timedelta(hours=order.service_freeze_hours), report.audited_at)
+
+
+def _service_maturity_bounds(order, account_id, cases, eligible_at, clock, *, recover):
+    if not cases:
+        return eligible_at, eligible_at
+    from django.utils.dateparse import parse_datetime
+    from orders.grab_clock_contract import database_id
+    from .income_priority_evidence import recover_pending, valid_priority_bounds
+    from .models import IncomeAfterSaleClosureEvidence
+    from .settlement_clocks import sample
+
+    if transaction.get_connection().vendor != 'mysql':
+        raise ValidationError('售后结案提交时间待核对')
+    try:
+        identity = database_id()
+    except (DatabaseError, ValueError) as exc:
+        raise ValidationError('售后结案时钟所属店库待核对') from exc
+    lower, upper = eligible_at, eligible_at
+    checked_at = clock.at
+    for case in cases:
+        history = case.history
+        if (not isinstance(history, list) or not history or any(not isinstance(entry, dict) for entry in history)
+                or not case.resolved_at or history[-1].get('status') != case.status
+                or history[-1].get('created_at') != case.created_at.isoformat()
+                or history[-1].get('resolved_at') != case.resolved_at.isoformat()
+                or history[-1].get('operator_id') != case.operator_id
+                or history[-1].get('client_request_id') != case.client_request_id
+                or history[-1].get('affected_provider_account_ids') != case.affected_provider_account_ids
+                or history[-1].get('affected_segment_ids') != case.affected_segment_ids
+                or history[-1].get('addon_payment_id') != case.addon_payment_id):
+            raise ValidationError('主单售后历史与原结案状态待核对')
+        for entry in history:
+            if (entry.get('status') not in ('RESOLVED', 'REFUNDED', 'PARTIALLY_REFUNDED')
+                    or not _episode_applies(entry, account_id)):
+                continue
+            try:
+                opened = parse_datetime(entry.get('created_at', ''))
+                resolved = parse_datetime(entry.get('resolved_at', ''))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError('主单售后结案时间待核对') from exc
+            evidence_id = entry.get('income_priority_closure_id')
+            if (not opened or not resolved or timezone.is_naive(opened) or timezone.is_naive(resolved)
+                    or resolved < opened or not entry.get('operator_id') or type(evidence_id) is not int):
+                raise ValidationError('主单售后缺少可核对的结案时钟')
+            evidence = IncomeAfterSaleClosureEvidence.objects.filter(pk=evidence_id, case=case, case_opened_at=opened).first()
+            if evidence and evidence.upper_at is None and recover:
+                recover_pending([], [order.pk])
+                evidence.refresh_from_db()
+                checked_at = sample(fresh=True).at
+            if (not evidence or not evidence.upper_at or evidence.upper_at > checked_at
+                    or not valid_priority_bounds(evidence, identity=identity)):
+                raise ValidationError('主单售后结案提交时间待核对')
+            lower = max(lower, evidence.lower_at)
+            upper = max(upper, evidence.upper_at)
+    return lower, upper
+
+
+def _service_precedes_gift(lower, upper, gift_at):
+    if lower <= gift_at < upper:
+        raise ValidationError('主单与礼物收益的成熟先后待核对')
+    return upper <= gift_at
 
 
 def gift_waiting_behind_service(order, source, first_hold_id, clock):
@@ -153,14 +220,17 @@ def gift_waiting_behind_service(order, source, first_hold_id, clock):
         return False
     report = ProviderReport.objects.filter(order=order, provider_account_id=source.wallet.account_id,
         provider_id=source.wallet.user_id, status=ProviderReport.Status.APPROVED).first()
-    if not report or any(applies_to(case, source.wallet.account_id) for case in order.aftersales.all()):
+    if not report:
         return False
-    return _service_eligible_at(order, report) <= hold.release_at
+    cases = [case for case in order.aftersales.all() if applies_to(case, source.wallet.account_id)]
+    lower, upper = _service_maturity_bounds(order, source.wallet.account_id, cases,
+                                            _service_eligible_at(order, report), clock, recover=True)
+    return _service_precedes_gift(lower, upper, hold.release_at)
 
 
-def cash_gap_service_precedes_gift_hold(hold, profile, clock):
+def cash_gap_service_precedes_gift_hold(hold, profile, clock, *, recover=False):
     return bool(gift_hold_has_priority_evidence(hold, clock)
-                and cash_gap_service_precedes(profile, hold.release_at, clock))
+                and cash_gap_service_precedes(profile, hold.release_at, clock, recover=recover))
 
 
 def gift_hold_has_priority_evidence(hold, clock):

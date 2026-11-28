@@ -31,9 +31,16 @@ def record_closure(case):
     """Called under order, money mutex and affected profile locks."""
     if connection.vendor != 'mysql':
         return None
+    from orders.precise_settlement_models import OrderPreciseSettlementShare
     from .models import IncomeAfterSaleClosureEvidence, IncomeHold
-    if not IncomeHold.objects.filter(income_transaction__order_id=case.order_id,
-                                      released_at__isnull=True, cancelled_at__isnull=True).exists():
+    active_hold = IncomeHold.objects.filter(income_transaction__order_id=case.order_id,
+        released_at__isnull=True, cancelled_at__isnull=True).exists()
+    if not active_hold and (case.addon_payment_id is not None or not OrderPreciseSettlementShare.objects.filter(
+        settlement__order_id=case.order_id, posted_at__isnull=True, commission_type='PERCENT', version=0,
+        settlement__order__funding_terms__isnull=True, settlement__order__required_provider_count=1,
+        settlement__order__reservation__isnull=True, assignment__released_at__isnull=True,
+        provider__escort_profile__deposit_mode='CASH',
+    ).exclude(settlement__order__addon_intents__payment__isnull=False).exists()):
         return None
     existing = IncomeAfterSaleClosureEvidence.objects.filter(case=case, case_opened_at=case.created_at).first()
     if existing:
