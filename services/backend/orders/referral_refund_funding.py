@@ -86,12 +86,11 @@ def required_for_refund(order, refund_amount):
         raise ValidationError('逐段收益的推荐佣金退款尚待核对') from exc
     from .gift_wallet_evidence import legacy_immediate_referral_gift, gift_refund_uses_hundredths
     if legacy_immediate_referral_gift(order) and gift_refund_uses_hundredths(order):
-        from .precise_gift_refunds import immediate_referral_basis
+        from .precise_gift_refunds import immediate_referral_due
         try:
-            proof = immediate_referral_basis(order, refund_amount)
+            return immediate_referral_due(order, refund_amount)
         except RefundError as exc:
             raise ValidationError(str(exc)) from exc
-        return sum(row.amount for row in proof.referral)
     credits = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True,
         tx_type__in=['INCOME', 'GIFT', 'SHOP_INCOME'], amount__gt=0).order_by('pk'))
     try:
@@ -203,7 +202,7 @@ def verify_referral_history(order, credits, referral, refunds, *, read_only=Fals
     """Rebuild each past store-funded portion from immutable order refunds."""
     from .refunds import proportional_targets
     weights = {row.pk: row.amount for row in credits}
-    previous, used_ids = 0, set()
+    previous, allocations = 0, {}
     for refund in refunds:
         before = proportional_targets(weights, previous)
         previous += refund.amount
@@ -228,9 +227,11 @@ def verify_referral_history(order, credits, referral, refunds, *, read_only=Fals
             raise ValidationError('历史推荐佣金补资操作异常')
         _verified_platform_completion(funding, action, read_only=read_only,
                                       as_of=refund.created_at if read_only else None)
-        used_ids.add(funding.pk)
-    if ReferralRefundFunding.objects.filter(order=order, refund__isnull=False).exclude(pk__in=used_ids).exists():
+        allocations[refund.pk] = funding
+    if ReferralRefundFunding.objects.filter(order=order, refund__isnull=False).exclude(
+            pk__in=[funding.pk for funding in allocations.values()]).exists():
         raise ValidationError('存在无法关联的推荐佣金补资')
+    return allocations
 
 
 def verify_replay(refund):

@@ -390,7 +390,7 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
         try:
             referral = paid_referral_credits(order, credits, expected_amount=order.inviter_commission)
             if referral and prior_rows:
-                verify_referral_history(order, credits, referral, prior_rows)
+                verify_referral_history(order, credits, referral, prior_rows, read_only=not lock)
         except (ReferralEvidenceError, DjangoValidationError) as exc:
             raise RefundError(str(exc), code='REFUND_REFERRAL_EVIDENCE_REQUIRED') from exc
         pending_referral = list(order.referral_refund_funding.filter(refund__isnull=True,
@@ -416,7 +416,8 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
             referral_funding_amount = sum(deltas[row.pk] for row in referral)
             try:
                 referral_funding = checked_allocation(order, refund_amount=amount,
-                    referral_amount=referral_funding_amount, lock=lock, exclude_refund_id=exclude_refund_id)
+                    referral_amount=referral_funding_amount, lock=lock, exclude_refund_id=exclude_refund_id,
+                    read_only=not lock)
             except DjangoValidationError as exc:
                 raise RefundError('已发推荐佣金的门店到账补资待核对',
                                   code='REFUND_REFERRAL_STORE_FUNDING_REQUIRED') from exc
@@ -1084,6 +1085,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     precise_recovery = False
     gift_history_unavailable = precise_gift and gift_proof is None
     for row in rows:
+        rounding = (gift_proof.rounding if gift_proof and gift_proof.rounding
+                    and gift_proof.rounding.refund_id == row.pk else None)
+        deposit = (gift_proof.deposit if gift_proof and gift_proof.deposit
+                   and gift_proof.deposit.deficit.refund_id == row.pk else None)
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
         effects = row.benefit_effects if isinstance(row.benefit_effects, dict) else {}
         allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
@@ -1181,10 +1186,9 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'coin_units_per_coin': LEGACY_COIN_UNITS,
                 'allocation_id': funding.pk, 'receipt_id': funding.receipt_id} if funding and not gift_history_unavailable else None)
-            if gift_proof and gift_proof.rounding:
-                item['rounding_to_store'] = gift_proof.rounding.evidence()
-            if gift_proof and gift_proof.deposit:
-                deposit = gift_proof.deposit
+            if rounding:
+                item['rounding_to_store'] = rounding.evidence()
+            if deposit:
                 item.update(cash_deposit_funding=deposit.evidence(), deposit_deduction=deposit.credit.amount,
                             wallet_deduction=deposit.credit.balance_before, deduction_coin_units_per_coin=COIN_HUNDREDTHS)
             all_lines.extend(item['recovery_lines'])
@@ -1198,10 +1202,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             if mine and mine.deposit_deduction:
                 item.update(wallet_deduction=mine.wallet_deduction, deposit_deduction=mine.deposit_deduction)
         elif provider:
-            if gift_proof and gift_proof.rounding and gift_proof.rounding.debit.wallet.account_id == account.pk:
-                item['rounding_to_store_amount'] = gift_proof.rounding.credit.amount
-            if gift_proof and gift_proof.deposit and gift_proof.deposit.credit.wallet.account_id == account.pk:
-                credit = gift_proof.deposit.credit
+            if rounding and rounding.debit.wallet.account_id == account.pk:
+                item['rounding_to_store_amount'] = rounding.credit.amount
+            if deposit and deposit.credit.wallet.account_id == account.pk:
+                credit = deposit.credit
                 item.update(deposit_deduction=credit.amount, wallet_deduction=credit.balance_before)
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]

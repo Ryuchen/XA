@@ -20,6 +20,7 @@ def amount_in_hundredths(original_provider_amount):
 
 @dataclass(frozen=True)
 class GiftRefundRounding:
+    refund_id: int
     debit: Transaction
     credit: Transaction
 
@@ -52,19 +53,21 @@ def post(order, refund, wallets, plan):
             operator_id=refund.operator_id, operator_account_id=refund.operator_account_id, remark=remark)
 
     return GiftRefundRounding(
+        refund.pk,
         move(provider, Transaction.TxType.REFUND, -amount, debit_remark),
         move(store, Transaction.TxType.SHOP_INCOME, amount, credit_remark),
     )
 
 
-def read(order, refund, marker, amount):
+def read(order, refund, marker):
     """Check the two real movements before separating them from original credits."""
     fields = ('amount', 'coin_units_per_coin', 'provider_wallet_id', 'store_wallet_id', 'debit_id', 'credit_id')
     if (not isinstance(marker, dict) or set(marker) != set(fields)
             or any(type(marker[key]) is not int or marker[key] <= 0 for key in fields)
-            or marker['amount'] != amount or marker['coin_units_per_coin'] != COIN_HUNDREDTHS
+            or marker['coin_units_per_coin'] != COIN_HUNDREDTHS
             or not refund.customer_transaction_id):
         return None
+    amount = marker['amount']
     flows = Transaction.objects.select_related('wallet__user').in_bulk((marker['debit_id'], marker['credit_id']))
     debit, credit = flows.get(marker['debit_id']), flows.get(marker['credit_id'])
     if not debit or not credit or debit.pk >= credit.pk or debit.wallet_id == credit.wallet_id:
@@ -87,5 +90,5 @@ def read(order, refund, marker, amount):
                 or tx.balance_before + tx.amount != tx.balance_after
                 or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)):
             return None
-    pair = GiftRefundRounding(debit, credit)
+    pair = GiftRefundRounding(refund.pk, debit, credit)
     return pair if pair.evidence() == marker else None

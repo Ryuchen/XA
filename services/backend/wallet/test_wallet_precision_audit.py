@@ -1573,7 +1573,20 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_immediate_whole_coin_gift_uses_cash_deposit(self):
         self._legacy_immediate_referral_gift(same_wallet=True, zero_shop=True, use_cash_deposit=True)
 
-    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False, use_cash_deposit=False):
+    def test_legacy_immediate_gift_with_referral_replays_old_case_and_refunds_remainder(self):
+        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case')
+
+    def test_legacy_immediate_gift_with_referral_replays_old_direct_refund_and_refunds_remainder(self):
+        self._legacy_immediate_referral_gift(same_wallet=True, paid_amount=2110, prior_route='direct')
+
+    def test_legacy_immediate_gift_remainder_requires_no_new_referral_funding_when_prior_used_it_all(self):
+        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case', near_full=True)
+
+    def test_legacy_immediate_gift_remainder_uses_cash_deposit_after_old_case_refund(self):
+        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case', use_cash_deposit=True)
+
+    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False,
+                                       use_cash_deposit=False, prior_route=None, near_full=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from uuid import uuid4
@@ -1699,13 +1712,116 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 'amount': initial_paid, 'reason': '隔离旧礼物现金押金', 'reference': 'GIFT-CASH-TEST',
                 'client_request_id': 'gift-cash-deposit'}, format='multipart'))
             deposit_start = initial_paid * 10
-        case = ok(gift['client'].post(f'/api/orders/orders/{order.pk}/aftersale/',
-            {'reason': '隔离历史礼物退款', 'client_request_id': 'legacy-referral-gift-case'}, format='json'))
+        preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
+        case_entry = f'/api/orders/orders/{order.pk}/aftersale/'
+        prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
+        claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
+            'amount': paid_referral, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
+        claim_path = f"{prefix}/{claim['claim_id']}"
+        ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
+
+        def open_case(key):
+            return ok(gift['client'].post(case_entry, {
+                'reason': '隔离历史礼物退款', 'client_request_id': key,
+            }, format='json'))
+
+        case = open_case('legacy-referral-gift-case') if prior_route != 'direct' else None
+        if prior_route:
+            old_amount, old_provider, old_shop, old_referral = (2109, 1687, 211, 211) if near_full else (501, 401, 50, 50)
+            reservation = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': old_referral, 'refund_amount': old_amount}
+            prior_funding = ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json'))
+            old_path = (f"/api/admin/aftersales/{case['id']}/refund/" if prior_route == 'case'
+                        else f'/api/admin/orders/{order.pk}/refund/')
+            reason_key = 'resolution' if prior_route == 'case' else 'reason'
+            with store_context(store), override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=False):
+                old_quote = ok(operator.get(preview_path, {'refund_amount': old_amount, 'coin_units_per_coin': 10}))
+                self.assertTrue(old_quote['eligible'], old_quote)
+                old_request = {'refund_amount': old_amount, 'coin_units_per_coin': 10, 'plan_token': old_quote['plan_token'],
+                               reason_key: '历史首笔部分退款', 'client_request_id': 'legacy-referral-partial'}
+                ok(operator.post(old_path, old_request, format='json'))
+                old_refund = order.refund_records.select_related('customer_transaction').get()
+                self.assertEqual((old_refund.amount, old_refund.customer_transaction.amount,
+                                  old_refund.customer_transaction.coin_units_per_coin), (old_amount, old_amount, 10))
+                self.assertEqual(ReferralRefundFunding.objects.get(refund=old_refund).pk, prior_funding['allocation_id'])
+                self.assertCountEqual(old_refund.recovery_lines.values_list('source', 'amount'),
+                                      [('INCOME', -old_provider), ('COMMISSION', -old_shop)])
+            with store_context(store):
+                new_case = open_case('legacy-referral-gift-remainder')
+                if case:
+                    self.assertEqual(new_case['id'], case['id'])
+                case = new_case
         with store_context(store):
             self.assertTrue(pause_wallet_writes('legacy-referral-gift'))
             self.assertTrue(convert_live_wallets(pause_request_id='legacy-referral-gift')['changed'])
             self.assertTrue(resume_wallet_writes('legacy-referral-gift', expected_coin_units=100))
-        preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
+        if prior_route:
+            remainder, final_provider, final_shop, final_referral, final_rounding = (
+                (1, 1, 0, 0, 90) if near_full else (1609, 1287, 161, 161, 30))
+            original_op = PlatformReferralFundingOperation.objects.get(pk=prior_funding['operation_id'])
+            PlatformReferralFundingOperation.objects.filter(pk=original_op.pk).update(completed_at=paid_at + timedelta(hours=1))
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            PlatformReferralFundingOperation.objects.filter(pk=original_op.pk).update(completed_at=original_op.completed_at)
+            ok(operator.post(f'/api/admin/wallets/{provider.pk}/adjust/', {
+                'amount': -10 if use_cash_deposit else final_rounding, 'coin_units_per_coin': 100,
+                'remark': '隔离旧礼物退款前的可用余额',
+                'client_request_id': 'gift-remainder-available'}, format='json'))
+            if final_referral:
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
+                remaining_funding = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': final_referral,
+                                     'refund_amount': remainder}
+                funded = ok(platform.post(f'{claim_path}/referral-refund-allocation', remaining_funding, format='json'))
+            path = f"/api/admin/aftersales/{case['id']}/refund/"
+            with store_context(store), mysql_settlement_time(paid_at + timedelta(hours=73)):
+                quote = ok(operator.get(preview_path))
+                self.assertEqual((quote['refund_amount'], quote['refunded_amount'], quote['referral_store_funding'],
+                                  quote['rounding_to_store_amount']),
+                                 (remainder * 10, old_amount * 10, final_referral * 10, final_rounding))
+                last_request = {'refund_amount': remainder * 10, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                                'resolution': '退清旧礼物剩余本金', 'client_request_id': 'legacy-referral-remainder'}
+                self.assertEqual(ok(operator.post(path, last_request, format='json'))['status'], 'REFUNDED')
+                last = order.refund_records.exclude(pk=old_refund.pk).get()
+                self.assertEqual((last.amount, last.customer_transaction.amount, last.customer_transaction.coin_units_per_coin),
+                                 (remainder, remainder * 10, 100))
+                if final_referral:
+                    self.assertEqual(ReferralRefundFunding.objects.get(refund=last).pk, funded['allocation_id'])
+                else:
+                    self.assertFalse(ReferralRefundFunding.objects.filter(refund=last).exists())
+                lines = [('INCOME', -final_provider * 10)]
+                if final_shop:
+                    lines.append(('COMMISSION', -final_shop * 10))
+                self.assertCountEqual(last.recovery_lines.values_list('source', 'amount'), lines)
+                self.assertFalse(referral.reversals.exists())
+                deposit_used = 40 if use_cash_deposit else 0
+                self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, deposit_start - deposit_used + final_rounding)
+                self.assertEqual(Wallet.objects.get(pk=gift['wallet'].pk).balance, 1000000)
+                records = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records']
+                by_id = {row['id']: row for row in records}
+                self.assertNotIn('rounding_to_store', by_id[old_refund.pk])
+                self.assertEqual(by_id[last.pk]['rounding_to_store']['amount'], final_rounding)
+                for row, provider_amount, rounding_amount in ((old_refund, old_provider, 0), (last, final_provider, final_rounding)):
+                    credit_at = row.customer_transaction.created_at
+                    period = costs(order.pk, credit_at, credit_at + timedelta(microseconds=1))
+                    self.assertEqual((period['provider'], period['gift_refund_rounding_hundredths']),
+                                     (-provider_amount * 10, rounding_amount))
+                if use_cash_deposit:
+                    self.assertNotIn('cash_deposit_funding', by_id[old_refund.pk])
+                    self.assertEqual(by_id[last.pk]['deposit_deduction'], deposit_used)
+                    replenish = {'amount': deposit_used // 10, 'reason': '隔离补足末笔礼物退款押金',
+                                 'reference': 'GIFT-REMAINDER-CASH', 'client_request_id': 'gift-remainder-cash-repaid'}
+                    ok(operator.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', replenish, format='multipart'))
+                    gap = last.deposit_deficits.get()
+                    self.assertEqual(gap.remaining_hundredths, 0)
+                    wait = ok(operator.get(f'/api/admin/escorts/{profile.pk}/deposit-refund/'))
+                    self.assertEqual(wait['wait_status'], 'WAITING', wait)
+                self.assertTrue(pause_wallet_writes('legacy-referral-remainder-replay'))
+                ok(operator.post(old_path, old_request, format='json'))
+                self.assertEqual(ok(operator.post(path, last_request, format='json'))['status'], 'REFUNDED')
+                self.assertEqual(order.refund_records.count(), 2)
+                PlatformReferralFundingOperation.objects.filter(pk=original_op.pk).update(completed_at=last.created_at)
+                damaged = operator.post(path, last_request, format='json')
+                self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+                PlatformReferralFundingOperation.objects.filter(pk=original_op.pk).update(completed_at=original_op.completed_at)
+            return
         rounding = (-provider_amount % 10) * 10
         refund_credit = paid_amount * 10
         provider_recovery = provider_amount * 10
@@ -1718,11 +1834,6 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 'client_request_id': 'gift-cash-available'}, format='json'))
         shop_recovery = shop_amount * 10
         self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
-        prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
-        claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
-            'amount': paid_referral, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
-        claim_path = f"{prefix}/{claim['claim_id']}"
-        ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
         reservation = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': paid_referral, 'refund_amount': paid_amount}
         funding = ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json'))
         self.assertEqual(ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json')), funding)

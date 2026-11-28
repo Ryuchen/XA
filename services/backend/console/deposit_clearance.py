@@ -344,10 +344,12 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
                     or proof.deposit.deficit.profile_id != profile.pk):
                 invalid = True
             else:
-                refund = proof.recoveries[0].refund
-                case = refund.benefit_effects[MARKER]
+                refund = next(row.refund for row in proof.recoveries if row.refund.pk == proof.deposit.deficit.refund_id)
                 gift_deposit_credits.add(proof.deposit.credit.pk)
-                gift_case_episodes.add((case['case_id'], case['case_opened_at'], case['case_request_id']))
+                for recovery in proof.recoveries:
+                    case = recovery.refund.benefit_effects.get(MARKER)
+                    if case:
+                        gift_case_episodes.add((case['case_id'], case['case_opened_at'], case['case_request_id']))
                 record(proof.income.created_at, no_earlier_than=order.created_at)
                 record(refund.customer_transaction.created_at, no_earlier_than=proof.deposit.credit.created_at)
         elif order.settled_at and order.pk not in orders_with_shares:

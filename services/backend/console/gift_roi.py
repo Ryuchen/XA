@@ -17,8 +17,10 @@ def _precise_costs(order, start, end):
     referral_cost = sum(convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)
                         for row in proof.referral if start <= row.created_at < end)
     rounding_income = 0
-    if proof.rounding and start <= proof.recoveries[0].refund.customer_transaction.created_at < end:
-        rounding_income = proof.rounding.credit.amount
+    if proof.rounding:
+        refund = next(row.refund for row in proof.recoveries if row.refund.pk == proof.rounding.refund_id)
+        if start <= refund.customer_transaction.created_at < end:
+            rounding_income = proof.rounding.credit.amount
     return {'provider': convert_coin_units(provider_cost, proof.income.coin_units_per_coin, COIN_HUNDREDTHS),
             'referral': referral_cost, 'referral_coin_units_per_coin': COIN_HUNDREDTHS,
             'gift_compensation': 0, 'gift_refund_rounding_hundredths': rounding_income,
