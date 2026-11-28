@@ -1,12 +1,53 @@
 """Rebuild the original accrual from the payment and service settlement."""
+from uuid import UUID
+
 from django.conf import settings
 from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import PlatformServiceFeeAccrual
 from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
 from .platform_service_fee_refunds import primary_cash_basis
+
+
+def _grant_interval(terms):
+    starts_at, effective_at, ends_at = (parse_datetime(terms[field]) for field in ('starts_at', 'effective_at', 'ends_at'))
+    if (not all(at is not None and timezone.is_aware(at) for at in (starts_at, effective_at, ends_at))
+            or not starts_at <= effective_at < ends_at):
+        raise ValueError('原授权时点待核对')
+    return effective_at, ends_at
+
+
+def accrued_license_matches(fee):
+    if fee.status != PlatformServiceFeeAccrual.Status.ACCRUED:
+        return True
+    try:
+        terms = fee.license_terms
+        if terms['id'] != fee.license_reference:
+            return False
+        effective, ends = _grant_interval(terms)
+        if not effective <= fee.payment.created_at < ends or fee.payment.created_at > fee.settled_at:
+            return False
+        if 'settlement_license' not in terms:
+            return 'intermediate_renewals' not in terms and fee.settled_at < ends
+        intermediate = terms.get('intermediate_renewals', [])
+        if not isinstance(intermediate, list):
+            return False
+        grants = {UUID(terms['id'])}
+        for renewal in [*intermediate, terms['settlement_license']]:
+            next_effective, next_end = _grant_interval(renewal)
+            grant = UUID(renewal['id'])
+            if (grant in grants or renewal['kind'] != 'RENEW' or renewal['tier'] != terms['tier']
+                    or not max(effective, fee.payment.created_at) < next_effective <= ends or next_end <= ends):
+                return False
+            grants.add(grant)
+            effective, ends = next_effective, next_end
+        return effective <= fee.settled_at < ends
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _legacy_credit_matches(fee, amount, *, kind, remark, user_id=None, account_id=None, allow_conversion=False):
@@ -65,7 +106,8 @@ def accrued_amount(fee):
 
     order, payment = fee.order, fee.payment
     if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
-            or fee.settled_at != order.settled_at or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS):
+            or fee.settled_at != order.settled_at or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
+            or not accrued_license_matches(fee)):
         return None
     recorded = fee.net_original_coin_hundredths
     if recorded is None:

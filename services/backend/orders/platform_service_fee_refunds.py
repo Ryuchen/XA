@@ -84,6 +84,7 @@ def _refund_source(fee):
 
 
 def _adjustment_facts(fee, refunds):
+    from .platform_service_fee_evidence import accrued_license_matches
     from console.payroll_refund_performance import verify_addon_refund_wallet_event
     from .platform_service_fee import _addon_basis, _original_order_basis, fee_hundredths
 
@@ -93,6 +94,7 @@ def _adjustment_facts(fee, refunds):
     payment = fee.payment
     if (fee.status != PlatformServiceFeeAccrual.Status.ACCRUED or gross is None or basis is None
             or retained is None or not 0 < fee.rate_bps <= 10_000 or fee.settled_at != fee.order.settled_at
+            or not accrued_license_matches(fee)
             or fee_hundredths(basis, fee.rate_bps) != retained or payment.amount >= 0
             or payment.tx_type != Transaction.TxType.PAY or payment.status != Transaction.Status.SUCCESS
             or payment.created_at > fee.settled_at or payment.reversal_of_id or payment.reversals.exists()

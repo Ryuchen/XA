@@ -79,6 +79,7 @@ def record_points_at_settlement(order, redemption):
 
 
 def fee_for_settled_points(fee):
+    from .platform_service_fee_evidence import accrued_license_matches
     from .points_business_access import configured, service_order
     from .points_settlement_test import verified_order_settlement_display
 
@@ -98,7 +99,7 @@ def fee_for_settled_points(fee):
                     raise ValueError('积分原结算到账待核对')
             if fee.status != PlatformServiceFeeAccrual.Status.REVIEW:
                 if (fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
-                        or fee_hundredths(net, fee.rate_bps) != fee.fee_coin_hundredths):
+                        or fee_hundredths(net, fee.rate_bps) != fee.fee_coin_hundredths or not accrued_license_matches(fee)):
                     raise ValueError('积分原计提费用待核对')
     except (SettlementError, ValidationError, ValueError):
         return None, 'POINTS_FEE_EVIDENCE_UNVERIFIED'
