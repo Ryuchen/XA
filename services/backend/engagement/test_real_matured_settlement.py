@@ -2272,12 +2272,15 @@ class MaturedSettlementRealTest(APITestCase):
         self.exercise_precise_addon_cross_refund()
 
     def test_precise_addon_can_refund_its_remaining_earnings_after_contributing_to_another_payment(self):
-        self.exercise_precise_addon_cross_refund(later_return=2600)
+        self.exercise_precise_addon_cross_refund(later_amounts=(2600,))
+
+    def test_precise_addon_can_refund_again_after_contributing_to_another_payment(self):
+        self.exercise_precise_addon_cross_refund(later_amounts=(1900, 700))
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
-    def exercise_precise_addon_cross_refund(self, *, later_return=0):
+    def exercise_precise_addon_cross_refund(self, *, later_amounts=()):
         from console.deposit_addon_clearance import addon_clearance
         from orders.models import OrderAddonConsumption, OrderAddonRefundProposal
         from stores.db import transaction
@@ -2344,18 +2347,21 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertFalse(second.allocations.filter(refunded_amount__gt=0).exists())
         self.assertEqual(sum(first.allocations.values_list('refunded_amount', flat=True)), 1500)
         self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '原加购全退完成'}, format='json'))
-        later_execute = None
-        if later_return:
-            later_key = 'precise-sibling-own-return'
+        later_receipts = []
+        later_return = 0
+        for index, amount in enumerate(later_amounts):
+            later_key = f'precise-sibling-own-return-{index}'
+            pending = 2685 - later_return
             later_case = self.ok(self.client.post(case_path, {**opening, 'addon_payment_id': second.pk,
                 'client_request_id': later_key}, format='json'))
             later_path = f'/api/admin/orders/{order.pk}/addons/payments/{second.pk}/refund-proposals/'
             later_body = {'case_id': later_case['id'], 'case_request_id': later_key, 'request_id': f'{later_key}-plan',
-                'create_only': True, 'coin_units_per_coin': 100, 'amount_raw': 2700, 'explanation': '剩余待结中返原本金'}
+                'create_only': True, 'coin_units_per_coin': 100, 'amount_raw': (pending // 100 + 1) * 100,
+                'explanation': '剩余待结中返原本金'}
             self.assertNotEqual(self.client.post(later_path, later_body, format='json').data['code'], 0)
-            self.assertFalse(second.refund_proposals.exists())
-            later = self.ok(self.client.post(later_path, {**later_body, 'amount_raw': later_return}, format='json'))
-            self.assertEqual((later['provider_income_raw'], later['provider_income_retained_raw']), (2685, 85))
+            self.assertEqual(second.refund_proposals.count(), index)
+            later = self.ok(self.client.post(later_path, {**later_body, 'amount_raw': amount}, format='json'))
+            self.assertEqual((later['provider_income_raw'], later['provider_income_retained_raw']), (pending, pending - amount))
             later_decision = f'/api/orders/orders/{order.pk}/addons/payments/{second.pk}/refund-proposals/{later["id"]}/'
             for actor in (self.boss, self.provider):
                 self.login(actor)
@@ -2363,11 +2369,13 @@ class MaturedSettlementRealTest(APITestCase):
             self.login(self.admin)
             later_execute = f'{later_path}{later["id"]}/execute/'
             later_receipt = self.ok(self.client.post(later_execute, {}, format='json'))['execution_receipt']
-            self.assertEqual(later_receipt['wallet_amount'], later_return)
-            later_refund = second.refund_records.get()
+            later_receipts.append((later_execute, later_receipt))
+            self.assertEqual(later_receipt['wallet_amount'], amount)
+            later_refund = second.refund_records.get(proposal_id=later['id'])
             self.assertEqual(later_refund.proposal.precise_pending_plan['prior_cross_deduction_id'], stored.get(payment=second).pk)
             self.assertEqual(list(later_refund.earning_deductions.values_list('payment_id', 'amount', 'coin_units_per_coin')),
-                             [(second.pk, later_return, 100)])
+                             [(second.pk, amount, 100)])
+            later_return += amount
             self.assertEqual(sum(second.allocations.values_list('refunded_amount', flat=True)), later_return)
             self.ok(self.client.post(f'/api/admin/aftersales/{later_case["id"]}/resolve/',
                                      {'resolution': '本笔加购结案'}, format='json'))
@@ -2384,7 +2392,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((buyer.balance, recipient.balance, shop.balance), (1500 + later_return, 4080 - later_return, 420))
         sibling = second.settlements.get()
         self.assertEqual((first.settlements.get().amount, sibling.amount), (0, 2685 - later_return))
-        if later_execute:
+        if later_receipts:
             from console.roi_period import _verified_addon_costs
 
             costs = _verified_addon_costs([first, second], first.buyer_transaction.created_at,
@@ -2409,7 +2417,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(plans[proposal['id']]['execution_receipt'], receipt)
         self.assertEqual((plans[abandoned['id']]['status'], plans[abandoned['id']]['amount_raw'],
                           plans[abandoned['id']]['provider_income_raw']), ('REJECTED', 400, None))
-        if later_execute:
+        for later_execute, later_receipt in later_receipts:
             self.assertEqual(self.ok(self.client.post(later_execute, {}, format='json'))['execution_receipt'], later_receipt)
         month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
         self.assertEqual(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
@@ -2420,13 +2428,14 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertIsNone(self.ok(self.client.get(receipt_path))['execution_receipt'])
             self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
                               ['net_coin_hundredths'])
-            if later_execute:
+            for later_execute, _ in later_receipts:
                 later_receipt_path = later_execute.removesuffix('execute/') + 'execution-receipt/'
                 self.assertIsNone(self.ok(self.client.get(later_receipt_path))['execution_receipt'])
             transaction.set_rollback(True)
-        if later_execute:
+        if later_receipts:
             with transaction.atomic():
-                second.refund_records.get().earning_deductions.update(coin_units_per_coin=10)
+                second.refund_records.order_by('pk').last().earning_deductions.update(coin_units_per_coin=10)
+                later_receipt_path = later_receipts[-1][0].removesuffix('execute/') + 'execution-receipt/'
                 self.assertEqual(self.ok(self.client.get(receipt_path))['execution_receipt'], receipt)
                 self.assertIsNone(self.ok(self.client.get(later_receipt_path))['execution_receipt'])
                 self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))

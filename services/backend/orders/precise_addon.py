@@ -150,8 +150,6 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
     if previously_refunded < 0 or not 0 < raw <= split['amount'] - previously_refunded:
         raise ValidationError('加购待结承担金额待核对')
     contribution = prior_cross_contribution(payment, before=before) if multiple else None
-    if contribution and previously_refunded:
-        raise ValidationError('已承担跨加购退款的付款只允许首笔独立退款')
     used = contribution.amount if contribution else 0
     available = max(split['provider_income'] - previously_refunded - used, 0)
     addon = min(raw, available)
@@ -159,7 +157,7 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
             'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
             'amount': raw, 'refunded_before': previously_refunded, 'provider_income_before': available,
             'addon_pending_deduction': addon, 'main_pending_deduction': raw - addon}
-    if contribution and addon == raw and not previously_refunded:
+    if contribution and addon == raw:
         plan.update(version=3, prior_cross_deduction_id=contribution.pk,
                     addon_deductions=[[payment.pk, payment.intent.segment_id, raw]])
     elif multiple and not contribution and addon < raw and not previously_refunded:
@@ -509,7 +507,7 @@ def refundable(order, payment, *, case=None):
             return False
         if order.addon_refunds.filter(proposal__precise_pending_plan__version=2).exists():
             try:
-                if payment.refund_records.exists() or not prior_cross_contribution(payment, before=cutoff):
+                if not prior_cross_contribution(payment, before=cutoff):
                     return False
             except ValidationError:
                 return False
