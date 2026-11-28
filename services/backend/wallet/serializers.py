@@ -125,11 +125,11 @@ class ReportSerializer(PointsReportReadMixin, EntityNumberModelSerializer):
         return precise_report_income(obj)
 
     def get_settled_at(self, obj):
-        if not obj.order_id:
-            return None
         precise = self.get_precise_income(obj)
         if precise is not None:
             return precise['posted_at']
+        if not obj.order_id:
+            return None
         from .reporting import report_subsidy_snapshot
         has_subsidy, amount, paid_at = report_subsidy_snapshot(obj)
         if has_subsidy:

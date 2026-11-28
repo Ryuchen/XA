@@ -4472,6 +4472,8 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             report = ProviderReport.objects.select_for_update().get(pk=pk)
             if report.status != ProviderReport.Status.PENDING:
                 return Response({'code': 400, 'msg': '该报单已审核，无法重复操作'})
+            if report.transaction_id:
+                return Response({'code': 409, 'msg': '历史报单已有入账关联，请先核对'}, status=409)
             if lifecycle_provider and (report.order_id is not None
                     or report.provider_account_id != lifecycle_provider.pk
                     or report.provider_id != initial.provider_id
@@ -4491,45 +4493,62 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 account_id=report.provider_account_id,
                 for_update=True,
             )
+            from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+            units = wallet.coin_units_per_coin
+            wallet_income = convert_coin_units(payout, LEGACY_COIN_UNITS, units)
             balance_before = wallet.balance
-            wallet.balance += payout
+            if balance_before + wallet_income > coin_amount_limit(units):
+                return Response({'code': 409, 'msg': '报单入账超出钱包余额范围，请先核对'}, status=409)
+            wallet.balance += wallet_income
             wallet.save(update_fields=['balance'])
             tx = Transaction.objects.create(
                 wallet=wallet,
-                amount=payout,
+                amount=wallet_income,
+                coin_units_per_coin=units,
                 tx_type=Transaction.TxType.INCOME,
                 balance_before=balance_before,
                 balance_after=wallet.balance,
+                operator=request.legacy_user,
+                operator_account=request.account,
                 remark=(
                     f'报单入账：{report.game_name}'
-                    f'（金额{report.amount / 10:g}{current_currency_name()}，抽成{rate}%，{source_label}）'
+                    f'（金额{report.amount // LEGACY_COIN_UNITS}{current_currency_name()}，抽成{rate}%，{source_label}）'
                 ),
             )
 
             report.status = ProviderReport.Status.APPROVED
             from wallet.club_rules import order_hold_hours
             from wallet.income import hold_provider_income
-            hold_provider_income(tx, profile=profile, hold_hours=order_hold_hours())
+            try:
+                hold_provider_income(tx, profile=profile, hold_hours=order_hold_hours())
+            except ClockUnavailable as exc:
+                transaction.set_rollback(True)
+                return Response({'code': 503, 'msg': str(exc)}, status=503)
+            except (ClockConflict, ValueError) as exc:
+                transaction.set_rollback(True)
+                return Response({'code': 409, 'msg': str(exc)}, status=409)
             report.commission_rate = rate
             report.payout_amount = payout
             report.auditor = request.legacy_user
             report.auditor_account = request.account
             report.transaction = tx
-            report.audited_at = timezone.now()
+            report.audited_at = tx.created_at
             report.save(update_fields=[
                 'status', 'commission_rate', 'payout_amount', 'auditor', 'auditor_account',
                 'transaction', 'audited_at',
             ])
+            recipient_cycle = wallet.account.business_cycle if wallet.account_id else None
             transaction.on_commit(lambda: notify_report_update(report))
 
         create_message(
             recipient_id=report.provider_id,
-            recipient_account_id=report.provider_account_id,
+            recipient_account_id=wallet.account_id,
+            recipient_business_cycle=recipient_cycle,
             title='报单审核通过',
-            preview=f'{report.game_name} 报单已通过，入账 {payout // 10} {current_currency_name()}',
+            preview=f'{report.game_name} 报单已通过，入账 {wallet_income // units} {current_currency_name()}',
             detail=(
-                f'报单金额 {report.amount / 10:g} {current_currency_name()}，'
-                f'平台抽成 {rate}%（{source_label}），实际入账 {payout / 10:g} {current_currency_name()}。'
+                f'报单金额 {report.amount // LEGACY_COIN_UNITS} {current_currency_name()}，'
+                f'平台抽成 {rate}%（{source_label}），实际入账 {wallet_income // units} {current_currency_name()}。'
             ),
             action_url='/pages/report/index',
         )

@@ -10,7 +10,7 @@ from identifiers.services import prime_entity_numbers
 from club_accounts.models import LegacyAccountMap
 from orders.direct_payment_models import DirectPaymentIntent
 from orders.models import OrderProvider, OrderRefund
-from .models import Transaction
+from .models import ProviderReport, Transaction
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 REVIEW = 'REVIEW'
@@ -146,10 +146,16 @@ class ReportSettlementListSerializer(EntityNumberListSerializer):
                     or identity_map.get(report.provider_id) == report.provider_account_id)
             manual = [report for report in chunk if not report.order_id and report.transaction_id]
             prefetch_related_objects(manual, 'transaction__wallet')
+            precise_manual = {report.transaction_id for report in manual
+                              if report.transaction.coin_units_per_coin == COIN_HUNDREDTHS}
+            shared = set(ProviderReport.objects.filter(transaction_id__in=precise_manual).order_by()
+                         .values('transaction_id').annotate(n=Count('pk')).filter(n__gt=1)
+                         .values_list('transaction_id', flat=True)) if precise_manual else set()
             reversed_ids = set(Transaction.objects.filter(
                 reversal_of_id__in={report.transaction_id for report in manual}).values_list('reversal_of_id', flat=True)) if manual else set()
             for report in manual:
                 report._display_manual_has_reversal = report.transaction_id in reversed_ids
+                report._display_manual_shared_credit = report.transaction_id in shared
             missing_users = {report.transaction.wallet.user_id for report in manual
                              if not report.transaction.wallet.account_id}
             accounts = dict(LegacyAccountMap.objects.filter(legacy_user_id__in=missing_users)
@@ -263,7 +269,14 @@ def precise_order_income(order):
 
 
 def precise_report_income(report):
-    if not report.order_id or not report.provider_account_id:
+    if not report.order_id:
+        if not report.transaction_id or report.transaction.coin_units_per_coin != COIN_HUNDREDTHS:
+            return None
+        credit = _manual_report_credit(report)
+        amount = credit.amount if credit else None
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
+                'posted_at': credit.created_at if credit else None}
+    if not report.provider_account_id:
         return None
     return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report)
 
@@ -523,8 +536,12 @@ def report_settlement_status(report):
         return SETTLED
     if report.status != report.Status.APPROVED:
         return WAITING
-    if not report.transaction_id:
-        return REVIEW
+    return SETTLED if _manual_report_credit(report) else REVIEW
+
+
+def _manual_report_credit(report):
+    if report.status != report.Status.APPROVED or not report.transaction_id:
+        return None
     tx = report.transaction
     has_reversal = (report._display_manual_has_reversal if hasattr(report, '_display_manual_has_reversal')
                     else tx.reversals.exists())
@@ -534,7 +551,19 @@ def report_settlement_status(report):
     if (tx.order_id is not None or tx.status != Transaction.Status.SUCCESS or tx.reversal_of_id
             or tx.tx_type != Transaction.TxType.INCOME or tx.wallet.user_id != report.provider_id
             or (report.provider_account_id and report.provider_account_id != wallet_account)
-            or tx.amount != report.payout_amount or tx.balance_after != tx.balance_before + tx.amount
+            or tx.amount != convert_coin_units(report.payout_amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+            or tx.balance_after != tx.balance_before + tx.amount
             or has_reversal):
-        return REVIEW
-    return SETTLED
+        return None
+    if tx.coin_units_per_coin == COIN_HUNDREDTHS:
+        from .reporting import report_has_valid_order_share
+        shared = (report._display_manual_shared_credit if hasattr(report, '_display_manual_shared_credit') else
+                  ProviderReport.objects.filter(transaction_id=tx.pk).exclude(pk=report.pk).exists())
+        if (shared or not report_has_valid_order_share(report) or tx.wallet.coin_units_per_coin != COIN_HUNDREDTHS
+                or not report.auditor_account_id or not report.auditor_id
+                or (tx.operator_id, tx.operator_account_id, tx.created_at)
+                    != (report.auditor_id, report.auditor_account_id, report.audited_at)
+                or not 0 <= report.commission_rate <= 100
+                or report.payout_amount != report.amount * (100 - report.commission_rate) // 100):
+            return None
+    return tx

@@ -1372,11 +1372,11 @@ class AdminProviderReportSerializer(PointsReportReadMixin, EntityNumberModelSeri
     settled_at = serializers.SerializerMethodField()
 
     def get_settled_at(self, obj):
-        if not obj.order_id:
-            return None
         precise = self.get_precise_income(obj)
         if precise is not None:
             return precise['posted_at']
+        if not obj.order_id:
+            return None
         from orders.points_service_payment import display_has_points
         from orders.points_checkout_test import ordinary_settlement_order
         if display_has_points(obj.order) or ordinary_settlement_order(obj.order):

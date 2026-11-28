@@ -77,6 +77,78 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
         self.assertEqual((dashboard['pending_report_total'], dashboard['pending_report_order_blocked_total']), (1, 0))
         self.ok(self.client.post(f'/api/admin/reports/{self.manual.pk}/approve/', {}, format='json'))
 
+    def test_legacy_manual_report_posts_original_payout_to_hundredth_wallet(self):
+        from club_accounts.models import LegacyAccountMap
+        from site_messages.models import Message
+        from stores.db import transaction
+        from wallet.models import SystemConfig, Transaction, Wallet
+        from wallet.services import get_wallet
+
+        provider = self.accounts[self.provider.pk]
+        wallet = get_wallet(user=self.provider, account=provider)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=19)
+        SystemConfig.objects.update_or_create(key='club_income_rules_enabled', defaults={'value': '0'})
+        report = ProviderReport.objects.create(provider=self.provider, provider_account=provider, game_name='历史手工报单',
+                                               amount=151, status='PENDING', commission_rate=20)
+        self.login(self.admin)
+        path = f'/api/admin/reports/{report.pk}/'
+        observed = self.ok(self.client.post(path + 'approve/', {}, format='json'))
+        report.refresh_from_db()
+        wallet.refresh_from_db()
+        credit = report.transaction
+        self.assertEqual((report.amount, report.payout_amount, credit.amount, credit.coin_units_per_coin, wallet.balance),
+                         (151, 120, 1200, 100, 1219))
+        self.assertEqual((credit.balance_before, credit.balance_after, credit.order_id), (19, 1219, None))
+        self.assertEqual((observed['settlement_status'], observed['precise_income']['posted_income']), ('SETTLED', 1200))
+        self.assertNotEqual(self.client.post(path + 'approve/', {}).data['code'], 0)
+        self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='INCOME').count(), 1)
+        notice = Message.objects.get(recipient_account=provider, title='报单审核通过')
+        self.assertEqual(notice.recipient_business_cycle, provider.business_cycle)
+        self.assertIn('报单金额 15 ', notice.detail)
+        self.assertIn('实际入账 12 ', notice.detail)
+
+        self.login(self.provider)
+        displayed = next(row for row in self.ok(self.client.get('/api/wallet/reports/')) if row['id'] == report.pk)
+        self.assertEqual((displayed['settlement_status'], displayed['precise_income']['posted_income']), ('SETTLED', 1200))
+        self.login(self.admin)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=credit.pk).update(amount=1199, balance_after=1218)
+            damaged = self.ok(self.client.get(path))
+            self.assertEqual((damaged['settlement_status'], damaged['precise_income']['posted_income']), ('REVIEW', None))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            LegacyAccountMap.objects.filter(account=provider, legacy_user_id=self.provider.pk).delete()
+            damaged = self.ok(self.client.get(path))
+            self.assertEqual((damaged['settlement_status'], damaged['precise_income']['posted_income'],
+                              damaged['settled_at']), ('REVIEW', None, None))
+            self.login(self.provider)
+            row = next(item for item in self.ok(self.client.get('/api/wallet/reports/')) if item['id'] == report.pk)
+            self.assertEqual((row['settlement_status'], row['precise_income']['posted_income'], row['settled_at']),
+                             ('REVIEW', None, None))
+            transaction.set_rollback(True)
+
+    def test_legacy_manual_report_uses_current_unit_for_earnings_freeze(self):
+        from wallet.models import IncomeHold, SystemConfig, Wallet
+        from wallet.services import get_wallet
+
+        provider = self.accounts[self.provider.pk]
+        profile = self.provider.escort_profile
+        profile.deposit_mode = 'CASH'
+        profile.save(update_fields=['deposit_mode'])
+        wallet = get_wallet(user=self.provider, account=provider)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100, balance=19)
+        SystemConfig.objects.update_or_create(key='club_income_rules_enabled', defaults={'value': '1'})
+        report = ProviderReport.objects.create(provider=self.provider, provider_account=provider, game_name='历史奖金报单',
+                                               amount=151, status='PENDING', commission_rate=20)
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        report.refresh_from_db()
+        wallet.refresh_from_db()
+        hold = IncomeHold.objects.get(income_transaction=report.transaction)
+        self.assertEqual((hold.amount, hold.freeze_transaction.amount, hold.freeze_transaction.coin_units_per_coin),
+                         (1200, -1200, 100))
+        self.assertEqual((wallet.balance, wallet.frozen_amount), (19, 1200))
+
     def test_refund_keeps_history_and_notifies_order_and_report_reviewers(self):
         self.prepare()
         staff_token, _ = issue_account_tokens(self.accounts[self.admin.pk])
