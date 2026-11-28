@@ -15,7 +15,7 @@ from .settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope, re
 PRIORITY_GIFT_FREEZE_REMARK = '礼物收益等待先到期的退款押金补差'
 
 
-def valid_freeze_transaction(hold):
+def valid_freeze_transaction(hold, *, reversals=None):
     freeze = hold.freeze_transaction
     source = hold.income_transaction
     valid = bool(freeze and source and source.wallet_id == hold.wallet_id
@@ -30,7 +30,8 @@ def valid_freeze_transaction(hold):
         and freeze.balance_after == freeze.balance_before + freeze.amount)
     if not valid:
         return False
-    reversals = freeze.reversals.filter(status=Transaction.Status.SUCCESS)
+    if reversals is None:
+        reversals = freeze.reversals.filter(status=Transaction.Status.SUCCESS)
     returned = 0
     for item in reversals:
         if (item.wallet_id != hold.wallet_id or item.order_id != source.order_id

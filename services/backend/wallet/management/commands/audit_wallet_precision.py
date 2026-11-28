@@ -34,6 +34,7 @@ class Command(BaseCommand):
         parser.add_argument('--wallet-after-id', type=int, default=0)
         parser.add_argument('--transaction-after-id', type=int, default=0)
         parser.add_argument('--include-review-ids', action='store_true', help='在受控环境输出待复核记录 ID')
+        parser.add_argument('--cutover-preflight', action='store_true', help='在单个店库一致视图核对活余额和冻结来源')
 
     def handle(self, *args, **options):
         limit = options['limit']
@@ -45,6 +46,19 @@ class Command(BaseCommand):
             store = resolve_store(options['store'], require_active=False, publish_snapshot=False)
         except (StoreNotFound, StoreUnavailable) as exc:
             raise CommandError(str(exc)) from exc
+
+        if options['cutover_preflight']:
+            if wallet_after_id or transaction_after_id:
+                raise CommandError('整店余额预检使用同一快照，无分页游标')
+            from wallet.precision_preflight import inspect_live_balances
+            from django.db import DatabaseError
+            try:
+                with store_context(store):
+                    report = inspect_live_balances(review_limit=limit if options['include_review_ids'] else 0)
+            except (DatabaseError, ValueError) as exc:
+                raise CommandError('无法取得门店钱包只读一致快照') from exc
+            self.stdout.write(json.dumps({'store': store.slug, **report}, ensure_ascii=False, sort_keys=True))
+            return
 
         reasons = Counter()
         review = []

@@ -3,9 +3,9 @@ from io import StringIO
 from unittest import skipUnless
 
 from django.conf import settings
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connections
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
@@ -14,7 +14,149 @@ from engagement.models import PointFundingLot
 from stores.context import resolve_store, store_context
 from stores.models import Store
 from stores.tests_hosts import xinan_store
-from wallet.models import Transaction, Wallet
+from wallet.models import IncomeHold, Transaction, Wallet, WithdrawRequest
+
+
+@skipUnless('store_b' in settings.DATABASES and connections['store_b'].vendor == 'mysql',
+            'Requires two disposable MySQL stores')
+class WalletPrecisionCutoverAuditTests(TransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+
+    def setUp(self):
+        for alias in self.databases:
+            require_disposable_mysql(connections[alias])
+        self.stores = WalletPrecisionAuditTests.make_stores(self)
+
+    def seed(self, store, *, damaged=False):
+        with store_context(store):
+            boss = ClubAccount.objects.create_account(username='wallet-cutover-boss', password='test-only', account_type='BOSS')
+            provider = ClubAccount.objects.create_account(username='wallet-cutover-provider', password='test-only', account_type='PROVIDER')
+            Wallet.objects.create(pk=61001, account=boss, balance=79)
+            PointFundingLot.objects.create(pk=62001, account=boss, source_key='wallet-cutover-batch',
+                kind=PointFundingLot.Kind.RECHARGE, remaining=79, gift_remaining=None if damaged else 3)
+            Wallet.objects.create(pk=61002, account=provider, coin_units_per_coin=100,
+                                  balance=1999, frozen_amount=1110 if damaged else 1111)
+            income = Transaction.objects.create(wallet_id=61002, tx_type=Transaction.TxType.INCOME,
+                                                amount=150, balance_before=0, balance_after=150)
+            freeze = Transaction.objects.create(wallet_id=61002, tx_type=Transaction.TxType.EARNINGS_FREEZE,
+                                                amount=-11, balance_before=150, balance_after=139)
+            IncomeHold.objects.create(wallet_id=61002, income_transaction=income, freeze_transaction=freeze,
+                amount=11, release_at=timezone.now(), account_business_cycle=provider.business_cycle)
+            debit = Transaction.objects.create(wallet_id=61002, tx_type=Transaction.TxType.WITHDRAW,
+                amount=-1001, coin_units_per_coin=100, balance_before=3000, balance_after=1999,
+                status=Transaction.Status.PENDING)
+            WithdrawRequest.objects.create(account=provider, amount=1001, actual_amount=1001, coin_units_per_coin=100,
+                payee_method='WECHAT', payee_account='test', payee_name='隔离用例', transaction=debit,
+                account_business_cycle=provider.business_cycle, workflow_version=2)
+
+    def audit(self, store):
+        stdout = StringIO()
+        call_command('audit_wallet_precision', store=store.slug, cutover_preflight=True, include_review_ids=True, stdout=stdout)
+        return json.loads(stdout.getvalue())
+
+    def test_cutover_preflight_reads_original_sources_in_one_store_snapshot(self):
+        left, right = self.stores
+        self.seed(left)
+        self.seed(right, damaged=True)
+        good = self.audit(left)
+        self.assertEqual((good['store'], good['snapshot']), (left.slug, 'MYSQL_REPEATABLE_READ'))
+        self.assertTrue(good['balances_verified'])
+        self.assertEqual(good['frozen_coin_hundredths'], {'income_holds': 110, 'withdrawals': 1001, 'closure_returns': 0})
+        self.assertEqual(good['wallet_totals']['balance'], 2789)
+        self.assertEqual(good['lot_balance_coin_hundredths'], 790)
+        bad = self.audit(right)
+        self.assertFalse(bad['balances_verified'])
+        self.assertEqual(bad['review_reasons'], {'FUNDING_LOT_GIFT_UNKNOWN': 1, 'WALLET_FROZEN_MISMATCH': 1})
+        self.assertEqual({(item['kind'], item['id']) for item in bad['review']}, {('LOT', 62001), ('WALLET', 61002)})
+        for store, frozen in ((left, 1111), (right, 1110)):
+            with store_context(store):
+                self.assertEqual(Wallet.objects.get(pk=61002).frozen_amount, frozen)
+                self.assertEqual(Wallet.objects.get(pk=61001).coin_units_per_coin, 10)
+                self.assertEqual(PointFundingLot.objects.get(pk=62001).coin_units_per_coin, 10)
+
+    def test_cutover_preflight_keeps_the_original_view_during_a_committed_freeze(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        from stores.db import transaction
+        from wallet.income import valid_freeze_transaction
+
+        left, _ = self.stores
+        self.seed(left)
+
+        def freeze_more():
+            with store_context(left):
+                try:
+                    with transaction.atomic():
+                        wallet = Wallet.objects.select_for_update().get(pk=61002)
+                        debit = Transaction.objects.create(wallet=wallet, tx_type=Transaction.TxType.WITHDRAW,
+                            amount=-101, coin_units_per_coin=100, balance_before=wallet.balance,
+                            balance_after=wallet.balance - 101, status=Transaction.Status.PENDING)
+                        WithdrawRequest.objects.create(account=wallet.account, amount=101, actual_amount=101,
+                            coin_units_per_coin=100, payee_method='WECHAT', payee_account='test', payee_name='隔离用例',
+                            transaction=debit, account_business_cycle=wallet.account.business_cycle, workflow_version=2)
+                        wallet.balance -= 101
+                        wallet.frozen_amount += 101
+                        wallet.save(update_fields=['balance', 'frozen_amount'])
+                finally:
+                    connections[left.database_alias].close()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def check_after_freeze(hold, *, reversals):
+                executor.submit(freeze_more).result(timeout=10)
+                return valid_freeze_transaction(hold, reversals=reversals)
+
+            with patch('wallet.precision_preflight.valid_freeze_transaction', side_effect=check_after_freeze):
+                original = self.audit(left)
+        current = self.audit(left)
+        self.assertTrue(original['balances_verified'])
+        self.assertTrue(current['balances_verified'])
+        self.assertEqual((original['frozen_coin_hundredths']['withdrawals'], current['frozen_coin_hundredths']['withdrawals']),
+                         (1001, 1102))
+        self.assertEqual((original['wallet_totals']['balance'], current['wallet_totals']['balance']), (2789, 2688))
+
+    def test_cutover_preflight_rejects_a_write_in_the_snapshot_connection(self):
+        from unittest.mock import patch
+
+        left, _ = self.stores
+        self.seed(left)
+
+        def unexpected_write(_review_limit):
+            Wallet.objects.filter(pk=61001).update(balance=0)
+            self.fail('MySQL accepted a write in the preflight snapshot')
+
+        with patch('wallet.precision_preflight._snapshot_balances', side_effect=unexpected_write):
+            with self.assertRaisesMessage(CommandError, '无法取得门店钱包只读一致快照'):
+                self.audit(left)
+        with store_context(left):
+            self.assertEqual(Wallet.objects.get(pk=61001).balance, 79)
+        self.assertTrue(self.audit(left)['balances_verified'])
+
+    def test_cutover_preflight_reconciles_closure_freeze_with_original_lot(self):
+        from uuid import uuid4
+        from wallet.models import ClosureReturnCase, ClosureReturnLot
+
+        left, _ = self.stores
+        self.seed(left)
+        with store_context(left):
+            wallet = Wallet.objects.get(pk=61001)
+            lot = PointFundingLot.objects.get(pk=62001)
+            freeze = Transaction.objects.create(wallet=wallet, tx_type=Transaction.TxType.CLOSURE_FREEZE,
+                amount=-21, balance_before=100, balance_after=79)
+            case = ClosureReturnCase.objects.create(account=wallet.account, business_cycle=wallet.account.business_cycle,
+                wallet=wallet, principal_units=21, freeze_transaction=freeze, prepared_by=uuid4())
+            ClosureReturnLot.objects.create(case=case, source_lot=lot, source_key=lot.source_key,
+                source_kind=lot.kind, remaining_units=21, principal_units=21)
+            Wallet.objects.filter(pk=wallet.pk).update(frozen_amount=21)
+        snapshot = self.audit(left)
+        self.assertTrue(snapshot['balances_verified'])
+        self.assertEqual(snapshot['frozen_coin_hundredths']['closure_returns'], 210)
+        with store_context(left):
+            PointFundingLot.objects.filter(pk=lot.pk).update(source_key='different-cutover-source')
+        damaged = self.audit(left)
+        self.assertFalse(damaged['balances_verified'])
+        self.assertEqual(damaged['review_reasons']['CLOSURE_FREEZE_LOT_UNKNOWN'], 1)
+        self.assertIsNone(damaged['frozen_coin_hundredths']['closure_returns'])
 
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
