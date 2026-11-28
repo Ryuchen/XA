@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (Order, OrderContinuation, OrderContinuationReward, OrderOriginalShareTransfer,
                      OrderPointsRedemption, OrderPrestartHandoff)
@@ -266,6 +267,7 @@ def award_one(claim_id):
         for account in accounts:
             ensure_provider_lifecycle(account)
     with transaction.atomic():
+        admit_wallet_write()
         if lifecycle:
             from club_accounts.provider_lifecycle import lock_provider_operations
             lock_provider_operations(accounts)
@@ -278,6 +280,8 @@ def award_one(claim_id):
             if row.rewards.count() != len(ids):
                 raise ValueError('续单奖励记录不完整，请核对')
             return False
+        if row.reward_state == 'PAID' or order.transactions.filter(tx_type=Transaction.TxType.REWARD).exists():
+            raise ValueError('原续单奖励缺少对应凭证，请核对原钱包流水')
         if not row.has_staff_verification():
             raise ValueError('续单缺少客服核实凭证')
         # Add-on refunds and rewards both serialize on the same order row.
@@ -447,6 +451,7 @@ def award_one(claim_id):
 def record_reward_failure(claim_id, error):
     """Record a retry failure without overwriting a concurrent final result."""
     with transaction.atomic():
+        admit_wallet_write()
         row = OrderContinuation.objects.select_for_update().filter(pk=claim_id, status='VERIFIED').first()
         if not row or row.reward_state in ('PAID', 'INELIGIBLE') or row.rewards.exists():
             return
@@ -470,17 +475,28 @@ class ContinuationRetryView(APIView):
         row = OrderContinuation.objects.filter(pk=claim_id, status='VERIFIED').first()
         if not row:
             return Response({'code': 404, 'msg': '已核实续单不存在'}, status=404)
+        if row.reward_state != 'PAID':
+            try:
+                award_one(claim_id)
+            except WalletBookWritePaused:
+                row.refresh_from_db()
+                if row.reward_state != 'PAID':
+                    raise
+            except WalletBookGateUnavailable:
+                raise
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).exception('客服重核续单奖励失败 claim_id=%s', claim_id)
+                record_reward_failure(claim_id, exc)
+            row.refresh_from_db()
+        result = _serialize(row)
+        status = 409 if row.reward_state == 'PAID' and result['reward_state'] != 'PAID' else 200
         from console.models import AdminAuditLog
         AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
             operator_name=(request.account.nickname or request.account.username)[:150], method='POST',
             path=f'/api/admin/continuations/{claim_id}/retry/', resource='continuation-reward-review',
-            object_id=str(claim_id), request_body={'reason': data['reason']}, status_code=200)
-        try:
-            award_one(claim_id)
-        except Exception as exc:
-            import logging
-            logging.getLogger(__name__).exception('客服重核续单奖励失败 claim_id=%s', claim_id)
-            record_reward_failure(claim_id, exc)
-        row.refresh_from_db()
-        return Response({'code': 0, 'data': _serialize(row),
-                         'msg': '奖励已发放' if row.reward_state == 'PAID' else '已重新核对，请查看当前状态'})
+            object_id=str(claim_id), request_body={'reason': data['reason']}, status_code=status)
+        if status == 409:
+            return Response({'code': 409, 'data': result, 'msg': '原续单奖励流水待核对'}, status=409)
+        return Response({'code': 0, 'data': result,
+                         'msg': '奖励已发放' if result['reward_state'] == 'PAID' else '已重新核对，请查看当前状态'})

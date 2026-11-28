@@ -13,20 +13,28 @@ from .models import KookDispatchRecord, Order
 
 @shared_task
 def award_continuations():
+    from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
     from .continuations import award_one, enabled, record_reward_failure
     from .models import OrderContinuation, OrderContinuationReward
     import logging
     if not enabled():
         return 0
     ids = (OrderContinuation.objects.filter(status='VERIFIED', rewards__isnull=True)
-        .exclude(reward_state='INELIGIBLE').order_by('pk').values_list('pk', flat=True).iterator(chunk_size=200))
+        .exclude(reward_state__in=('PAID', 'INELIGIBLE')).order_by('pk').values_list('pk', flat=True).iterator(chunk_size=200))
     count = 0
     for pk in ids:
         try:
             count += int(award_one(pk))
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
         except Exception as exc:
             logging.getLogger(__name__).exception('续单奖励待核对 claim_id=%s', pk)
-            record_reward_failure(pk, exc)
+            try:
+                record_reward_failure(pk, exc)
+            except WalletBookWritePaused:
+                break
     from .continuation_notices import deliver
     pending = OrderContinuationReward.objects.filter(notice_completed_at__isnull=True).order_by('pk').values_list('pk', flat=True)
     for pk in pending.iterator(chunk_size=200):

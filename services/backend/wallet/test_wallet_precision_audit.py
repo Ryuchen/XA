@@ -2042,6 +2042,100 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                     [('PAY', -1000, 100), ('REFUND', 500, 100), ('INCOME', 465, 100), ('SHOP_INCOME', 35, 100)])
 
+    def test_continuation_reward_waits_for_wallet_and_reuses_the_original_income(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import OrderContinuation, OrderContinuationReward
+        from orders.tasks import award_continuations
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, ORDER_CONTINUATION_REWARD_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        claims = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_precise_default_principal_continuation_pays_one_exact_reward')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                order, path, claim_id = fixture._prepare_verified_continuation()
+                payment = order.transactions.get(tx_type='PAY')
+                earned = order.transactions.get(tx_type='INCOME')
+                self.assertEqual((payment.amount, payment.coin_units_per_coin), (-18900, 10))
+                self.assertEqual(earned.coin_units_per_coin, 10)
+                claims[store.slug] = (fixture, order.pk, path, claim_id, earned.wallet.balance)
+
+        def retry(store):
+            fixture, _, _, claim_id, _ = claims[store.slug]
+            with store_context(store):
+                fixture.login(fixture.admin)
+                return fixture.client.post(f'/api/admin/continuations/{claim_id}/retry/', {
+                    'reason': '核对同店原续单与奖励',
+                }, format='json')
+
+        _, _, _, left_claim, _ = claims[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('continuation-reward-conversion'))
+            self.assertEqual(award_continuations.run(), 0)
+        paused_retry = retry(left)
+        self.assertEqual((paused_retry.status_code, paused_retry.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused_retry.data)
+        with store_context(left):
+            row = OrderContinuation.objects.get(pk=left_claim)
+            self.assertEqual((row.status, row.reward_state, row.reward_review_reason), ('VERIFIED', 'PENDING', ''))
+            self.assertFalse(row.rewards.exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='continuation-reward-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('continuation-reward-conversion', expected_coin_units=100))
+
+        with store_context(right):
+            self.assertEqual(award_continuations.run(), 1)
+            self.assertTrue(pause_wallet_writes('continuation-reward-recovery'))
+        fixture, _, _, _, _ = claims[right.slug]
+        replay = fixture.ok(retry(right))
+        self.assertEqual((replay['reward_state'], replay['rewards'][0]['amount']), ('PAID', 500))
+        right_reward_tx = replay['rewards'][0]['transaction_id']
+        with store_context(right):
+            Transaction.objects.filter(pk=right_reward_tx).update(amount=499)
+        damaged = retry(right)
+        self.assertEqual((damaged.status_code, damaged.data['data']['reward_state']), (409, 'REVIEW'))
+        self.assertIsNone(damaged.data['data']['rewards'][0]['amount'])
+        with store_context(right):
+            Transaction.objects.filter(pk=right_reward_tx).update(amount=500)
+        with store_context(left):
+            self.assertEqual(award_continuations.run(), 1)
+            self.assertEqual(award_continuations.run(), 0)
+
+        for store, units, factor in ((left, 100, 10), (right, 10, 1)):
+            fixture, order_id, path, claim_id, before = claims[store.slug]
+            with store_context(store):
+                reward = OrderContinuationReward.objects.select_related('transaction__wallet').get(continuation_id=claim_id)
+                self.assertTrue(reward.has_verified_payment())
+                tx = reward.transaction
+                self.assertEqual((reward.amount, tx.order_id, tx.amount, tx.coin_units_per_coin), (500, order_id, 500 * factor, units))
+                self.assertEqual((tx.balance_before, tx.balance_after, tx.wallet.balance),
+                                 (before * factor, (before + 500) * factor, (before + 500) * factor))
+                self.assertEqual(Transaction.objects.filter(order_id=order_id, tx_type='REWARD').count(), 1)
+                self.assertIsNotNone(reward.notice_completed_at)
+                self.assertEqual(reward.notice_message.recipient_account_id, reward.provider_id)
+                fixture.login(fixture.provider)
+                read = fixture.ok(fixture.client.get(path))
+                self.assertEqual((read['reward_state'], read['rewards'][0]['amount'],
+                    read['rewards'][0].get('coin_units_per_coin', 10)), ('PAID', 500 * factor, units))
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
