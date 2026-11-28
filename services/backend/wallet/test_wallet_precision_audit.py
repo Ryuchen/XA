@@ -1400,6 +1400,93 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=hold.pk,
                     operation='RELEASE', observed_at__gte=deadline).count(), 1)
 
+    def test_mature_order_tasks_defer_until_store_book_resumes(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import ConsumptionConfirmation
+        from engagement.tasks import confirm_due_consumption, process_funded_order
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import Order
+        from orders.tests.test_release_flow import screenshot
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        orders = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_precise_single_addon_settles_actual_principal_and_original_commission')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('maturity-book-conversion'))
+                self.assertTrue(convert_live_wallets(pause_request_id='maturity-book-conversion')['changed'])
+                self.assertTrue(resume_wallet_writes('maturity-book-conversion', expected_coin_units=100))
+                fixture.setUp()
+                order, addon, _, recipient, shop, _, _ = fixture._buy_precise_addon(settlement_hours=1)
+                fixture.login(fixture.provider)
+                fixture.ok(fixture.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+                    'completion_image': screenshot(),
+                }, format='multipart'))
+                fixture._approve_precise_report(order, fixture.provider)
+                order.refresh_from_db()
+                self.assertIsNone(order.settled_at)
+                deadline = max(order.consumption_ready_at, order.completed_at + timedelta(hours=1))
+                orders[store.slug] = (order.pk, addon.pk, recipient.pk, shop.pk, deadline)
+
+        def run(task, store, *args):
+            deadline = orders[store.slug][-1]
+            with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
+                task.push_request(headers={'store_slug': store.slug}, called_directly=False)
+                try:
+                    return task(*args)
+                finally:
+                    task.pop_request()
+
+        left_order, _, left_recipient, left_shop, _ = orders[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('maturity-book-stop'))
+        self.assertFalse(run(process_funded_order, left, left_order))
+        self.assertEqual(run(confirm_due_consumption, left), 0)
+        self.assertEqual(run(confirm_due_consumption, right), 1)
+        with store_context(left):
+            order = Order.objects.get(pk=left_order)
+            self.assertIsNone(order.settled_at)
+            self.assertIsNone(order.funding_benefits_resolved_at)
+            self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+            self.assertFalse(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).exists())
+            self.assertFalse(Wallet.objects.filter(pk__in=(left_recipient, left_shop)).exclude(balance=0).exists())
+            self.assertTrue(resume_wallet_writes('maturity-book-stop', expected_coin_units=100))
+        self.assertEqual(run(confirm_due_consumption, left), 1)
+        self.assertFalse(run(process_funded_order, left, left_order))
+        self.assertEqual(run(confirm_due_consumption, left), 0)
+        self.assertEqual(run(confirm_due_consumption, right), 0)
+
+        for store in (left, right):
+            order_id, addon_id, recipient_id, shop_id, _ = orders[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                self.assertIsNotNone(order.consumption_confirmed_at)
+                self.assertEqual(ConsumptionConfirmation.objects.filter(order_id=order_id).count(), 1)
+                self.assertEqual(order.precise_settlement.addon_settlements.get().payment_id, addon_id)
+                self.assertEqual(list(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME'))
+                    .order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                    [('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100), ('INCOME', 930, 100), ('SHOP_INCOME', 70, 100)])
+                self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

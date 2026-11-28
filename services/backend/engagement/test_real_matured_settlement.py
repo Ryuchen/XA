@@ -1705,7 +1705,9 @@ class MaturedSettlementRealTest(APITestCase):
         start = order.precise_settlement.payment.created_at
         self.assertEqual(period_revenue(start, timezone.now() + timedelta(seconds=1))['net_units'], 0)
 
-    def _buy_precise_addon(self, commission_rate=7, *, mixed=False, before_payment=None):
+    def _buy_precise_addon(self, commission_rate=7, *, mixed=False, before_payment=None, settlement_hours=0):
+        from json import dumps
+
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.tests.factories import make_service
         from wallet.models import get_platform_wallet
@@ -1713,7 +1715,7 @@ class MaturedSettlementRealTest(APITestCase):
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
-            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+            'value': dumps({'aftersale_hours': settlement_hours, 'income_freeze_hours': settlement_hours, 'version': 1}),
         })
         profile = self.provider.escort_profile
         profile.deposit_mode = 'CASH'

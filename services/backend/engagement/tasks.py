@@ -3,6 +3,7 @@ from celery import shared_task
 from stores.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
 from .models import MemberProfile
 from .services import broadcast
 
@@ -195,7 +196,11 @@ def process_funded_order(order_id):
     if type(order_id) is not int or order_id <= 0:
         raise ValueError('订单编号无效')
     from .confirmation import process_order
-    return process_order(order_id)
+    try:
+        return process_order(order_id)
+    except WalletBookWritePaused:
+        # The periodic scan rediscovers the order once its store resumes.
+        return False
 
 
 @shared_task
@@ -254,6 +259,10 @@ def confirm_due_consumption():
     for pk in ids:
         try:
             count += int(process_order(pk))
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
         except Exception:
             logging.getLogger(__name__).exception('Consumption confirmation failed for order %s; next scan retries', pk)
     return count
