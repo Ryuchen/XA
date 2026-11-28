@@ -41,13 +41,18 @@ class ReportFinancialSnapshotTest(APITestCase):
         self.assertEqual(result['data']['payout_amount'], preview['expected_income'])
 
     def test_fixed_order_share_is_visible_as_fixed_on_both_ends(self):
+        from orders.service_settlement import legacy_report_next_subject_id
+        from wallet.settlement_clocks import record, sample
+
         order = make_completed_order(make_user(), self.provider, amount=10000)
         share = OrderProvider.objects.create(
             order=order, provider=self.provider, settlement_base=5000,
             commission_type='FIXED', commission_rate=0, commission_fixed=300,
             provider_income=4700,
         )
-        report = self.report(order=order)
+        submitted = sample(fresh=True)
+        report = self.report(order=order, submitted_at=submitted.at)
+        record(order, 'SUBMISSION', legacy_report_next_subject_id(order, report.pk), 'SUBMIT', submitted)
         for serializer in (AdminProviderReportSerializer, ReportSerializer):
             row = serializer(report).data
             self.assertEqual(row['commission_type'], 'FIXED')

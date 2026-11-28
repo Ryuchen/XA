@@ -35,21 +35,25 @@ def deliver(pk):
         intent = ReportApprovalNotice.objects.select_for_update().filter(pk=pk).first()
         if not intent or intent.status != 'PENDING':
             return
-        if not report or report.provider_account_id != intent.account_id or not report.order_id:
+        if not report or report.provider_account_id != intent.account_id:
             intent.status, intent.note = 'REVIEW', '报单来源待核对'
         elif (report.status != intent.kind or report.audited_at != intent.audited_at
               or (intent.kind == 'REJECTED' and intent.detail != f'驳回原因：{report.audit_remark}')):
             intent.status, intent.note = 'SKIPPED', '原审核状态已变化'
-        elif not intent.business_cycle or recipient_cycle(report.order, intent.account_id) != intent.business_cycle:
+        elif not intent.business_cycle or (report.order_id and recipient_cycle(report.order, intent.account_id) != intent.business_cycle):
             intent.status, intent.note = 'REVIEW', '报单原业务周期待核对'
         elif not account or not account.license_membership_active or account.business_cycle != intent.business_cycle:
             intent.status, intent.note = 'SKIPPED', '接收人已退出原业务周期'
         else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=report.provider_id,
-                recipient_business_cycle=intent.business_cycle, type='ORDER',
-                title='报单审核通过' if intent.kind == 'APPROVED' else '报单审核未通过',
-                preview=intent.preview, detail=intent.detail, related_order_id=report.order_id, action_url='/pages/report/index')
-            intent.status = 'SENT'
-            notify_messages_after_commit(account.pk, business_cycle=intent.business_cycle)
+            from wallet.settlement_display import manual_report_credit
+            if not report.order_id and (intent.kind != 'APPROVED' or not manual_report_credit(report, require_audit=True)):
+                intent.status, intent.note = 'REVIEW', '独立报单原入账待核对'
+            else:
+                intent.message = Message.objects.create(recipient_account=account, recipient_id=report.provider_id,
+                    recipient_business_cycle=intent.business_cycle, type='ORDER' if report.order_id else 'SYSTEM',
+                    title='报单审核通过' if intent.kind == 'APPROVED' else '报单审核未通过',
+                    preview=intent.preview, detail=intent.detail, related_order_id=report.order_id, action_url='/pages/report/index')
+                intent.status = 'SENT'
+                notify_messages_after_commit(account.pk, business_cycle=intent.business_cycle)
         intent.completed_at = timezone.now()
         intent.save(update_fields=['message', 'status', 'note', 'completed_at'])

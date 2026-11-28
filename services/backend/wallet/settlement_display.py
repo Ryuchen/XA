@@ -298,7 +298,7 @@ def precise_report_income(report, *, include_addons=True):
     if not report.order_id:
         if not report.transaction_id or report.transaction.coin_units_per_coin != COIN_HUNDREDTHS:
             return None
-        credit = _manual_report_credit(report)
+        credit = manual_report_credit(report)
         amount = credit.amount if credit else None
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
                 'posted_at': credit.created_at if credit else None}
@@ -577,11 +577,11 @@ def report_settlement_status(report):
         return SETTLED
     if report.status != report.Status.APPROVED:
         return WAITING
-    return SETTLED if _manual_report_credit(report) else REVIEW
+    return SETTLED if manual_report_credit(report) else REVIEW
 
 
-def _manual_report_credit(report):
-    if report.status != report.Status.APPROVED or not report.transaction_id:
+def manual_report_credit(report, *, require_audit=False):
+    if report.order_id or report.status != report.Status.APPROVED or not report.transaction_id:
         return None
     tx = report.transaction
     has_reversal = (report._display_manual_has_reversal if hasattr(report, '_display_manual_has_reversal')
@@ -596,15 +596,18 @@ def _manual_report_credit(report):
             or tx.balance_after != tx.balance_before + tx.amount
             or has_reversal):
         return None
-    if tx.coin_units_per_coin == COIN_HUNDREDTHS:
+    if require_audit or tx.coin_units_per_coin == COIN_HUNDREDTHS:
         from .reporting import report_has_valid_order_share
         shared = (report._display_manual_shared_credit if hasattr(report, '_display_manual_shared_credit') else
                   ProviderReport.objects.filter(transaction_id=tx.pk).exclude(pk=report.pk).exists())
-        if (shared or not report_has_valid_order_share(report) or tx.wallet.coin_units_per_coin != COIN_HUNDREDTHS
+        if (shared or not report_has_valid_order_share(report) or tx.wallet.coin_units_per_coin < tx.coin_units_per_coin
                 or not report.auditor_account_id or not report.auditor_id
                 or (tx.operator_id, tx.operator_account_id, tx.created_at)
                     != (report.auditor_id, report.auditor_account_id, report.audited_at)
                 or not 0 <= report.commission_rate <= 100
                 or report.payout_amount != report.amount * (100 - report.commission_rate) // 100):
+            return None
+        if require_audit and not LegacyAccountMap.objects.filter(account_id=report.auditor_account_id,
+                                                               legacy_user_id=report.auditor_id).exists():
             return None
     return tx

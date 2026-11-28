@@ -1732,6 +1732,114 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 notice = OrderTimeoutNotice.objects.get(order=order)
                 self.assertEqual((notice.refund_id, notice.refunded_to_wallet), (refund.pk, True))
 
+    def test_manual_report_approval_waits_for_book_and_recovers_the_original_income(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.models import LegacyAccountMap
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user, make_provider
+        from site_messages.models import Message, ReportApprovalNotice
+        from site_messages.tasks import recover_order_assignment_notices
+        from stores.models import StoreDomain
+        from wallet.models import ProviderReport, SystemConfig, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            REPORT_APPROVAL_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False))
+        tenants = {}
+        for store, host, count in ((left, 'sl.esports.club', 2), (right, 'xa.esports.club', 1)):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                SystemConfig.objects.update_or_create(key='club_income_rules_enabled', defaults={'value': '0'})
+                user = make_provider(deposit_mode='CASH')
+                provider = get_or_create_account_for_legacy_user(user)
+                user.escort_profile.account = provider
+                user.escort_profile.save(update_fields=['account'])
+                reports = [ProviderReport.objects.create(provider=user, provider_account=provider, game_name='隔离手工报单',
+                    amount=151, commission_rate=20, status='PENDING') for _ in range(count)]
+                clients = []
+                for _ in range(2):
+                    staff = make_console_user(['report:audit', 'report:view'])
+                    account = get_or_create_account_for_legacy_user(staff)
+                    staff.admin_membership.account = account
+                    staff.admin_membership.save(update_fields=['account'])
+                    clients.append(APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0]))
+                tenants[store.slug] = (reports, clients, provider)
+
+        def approve(client, report):
+            return client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
+
+        (original, pending), (auditor, other_auditor), provider = tenants[left.slug]
+        first = approve(auditor, original)
+        self.assertEqual(first.data.get('code'), 0, first.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-manual-report'))
+        blocked = approve(auditor, pending)
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        original_credit = first.data['data']['wallet_credit']
+        self.assertEqual((original_credit['amount'], original_credit['coin_units_per_coin']), (120, 10))
+        self.assertEqual(approve(auditor, original).data['data']['wallet_credit'], original_credit)
+        self.assertEqual(approve(other_auditor, original).status_code, 409)
+
+        (other_report,), (other_operator, _), other_provider = tenants[right.slug]
+        self.assertEqual(approve(other_operator, other_report).data.get('code'), 0)
+        with store_context(left):
+            pending.refresh_from_db()
+            self.assertEqual((pending.status, pending.transaction_id), ('PENDING', None))
+            self.assertEqual(Wallet.objects.get(account=provider).balance, 120)
+            self.assertFalse(ReportApprovalNotice.objects.filter(report=pending).exists())
+            Transaction.objects.filter(pk=original_credit['transaction_id']).update(amount=119, balance_after=119)
+        damaged = approve(auditor, original)
+        self.assertEqual((damaged.status_code, damaged.data.get('errorCode')), (409, 'REPORT_PAYMENT_REVIEW'), damaged.data)
+        with store_context(left):
+            Transaction.objects.filter(pk=original_credit['transaction_id']).update(amount=120, balance_after=120)
+            self.assertTrue(convert_live_wallets(pause_request_id='book-manual-report')['changed'])
+            self.assertTrue(resume_wallet_writes('book-manual-report', expected_coin_units=100))
+            original.refresh_from_db()
+            auditor_map = LegacyAccountMap.objects.get(account_id=original.auditor_account_id)
+            LegacyAccountMap.objects.filter(pk=auditor_map.pk).update(legacy_user_id=10**12 + auditor_map.pk)
+        invalid_operator = approve(auditor, pending)
+        self.assertEqual((invalid_operator.status_code, invalid_operator.data.get('errorCode')),
+                         (409, 'REPORT_PAYMENT_REVIEW'), invalid_operator.data)
+        with store_context(left):
+            pending.refresh_from_db()
+            self.assertIsNone(pending.transaction_id)
+            self.assertEqual(Wallet.objects.get(account=provider).balance, 1200)
+            LegacyAccountMap.objects.filter(pk=auditor_map.pk).update(legacy_user_id=auditor_map.legacy_user_id)
+
+        with patch('site_messages.report_approval_notice.deliver'):
+            current = approve(auditor, pending)
+        self.assertEqual(current.data.get('code'), 0, current.data)
+        new_credit = current.data['data']['wallet_credit']
+        self.assertEqual((new_credit['amount'], new_credit['coin_units_per_coin']), (1200, 100))
+        with store_context(left):
+            self.assertEqual(ReportApprovalNotice.objects.get(report=pending).status, 'PENDING')
+            recover_order_assignment_notices()
+            recover_order_assignment_notices()
+            self.assertTrue(pause_wallet_writes('book-manual-report-replay'))
+        self.assertEqual(approve(auditor, pending).data['data']['wallet_credit'], new_credit)
+        self.assertEqual(approve(auditor, original).data['data']['wallet_credit'], original_credit)
+
+        for store, account, expected, ending in ((left, provider, [(120, 10), (1200, 100)], (2400, 100)),
+                                                  (right, other_provider, [(120, 10)], (120, 10))):
+            with store_context(store):
+                self.assertEqual(list(Transaction.objects.filter(wallet__account=account, tx_type='INCOME')
+                    .order_by('pk').values_list('amount', 'coin_units_per_coin')), expected)
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
+                self.assertEqual(ReportApprovalNotice.objects.filter(account=account, status='SENT').count(), len(expected))
+                self.assertEqual(Message.objects.filter(recipient_account=account, title='报单审核通过').count(), len(expected))
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

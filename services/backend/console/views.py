@@ -4493,8 +4493,16 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             response.data['data']['exclude_direct_test_applied'] = True
         return response
 
+    def _manual_approval_result(self, report, credit, *, replayed=False):
+        data = self.get_serializer(report).data
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            data['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                     'transaction_id': credit.pk}
+        return Response({'code': 0, 'data': data, 'msg': '已核对原报单入账' if replayed else '已通过并入账'})
+
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.settlement_clocks import ClockConflict, ClockUnavailable
         initial = self.get_object()
         if initial.order_id:
@@ -4509,8 +4517,10 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             except (SettlementError, WalletAddressingError) as exc:
                 return Response({'code': 400, 'msg': str(exc)})
             return Response({'code': 0, 'data': self.get_serializer(report).data, 'msg': '凭证审核通过'})
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        original_approval = book_enabled and initial.status == ProviderReport.Status.APPROVED
         lifecycle_provider = None
-        if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
+        if not original_approval and getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
             lifecycle_provider = ClubAccount.objects.filter(pk=initial.provider_account_id,
                 account_type=ClubAccount.AccountType.PROVIDER).first()
             if not lifecycle_provider:
@@ -4521,17 +4531,53 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             except ProviderLifecycleError:
                 return Response({'code': 503, 'msg': '报单陪玩账号状态暂不可核验'}, status=503)
         with transaction.atomic():
-            if lifecycle_provider:
+            paused = None
+            if not original_approval:
+                try:
+                    admit_wallet_write()
+                except WalletBookWritePaused as exc:
+                    paused = exc
+            if lifecycle_provider and paused is None:
                 from club_accounts.provider_lifecycle import lock_provider_operation
                 try:
                     lock_provider_operation(lifecycle_provider)
                 except ProviderLifecycleError:
                     return Response({'code': 503, 'msg': '报单陪玩账号状态暂不可核验'}, status=503)
             report = ProviderReport.objects.select_for_update().get(pk=pk)
-            if report.status != ProviderReport.Status.PENDING:
+            auditor = request.account
+            if book_enabled:
+                if report.order_id is not None:
+                    return Response({'code': 409, 'msg': '报单已关联订单，请重新核对审核入口'}, status=409)
+                from rest_framework.exceptions import PermissionDenied
+                auditor = ClubAccount.objects.filter(pk=auditor.pk, business_cycle=auditor.business_cycle,
+                    account_type=ClubAccount.AccountType.STAFF).first()
+                if 'report:audit' not in get_account_permissions(auditor):
+                    raise PermissionDenied('报单审核权限已变化，请重新登录核对')
+                if report.status == ProviderReport.Status.APPROVED:
+                    if report.auditor_account_id != auditor.pk:
+                        return Response({'code': 409, 'msg': '请使用原审核账号核对报单入账'}, status=409)
+                    from wallet.settlement_display import manual_report_credit
+                    credit = manual_report_credit(report, require_audit=True)
+                    if not credit:
+                        return Response({'code': 409, 'errorCode': 'REPORT_PAYMENT_REVIEW',
+                                         'msg': '原报单入账待核对'}, status=409)
+                    return self._manual_approval_result(report, credit, replayed=True)
+            if paused is not None:
+                raise paused
+            if original_approval or report.status != ProviderReport.Status.PENDING:
                 return Response({'code': 400, 'msg': '该报单已审核，无法重复操作'})
             if report.transaction_id:
                 return Response({'code': 409, 'msg': '历史报单已有入账关联，请先核对'}, status=409)
+            if book_enabled:
+                from club_accounts.models import LegacyAccountMap
+                from wallet.reporting import report_has_valid_order_share
+                if (not request.legacy_user or auditor.admin_membership.user_id != request.legacy_user.pk
+                        or not LegacyAccountMap.objects.filter(account_id=auditor.pk,
+                            legacy_user_id=request.legacy_user.pk).exists()
+                        or (report.provider_id, report.provider_account_id) != (initial.provider_id, initial.provider_account_id)
+                        or not report.provider_account_id or not report_has_valid_order_share(report)):
+                    return Response({'code': 409, 'errorCode': 'REPORT_PAYMENT_REVIEW',
+                                     'msg': '报单原审核人或陪玩账号待核对'}, status=409)
             if lifecycle_provider and (report.order_id is not None
                     or report.provider_account_id != lifecycle_provider.pk
                     or report.provider_id != initial.provider_id
@@ -4567,7 +4613,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 balance_before=balance_before,
                 balance_after=wallet.balance,
                 operator=request.legacy_user,
-                operator_account=request.account,
+                operator_account=auditor,
                 remark=(
                     f'报单入账：{report.game_name}'
                     f'（金额{report.amount // LEGACY_COIN_UNITS}{current_currency_name()}，抽成{rate}%，{source_label}）'
@@ -4588,7 +4634,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             report.commission_rate = rate
             report.payout_amount = payout
             report.auditor = request.legacy_user
-            report.auditor_account = request.account
+            report.auditor_account = auditor
             report.transaction = tx
             report.audited_at = tx.created_at
             report.save(update_fields=[
@@ -4597,20 +4643,19 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             ])
             recipient_cycle = wallet.account.business_cycle if wallet.account_id else None
             transaction.on_commit(lambda: notify_report_update(report))
+            preview = f'{report.game_name} 报单已通过，入账 {wallet_income // units} {current_currency_name()}'
+            detail = (f'报单金额 {report.amount // LEGACY_COIN_UNITS} {current_currency_name()}，'
+                      f'平台抽成 {rate}%（{source_label}），实际入账 {wallet_income // units} {current_currency_name()}。')
+            from site_messages.report_approval_notice import enabled as notice_enabled, record as record_notice
+            recorded_notice = bool(book_enabled and notice_enabled() and report.provider_account_id and recipient_cycle)
+            if recorded_notice:
+                record_notice(report, None, recipient_cycle, preview, detail=detail)
 
-        create_message(
-            recipient_id=report.provider_id,
-            recipient_account_id=wallet.account_id,
-            recipient_business_cycle=recipient_cycle,
-            title='报单审核通过',
-            preview=f'{report.game_name} 报单已通过，入账 {wallet_income // units} {current_currency_name()}',
-            detail=(
-                f'报单金额 {report.amount // LEGACY_COIN_UNITS} {current_currency_name()}，'
-                f'平台抽成 {rate}%（{source_label}），实际入账 {wallet_income // units} {current_currency_name()}。'
-            ),
-            action_url='/pages/report/index',
-        )
-        return Response({'code': 0, 'data': self.get_serializer(report).data, 'msg': '已通过并入账'})
+        if not recorded_notice:
+            create_message(recipient_id=report.provider_id, recipient_account_id=wallet.account_id,
+                recipient_business_cycle=recipient_cycle, title='报单审核通过', preview=preview, detail=detail,
+                action_url='/pages/report/index')
+        return self._manual_approval_result(report, tx)
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
