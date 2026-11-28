@@ -24,7 +24,8 @@ def release_due_income(*, now, limit=500):
 class GiftIncomeClocksTest(APITestCase):
     def setUp(self):
         self.boss, self.provider = make_user(), make_provider(display_name='隔离礼物陪玩')
-        self.staff = make_console_user(['order:view', 'order:refund', 'deposit_rule:view', 'deposit_rule:edit'])
+        self.staff = make_console_user(['order:view', 'order:refund', 'deposit_rule:view', 'deposit_rule:edit',
+                                        'player_dashboard:view'])
         self.accounts = [get_or_create_account_for_legacy_user(user) for user in (self.boss, self.provider, self.staff)]
         for user, account in zip((self.boss, self.provider, self.staff), self.accounts):
             link_legacy_relations(user, account)
@@ -144,6 +145,8 @@ class GiftIncomeClocksTest(APITestCase):
         order_path = f'/api/orders/orders/{order.pk}/'
         self.assertEqual(self.clients[0].get(order_path).data['data']['settlement_status'], 'SETTLED')
         self.assertEqual(self.clients[1].get(order_path).data['data']['precise_income']['posted_income'], 18666)
+        board = self.clients[2].get('/api/admin/dashboard/player').data['data']
+        self.assertEqual((board['income_coin_units_per_coin'], board['rank']['income'][0]['value']), (100, 18666))
         aggregate = QuerySet.aggregate
 
         def preceding_gift_totals(rows, *args, **kwargs):
@@ -162,6 +165,8 @@ class GiftIncomeClocksTest(APITestCase):
         benefits = self.clients[1].get('/api/wallet/provider-benefits/').data['data']
         self.assertIsNone(benefits['summary']['total_gift_income'])
         self.assertEqual(benefits['gift_records'][0]['settlement_status'], 'CHECK_REQUIRED')
+        disputed = self.clients[2].get('/api/admin/dashboard/player').data['data']
+        self.assertEqual((disputed['rank']['income'], disputed['income_review']['order_count']), ([], 1))
         Transaction.objects.filter(pk=income.pk).update(coin_units_per_coin=100)
         snapshot = order.gift_points_snapshot
         Order.objects.filter(pk=order.pk).update(gift_points_snapshot={
@@ -378,3 +383,39 @@ class PreciseGiftRefundLifecycleTest(APITransactionTestCase):
     @skipUnlessDBFeature('has_select_for_update')
     def test_full_refund_uses_real_lifecycle_lock_and_notices(self):
         GiftIncomeClocksTest.test_precise_gift_full_refund_reverses_frozen_split_and_original_principal(self)
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_gift_posted_mid_dashboard_scan_appears_on_next_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        from django.db import close_old_connections
+        from console.dashboard import _precise_income_orders
+
+        self._precise_gift_wallets()
+        self.gift.price, self.gift.commission_rate = 2007, 7
+        self.gift.save(update_fields=['price', 'commission_rate'])
+
+        def send_gift():
+            close_old_connections()
+            try:
+                return self.clients[0].post('/api/orders/gifts/send/', {
+                    'gift_service_id': self.gift.pk, 'provider_id': self.accounts[1].pk, 'quantity': 1,
+                    'expected_amount': 20070, 'coin_units_per_coin': 100, 'client_request_id': 'board-snapshot-gift',
+                }, format='json')
+            finally:
+                close_old_connections()
+
+        def post_after_totals(orders):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                sent = pool.submit(send_gift).result(timeout=20)
+            self.assertEqual(sent.data['code'], 0, sent.data)
+            return _precise_income_orders(orders)
+
+        with patch('console.dashboard._precise_income_orders', side_effect=post_after_totals):
+            before = self.clients[2].get('/api/admin/dashboard/player').data['data']
+        after = self.clients[2].get('/api/admin/dashboard/player').data['data']
+        self.assertEqual((before['income_coin_units_per_coin'], before['kpi']['gift_amount'], before['rank']['income']),
+                         (10, 0, []))
+        self.assertEqual((after['income_coin_units_per_coin'], after['kpi']['gift_amount'],
+                          [row['value'] for row in after['rank']['income']]), (100, 2007, [18666]))

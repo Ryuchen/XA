@@ -520,6 +520,8 @@ class MaturedSettlementRealTest(APITestCase):
 
     @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
     def test_precise_selected_single_pays_original_commission_on_maturity(self):
+        from orders.tests.factories import make_order
+        from stores.db import transaction
         from wallet.models import RefundDepositIncomeApplication, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
@@ -553,6 +555,14 @@ class MaturedSettlementRealTest(APITestCase):
         repeated = self.client.post('/api/orders/create/', payload, format='json')
         self.assertEqual((repeated.status_code, repeated.data['errorCode']), (200, 'FUND_ALREADY_PROCESSED'))
         self.assertEqual(repeated.data['fundResult']['data'], result)
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'player_dashboard:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        pending_board = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual(pending_board['rank']['income'], [])
+        self.assertEqual(pending_board['income_review']['order_count'], 0)
+        self.assertEqual(pending_board['rank']['amount'][0]['value'], 150)
         self.finish(order)
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()
@@ -565,6 +575,27 @@ class MaturedSettlementRealTest(APITestCase):
         provider_wallet.refresh_from_db()
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))
+        self.login(self.admin)
+        board = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual((board['income_coin_units_per_coin'], board['rank']['income'][0]['value']), (100, 1395))
+        with transaction.atomic():
+            order.transactions.filter(tx_type='INCOME').update(coin_units_per_coin=10)
+            disputed = self.ok(self.client.get('/api/admin/dashboard/player'))
+            self.assertEqual((disputed['rank']['income'], disputed['income_review']['order_count']), ([], 1))
+            transaction.set_rollback(True)
+        make_order(self.boss, service=self.service, customer_account=self.accounts[self.boss.pk],
+                   provider=self.provider, provider_account=profile.account, amount=10, provider_income=6,
+                   status='COMPLETED', payment_status='PAID')
+        mixed = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual([row['value'] for row in mixed['rank']['income']], [1455])
+        self.assertEqual([row['value'] for row in mixed['rank']['count']], [2])
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True), transaction.atomic():
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+            switched = self.ok(self.client.get('/api/admin/dashboard/player'))
+            self.assertEqual((switched['kpi']['coin_units_per_coin'], switched['kpi']['total_amount'],
+                              switched['rank']['amount'][0]['value'], switched['rank']['income'][0]['value']),
+                             (100, 1600, 1600, 1455))
+            transaction.set_rollback(True)
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_selected_single_uses_original_fixed_commission(self):
@@ -777,7 +808,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/',
                                  {'entry_image': flow.screenshot()}, format='multipart'))
         role = self.admin.admin_membership.roles.first()
-        role.permissions = [*role.permissions, 'support:edit', 'roi:view']
+        role.permissions = [*role.permissions, 'support:edit', 'roi:view', 'player_dashboard:view']
         role.save(update_fields=['permissions'])
         self.login(self.admin)
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
@@ -823,6 +854,8 @@ class MaturedSettlementRealTest(APITestCase):
                          [(1500, 200, False)])
         pending = self.ok(self.client.get(f'/api/admin/orders/{order_id}/'))
         self.assertEqual((pending['settlement_status'], pending['precise_income']['provider_income']), ('WAITING', retained))
+        pending_board = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual((pending_board['rank']['income'], pending_board['income_review']['order_count']), ([], 0))
         self.assertEqual(self.ok(self.client.post(execute, payload, format='json')), result)
         source = DefaultPaymentSource.objects.get(snapshot__order=order)
         with transaction.atomic():
@@ -877,6 +910,8 @@ class MaturedSettlementRealTest(APITestCase):
         admin = self.ok(self.client.get(f'/api/admin/orders/{order_id}/'))
         self.assertEqual((admin['settlement_status'], admin['precise_income']['provider_income'],
                           admin['precise_income']['shop_income']), ('SETTLED', retained, cut))
+        posted_board = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual((posted_board['income_coin_units_per_coin'], posted_board['rank']['income'][0]['value']), (100, retained))
         with transaction.atomic():
             allocations = [{key: value for key, value in item.items() if key != 'coin_units_per_coin'}
                            for item in execution.refund.negotiated_allocation]
@@ -2148,6 +2183,12 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(main_plan.shares.get().income_transaction.amount, main_income - main_recovery)
         self.assertEqual(main_plan.shop_transaction.amount, main_shop + main_recovery)
         self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'player_dashboard:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        board = self.ok(self.client.get('/api/admin/dashboard/player'))
+        self.assertEqual([row['value'] for row in board['rank']['income']], [main_income - main_recovery])
         if main_recovery and amount < 1000:
             with transaction.atomic():
                 type(refund).objects.filter(pk=refund.pk).update(created_at=main_plan.finalized_at + timedelta(seconds=1))

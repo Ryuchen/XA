@@ -422,7 +422,7 @@ class PlayerDashboardView(APIView):
         if end_date:
             order_qs = order_qs.filter(created_at__date__lte=end_date)
 
-        kpi, rank, income_review = player_order_metrics(order_qs)
+        kpi, rank, income_review, income_units = player_order_metrics(order_qs)
         return Response({
             'code': 0,
             'data': {
@@ -432,6 +432,7 @@ class PlayerDashboardView(APIView):
                 'secondary': self._build_secondary(),
                 'rank': rank,
                 'income_review': income_review,
+                'income_coin_units_per_coin': income_units,
             },
         })
 

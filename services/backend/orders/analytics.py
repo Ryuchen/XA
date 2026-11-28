@@ -3,6 +3,21 @@ from collections import defaultdict
 from .refunds import proportional_targets,with_net_amount
 
 
+def provider_share_entries(order, members):
+    """Keep the original attribution and the net turnover from each share."""
+    if not members:
+        return [(order.provider_account_id, order.provider_id, order._net_paid_amount,
+                 order.provider_income, order.grabbed_at or order.created_at)]
+    refunded = {}
+    if order._net_paid_amount != order.amount and order.amount:
+        weights = {row.pk: row.settlement_base for row in members if row.settlement_base > 0}
+        total_base = sum(weights.values())
+        refund_base = (order.amount - order._net_paid_amount) * total_base // order.amount
+        refunded = proportional_targets(weights, refund_base)
+    return [(row.provider_account_id, row.provider_id, row.settlement_base - refunded.get(row.pk, 0),
+             row.provider_income, row.created_at) for row in members]
+
+
 def partial_share_rows(queryset, *, include_refunded=False):
     states = ('PARTIALLY_REFUNDED', 'REFUNDED') if include_refunded else ('PARTIALLY_REFUNDED',)
     orders = with_net_amount(queryset.filter(payment_status__in=states, amount__gt=0)).prefetch_related(
@@ -10,16 +25,7 @@ def partial_share_rows(queryset, *, include_refunded=False):
     result = []
     for order in orders:
         members = [row for row in order.providers.all() if not row.released_at or row.settlement_base > 0 or row.provider_income > 0]
-        if members:
-            weights = {row.pk:row.settlement_base for row in members if row.settlement_base > 0}
-            total_base = sum(weights.values())
-            refund_base = (order.amount-order._net_paid_amount)*total_base//order.amount
-            refunded = proportional_targets(weights,refund_base)
-            entries = [(row.provider_account_id,row.provider_id,row.settlement_base-refunded.get(row.pk,0),
-                        row.provider_income,row.created_at) for row in members]
-        else:
-            entries = [(order.provider_account_id,order.provider_id,order._net_paid_amount,
-                        order.provider_income,order.grabbed_at or order.created_at)]
+        entries = provider_share_entries(order, members)
         txs = [tx for tx in order.transactions.all() if tx.status == 'SUCCESS']
         reversals = defaultdict(int)
         for tx in txs:

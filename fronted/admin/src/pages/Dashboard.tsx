@@ -352,12 +352,14 @@ export function PlayerDashboardPage() {
                     title="订单净额占比" known={!!data.kpi} loading={result.loading} error={result.error} retry={result.reload}
                     first={data.kpi?.game_amount}
                     second={data.kpi?.gift_amount}
+                    units={data.kpi?.coin_units_per_coin}
                     labels={["游戏单", "礼物单"]}
                   />
                   <ShareChart
                     title="游戏单分账占比" known={!!data.kpi} loading={result.loading} error={result.error} retry={result.reload}
                     first={data.kpi?.male_game}
                     second={data.kpi?.female_game}
+                    units={data.kpi?.coin_units_per_coin}
                     labels={["男陪", "女陪"]}
                     hint="仅含已标注性别的陪玩分账"
                   />
@@ -365,6 +367,7 @@ export function PlayerDashboardPage() {
                     title="礼物单分账占比" known={!!data.kpi} loading={result.loading} error={result.error} retry={result.reload}
                     first={data.kpi?.male_gift}
                     second={data.kpi?.female_gift}
+                    units={data.kpi?.coin_units_per_coin}
                     labels={["男陪", "女陪"]}
                     hint="仅含已标注性别的陪玩分账"
                   />
@@ -411,7 +414,7 @@ export function PlayerDashboardPage() {
                             render: (row) =>
                               key === "count"
                                 ? `${numberText(row.value)} 单`
-                                : `${amountToXaCoin(row.value)} ${coinUnit()}`,
+                                : `${amountToXaCoin(row.value, key === "income" ? data.income_coin_units_per_coin : data.kpi?.coin_units_per_coin)} ${coinUnit()}`,
                           },
                         ]}
                       />
@@ -441,6 +444,7 @@ function ShareChart({
   title,
   first,
   second,
+  units,
   labels,
   hint,
   known,
@@ -455,6 +459,7 @@ function ShareChart({
   title: string
   first: unknown
   second: unknown
+  units?: Parameters<typeof amountToXaCoin>[1]
   labels: [string, string]
   hint?: string
 }) {
@@ -481,7 +486,7 @@ function ShareChart({
               <div>
                 <p className="text-xs text-muted-foreground">{coinText("合计浪花")}</p>
                 <p className="mt-1 text-sm font-semibold">
-                  {amountToXaCoin(total)}
+                  {amountToXaCoin(total, units)}
                 </p>
               </div>
             </div>
@@ -502,7 +507,7 @@ function ShareChart({
                   {label}
                 </span>
                 <span>
-                  {amountToXaCoin(Number(value))} {coinText(" 浪花 ·")}{" "}
+                  {amountToXaCoin(Number(value), units)} {coinText(" 浪花 ·")}{" "}
                   {Number(percent).toFixed(1)}%
                 </span>
               </div>
