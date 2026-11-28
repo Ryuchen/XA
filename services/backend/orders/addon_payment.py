@@ -304,7 +304,8 @@ def verify_receipt(payment):
         refunded_before = 0
         main_usage = []
         for index, refund in enumerate(refunds):
-            deductions = pending_refund_deductions(payment, refund.amount, refunded_before=refunded_before)
+            deductions = pending_refund_deductions(payment, refund.amount, refunded_before=refunded_before,
+                                                   before=refund.proposal.created_at)
             if (not deductions or refund.buyer_coin_units_per_coin != units
                     or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
@@ -349,11 +350,18 @@ def verify_receipt(payment):
             raise ValidationError('加购退款流水待核对')
         people = list(refund.proposal.participants.select_related('provider_transaction__wallet'))
         deductions = list(refund.earning_deductions.select_related('payment__intent', 'segment', 'participant'))
+        precise = refund.proposal.precise_pending_plan or {}
+        cross = units == COIN_HUNDREDTHS and precise.get('version') == 2
+        deduction_units = COIN_HUNDREDTHS if cross else LEGACY_COIN_UNITS
+        if any(row.coin_units_per_coin != deduction_units for row in deductions):
+            raise ValidationError('加购退款逐笔扣减单位待核对')
         if units == COIN_HUNDREDTHS:
             original_deduction = ([(payment.pk, intent.segment_id, refund.addon_pending_deduction)]
                                   if refund.addon_pending_deduction else [])
+            if cross:
+                original_deduction = [tuple(line) for line in precise['addon_deductions']]
             if ([person.account_id for person in people] != [intent.provider_id]
-                    or [(row.payment_id, row.segment_id, row.amount) for row in deductions] != original_deduction):
+                    or sorted((row.payment_id, row.segment_id, row.amount) for row in deductions) != sorted(original_deduction)):
                 raise ValidationError('百分位加购退款须核对原履约人与原履约段')
         expected_decisions = {(intent.buyer_id, 'BOSS', True)} | {(row.account_id, 'PROVIDER', True) for row in people}
         decisions = set(refund.proposal.decisions.values_list('account_id', 'role', 'accepted'))
@@ -364,7 +372,8 @@ def verify_receipt(payment):
                 or sum(row.main_pending_deduction for row in people) != refund.main_pending_deduction
                 or sum(row.wallet_deduction for row in people) != refund.wallet_deduction
                 or sum(row.deposit_deduction for row in people) != refund.deposit_deduction
-                or sum(row.amount for row in deductions) != refund.addon_pending_deduction
+                or sum(row.amount for row in deductions) != convert_coin_units(
+                    refund.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units)
                 or any(row.payment.intent.order_id != intent.order_id or row.participant.proposal_id != refund.proposal_id
                        or row.segment.provider_account_id != row.participant.account_id for row in deductions)
                 or sum(refund.deposit_deficits.values_list('amount', flat=True)) != refund.deposit_deduction):
@@ -391,7 +400,8 @@ def verify_receipt(payment):
                         sum(entry['burden_capacity'] for entry in person.share_plan))
                     or person.burden != person.addon_pending_deduction + person.main_pending_deduction +
                     person.wallet_deduction + person.deposit_deduction
-                    or sum(row.amount for row in deductions if row.participant_id == person.pk) != person.addon_pending_deduction
+                    or sum(row.amount for row in deductions if row.participant_id == person.pk) != convert_coin_units(
+                        person.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units)
                     or sum(refund.deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True)) != person.deposit_deduction
                     or (not person.wallet_deduction and provider_tx)
                     or (person.wallet_deduction and (not provider_tx or provider_tx.tx_type != 'REFUND'

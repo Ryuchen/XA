@@ -105,7 +105,8 @@ class OrderAddonRefundEarningDeduction(models.Model):
     refund = models.ForeignKey(OrderAddonRefund, on_delete=models.PROTECT, related_name='earning_deductions')
     payment = models.ForeignKey('orders.OrderAddonPayment', on_delete=models.PROTECT,
                                 related_name='refund_earning_deductions')
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     participant = models.ForeignKey(OrderAddonRefundParticipant, on_delete=models.PROTECT,
                                     related_name='earning_deductions')
     segment = models.ForeignKey('orders.OrderParticipationSegment', on_delete=models.PROTECT, related_name='+')
@@ -114,6 +115,8 @@ class OrderAddonRefundEarningDeduction(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['refund', 'payment', 'participant', 'segment'], name='addon_refund_earning_person_unique'),
             models.CheckConstraint(condition=models.Q(amount__gt=0), name='addon_refund_earning_positive'),
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=(10, 100)),
+                                   name='addon_refund_earning_coin_unit_valid'),
         ]
 
 

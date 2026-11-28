@@ -584,6 +584,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
     from .precise_addon import verify_pending_plan
     precise_pending = verify_pending_plan(proposal)
+    precise_cross = bool(precise_pending and precise_pending['version'] == 2)
+    deduction_units = COIN_HUNDREDTHS if precise_cross else LEGACY_COIN_UNITS
     participants = list(proposal.participants.select_for_update().order_by('account_id'))
     if points_unaffected_paid and [person.account_id for person in participants] != [assignment.provider_account_id]:
         raise ValidationError('仅未结算的实际履约陪玩可以承担本次加购退款')
@@ -640,7 +642,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .addon_handover import assert_no_pending_handover, current_responsibilities
     addons = list(OrderAddonPayment.objects.select_for_update().filter(
         intent__order=order).select_related('intent').order_by('pk'))
-    if payment.coin_units_per_coin == COIN_HUNDREDTHS and len(addons) > 1:
+    if payment.coin_units_per_coin == COIN_HUNDREDTHS and len(addons) > 1 and not precise_cross:
         addons = [payment]
     addons.sort(key=lambda row: (row.pk != payment.pk, row.pk))
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
@@ -669,6 +671,15 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     zero_wallet_states = {}
     main_segment_parts = {}
     for person in participants:
+        if precise_cross:
+            profile = profiles.get(person.account_id)
+            if not profile or person.account_id != payment.intent.provider_id or person.burden != proposal.amount:
+                raise ValidationError('百分位跨加购原履约人待核对')
+            by_payment = {row.pk: row for row in addons}
+            deductions = [(by_payment[payment_id], segment_id, amount)
+                          for payment_id, segment_id, amount in precise_pending['addon_deductions']]
+            plans.append((person, profile, None, deductions, 0, 0, 0))
+            continue
         outstanding, deductions = person.burden, []
         for addon in addons:
             grouped = {}
@@ -894,6 +905,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         person, _, _, deductions, main_pending, _, _ = plans[0]
         expected_addon, expected_main = expected
         original_deduction = [(payment.pk, payment.intent.segment_id, expected_addon)] if expected_addon else []
+        if precise_cross:
+            original_deduction = [tuple(line) for line in precise_pending['addon_deductions']]
         if (person.account_id != payment.intent.provider_id or person.burden != proposal.amount
                 or [(addon.pk, segment_id, amount) for addon, segment_id, amount in deductions] != original_deduction
                 or main_pending != expected_main):
@@ -948,7 +961,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             provider_tx = Transaction.objects.create(wallet=provider_wallet, amount=-wallet_deduction, tx_type='REFUND',
                 balance_before=before, balance_after=provider_wallet.balance, operator=legacy_operator,
                 operator_account=operator, remark=f'订单 {order.order_no} 加购退款承担')
-        person.addon_pending_deduction = sum(row[2] for row in deductions)
+        person.addon_pending_deduction = convert_coin_units(sum(row[2] for row in deductions),
+                                                          deduction_units, LEGACY_COIN_UNITS)
         person.main_pending_deduction = main_pending
         person.wallet_deduction = wallet_deduction
         person.deposit_deduction = deposit_deduction
@@ -980,7 +994,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                     frozen_amount=frozen, is_active=active)
     OrderAddonRefundEarningDeduction.objects.bulk_create([
         OrderAddonRefundEarningDeduction(refund=refund, payment=addon, participant=person,
-                                         segment_id=segment_id, amount=amount)
+                                         segment_id=segment_id, amount=amount, coin_units_per_coin=deduction_units)
         for person, _, _, deductions, _, _, _ in plans for addon, segment_id, amount in deductions])
     from .models import OrderAddonRefundShareAllocation
     OrderAddonRefundShareAllocation.objects.bulk_create([

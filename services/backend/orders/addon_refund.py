@@ -368,7 +368,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
         from .points_third_addon_responsibilities import current as current_responsibilities
     else:
         from .addon_handover import current_responsibilities
-    shares = current_responsibilities(payment)[1] if execution_income is None else []
+    if (not executed and units == COIN_HUNDREDTHS
+            and payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists()):
+        # Keep the old agreement visible. Its original pending amount can no
+        # longer be used after a different confirmed plan consumed earnings.
+        unverified_precise_plan = True
+    shares = current_responsibilities(payment)[1] if execution_income is None and not unverified_precise_plan else []
     people = list(proposal.participants.order_by('account_id'))
     is_provider = account is not None and account.account_type == 'PROVIDER'
     if is_provider:
@@ -398,10 +403,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                               'addon_pending_deduction_raw': row.addon_pending_deduction if executed else None,
                               'addon_deductions': [{'payment_id': item.payment_id,
                                                     'addon_name': item.payment.intent.addon_name,
-                                                    'segment_id': item.segment_id, 'amount_raw': item.amount}
+                                                    'segment_id': item.segment_id,
+                                                    'amount_raw': convert_coin_units(
+                                                        item.amount, item.coin_units_per_coin, units)}
                                                    for item in row.earning_deductions.select_related('payment__intent')
                                                    .order_by('payment_id', 'segment_id')]
-                                                  if executed else None,
+                                                  if executed and not unverified_precise_plan else None,
                               'main_pending_deduction_raw': row.main_pending_deduction if executed else None,
                               'wallet_deduction_raw': row.wallet_deduction if executed else None,
                               'deposit_deduction_raw': row.deposit_deduction if executed else None}
@@ -416,8 +423,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 and proposal.status == 'ACCEPTED' and not executed}
     if units != LEGACY_COIN_UNITS:
         data['coin_units_per_coin'] = units
-        for item in [data, *data['participants'], *(entry for person in data['participants']
-                                                    for entry in (person['addon_deductions'] or []))]:
+        for item in [data, *data['participants']]:
             for key, amount in item.items():
                 if key.endswith('_raw') and amount is not None:
                     item[key] = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
@@ -428,7 +434,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 for share in person['share_plan']
             ]
         if precise_plan:
-            retained = precise_plan['provider_income_before'] - precise_plan['addon_pending_deduction']
+            cross = precise_plan['version'] == 2
+            own = precise_plan['addon_pending_deduction']
+            if cross:
+                own = sum(amount for payment_id, _, amount in precise_plan['addon_deductions']
+                          if payment_id == payment.pk)
+            retained = precise_plan['provider_income_before'] - own
             data['provider_income_raw'] = retained if executed else precise_plan['provider_income_before']
             data['provider_income_retained_raw'] = retained
             for person in data['participants']:
@@ -437,9 +448,15 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 for share in person['share_plan']:
                     if share['segment_id'] == precise_plan['segment_id']:
                         share['income'] = precise_plan['provider_income_before']
-                if executed:
+                if executed and not cross:
                     for deduction in person['addon_deductions']:
                         deduction['amount_raw'] = precise_plan['addon_pending_deduction']
+                if cross and not executed:
+                    lines = precise_plan['addon_deductions']
+                    names = dict(OrderAddonPayment.objects.filter(pk__in=[row[0] for row in lines])
+                                 .values_list('pk', 'intent__addon_name'))
+                    person['addon_deductions'] = [{'payment_id': payment_id, 'addon_name': names[payment_id],
+                        'segment_id': segment_id, 'amount_raw': amount} for payment_id, segment_id, amount in lines]
     if unverified_precise_plan:
         data['provider_income_raw'] = data['provider_income_retained_raw'] = None
         for person in data['participants']:

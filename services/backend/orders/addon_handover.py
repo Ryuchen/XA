@@ -448,6 +448,10 @@ def current_responsibilities(payment, *, lock=False, before=None, with_share_id=
         if before is not None:
             refunds = refunds.filter(created_at__lt=before)
             deductions = deductions.filter(refund__created_at__lt=before)
+        from wallet.money import COIN_HUNDREDTHS
+
+        if deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists():
+            raise ValidationError('百分位跨加购待结收益须按原分账核对')
         basis = intent.amount - sum(refunds.values_list('amount', flat=True))
         income = payment.provider_income - sum(deductions.values_list('amount', flat=True))
         if include_main_third:

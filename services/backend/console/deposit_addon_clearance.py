@@ -31,7 +31,6 @@ def addon_clearance(profile, wallet, *, now=None):
     for payment in payments:
         precise = None
         try:
-            _, shares = current_responsibilities(payment)
             if payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from orders.precise_addon import amounts_for_order
                 from orders.precise_settlement import verify_plan
@@ -45,6 +44,11 @@ def addon_clearance(profile, wallet, *, now=None):
                 precise = next((line for line in addons.lines if line.payment.pk == payment.pk), None) if addons else None
                 if not precise:
                     raise SettlementError('加购结清缺少原百分位加购')
+                returned = sum(payment.refund_records.values_list('amount', flat=True))
+                shares = ([{'segment_id': payment.intent.segment_id}]
+                          if returned < payment.intent.amount else [])
+            else:
+                _, shares = current_responsibilities(payment)
         except (ValidationError, SettlementError, ValueError, TypeError):
             needs_review = True
             continue

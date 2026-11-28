@@ -3,6 +3,7 @@ from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS
 from .models import OrderAddonConsumption, OrderAddonPayment
 
 
@@ -19,6 +20,18 @@ def confirm_addon_consumption(order):
     from stores.license_benefits import check_new_benefits
     operation = config()
     created = False
+    exact_cross = order.addon_refunds.filter(earning_deductions__coin_units_per_coin=COIN_HUNDREDTHS).exists()
+    if exact_cross:
+        from .precise_settlement import verify_plan
+        from .settlement import SettlementError
+
+        plan = getattr(order, 'precise_settlement', None)
+        if not plan:
+            raise ValidationError('跨加购实销缺少原百分位分账')
+        try:
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
     for payment in payments:
         # Every add-on owns its payment, refund sources and benefit decision;
         # never infer one add-on's net amount from the main order or another
@@ -27,18 +40,22 @@ def confirm_addon_consumption(order):
         verify_receipt(payment)
         from .points_service_payment import needs_integrated_processing
         third_points = needs_integrated_processing(order) and order.refund_records.count() >= 3
-        if third_points:
-            from .points_third_addon_responsibilities import current as current_responsibilities
+        refund_total = sum(payment.refund_records.values_list('amount', flat=True))
+        if exact_cross:
+            responsibilities = ([{'segment_id': payment.intent.segment_id}]
+                                if refund_total < payment.intent.amount else [])
         else:
-            from .addon_handover import current_responsibilities
-        _, responsibilities = current_responsibilities(payment, lock=True)
+            if third_points:
+                from .points_third_addon_responsibilities import current as current_responsibilities
+            else:
+                from .addon_handover import current_responsibilities
+            _, responsibilities = current_responsibilities(payment, lock=True)
         expected_segments = {row['segment_id'] for row in responsibilities}
         ordinary_rows = list(payment.settlements.select_related(
             'segment__attribution', 'report', 'order_settlement', 'precise_settlement',
             'refund_settlement__posting__points_refund__redemption'))
         segment_rows = list(payment.segment_settlements.select_related('segment__attribution', 'report', 'manifest'))
         settled_segments = {row.segment_id for row in ordinary_rows + segment_rows}
-        refund_total = sum(payment.refund_records.values_list('amount', flat=True))
         if third_points and not responsibilities and refund_total == payment.intent.amount and not ordinary_rows and not segment_rows:
             from .models import OrderSegmentSettlementManifest
             from .segment_settlement import verify_finalized
