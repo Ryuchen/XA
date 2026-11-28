@@ -722,7 +722,10 @@ def convert_reservation_to_order(
     ensure_provider_dispatch_locks(provider_account_ids)
 
     from contextlib import ExitStack
+    from wallet.book_write_gate import admit_wallet_write
+
     with transaction.atomic(), ExitStack() as scopes:
+        admit_wallet_write()
         if lifecycle_accounts:
             from club_accounts.provider_lifecycle import lock_provider_operations, provider_membership_current
             try:

@@ -852,6 +852,132 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
+    def test_reservation_conversion_waits_for_wallet_book_and_preserves_receipt(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from console.reservation_deadlines import save_deadlines
+        from engagement.default_funding_refunds import verified_sources
+        from engagement.models import DefaultPaymentPointsSnapshot
+        from engagement.services import config
+        from orders.models import Order, Reservation
+        from orders.tests.factories import make_console_user, make_provider, make_service, make_user, make_wallet
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+            PRESTART_SCOPE_SNAPSHOT_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        path = '/api/orders/reservations/'
+        start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        tenants = {}
+        for store, host, booking_count in ((left, 'sl.esports.club', 2), (right, 'xa.esports.club', 1)):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                config()
+                save_deadlines(30, 60, 0, lambda *_: None)
+                boss_user = make_user()
+                boss = get_or_create_account_for_legacy_user(boss_user)
+                wallet = make_wallet(boss_user, balance=100000)
+                wallet.account = boss
+                wallet.save(update_fields=['account'])
+                PointFundingLot.objects.create(account=boss, source_key='reservation-book-principal', kind='PREPAID', remaining=100000)
+                provider_user = make_provider(deposit_mode='EARNINGS')
+                provider = get_or_create_account_for_legacy_user(provider_user)
+                profile = provider_user.escort_profile
+                profile.account = provider
+                profile.save(update_fields=['account'])
+                make_wallet(provider_user, balance=0)
+                staff_user = make_console_user(['order:view', 'order:dispatch'])
+                staff = get_or_create_account_for_legacy_user(staff_user)
+                staff_user.admin_membership.account = staff
+                staff_user.admin_membership.save(update_fields=['account'])
+                owner, companion, operator = [APIClient(HTTP_HOST=host,
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0]) for account in (boss, provider, staff)]
+                service = make_service(price=150, price_unit='小时', commission_rate=7)
+            bookings = []
+            for index in range(booking_count):
+                begins = start + timedelta(hours=index * 2)
+                created = owner.post(path, {'service_id': service.pk, 'provider_account_id': provider.pk,
+                    'start_time': begins.isoformat(), 'end_time': (begins + timedelta(hours=1)).isoformat()}, format='json')
+                self.assertEqual(created.data['code'], 0, created.data)
+                booking_path = f"{path}{created.data['data']['id']}/"
+                confirmed = companion.post(booking_path + 'confirm/', {}, format='json')
+                self.assertEqual(confirmed.data['code'], 0, confirmed.data)
+                bookings.append(booking_path)
+            tenants[store.slug] = (owner, operator, boss, staff, bookings)
+
+        def payload(client, booking, key):
+            quote = client.get(booking + 'quote/')
+            self.assertEqual(quote.data.get('code'), 0, quote.data)
+            data = quote.data['data']
+            return {'client_request_id': key, 'expected_amount': data['amount'], 'expected_service': data['service'],
+                    'coin_units_per_coin': data.get('coin_units_per_coin', 10)}
+
+        owner, operator, boss, staff, (original_booking, next_booking) = tenants[left.slug]
+        original = payload(owner, original_booking, 'book-reservation-original')
+        accepted = owner.post(original_booking + 'convert/', original, format='json')
+        self.assertEqual(accepted.data['code'], 0, accepted.data)
+        fresh = payload(operator, next_booking, 'book-reservation-next')
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-reservation-checkout'))
+        for client in (operator, owner):
+            blocked = client.post(next_booking + 'convert/', fresh, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        recovered = owner.post(original_booking + 'convert/', original, format='json')
+        self.assertEqual((recovered.data.get('errorCode'), recovered.data.get('fundResult')),
+                         ('FUND_ALREADY_PROCESSED', accepted.data))
+
+        _, other_operator, other_boss, _, (other_booking,) = tenants[right.slug]
+        other = other_operator.post(other_booking + 'convert/', payload(other_operator, other_booking, fresh['client_request_id']),
+                                    format='json')
+        self.assertEqual(other.data.get('code'), 0, other.data)
+        with store_context(left):
+            self.assertEqual(Order.objects.filter(customer_account=boss).count(), 1)
+            pending = Reservation.objects.get(customer_account=boss, status='CONFIRMED')
+            self.assertFalse(pending.clock_receipts.filter(action='CONVERT_CHECK').exists())
+            self.assertFalse(IdempotencyKey.objects.filter(account=staff, request_id=fresh['client_request_id']).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='book-reservation-checkout')['changed'])
+            self.assertTrue(resume_wallet_writes('book-reservation-checkout', expected_coin_units=100))
+
+        stale = operator.post(next_booking + 'convert/', fresh, format='json')
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'), stale.data)
+        current = payload(operator, next_booking, fresh['client_request_id'])
+        self.assertEqual((current['expected_amount'], current['coin_units_per_coin']), (1500, 100))
+        self.assertEqual(current['expected_service'], fresh['expected_service'])
+        paid = operator.post(next_booking + 'convert/', current, format='json')
+        self.assertEqual(paid.data.get('code'), 0, paid.data)
+        with store_context(left):
+            order = Order.objects.get(pk=paid.data['data']['order']['id'])
+            snapshot = DefaultPaymentPointsSnapshot.objects.get(order=order)
+            sources = verified_sources(order, snapshot, lock=False)
+            self.assertEqual([(row.amount, row.allocation.lot.coin_units_per_coin) for row in sources], [(1500, 100)])
+            self.assertTrue(pause_wallet_writes('book-reservation-recovery'))
+        recovered = operator.post(next_booking + 'convert/', current, format='json')
+        self.assertEqual(recovered.data.get('fundResult'), paid.data)
+        different = operator.post(next_booking + 'convert/', {**current, 'expected_amount': 1600}, format='json')
+        self.assertEqual(different.data.get('errorCode'), 'REQUEST_ID_CONFLICT')
+
+        for store, account, expected, ending in ((left, boss, [(-150, 10), (-1500, 100)], (997000, 100)),
+                                                  (right, other_boss, [(-150, 10)], (99850, 10))):
+            with store_context(store):
+                debits = Transaction.objects.filter(wallet__account=account, tx_type='PAY').order_by('pk')
+                self.assertEqual(list(debits.values_list('amount', 'coin_units_per_coin')), expected)
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
+                self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
+
     def test_gift_single_and_basket_wait_for_book_resume_and_replay_original_receipt(self):
         from tempfile import TemporaryDirectory
 
