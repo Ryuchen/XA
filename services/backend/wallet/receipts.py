@@ -14,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
+from .book_write_gate import WalletBookWritePaused
 from .models import IdempotencyKey
 from .services import DERIVED_KEY_PREFIX, normalize_request_id
 
@@ -66,7 +67,7 @@ def recover_fund_result(scope):
                 return replay
             try:
                 result = view(self, request, *args, **kwargs)
-            except ValidationError:
+            except (ValidationError, WalletBookWritePaused):
                 replay = _replay(request, scope)
                 if replay is not None:
                     return replay

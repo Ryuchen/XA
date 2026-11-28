@@ -846,6 +846,72 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNone(Wallet.objects.get(pk=wallet.pk).account_id)
             self.assertFalse(Wallet.objects.filter(account=uninitialized).exists())
 
+    def test_withdrawal_submission_waits_for_resume_and_keeps_the_original_receipt(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.tokens import issue_account_tokens
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, SystemConfig, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        providers = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                account = ClubAccount.objects.create_account(username='gate-withdrawal-owner', account_type='PROVIDER')
+                Wallet.objects.create(pk=61001, account=account, balance=1200)
+                for key, value in (('min_withdraw_amount', '0'), ('withdraw_tax_rate', '0'), ('withdraw_balance_threshold', '0')):
+                    SystemConfig.objects.update_or_create(key=key, defaults={'value': value})
+                token, _ = issue_account_tokens(account)
+            providers[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+
+        path = '/api/wallet/withdraw/'
+        requested = {'amount': 1000, 'coin_units_per_coin': 10, 'payee_method': 'WECHAT', 'payee_account': 'isolated-only',
+                     'payee_name': '隔离核对收款人', 'client_request_id': 'isolated-wallet-gate-withdrawal'}
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('withdrawal-before-switch'))
+        blocked = providers[left.slug].post(path, requested, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        other = providers[right.slug].post(path, requested, format='json')
+        self.assertEqual(other.data['code'], 0, other.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=requested['client_request_id']).exists())
+            self.assertFalse(WithdrawRequest.objects.exists())
+            self.assertEqual(Wallet.objects.get(pk=61001).frozen_amount, 0)
+            self.assertTrue(convert_live_wallets(pause_request_id='withdrawal-before-switch')['changed'])
+            self.assertTrue(resume_wallet_writes('withdrawal-before-switch', expected_coin_units=100))
+
+        stale = providers[left.slug].post(path, requested, format='json')
+        self.assertEqual(stale.data['errorCode'], 'WITHDRAW_QUOTE_CHANGED', stale.data)
+        native = {**requested, 'amount': 10009, 'coin_units_per_coin': 100,
+                  'expected_payout_fen': 1000, 'expected_retained_hundredths': 9}
+        result = providers[left.slug].post(path, native, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('withdrawal-after-switch'))
+        original = providers[left.slug].post(path, native, format='json')
+        self.assertEqual(original.data['errorCode'], 'FUND_ALREADY_PROCESSED', original.data)
+        self.assertEqual(original.data['fundResult']['data'], result.data['data'])
+        with store_context(left):
+            row = WithdrawRequest.objects.get()
+            wallet = Wallet.objects.get(pk=61001)
+            self.assertEqual((row.amount, row.coin_units_per_coin, row.payout_fen, row.retained_hundredths), (10009, 100, 1000, 9))
+            self.assertEqual((wallet.balance, wallet.frozen_amount), (1991, 10009))
+            self.assertEqual(list(wallet.transactions.values_list('amount', 'coin_units_per_coin')), [(-10009, 100)])
+            self.assertTrue(self.audit(left)['balances_verified'])
+            self.assertTrue(resume_wallet_writes('withdrawal-after-switch', expected_coin_units=100))
+        with store_context(right):
+            self.assertEqual(Wallet.objects.values_list('balance', 'frozen_amount', 'coin_units_per_coin')
+                             .get(pk=61001), (200, 1000, 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

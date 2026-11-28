@@ -20,6 +20,7 @@ from orders.points_business_access import scoped_report_action
 from users.models import EscortProfile
 
 from .book_snapshot import read_wallet_book
+from .book_write_gate import admit_wallet_write
 from .models import (
     DepositPaymentSnapshot,
     DisposeRecord,
@@ -553,6 +554,7 @@ class WithdrawView(APIView):
         if expected_version is not None and (not isinstance(expected_version, str) or len(expected_version) != 64):
             return Response({'code': 400, 'msg': '提现规则版本无效，请重新试算'})
         with transaction.atomic():
+            admit_wallet_write()
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_active_provider_operation
                 try:
