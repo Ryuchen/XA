@@ -710,15 +710,12 @@ class UserAddonRefundProposalView(APIView):
                 or proposal.amount > _remaining(payment)
                 or proposal.source_plan != _source_plan(payment, proposal.amount)):
             raise ValidationError('加购退款金额已变化，请联系客服')
-        from .precise_addon import verify_pending_plan
+        from .precise_addon import has_other_paid_addons, pending_refund_deductions, refundable, verify_pending_plan
         verify_pending_plan(proposal)
-        if (payment.coin_units_per_coin == COIN_HUNDREDTHS
-                and OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk).exists()):
-            raise ValidationError('多笔百分位加购的退款承担尚待核对')
-        if payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation):
-            from .precise_addon import pending_refund_deductions, refundable
+        if payment.coin_units_per_coin == COIN_HUNDREDTHS and (
+                payment.intent.gift or payment.intent.compensation or has_other_paid_addons(payment)):
             if pending_refund_deductions(payment, proposal.amount) is None or not refundable(order, payment, case=case):
-                raise ValidationError('混合加购退款须由本人原加购待结收益覆盖')
+                raise ValidationError('本次退款须由本人原加购待结收益覆盖')
         saved = list(proposal.participants.order_by('account_id').values('account_id', 'basis', 'burden', 'excess_burden', 'share_plan'))
         if saved != _participants(payment, case, proposal.amount, [row['account_id'] for row in saved]):
             raise ValidationError('加购履约份额已变化，请联系客服重新确认')

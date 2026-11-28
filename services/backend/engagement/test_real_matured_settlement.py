@@ -2088,46 +2088,17 @@ class MaturedSettlementRealTest(APITestCase):
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_main_with_two_addons_accrues_each_original_payment(self):
-        from orders.models import OrderAddonConsumption, OrderAddonPayment
+        from orders.models import OrderAddonConsumption
         from stores.db import transaction
 
         self.authorize_platform_service_fee_store()
         order, first, buyer, recipient, shop, first_path, first_receipt = self._buy_precise_addon()
-        self.login(self.admin)
-        self.ok(self.client.post(f'/api/admin/wallets/{buyer.pk}/adjust/', {
-            'amount': 2000, 'coin_units_per_coin': 100, 'balance_kind': 'PREPAID',
-            'remark': '第二笔加购的独立本金', 'client_request_id': 'precise-second-addon-principal',
-        }, format='json'))
-        self.login(self.boss)
-        path = f'/api/orders/orders/{order.pk}/addons/'
-        selection = {'addon_id': first.intent.addon_id, 'provider_account_id': first.intent.provider_id,
-                     'unit': 'HOUR', 'quantity': 2, 'configuration_version': 1}
-        quote = self.ok(self.client.post(path + 'quote/', selection, format='json'))
-        self.assertEqual((quote['amount_raw'], quote['coin_units_per_coin']), (2000, 100))
-        intent = self.ok(self.client.post(path + 'intents/', {**selection,
-            'request_id': 'second-precise-addon', 'expected_amount': 2000, 'coin_units_per_coin': 100,
-            'gift_balance_amount': 0, 'compensation_balance_amount': 0,
-        }, format='json'))
-        self.assertTrue(intent['payment_available'], intent)
-        second_path = f'{path}intents/{intent["id"]}/pay/'
-        second_receipt = self.ok(self.client.post(second_path, {}, format='json'))
-        second = OrderAddonPayment.objects.get(pk=second_receipt['payment_id'])
-        self.assertEqual((second.buyer_transaction.amount, second.buyer_transaction.coin_units_per_coin), (-2000, 100))
-        self.assertEqual(second.allocations.get().kind, 'PREPAID')
+        second, second_path, second_receipt = self._buy_second_precise_addon(order, first, buyer)
         self.assertEqual(self.ok(self.client.post(first_path, {}, format='json')), first_receipt)
         self.assertEqual(self.ok(self.client.post(second_path, {}, format='json')), second_receipt)
         buyer.refresh_from_db()
         self.assertEqual(buyer.balance, 0)
         self.assertFalse(order.platform_service_fees.exists())
-
-        self.login(self.admin)
-        rejected = self.client.post('/api/admin/aftersales/open-negotiation/', {
-            'order_id': order.pk, 'addon_payment_id': first.pk, 'reason': '加购售后隔离校验',
-            'affected_provider_account_ids': [first.intent.provider_id],
-            'affected_segment_ids': [first.intent.segment_id], 'client_request_id': 'two-addon-refund-blocked',
-        }, format='json')
-        self.assertNotEqual(rejected.data['code'], 0, rejected.data)
-        self.assertFalse(order.aftersales.exists())
 
         self.login(self.provider)
         self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
@@ -2161,6 +2132,136 @@ class MaturedSettlementRealTest(APITestCase):
             Transaction.objects.filter(pk=second_payout.income_transaction_id).update(remark=first_payout.income_transaction.remark)
             detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
             self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
+    def _buy_second_precise_addon(self, order, first, buyer):
+        from orders.models import OrderAddonPayment
+
+        amount = first.buyer_transaction.amount * -2
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/wallets/{buyer.pk}/adjust/', {
+            'amount': amount, 'coin_units_per_coin': 100, 'balance_kind': 'PREPAID',
+            'remark': '第二笔加购的独立本金', 'client_request_id': 'precise-second-addon-principal',
+        }, format='json'))
+        self.login(self.boss)
+        path = f'/api/orders/orders/{order.pk}/addons/'
+        selection = {'addon_id': first.intent.addon_id, 'provider_account_id': first.intent.provider_id,
+                     'unit': 'HOUR', 'quantity': 2, 'configuration_version': 1}
+        quote = self.ok(self.client.post(path + 'quote/', selection, format='json'))
+        self.assertEqual((quote['amount_raw'], quote['coin_units_per_coin']), (amount, 100))
+        intent = self.ok(self.client.post(path + 'intents/', {**selection,
+            'request_id': 'second-precise-addon', 'expected_amount': amount, 'coin_units_per_coin': 100,
+            'gift_balance_amount': 0, 'compensation_balance_amount': 0,
+        }, format='json'))
+        self.assertTrue(intent['payment_available'], intent)
+        second_path = f'{path}intents/{intent["id"]}/pay/'
+        second_receipt = self.ok(self.client.post(second_path, {}, format='json'))
+        second = OrderAddonPayment.objects.get(pk=second_receipt['payment_id'])
+        self.assertEqual((second.buyer_transaction.amount, second.buyer_transaction.coin_units_per_coin), (-amount, 100))
+        self.assertEqual(second.allocations.get().kind, 'PREPAID')
+        return second, second_path, second_receipt
+
+    def test_precise_first_partial_addon_refund_stays_with_its_own_payment(self):
+        self.exercise_first_precise_multi_addon_refund(price=150)
+
+    def test_precise_aligned_addon_refund_freezes_its_original_pending_plan(self):
+        self.exercise_first_precise_multi_addon_refund(price=100)
+
+    def test_precise_multi_addon_full_refund_is_zero_fee_when_own_pending_covers_it(self):
+        self.exercise_first_precise_multi_addon_refund(price=100, commission_rate=0, returned=1000)
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def exercise_first_precise_multi_addon_refund(self, *, price, commission_rate=7, returned=400):
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, first, buyer, recipient, shop, _, _ = self._buy_precise_addon(commission_rate, addon_price=price)
+        second, _, _ = self._buy_second_precise_addon(order, first, buyer)
+        original, second_original = price * 10, price * 20
+        first_income = original * (100 - commission_rate) // 100
+        second_income = second_original * (100 - commission_rate) // 100
+        self.login(self.admin)
+        case_path = '/api/admin/aftersales/open-negotiation/'
+        opening = {
+            'order_id': order.pk, 'addon_payment_id': first.pk, 'reason': '第一笔独立加购部分未履约',
+            'affected_provider_account_ids': [first.intent.provider_id],
+            'affected_segment_ids': [first.intent.segment_id], 'client_request_id': 'first-multi-addon-refund',
+        }
+        case = self.ok(self.client.post(case_path, opening, format='json'))
+        path = f'/api/admin/orders/{order.pk}/addons/payments/{first.pk}/refund-proposals/'
+        body = {'case_id': case['id'], 'case_request_id': opening['client_request_id'],
+                'request_id': 'first-multi-addon-proposal', 'create_only': True, 'coin_units_per_coin': 100,
+                'explanation': '双方确认本笔加购的部分本金返还'}
+        over_income = (first_income // 100 + 1) * 100
+        refused = self.client.post(path, {**body, 'amount_raw': over_income}, format='json')
+        self.assertNotEqual(refused.data['code'], 0, refused.data)
+        self.assertFalse(first.refund_proposals.exists())
+        proposal = self.ok(self.client.post(path, {**body, 'amount_raw': returned}, format='json'))
+        self.assertEqual((proposal['amount_raw'], proposal['coin_units_per_coin']), (returned, 100))
+        decide = f'/api/orders/orders/{order.pk}/addons/payments/{first.pk}/refund-proposals/{proposal["id"]}/'
+        for player in (self.boss, self.provider):
+            self.login(player)
+            self.ok(self.client.post(decide, {'accepted': True}, format='json'))
+        self.login(self.admin)
+        execute = f'{path}{proposal["id"]}/execute/'
+        receipt = self.ok(self.client.post(execute, {}, format='json'))['execution_receipt']
+        self.assertEqual((receipt['wallet_amount'], receipt['coin_units_per_coin']), (returned, 100))
+        self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        refund = first.refund_records.get()
+        self.assertEqual((refund.addon_pending_deduction, refund.main_pending_deduction,
+                          refund.wallet_deduction, refund.deposit_deduction), (returned // 10, 0, 0, 0))
+        self.assertEqual(refund.proposal.precise_pending_plan['addon_pending_deduction'], returned)
+        self.assertEqual(refund.proposal.precise_pending_plan['main_pending_deduction'], 0)
+        self.assertEqual(list(refund.earning_deductions.values_list('payment_id', 'amount')), [(first.pk, returned // 10)])
+        self.assertFalse(second.refund_records.exists())
+        self.assertFalse(second.allocations.filter(refunded_amount__gt=0).exists())
+        self.assertEqual(sum(first.allocations.values_list('refunded_amount', flat=True)), returned)
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, returned)
+        self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '本次协商结案'}, format='json'))
+        repeated = self.client.post(case_path, {**opening, 'addon_payment_id': second.pk,
+            'client_request_id': 'sibling-refund-after-precise-closure'}, format='json')
+        self.assertNotEqual(repeated.data['code'], 0, repeated.data)
+
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual((first.settlements.get().amount, second.settlements.get().amount),
+                         (first_income - returned, second_income))
+        for wallet in (recipient, shop):
+            wallet.refresh_from_db()
+        self.assertEqual(recipient.balance + shop.balance + buyer.balance, 1500 + original + second_original)
+        detail = self._platform_service_fee_detail(order)
+        amounts = {row['payment_id']: row['fee_coin_hundredths'] for row in detail['items']}
+        self.assertEqual(amounts, {order.transactions.get(tx_type='PAY').pk: 15,
+                                   first.buyer_transaction_id: (original - returned) // 100,
+                                   second.buyer_transaction_id: second_original // 100})
+        self.assertEqual(order.platform_service_fees.get(payment=first.buyer_transaction).status,
+                         'NOT_DUE' if returned == original else 'ACCRUED')
+        self.assertFalse(order.platform_service_fees.filter(reversals__isnull=False).exists())
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+        self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', sum(amounts.values())))
+        self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        with transaction.atomic():
+            refund.earning_deductions.update(payment=second)
+            self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
+                              ['execution_receipt'])
+            self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+                              ['net_coin_hundredths'])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=second.buyer_transaction_id).update(created_at=refund.created_at)
+            self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
+                              ['execution_receipt'])
             transaction.set_rollback(True)
 
     def authorize_platform_service_fee_store(self):

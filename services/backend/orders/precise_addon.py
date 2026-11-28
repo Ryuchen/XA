@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
@@ -58,7 +59,10 @@ def original_principal_split(payment):
 def precise_pending_plan(payment, amount, *, refunded_before=None):
     split = original_principal_split(payment)
     if split is None:
-        return None
+        if not _principal_intent(payment.intent) or not has_other_paid_addons(payment):
+            return None
+        split = {'amount': _hundredths(payment.intent.amount), 'provider_income': _hundredths(payment.provider_income),
+                 'provider_account_id': payment.intent.provider_id, 'segment_id': payment.intent.segment_id}
     if refunded_before is None:
         refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
     raw, previously_refunded = _hundredths(amount), _hundredths(refunded_before)
@@ -105,6 +109,10 @@ def _original_provider(order, intent, plan):
 def _principal_intent(intent):
     return (intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS and intent.principal == intent.amount
             and not intent.gift and not intent.compensation)
+
+
+def has_other_paid_addons(payment):
+    return OrderAddonPayment.objects.filter(intent__order_id=payment.intent.order_id).exclude(pk=payment.pk).exists()
 
 
 def verify_purchase(order, intent, wallet, *, lock):
@@ -182,6 +190,11 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None):
         refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
+    if has_other_paid_addons(payment):
+        if refunded_before or not _principal_intent(payment.intent):
+            return None
+        plan = precise_pending_plan(payment, amount, refunded_before=0)
+        return (amount, 0) if not plan['main_pending_deduction'] else None
     if payment.intent.gift or payment.intent.compensation:
         if (refunded_before or amount >= payment.intent.amount or amount > payment.principal
                 or amount > payment.provider_income or payment.funding_required):
@@ -212,6 +225,16 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
     precise_plan = proposal.precise_pending_plan
+    if has_other_paid_addons(payment):
+        order = payment.intent.order
+        payments = OrderAddonPayment.objects.filter(intent__order=order)
+        if (not precise_plan or not _principal_intent(payment.intent)
+                or set(order.addon_refunds.values_list('pk', flat=True)) != {refund.pk}
+                or payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened)).exists()
+                or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
+                or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
+                or (order.settled_at and refund.created_at > order.settled_at)):
+            raise ValidationError('多笔加购首笔退款的原付款或待结承担待核对')
     if payment.intent.gift or payment.intent.compensation or precise_plan:
         from console.models import AdminAuditLog
         from .addon_refund import _execution_receipt
@@ -278,8 +301,9 @@ def amounts_for_order(order, plan):
             raise SettlementError('缺少已结算加购的原付款')
         return None
     if len(payments) > 1 and (
-            len({payment.intent.segment_id for payment in payments}) != 1 or order.addon_refunds.exists()
-            or any(not _principal_intent(payment.intent) or payment.refund_records.exists() for payment in payments)):
+            len({payment.intent.segment_id for payment in payments}) != 1
+            or any(not _principal_intent(payment.intent) for payment in payments)
+            or order.addon_refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists()):
         raise SettlementError('多笔百分位加购须核对同一履约段的原本金付款')
     return AddonTotals(tuple(_payment_amounts(order, plan, payment) for payment in payments))
 
@@ -323,7 +347,6 @@ def _payment_amounts(order, plan, payment):
 def refundable(order, payment, *, case=None):
     if (payment.coin_units_per_coin != COIN_HUNDREDTHS or order.settled_at
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk).exists()
             or sum(payment.refund_records.values_list('amount', flat=True)) >= payment.intent.amount
             or (case and (case.addon_payment_id != payment.pk or case.status != 'OPEN'
                           or case.affected_provider_account_ids != [payment.intent.provider_id]
@@ -331,6 +354,11 @@ def refundable(order, payment, *, case=None):
                           or payment.refund_records.filter(proposal__case=case,
                               proposal__case_opened_at=case.created_at).exists()))):
         return False
+    if has_other_paid_addons(payment):
+        cutoff = case.created_at if case else timezone.now()
+        if (order.addon_refunds.exists() or OrderAddonPayment.objects.filter(intent__order=order).filter(
+                Q(paid_at__gt=cutoff) | Q(buyer_transaction__created_at__gt=cutoff)).exists()):
+            return False
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
     if not plan:
         return False

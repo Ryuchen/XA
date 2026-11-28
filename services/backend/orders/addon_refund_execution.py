@@ -640,6 +640,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .addon_handover import assert_no_pending_handover, current_responsibilities
     addons = list(OrderAddonPayment.objects.select_for_update().filter(
         intent__order=order).select_related('intent').order_by('pk'))
+    if payment.coin_units_per_coin == COIN_HUNDREDTHS and len(addons) > 1:
+        addons = [payment]
     addons.sort(key=lambda row: (row.pk != payment.pk, row.pk))
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
