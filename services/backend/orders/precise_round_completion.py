@@ -14,7 +14,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .early_completion_rounds import EarlyCompletionConflict, _assignment, _state
 from .models import Order, OrderOriginalShareTransfer, OrderRefund, OrderStatusLog
 from .precise_settlement import _valid_credit
-from .settlement import SettlementError
+from .settlement import SettlementError, compute_provider_income
 
 
 RECEIPT = 'rounds_completion'
@@ -30,12 +30,14 @@ class Basis:
 
 
 def basis(order, *, returned=0):
+    legacy_income = compute_provider_income(order.amount, commission_rate=order.commission_rate)
     if (order.price_unit_snapshot != '局' or order.required_provider_count != 1
             or order.escort_mode != Order.EscortMode.SINGLE or not order.in_service_at
             or not 0 < order.amount == order.original_amount == order.unit_price_snapshot * order.game_rounds
             or order.status not in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
-            or order.commission_type != 'PERCENT' or order.commission_rate or order.shop_income
-            or order.provider_income != order.amount or order.commission_allocation_pending
+            or order.commission_type != 'PERCENT' or not 0 <= order.commission_rate <= 100
+            or order.provider_income != legacy_income or order.shop_income != order.amount - legacy_income
+            or order.commission_allocation_pending
             or order.boss_discount or order.promo_discount or order.coupon_discount or order.funding_terms is not None
             or order.inviter_id or order.inviter_account_id or order.inviter_commission
             or order.room_required_snapshot or order.experience_kind or order.is_gift_snapshot or order.source_order_id
@@ -44,7 +46,7 @@ def basis(order, *, returned=0):
             or Order.objects.filter(source_order=order, is_gift_snapshot=False).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
-        raise SettlementError('当前只支持原价纯本金且零抽成的单陪局单提前完成')
+        raise SettlementError('当前只支持原价纯本金按比例抽成的单陪局单提前完成')
     try:
         assignment = _assignment(order)
     except EarlyCompletionConflict as exc:
@@ -53,20 +55,23 @@ def basis(order, *, returned=0):
     if (len(stints) != 1 or stints[0].account_id != assignment.provider_account_id or stints[0].incoming_id
             or stints[0].released_at or stints[0].started_at != order.in_service_at
             or assignment.provider_id != order.provider_id or assignment.commission_type != 'PERCENT'
-            or assignment.commission_rate or assignment.settlement_base != order.amount or assignment.provider_income != order.amount):
+            or assignment.commission_rate != order.commission_rate or assignment.settlement_base != order.amount
+            or assignment.provider_income != legacy_income):
         raise SettlementError('原局单席位、工时及分账待核对')
     amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    income = compute_provider_income(amount, commission_rate=assignment.commission_rate)
     plan = getattr(order, 'precise_settlement', None)
     if (not plan or plan.coin_units_per_coin != COIN_HUNDREDTHS or plan.paid_amount != amount
-            or plan.shop_income or plan.vip_discount_terms is not None):
+            or plan.shop_income != amount - income or plan.vip_discount_terms is not None):
         raise SettlementError('原局单百分位分账待核对')
     shares = list(plan.shares.all()[:2])
     if (len(shares) != 1 or shares[0].version or shares[0].handoff_id or shares[0].transfer_event_id
-            or shares[0].commission_type != 'PERCENT' or shares[0].commission_rate or shares[0].commission_fixed
+            or shares[0].commission_type != 'PERCENT' or shares[0].commission_rate != assignment.commission_rate
+            or shares[0].commission_fixed
             or shares[0].assignment_id != assignment.pk or shares[0].provider_id != assignment.provider_id
             or shares[0].provider_account_id != assignment.provider_account_id
             or shares[0].provider_business_cycle != assignment.provider_business_cycle
-            or shares[0].settlement_base != amount or shares[0].provider_income != amount):
+            or shares[0].settlement_base != amount or shares[0].provider_income != income):
         raise SettlementError('原局单百分位席位收益待核对')
     payment = plan.payment
     if (not _valid_credit(payment, order_id=order.pk, amount=-amount, kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
@@ -108,10 +113,17 @@ def _agreed_terms(order, original):
         raise SettlementError('提前完成的局数及确认时间待核对')
     returned = convert_coin_units(order.unit_price_snapshot * (order.game_rounds - completed),
                                   LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    return state, returned, {'version': 1, 'payment_id': original.payment.pk, 'assignment_id': original.assignment.pk,
+    terms = {'version': 1, 'payment_id': original.payment.pk, 'assignment_id': original.assignment.pk,
         'work_stint_id': original.stint_id, 'plan_id': original.plan_id, 'share_id': original.share_id,
         'purchased_rounds': order.game_rounds, 'completed_rounds': completed,
         'boss_confirmation_id': state['boss_confirmation']['id'], 'provider_confirmation_id': state['provider_confirmation']['id']}
+    rate = original.assignment.commission_rate
+    if rate:
+        retained = -original.payment.amount - returned
+        provider = compute_provider_income(retained, commission_rate=rate)
+        terms.update(version=2, commission_rate=rate, retained_coin_hundredths=retained,
+                     provider_coin_hundredths=provider, shop_coin_hundredths=retained - provider)
+    return state, returned, terms
 
 
 def verify_refund(order, refund):
@@ -163,6 +175,10 @@ def apply_locked(order, *, operator, actor):
         .filter(pk__in=[order.customer_account_id, actor.pk], is_active=True, can_login=True,
                 license_membership_active=True).order_by('pk')}
     if (order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists()
+            or order.aftersales.filter(status='OPEN').exists()
+            or order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+                Q(tx_type__in=(Transaction.TxType.REFUND, Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME))
+                | Q(reversal_of__isnull=False)).exists()
             or actor.pk != original.assignment.provider_account_id
             or current.get(actor.pk) != ('PROVIDER', original.assignment.provider_business_cycle)
             or current.get(order.customer_account_id) != ('BOSS', order.business_cycle)):

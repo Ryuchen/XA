@@ -373,12 +373,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
+        completion_refund = order.refund_records.get() if completion_return else None
         if precision:
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop
             precision.finalized_at = now
             precision.finalized_handoff_id = next((share.handoff_id for share in precise_shares.values() if share.handoff_id), None)
-            if completion_return and rows[0].commission_rate:
+            from .early_completion_hours import is_hourly_refund
+            if completion_refund and rows[0].commission_rate and is_hourly_refund(completion_refund):
                 precision.finalized_hourly_shop_income = current_shop
             precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff', 'finalized_hourly_shop_income'])
         addon_settlements = []
@@ -391,7 +393,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         order.save(update_fields=['settled_at'])
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
-                             prior_refund=order.refund_records.get() if completion_return else None)
+                             prior_refund=completion_refund)
         if precision and any(share.commission_type == 'FIXED' for share in precise_shares.values()):
             verify_plan(order, precision, rows, clock=clock)
         from engagement.services import award_order_points

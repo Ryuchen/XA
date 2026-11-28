@@ -195,9 +195,11 @@ def verify_plan(order, plan, assignments, *, clock=None):
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
     from .early_completion_returns import posted_return
+    from .reservation_pricing import HOURLY_UNITS
     completion = posted_return(order) if order.refund_records.exists() else None
     returned = completion[1]['refund_amount'] if completion else 0
-    commissioned_hourly = bool(completion and completion[0].assignment.commission_rate)
+    commissioned_completion = bool(completion and completion[0].assignment.commission_rate)
+    commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
     vip_discount = plan.vip_discount_terms is not None
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS
             or not _ordinary_service(order, vip_discount=vip_discount)
@@ -288,7 +290,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
             income_cycles[tx.pk] = share.provider_business_cycle
-            if commissioned_hourly and tx.created_at < share.posted_at:
+            if commissioned_completion and tx.created_at < share.posted_at:
                 raise SettlementError('预约小时单陪玩到账早于成熟时点')
             if fixed_order:
                 from wallet.models import PreciseEarningsDeposit, RefundDepositIncomeApplication
@@ -323,7 +325,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
     if plan.finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                or ((fixed_order or commissioned_hourly) and tx.created_at < plan.finalized_at)):
+                or ((fixed_order or commissioned_completion) and tx.created_at < plan.finalized_at)):
             raise SettlementError('已入账门店收益流水待核对')
         credits.add(tx.pk)
     elif tx:
