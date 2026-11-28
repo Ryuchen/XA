@@ -424,7 +424,7 @@ def verify_first_handover(payment, handover, *, as_of=None, receipt_id=None):
 
 
 def current_responsibilities(payment, *, lock=False, before=None, with_share_id=False, exclude_refund_id=None,
-                             include_main_third=False):
+                             include_main_third=False, allow_precise_refund=False):
     """Return effective shares, including completed stints and the active owner."""
     query = payment.handovers.filter(status='ACCEPTED')
     if before is not None:
@@ -448,12 +448,16 @@ def current_responsibilities(payment, *, lock=False, before=None, with_share_id=
         if before is not None:
             refunds = refunds.filter(created_at__lt=before)
             deductions = deductions.filter(refund__created_at__lt=before)
+        basis = intent.amount - sum(refunds.values_list('amount', flat=True))
         from wallet.money import COIN_HUNDREDTHS
 
         if deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists():
-            raise ValidationError('百分位跨加购待结收益须按原分账核对')
-        basis = intent.amount - sum(refunds.values_list('amount', flat=True))
-        income = payment.provider_income - sum(deductions.values_list('amount', flat=True))
+            if not allow_precise_refund or payment.coin_units_per_coin != COIN_HUNDREDTHS or payment.handovers.exists():
+                raise ValidationError('百分位跨加购待结收益须按原分账核对')
+            from .precise_addon import refund_share_income_projection
+            income = refund_share_income_projection(payment, deductions)
+        else:
+            income = payment.provider_income - sum(deductions.values_list('amount', flat=True))
         if include_main_third:
             from .negotiation_models import PointsNegotiationAddonDeduction
             main = PointsNegotiationAddonDeduction.objects.filter(payment=payment, addon_share__isnull=True,

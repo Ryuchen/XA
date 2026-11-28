@@ -27,9 +27,9 @@ def _responsibilities_locked(order, payment):
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
-    else:
-        from .addon_handover import current_responsibilities
-    return current_responsibilities(payment, lock=True)[1]
+        return current_responsibilities(payment, lock=True)[1]
+    from .addon_handover import current_responsibilities
+    return current_responsibilities(payment, lock=True, allow_precise_refund=True)[1]
 
 
 def resolve_case_segments_locked(order, payment, accounts, requested):
@@ -302,7 +302,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
     payment = proposal.payment
     from .addon_payment import requires_precise_refund_receipt, verify_receipt
     from .addon_refund_execution import enabled
-    from .precise_addon import PRECISE_PRINCIPAL_SPLIT, precise_principal_split
+    from .precise_addon import PRECISE_PRINCIPAL_SPLIT, precise_principal_split, uses_raw_deductions
     principal_receipt = (proposal.precise_pending_plan is not None or precise_principal_split(payment.intent)
                          or (isinstance(payment.benefit_terms, dict) and PRECISE_PRINCIPAL_SPLIT in payment.benefit_terms))
     if principal_receipt and account is not None:
@@ -364,16 +364,20 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
             used = sum(payment.refund_records.filter(pk__lte=refund.pk).values_list('addon_pending_deduction', flat=True))
             execution_income = payment.provider_income - used
     from .points_service_payment import needs_integrated_processing
-    if needs_integrated_processing(order) and order.refund_records.count() >= 3:
-        from .points_third_addon_responsibilities import current as current_responsibilities
-    else:
-        from .addon_handover import current_responsibilities
     if (not executed and units == COIN_HUNDREDTHS
+            and not (precise_plan and precise_plan['version'] == 3)
             and payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists()):
         # Keep the old agreement visible. Its original pending amount can no
         # longer be used after a different confirmed plan consumed earnings.
         unverified_precise_plan = True
-    shares = current_responsibilities(payment)[1] if execution_income is None and not unverified_precise_plan else []
+    shares = []
+    if execution_income is None and not unverified_precise_plan:
+        if needs_integrated_processing(order) and order.refund_records.count() >= 3:
+            from .points_third_addon_responsibilities import current as current_responsibilities
+            shares = current_responsibilities(payment)[1]
+        else:
+            from .addon_handover import current_responsibilities
+            shares = current_responsibilities(payment, allow_precise_refund=True)[1]
     people = list(proposal.participants.order_by('account_id'))
     is_provider = account is not None and account.account_type == 'PROVIDER'
     if is_provider:
@@ -434,7 +438,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 for share in person['share_plan']
             ]
         if precise_plan:
-            cross = precise_plan['version'] == 2
+            cross = uses_raw_deductions(precise_plan)
             own = precise_plan['addon_pending_deduction']
             if cross:
                 own = sum(amount for payment_id, _, amount in precise_plan['addon_deductions']

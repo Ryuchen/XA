@@ -291,6 +291,8 @@ def verify_original_payment(payment):
 
 def verify_receipt(payment):
     """Reconcile a posted debit and refund history from their original terms."""
+    from .precise_addon import uses_raw_deductions
+
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     refunds = list(payment.refund_records.select_related(
@@ -351,7 +353,7 @@ def verify_receipt(payment):
         people = list(refund.proposal.participants.select_related('provider_transaction__wallet'))
         deductions = list(refund.earning_deductions.select_related('payment__intent', 'segment', 'participant'))
         precise = refund.proposal.precise_pending_plan or {}
-        cross = units == COIN_HUNDREDTHS and precise.get('version') == 2
+        cross = units == COIN_HUNDREDTHS and uses_raw_deductions(precise)
         deduction_units = COIN_HUNDREDTHS if cross else LEGACY_COIN_UNITS
         if any(row.coin_units_per_coin != deduction_units for row in deductions):
             raise ValidationError('加购退款逐笔扣减单位待核对')

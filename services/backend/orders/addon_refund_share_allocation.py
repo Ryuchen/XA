@@ -3,17 +3,23 @@ from django.core.exceptions import ValidationError
 
 
 def build(payment, participants, deductions, *, before=None, exclude_refund_id=None):
+    from wallet.money import COIN_HUNDREDTHS
     from .addon_handover import current_responsibilities
+    from .precise_addon import uses_raw_deductions
     payments = {payment.pk: payment}
     for _, addon, _, _ in deductions:
         payments[addon.pk] = addon
     available = {}
+    raw = (payment.coin_units_per_coin == COIN_HUNDREDTHS and participants
+           and uses_raw_deductions(participants[0].proposal.precise_pending_plan))
     for addon in payments.values():
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(addon.intent.order) and addon.intent.order.refund_records.count() >= 3:
             from .points_third_addon_responsibilities import current as read_responsibilities
         else:
             read_responsibilities = current_responsibilities
+        if raw and not addon.handovers.exists():
+            continue
         handover, shares = read_responsibilities(addon, lock=before is None, before=before,
                                                   with_share_id=True, exclude_refund_id=exclude_refund_id)
         if handover:

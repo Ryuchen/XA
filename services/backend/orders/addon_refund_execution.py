@@ -582,9 +582,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if (not proposal or proposal.status != 'ACCEPTED' or proposal.case_opened_at != case.created_at
             or proposal.case_request_id != case.client_request_id):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
-    from .precise_addon import verify_pending_plan
+    from .precise_addon import uses_raw_deductions, verify_pending_plan
     precise_pending = verify_pending_plan(proposal)
-    precise_cross = bool(precise_pending and precise_pending['version'] == 2)
+    precise_cross = uses_raw_deductions(precise_pending)
     deduction_units = COIN_HUNDREDTHS if precise_cross else LEGACY_COIN_UNITS
     participants = list(proposal.participants.select_for_update().order_by('account_id'))
     if points_unaffected_paid and [person.account_id for person in participants] != [assignment.provider_account_id]:
@@ -647,7 +647,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     addons.sort(key=lambda row: (row.pk != payment.pk, row.pk))
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
-    responsibility = {addon.pk: current_responsibilities(addon, lock=True)[1] for addon in addons}
+    responsibility = {} if precise_cross else {
+        addon.pk: current_responsibilities(addon, lock=True)[1] for addon in addons}
     profiles = {profile.account_id: profile for profile in EscortProfile.objects.select_for_update()
                 .filter(account_id__in=[row.account_id for row in participants]).order_by('account_id')}
     plans = []

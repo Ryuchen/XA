@@ -88,6 +88,54 @@ def _cross_pending_lines(payment, amount, *, before):
     return []
 
 
+def prior_cross_contribution(payment, *, before=None):
+    """Find what this payment actually contributed to a previous raw refund."""
+    from .addon_payment import verify_receipt
+
+    refunds = payment.intent.order.addon_refunds.filter(proposal__precise_pending_plan__version=2)
+    if before is not None:
+        refunds = refunds.filter(Q(created_at__lt=before) | Q(buyer_transaction__created_at__lt=before))
+    prior = list(refunds.select_related('payment', 'proposal', 'buyer_transaction')[:2])
+    if not prior:
+        return None
+    if len(prior) != 1:
+        raise ValidationError('原跨加购退款记录重复')
+    refund = prior[0]
+    if refund.payment_id == payment.pk:
+        return None
+    if before is not None and max(refund.created_at, refund.buyer_transaction.created_at) >= before:
+        raise ValidationError('原跨加购退款时间待核对')
+    verify_receipt(refund.payment)
+    contribution = list(refund.earning_deductions.filter(payment=payment)[:2])
+    if not contribution:
+        return None
+    if (len(contribution) != 1 or contribution[0].coin_units_per_coin != COIN_HUNDREDTHS
+            or contribution[0].segment_id != payment.intent.segment_id):
+        raise ValidationError('原跨加购待结承担待核对')
+    return contribution[0]
+
+
+def uses_raw_deductions(plan):
+    return isinstance(plan, dict) and plan.get('version') in (2, 3)
+
+
+def refund_share_income_projection(payment, deductions):
+    """Project the exact balance for the refund form's legacy share fields."""
+    if not _principal_intent(payment.intent):
+        raise ValidationError('百分位跨加购须沿原本金和履约段核对')
+    split = original_principal_split(payment)
+    original = split['provider_income'] if split else _hundredths(payment.provider_income)
+    used = 0
+    for row in deductions.select_related('refund__proposal'):
+        if (row.segment_id != payment.intent.segment_id or row.refund.order_id != payment.intent.order_id
+                or row.coin_units_per_coin != COIN_HUNDREDTHS or not uses_raw_deductions(row.refund.proposal.precise_pending_plan)):
+            raise ValidationError('百分位跨加购原扣减待核对')
+        used += row.amount
+    if used > original:
+        raise ValidationError('百分位加购原待结收益不足')
+    return (original - used) // (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)
+
+
 def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
     split = original_principal_split(payment)
     multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
@@ -101,13 +149,20 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
     raw, previously_refunded = _hundredths(amount), _hundredths(refunded_before)
     if previously_refunded < 0 or not 0 < raw <= split['amount'] - previously_refunded:
         raise ValidationError('加购待结承担金额待核对')
-    available = max(split['provider_income'] - previously_refunded, 0)
+    contribution = prior_cross_contribution(payment, before=before) if multiple else None
+    if contribution and previously_refunded:
+        raise ValidationError('已承担跨加购退款的付款只允许首笔独立退款')
+    used = contribution.amount if contribution else 0
+    available = max(split['provider_income'] - previously_refunded - used, 0)
     addon = min(raw, available)
     plan = {'version': 1, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
             'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
             'amount': raw, 'refunded_before': previously_refunded, 'provider_income_before': available,
             'addon_pending_deduction': addon, 'main_pending_deduction': raw - addon}
-    if multiple and addon < raw and not previously_refunded:
+    if contribution and addon == raw and not previously_refunded:
+        plan.update(version=3, prior_cross_deduction_id=contribution.pk,
+                    addon_deductions=[[payment.pk, payment.intent.segment_id, raw]])
+    elif multiple and not contribution and addon < raw and not previously_refunded:
         lines = _cross_pending_lines(payment, raw, before=before)
         if lines:
             plan.update(version=2, addon_pending_deduction=raw, main_pending_deduction=0, addon_deductions=lines)
@@ -293,7 +348,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                 or payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened)).exists()
                 or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
                 or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
-                or (precise_plan.get('version') == 2 and order.addon_refunds.exclude(pk=refund.pk).exists())
+                or (precise_plan.get('version') == 2 and previous.exists())
                 or (order.settled_at and refund.created_at > order.settled_at)):
             raise ValidationError('各笔加购退款的原付款、售后顺序或待结承担待核对')
     if payment.intent.gift or payment.intent.compensation or precise_plan:
@@ -399,15 +454,22 @@ def _payment_amounts(order, plan, payment):
     original_provider = split['provider_income'] if split else _hundredths(payment.provider_income)
     original_shop = split['shop_income'] if split else _hundredths(payment.store_income)
     refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
-    cross = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
-                 .select_related('refund__proposal'))
-    if cross:
-        terms = cross[0].refund.proposal.precise_pending_plan
-        if (len(cross) != 1 or cross[0].refund.order_id != order.pk
-                or not isinstance(terms, dict) or terms.get('version') != 2
-                or cross[0].amount > original_provider):
+    exact = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
+                 .select_related('refund__proposal', 'refund__payment'))
+    if exact:
+        deduction = sum(row.amount for row in exact)
+        if (deduction > original_provider or payment.refund_earning_deductions.exclude(
+                     coin_units_per_coin=COIN_HUNDREDTHS).exists()
+                or any(row.refund.order_id != order.pk or row.segment_id != payment.intent.segment_id
+                       or not uses_raw_deductions(row.refund.proposal.precise_pending_plan) for row in exact)):
             raise SettlementError('百分位跨加购原扣减待核对')
-        return AddonAmounts(payment, original_provider - cross[0].amount, original_shop, 0)
+        try:
+            for row in exact:
+                if row.refund.payment_id != payment.pk:
+                    verify_receipt(row.refund.payment)
+        except ValidationError as exc:
+            raise SettlementError(str(exc)) from exc
+        return AddonAmounts(payment, original_provider - deduction, original_shop, 0)
     if not refunds:
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
@@ -440,12 +502,17 @@ def refundable(order, payment, *, case=None):
         return False
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
-        if (order.addon_refunds.filter(earning_deductions__coin_units_per_coin=COIN_HUNDREDTHS).exists()
-                or order.addon_refunds.filter(
+        if (order.addon_refunds.filter(
                 Q(created_at__gte=cutoff) | Q(buyer_transaction__created_at__gte=cutoff)).exists()
                 or OrderAddonPayment.objects.filter(intent__order=order).filter(
                 Q(paid_at__gt=cutoff) | Q(buyer_transaction__created_at__gt=cutoff)).exists()):
             return False
+        if order.addon_refunds.filter(proposal__precise_pending_plan__version=2).exists():
+            try:
+                if payment.refund_records.exists() or not prior_cross_contribution(payment, before=cutoff):
+                    return False
+            except ValidationError:
+                return False
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
     if not plan:
         return False
