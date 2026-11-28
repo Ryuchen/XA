@@ -131,7 +131,22 @@ def _original_order_basis(order, *, deal_units=None):
                 return None
     if deal_units is None:
         deal_units = order.amount
-    if (not 0 < original == order.unit_price_snapshot * quantity
+    unit_total = order.unit_price_snapshot * quantity
+    original_totals = {unit_total}
+    if order.required_provider_count == 2:
+        snapshot = order.gameplay_snapshot
+        if not isinstance(snapshot, dict):
+            return None
+        billed = snapshot.get('billing_provider_count')
+        if billed is None:
+            # Non-gameplay packages have no billed headcount snapshot. The
+            # frozen package price and original debit still prove the total.
+            original_totals.add(2 * unit_total)
+        elif type(billed) is int and billed in (1, 2):
+            original_totals = {billed * unit_total}
+        else:
+            return None
+    if (original <= 0 or original not in original_totals
             or original - order.boss_discount - order.promo_discount - order.coupon_discount != deal_units):
         return None
     return convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
@@ -146,6 +161,42 @@ def _supported_solo_payment(order, *, hourly_return=False):
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
 
 
+def team_fee_proof_required(order, payment):
+    if order.required_provider_count == 2 or order.escort_mode == order.EscortMode.DOUBLE:
+        return True
+    from .precise_settlement_models import OrderPreciseSettlementShare
+
+    return OrderPreciseSettlementShare.objects.filter(
+        settlement__order=order, settlement__payment=payment,
+        settlement__coin_units_per_coin=COIN_HUNDREDTHS, version=0).order_by('pk')[1:2].exists()
+
+
+def verify_team_fee_settlement(order, payment, settled_at):
+    """Require the original payment and both settled shares of a precise principal order."""
+    from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from .precise_settlement import legacy_wallet_conversion_supported, verify_plan
+
+    if (order.required_provider_count != 2 or order.funding_terms is not None
+            or payment.coin_units_per_coin != COIN_HUNDREDTHS or payment.order_id != order.pk
+            or not settled_at or settled_at != order.settled_at or hasattr(order, 'reservation')
+            or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+        return False
+    plan = getattr(order, 'precise_settlement', None)
+    assignments = list(order.providers.order_by('pk'))
+    if (not plan or plan.payment_id != payment.pk or plan.finalized_at != settled_at
+            or not legacy_wallet_conversion_supported(order, assignments)):
+        return False
+    try:
+        snapshot = verify_default_principal_posting(order, payment.wallet)
+        sources = verified_sources(order, snapshot, lock=False)
+        if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+            return False
+        verify_plan(order, plan, assignments)
+    except (SettlementError, ValidationError, ValueError):
+        return False
+    return True
+
+
 def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, prior_refund=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
@@ -154,8 +205,10 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, p
     store = current_store()
     hourly_return = bool(prior_refund and is_hourly_refund(prior_refund))
     if (not store or order._state.db != current_database() or payment.reversals.exists()
-            or not _supported_solo_payment(order, hourly_return=hourly_return)
             or (order.funding_terms is not None and prior_refund is None)):
+        return
+    if not _supported_solo_payment(order, hourly_return=hourly_return) and (
+            prior_refund or addon_settlement or not verify_team_fee_settlement(order, payment, settled_at)):
         return
     paid_addons = order.addon_intents.filter(payment__isnull=False)
     addon = None

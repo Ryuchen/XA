@@ -848,12 +848,17 @@ class GrabTeamFlowTest(APITransactionTestCase):
         return team_id
 
     @skipUnlessDBFeature('has_select_for_update')
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_paid_public_team_settles_only_the_two_winning_seats(self):
         from engagement.tasks import confirm_due_consumption
         from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
         from orders.tests.test_release_flow import screenshot
+        from stores.context import resolve_store
         from wallet.models import ProviderReport
 
+        self.store = resolve_store()
+        PlatformServiceFeeTests.authorize_store(self)
         order = self.prepare_precise_public_team()
         payment = order.transactions.get(tx_type='PAY')
         self.assertEqual((payment.amount, payment.coin_units_per_coin), (-3000, 100))
@@ -895,9 +900,12 @@ class GrabTeamFlowTest(APITransactionTestCase):
             confirm_due_consumption()
             self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), index + 1)
             self.assertEqual(order.transactions.filter(tx_type='SHOP_INCOME').count(), index)
+            self.assertEqual(order.platform_service_fees.count(), index)
         self.assertEqual(confirm_due_consumption(), 0)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          [('PAY', -3000, 100), ('INCOME', 1395, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 210, 100)])
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.fee_coin_hundredths), (payment.pk, 30))
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_precise_public_team_validates_original_sources_before_assigning_either_seat(self):

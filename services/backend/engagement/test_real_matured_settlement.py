@@ -382,6 +382,55 @@ class MaturedSettlementRealTest(APITestCase):
         shop.refresh_from_db()
         self.assertEqual(shop.balance, 210)
 
+    @skipUnlessDBFeature('has_select_for_update')
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_team_platform_fee_accrues_once_after_both_seats(self):
+        from stores.db import transaction
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.authorize_platform_service_fee_store()
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, second, shop = self._selected_two_person_order()
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(list(order.transactions.exclude(tx_type='PAY').values_list('tx_type', 'amount')),
+                         [('INCOME', 1395)])
+        self.assertFalse(order.platform_service_fees.exists())
+
+        self._approve_precise_report(order, second)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        order.refresh_from_db()
+        plan = order.precise_settlement
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.settled_at), (plan.payment_id, plan.finalized_at))
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths, fee.status), (3000, 3000, 30, 'ACCRUED'))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -3000, 100), ('INCOME', 1395, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 210, 100)])
+        shop.refresh_from_db()
+        self.assertEqual(shop.balance, 210)
+
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['status'], detail['fee_coin_hundredths'], detail['fee_coins']), ('ACCRUED', 30, 0))
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+        self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('VERIFIED', 30))
+        share = plan.shares.get(provider_id=second.pk)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=share.income_transaction_id).update(coin_units_per_coin=10)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+            self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('REVIEW', None))
+            Order.objects.filter(pk=order.pk).update(required_provider_count=1, escort_mode=Order.EscortMode.SINGLE)
+            Transaction.objects.filter(pk=plan.payment_id).update(coin_units_per_coin=10)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
     def test_precise_two_person_mixed_deposits_validate_original_cycle_before_last_share(self):
         from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY
         from wallet.deposit_amounts import deposit_pool_balance

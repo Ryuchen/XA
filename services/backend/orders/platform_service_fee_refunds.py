@@ -54,6 +54,10 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
             or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > settled_at
             or payment.balance_after != payment.balance_before + payment.amount):
         raise ValueError('主单原付款待核对')
+    from .platform_service_fee import team_fee_proof_required, verify_team_fee_settlement
+
+    if team_fee_proof_required(order, payment) and not verify_team_fee_settlement(order, payment, settled_at):
+        raise ValueError('双陪原分账待核对')
     returned = 0
     for refund in refunds:
         credit = _primary_credit(refund, payment)
@@ -154,7 +158,10 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
             raise ValueError('主单实退流水与原退款凭证不完整')
         before = [refund for refund in refunds if refund.created_at <= fee.settled_at
                   and refund.customer_transaction.created_at <= fee.settled_at]
-        if before or fee.net_original_coin_hundredths != fee.original_coin_hundredths:
+        from .platform_service_fee import team_fee_proof_required
+
+        team = team_fee_proof_required(fee.order, fee.payment)
+        if team or before or fee.net_original_coin_hundredths != fee.original_coin_hundredths:
             from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
 
             original = _original_order_basis(fee.order)
