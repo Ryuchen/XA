@@ -13,7 +13,7 @@ from .settlement_clocks import require_clock
 from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
 from .models import (RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment,
-                     Transaction, get_platform_wallet)
+                     Transaction, Wallet, get_platform_wallet)
 
 MAX_LEDGER_AMOUNT = 2147483647
 
@@ -89,18 +89,22 @@ def _cash_repaid(deficit, platform, *, lock=True):
     return total_repaid
 
 
-def verify_precise_cash_topup_replay(topup):
+def verify_precise_cash_topup_replay(topup, *, lock=True):
     _atomic()
-    platform = get_platform_wallet(for_update=True)
+    platform = topup.platform_transaction.wallet
+    if lock:
+        platform = Wallet.objects.select_for_update().filter(pk=platform.pk).first()
     invalid = topup.refund_gap_repayments.exclude(deficit__source_kind='DIRECT', deficit__profile_id=topup.profile_id,
         deficit__account_id=topup.account_id, deficit__account_business_cycle=topup.account_business_cycle)
-    if not _valid_gap_cash_topup(topup, platform) or invalid.exists():
+    if not platform or not _valid_gap_cash_topup(topup, platform) or invalid.exists():
         raise ValueError('原线下补差凭证待核对')
-    deficits = RefundDepositDeficit.objects.select_for_update().filter(
+    deficits = RefundDepositDeficit.objects.filter(
         profile_id=topup.profile_id, account_id=topup.account_id, account_business_cycle=topup.account_business_cycle,
         source_kind='DIRECT').order_by('pk')
+    if lock:
+        deficits = deficits.select_for_update()
     for deficit in deficits:
-        _verify_direct_deficit(deficit, platform)
+        _verify_direct_deficit(deficit, platform, lock=lock)
 
 
 def apply_cash_topup_locked(*, topup, profile, platform):

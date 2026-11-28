@@ -11,6 +11,7 @@ from stores.db import transaction
 from common.media import build_media_url
 from users.models import EscortProfile
 from users.provider_registration import validate_picture
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.cash_deposits import valid_cash_topup, verify_cash_deposit_balance
 from wallet.models import CashDepositTopup, Transaction, Wallet, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -59,6 +60,35 @@ def register_topup(request, profile_id):
 
     normalized = unicodedata.normalize('NFKC', reference).strip().casefold()
     reference_key = hashlib.sha256(normalized.encode('utf-8')).hexdigest() if normalized else None
+
+    def replay(profile, *, lock=False):
+        query = CashDepositTopup.objects.filter(operator=request.account, client_request_id=request_id)
+        previous = (query.select_for_update() if lock else query).first()
+        if previous is None:
+            return None
+        if (not profile or not profile.account_id or profile.deposit_mode != 'CASH' or not profile.account.is_active
+                or previous.platform_transaction.coin_units_per_coin != COIN_HUNDREDTHS
+                or previous.profile_id != profile.pk or previous.account_id != profile.account_id
+                or previous.account_business_cycle != profile.account.business_cycle
+                or previous.amount != amount or previous.reference_key != reference_key
+                or previous.proof_key != proof_key or previous.reason != reason):
+            return Response({'code': 409, 'msg': '该操作已登记，请核对补差记录'}, status=409)
+        from wallet.refund_deposit import verify_precise_cash_topup_replay
+        try:
+            if not valid_cash_topup(previous):
+                raise ValueError('原线下补差凭证待核对')
+            verify_precise_cash_topup_replay(previous, lock=lock)
+            if not lock:
+                owner = EscortProfile.objects.filter(pk=profile.pk, account_id=previous.account_id, deposit_mode='CASH',
+                    account__business_cycle=previous.account_business_cycle, account__is_active=True)
+                if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
+                    owner = owner.filter(account__license_membership_active=True)
+                if not owner.exists():
+                    raise ValueError('陪玩门店身份已变化，请重新核对')
+        except ValueError as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        return Response({'code': 0, 'msg': '现金押金补差已登记', 'data': row_data(previous, request)})
+
     saved = None
     lifecycle_provider = None
     if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
@@ -69,6 +99,14 @@ def register_topup(request, profile_id):
             return Response({'code': 409, 'msg': '陪玩账号归属待核对'}, status=409)
     try:
         with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                profile = EscortProfile.objects.select_related('account').filter(pk=profile_id).first()
+                result = replay(profile)
+                if result is not None:
+                    return result
+                raise
             if lifecycle_provider:
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operation
                 try:
@@ -92,21 +130,9 @@ def register_topup(request, profile_id):
                 return Response({'code': 400, 'msg': '仅现金押金模式可登记线下补差'}, status=400)
             if not profile.account.is_active:
                 return Response({'code': 403, 'msg': '陪玩账号已停用，请先核对'}, status=403)
-            previous = CashDepositTopup.objects.select_for_update().filter(operator=request.account,
-                client_request_id=request_id).first()
-            if previous:
-                if (previous.platform_transaction.coin_units_per_coin == COIN_HUNDREDTHS
-                        and previous.profile_id == profile.pk and previous.account_id == profile.account_id
-                        and previous.account_business_cycle == profile.account.business_cycle
-                        and previous.amount == amount and previous.reference_key == reference_key
-                        and previous.proof_key == proof_key and previous.reason == reason and valid_cash_topup(previous)):
-                    from wallet.refund_deposit import verify_precise_cash_topup_replay
-                    try:
-                        verify_precise_cash_topup_replay(previous)
-                    except ValueError as exc:
-                        return Response({'code': 409, 'msg': str(exc)}, status=409)
-                    return Response({'code': 0, 'msg': '现金押金补差已登记', 'data': row_data(previous, request)})
-                return Response({'code': 409, 'msg': '该操作已登记，请核对补差记录'}, status=409)
+            result = replay(profile, lock=True)
+            if result is not None:
+                return result
             if reference_key and CashDepositTopup.objects.filter(profile=profile, reference_key=reference_key).exists():
                 return Response({'code': 409, 'msg': '该陪玩已登记此收款凭据，请核对历史记录'}, status=409)
             if proof_key:

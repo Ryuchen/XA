@@ -1123,6 +1123,86 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(self.audit(left)['balances_verified'])
             self.assertTrue(resume_wallet_writes('isolated-payout-replay-pause', expected_coin_units=100))
 
+    def test_offline_cash_deposit_pause_keeps_original_receipt_without_wallet_creation(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user, make_provider
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.models import CashDepositTopup, IdempotencyKey, WalletBookWriteGate, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.services import get_wallet
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False))
+        staff = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                provider = make_provider(pk=62001, deposit_mode='CASH', deposit_paid=0)
+                account = get_or_create_account_for_legacy_user(provider)
+                profile = provider.escort_profile
+                profile.account = account
+                profile.save(update_fields=['account'])
+                wallet = get_wallet(account=account, user=provider)
+                Wallet.objects.filter(pk=wallet.pk).update(balance=1200)
+                user = make_console_user(['escort:view', 'escort:deposit_topup'])
+                operator = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = operator
+                user.admin_membership.save(update_fields=['account'])
+                token, _ = issue_account_tokens(operator)
+            staff[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolated-cash-deposit-switch'))
+            self.assertTrue(convert_live_wallets(pause_request_id='isolated-cash-deposit-switch')['changed'])
+            self.assertTrue(resume_wallet_writes('isolated-cash-deposit-switch', expected_coin_units=100))
+
+        path = '/api/admin/escorts/62001/deposit-topups/'
+        original = {'amount': 40, 'reference': 'isolated-offline-cash-proof', 'reason': '线下实收凭据已核对',
+                    'client_request_id': 'isolated-book-cash-deposit'}
+        next_cash = {**original, 'amount': 50, 'reference': 'isolated-offline-next-cash-proof',
+                     'client_request_id': 'isolated-book-cash-deposit-next'}
+        posted = staff[left.slug].post(path, original, format='json')
+        self.assertEqual(posted.data['code'], 0, posted.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolated-cash-deposit-post-pause'))
+        blocked = staff[left.slug].post(path, next_cash, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        with patch('wallet.refund_deposit.get_platform_wallet', side_effect=AssertionError('原凭据读取无需建系统钱包')):
+            replay = staff[left.slug].post(path, original, format='json')
+            self.assertEqual(replay.data['data'], posted.data['data'])
+        conflict = staff[left.slug].post(path, {**original, 'amount': 41}, format='json')
+        self.assertEqual(conflict.status_code, 409, conflict.data)
+        with store_context(left), transaction.atomic():
+            topup = CashDepositTopup.objects.get()
+            Transaction.objects.filter(pk=topup.platform_transaction_id).update(wallet=Wallet.objects.get(account=topup.account))
+            bad_posting = staff[left.slug].post(path, original, format='json')
+            self.assertEqual(bad_posting.status_code, 409, bad_posting.data)
+            transaction.set_rollback(True)
+        self.assertEqual(staff[right.slug].post(path, original, format='json').data['code'], 0)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=next_cash['client_request_id']).exists())
+            self.assertEqual((CashDepositTopup.objects.count(), get_platform_wallet().balance), (1, 400))
+            self.assertTrue(resume_wallet_writes('isolated-cash-deposit-post-pause', expected_coin_units=100))
+        self.assertEqual(staff[left.slug].post(path, next_cash, format='json').data['code'], 0)
+        for store, paid, balance, unit in ((left, 90, 12000, 100), (right, 40, 1200, 10)):
+            with store_context(store):
+                topup = CashDepositTopup.objects.select_related('profile').order_by('-pk').first()
+                self.assertEqual(topup.profile.deposit_paid, paid)
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=topup.account),
+                                 (balance, unit))
+                self.assertEqual(get_platform_wallet().balance, paid * (unit // 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):
