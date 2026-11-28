@@ -340,6 +340,15 @@ export function providerRefundIncomeUnits(refund: BusinessRecord | null | undefi
   return units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT ? units : null;
 }
 
+export function refundRoundingText(amount: unknown, units: unknown): string | null {
+  if (amount === undefined) return null;
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0 ||
+      (units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT)) return "待核对";
+  const unit = coinUnit();
+  const whole = `${formatXaCoin(amount, units)} ${unit}`;
+  return amount > 0 && amount < units ? `${whole}（不足 1 ${unit}）` : whole;
+}
+
 function providerRefundBalances(refund: BusinessRecord | null | undefined) {
   const refundIncomeCoinUnits = providerRefundIncomeUnits(refund);
   const netIncome = refund?.net_income;

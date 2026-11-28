@@ -220,6 +220,22 @@ test("a gift after-sale recovery submits the same explicit amount and verifies t
   }
 })
 
+test("a cutover gift quote supplies the original case and exact amount even without a rounding entry", async () => {
+  const { giftWalletRefundQuote } = await import("./mixed-refund-review.ts")
+  const quote = {
+    refund_amount: 15990, coin_units_per_coin: 100, full_refund: true,
+    gift_wallet_refund: { full_refund_only: true, aftersale_id: 12 },
+  }
+  assert.deepEqual(giftWalletRefundQuote(quote, true), { amount: 15990, fullRefundOnly: true, aftersaleId: 12 })
+  assert.deepEqual(giftWalletRefundQuote({ ...quote, refund_amount: 500, full_refund: false,
+    gift_wallet_refund: { full_refund_only: false, aftersale_id: null } }, true),
+    { amount: 500, fullRefundOnly: false, aftersaleId: null })
+  assert.equal(giftWalletRefundQuote({ refund_amount: 15990, coin_units_per_coin: 100 }, true), null)
+  assert.throws(() => giftWalletRefundQuote({ ...quote, full_refund: false }, true), /待核对/)
+  assert.throws(() => giftWalletRefundQuote({ ...quote, coin_units_per_coin: 10 }, true), /待核对/)
+  assert.throws(() => giftWalletRefundQuote(quote, false), /待核对/)
+})
+
 test("a points refund keeps the original request until both assets are verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

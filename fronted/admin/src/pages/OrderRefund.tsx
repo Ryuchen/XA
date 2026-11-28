@@ -1,5 +1,5 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { coinText, coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT, orderRefundRemaining, parseCoinAmount, type CoinUnitsPerCoin } from "@xa/shared"
+import { coinText, coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT, orderRefundRemaining, parseCoinAmount, refundRoundingText, type CoinUnitsPerCoin } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
@@ -15,7 +15,7 @@ import {
 } from "@/components/business"
 import { request, requestId } from "@/api/request"
 import { amountToCoinNumber, amountToXaCoin, xaCoinToAmount } from "@/lib/format"
-import { pendingMixedRefund, reviewedMixedRefund } from "@/lib/mixed-refund-review"
+import { giftWalletRefundQuote, pendingMixedRefund, reviewedMixedRefund } from "@/lib/mixed-refund-review"
 
 function parseAmount(value: string, positive = false) {
   if (!/^\d+(?:\.\d)?$/.test(value.trim()))
@@ -34,7 +34,7 @@ export default function RefundDialog({
   onClose: () => void
   onSaved: () => void
 }) {
-  const preciseGiftRefund = order.is_gift_snapshot && order.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+  const preciseGiftOrder = order.is_gift_snapshot && order.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
   const [amount, setAmount] = useState("")
   const [reason, setReason] = useState("")
   const [quote, setQuote] = useState<Row | null>(null)
@@ -51,11 +51,16 @@ export default function RefundDialog({
   const [intent, setIntent] = useState(() => requestId("refund"))
   const [pending, setPending] = useState(() => pendingMixedRefund(Number(order.id)))
   const mixedFullRefund = quote?.wallet_coin_units_per_coin === HUNDREDTH_COIN_UNIT
+  const giftRefund = giftWalletRefundQuote(quote, order.is_gift_snapshot === true)
+  const preciseGiftRefund = giftRefund !== null || (quote?.coin_units_per_coin === HUNDREDTH_COIN_UNIT && preciseGiftOrder)
+  const giftFullRefund = giftRefund?.fullRefundOnly === true
+  const giftCaseRequired = giftRefund?.aftersaleId != null && giftRefund.aftersaleId !== order.ticketId
   const reviewWalletCredit = mixedFullRefund || preciseGiftRefund
+  const rounding = refundRoundingText(quote?.rounding_to_store_amount, quote?.coin_units_per_coin)
   const remaining = orderRefundRemaining(order)
   const orderUnits = order.coin_units_per_coin ?? COIN_UNIT
   const refundUnits = order.refund_summary?.coin_units_per_coin ?? orderUnits
-  const wholeCoinRefund = (orderUnits === HUNDREDTH_COIN_UNIT || preciseGiftRefund) &&
+  const wholeCoinRefund = (orderUnits === HUNDREDTH_COIN_UNIT || preciseGiftOrder) &&
     !segmentMode && !subsidy && negotiated.length === 0
   const sequence = useRef(0)
   const alive = useRef(true)
@@ -115,7 +120,7 @@ export default function RefundDialog({
           })
         ).data
       } else {
-        if (!initialize && !mixedFullRefund) {
+        if (!initialize && !mixedFullRefund && !giftFullRefund) {
           if (wholeCoinRefund && amount.trim()) {
             if (!/^\d+$/.test(amount.trim())) throw new Error(coinText("请输入整数浪花。"))
             requestedUnits = HUNDREDTH_COIN_UNIT
@@ -140,6 +145,7 @@ export default function RefundDialog({
           (response.wallet_coin_units_per_coin !== HUNDREDTH_COIN_UNIT || !response.full_refund ||
            !Number.isSafeInteger(response.wallet_credit_amount) || response.wallet_credit_amount <= 0))
         throw new Error("试算未返回可核对的退款实退金额。")
+      giftWalletRefundQuote(response, order.is_gift_snapshot === true)
       if (response.points_full_refund && (!Number.isSafeInteger(response.refund_points_hundredths) ||
           response.refund_points_hundredths <= 0))
         throw new Error("试算未返回可核对的退回积分。")
@@ -147,7 +153,7 @@ export default function RefundDialog({
         throw new Error("试算金额与输入不一致，请重新试算。")
       if (wholeCoinRefund && response.refund_amount != null && response.coin_units_per_coin !== HUNDREDTH_COIN_UNIT)
         throw new Error("退款金额单位已变化，请重新读取订单。")
-      if (initialize && !wholeCoinRefund && response.refund_amount != null)
+      if (initialize && !wholeCoinRefund && response.coin_units_per_coin !== HUNDREDTH_COIN_UNIT && response.refund_amount != null)
         setAmount(String(amountToCoinNumber(response.refund_amount)))
       setQuote(response)
     } catch (cause: any) {
@@ -169,7 +175,7 @@ export default function RefundDialog({
         } catch (nested: any) { if (current(id)) setError(nested.message || "逐段退款核对暂不可用。") }
       } else
       if (
-        initialize && !preciseGiftRefund &&
+        initialize && !preciseGiftOrder &&
         ["SUBSIDY_NEGOTIATION_REQUIRED", "REFUND_LEDGER_INCOMPLETE"].includes(
           code
         )
@@ -219,7 +225,7 @@ export default function RefundDialog({
   }, [])
   const eligible = subsidy
     ? quote?.recovery_available
-    : quote?.eligible && !quote?.evidence_error && !quote?.shortfalls?.length
+    : quote?.eligible && !quote?.evidence_error && !quote?.shortfalls?.length && !giftCaseRequired
   return (
     <MutationDialog
       contentClassName="admin-order-refund-dialog sm:max-w-[1120px]"
@@ -296,11 +302,12 @@ export default function RefundDialog({
         }
         try {
           if (reviewWalletCredit) {
+            const giftAmount = giftRefund?.amount ?? quote.refund_amount
             await reviewedMixedRefund({path: `/admin${target}`, order_id: order.id, reason: reason.trim(),
               client_request_id: intent, plan_token: quote.plan_token,
-              wallet_credit_amount: preciseGiftRefund ? quote.refund_amount : quote.wallet_credit_amount,
+              wallet_credit_amount: preciseGiftRefund ? giftAmount : quote.wallet_credit_amount,
               coin_units_per_coin: HUNDREDTH_COIN_UNIT,
-              ...(preciseGiftRefund ? {refund_amount: quote.refund_amount} : {}),
+              ...(preciseGiftRefund ? {refund_amount: giftAmount} : {}),
               ...(quote.points_full_refund ? {points_hundredths: quote.refund_points_hundredths} : {})}, false)
           } else {
             await request({url: target, method: "POST", data})
@@ -401,9 +408,9 @@ export default function RefundDialog({
                   ]}
                 />
               </>
-            ) : mixedFullRefund ? (
+            ) : mixedFullRefund || giftFullRefund ? (
               <p className="text-sm" role="status">
-                按原资金批次全退 {amountToXaCoin(quote?.wallet_credit_amount, HUNDREDTH_COIN_UNIT)} {coinUnit()}
+                按原资金批次全退 {amountToXaCoin(giftFullRefund ? giftRefund.amount : quote?.wallet_credit_amount, HUNDREDTH_COIN_UNIT)} {coinUnit()}
                 {quote?.points_full_refund ? `，同时退回 ${quote.refund_points_hundredths / 100} 积分` : ""}。
               </p>
             ) : (
@@ -568,9 +575,11 @@ export default function RefundDialog({
                 {quote.payment_source_note && <p className="text-sm">{quote.payment_source_note}</p>}
                 <p className="text-sm">{quote.reason}。资金和押金可用性仍需执行前重新核对。</p>
               </> : <RecoveryTable rows={quote.recoveries || []} units={quote.coin_units_per_coin} />}
+              {rounding !== null && <p className="text-sm">预计归门店的取整差额 {rounding}</p>}
               {!eligible && (
                 <Feedback
                   message={
+                    (giftCaseRequired ? `请从售后 #${giftRefund.aftersaleId} 的「退款并结案」继续。` : "") ||
                     (segmentMode ? quote.reason : quote.evidence_error) ||
                     "当前方案不能提交；请核对追回缺口、收益来源或平台可用余额。"
                   }
@@ -644,7 +653,10 @@ function RecoveryTable({ rows, units }: { rows: Row[]; units?: CoinUnitsPerCoin 
           label,
           render: (row: Row) => `${amountToXaCoin(row[key], units)} ${coinUnit()}`,
         })),
-        { key: "explanation", label: "核对说明" },
+        { key: "explanation", label: "核对说明", render: (row) => {
+          const rounding = refundRoundingText(row.rounding_to_store_amount, units)
+          return <>{row.explanation}{rounding !== null && <p>陪玩承担的取整差额 {rounding}</p>}</>
+        } },
       ]}
     />
   )

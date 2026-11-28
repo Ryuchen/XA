@@ -3,7 +3,7 @@ import {
   RecordSection as FormSection,
   RecordHeading as PageHeader,
 } from "./OrderRecordVisual"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, orderRefundRemaining, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, orderRefundRemaining, refundRoundingText, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import PrivateImage from "@/components/PrivateImage"
 import RoomCompletionRequests from "@/components/RoomCompletionRequests"
@@ -865,9 +865,12 @@ function OrderDetail({
                               )}
                               {refund.deposit_deduction != null && refund.wallet_deduction != null && (
                                 <p>
-                                  可用钱包扣款 {amountToXaCoin(refund.wallet_deduction, refund.recovered_coin_units_per_coin)} {coinUnit()}
-                                  {" · "}现金押金扣款 {amountToXaCoin(refund.deposit_deduction, refund.recovered_coin_units_per_coin)} {coinUnit()}
+                                  可用钱包扣款 {amountToXaCoin(refund.wallet_deduction, refund.deduction_coin_units_per_coin ?? refund.recovered_coin_units_per_coin)} {coinUnit()}
+                                  {" · "}现金押金扣款 {amountToXaCoin(refund.deposit_deduction, refund.deduction_coin_units_per_coin ?? refund.recovered_coin_units_per_coin)} {coinUnit()}
                                 </p>
+                              )}
+                              {refund.rounding_to_store != null && (
+                                <p>取整差额已入门店 {refundRoundingText(refund.rounding_to_store.amount, refund.rounding_to_store.coin_units_per_coin) ?? "待核对"}</p>
                               )}
                             </article>
                           )

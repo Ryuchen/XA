@@ -22,6 +22,7 @@ import {
   providerOrderActions,
   providerOrderPresentation,
   providerRefundIncomeUnits,
+  refundRoundingText,
   providerReportDestination,
   mutateAndReload,
   orderBusinessDetails,
@@ -128,6 +129,7 @@ type Refund = {
   referral_net_income?: number | null
   remaining_frozen_amount?: number | null
   income_breakdown_unavailable?: boolean
+  records?: { id: number; rounding_to_store_amount?: number }[]
 }
 type SegmentSubmission = {
   version: number
@@ -304,6 +306,10 @@ export function RefundSummary({ refund }: { refund: Refund }) {
             </p>
           )
       )}
+      {refund.records?.map((record) => {
+        const rounding = refundRoundingText(record.rounding_to_store_amount, refund.income_coin_units_per_coin)
+        return rounding !== null && <p key={record.id}>退款 #{record.id} · 本人承担的取整差额归门店 {rounding}</p>
+      })}
       {(incomeUnits == null || refund.income_breakdown_unavailable) && (
         <p>收益明细待核对，请查看钱包流水或联系客服。</p>
       )}

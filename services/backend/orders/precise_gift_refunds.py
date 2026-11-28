@@ -371,6 +371,8 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
               'remaining_after_refund': remaining - amount, 'full_refund': amount == remaining,
               'recovery_total': amount - funded_amount, 'referral_store_funding': funded_amount,
               'recoveries': recoveries, 'shortfalls': shortfalls,
+              'gift_wallet_refund': {'full_refund_only': legacy,
+                                     'aftersale_id': cutover['case'][0] if cutover and cutover['case'] else None},
               'plan_token': signing.dumps(signed, salt=PLAN_SALT, compress=True)}
     if rounding:
         public['rounding_to_store_amount'] = rounding

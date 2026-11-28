@@ -1857,6 +1857,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 quote = ok(operator.get(preview_path))
                 self.assertEqual((quote['eligible'], quote['refund_amount'], quote['referral_store_funding'],
                                   quote['rounding_to_store_amount']), (True, 21100, 0, 20))
+                self.assertEqual(quote['gift_wallet_refund'], {'full_refund_only': True, 'aftersale_id': case['id']})
+                provider_plan = next(row for row in quote['recoveries'] if row['role'] == 'PROVIDER')
+                self.assertEqual(provider_plan['rounding_to_store_amount'], 20)
                 request = {'refund_amount': 21100, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
                            'resolution': '退清历史即时礼物本金', 'client_request_id': 'legacy-gift-no-referral-refund'}
                 direct = {'refund_amount': 21100, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
@@ -1880,8 +1883,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, deposit_start + 20 - deposit)
                 row = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records'][0]
                 self.assertEqual((row['rounding_to_store']['amount'], row.get('deposit_deduction', 0)), (20, deposit))
+                self.assertEqual(row['rounding_to_store']['coin_units_per_coin'], 100)
                 self.assertIsNone(row['referral_store_funding'])
                 if deposit:
+                    self.assertEqual(row['deduction_coin_units_per_coin'], 100)
                     self.assertEqual(refund.deposit_deficits.get().amount_hundredths, deposit)
                 self.assertTrue(pause_wallet_writes('legacy-gift-no-referral-replay'))
                 self.assertEqual(ok(operator.post(path, request, format='json'))['status'], 'REFUNDED')
@@ -2023,7 +2028,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual((quote['eligible'], quote['coin_units_per_coin'], quote['refund_amount'],
                               quote['recovery_total'], quote['referral_store_funding']),
                              (True, 100, refund_credit, provider_recovery + shop_recovery, paid_referral * 10))
+            self.assertEqual(quote['gift_wallet_refund'], {'full_refund_only': True, 'aftersale_id': case['id']})
             self.assertEqual(quote.get('rounding_to_store_amount', 0), rounding)
+            if not rounding:
+                self.assertNotIn('rounding_to_store_amount', quote)
             if use_cash_deposit:
                 provider_plan = next(item for item in quote['recoveries'] if item['role'] == 'PROVIDER')
                 self.assertEqual((provider_plan['available_required'], provider_plan['deposit_amount']),
@@ -2645,6 +2653,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             def confirmation(amount, episode):
                 quote = ok(operator.get(quote_path, {'refund_amount': amount, 'coin_units_per_coin': 100}))
                 self.assertTrue(quote['eligible'], quote)
+                self.assertEqual(quote['gift_wallet_refund'], {'full_refund_only': False, 'aftersale_id': None})
+                self.assertNotIn('rounding_to_store_amount', quote)
                 return {'refund_amount': amount, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
                         'resolution': '按原本金及收益办理', 'client_request_id': f'precise-gift-case-refund-{episode}'}
 

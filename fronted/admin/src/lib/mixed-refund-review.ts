@@ -14,6 +14,17 @@ type MixedRefund = {
   points_hundredths?: number
 }
 
+export function giftWalletRefundQuote(quote: Record<string, any> | null, isGift: boolean) {
+  const proof = quote?.gift_wallet_refund
+  if (proof === undefined || quote === null) return null
+  if (!isGift || quote.coin_units_per_coin !== HUNDREDTH_COIN_UNIT ||
+      !Number.isSafeInteger(quote.refund_amount) || quote.refund_amount <= 0 ||
+      typeof proof?.full_refund_only !== "boolean" || (proof.full_refund_only && quote.full_refund !== true) ||
+      (proof.aftersale_id !== null && (!Number.isSafeInteger(proof.aftersale_id) || proof.aftersale_id <= 0)))
+    throw new Error("礼物退款试算金额或售后凭证待核对。")
+  return { amount: quote.refund_amount, fullRefundOnly: proof.full_refund_only, aftersaleId: proof.aftersale_id }
+}
+
 export function pendingMixedRefund(orderId: number): MixedRefund | null {
   for (const review of pendingReviews()) {
     const value = review.originalPayload as MixedRefund | undefined

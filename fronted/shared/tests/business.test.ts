@@ -21,6 +21,7 @@ import {
   providerMessageDestination,
   providerOrderActions,
   providerOrderPresentation,
+  refundRoundingText,
   orderRefundRemaining,
   schedulePendingOrderRefresh,
   bossOrderStatusText,
@@ -969,6 +970,16 @@ test("report presentation keeps resolved aftersales, actual net earnings and set
     true,
   );
   assert.match(result.settlementNotice, /等待/);
+});
+
+test("refund rounding display uses the evidence unit and distinguishes a positive tail from zero", () => {
+  assert.equal(refundRoundingText(20, 100), "0 浪花（不足 1 浪花）");
+  assert.equal(refundRoundingText(20, 10), "2 浪花");
+  assert.equal(refundRoundingText(0, 100), "0 浪花");
+  assert.equal(refundRoundingText(20, undefined), "待核对");
+  assert.equal(refundRoundingText(20, 20), "待核对");
+  assert.equal(refundRoundingText(-20, 100), "待核对");
+  assert.equal(refundRoundingText(undefined, 100), null);
 });
 
 test("provider order and report use verified hundredths for the provider's own share", () => {
