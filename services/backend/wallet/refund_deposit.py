@@ -243,6 +243,11 @@ def direct_deficit_debit(deficit, platform, *, lock=False):
 
 def _verify_direct_deficit(deficit, platform, *, lock=True):
     direct_deficit_debit(deficit, platform, lock=lock)
+    if deficit.addon_refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS:
+        from orders.points_native_addon_refund import original_receipt
+
+        if not original_receipt(deficit.addon_refund.proposal, deficit.addon_refund):
+            raise ValueError('积分加购退款的原押金缺口凭证待核对')
     repayments = deficit.repayments.select_related('application__source_transaction',
         'provider_transaction__wallet', 'store_transaction')
     repayments = list(repayments.select_for_update() if lock else repayments)
@@ -384,19 +389,23 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from orders.financial_lock import lock_order_money
     lock_order_money()
     addon = isinstance(refund, OrderAddonRefund)
+    native_addon = False
     if addon:
         from orders.ordinary_addon_production import eligible as ordinary_addon_eligible
         production_addon = ordinary_addon_eligible(order, allow_open=True)
         from orders.ordinary_refunded_team_handover import is_posting_refund
         production_addon = production_addon or is_posting_refund(refund)
         from orders.points_business_access import permits
+        from orders.points_service_payment import uses_native_payment
         points_addon = permits(order, phase='refund', kind='addon')
-        if not (getattr(settings, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING', False) or production_addon or points_addon):
+        native_addon = units == COIN_HUNDREDTHS and uses_native_payment(order)
+        if not (getattr(settings, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING', False)
+                or production_addon or points_addon or native_addon):
             raise ValueError('加购退款押金扣款尚未开放')
         refund = OrderAddonRefund.objects.select_for_update().select_related('proposal').get(pk=refund.pk, order=order)
         participant = refund.proposal.participants.filter(account_id=profile.account_id).first()
         if (refund.proposal.status != 'ACCEPTED' or refund.proposal.payment_id != refund.payment_id
-                or not participant or participant.deposit_deduction != amount):
+                or not participant or (not native_addon and participant.deposit_deduction != amount)):
             raise ValueError('加购退款协议或押金承担不一致')
     else:
         refund = OrderRefund.objects.select_for_update().get(pk=refund.pk, order=order)
@@ -406,7 +415,7 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from orders.points_service_payment import needs_integrated_processing
     points_refund = not addon and needs_integrated_processing(order)
     if units == COIN_HUNDREDTHS:
-        if addon or points_refund:
+        if (addon and not native_addon) or points_refund:
             raise ValueError('当前退款资金尚未接通百分位直接扣押金')
         allowed_amount = convert_coin_units(allowed_amount, LEGACY_COIN_UNITS, units)
     if points_refund:
@@ -480,6 +489,9 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     wallets = [wallet] if wallet else []
     platform = get_platform_wallet(for_update=True)
     if units == COIN_HUNDREDTHS:
+        if native_addon:
+            return _charge_precise_addon_deposit(refund, participant, profile, wallet, platform, amount,
+                                                operator, operator_account, cycle, key)
         return _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount,
                                             operator, operator_account, cycle, key)
     if (platform.coin_units_per_coin != LEGACY_COIN_UNITS or profile.deposit_paid_tail_hundredths
@@ -525,8 +537,7 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
 def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount, operator, operator_account, cycle, key):
     from orders.models import NegotiationExecution
     from orders.precise_negotiation import cash_deposit_recovery_allowed
-    from .cash_deposits import verify_cash_deposit_balance
-    from .deposit_amounts import deposit_pool_balance, precise_cash_deposit_ready
+    from .deposit_amounts import precise_cash_deposit_ready
 
     execution = NegotiationExecution.objects.select_related('proposal', 'customer_transaction').filter(refund=refund).first()
     if (not execution or execution.proposal.status != 'ACCEPTED' or execution.operator_id != operator_account.pk
@@ -545,6 +556,56 @@ def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amoun
             or debit.reversal_of_id or debit.reversals.exists() for debit in deductions)
             or amount - sum(debit.amount for debit in deductions) != term['burden_units'] - term['original_income_units']):
         raise ValueError('百分位退款的现金押金承担与原确认金额不一致')
+    return _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key)
+
+
+def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform, amount,
+                                  operator, operator_account, cycle, key):
+    from rest_framework.exceptions import ValidationError
+    from orders.addon_refund import _wallet_execution_receipt
+    from orders.points_native_addon import refund_scope_matches
+    from orders.points_native_addon_refund import cash_deposit_wallet_evidence, legacy_supplement
+    from orders.precise_addon import verify_pending_plan, verify_precise_refund_decisions
+    from orders.refunds import current_refund_staff
+    from .deposit_amounts import precise_cash_deposit_ready
+    from .refund_recovery_order import enabled as recovery_enabled
+
+    order, payment, proposal = refund.order, refund.payment, refund.proposal
+    intent = payment.intent
+    current_refund_staff(operator_account)
+    if (not recovery_enabled() or not refund_scope_matches(order, payment, proposal.case)
+            or payment.coin_units_per_coin != COIN_HUNDREDTHS or refund.buyer_coin_units_per_coin != COIN_HUNDREDTHS
+            or not wallet or not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS or wallet.balance
+            or (profile.user_id, profile.account_id, cycle) != (order.provider_id, intent.provider_id,
+                                                                intent.segment.provider_business_cycle)
+            or not platform.is_active or platform.coin_units_per_coin != COIN_HUNDREDTHS
+            or not precise_cash_deposit_ready(profile)
+            or not _wallet_execution_receipt(proposal, refund, verify_payment=False)):
+        raise ValueError('积分加购退款的原确认或现金押金待核对')
+    earlier = payment.refund_records.filter(buyer_transaction_id__lt=refund.buyer_transaction_id)
+    try:
+        plan = verify_pending_plan(proposal, refunded_before=sum(earlier.values_list('amount', flat=True)))
+        if not plan or plan['version'] != 5:
+            raise ValidationError('原确认未包含押金承担')
+        decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
+        verify_precise_refund_decisions(proposal, decisions, before=refund.buyer_transaction.created_at)
+        wallet_amount, deposit_amount, debit, zero = cash_deposit_wallet_evidence(
+            refund, participant, plan['wallet_or_deposit_deduction'])
+    except ValidationError as exc:
+        raise ValueError('积分加购退款的原签名承担待核对') from exc
+    if (amount != deposit_amount or (debit or zero).wallet_id != wallet.pk
+            or refund.rounding_surplus or participant.burden != refund.amount
+            or (refund.wallet_deduction, refund.deposit_deduction) != legacy_supplement(refund.amount,
+                (refund.addon_pending_deduction, refund.main_pending_deduction), wallet_amount, deposit_amount)):
+        raise ValueError('积分加购退款的现金押金承担与原确认金额不一致')
+    return _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key)
+
+
+def _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key):
+    from orders.models import OrderAddonRefund
+    from .cash_deposits import verify_cash_deposit_balance
+    from .deposit_amounts import deposit_pool_balance
+
     verify_cash_deposit_balance(profile, wallet, platform)
     pool = deposit_pool_balance(platform)
     if amount > profile.deposit_paid_hundredths or amount > pool or platform.balance < pool:
@@ -555,11 +616,13 @@ def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amoun
     profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(
         profile.deposit_paid_hundredths - amount, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
     profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
-    debit = Transaction.objects.create(wallet=platform, order=order, amount=-amount, coin_units_per_coin=COIN_HUNDREDTHS,
+    addon = isinstance(refund, OrderAddonRefund)
+    debit = Transaction.objects.create(wallet=platform, order_id=refund.order_id, amount=-amount, coin_units_per_coin=COIN_HUNDREDTHS,
         deposit_owner_id=profile.account_id, deposit_business_cycle=cycle, tx_type='DEPOSIT_INCOME',
         balance_before=before, balance_after=platform.balance, operator=operator, operator_account=operator_account,
-        remark=f'退款 {refund.pk} 直接扣陪玩押金')
-    return RefundDepositDeficit.objects.create(refund=refund, profile=profile, account_id=profile.account_id,
+        remark=f'{"加购" if addon else ""}退款 {refund.pk} 直接扣陪玩押金')
+    return RefundDepositDeficit.objects.create(**({'addon_refund': refund} if addon else {'refund': refund}),
+        profile=profile, account_id=profile.account_id,
         account_business_cycle=cycle, amount=amount, coin_units_per_coin=COIN_HUNDREDTHS, remaining=amount,
         remaining_coin_units_per_coin=COIN_HUNDREDTHS, source_store_transaction=debit, source_kind='DIRECT', direct_key=key)
 

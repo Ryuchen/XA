@@ -142,7 +142,7 @@ def refund_share_income_projection(payment, deductions):
     return (original - used) // (COIN_HUNDREDTHS // LEGACY_COIN_UNITS)
 
 
-def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
+def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, allow_cash_deposit=False):
     split = original_principal_split(payment)
     multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
     if split is None:
@@ -171,8 +171,11 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
                           - max(previously_refunded - split['provider_income'], 0), 0)
         main = min(raw - addon, main_before)
         if raw > addon + main:
-            plan.update(version=4, main_pending_deduction=main, main_income_before=main_before,
-                        wallet_deduction=raw - addon - main)
+            plan.update(main_pending_deduction=main, main_income_before=main_before)
+            if allow_cash_deposit:
+                plan.update(version=5, wallet_or_deposit_deduction=raw - addon - main)
+            else:
+                plan.update(version=4, wallet_deduction=raw - addon - main)
     if contribution and addon == raw:
         plan.update(version=3, prior_cross_deduction_id=contribution.pk,
                     addon_deductions=[[payment.pk, payment.intent.segment_id, raw]])
@@ -184,9 +187,10 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None):
 
 
 def verify_pending_plan(proposal, *, refunded_before=None):
-    expected = precise_pending_plan(proposal.payment, proposal.amount, refunded_before=refunded_before,
-                                    before=proposal.created_at)
     recorded = proposal.precise_pending_plan
+    expected = precise_pending_plan(proposal.payment, proposal.amount, refunded_before=refunded_before,
+                                    before=proposal.created_at,
+                                    allow_cash_deposit=isinstance(recorded, dict) and recorded.get('version') == 5)
     if recorded != expected or (expected and (
             any(type(value) is not int for key, value in recorded.items() if key != 'addon_deductions')
             or any(type(value) is not int for line in recorded.get('addon_deductions', []) for value in line))):
@@ -337,6 +341,24 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
     return addon_pending, amount - addon_pending
 
 
+def cash_refund_terms_digest(proposal, plan):
+    if not isinstance(plan, dict) or plan.get('version') != 5:
+        return ''
+    from stores.context import current_store
+    from .points_addon_receipt_usage import digest
+
+    return digest({'store': current_store().slug, 'proposal': proposal.pk, 'case': proposal.case_id,
+                   'case_opened_at': proposal.case_opened_at.isoformat(), 'case_request_id': proposal.case_request_id,
+                   'plan': plan, 'sources': proposal.source_plan, 'explanation': proposal.explanation})
+
+
+def verify_cash_refund_decisions(proposal, plan):
+    expected = cash_refund_terms_digest(proposal, plan)
+    if any(recorded != (expected if accepted is not None else '')
+           for accepted, recorded in proposal.decisions.values_list('accepted', 'cash_terms_digest')):
+        raise ValidationError('百分位加购原押金承担确认凭证待核对')
+
+
 def verify_precise_refund_decisions(proposal, decisions, *, before):
     intent = proposal.payment.intent
     decision_times = [row[3] for row in decisions]
@@ -346,6 +368,7 @@ def verify_precise_refund_decisions(proposal, decisions, *, before):
             or not proposal.created_at <= at <= before for at in decision_times)
             or max(decision_times) != proposal.accepted_at):
         raise ValidationError('百分位加购原双方确认及时间待核对')
+    verify_cash_refund_decisions(proposal, proposal.precise_pending_plan)
 
 
 def verify_refund_episode(payment, refund, *, next_opened_at=None):

@@ -109,11 +109,11 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
                 for person in refund.proposal.participants.filter(main_pending_deduction__gt=0):
                     main_deductions[person.account_id] += person.main_pending_deduction
                     deduction_events.append((person.account_id, refund.created_at))
-            if refund.deposit_deduction:
+            if refund.deposit_deduction or (native and refund.deposit_deficits.exists()):
                 from wallet.models import RefundDepositDeficit, get_platform_wallet
                 from wallet.refund_deposit import _verify_direct_deficit
                 deficits = list(RefundDepositDeficit.objects.select_related('profile').filter(addon_refund=refund))
-                if sum(row.amount for row in deficits) != refund.deposit_deduction:
+                if not native and sum(row.amount for row in deficits) != refund.deposit_deduction:
                     raise PointsFundingPlanError('加购退款押金扣减记录待核对')
                 try:
                     for deficit in deficits:
@@ -131,7 +131,7 @@ def include_paid_addons(order, main_plan, *, allow_unassigned=False, allow_open_
             net_principal = exact['amount'] - exact['returned_amount']
             if (payment.handovers.exists() or len(responsibilities) != int(bool(net_principal))
                     or sources['PREPAID'] != net_principal
-                    or (net_principal + exact['wallet_recovery'] + exact['main_pending_deduction']
+                    or (net_principal + exact['external_recovery'] + exact['main_pending_deduction']
                         != exact['provider_income'] + exact['shop_income'])
                     or sources['GIFT'] or sources['COMPENSATION']):
                 raise PointsFundingPlanError('积分加购的百分位资金待核对')

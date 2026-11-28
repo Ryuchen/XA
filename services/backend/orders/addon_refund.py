@@ -348,7 +348,8 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
     precise_plan = None
     unverified_precise_plan = False
     if requires_precise_refund_receipt(payment) or principal_receipt:
-        from .precise_addon import pending_refund_deductions, refundable, verify_pending_plan, verify_precise_refund_decisions
+        from .precise_addon import (pending_refund_deductions, refundable, verify_cash_refund_decisions,
+                                    verify_pending_plan, verify_precise_refund_decisions)
         earlier = (payment.refund_records.filter(buyer_transaction_id__lt=refund.buyer_transaction_id) if executed
                    else payment.refund_records.filter(created_at__lt=proposal.created_at))
         try:
@@ -363,6 +364,8 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 if not executed and proposal.status == 'ACCEPTED':
                     decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
                     verify_precise_refund_decisions(proposal, decisions, before=timezone.now())
+                elif not executed:
+                    verify_cash_refund_decisions(proposal, precise_plan)
         except ValidationError:
             precise_plan = None
             unverified_precise_plan = True
@@ -448,6 +451,10 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 for share in person['share_plan']
             ]
         if precise_plan:
+            if precise_plan['version'] == 5 and is_provider and not executed:
+                from .precise_addon import cash_refund_terms_digest
+
+                data['cash_deposit_consent_token'] = cash_refund_terms_digest(proposal, precise_plan)
             cross = uses_raw_deductions(precise_plan)
             own = precise_plan['addon_pending_deduction']
             if cross:
@@ -461,6 +468,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                 person['main_pending_deduction_raw'] = precise_plan['main_pending_deduction']
                 if precise_plan['version'] == 4:
                     person['wallet_deduction_raw'] = precise_plan['wallet_deduction']
+                if precise_plan['version'] == 5:
+                    person['wallet_or_deposit_deduction_raw'] = precise_plan['wallet_or_deposit_deduction']
+                    if executed:
+                        person['wallet_deduction_raw'] = -refund.provider_transaction.amount if refund.provider_transaction_id else 0
+                        person['deposit_deduction_raw'] = (precise_plan['wallet_or_deposit_deduction']
+                                                           - person['wallet_deduction_raw'])
                 for share in person['share_plan']:
                     if share['segment_id'] == precise_plan['segment_id']:
                         share['income'] = precise_plan['provider_income_before']
@@ -478,6 +491,7 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
         for person in data['participants']:
             person['addon_pending_deduction_raw'] = person['main_pending_deduction_raw'] = None
             person['wallet_deduction_raw'] = None
+            person['deposit_deduction_raw'] = None
             person['addon_deductions'] = None
             for share in person['share_plan']:
                 share['income'] = None
@@ -569,9 +583,10 @@ class StaffAddonRefundProposalView(APIView):
         precise_plan = None
         if units != LEGACY_COIN_UNITS:
             from .precise_addon import pending_refund_deductions, precise_pending_plan, refundable
+            from .points_native_addon_refund import allows_cash_deposit
             if pending_refund_deductions(payment, amount) is None or not refundable(order, payment, case=case):
                 raise ValidationError('须在当前售后轮次按原付款退款，并由原履约人的加购和主单待结收益覆盖')
-            precise_plan = precise_pending_plan(payment, amount)
+            precise_plan = precise_pending_plan(payment, amount, allow_cash_deposit=allows_cash_deposit(payment))
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible
@@ -736,8 +751,8 @@ class UserAddonRefundProposalView(APIView):
     @transaction.atomic
     @scoped_addon_refund_action
     def post(self, request, order_id, payment_id, proposal_id):
-        if (not isinstance(request.data, Mapping) or set(request.data) != {'accepted'}
-                or type(request.data['accepted']) is not bool):
+        if (not isinstance(request.data, Mapping) or set(request.data) - {'accepted', 'cash_deposit_consent_token'}
+                or type(request.data.get('accepted')) is not bool):
             raise ValidationError('请选择同意或拒绝')
         if not self._visible(request, order_id, payment_id, proposal_id):
             return Response({'code': 404, 'msg': '方案不存在'}, status=404)
@@ -756,8 +771,12 @@ class UserAddonRefundProposalView(APIView):
                 or proposal.amount > _remaining(payment)
                 or proposal.source_plan != _source_plan(payment, proposal.amount)):
             raise ValidationError('加购退款金额已变化，请联系客服')
-        from .precise_addon import has_other_paid_addons, pending_refund_deductions, refundable, verify_pending_plan
-        verify_pending_plan(proposal)
+        from .precise_addon import (cash_refund_terms_digest, has_other_paid_addons, pending_refund_deductions,
+                                    refundable, verify_pending_plan)
+        plan = verify_pending_plan(proposal)
+        terms_digest = cash_refund_terms_digest(proposal, plan)
+        if decision.role == 'PROVIDER' and request.data.get('cash_deposit_consent_token', '') != terms_digest:
+            raise AddonRefundProposalConflict('押金补足方案须按当前条款确认，请刷新原方案')
         from .points_service_payment import uses_native_payment
         if payment.coin_units_per_coin == COIN_HUNDREDTHS and (
                 uses_native_payment(order) or payment.intent.gift or payment.intent.compensation
@@ -771,8 +790,8 @@ class UserAddonRefundProposalView(APIView):
         require_current(proposal, saved)
         from .points_transfer_zero_addon_settlement import guard_unpaid_participants_locked
         guard_unpaid_participants_locked(payment, saved)
-        decision.accepted, decision.decided_at = accepted, timezone.now()
-        decision.save(update_fields=['accepted', 'decided_at'])
+        decision.accepted, decision.decided_at, decision.cash_terms_digest = accepted, timezone.now(), terms_digest
+        decision.save(update_fields=['accepted', 'decided_at', 'cash_terms_digest'])
         if not accepted:
             proposal.status = 'REJECTED'
         elif not proposal.decisions.filter(accepted__isnull=True).exists():

@@ -118,6 +118,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
 
 def _unlinked_native_addon_refund_orders(start, end, linked_ids):
     from orders.points_service_payment import uses_native_payment
+    from wallet.models import RefundDepositDeficit
 
     prefix, credit_suffix, debit_suffix = '订单 ', ' 加购退款', ' 加购退款承担'
     related = OrderAddonRefund.objects.filter(provider_transaction__created_at__gte=start,
@@ -127,7 +128,14 @@ def _unlinked_native_addon_refund_orders(start, end, linked_ids):
         created_at__gte=start, created_at__lt=end, remark__startswith=prefix).exclude(
         pk__in=linked_ids).exclude(pk__in=related).values_list('remark', flat=True)
     numbers = {remark.removeprefix(prefix).removesuffix(debit_suffix).removesuffix(credit_suffix) for remark in remarks}
-    return {order.pk for order in Order.objects.filter(order_no__in=numbers, direct_payment__isnull=True)
+    deposit_ids = RefundDepositDeficit.objects.filter(addon_refund__isnull=False,
+        source_store_transaction__created_at__gte=start, source_store_transaction__created_at__lt=end
+        ).values_list('source_store_transaction_id', flat=True)
+    deposit_orders = Transaction.objects.filter(order__isnull=False, tx_type=Transaction.TxType.DEPOSIT_INCOME,
+        status=Transaction.Status.SUCCESS, created_at__gte=start, created_at__lt=end, remark__startswith='加购退款 ',
+        remark__endswith=' 直接扣陪玩押金').exclude(pk__in=deposit_ids).values_list('order_id', flat=True)
+    return {order.pk for order in Order.objects.filter(Q(order_no__in=numbers) | Q(pk__in=deposit_orders),
+                                                      direct_payment__isnull=True)
             if uses_native_payment(order)}
 
 

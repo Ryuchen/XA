@@ -4,7 +4,7 @@ import test from "node:test"
 import * as bossScope from "../../../boss/src/business/addon-refund-scope.ts"
 import * as providerScope from "./addon-refund-scope.ts"
 
-type ScopeModule = Omit<typeof providerScope, "ownAddonRefundWalletDebit">
+type ScopeModule = Omit<typeof providerScope, "ownAddonRefundDeductions">
 type Proposal = providerScope.AddonRefundProposal
 
 function memoryStorage(initial: Record<string, string> = {}) {
@@ -79,7 +79,7 @@ test("陪玩确认绑定已核对的百分位钱包扣款金额", async () => {
   })
   const reviewed = withWalletDebit(1)
   const rows = providerScope.proposalScope(reviewed, "provider", 7)
-  const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundWalletDebit(reviewed, "provider", 7))
+  const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundDeductions(reviewed, "provider", 7))
   const changed = clientWith(() => withWalletDebit(2))
   const same = clientWith(() => reviewed, () => ({ ...reviewed, decisions: reviewed.decisions.map(row =>
     row.account_id === 7 ? { ...row, accepted: true } : row) }))
@@ -90,6 +90,30 @@ test("陪玩确认绑定已核对的百分位钱包扣款金额", async () => {
   assert.equal(changed.posts.length, 0)
   await providerScope.recordAddonRefundDecision({ ...args, client: same.client })
   assert.equal(same.posts.length, 1)
+})
+
+test("陪玩确认分辨只扣钱包和由押金补足的方案", async () => {
+  const share = { account_id: 7, share_plan: [{ segment_id: 101, basis: 500, refund_basis: 300, burden: 300 }] }
+  const token = "a".repeat(64)
+  const reviewed = proposal({ coin_units_per_coin: 100, cash_deposit_consent_token: token,
+    participants: [{ ...share, wallet_or_deposit_deduction_raw: 196 }] })
+  const rows = providerScope.proposalScope(reviewed, "provider", 7)
+  const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundDeductions(reviewed, "provider", 7))
+  const changed = clientWith(() => ({ ...reviewed, participants: [{ ...share, wallet_deduction_raw: 196 }] }))
+  await assert.rejects(providerScope.recordAddonRefundDecision({ client: changed.client, storage: memoryStorage(),
+    key: "decision", orderId: 5, accountId: 7, role: "provider", scopeKey,
+    decision: { paymentId: 11, proposalId: 21, accepted: true } }), /押金补足已变化/)
+  assert.equal(changed.posts.length, 0)
+  const same = clientWith(() => reviewed, () => ({ ...reviewed, decisions: reviewed.decisions.map(row =>
+    row.account_id === 7 ? { ...row, accepted: true } : row) }))
+  await providerScope.recordAddonRefundDecision({ client: same.client, storage: memoryStorage(), key: "decision",
+    orderId: 5, accountId: 7, role: "provider", scopeKey, decision: { paymentId: 11, proposalId: 21, accepted: true } })
+  assert.deepEqual(same.posts.map(row => row.payload), [{ accepted: true, cash_deposit_consent_token: token }])
+  const executed = { ...reviewed, refund_executed: true,
+    participants: [{ ...share, wallet_or_deposit_deduction_raw: 196, wallet_deduction_raw: 71, deposit_deduction_raw: 125 }] }
+  assert.deepEqual(providerScope.proposalScope(executed, "provider", 7), rows)
+  executed.participants[0].deposit_deduction_raw = 124
+  assert.throws(() => providerScope.proposalScope(executed, "provider", 7), /押金补足暂无法核对/)
 })
 
 for (const [name, scope] of implementations) {

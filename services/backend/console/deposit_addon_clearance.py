@@ -219,14 +219,20 @@ def addon_clearance(profile, wallet, *, now=None):
         buyer = refund.buyer_transaction
         debit = person.provider_transaction
         plan = refund.proposal.precise_pending_plan
-        native_wallet = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') == 4)
-        if native_wallet:
+        native = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') in (4, 5))
+        if native:
             from orders.addon_refund import _execution_receipt
 
             if not _execution_receipt(refund.proposal, refund):
                 needs_review = True
                 continue
-        wallet_due = plan['wallet_deduction'] if native_wallet else person.wallet_deduction
+        native_deposit = native and plan['version'] == 5
+        if native_deposit:
+            wallet_due = -debit.amount if debit else 0
+            deposit_due = plan['wallet_or_deposit_deduction'] - wallet_due
+        else:
+            wallet_due = plan['wallet_deduction'] if native else person.wallet_deduction
+            deposit_due = person.deposit_deduction
         deficits = list(RefundDepositDeficit.objects.filter(addon_refund=refund, profile=profile,
             account_id=account_id).select_related('source_store_transaction__wallet__user'))
         if (refund.proposal.payment_id != refund.payment_id or refund.payment.intent.order_id != refund.order_id
@@ -238,7 +244,7 @@ def addon_clearance(profile, wallet, *, now=None):
                 or not refund.matches_buyer_credit_amount() or buyer.balance_after != buyer.balance_before + buyer.amount
                 or buyer.reversal_of_id or buyer.reversals.exists()
                 or bool(debit) != bool(wallet_due)
-                or len(deficits) != (1 if person.deposit_deduction else 0)
+                or len(deficits) != bool(deposit_due)
                 or not refund.created_at or timezone.is_naive(refund.created_at)
                 or refund.created_at > now or refund.created_at < refund.payment.paid_at):
             needs_review = True
@@ -254,7 +260,7 @@ def addon_clearance(profile, wallet, *, now=None):
             from django.conf import settings
             deficit = deficits[0]
             source = deficit.source_store_transaction
-            if (deficit.source_kind != 'DIRECT' or deficit.amount != person.deposit_deduction
+            if (deficit.source_kind != 'DIRECT' or deficit.amount != deposit_due
                     or not source or source.order_id != refund.order_id
                     or source.deposit_owner_id != account_id
                     or source.deposit_business_cycle != deficit.account_business_cycle

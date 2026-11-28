@@ -140,13 +140,17 @@ def visible_refund_payments(order, actor):
     return payments.none()
 
 
-def refundable(order, payment, *, case=None):
-    if (payment.intent.order_id != order.pk or payment.handovers.exists()
+def refund_scope_matches(order, payment, case):
+    return not (payment.intent.order_id != order.pk or order.settled_at or payment.handovers.exists()
             or payment.settlements.exists()
             or order.providers.filter(settled_at__isnull=False).exists()
             or has_additional_funding(order)
             or (case and (case.affected_provider_account_ids != [payment.intent.provider_id]
-                          or case.affected_segment_ids != [payment.intent.segment_id]))):
+                          or case.affected_segment_ids != [payment.intent.segment_id])))
+
+
+def refundable(order, payment, *, case=None):
+    if not refund_scope_matches(order, payment, case):
         return False
     try:
         from .points_native_addon_refund import credited_amount

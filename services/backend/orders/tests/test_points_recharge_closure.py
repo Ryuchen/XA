@@ -62,7 +62,7 @@ class PointsRealRechargeClosureTest(TestCase):
 
     def create_paid_order(self, *, recharge_gift=0, commission_rate=None, auto_grab=False, team_grab=False,
                           wallet_cutover=False, native_price=8000, native_point_value=2000, native_coupon_discount=0,
-                          expect_principal_shortfall=False):
+                          expect_principal_shortfall=False, cash_deposit=0):
         with store_context(self.second):
             quote_fixture.PointsServiceQuoteTest.setUp(self)
             # The shared quote fixture sets a balance directly. Replace it with
@@ -102,11 +102,19 @@ class PointsRealRechargeClosureTest(TestCase):
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
             save_points_terms(group_point_hundredths=10000, group_coin_units=native_point_value,
                               max_ratio_basis_points=5000, version=1, audit=lambda *_: None)
-            provider = make_provider(deposit_mode='EARNINGS')
+            provider = (make_provider(deposit_mode='CASH', deposit_required=cash_deposit, deposit_paid=0)
+                        if cash_deposit else make_provider(deposit_mode='EARNINGS'))
             provider_account = get_or_create_account_for_legacy_user(provider)
             provider.escort_profile.account = provider_account
             provider.escort_profile.save(update_fields=['account'])
             get_wallet(account=provider_account, user=provider)
+            if cash_deposit:
+                deposit_admin = self.native_points_staff('escort:deposit_topup')
+                received = deposit_admin.post(f'/api/admin/escorts/{provider.escort_profile.pk}/deposit-topups/', {
+                    'amount': cash_deposit, 'reason': '隔离测试。现金押金原收据', 'reference': 'NATIVE-ADDON-DEP',
+                    'client_request_id': 'native-points-addon-cash-deposit',
+                }, format='multipart')
+                self.assertEqual(received.data['code'], 0, received.data)
             if auto_grab:
                 self.configure_delta_grab()
                 if team_grab:
@@ -721,8 +729,23 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_native_points_addon_full_refund_records_sub_tenth_wallet_debit(self):
         self.exercise_native_points_addon_refunds(first_amount=2500, main_price=240, addon_price=250, commission_rate=49)
 
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_native_points_addon_full_refund_uses_cash_deposit_after_exact_available_wallet(self):
+        self.exercise_native_points_addon_refunds(first_amount=1700, commission_rate=53, cash_deposit=40000,
+                                                available_wallet=71)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_native_points_addon_full_refund_records_zero_available_wallet_before_cash_deposit(self):
+        self.exercise_native_points_addon_refunds(first_amount=2500, main_price=240, addon_price=250,
+                                                commission_rate=49, cash_deposit=40000)
+
     def exercise_native_points_addon_refunds(self, *, first_amount=500, followup=0,
-                                          main_price=150, addon_price=170, commission_rate=7):
+                                          main_price=150, addon_price=170, commission_rate=7,
+                                          cash_deposit=0, available_wallet=0):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
 
@@ -752,14 +775,17 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         addon_retained = max(addon_original_income - returned, 0)
         first_retained = max(addon_original_income - first_amount, 0)
         main_retained = max(main_original_income - max(returned - addon_original_income, 0), 0)
-        provider_wallet_due = max(returned - addon_original_income - main_original_income, 0)
+        shortfall = max(returned - addon_original_income - main_original_income, 0)
+        provider_wallet_due = available_wallet if cash_deposit else shortfall
+        deposit_due = shortfall - provider_wallet_due
         fees = (main_original + addon_paid - returned) // 100
         PlatformServiceFeeTests.authorize_store(self)
-        self.create_paid_order(commission_rate=commission_rate, wallet_cutover=True, native_price=main_price, native_point_value=10)
+        self.create_paid_order(commission_rate=commission_rate, wallet_cutover=True, native_price=main_price,
+                               native_point_value=10, cash_deposit=cash_deposit)
         with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
             player, payment, _, _ = self.buy_native_points_principal_addon(price=addon_price)
             order = self.order
-            if provider_wallet_due:
+            if shortfall:
                 assignment = order.providers.get()
                 provider_wallet = get_wallet(account=assignment.provider_account, user=assignment.provider, create=False)
 
@@ -779,7 +805,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                             from wallet.income import hold_provider_income
                             hold_provider_income(income, profile=None, hold_hours=1, deposit_percent=0)
 
-                seed_available(provider_wallet_due - 1)
+                seed_available(available_wallet if cash_deposit else provider_wallet_due - 1)
                 seed_available(500, freeze=True)
             admin = self.native_points_staff('order:view', 'order:refund', 'order:settle', 'support:edit',
                 'report:view', 'report:audit', 'order:platform_fee_view')
@@ -804,20 +830,75 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertEqual(result.data['code'], 0, result.data)
             proposal_id = result.data['data']['id']
             decision = f'/api/orders/{stem}{proposal_id}/'
-            if provider_wallet_due:
+            provider_decision = {'accepted': True}
+            if shortfall:
                 terms = player.get(decision)
                 self.assertEqual(terms.data['code'], 0, terms.data)
                 details = terms.data['data']
                 self.assertFalse(details['refund_executed'])
-                self.assertEqual((details['coin_units_per_coin'], details['participants'][0]['wallet_deduction_raw']),
-                                 (100, provider_wallet_due))
-            for actor in (self.client, player):
-                result = actor.post(decision, {'accepted': True}, format='json')
+                field = 'wallet_or_deposit_deduction_raw' if cash_deposit else 'wallet_deduction_raw'
+                self.assertEqual((details['coin_units_per_coin'], details['participants'][0][field]), (100, shortfall))
+                if cash_deposit:
+                    token = details['cash_deposit_consent_token']
+                    self.assertRegex(token, r'^[a-f0-9]{64}$')
+                    self.assertNotIn('cash_deposit_consent_token', self.client.get(decision).data['data'])
+                    self.assertEqual(player.post(decision, provider_decision, format='json').status_code, 409)
+                    self.assertEqual(player.post(decision, {**provider_decision, 'cash_deposit_consent_token': '0' * 64},
+                                                 format='json').status_code, 409)
+                    provider_decision['cash_deposit_consent_token'] = token
+                    self.assertEqual(player.post(decision, provider_decision, format='json').data['code'], 0)
+                    with transaction.atomic():
+                        payment.refund_proposals.get(pk=proposal_id).decisions.filter(role='PROVIDER').update(cash_terms_digest='')
+                        self.assertEqual(player.get(decision).status_code, 409)
+                        self.assertEqual(player.post(decision, provider_decision, format='json').status_code, 409)
+                        transaction.set_rollback(True)
+            for actor, confirmation in ((self.client, {'accepted': True}), (player, provider_decision)):
+                result = actor.post(decision, confirmation, format='json')
                 self.assertEqual(result.data['code'], 0, result.data)
             execution = f'{proposals}{proposal_id}/execute/'
             receipt_url = f'{proposals}{proposal_id}/execution-receipt/'
-            if provider_wallet_due:
+            if deposit_due:
+                from wallet.models import CashDepositTopup, get_platform_wallet
+
+                source = CashDepositTopup.objects.get()
+                initial_store_balance = get_platform_wallet().balance
+                proposal = payment.refund_proposals.get(pk=proposal_id)
+                provider_consent = proposal.decisions.get(role='PROVIDER')
+                proposal.decisions.filter(pk=provider_consent.pk).update(cash_terms_digest='')
+                try:
+                    refused = admin.post(execution, {}, format='json')
+                    self.assertEqual(refused.status_code, 400, refused.data)
+                    self.assertIn('押金承担确认凭证', refused.data['msg'])
+                    self.assertFalse(payment.refund_records.exists())
+                finally:
+                    proposal.decisions.filter(pk=provider_consent.pk).update(cash_terms_digest=token)
+                CashDepositTopup.objects.filter(pk=source.pk).update(reference_key='')
+                try:
+                    refused = admin.post(execution, {}, format='json')
+                    self.assertEqual(refused.status_code, 400, refused.data)
+                    self.assertFalse(payment.refund_records.exists())
+                    self.assertEqual(payment.allocations.get().refunded_amount, 0)
+                    provider_wallet.refresh_from_db()
+                    self.wallet.refresh_from_db()
+                    self.assertEqual((self.wallet.balance, provider_wallet.balance, provider_wallet.frozen_amount),
+                                     (buyer_remaining, available_wallet, 500))
+                    self.assertEqual(get_platform_wallet().balance, initial_store_balance)
+                    self.assertEqual(source.profile.deposit_paid_hundredths, cash_deposit * 10)
+                finally:
+                    CashDepositTopup.objects.filter(pk=source.pk).update(reference_key=source.reference_key)
+            if provider_wallet_due and not cash_deposit:
                 allocations = list(payment.allocations.values_list('pk', 'refunded_amount', 'lot__remaining'))
+                proposal = payment.refund_proposals.get(pk=proposal_id)
+                altered = dict(proposal.precise_pending_plan, version=5)
+                altered['wallet_or_deposit_deduction'] = altered.pop('wallet_deduction')
+                payment.refund_proposals.filter(pk=proposal_id).update(precise_pending_plan=altered)
+                try:
+                    refused = admin.post(execution, {}, format='json')
+                    self.assertEqual(refused.status_code, 400, refused.data)
+                    self.assertIn('押金承担确认凭证', refused.data['msg'])
+                    self.assertFalse(payment.refund_records.exists())
+                finally:
+                    payment.refund_proposals.filter(pk=proposal_id).update(precise_pending_plan=proposal.precise_pending_plan)
                 withheld = admin.post(execution, {}, format='json')
                 self.assertEqual(withheld.status_code, 400, withheld.data)
                 self.assertFalse(payment.refund_records.exists())
@@ -842,6 +923,47 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 self.assertEqual((debit.balance_before, debit.balance_after), (provider_wallet_due, 0))
                 self.assertEqual(result.data['data']['participants'][0]['wallet_deduction_raw'], provider_wallet_due)
                 self.assertEqual(refund.proposal.participants.get().provider_transaction_id, debit.pk)
+            if deposit_due:
+                gap = refund.deposit_deficits.get()
+                deposit_tx = gap.source_store_transaction
+                self.assertEqual((gap.amount, gap.coin_units_per_coin, gap.remaining), (deposit_due, 100, deposit_due))
+                self.assertEqual((deposit_tx.amount, deposit_tx.coin_units_per_coin, deposit_tx.tx_type),
+                                 (-deposit_due, 100, 'DEPOSIT_INCOME'))
+                self.assertEqual(result.data['data']['participants'][0]['deposit_deduction_raw'], deposit_due)
+                gap.profile.refresh_from_db()
+                self.assertEqual(gap.profile.deposit_paid_hundredths, cash_deposit * 10 - deposit_due)
+                self.assertEqual(get_platform_wallet().balance, initial_store_balance - deposit_due)
+                if not provider_wallet_due:
+                    proof = refund.zero_wallet_evidence
+                    self.assertEqual((proof.wallet_id, proof.balance, proof.frozen_amount), (provider_wallet.pk, 0, 500))
+                    self.assertIsNone(refund.provider_transaction_id)
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=deposit_tx.pk).update(coin_units_per_coin=10)
+                    self.assertIsNone(admin.get(receipt_url).data['data']['execution_receipt'])
+                    transaction.set_rollback(True)
+                if deposit_due >= 10:
+                    deposit_admin = self.native_points_staff('escort:deposit_topup')
+                    topup_path = f'/api/admin/escorts/{gap.profile_id}/deposit-topups/'
+                    supplement = {'amount': deposit_due // 10, 'reason': '隔离测试。依原分补押金缺口',
+                        'reference': 'NATIVE-ADDON-DEP-REPAY', 'client_request_id': 'native-points-addon-deposit-repay'}
+                    old_run = OrderAddonFundingReleaseRun.objects.get(refund=refund)
+                    OrderAddonFundingReleaseRun.objects.filter(pk=old_run.pk).update(points_addon_hash='0' * 64)
+                    try:
+                        rejected = deposit_admin.post(topup_path, supplement, format='json')
+                        self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+                        self.assertFalse(gap.cash_repayments.exists())
+                        self.assertEqual(get_platform_wallet().balance, initial_store_balance - deposit_due)
+                    finally:
+                        OrderAddonFundingReleaseRun.objects.filter(pk=old_run.pk).update(
+                            points_addon_hash=old_run.points_addon_hash)
+                    paid = deposit_admin.post(topup_path, supplement, format='json')
+                    self.assertEqual(paid.data['code'], 0, paid.data)
+                    self.assertEqual(deposit_admin.post(topup_path, supplement, format='json').data['data'], paid.data['data'])
+                    gap.refresh_from_db()
+                    gap.profile.refresh_from_db()
+                    self.assertEqual((gap.remaining_hundredths, gap.profile.deposit_paid_hundredths),
+                                     (deposit_due % 10, cash_deposit * 10 - deposit_due % 10))
+                    self.assertEqual(admin.get(receipt_url).data['data']['execution_receipt'], receipt)
             self.assertEqual((refund.buyer_transaction.amount, refund.buyer_transaction.coin_units_per_coin), (first_amount, 100))
             self.assertEqual(payment.allocations.get().refunded_amount, first_amount)
             run = OrderAddonFundingReleaseRun.objects.get(refund=refund)
@@ -942,6 +1064,18 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     Transaction.objects.filter(pk=refund.buyer_transaction_id).update(coin_units_per_coin=10)
                     self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
                     transaction.set_rollback(True)
+                if deposit_due:
+                    with transaction.atomic():
+                        orphaned_at = deposit_tx.created_at + timedelta(days=31)
+                        with patch('django.utils.timezone.now', return_value=orphaned_at):
+                            Transaction.objects.create(order=order, wallet=deposit_tx.wallet, amount=-1,
+                                coin_units_per_coin=100, tx_type=Transaction.TxType.DEPOSIT_INCOME, balance_before=1,
+                                balance_after=0, remark=deposit_tx.remark)
+                        self.assertEqual(admin.get(receipt_url).data['data']['execution_receipt'], receipt)
+                        self.assertEqual(admin.get(fee_url).data['data']['status'], 'REVIEW')
+                        self.assertEqual(period_revenue(orphaned_at, orphaned_at + timedelta(seconds=1))['invalid_order_ids'],
+                                         [order.pk])
+                        transaction.set_rollback(True)
             replay = admin.post(execution, {}, format='json')
             self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
             self.assertEqual(admin.get(proposals).data['code'], 0)

@@ -313,9 +313,10 @@ def verify_receipt(payment, *, through_refund=None):
     recorded = sum(row.refunded_amount for row in rows)
     if recorded < matched or (not later_refunds and recorded != matched):
         raise ValidationError('加购退款与原资金来源不一致')
-    native_wallet_dues = {}
+    native_supplements = {}
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
+        from .points_native_addon_refund import legacy_supplement, verify_cash_deposit_supplement
         from .points_service_payment import uses_native_payment
         from .precise_addon import pending_refund_deductions, verify_pending_plan, verify_refund_episode
         refunded_actual = defaultdict(int)
@@ -326,13 +327,22 @@ def verify_receipt(payment, *, through_refund=None):
                                                    before=refund.proposal.created_at)
             precise = verify_pending_plan(refund.proposal, refunded_before=refunded_before)
             wallet_due = precise['wallet_deduction'] if precise and precise['version'] == 4 else 0
-            if wallet_due:
-                native_wallet_dues[refund.pk] = wallet_due
+            deposit_due = 0
+            if precise and precise['version'] == 5:
+                person = refund.proposal.participants.filter(account_id=intent.provider_id).first()
+                if not person:
+                    raise ValidationError('积分加购退款缺少原陪玩承担')
+                wallet_due, _, _, gap = verify_cash_deposit_supplement(
+                    refund, person, precise['wallet_or_deposit_deduction'])
+                deposit_due = gap.amount if gap else 0
+            if wallet_due or deposit_due:
+                native_supplements[refund.pk] = (wallet_due, deposit_due)
+            expected_supplement = (legacy_supplement(refund.amount, deductions, wallet_due, deposit_due)
+                                   if deductions and (wallet_due or deposit_due) else (0, 0))
             if uses_native_payment(intent.order) and not wallet_due and refund.provider_transaction_id:
                 raise ValidationError('积分加购退款多出陪玩扣款凭证')
             if (not deductions or refund.buyer_coin_units_per_coin != units
-                    or (refund.wallet_deduction != refund.amount - sum(deductions) if wallet_due else refund.wallet_deduction)
-                    or refund.deposit_deduction or refund.rounding_surplus
+                    or (refund.wallet_deduction, refund.deposit_deduction) != expected_supplement or refund.rounding_surplus
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
                 raise ValidationError('百分位加购退款金额或原待结承担待核对')
             main_pending = precise['main_pending_deduction'] if precise else refund.main_pending_deduction
@@ -392,6 +402,7 @@ def verify_receipt(payment, *, through_refund=None):
             if ([person.account_id for person in people] != [intent.provider_id]
                     or sorted((row.payment_id, row.segment_id, row.amount) for row in deductions) != sorted(original_deduction)):
                 raise ValidationError('百分位加购退款须核对原履约人与原履约段')
+        wallet_due, deposit_due = native_supplements.get(refund.pk, (0, refund.deposit_deduction))
         expected_decisions = {(intent.buyer_id, 'BOSS', True)} | {(row.account_id, 'PROVIDER', True) for row in people}
         decisions = set(refund.proposal.decisions.values_list('account_id', 'role', 'accepted'))
         if (not people or sum(row.burden for row in people) != refund.amount + refund.rounding_surplus
@@ -405,11 +416,10 @@ def verify_receipt(payment, *, through_refund=None):
                     refund.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units)
                 or any(row.payment.intent.order_id != intent.order_id or row.participant.proposal_id != refund.proposal_id
                        or row.segment.provider_account_id != row.participant.account_id for row in deductions)
-                or sum(refund.deposit_deficits.values_list('amount', flat=True)) != refund.deposit_deduction):
+                or sum(refund.deposit_deficits.values_list('amount', flat=True)) != deposit_due):
             raise ValidationError('加购退款收益或押金承担待核对')
         for person in people:
             provider_tx = person.provider_transaction
-            wallet_due = native_wallet_dues.get(refund.pk)
             if wallet_due:
                 from .points_native_addon_refund import verify_wallet_debit
 
@@ -436,7 +446,8 @@ def verify_receipt(payment, *, through_refund=None):
                     person.wallet_deduction + person.deposit_deduction
                     or sum(row.amount for row in deductions if row.participant_id == person.pk) != convert_coin_units(
                         person.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units)
-                    or sum(refund.deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True)) != person.deposit_deduction
+                    or sum(refund.deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True))
+                    != (deposit_due if refund.pk in native_supplements else person.deposit_deduction)
                     or (not wallet_due and not person.wallet_deduction and provider_tx)
                     or (not wallet_due and person.wallet_deduction and (not provider_tx or provider_tx.tx_type != 'REFUND'
                         or provider_tx.status != 'SUCCESS' or provider_tx.amount != -person.wallet_deduction

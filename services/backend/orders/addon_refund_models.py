@@ -33,6 +33,7 @@ class OrderAddonRefundDecision(models.Model):
     role = models.CharField(max_length=8, choices=[('BOSS', '老板'), ('PROVIDER', '陪玩')])
     accepted = models.BooleanField(null=True, default=None)
     decided_at = models.DateTimeField(null=True, blank=True)
+    cash_terms_digest = models.CharField(max_length=64, blank=True, default='')
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['proposal', 'account'], name='addon_refund_decision_unique')]

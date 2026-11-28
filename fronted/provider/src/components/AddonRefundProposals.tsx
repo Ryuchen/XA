@@ -14,7 +14,7 @@ import {
   loadAddonRefundProposal,
   loadAddonRefundProposalTargets,
   ownAddonRefundDecision,
-  ownAddonRefundWalletDebit,
+  ownAddonRefundDeductions,
   proposalScope,
   proposalScopeKey,
   readPendingAddonRefundDecision,
@@ -41,6 +41,9 @@ const statuses: Record<string, string> = {
 }
 const buttonClass = "min-h-11 rounded-md border px-3 py-2 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
 const amount = (value: number, units?: 100) => Number.isSafeInteger(value) ? `${formatXaCoin(value, units)} ${coinUnit()}` : "待核对"
+const deductionAmount = (value: number) => value < 100
+  ? `不足 1 ${coinUnit()}`
+  : `${amount(value, 100)}${value % 100 ? `（含不足 1 ${coinUnit()}的尾额）` : ""}`
 const positiveId = (value: number | null | undefined): value is number =>
   Number.isSafeInteger(value) && Number(value) > 0
 
@@ -142,7 +145,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
   const own = proposal ? ownAddonRefundDecision(proposal, accountId, role) : null
   const selected = proposal && choice?.paymentId === proposal.payment_id && choice.proposalId === proposal.id ? choice : null
   const amountsKnown = proposal ? addonRefundAmountsKnown(proposal, role) : false
-  const walletDebit = proposal ? ownAddonRefundWalletDebit(proposal, role, accountId) : 0
+  const deductions = proposal ? ownAddonRefundDeductions(proposal, role, accountId) : undefined
   let scopeRows: ProposalScopeRow[] = []
   let scopeError = ""
   if (proposal) {
@@ -166,7 +169,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
     setNotice("")
     try {
       const recorded = await recordAddonRefundDecision({ client: api, storage, key: storageKey, orderId, accountId, role, decision,
-        scopeKey: recoveringRecorded ? original.scopeKey : proposalScopeKey(scopeRows, walletDebit) })
+        scopeKey: recoveringRecorded ? original.scopeKey : proposalScopeKey(scopeRows, deductions) })
       setChoice(null)
       setNotice(recoveringRecorded
         ? `原决定已核对。${recorded.refund_executed ? "退款已由客服执行，实际到账请查看钱包流水。" : "退款尚未执行。"}`
@@ -198,11 +201,15 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
         {role === "provider" && <>
           <p>本人承担 · {amount(proposal.provider_burden_raw, proposal.coin_units_per_coin)}</p>
           <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw, proposal.coin_units_per_coin)}</p>
-          {amountsKnown && !scopeError && walletDebit > 0 && (proposal.refund_executed || ["PENDING", "ACCEPTED"].includes(proposal.status)) && <p>
-            {proposal.refund_executed ? "可用钱包已扣款" : "拟从可用钱包扣款"} · {walletDebit < 100
-              ? `不足 1 ${coinUnit()}`
-              : `${amount(walletDebit, proposal.coin_units_per_coin)}${walletDebit % 100 ? `（含不足 1 ${coinUnit()}的尾额）` : ""}`}
-          </p>}
+          {amountsKnown && !scopeError && deductions && (proposal.refund_executed || ["PENDING", "ACCEPTED"].includes(proposal.status)) && <>
+            {deductions.combined > 0 && !proposal.refund_executed && <p>
+              拟补足 · {deductionAmount(deductions.combined)}。先扣可用钱包，余额不足时从已缴押金补足。
+            </p>}
+            {deductions.walletDebit > 0 && <p>
+              {proposal.refund_executed ? "可用钱包已扣款" : "拟从可用钱包扣款"} · {deductionAmount(deductions.walletDebit)}
+            </p>}
+            {deductions.depositDebit > 0 && <p>已缴押金已扣款 · {deductionAmount(deductions.depositDebit)}</p>}
+          </>}
         </>}
         <p className="whitespace-pre-wrap break-words">{proposal.explanation}</p>
       </div>
