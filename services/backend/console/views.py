@@ -3696,6 +3696,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             return Response({'code': 400, 'msg': '平台补贴功能尚未开放'})
         from rest_framework import serializers
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.models import IdempotencyKey
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, submitted_coin_units
         from wallet.services import normalize_request_id
@@ -3718,29 +3719,49 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         scope = 'admin.platform_topup'
         precise = units == COIN_HUNDREDTHS
         fingerprint = f'{units}:{amount}:{reference}' if precise else f'{amount}:{reference}'
+
+        def replay(*, lock=False):
+            if not precise:
+                return None
+            query = IdempotencyKey.objects.filter(account=request.account, request_id=normalize_request_id(request_id))
+            prior = (query.select_for_update() if lock else query).first()
+            if not prior:
+                return None
+            result = prior.response
+            if prior.scope != scope or prior.request_fingerprint != fingerprint:
+                return Response({'code': 409, 'msg': '该请求编号已使用或原补入内容不同'}, status=409)
+            if (not isinstance(result, dict) or result.get('coin_units_per_coin') != units
+                    or type(result.get('wallet_id')) is not int or type(result.get('transaction_id')) is not int
+                    or result.get('amount') != amount or result.get('reference') != reference
+                    or type(result.get('balance')) is not int or not 0 <= result['balance'] <= limit):
+                return Response({'code': 409, 'msg': '原补入回执待核对'}, status=409)
+            credit = Transaction.objects.filter(pk=result['transaction_id'], wallet_id=result['wallet_id'],
+                wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, external_tx_id=reference,
+                coin_units_per_coin=units, operator_account=request.account, amount=amount, reversal_of__isnull=True,
+                order__isnull=True,
+                tx_type=Transaction.TxType.ADJUST, status=Transaction.Status.SUCCESS).first()
+            if (not credit or credit.balance_after != result['balance'] or credit.reversals.exists()
+                    or credit.balance_before + credit.amount != credit.balance_after):
+                return Response({'code': 409, 'msg': '原补入流水待核对'}, status=409)
+            return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
+
+        restored = replay()
+        if restored is not None:
+            return restored
         with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                restored = replay()
+                if restored is not None:
+                    return restored
+                raise
             from orders.financial_lock import lock_order_money
             lock_order_money()
             wallet = get_platform_wallet(for_update=True)
-            if precise:
-                prior = IdempotencyKey.objects.select_for_update().filter(account=request.account,
-                    request_id=normalize_request_id(request_id)).first()
-                if prior:
-                    result = prior.response
-                    if prior.scope != scope or prior.request_fingerprint != fingerprint:
-                        return Response({'code': 409, 'msg': '该请求编号已使用或原补入内容不同'}, status=409)
-                    if (not isinstance(result, dict) or result.get('coin_units_per_coin') != units
-                            or result.get('wallet_id') != wallet.pk or type(result.get('transaction_id')) is not int
-                            or result.get('amount') != amount or result.get('reference') != reference
-                            or type(result.get('balance')) is not int or not 0 <= result['balance'] <= limit):
-                        return Response({'code': 409, 'msg': '原补入回执待核对'}, status=409)
-                    credit = Transaction.objects.filter(pk=result['transaction_id'], wallet=wallet, external_tx_id=reference,
-                        coin_units_per_coin=units, operator_account=request.account, amount=amount, reversal_of__isnull=True,
-                        tx_type=Transaction.TxType.ADJUST, status=Transaction.Status.SUCCESS).first()
-                    if (not credit or credit.balance_after != result['balance']
-                            or credit.balance_before + credit.amount != credit.balance_after):
-                        return Response({'code': 409, 'msg': '原补入流水待核对'}, status=409)
-                    return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
+            restored = replay(lock=True)
+            if restored is not None:
+                return restored
             if wallet.coin_units_per_coin != units:
                 return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                     'msg': '店币金额单位已变化，请刷新平台资金'}, status=409)

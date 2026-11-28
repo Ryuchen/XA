@@ -608,6 +608,81 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         with store_context(right):
             self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (179, 10))
 
+    def test_shop_cash_topup_replays_original_receipt_during_book_pause(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from orders.tests.factories import make_console_user
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, WalletBookWriteGate, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, VIP_SAFE_BOX_SUBSIDY_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        clients = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            self.seed(store)
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                user = make_console_user(['wallet:adjust'])
+                staff = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = staff
+                user.admin_membership.save(update_fields=['account'])
+                token, _ = issue_account_tokens(staff)
+            clients[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+
+        path = '/api/admin/wallets/platform-topup/'
+        receipt = {'amount': 20, 'coin_units_per_coin': 10, 'reference': 'isolation-book-shop-receipt',
+                   'client_request_id': 'isolation-book-shop-topup'}
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolation-book-shop-upgrade'))
+        blocked = clients[left.slug].post(path, receipt, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        other = clients[right.slug].post(path, receipt, format='json')
+        self.assertEqual(other.data['code'], 0, other.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=receipt['client_request_id']).exists())
+            self.assertEqual(get_platform_wallet().balance, 0)
+            self.assertTrue(convert_live_wallets(pause_request_id='isolation-book-shop-upgrade')['changed'])
+            self.assertTrue(resume_wallet_writes('isolation-book-shop-upgrade', expected_coin_units=100))
+
+        current = {**receipt, 'amount': 200, 'coin_units_per_coin': 100}
+        actual = clients[left.slug].post(path, current, format='json')
+        self.assertEqual(actual.data['code'], 0, actual.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('isolation-book-shop-replay'))
+        with patch('console.views.get_platform_wallet', side_effect=AssertionError('回读无需创建店铺钱包')):
+            restored = clients[left.slug].post(path, current, format='json')
+            self.assertEqual(restored.data, actual.data)
+        with store_context(left), transaction.atomic():
+            Transaction.objects.filter(pk=actual.data['data']['transaction_id']).update(wallet_id=61001)
+            invalid = clients[left.slug].post(path, current, format='json')
+            self.assertEqual(invalid.status_code, 409, invalid.data)
+            transaction.set_rollback(True)
+        changed = clients[left.slug].post(path, {**current, 'amount': 300}, format='json')
+        self.assertEqual(changed.status_code, 409, changed.data)
+        fresh = clients[left.slug].post(path, {**current, 'reference': 'isolation-book-shop-new-receipt',
+            'client_request_id': 'isolation-book-shop-new-topup'}, format='json')
+        self.assertEqual((fresh.status_code, fresh.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), fresh.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='isolation-book-shop-new-topup').exists())
+            wallet = get_platform_wallet()
+            self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (200, 100))
+            self.assertEqual(list(wallet.transactions.values_list('amount', 'coin_units_per_coin')), [(200, 100)])
+            self.assertTrue(resume_wallet_writes('isolation-book-shop-replay', expected_coin_units=100))
+        with store_context(right):
+            wallet = get_platform_wallet()
+            self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (20, 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):
