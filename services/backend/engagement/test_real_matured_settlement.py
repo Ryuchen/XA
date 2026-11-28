@@ -144,11 +144,23 @@ class MaturedSettlementRealTest(APITestCase):
 
             self.login(self.admin)
             refund_path = f'/api/admin/orders/{native_order.pk}/refund'
-            draft = self.ok(self.client.get(f'{refund_path}-preview/'))
-            self.ok(self.client.post(f'{refund_path}/', {
+            draft = self.ok(self.client.get(f'{refund_path}-preview/', {
+                'refund_amount': 1500, 'coin_units_per_coin': 100,
+            }))
+            self.assertEqual((draft['refund_amount'], draft['remaining_amount'], draft['coin_units_per_coin']),
+                             (1500, 1500, 100))
+            request = {
                 'reason': '核对三端原路返款展示', 'client_request_id': 'hundredths-order-refund',
                 'plan_token': draft['plan_token'],
-            }, format='json'))
+                'refund_amount': 1500, 'coin_units_per_coin': 100,
+            }
+            damaged = self.client.post(f'{refund_path}/', {**request, 'refund_amount': 1499}, format='json')
+            self.assertNotEqual(damaged.data['code'], 0)
+            self.assertFalse(native_order.refund_records.exists())
+            self.ok(self.client.post(f'{refund_path}/', request, format='json'))
+            self.ok(self.client.post(f'{refund_path}/', request, format='json'))
+            conflict = self.client.post(f'{refund_path}/', {**request, 'coin_units_per_coin': 20}, format='json')
+            self.assertEqual((conflict.data['code'], conflict.data['errorCode']), (409, 'REFUND_REQUEST_CONFLICT'))
             credit = native_order.transactions.get(tx_type=Transaction.TxType.REFUND)
             self.assertEqual((credit.amount, credit.coin_units_per_coin), (1500, 100))
             for user in (self.boss, self.admin):
@@ -178,6 +190,23 @@ class MaturedSettlementRealTest(APITestCase):
         old_posting.refresh_from_db()
         self.assertEqual((order.amount, old_posting.amount, old_posting.coin_units_per_coin), (10000, -10000, 10))
         self.assertEqual(order.transactions.filter(tx_type=Transaction.TxType.PAY).count(), 1)
+
+    def test_admin_refund_confirmation_keeps_an_outstanding_legacy_quote(self):
+        order = self.new_order()
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}/refund'
+        original = self.ok(self.client.get(f'{path}-preview/', {'refund_amount': 10000}))
+        self.assertEqual(original['refund_amount'], 10000)
+        request = {'reason': '核对上个版本的原确认', 'client_request_id': 'legacy-refund-confirmation',
+                   'plan_token': original['plan_token'], 'refund_amount': 10000}
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+            fresh = self.ok(self.client.get(f'{path}-preview/'))
+            self.assertEqual((fresh['refund_amount'], fresh['coin_units_per_coin']), (100000, 100))
+            self.ok(self.client.post(f'{path}/', request, format='json'))
+            self.ok(self.client.post(f'{path}/', request, format='json'))
+        refund = order.refund_records.get()
+        self.assertEqual((refund.amount, refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
+                         (10000, 10000, 10))
 
     def test_order_operation_retry_keeps_its_confirmed_pricing_unit(self):
         order = self.new_order()

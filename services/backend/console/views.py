@@ -3287,6 +3287,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 reason,
                 plan_token=request.data.get('plan_token'),
                 refund_amount=request.data.get('refund_amount'),
+                refund_amount_units=request.data.get('coin_units_per_coin'),
                 client_request_id=request.data.get('client_request_id'),
             )
         except RefundError as exc:
@@ -3301,8 +3302,15 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, pk=None):
         order = self.get_object()
+        from orders.amount_contract import project_refund_preview
+        from orders.refunds import refund_amount_from_api
         from orders.points_service_payment import needs_integrated_processing
         from orders.models import Reservation
+        try:
+            requested_amount = refund_amount_from_api(order, request.query_params.get('refund_amount'),
+                                                      request.query_params.get('coin_units_per_coin'))
+        except RefundError as exc:
+            return Response({'code': 400, 'errorCode': exc.code, 'msg': str(exc), 'data': exc.data})
         if (needs_integrated_processing(order)
                 and Reservation.objects.filter(order=order, status=Reservation.Status.CONVERTED).exists()
                 and (getattr(settings, 'SERVICE_POINTS_RESERVATION_CANCEL_TESTING', False)
@@ -3310,7 +3318,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from orders.points_reserved_cancel_test import preview
             from orders.refunds import parse_refund_amount
             try:
-                amount = parse_refund_amount(request.query_params.get('refund_amount'), order.amount)
+                amount = parse_refund_amount(requested_amount, order.amount)
                 if amount != order.amount:
                     raise RefundError('预约未开始时仅支持按原支付构成全额退款')
                 return Response({'code': 0, 'data': preview(order.pk, operator_account=request.account)})
@@ -3321,7 +3329,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from orders.points_assigned_cancel import preview
             from orders.refunds import parse_refund_amount
             try:
-                amount = parse_refund_amount(request.query_params.get('refund_amount'), order.amount)
+                amount = parse_refund_amount(requested_amount, order.amount)
                 if amount != order.amount:
                     raise RefundError('未开始的积分订单仅支持按原支付构成全额退款')
                 return Response({'code': 0, 'data': preview(order.pk, operator_account=request.account)})
@@ -3334,8 +3342,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 400, 'errorCode': 'SUBSIDY_NEGOTIATION_REQUIRED',
                                  'msg': '安全箱订单须核对协商报酬'})
         try:
-            preview, _ = build_refund_plan(order,refund_amount=request.query_params.get('refund_amount'))
-            return Response({'code':0,'data':preview})
+            preview, _ = build_refund_plan(order, refund_amount=requested_amount)
+            return Response({'code':0,'data':project_refund_preview(preview)})
         except RefundError as exc:
             return Response({'code':400,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
 
@@ -3443,6 +3451,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         action=OrderStatusLog.Action.REFUND,
         plan_token=None,
         refund_amount=None,
+        refund_amount_units=None,
         client_request_id=None,
     ):
         if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
@@ -3451,7 +3460,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if action == OrderStatusLog.Action.REFUND:
             from orders.refunds import apply_admin_refund
             order = apply_admin_refund(order_id,reason=reason,operator=operator,operator_account=operator_account,
-                plan_token=plan_token,refund_amount=refund_amount,client_request_id=client_request_id,notify=False)
+                plan_token=plan_token,refund_amount=refund_amount,client_request_id=client_request_id,notify=False,
+                refund_amount_units=refund_amount_units)
             if not getattr(order,'_refund_replayed',False):
                 transaction.on_commit(lambda:notify_order_update(order))
             return order

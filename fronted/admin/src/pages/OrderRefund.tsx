@@ -1,5 +1,5 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { coinText, coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT, orderRefundRemaining, type CoinUnitsPerCoin } from "@xa/shared"
+import { coinText, coinUnit, COIN_UNIT, HUNDREDTH_COIN_UNIT, orderRefundRemaining, parseCoinAmount, type CoinUnitsPerCoin } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
@@ -54,6 +54,7 @@ export default function RefundDialog({
   const remaining = orderRefundRemaining(order)
   const orderUnits = order.coin_units_per_coin ?? COIN_UNIT
   const refundUnits = order.refund_summary?.coin_units_per_coin ?? orderUnits
+  const wholeCoinRefund = orderUnits === HUNDREDTH_COIN_UNIT && !segmentMode && !subsidy && negotiated.length === 0
   const sequence = useRef(0)
   const alive = useRef(true)
   const owner = useRef(getSession("admin").revision)
@@ -66,6 +67,7 @@ export default function RefundDialog({
     setQuote(null)
     setReviewed(false)
     setBusy(false)
+    setError("")
     setIntent(requestId("refund"))
   }
   async function preview(initialize = false) {
@@ -76,9 +78,12 @@ export default function RefundDialog({
     setReviewed(false)
     try {
       let response: Row
+      let requested: number | null = null
+      let requestedUnits: CoinUnitsPerCoin = COIN_UNIT
       if (segmentMode) {
+        requested = parseAmount(amount, true)
         response = (await request({ url: `/orders/${order.id}/segment-refund-preview/`, method: "POST",
-          data: { refund_amount: parseAmount(amount, true), affected_provider_account_ids: affected } })).data
+          data: { refund_amount: requested, affected_provider_account_ids: affected } })).data
         if (current(id)) { setSegmentCandidates(response.candidates || []); setScopeLocked(!!response.scope_locked) }
       } else if (subsidy) {
         const allocations = subsidy.shares.map((row: Row) => ({
@@ -93,29 +98,39 @@ export default function RefundDialog({
           })
         ).data
       } else if (negotiated.length) {
-        const raw = parseAmount(amount, true)
+        requested = parseAmount(amount, true)
         const allocations = negotiated.map((row) => ({
           key: row.key,
           amount: parseAmount(row.input),
         }))
-        if (allocations.reduce((sum, row) => sum + row.amount, 0) !== raw)
+        if (allocations.reduce((sum, row) => sum + row.amount, 0) !== requested)
           throw new Error("各方承担金额合计须等于本次退款金额。")
         response = (
           await request({
             url: `/orders/${order.id}/negotiated-refund-preview/`,
             method: "POST",
-            data: { refund_amount: raw, allocations },
+            data: { refund_amount: requested, allocations },
           })
         ).data
-      } else
+      } else {
+        if (!initialize && !fullGiftRefund && !mixedFullRefund) {
+          if (wholeCoinRefund && amount.trim()) {
+            if (!/^\d+$/.test(amount.trim())) throw new Error(coinText("请输入整数浪花。"))
+            requestedUnits = HUNDREDTH_COIN_UNIT
+            requested = parseCoinAmount(amount, requestedUnits)
+            if (requested <= 0) throw new Error("请填写有效的正数金额。")
+          } else if (!wholeCoinRefund) {
+            requested = parseAmount(amount, true)
+          }
+        }
         response = (
           await request({
             url: `/orders/${order.id}/refund-preview/`,
-            params: initialize || fullGiftRefund || mixedFullRefund
-              ? undefined
-              : { refund_amount: parseAmount(amount, true) },
+            params: requested == null ? undefined : { refund_amount: requested,
+              ...(requestedUnits === HUNDREDTH_COIN_UNIT ? { coin_units_per_coin: requestedUnits } : {}) },
           })
         ).data
+      }
       if (!current(id)) return
       if (Number(response.order_id) !== Number(order.id))
         throw new Error("试算返回的订单不匹配，请重新读取。")
@@ -123,14 +138,11 @@ export default function RefundDialog({
           (response.wallet_coin_units_per_coin !== HUNDREDTH_COIN_UNIT || !response.full_refund ||
            !Number.isSafeInteger(response.wallet_credit_amount) || response.wallet_credit_amount <= 0))
         throw new Error("试算未返回可核对的退款实退金额。")
-      if (
-        !subsidy &&
-        !initialize &&
-        !fullGiftRefund && !mixedFullRefund &&
-        response.refund_amount !== parseAmount(amount, true)
-      )
+      if (requested != null && ((response.coin_units_per_coin ?? COIN_UNIT) !== requestedUnits || response.refund_amount !== requested))
         throw new Error("试算金额与输入不一致，请重新试算。")
-      if (initialize && !fullGiftRefund && response.refund_amount != null)
+      if (wholeCoinRefund && !fullGiftRefund && response.refund_amount != null && response.coin_units_per_coin !== HUNDREDTH_COIN_UNIT)
+        throw new Error("退款金额单位已变化，请重新读取订单。")
+      if (initialize && !fullGiftRefund && !wholeCoinRefund && response.refund_amount != null)
         setAmount(String(amountToCoinNumber(response.refund_amount)))
       setQuote(response)
     } catch (cause: any) {
@@ -258,6 +270,8 @@ export default function RefundDialog({
           data.reviewed = true
         } else {
           if (!mixedFullRefund) data.refund_amount = quote.refund_amount
+          if (!mixedFullRefund && quote.coin_units_per_coin === HUNDREDTH_COIN_UNIT)
+            data.coin_units_per_coin = HUNDREDTH_COIN_UNIT
           if (negotiated.length) {
             path = "negotiated-refund"
             data.allocations = negotiated.map((row) => ({
@@ -388,12 +402,17 @@ export default function RefundDialog({
                 <Label htmlFor="refund-amount">
                   {coinText("本次退款（浪花）")}
                 </Label>
+                {wholeCoinRefund && <p id="refund-amount-help" className="text-xs text-muted-foreground">输入整数店币。留空时退全部可退金额。</p>}
                 <Input
                   id="refund-amount"
+                  name="refund_amount"
                   className="h-11"
-                  type="number"
-                  min={segmentMode ? "1" : "0.1"}
-                  step={segmentMode ? "1" : "0.1"}
+                  type={wholeCoinRefund ? "text" : "number"}
+                  inputMode={wholeCoinRefund || segmentMode ? "numeric" : "decimal"}
+                  aria-describedby={wholeCoinRefund ? "refund-amount-help" : undefined}
+                  pattern={wholeCoinRefund ? "[0-9]+" : undefined}
+                  min={wholeCoinRefund ? undefined : segmentMode ? "1" : "0.1"}
+                  step={wholeCoinRefund ? undefined : segmentMode ? "1" : "0.1"}
                   value={amount}
                   onChange={(event) => {
                     invalidate()

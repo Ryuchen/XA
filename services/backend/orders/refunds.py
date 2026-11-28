@@ -106,17 +106,36 @@ def request_fingerprint(amount,reason,allocation=None):
     intent = [amount,reason] if allocation is None else [amount,reason,allocation]
     return hashlib.sha256(json.dumps(intent,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
-def refund_amount_in_order_units(order, amount, request_id):
-    from .gift_wallet_evidence import gift_uses_precise_wallet
-    if not order.is_gift_snapshot or not gift_uses_precise_wallet(order):
+def refund_amount_from_api(order, amount, units):
+    """Recover the refund engine's original input unit from an explicit API unit."""
+    if units is None:
         return amount
-    from .precise_gift_refunds import original_order_amount
-    if not request_id:
-        raise RefundError('百分位礼物退款须提供操作凭证', code='REFUND_INVALID_REQUEST')
+    from wallet.money import submitted_coin_units
+    from .gift_wallet_evidence import gift_uses_precise_wallet
     try:
+        units = submitted_coin_units(units)
+        if amount is None:
+            return None
+        if isinstance(amount, str) and amount.isascii() and amount.isdigit():
+            amount = int(amount)
+        source = COIN_HUNDREDTHS if order.is_gift_snapshot and gift_uses_precise_wallet(order) else LEGACY_COIN_UNITS
+        return convert_coin_units(amount, units, source)
+    except ValueError as exc:
+        raise RefundError('退款金额或单位无法按原订单核对', code='REFUND_INVALID_AMOUNT') from exc
+
+
+def refund_amount_in_order_units(order, amount, request_id, *, units=None):
+    from .gift_wallet_evidence import gift_uses_precise_wallet
+    try:
+        amount = refund_amount_from_api(order, amount, units)
+        if not order.is_gift_snapshot or not gift_uses_precise_wallet(order):
+            return amount
+        from .precise_gift_refunds import original_order_amount
+        if not request_id:
+            raise RefundError('百分位礼物退款须提供操作凭证', code='REFUND_INVALID_REQUEST')
         return original_order_amount(order, amount)
     except RefundError as exc:
-        if order.refund_records.filter(client_request_id=request_id).exists():
+        if isinstance(request_id, str) and request_id and order.refund_records.filter(client_request_id=request_id).exists():
             raise RefundError('同一操作凭证不能用于不同退款意图', code='REFUND_REQUEST_CONFLICT') from exc
         raise
 
@@ -667,7 +686,8 @@ def schedule_refund_notices(order, amount, *, partial):
 
 
 @transaction.atomic
-def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True):
+def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
+                       refund_amount_units=None):
     from .models import Reservation
     from .points_service_payment import needs_integrated_processing
     candidate = Order.objects.filter(pk=order_id).first()
@@ -682,12 +702,15 @@ def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount
         from .points_business_access import service_order
         with service_order(order_id, phase='assignment'):
             return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
-                refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify)
+                refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
+                refund_amount_units=refund_amount_units)
     return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
-        refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify)
+        refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
+        refund_amount_units=refund_amount_units)
 
 
-def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True):
+def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
+                        refund_amount_units=None):
     from .services import refund_to_customer,refresh_escort_status
     from .state_machine import transition,log_only
     from .notifier import notify_order_update
@@ -697,7 +720,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     order = Order.objects.select_for_update().get(pk=order_id)
     if not authorized_refund(operator_account):
         raise RefundError('仅有退款权限的后台账号可操作退款')
-    refund_amount = refund_amount_in_order_units(order, refund_amount, client_request_id)
+    refund_amount = refund_amount_in_order_units(order, refund_amount, client_request_id, units=refund_amount_units)
     from .models import OrderPlatformSubsidy
     zero_subsidy = bool(order.amount == 0 and OrderPlatformSubsidy.objects.filter(order=order).exists())
     if zero_subsidy and (refund_amount is None or type(refund_amount) is int and refund_amount == 0

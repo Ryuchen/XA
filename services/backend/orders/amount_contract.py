@@ -11,6 +11,10 @@ ORDER_AMOUNTS = (
     'expected_income', 'provider_income', 'inviter_commission', 'shop_income',
     'refund_day_amount', 'settlement_store_funding', 'settlement_addon_contribution',
 )
+REFUND_PREVIEW_AMOUNTS = (
+    'original_amount', 'refunded_amount', 'remaining_amount', 'refund_amount', 'remaining_after_refund',
+    'recovery_total', 'referral_store_funding',
+)
 
 
 def _project_fields(data, fields):
@@ -41,4 +45,17 @@ def project_order_amounts(data, *, units=None):
         refund['coin_units_per_coin'] = COIN_HUNDREDTHS
         for record in refund['records']:
             _project_fields(record, ('amount',))
+    return data
+
+
+def project_refund_preview(data):
+    if order_amount_units() != COIN_HUNDREDTHS or 'coin_units_per_coin' in data:
+        return data
+    _project_fields(data, REFUND_PREVIEW_AMOUNTS)
+    for recovery in data.get('recoveries', ()):
+        _project_fields(recovery, ('income_amount', 'held_amount', 'deposit_amount', 'available_required',
+                                   'available_balance', 'protected_deposit_amount', 'shortfall'))
+    for shortfall in data.get('shortfalls', ()):
+        _project_fields(shortfall, ('required', 'available', 'shortfall'))
+    data['coin_units_per_coin'] = COIN_HUNDREDTHS
     return data

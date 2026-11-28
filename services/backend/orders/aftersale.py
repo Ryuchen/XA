@@ -1710,7 +1710,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         resolution = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
         try:
             request_id = request.data.get('client_request_id')
-            original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id)
+            original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id,
+                                                           units=request.data.get('coin_units_per_coin'))
             existing = replay_refund(order, request_id, original_amount, resolution, operator_account=request.account)
         except RefundError as exc:
             return Response({'code':409,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
@@ -1721,7 +1722,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         try:
             order = apply_admin_refund(order.pk,reason=resolution,operator=request.legacy_user,operator_account=request.account,
                 plan_token=request.data.get('plan_token'),refund_amount=request.data.get('refund_amount'),
-                client_request_id=request.data.get('client_request_id'),notify=False)
+                client_request_id=request.data.get('client_request_id'),notify=False,
+                refund_amount_units=request.data.get('coin_units_per_coin'))
         except RefundError as exc:
             return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
                              'errorCode':exc.code,'msg':str(exc),'data':exc.data})
