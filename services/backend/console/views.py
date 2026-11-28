@@ -3834,6 +3834,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from rest_framework import serializers
         from wallet.adjustment_receipts import (AdjustmentReceiptError, SCOPE, adjustment_fingerprint,
                                                 find_adjustment_receipt, save_adjustment_receipt)
+        from wallet.book_write_gate import admit_wallet_write
         from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         try:
             units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
@@ -3895,6 +3896,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 except ProviderLifecycleError:
                     return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
         with transaction.atomic():
+            admit_wallet_write()
             if lifecycle_provider:
                 from club_accounts.provider_lifecycle import lock_provider_operation, provider_membership_current
                 try:

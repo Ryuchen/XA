@@ -5,6 +5,7 @@ from django.conf import settings
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from .book_write_gate import admit_wallet_write
 from .models import WithdrawRequest
 from .money import LEGACY_COIN_UNITS
 from .receipts import fund_success, recover_withdrawal_result
@@ -23,6 +24,7 @@ class WithdrawCancelView(APIView):
         if not isinstance(key, str) or not key.strip() or len(key) > 64:
             return Response({'code': 400, 'msg': '缺少有效的请求编号'})
         with transaction.atomic():
+            admit_wallet_write()
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
                 from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operation
                 try:

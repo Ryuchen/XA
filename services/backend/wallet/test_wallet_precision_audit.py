@@ -366,6 +366,157 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(data['amount'], expected)
             self.assertEqual(data.get('coin_units_per_coin'), 100 if store == left else None)
 
+    def test_paused_book_drains_adjustment_and_protects_wallet_conversion(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from time import monotonic
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_locking_sessions
+        from engagement.services import record_wallet_adjustment
+        from orders.tests.factories import make_console_user
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookPause, WalletBookWriteGate, new_wallet_coin_units
+        from wallet.precision_preflight import _snapshot_balances
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        control_tables = connections['default'].introspection.table_names()
+        self.assertNotIn(WalletBookWriteGate._meta.db_table, control_tables)
+        self.assertNotIn(WalletBookPause._meta.db_table, control_tables)
+        clients = {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            self.seed(store)
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                user = make_console_user(['wallet:adjust'])
+                staff = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = staff
+                user.admin_membership.save(update_fields=['account'])
+                token, _ = issue_account_tokens(staff)
+                provider = Wallet.objects.get(pk=61002).account
+                provider_token, _ = issue_account_tokens(provider)
+                withdrawal = WithdrawRequest.objects.get(account=provider).pk
+            clients[store.slug] = (hostname, token, provider_token, withdrawal)
+
+        def client(store, *, provider=False):
+            hostname, token, provider_token, _ = clients[store.slug]
+            return APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {provider_token if provider else token}')
+
+        path = '/api/admin/wallets/61001/adjust/'
+        original = {'amount': 2, 'coin_units_per_coin': 10, 'balance_kind': 'PREPAID',
+                    'remark': '隔离门店单位切换调账', 'client_request_id': 'book-inflight-adjustment'}
+        next_adjustment = {**original, 'client_request_id': 'book-retry-adjustment'}
+        pause_id = 'isolated-book-write-pause'
+        entered, release, pause_started, paused = (Event() for _ in range(4))
+
+        def hold_adjustment(**kwargs):
+            if kwargs['tx'].remark == original['remark'] and kwargs['tx']._state.db == left.database_alias:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError('调账测试等待提交超时')
+            return record_wallet_adjustment(**kwargs)
+
+        def first_adjustment():
+            try:
+                return client(left).post(path, original, format='json')
+            finally:
+                connections.close_all()
+
+        def pause():
+            try:
+                with store_context(left):
+                    pause_started.set()
+                    result = pause_wallet_writes(pause_id)
+                    paused.set()
+                    return result
+            finally:
+                connections.close_all()
+
+        with patch('engagement.services.record_wallet_adjustment', side_effect=hold_adjustment):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writing = pool.submit(first_adjustment)
+                try:
+                    self.assertTrue(entered.wait(10))
+                    pausing = pool.submit(pause)
+                    self.assertTrue(pause_started.wait(10))
+                    observed = connections[left.database_alias]
+                    deadline = monotonic() + 5
+                    while not mysql_locking_sessions(observed, WalletBookWriteGate._meta.db_table):
+                        self.assertFalse(paused.wait(0.03), '停写必须等待在途调账提交')
+                        self.assertLess(monotonic(), deadline, '未观察到停写事务等待本店行锁')
+                    second_store = client(right).post(path, original, format='json')
+                    self.assertEqual(second_store.data['code'], 0, second_store.data)
+                finally:
+                    release.set()
+                self.assertEqual(writing.result(timeout=10).data['code'], 0)
+                self.assertTrue(pausing.result(timeout=10))
+
+        withdrawal = clients[left.slug][3]
+        cancel_path = f'/api/wallet/withdraw/{withdrawal}/cancel/'
+        cancel = {'client_request_id': 'book-retry-original-withdrawal'}
+        for result in (client(left).post(path, next_adjustment, format='json'),
+                       client(left, provider=True).post(cancel_path, cancel, format='json')):
+            self.assertEqual(result.status_code, 503, result.data)
+            self.assertEqual(str(result.data['errorCode']), 'WALLET_BOOK_WRITE_PAUSED')
+
+        def fail_after_conversion(review_limit):
+            observation = _snapshot_balances(review_limit)
+            if not observation['wallet_counts_by_unit'].get(10):
+                raise ValueError('隔离转换写入后复核失败')
+            return observation
+
+        with store_context(left):
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (81, 10))
+            self.assertEqual(WithdrawRequest.objects.get(pk=withdrawal).status, WithdrawRequest.Status.PENDING)
+            with self.assertRaisesMessage(ValueError, '原停写编号'):
+                convert_live_wallets(pause_request_id='another-pause')
+            with self.assertRaisesMessage(ValueError, '恢复预期不一致'):
+                resume_wallet_writes(pause_id, expected_coin_units=100)
+            with patch('wallet.precision_upgrade._snapshot_balances', side_effect=fail_after_conversion):
+                with self.assertRaisesMessage(ValueError, '隔离转换写入后复核失败'):
+                    convert_live_wallets(pause_request_id=pause_id)
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (81, 10))
+            self.assertEqual(new_wallet_coin_units(), 10)
+            self.assertIsNone(WalletBookPause.objects.get(pk=pause_id).conversion_result)
+            self.assertTrue(pause_wallet_writes(pause_id))
+            converted = convert_live_wallets(pause_request_id=pause_id)
+            self.assertTrue(converted['changed'])
+        still_paused = client(left).post(path, {**next_adjustment, 'amount': 23, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(still_paused.status_code, 503, still_paused.data)
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+            self.assertFalse(resume_wallet_writes(pause_id, expected_coin_units=100))
+            self.assertFalse(pause_wallet_writes(pause_id))
+            self.assertEqual(convert_live_wallets(pause_request_id=pause_id), converted)
+        changed = client(left).post(path, {**next_adjustment, 'amount': 23, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(changed.data['code'], 0, changed.data)
+        cancellation = client(left, provider=True).post(cancel_path, cancel, format='json')
+        self.assertEqual(cancellation.data['code'], 0, cancellation.data)
+        with store_context(left):
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (833, 100))
+            self.assertEqual(list(Transaction.objects.filter(wallet_id=61001).order_by('pk')
+                                  .values_list('amount', 'coin_units_per_coin')), [(2, 10), (23, 100)])
+            self.assertTrue(self.audit(left)['balances_verified'])
+            later_pause = 'isolated-book-write-pause-later'
+            self.assertTrue(pause_wallet_writes(later_pause))
+            self.assertFalse(pause_wallet_writes(pause_id))
+            self.assertFalse(resume_wallet_writes(pause_id, expected_coin_units=100))
+            self.assertTrue(resume_wallet_writes(later_pause, expected_coin_units=100))
+            self.assertFalse(pause_wallet_writes(pause_id))
+        with store_context(right):
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (81, 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

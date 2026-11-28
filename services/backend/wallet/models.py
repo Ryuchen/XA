@@ -627,6 +627,31 @@ def new_wallet_coin_units(*, using=None):
     return submitted_coin_units(value)
 
 
+class WalletBookWriteGate(models.Model):
+    """Per-store admission and last pause request for wallet book conversion."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    paused = models.BooleanField(default=False)
+    pause_request_id = models.CharField(max_length=64, blank=True, default='')
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name='wallet_book_write_gate_singleton'),
+            models.CheckConstraint(condition=models.Q(paused=False) | ~models.Q(pause_request_id=''),
+                                   name='wallet_book_pause_requires_request'),
+        ]
+
+
+class WalletBookPause(models.Model):
+    """Remember each completed pause so delayed requests cannot pause a store again."""
+
+    request_id = models.CharField(max_length=64, primary_key=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    conversion_result = models.JSONField(null=True)
+    resumed_at = models.DateTimeField(null=True)
+    resumed_coin_units = models.PositiveSmallIntegerField(choices=COIN_UNIT_CHOICES, null=True)
+
+
 def get_commission_rate():
     """返回当前平台抽成率（百分比，0-100 的整数）。
 
