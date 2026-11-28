@@ -6,6 +6,7 @@ from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Mod
 
 from stores.db import transaction
+from .book_write_gate import WalletBookWritePaused, admit_wallet_write
 from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, coin_cash_parts
 from .models import IdempotencyKey, RechargeRecord, Transaction
 from .services import DERIVED_KEY_PREFIX, claim_fund_write, normalize_request_id
@@ -105,7 +106,7 @@ def find(actor, key, signatures, *, lock=False):
     return _verify_record(record)
 
 
-def restore_by_receipt(actor, key, trade_no, signatures):
+def restore_by_receipt(actor, key, trade_no, signatures, *, write_gate_held=False):
     if not trade_no or len(trade_no) > 64:
         return None
     digest = receipt_key(trade_no)
@@ -119,6 +120,14 @@ def restore_by_receipt(actor, key, trade_no, signatures):
     _verify_receipt_key(record, receipt_fingerprint)
     _verify_record(record)
     with transaction.atomic():
+        if not write_gate_held:
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                prior = find(actor, key, signatures)
+                if prior and prior.pk == record.pk:
+                    return prior
+                raise
         allowed, reason = claim_fund_write(account=actor, request_id=key, scope='admin.recharge')
         if not allowed:
             prior = find(actor, key, signatures)

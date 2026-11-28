@@ -2,6 +2,7 @@
 from django.utils import timezone
 from stores.db import transaction
 
+from .book_write_gate import WalletBookWritePaused, admit_wallet_write
 from .models import RechargeGiftApproval, Transaction
 from .money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .services import get_wallet, WalletAddressingError
@@ -14,6 +15,7 @@ class RechargeApprovalError(ValueError):
 def _verify_original(record, approval, wallet):
     snapshot = record.bonus_snapshot
     if (not wallet or not record.account_id or wallet.account_id != record.account_id
+            or (record.user_id is not None and wallet.user_id != record.user_id)
             or not isinstance(snapshot, dict) or snapshot.get('amount') != record.amount
             or snapshot.get('gift_amount') != approval.standard_amount
             or type(snapshot.get('remaining')) is not int or snapshot['remaining'] < 0
@@ -67,29 +69,40 @@ def _verify_completed(record, approval, wallet):
         raise RechargeApprovalError('审批赠送流水或资金来源待核对')
 
 
-def _original_wallet(record):
+def _original_wallet(record, *, for_update=True):
     try:
-        return get_wallet(account_id=record.account_id, user_id=record.user_id, for_update=True, create=False)
+        return get_wallet(account_id=record.account_id, user_id=record.user_id, for_update=for_update,
+                          create=False, bind_missing=for_update)
     except WalletAddressingError as exc:
         raise RechargeApprovalError('充值账号与钱包归属待核对') from exc
+
+
+def _replay_decision(approval, decision, reason, actor):
+    if (approval.status != decision or approval.decided_by_id != actor.pk
+            or approval.decision_reason != reason[:255] or not approval.decided_at):
+        raise RechargeApprovalError('该申请已处理，请刷新后核对')
+    record = approval.recharge
+    wallet = _original_wallet(record, for_update=False)
+    _verify_original(record, approval, wallet)
+    _verify_completed(record, approval, wallet)
+    return approval
 
 
 def resolve_recharge_gift(recharge_id, decision, reason, actor, legacy_user):
     if decision not in ('APPROVED', 'REJECTED'):
         raise RechargeApprovalError('请选择通过或驳回')
     with transaction.atomic():
-        approval = RechargeGiftApproval.objects.select_for_update().select_related('recharge').get(recharge_id=recharge_id)
+        query = RechargeGiftApproval.objects.select_related('recharge').filter(recharge_id=recharge_id)
+        try:
+            admit_wallet_write()
+        except WalletBookWritePaused:
+            completed = query.exclude(status=RechargeGiftApproval.Status.PENDING).first()
+            if completed:
+                return _replay_decision(completed, decision, reason, actor)
+            raise
+        approval = query.select_for_update().get()
         if approval.status != RechargeGiftApproval.Status.PENDING:
-            # A lost response may be retried; only the identical decision by
-            # its original actor is a replay of this immutable approval.
-            if (approval.status == decision and approval.decided_by_id == actor.pk
-                    and approval.decision_reason == reason[:255] and approval.decided_at):
-                record = approval.recharge
-                wallet = _original_wallet(record)
-                _verify_original(record, approval, wallet)
-                _verify_completed(record, approval, wallet)
-                return approval
-            raise RechargeApprovalError('该申请已处理，请刷新后核对')
+            return _replay_decision(approval, decision, reason, actor)
         record = approval.recharge
         wallet = _original_wallet(record)
         _verify_original(record, approval, wallet)

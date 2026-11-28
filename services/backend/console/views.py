@@ -3968,6 +3968,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         字段透传；legacy ``CustomUser.id`` 仍可由 ``user_id`` 字段兼容传入（旧后台 /
         内部工具）。两者是不同的 ID 空间，分字段传入可彻底避免"两套 ID 空间错充"。
         """
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.recharge_receipts import (
             RechargeReplayError, find as find_recharge, fingerprints as recharge_fingerprints,
             receipt_key, restore_by_receipt, save as save_recharge_receipt,
@@ -4068,6 +4069,16 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 400, 'msg': '收款凭证必须为有效图片'})
 
         with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused:
+                try:
+                    prior = find_recharge(request.account, key, signatures)
+                except RechargeReplayError as exc:
+                    return Response({'code': 409, 'msg': str(exc)}, status=409)
+                if prior:
+                    return replay_response(prior)
+                raise
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                 from console.payroll_event_barrier import lock_payment_refund_events
                 lock_payment_refund_events()
@@ -4076,7 +4087,7 @@ class WalletViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             try:
                 prior = find_recharge(request.account, key, signatures, lock=True)
                 if prior is None:
-                    prior = restore_by_receipt(request.account, key, trade_no, signatures)
+                    prior = restore_by_receipt(request.account, key, trade_no, signatures, write_gate_held=True)
             except RechargeReplayError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             if prior:

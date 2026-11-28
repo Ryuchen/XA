@@ -170,6 +170,11 @@ class RechargePricingTest(APITestCase):
         self.assertEqual(self.manager.post(approval_path, decision, format='json').status_code, 200)
         replay = self.client.post(path, payment, format='json')
         self.assertTrue(replay.data['data']['replayed'], replay.data)
+        self.assertIsNotNone(record.user_id)
+        Wallet.objects.filter(pk=wallet.pk).update(user_id=None)
+        disputed = self.manager.post(approval_path, decision, format='json')
+        self.assertEqual(disputed.status_code, 409, disputed.data)
+        self.assertIsNone(Wallet.objects.get(pk=wallet.pk).user_id)
 
     @override_settings(RECHARGE_RECEIPT_NOTICE_RECOVERY_ENABLED=True, RECHARGE_GIFT_DECISION_NOTICE_RECOVERY_ENABLED=True)
     def test_hundredths_gift_approval_records_sub_tenth_and_cash_evidence(self):
@@ -352,15 +357,24 @@ class RechargePricingTest(APITestCase):
         self.assertEqual(post(self.client).status_code, 409)
 
     def test_historical_receipt_requires_original_request_for_replay(self):
+        from tempfile import TemporaryDirectory
+        from orders.tests.test_release_flow import screenshot
+
         path = '/api/admin/wallets/recharge/'
+        media = self.enterContext(TemporaryDirectory(prefix='xa-historical-recharge-receipt-'))
+        self.enterContext(override_settings(MEDIA_ROOT=media))
         payload = {'account_id': self.boss.pk, 'amount': 300000, 'trade_no': 'older-receipt',
                    'client_request_id': 'original-historical-id'}
-        first = self.client.post(path, payload, format='json')
+
+        def post(body):
+            return self.client.post(path, {**body, 'proof_image': screenshot()}, format='multipart')
+
+        first = post(payload)
         self.assertEqual(first.data['code'], 0, first.data)
         RechargeRecord.objects.filter(pk=first.data['data']['record']['id']).update(receipt_fingerprint=None)
-        repeat = self.client.post(path, payload, format='json')
+        repeat = post(payload)
         self.assertTrue(repeat.data['data']['replayed'], repeat.data)
-        conflict = self.client.post(path, {**payload, 'client_request_id': 'new-historical-id'}, format='json')
+        conflict = post({**payload, 'client_request_id': 'new-historical-id'})
         self.assertEqual(conflict.status_code, 409, conflict.data)
         self.assertEqual(Wallet.objects.get(account=self.boss).balance, 310000)
         self.assertEqual(Transaction.objects.filter(wallet__account=self.boss, tx_type='TOPUP').count(), 1)

@@ -517,6 +517,97 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         with store_context(right):
             self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (81, 10))
 
+    def test_pause_preserves_original_recharge_and_defers_new_receipt_and_gift(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from console.payroll_models import PayrollEventBarrier
+        from engagement.models import RechargePackage
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_release_flow import screenshot
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, RechargeGiftApproval, RechargeRecord, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), MEDIA_ROOT=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        clients, managers, bosses = {}, {}, {}
+        for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            self.seed(store)
+            StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                for users, permissions in ((clients, ['wallet:recharge']), (managers, ['recharge:view', 'recharge:gift_approve'])):
+                    user = make_console_user(permissions)
+                    staff = get_or_create_account_for_legacy_user(user)
+                    user.admin_membership.account = staff
+                    user.admin_membership.save(update_fields=['account'])
+                    token, _ = issue_account_tokens(staff)
+                    users[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+                bosses[store.slug] = Wallet.objects.get(pk=61001).account_id
+                RechargePackage.objects.create(amount=100, gift_amount=5, active=True)
+
+        original = {'amount': 100, 'gift_amount': 7, 'coin_units_per_coin': 10,
+                    'trade_no': 'isolated-book-recharge-1', 'client_request_id': 'isolated-book-recharge-1'}
+        pending = {**original, 'trade_no': 'isolated-book-recharge-2', 'client_request_id': 'isolated-book-recharge-2'}
+        alias = {**original, 'client_request_id': 'isolated-book-new-receipt-alias'}
+        decision = {'decision': 'APPROVED', 'reason': '隔离收款凭证和原档位已核对'}
+
+        def recharge(store, body):
+            return clients[store.slug].post('/api/admin/wallets/recharge/', {
+                **body, 'account_id': bosses[store.slug], 'proof_image': screenshot(),
+            }, format='multipart')
+
+        source = recharge(left, original)
+        self.assertEqual(source.data['code'], 0, source.data)
+        with store_context(left):
+            old = RechargeRecord.objects.get(trade_no=original['trade_no'])
+            self.assertEqual(old.gift_approval.status, RechargeGiftApproval.Status.PENDING)
+            self.assertTrue(pause_wallet_writes('isolated-book-recharge-pause'))
+        gift_path = f'/api/admin/recharge-records/{old.pk}/gift-decision/'
+        replay = recharge(left, original)
+        self.assertTrue(replay.data['data']['replayed'], replay.data)
+        denied = clients[left.slug].post(gift_path, decision, format='json')
+        self.assertEqual(denied.status_code, 403, denied.data)
+        for stopped in (recharge(left, pending), recharge(left, alias), managers[left.slug].post(gift_path, decision, format='json')):
+            self.assertEqual((stopped.status_code, stopped.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), stopped.data)
+        another = recharge(right, original)
+        self.assertEqual(another.data['code'], 0, another.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id__in=[pending['client_request_id'], alias['client_request_id']]).exists())
+            self.assertEqual(Wallet.objects.get(pk=61001).balance, 179)
+            self.assertTrue(convert_live_wallets(pause_request_id='isolated-book-recharge-pause')['changed'])
+            self.assertTrue(resume_wallet_writes('isolated-book-recharge-pause', expected_coin_units=100))
+
+        # The two original deposit receipts retain their raw amounts while new wallet credits use U100.
+        recovered = recharge(left, alias)
+        self.assertTrue(recovered.data['data']['replayed'], recovered.data)
+        decided = managers[left.slug].post(gift_path, decision, format='json')
+        self.assertEqual(decided.data['code'], 0, decided.data)
+        new = recharge(left, {**pending, 'amount': 1000, 'gift_amount': 50, 'coin_units_per_coin': 100})
+        self.assertEqual(new.data['code'], 0, new.data)
+        with store_context(left):
+            old.refresh_from_db()
+            self.assertEqual((old.amount, old.coin_units_per_coin, old.gift_amount, old.paid_fen), (100, 10, 7, 100))
+            self.assertEqual((old.gift_tx.amount, old.gift_tx.coin_units_per_coin), (70, 100))
+            self.assertEqual(Wallet.objects.get(pk=61001).balance, 2910)
+            self.assertTrue(self.audit(left)['balances_verified'])
+            self.assertTrue(pause_wallet_writes('isolated-book-recharge-replay-pause'))
+        replayed_gift = managers[left.slug].post(gift_path, decision, format='json')
+        self.assertEqual(replayed_gift.data, decided.data)
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('isolated-book-recharge-replay-pause', expected_coin_units=100))
+        with store_context(right):
+            self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=61001), (179, 10))
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):
