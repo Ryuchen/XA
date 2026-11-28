@@ -864,16 +864,20 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_staff_refunds_points_review_requested_during_open_round(self):
         self.assert_staff_points_review_refund(convert=True, boundary=True)
 
+    def test_staff_refunds_legacy_points_review_when_pool_never_opened(self):
+        self.assert_staff_points_review_refund(convert=True, unopened=True)
+
     @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True)
-    def assert_staff_points_review_refund(self, *, convert, boundary=False):
+    def assert_staff_points_review_refund(self, *, convert, boundary=False, unopened=False):
         from datetime import timedelta
         from common.mysql_test_support import mysql_settlement_time
         from console.models import AdminAuditLog
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import period_revenue
+        from orders import grab_opening_intent
         from orders.grab_review import mark_round_review
         from orders.grab_round_opening import cutoff_bounds
         from orders.models import OrderGrabReviewCancellation, OrderGrabSingleRoundState
@@ -886,10 +890,19 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.create_paid_order(auto_grab=True)
         enqueue.assert_called_once_with(self.order.pk)
         with store_context(self.second):
-            self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
-            state = OrderGrabSingleRoundState.objects.select_related('round').get(round__pool__order=self.order)
-            if not boundary:
-                mark_round_review(state, '本轮登记时间待客服核对')
+            if unopened:
+                grab_opening_intent.observe_committed_payment(self.order.pk)
+                observed, precision, identity = grab_opening_intent._clock_observation()
+                with patch.object(grab_opening_intent, '_clock_observation',
+                                  return_value=(observed, precision + 1, identity)):
+                    self.assertEqual(open_committed_grab_order.run(self.order.pk), 'REVIEW')
+                self.assertFalse(OrderGrabSingleRoundState.objects.filter(round__pool__order=self.order).exists())
+                state = None
+            else:
+                self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
+                state = OrderGrabSingleRoundState.objects.select_related('round').get(round__pool__order=self.order)
+                if not boundary:
+                    mark_round_review(state, '本轮登记时间待客服核对')
             admin = self.native_points_staff('order:dispatch', 'order:refund')
             self.assertTrue(pause_wallet_writes('staff-points-review-conversion'))
         cancel = f'/api/orders/orders/{self.order.pk}/cancel/'
@@ -909,8 +922,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.assertEqual(paused.data.get('errorCode'), 'WALLET_BOOK_WRITE_PAUSED', paused.data)
         with store_context(self.second):
             application = OrderGrabReviewCancellation.objects.get(order=self.order)
-            state.refresh_from_db()
-            self.assertEqual(state.status, 'OPEN' if boundary else 'REVIEW')
+            if state:
+                state.refresh_from_db()
+                self.assertEqual(state.status, 'OPEN' if boundary else 'REVIEW')
+            else:
+                from orders.models import OrderGrabPoolSnapshot
+                self.assertFalse(OrderGrabPoolSnapshot.objects.filter(order=self.order).exists())
             self.assertEqual((application.request_key, application.status), (buyer_body['client_request_id'], 'PENDING'))
             self.assertFalse(self.order.refund_records.exists())
             self.assertFalse(CustomerCancellationNotice.objects.filter(order=self.order).exists())
@@ -955,9 +972,13 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=False, GRAB_SINGLE_WINDOW_ENABLED=False):
                 self.assertEqual(admin.post(path, body, format='json').data, result.data)
             with store_context(self.second), transaction.atomic():
-                state.refresh_from_db()
-                state.ranking_snapshot['review_phase'] = 'PARKED'
-                state.save(update_fields=['ranking_snapshot'])
+                if state:
+                    state.refresh_from_db()
+                    state.ranking_snapshot['review_phase'] = 'PARKED'
+                    state.save(update_fields=['ranking_snapshot'])
+                else:
+                    from orders.models import OrderGrabPoolOpeningIntent
+                    OrderGrabPoolOpeningIntent.objects.filter(order=self.order).update(reason='已损坏的原未开池原因')
                 damaged_phase = admin.post(path, body, format='json')
                 self.assertEqual(damaged_phase.data['errorCode'], 'REFUND_RECEIPT_REVIEW', damaged_phase.data)
                 transaction.set_rollback(True)
@@ -974,6 +995,18 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 damaged_audit = admin.post(path, body, format='json')
                 self.assertEqual(damaged_audit.data['errorCode'], 'REFUND_RECEIPT_REVIEW', damaged_audit.data)
                 transaction.set_rollback(True)
+            if unopened:
+                from orders.points_grab_review_refund import MARKER
+                with store_context(self.second), transaction.atomic():
+                    original_refund = refund.refund
+                    original_refund.benefit_effects.pop(MARKER)
+                    original_refund.save(update_fields=['benefit_effects'])
+                    credit = refund.coin_transaction
+                    Transaction.objects.filter(pk=credit.pk).update(amount=4000, coin_units_per_coin=10,
+                        balance_after=credit.balance_before + 4000)
+                    misclassified = admin.post(path, body, format='json')
+                    self.assertEqual(misclassified.data['errorCode'], 'REFUND_RECEIPT_REVIEW', misclassified.data)
+                    transaction.set_rollback(True)
             with store_context(self.second), transaction.atomic():
                 from console.models import AdminMembership
                 membership = AdminMembership.objects.get(account_id=audit.operator_account_id)

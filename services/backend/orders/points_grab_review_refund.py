@@ -16,7 +16,7 @@ MARKER = 'staff_grab_points_wallet_cutover_v1'
 
 def capture(order, receipt, wallet, *, refund=None):
     from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
-    from .grab_clock_contract import round_identity_valid
+    from .grab_clock_contract import database_id, round_identity_valid
     from .points_service_refund import _cutover_principal_basis
 
     try:
@@ -25,28 +25,40 @@ def capture(order, receipt, wallet, *, refund=None):
         raise ValidationError('原积分核对轮次待核对') from exc
     opening = getattr(order, 'grab_opening_intent', None)
     application = OrderGrabReviewCancellation.objects.select_for_update().filter(order=order).first()
-    if (not state or not isinstance(state.ranking_snapshot, dict) or state.winner_id
-            or state.status != ('CANCELLED' if refund else 'REVIEW')
-            or state.ranking_snapshot.get('review_phase') not in ('OPEN', 'PARKED')
-            or state.ranking_snapshot.get(MARKER) != (refund.pk if refund else None)
-            or order.dispatch_route != Order.DispatchRoute.PUBLIC or order.requires_boss_selection
+    if (order.dispatch_route != Order.DispatchRoute.PUBLIC or order.requires_boss_selection
             or not order.commission_allocation_pending or order.provider_id or order.provider_account_id
             or order.providers.exists() or order.aftersales.exists()
-            or state.round.receipt_probes.exclude(kind='BOSS_CANCEL').exists()
             or not opening or opening.payment_id != receipt.payment_id or opening.paid_amount != receipt.paid_units
-            or not round_identity_valid(state.round, recorded=refund is not None)
-            or max(receipt.payment.created_at, receipt.ledger.created_at) > state.round.opened_at
             or not application or application.customer_id != order.customer_account_id or not application.request_key
             or application.status != ('CANCELLED' if refund else 'PENDING')
-            or (not refund and application.completed_at is not None)
-            or application.created_at < state.round.opened_at):
-        raise ValidationError('积分订单的原核对轮次、申请或支付待核对')
+            or (not refund and application.completed_at is not None)):
+        raise ValidationError('积分订单的原核对申请或支付待核对')
+    paid_at = max(receipt.payment.created_at, receipt.ledger.created_at)
+    if state:
+        if (not isinstance(state.ranking_snapshot, dict) or state.winner_id
+                or state.status != ('CANCELLED' if refund else 'REVIEW')
+                or state.ranking_snapshot.get('review_phase') not in ('OPEN', 'PARKED')
+                or state.ranking_snapshot.get(MARKER) != (refund.pk if refund else None)
+                or state.round.receipt_probes.exclude(kind='BOSS_CANCEL').exists()
+                or not round_identity_valid(state.round, recorded=refund is not None)
+                or not paid_at <= state.round.opened_at <= application.created_at):
+            raise ValidationError('积分订单的原核对轮次待核对')
+        source = {'round_id': state.round_id, 'review_phase': state.ranking_snapshot['review_phase']}
+    else:
+        if (opening.state != 'REVIEW' or not opening.reason or not opening.commit_observed_at
+                or type(opening.clock_precision_us) is not int or opening.clock_precision_us < 1
+                or transaction.get_connection().vendor != 'mysql' or opening.database_identity != database_id()
+                or not paid_at <= opening.commit_observed_at <= application.created_at):
+            raise ValidationError('原付款已提交但未开池的证据待核对')
+        source = {'round_id': None, 'review_phase': None, 'opening_reason': opening.reason,
+                  'opening_observed_at': opening.commit_observed_at.isoformat(),
+                  'opening_precision_us': opening.clock_precision_us, 'database_identity': opening.database_identity}
     if refund and (not application.completed_at or application.created_at > refund.created_at
             or not order.refunded_at or application.completed_at < order.refunded_at
-            or state.reason != refund.reason or order.cancel_reason != refund.reason):
+            or (state and state.reason != refund.reason) or order.cancel_reason != refund.reason):
         raise ValidationError('积分抢单原核对结案凭证待核对')
     basis = _cutover_principal_basis(order, receipt, wallet, refund=refund)
-    return {**basis, 'round_id': state.round_id, 'review_phase': state.ranking_snapshot['review_phase'],
+    return {**basis, **source,
             'opening_id': opening.pk, 'application_id': application.pk,
             'application_request_id': application.request_key, 'application_reason': application.reason,
             'application_created_at': application.created_at.isoformat()}
@@ -95,8 +107,9 @@ def record_finished(order, refund, state, audit, actor):
     try:
         refund.benefit_effects[MARKER].update(_audit_facts(order, refund, audit, actor.business_cycle))
         refund.save(update_fields=['benefit_effects'])
-        state.ranking_snapshot = {**state.ranking_snapshot, MARKER: refund.pk}
-        state.save(update_fields=['ranking_snapshot'])
+        if state:
+            state.ranking_snapshot = {**state.ranking_snapshot, MARKER: refund.pk}
+            state.save(update_fields=['ranking_snapshot'])
         verify_refund_history_locked(refund.pk)
     except ValidationError as exc:
         raise GrabReviewReceiptReview() from exc
@@ -112,10 +125,10 @@ def recover_original(request, order_id):
     try:
         observed = (OrderGrabSingleRoundState.objects.filter(
             round__pool__order_id=order_id, ranking_snapshot__has_key=MARKER).exists()
-            or OrderRefund.objects.filter(order_id=order_id).filter(Q(benefit_effects__has_key=MARKER) |
-                Q(client_request_id__isnull=False, order__grab_pool_snapshot__isnull=False,
-                  order__commission_allocation_pending=True, order__points_redemption__isnull=False,
-                  operator_account__account_type='STAFF')).exists())
+            or OrderRefund.objects.filter(order_id=order_id).filter(Q(benefit_effects__has_key=MARKER) | (
+                Q(client_request_id__isnull=False, order__commission_allocation_pending=True,
+                  order__points_redemption__isnull=False, operator_account__account_type='STAFF')
+                & (Q(order__grab_pool_snapshot__isnull=False) | Q(order__grab_opening_intent__state='REVIEW')))).exists())
         if not observed:
             return None
         with transaction.atomic():

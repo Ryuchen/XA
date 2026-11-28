@@ -41,8 +41,10 @@ def points_cutover_refund_ids(refunds):
         refund__order__grab_pool_snapshot__required_provider_count__in=GRAB_CANCEL_KEYS.keys())
     team_return = Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_CUTOVER_KEY)
     staff_return = (Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=points_grab_review_refund.MARKER)
-        | Q(refund__client_request_id__isnull=False, refund__order__grab_pool_snapshot__required_provider_count=1,
-            refund__order__commission_allocation_pending=True, refund__operator_account__account_type='STAFF'))
+        | (Q(refund__client_request_id__isnull=False, refund__order__required_provider_count=1,
+             refund__order__commission_allocation_pending=True, refund__operator_account__account_type='STAFF')
+           & (Q(refund__order__grab_pool_snapshot__required_provider_count=1)
+              | Q(refund__order__grab_opening_intent__state='REVIEW'))))
     timeout_return = (
         Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=SINGLE_GRAB_TIMEOUT_KEY)
         | Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_TIMEOUT_KEY)
