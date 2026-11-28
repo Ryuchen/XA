@@ -35,7 +35,6 @@ def _original_provider(order, intent, plan):
             or not isinstance(intent.commission_snapshot, dict)
             or intent.commission_snapshot.get('type') != 'PERCENT'
             or intent.commission_snapshot.get('rate') != shares[0].commission_rate
-            or intent.principal != intent.amount or intent.gift or intent.compensation
             or intent.amount * shares[0].commission_rate % 100):
         raise SettlementError('加购原付款、陪玩或比例抽成待核对')
     return shares[0]
@@ -66,8 +65,10 @@ def verify_purchase(order, intent, wallet, *, lock):
         raise ValidationError(str(exc)) from exc
     if any(item.kind != 'PREPAID' or item.refunded_amount for item in sources):
         raise ValidationError('主单原本金来源待核对')
-    fee, _ = _commission_plan(intent, 0)
-    if fee and _hundredths(fee) >= share.provider_income:
+    fee, funding = _commission_plan(intent, 0)
+    if funding.additional_store_funding_units:
+        raise ValidationError('加购原本金不足以覆盖陪玩收益，须先核对补资')
+    if not (intent.gift or intent.compensation) and fee and _hundredths(fee) >= share.provider_income:
         raise ValidationError('原主单待结收益不足以覆盖加购全退')
     profile = EscortProfile.objects.filter(account_id=share.provider_account_id, user_id=share.provider_id).first()
     if (not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required
@@ -92,8 +93,20 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None):
         refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
+    if payment.intent.gift or payment.intent.compensation:
+        if (refunded_before or amount >= payment.intent.amount or amount > payment.principal
+                or amount > payment.provider_income or payment.funding_required):
+            return None
+        return amount, 0
     addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
     return addon_pending, amount - addon_pending
+
+
+def verify_mixed_refund_decisions(proposal, decision_times, *, before):
+    if (len(decision_times) != 2 or any(not at or timezone.is_naive(at)
+            or not proposal.created_at <= at <= before for at in decision_times)
+            or max(decision_times) != proposal.accepted_at):
+        raise ValidationError('混合加购原双方确认时间待核对')
 
 
 def verify_refund_episode(payment, refund, *, next_opened_at=None):
@@ -105,6 +118,19 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             or not proposal.accepted_at or not opened <= proposal.created_at <= proposal.accepted_at
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
+    if payment.intent.gift or payment.intent.compensation:
+        from console.models import AdminAuditLog
+        from .addon_refund import _execution_receipt
+        verify_mixed_refund_decisions(proposal, list(proposal.decisions.values_list('decided_at', flat=True)),
+                                      before=refund.buyer_transaction.created_at)
+        path = f'/api/admin/orders/{refund.order_id}/addons/payments/{payment.pk}/refund-proposals/{proposal.pk}/execute/'
+        audit = list(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk),
+            method='POST', path=path, status_code=200).values_list('operator_account_id', 'request_body')[:2])
+        expected = {'order_id': refund.order_id, 'payment_id': payment.pk, 'proposal_id': proposal.pk,
+                    'amount': refund.amount, 'buyer_transaction_id': refund.buyer_transaction_id,
+                    'coin_units_per_coin': COIN_HUNDREDTHS}
+        if audit != [(refund.operator_id, expected)] or not _execution_receipt(proposal, refund, verify_payment=False):
+            raise ValidationError('混合加购原退款流水待核对')
     entries = case_opening_records(case, payment.pk, proposal.case_request_id, opened)
     if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
             or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):

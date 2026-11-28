@@ -189,7 +189,7 @@ def _plan_lots(wallet, intent, *, lock):
     try:
         total, gift, compensation = (convert_coin_units(value, LEGACY_COIN_UNITS, units)
                                      for value in (intent.amount, intent.gift, intent.compensation))
-        plan = plan_payment(available, total, gift=gift, compensation=compensation)
+        plan = plan_payment(available, total, gift=gift, compensation=compensation, units=units)
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
     return lots, plan
@@ -213,8 +213,20 @@ def _consume_lots(lots, plan, *, units):
         lot.save(update_fields=fields)
 
 
-def verify_receipt(payment):
-    """Reconcile a posted debit without using today's catalogue price."""
+def _mixed_precise_source_receipt(payment, rows):
+    return {'version': 1, 'payment_id': payment.pk, 'buyer_transaction_id': payment.buyer_transaction_id,
+            'coin_units_per_coin': COIN_HUNDREDTHS,
+            'allocations': [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
+
+
+def requires_mixed_precise_receipt(payment):
+    return ((payment.coin_units_per_coin == COIN_HUNDREDTHS
+             and bool(payment.intent.gift or payment.intent.compensation))
+            or (isinstance(payment.benefit_terms, dict) and 'mixed_precise_sources' in payment.benefit_terms))
+
+
+def verify_original_payment(payment):
+    """Reconcile the immutable debit and original funding allocations."""
     intent, tx = payment.intent, payment.buyer_transaction
     if (tx.order_id is not None or tx.wallet.account_id != intent.buyer_id or tx.tx_type != 'PAY'
             or tx.status != 'SUCCESS' or not payment.matches_buyer_debit_amount() or tx.reversal_of_id
@@ -239,6 +251,22 @@ def verify_receipt(payment):
     if (totals['PREPAID'], totals['GIFT'], totals['COMPENSATION']) != tuple(
             convert_coin_units(value, LEGACY_COIN_UNITS, units) for value in (intent.principal, intent.gift, intent.compensation)):
         raise ValidationError('加购支付来源合计不一致')
+    source_receipt = payment.benefit_terms.get('mixed_precise_sources')
+    if units == COIN_HUNDREDTHS and (intent.gift or intent.compensation):
+        _verify_intent(intent, intent.order)
+        if (payment.funding_required or tx.wallet.user_id != intent.order.customer_id
+                or any(row.lot.coin_units_per_coin != units for row in rows)
+                or source_receipt != _mixed_precise_source_receipt(payment, rows)):
+            raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
+    elif 'mixed_precise_sources' in payment.benefit_terms:
+        raise ValidationError('混合加购原付款单位或来源待核对')
+    return rows
+
+
+def verify_receipt(payment):
+    """Reconcile a posted debit and refund history from their original terms."""
+    rows = verify_original_payment(payment)
+    intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     refunds = list(payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id'))
     if sum(row.refunded_amount for row in rows) != payment.funding_amount(sum(row.amount for row in refunds)):
@@ -729,6 +757,10 @@ def _pay(intent_id, *, actor, lifecycle=None):
             funding_required=plan.additional_store_funding_units, benefit_terms=benefit_terms, paid_at=paid_at)
         OrderAddonFundingAllocation.objects.bulk_create([OrderAddonFundingAllocation(payment=payment,
             lot_id=part.lot_id, kind=part.kind, amount=part.amount) for part in allocations])
+        if precise and (intent.gift or intent.compensation):
+            payment.benefit_terms['mixed_precise_sources'] = _mixed_precise_source_receipt(
+                payment, payment.allocations.order_by('pk'))
+            payment.save(update_fields=['benefit_terms'])
         verify_receipt(payment)
         from .addon_funding_release import record_payment_funding_release
         from .ordinary_post_refund_transfer import refresh_for_event

@@ -88,7 +88,8 @@ def _verified_addon_costs(addons, start, end):
                     return None
                 refund_at = tx.created_at
                 expected = plan_refund([RefundablePart(row.pk, row.kind, row.amount, returned[row.pk])
-                                        for row in allocations], addon.funding_amount(refund.amount))
+                                        for row in allocations], addon.funding_amount(refund.amount),
+                                       units=addon.coin_units_per_coin)
                 expected_plan = [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': expected[row.pk],
                                   **({'coin_units_per_coin': addon.coin_units_per_coin}
                                      if addon.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
@@ -245,10 +246,19 @@ def period_revenue(start, end):
                 invalid.add(order_id)
     # A refund period may not include the original add-on payment. Verify
     # that original receipt as well before recognizing its refund as revenue.
+    from rest_framework.exceptions import ValidationError
+    from orders.addon_payment import requires_mixed_precise_receipt, verify_original_payment
+    from orders.addon_refund import _execution_receipt
     related_addons = {row.pk: row for row in addons}
     related_addons.update({row.payment_id: row.payment for row in addon_refunds})
     for row in related_addons.values():
         tx = row.buyer_transaction
+        if requires_mixed_precise_receipt(row):
+            try:
+                verify_original_payment(row)
+            except ValidationError:
+                invalid.add(row.intent.order_id)
+                continue
         if (row.paid_at > tx.created_at or tx.order_id is not None or tx.wallet.account_id != row.intent.buyer_id or tx.tx_type != 'PAY'
                 or tx.status != 'SUCCESS' or not row.matches_buyer_debit_amount()
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
@@ -260,6 +270,9 @@ def period_revenue(start, end):
                 or tx.status != 'SUCCESS' or not row.matches_buyer_credit_amount()
                 or not (start <= tx.created_at < end)
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
+            invalid.add(row.order_id)
+        elif (requires_mixed_precise_receipt(row.payment)
+              and not _execution_receipt(row.proposal, row)):
             invalid.add(row.order_id)
     points_orders = set(OrderPointsRedemption.objects.filter(order_id__in=ids).values_list('order_id', flat=True))
     refund_points = list(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]))

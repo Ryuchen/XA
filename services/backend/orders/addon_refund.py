@@ -76,6 +76,9 @@ def _locked(order_id, payment_id, *, case_id=None, expected_case_request_id=None
                .filter(pk=payment_id, intent__order=order).first())
     if not payment or not case:
         raise ValidationError('加购或适用的售后记录不存在')
+    from .addon_payment import requires_mixed_precise_receipt, verify_receipt
+    if requires_mixed_precise_receipt(payment):
+        verify_receipt(payment)
     if case.addon_payment_id is not None and case.addon_payment_id != payment.pk:
         raise ValidationError('售后记录不属于该加购付款')
     if order.refund_records.exists() and case.addon_payment_id != payment.pk:
@@ -116,7 +119,7 @@ def _source_plan(payment, amount, *, original_allocations=None, returned=None):
     try:
         planned = plan_refund([RefundablePart(row.pk, row.kind, row.amount,
                                             row.refunded_amount if returned is None else returned.get(row.pk, 0))
-                               for row in allocations], payment.funding_amount(amount))
+                               for row in allocations], payment.funding_amount(amount), units=units)
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
     return [{'allocation_id': row.pk, 'kind': row.kind, 'amount_raw': planned[row.pk],
@@ -269,6 +272,9 @@ def _execution_receipt(proposal, refund, *, verify_payment=True):
             or credit.reversal_of_id or credit.reversals.exists()):
         return None
     units = payment.coin_units_per_coin
+    if (units == COIN_HUNDREDTHS and (intent.gift or intent.compensation)
+            and credit.remark != f'订单 {intent.order.order_no} 加购退款'):
+        return None
     if units == COIN_HUNDREDTHS and verify_payment:
         from .addon_payment import verify_receipt
         try:
@@ -650,6 +656,10 @@ class UserAddonRefundProposalView(APIView):
                 or proposal.amount > _remaining(payment)
                 or proposal.source_plan != _source_plan(payment, proposal.amount)):
             raise ValidationError('加购退款金额已变化，请联系客服')
+        if payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation):
+            from .precise_addon import pending_refund_deductions, refundable
+            if pending_refund_deductions(payment, proposal.amount) is None or not refundable(order, payment, case=case):
+                raise ValidationError('混合加购退款须由本人原加购待结收益覆盖')
         saved = list(proposal.participants.order_by('account_id').values('account_id', 'basis', 'burden', 'excess_burden', 'share_plan'))
         if saved != _participants(payment, case, proposal.amount, [row['account_id'] for row in saved]):
             raise ValidationError('加购履约份额已变化，请联系客服重新确认')

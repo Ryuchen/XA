@@ -1,6 +1,7 @@
 """Post an agreed add-on refund in the same transaction as its funding deductions."""
 from django.conf import settings
 from django.db.models import F
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
@@ -577,10 +578,14 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     participants = list(proposal.participants.select_for_update().order_by('account_id'))
     if points_unaffected_paid and [person.account_id for person in participants] != [assignment.provider_account_id]:
         raise ValidationError('仅未结算的实际履约陪玩可以承担本次加购退款')
-    decisions = list(proposal.decisions.select_for_update().values_list('account_id', 'role', 'accepted'))
-    if not participants or set(decisions) != ({(payment.intent.buyer_id, 'BOSS', True)} |
+    decisions = list(proposal.decisions.select_for_update().values_list('account_id', 'role', 'accepted', 'decided_at'))
+    if not participants or {row[:3] for row in decisions} != ({(payment.intent.buyer_id, 'BOSS', True)} |
             {(row.account_id, 'PROVIDER', True) for row in participants}):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
+    mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
+    if mixed_precise:
+        from .precise_addon import verify_mixed_refund_decisions
+        verify_mixed_refund_decisions(proposal, [row[3] for row in decisions], before=timezone.now())
     from .addon_refund import _participants
     saved = [{'account_id': row.account_id, 'basis': row.basis, 'burden': row.burden, 'excess_burden': row.excess_burden,
               'share_plan': row.share_plan} for row in participants]
@@ -841,7 +846,6 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                             ('ZERO_AGREEMENT', 'ADDON_PAYMENT', 'ADDON_REFUND', 'ADDON_HANDOVER', 'TRANSFER'))
             from .ordinary_transfer_event_scope import transfers_at
             from django.core.exceptions import ValidationError as DjangoValidationError
-            from django.utils import timezone
             try:
                 transfers_at(order, timezone.now())
             except DjangoValidationError as exc:
@@ -890,7 +894,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or payment.handovers.exists()
             or usage_receipts or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or any(wallet_deduction or deposit_deduction for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
-            or payment.allocations.exclude(kind='PREPAID').exists()
+            or (source_units == LEGACY_COIN_UNITS and payment.allocations.exclude(kind='PREPAID').exists())
+            or any(part['kind'] != 'PREPAID' for part in proposal.source_plan)
             or buyer.pk != payment.buyer_transaction.wallet_id
             or buyer.balance + wallet_amount > coin_amount_limit(buyer_units)))):
         raise ValidationError('加购退款的本金或钱包单位待核对')
@@ -1026,7 +1031,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .addon_consumption import reverse_addon_consumption
     reverse_addon_consumption(refund, vip_operation=vip_operation)
     from .negotiation_zero import ordinary_funding_enabled
-    if ordinary_funding_enabled(order):
+    if ordinary_funding_enabled(order) or mixed_precise:
         # The receipt-local RELEASE verifier runs inside this transaction.
         # Persist its real staff audit before that verifier, so rollback still
         # removes both the audit and the refund together on failure.
@@ -1036,7 +1041,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             path=f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal.pk}/execute/',
             resource='addon-refund', object_id=str(refund.pk),
             request_body={'order_id': order.pk, 'payment_id': payment.pk, 'proposal_id': proposal.pk,
-                          'amount': refund.amount}, status_code=200)
+                          'amount': refund.amount,
+                          **({'buyer_transaction_id': buyer_tx.pk, 'coin_units_per_coin': buyer_units}
+                             if mixed_precise else {})}, status_code=200)
     from .addon_funding_release import record_addon_funding_release
     from .ordinary_post_refund_transfer import refresh_for_event
     from .models import OrdinaryTransferFollowupRound
