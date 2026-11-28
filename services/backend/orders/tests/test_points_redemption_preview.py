@@ -65,6 +65,7 @@ class PointsServiceQuoteTest(APITestCase):
                 'preview_points_hundredths': 15000, 'client_request_id': 'points-preview-001'}
 
     def test_real_discount_quote_uses_account_balance_without_spending(self):
+        seed_recharge(self.wallet)
         payload = self.payload()
         before = (Order.objects.count(), Transaction.objects.count(), PointLedger.objects.count())
         response = self.client.post('/api/orders/quote/', payload, format='json')
@@ -85,6 +86,7 @@ class PointsServiceQuoteTest(APITestCase):
         self.assertEqual(before, (Order.objects.count(), Transaction.objects.count(), PointLedger.objects.count()))
 
     def test_invalid_selection_disabled_points_and_negative_balance(self):
+        seed_recharge(self.wallet)
         payload = self.payload()
         for value in (-1, True, 1.5, '100'):
             with self.subTest(value=value):
@@ -99,6 +101,7 @@ class PointsServiceQuoteTest(APITestCase):
         self.assertFalse(preview['payment_available'])
 
     def test_unconfigured_or_invalid_terms_never_offer_a_reduction(self):
+        seed_recharge(self.wallet)
         payload = self.payload()
         SystemConfig.objects.filter(key='points_redemption_terms').delete()
         response = self.client.post('/api/orders/quote/', payload, format='json')
@@ -118,6 +121,7 @@ class PointsServiceQuoteTest(APITestCase):
         self.assertFalse(MemberProfile.objects.filter(account=other).exists())
 
     def test_experience_offer_is_not_eligible_for_points(self):
+        seed_recharge(self.wallet)
         experience = make_service(price=1000, service_type='EXPERIENCE', experience_kind='DAILY',
                                   platform='PC', allows_discount_coupons=False)
         response = self.client.post('/api/orders/quote/', {'service_id': experience.pk,
@@ -128,6 +132,7 @@ class PointsServiceQuoteTest(APITestCase):
         self.assertFalse(preview['payment_available'])
 
     def test_each_estimate_reads_current_terms_and_balance(self):
+        seed_recharge(self.wallet)
         payload = self.payload()
         first = self.client.post('/api/orders/quote/', payload, format='json').data['data']['points_preview']
         self.assertEqual((first['config']['version'], first['discount_units']), (1, 30))
@@ -146,6 +151,7 @@ class PointsServiceQuoteTest(APITestCase):
     def test_preview_respects_points_usage_pause(self):
         from engagement.points_usage import lock_usage
         from stores.db import transaction
+        seed_recharge(self.wallet)
         payload = self.payload()
         with transaction.atomic():
             _, row, _ = lock_usage()

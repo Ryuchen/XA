@@ -688,29 +688,44 @@ def schedule_refund_notices(order, amount, *, partial):
 @transaction.atomic
 def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
                        refund_amount_units=None):
-    from .models import Reservation
     from .points_service_payment import needs_integrated_processing
     candidate = Order.objects.filter(pk=order_id).first()
-    formal_assigned = bool(getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
-        and candidate and candidate.status == Order.Status.GRABBED
+    formal_enabled = getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
+    prestart_points = bool((formal_enabled or getattr(settings, 'SERVICE_POINTS_ASSIGNED_CANCEL_ENABLED', False))
+        and candidate and candidate.status in (Order.Status.PENDING, Order.Status.GRABBED)
         and candidate.payment_status == Order.PaymentStatus.PAID
         and needs_integrated_processing(candidate))
+    formal_assigned = prestart_points and formal_enabled
+    points_book_admitted = False
+    if prestart_points and not candidate.aftersales.exists():
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+        try:
+            admit_wallet_write()
+            points_book_admitted = True
+        except WalletBookWritePaused:
+            # A request already in flight can have committed while the pause drained writers.
+            if (not isinstance(client_request_id, str) or not client_request_id
+                    or not OrderRefund.objects.filter(order=candidate, client_request_id=client_request_id).exists()):
+                raise
+            formal_assigned = False
     if formal_assigned:
         if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
             from console.payroll_event_barrier import lock_payment_refund_events
             lock_payment_refund_events()
-        from .points_business_access import service_order
-        with service_order(order_id, phase='assignment'):
-            return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
-                refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
-                refund_amount_units=refund_amount_units)
+        current = Order.objects.select_for_update().get(pk=order_id)
+        if current.status == Order.Status.GRABBED and current.payment_status == Order.PaymentStatus.PAID:
+            from .points_business_access import service_order
+            with service_order(order_id, phase='assignment'):
+                return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
+                    refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
+                    refund_amount_units=refund_amount_units, points_book_admitted=points_book_admitted)
     return _apply_admin_refund(order_id, reason=reason, operator=operator, operator_account=operator_account,
         refund_amount=refund_amount, client_request_id=client_request_id, plan_token=plan_token, notify=notify,
-        refund_amount_units=refund_amount_units)
+        refund_amount_units=refund_amount_units, points_book_admitted=points_book_admitted)
 
 
 def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
-                        refund_amount_units=None):
+                        refund_amount_units=None,points_book_admitted=False):
     from .services import refund_to_customer,refresh_escort_status
     from .state_machine import transition,log_only
     from .notifier import notify_order_update
@@ -742,7 +757,10 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(order):
             from rest_framework.exceptions import ValidationError
-            from .points_service_refund import verify_refund_history_locked
+            from .points_service_refund import assigned_cutover_refund_ids, verify_refund_history_locked
+            if (replayed.operator_account_id != operator_account.pk
+                    and replayed.pk in assigned_cutover_refund_ids([replayed])):
+                raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             try:
                 from .points_prestart_cancel_funding import verify_replay_locked as verify_cancel_funding_replay
                 verify_cancel_funding_replay(replayed)
@@ -830,12 +848,15 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     if (needs_integrated_processing(order) and order.status == Order.Status.GRABBED
             and (points_permits(order, phase='assignment', kind='service')
                  or getattr(settings, 'SERVICE_POINTS_ASSIGNED_CANCEL_ENABLED', False))):
-        if amount != order.amount or plan_token:
+        if getattr(settings, 'WALLET_BOOK_WRITE_GATE_ENABLED', False) and not points_book_admitted:
+            from wallet.book_write_gate import WalletBookGateUnavailable
+            raise WalletBookGateUnavailable()
+        if amount != order.amount:
             raise RefundError('未开始的积分订单仅支持按原支付构成全额退款')
         from .points_assigned_cancel import refund_locked
         def effect(locked):
             refund_locked(locked, reason=reason, operator=operator, operator_account=operator_account,
-                          request_id=client_request_id)
+                          request_id=client_request_id, plan_token=plan_token)
             locked.cancel_reason = reason
         order = transition(order.pk, Order.Status.CANCELLED, operator=operator, operator_account=operator_account,
             action='REFUND', reason=reason, side_effect=effect,
@@ -960,12 +981,14 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
+    from .points_service_refund import assigned_cutover_refund_ids, verify_refund_history_locked
     from .models import NegotiationExecution
     exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
         Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
         | Q(proposal__precise_basis__partial_refund__isnull=False)
         | Q(shares__coin_units_per_coin=COIN_HUNDREDTHS)
     ).values_list('refund_id', flat=True))
+    points_cutover_refund_ids = assigned_cutover_refund_ids(rows) if detailed or customer_owner else set()
     precise_recovery = False
     for row in rows:
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
@@ -1001,6 +1024,17 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                          'transaction_id': credit.pk}
+        if row.pk in points_cutover_refund_ids:
+            from rest_framework.exceptions import ValidationError
+            try:
+                with transaction.atomic():
+                    posted = verify_refund_history_locked(row.pk)
+                    credit = posted.coin_transaction
+            except ValidationError:
+                item.update(wallet_credit=None, points_return_hundredths=None)
+            else:
+                item.update(wallet_credit={'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                           'transaction_id': credit.pk}, points_return_hundredths=posted.points_hundredths)
         from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
         if (detailed or customer_owner) and requires_staff_prestart_proof(row, order):
             from rest_framework.exceptions import ValidationError

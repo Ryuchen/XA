@@ -138,6 +138,9 @@ export default function RefundDialog({
           (response.wallet_coin_units_per_coin !== HUNDREDTH_COIN_UNIT || !response.full_refund ||
            !Number.isSafeInteger(response.wallet_credit_amount) || response.wallet_credit_amount <= 0))
         throw new Error("试算未返回可核对的退款实退金额。")
+      if (response.points_full_refund && (!Number.isSafeInteger(response.refund_points_hundredths) ||
+          response.refund_points_hundredths <= 0))
+        throw new Error("试算未返回可核对的退回积分。")
       if (requested != null && ((response.coin_units_per_coin ?? COIN_UNIT) !== requestedUnits || response.refund_amount !== requested))
         throw new Error("试算金额与输入不一致，请重新试算。")
       if (wholeCoinRefund && !fullGiftRefund && response.refund_amount != null && response.coin_units_per_coin !== HUNDREDTH_COIN_UNIT)
@@ -293,7 +296,8 @@ export default function RefundDialog({
           if (mixedFullRefund) {
             await reviewedMixedRefund({path: `/admin${target}`, order_id: order.id, reason: reason.trim(),
               client_request_id: intent, plan_token: quote.plan_token, wallet_credit_amount: quote.wallet_credit_amount,
-              coin_units_per_coin: HUNDREDTH_COIN_UNIT}, false)
+              coin_units_per_coin: HUNDREDTH_COIN_UNIT,
+              ...(quote.points_full_refund ? {points_hundredths: quote.refund_points_hundredths} : {})}, false)
           } else {
             await request({url: target, method: "POST", data})
           }
@@ -394,7 +398,10 @@ export default function RefundDialog({
                 />
               </>
             ) : mixedFullRefund ? (
-              <p className="text-sm" role="status">按原资金批次全退 {amountToXaCoin(quote?.wallet_credit_amount, HUNDREDTH_COIN_UNIT)} {coinUnit()}。</p>
+              <p className="text-sm" role="status">
+                按原资金批次全退 {amountToXaCoin(quote?.wallet_credit_amount, HUNDREDTH_COIN_UNIT)} {coinUnit()}
+                {quote?.points_full_refund ? `，同时退回 ${quote.refund_points_hundredths / 100} 积分` : ""}。
+              </p>
             ) : fullGiftRefund ? (
               <p className="text-sm">全额退回本笔礼物实付本金。</p>
             ) : (

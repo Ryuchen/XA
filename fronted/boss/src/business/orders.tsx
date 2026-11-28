@@ -642,6 +642,8 @@ export function OrderPage() {
                           {item.wallet_credit === null ? <p>原路入账待核对</p> : item.wallet_credit && (
                             <p>实际退回 {money(item.wallet_credit.amount, item.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
                           )}
+                          {item.points_return_hundredths === null ? <p>积分退回待核对</p> :
+                            typeof item.points_return_hundredths === "number" && <p>退回 {item.points_return_hundredths / 100} 积分</p>}
                           <small className="boss-muted">
                             {date(item.created_at)}
                           </small>

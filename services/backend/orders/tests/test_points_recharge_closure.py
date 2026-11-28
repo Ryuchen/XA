@@ -3,7 +3,7 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user
@@ -21,7 +21,9 @@ from engagement.models import PointLedger
 from orders.models import Order, OrderPointsRefund, OrderRefund
 
 
-@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+
+POINTS_RECHARGE_SETTINGS = dict(
+    ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
     POINTS_REDEMPTION_PREVIEW_ENABLED=True, DISCOUNT_OPTIONS_PREVIEW_ENABLED=True,
     DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True, POINTS_USAGE_SWITCHES_ENABLED=True,
     SERVICE_ORDER_POINTS_RECEIPT_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
@@ -31,10 +33,15 @@ from orders.models import Order, OrderPointsRefund, OrderRefund
     SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
     REQUIRE_ORDER_EVIDENCE_IMAGES=True, LEGACY_FORCE_AUTH_COMPAT=False,
     REQUIRE_RECHARGE_PROOF=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
-    CELERY_TASK_ALWAYS_EAGER=False)
+    CELERY_TASK_ALWAYS_EAGER=False,
+)
+
+
+@override_settings(**POINTS_RECHARGE_SETTINGS)
 @skipUnless('store_b' in settings.DATABASES, 'Requires two isolated store databases')
 class PointsRealRechargeClosureTest(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    admin_host = 'admin.esports.club'
     payload = quote_fixture.PointsServiceQuoteTest.payload
     quoted_payload = integration.PointsCheckoutIntegrationTests.quoted_payload
     fund = integration.PointsFundingPlatformRecoveryTests.fund
@@ -43,6 +50,17 @@ class PointsRealRechargeClosureTest(TestCase):
     def setUp(self, *, recharge_gift=0, commission_rate=None):
         platform_tests.PlatformPassRepaymentTests.setUp(self)
         self.platform_client = self.client
+        self.create_paid_order(recharge_gift=recharge_gift, commission_rate=commission_rate)
+        self.client = self.platform_client
+        registered = platform_tests.PlatformPassRepaymentTests.post(self, 'xinan')
+        self.assertEqual(registered.status_code, 200, registered.data)
+        self.claim = registered.data['data']['claim_id']
+        self.receipt_id = registered.data['data']['receipt_id']
+        self.url = f'/api/admin/platform/pass-refund-repayments/xinan/{self.claim}/points-allocation'
+        from uuid import uuid4
+        self.action_data = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 300}
+
+    def create_paid_order(self, *, recharge_gift=0, commission_rate=None):
         with store_context(self.second):
             quote_fixture.PointsServiceQuoteTest.setUp(self)
             # The shared quote fixture sets a balance directly. Replace it with
@@ -64,7 +82,7 @@ class PointsRealRechargeClosureTest(TestCase):
             staff_account = get_or_create_account_for_legacy_user(staff)
             staff.admin_membership.account = staff_account
             staff.admin_membership.save(update_fields=['account'])
-            admin = APIClient(HTTP_HOST='admin.esports.club',
+            admin = APIClient(HTTP_HOST=self.admin_host,
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff_account)[0])
             quote = admin.get('/api/admin/wallets/recharge-quote/', {'amount': 8000})
             self.assertEqual(quote.status_code, 200, quote.data)
@@ -100,14 +118,6 @@ class PointsRealRechargeClosureTest(TestCase):
             self.order = Order.objects.get(pk=created.data['data']['id'])
             self.assertEqual(self.order.status, Order.Status.GRABBED)
             self.assertTrue(self.order.providers.filter(provider_account=provider_account).exists())
-        self.client = self.platform_client
-        registered = platform_tests.PlatformPassRepaymentTests.post(self, 'xinan')
-        self.assertEqual(registered.status_code, 200, registered.data)
-        self.claim = registered.data['data']['claim_id']
-        self.receipt_id = registered.data['data']['receipt_id']
-        self.url = f'/api/admin/platform/pass-refund-repayments/xinan/{self.claim}/points-allocation'
-        from uuid import uuid4
-        self.action_data = {'request_id': str(uuid4()), 'order_id': self.order.pk, 'amount': 300}
 
     test_report_waits_for_full_funding_then_posts_real_income_once = (
         integration.PointsSettlementTwoStoreTests.test_report_waits_for_full_funding_then_posts_real_income_once)
@@ -303,3 +313,145 @@ class PointsRealRechargeClosureTest(TestCase):
         self.assertEqual(available(), {self.receipt_id: 50, other_receipt: 500})
         with store_context(self.first):
             self.assertFalse(PassRefundRepaymentReceipt.objects.exists())
+
+
+@skipUnless(settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES
+            and 'store_b' in settings.DATABASES, 'Requires isolated MySQL control and store databases')
+@override_settings(**(POINTS_RECHARGE_SETTINGS | {'SERVICE_POINTS_CHECKOUT_TESTING': False}),
+                   SERVICE_POINTS_MYSQL_ENABLED=True,
+                   SERVICE_POINTS_ASSIGNED_CANCEL_ENABLED=True,
+                   WALLET_HUNDREDTHS_API_ENABLED=True, WALLET_BOOK_WRITE_GATE_ENABLED=True)
+class PointsAssignedWalletCutoverTest(TransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+    admin_host = 'xa.esports.club'
+    payload = PointsRealRechargeClosureTest.payload
+    create_paid_order = PointsRealRechargeClosureTest.create_paid_order
+
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+
+        from django.db import connections
+
+        from common.mysql_test_support import require_disposable_mysql
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
+
+        for alias in self.databases:
+            require_disposable_mysql(connections[alias])
+        _, self.second = WalletPrecisionAuditTests.make_stores(self)
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+        StoreDomain.objects.update_or_create(hostname=self.admin_host, defaults={'store': self.second, 'active': True})
+        with store_context(self.second):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+        self.create_paid_order()
+
+    def test_assigned_points_refund_uses_current_wallet_and_preserves_original_composition(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from django.db import close_old_connections
+
+        from orders.points_service_refund import ASSIGNED_CUTOVER_KEY
+        from orders.refunds import request_fingerprint
+        from wallet.book_write_gate import admit_wallet_write
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        with store_context(self.second):
+            original = Transaction.objects.get(order=self.order, tx_type='PAY')
+            allocation = self.order.funding_allocations.get()
+            self.assertEqual((original.amount, original.coin_units_per_coin, allocation.amount), (-4000, 10, 4000))
+            pause_id = 'assigned-points-refund-cutover'
+            self.assertTrue(pause_wallet_writes(pause_id))
+            self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
+            self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+            staff = make_console_user(['order:refund', 'order:view'])
+            account = get_or_create_account_for_legacy_user(staff)
+            staff.admin_membership.account = account
+            staff.admin_membership.save(update_fields=['account'])
+            token = issue_account_tokens(account)[0]
+            admin = APIClient(HTTP_HOST=self.admin_host, HTTP_AUTHORIZATION='Bearer ' + token)
+            quote_path = f'/api/admin/orders/{self.order.pk}/refund-preview/'
+            preview = admin.get(quote_path)
+            self.assertEqual(preview.data['code'], 0, preview.data)
+            quote = preview.data['data']
+            self.assertEqual((quote.get('order_id'), quote.get('eligible'), quote.get('refund_amount'),
+                              quote.get('coin_units_per_coin'), quote.get('refund_points_hundredths')),
+                             (self.order.pk, True, 40000, 100, 10000))
+            path = quote_path.replace('refund-preview/', 'refund/')
+            data = {'reason': '已核对原支付退回积分和本金', 'client_request_id': 'assigned-points-cutover-cancel',
+                    'refund_amount': 40000, 'coin_units_per_coin': 100}
+            refused = admin.post(path, data, format='json')
+            self.assertEqual(refused.data.get('errorCode'), 'REFUND_PLAN_CHANGED', refused.data)
+            authorized = {**data, 'plan_token': quote['plan_token']}
+            self.assertTrue(pause_wallet_writes('assigned-points-refund-write'))
+            blocked = admin.post(path, authorized, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            self.assertTrue(resume_wallet_writes('assigned-points-refund-write', expected_coin_units=100))
+            with patch('orders.points_service_refund.change_points', side_effect=RuntimeError('模拟积分退款失败')):
+                with self.assertRaises(RuntimeError):
+                    admin.post(path, authorized, format='json')
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.profile.points_balance), (40000, 5000))
+            self.assertFalse(OrderRefund.objects.filter(order=self.order).exists())
+
+            admitted = Barrier(2)
+
+            def admit_together():
+                admit_wallet_write()
+                admitted.wait(timeout=15)
+
+            def send_original():
+                close_old_connections()
+                try:
+                    client = APIClient(HTTP_HOST=self.admin_host, HTTP_AUTHORIZATION='Bearer ' + token)
+                    return client.post(path, authorized, format='json')
+                finally:
+                    close_old_connections()
+
+            with patch('wallet.book_write_gate.admit_wallet_write', side_effect=admit_together):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(send_original)
+                    second = pool.submit(send_original)
+                    result, concurrent = first.result(timeout=25), second.result(timeout=25)
+            self.assertEqual(result.data['code'], 0, result.data)
+            self.assertEqual(concurrent.data['code'], 0, concurrent.data)
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.order.refresh_from_db()
+            allocation.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.profile.points_balance, self.order.payment_status,
+                              allocation.refunded_amount, allocation.lot.remaining), (80000, 15000, 'REFUNDED', 4000, 80000))
+            posted = OrderPointsRefund.objects.select_related('refund', 'coin_transaction').get(refund__order=self.order)
+            self.assertEqual((posted.coin_units, posted.points_hundredths, posted.refund.amount,
+                              posted.coin_transaction.amount, posted.coin_transaction.coin_units_per_coin),
+                             (4000, 10000, 4000, 40000, 100))
+            self.assertEqual(posted.refund.request_fingerprint, request_fingerprint(4000, data['reason']))
+            record = result.data['data']['refund_summary']['records'][0]
+            self.assertEqual((record['amount'], record['wallet_credit'], record['points_return_hundredths']),
+                             (40000, {'amount': 40000, 'coin_units_per_coin': 100,
+                                      'transaction_id': posted.coin_transaction_id}, 10000))
+            buyer = self.client.get(f'/api/orders/orders/{self.order.pk}/')
+            buyer_record = buyer.data['data']['refund_summary']['records'][0]
+            self.assertEqual((buyer_record['wallet_credit'], buyer_record['points_return_hundredths']),
+                             (record['wallet_credit'], 10000))
+            self.assertTrue(pause_wallet_writes('assigned-points-refund-replay'))
+            repeated = admin.post(path, data, format='json')
+            self.assertEqual(repeated.data['code'], 0, repeated.data)
+            self.assertEqual(repeated.data['data']['refund_summary']['records'][0], record)
+            effects = posted.refund.benefit_effects
+            OrderRefund.objects.filter(pk=posted.refund_id).update(
+                benefit_effects={key: value for key, value in effects.items() if key != ASSIGNED_CUTOVER_KEY})
+            no_marker = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']['refund_summary']['records'][0]
+            self.assertEqual((no_marker['wallet_credit'], no_marker['points_return_hundredths']), (None, None))
+            self.assertEqual(admin.post(path, data, format='json').data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            OrderRefund.objects.filter(pk=posted.refund_id).update(benefit_effects=effects)
+            Transaction.objects.filter(pk=posted.coin_transaction_id).update(coin_units_per_coin=10)
+            damaged = admin.post(path, data, format='json')
+            self.assertEqual(damaged.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE', damaged.data)
+            self.assertEqual(OrderPointsRefund.objects.filter(refund__order=self.order).count(), 1)
+            self.assertEqual(PointLedger.objects.filter(order=self.order, kind='ORDER_POINTS_RETURN').count(), 1)
+            corrupted = self.client.get(f'/api/orders/orders/{self.order.pk}/')
+            damaged_record = corrupted.data['data']['refund_summary']['records'][0]
+            self.assertEqual((damaged_record['wallet_credit'], damaged_record['points_return_hundredths']), (None, None))

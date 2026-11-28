@@ -3455,9 +3455,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         refund_amount_units=None,
         client_request_id=None,
     ):
-        if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
-            from console.payroll_event_barrier import lock_payment_refund_events
-            lock_payment_refund_events()
         if action == OrderStatusLog.Action.REFUND:
             from orders.refunds import apply_admin_refund
             order = apply_admin_refund(order_id,reason=reason,operator=operator,operator_account=operator_account,
@@ -3466,6 +3463,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if not getattr(order,'_refund_replayed',False):
                 transaction.on_commit(lambda:notify_order_update(order))
             return order
+        if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
+            from console.payroll_event_barrier import lock_payment_refund_events
+            lock_payment_refund_events()
         def pre_check(order):
             # The initial view lookup is not locked: a provider may have
             # accepted the order before transition acquired its row lock.

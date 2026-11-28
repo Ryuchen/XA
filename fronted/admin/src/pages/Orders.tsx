@@ -853,6 +853,8 @@ function OrderDetail({
                               {refund.wallet_credit === null ? <p>原路入账待核对</p> : refund.wallet_credit && (
                                 <p>实际退回 {amountToXaCoin(refund.wallet_credit.amount, refund.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
                               )}
+                              {refund.points_return_hundredths === null ? <p>积分退回待核对</p> :
+                                typeof refund.points_return_hundredths === "number" && <p>退回 {refund.points_return_hundredths / 100} 积分</p>}
                               {refund.recovered_amount != null && (
                                 <p>
                                   已追回{" "}

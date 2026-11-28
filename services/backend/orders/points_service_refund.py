@@ -13,9 +13,46 @@ from engagement.funding_wallet import refund_locked_order_funding, validate_orde
 from engagement.models import MemberProfile, OrderFundingAllocation, PointLedger
 from engagement.services import change_points
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import Transaction, Wallet
-from .models import Order, OrderPointsRedemption, OrderPointsRefund, OrderRefund
+from .models import Order, OrderPointsRedemption, OrderPointsRefund, OrderRefund, OrderStatusLog
 from .refund_math import RefundCalculationError, payment_refund, wallet_source_refund
+
+
+ASSIGNED_CUTOVER_KEY = 'assigned_points_wallet_cutover_v1'
+
+
+def assigned_cutover_refund_ids(refunds):
+    marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
+              and ASSIGNED_CUTOVER_KEY in row.benefit_effects}
+    return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds],
+        coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS).values_list('refund_id', flat=True))
+
+
+def assigned_cutover_basis(order, receipt, wallet, *, refund=None):
+    """Bind a first full pre-service return to the original principal and points."""
+    from .models import OrderPointsFundingAllocation, OrderPrestartHandoff, Reservation
+
+    allocations = list(order.funding_allocations.select_for_update().select_related('lot').order_by('pk'))
+    validate_order_funding_sources(order, allocations)
+    if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or receipt.payment.wallet_id != wallet.pk or (wallet.account_id, wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or order.required_provider_count != 1 or not order.provider_account_id or not order.business_cycle
+            or order.source_order_id or order.is_gift_snapshot or order.in_service_at or order.completed_at or order.settled_at
+            or order.addon_intents.exists() or Reservation.objects.filter(order=order).exists()
+            or OrderPrestartHandoff.objects.filter(order=order).exists()
+            or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
+            or OrderPointsFundingAllocation.objects.filter(redemption=receipt).exists()
+            or not receipt.paid_units or not receipt.points_hundredths or not allocations
+            or sum(row.amount for row in allocations) != receipt.paid_units
+            or any(row.kind != OrderFundingAllocation.Kind.PREPAID or row.lot.coin_units_per_coin != COIN_HUNDREDTHS
+                   or row.refunded_amount != (row.amount if refund else 0) for row in allocations)):
+        raise ValidationError('旧积分单的原本金、积分或当前钱包待核对')
+    return {'receipt_id': receipt.pk, 'payment_id': receipt.payment_id, 'points_ledger_id': receipt.ledger_id,
+            'wallet_id': wallet.pk, 'buyer_cycle': order.business_cycle, 'wallet_units': COIN_HUNDREDTHS,
+            'paid_units': receipt.paid_units, 'deal_units': receipt.deal_units, 'discount_units': receipt.discount_units,
+            'points_hundredths': receipt.points_hundredths, 'points_config_version': receipt.config_version,
+            'sources': [[row.pk, row.lot_id, row.amount] for row in allocations]}
 
 
 def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
@@ -29,6 +66,7 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
             or receipt.ledger.kind != 'ORDER_POINTS_REDEEM'
             or receipt.ledger.event_key != f'order:{order.pk}:points-redemption'
             or receipt.payment.order_id != order.pk
+            or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
             or receipt.payment.amount != -receipt.paid_units or receipt.paid_units != order.amount
             or receipt.payment.tx_type != Transaction.TxType.PAY or receipt.payment.status != Transaction.Status.SUCCESS
             or receipt.payment.wallet.account_id != order.customer_account_id
@@ -40,7 +78,7 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
                 status=Transaction.Status.SUCCESS).exclude(pk=receipt.payment_id).exists()):
         raise ValidationError('原积分付款凭据不一致，请先核对')
     previous = list(OrderPointsRefund.objects.select_for_update().filter(redemption=receipt)
-                    .select_related('refund', 'coin_transaction', 'points_ledger').order_by('refund_id'))
+                    .select_related('refund', 'coin_transaction__wallet', 'points_ledger').order_by('refund_id'))
     other_refunds = set(OrderRefund.objects.select_for_update().filter(order=order)
                         .exclude(pk=current_refund_id).values_list('pk', flat=True))
     if other_refunds != {row.refund_id for row in previous}:
@@ -48,11 +86,28 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
     for row in previous:
         if row.refund.order_id != order.pk or row.refund.amount != row.coin_units:
             raise ValidationError('历史退款记录不一致，请先核对')
+        effects = row.refund.benefit_effects
+        credit_units = LEGACY_COIN_UNITS
+        if isinstance(effects, dict) and ASSIGNED_CUTOVER_KEY in effects:
+            if (len(previous) != 1 or not row.coin_transaction_id or not row.is_final
+                    or effects.get('points_assigned_prestart_cancel') is not True
+                    or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
+                    or row.coin_units != receipt.paid_units or row.points_hundredths != receipt.points_hundredths
+                    or row.coin_transaction.created_at < row.refund.created_at
+                    or effects[ASSIGNED_CUTOVER_KEY] != assigned_cutover_basis(order, receipt, row.coin_transaction.wallet, refund=row.refund)
+                    or not order.status_logs.filter(action=OrderStatusLog.Action.REFUND, from_status=Order.Status.GRABBED,
+                        to_status=Order.Status.CANCELLED, operator_id=row.refund.operator_id,
+                        operator_account_id=row.refund.operator_account_id, reason=row.refund.reason,
+                        created_at__gte=row.coin_transaction.created_at).exists()):
+                raise ValidationError('旧积分单的百分位全退凭证待核对')
+            credit_units = COIN_HUNDREDTHS
         if row.coin_units and (not row.coin_transaction_id or row.coin_transaction.order_id != order.pk
                 or row.coin_transaction.wallet_id != receipt.payment.wallet_id
                 or row.coin_transaction.tx_type != Transaction.TxType.REFUND
                 or row.coin_transaction.status != Transaction.Status.SUCCESS
-                or row.coin_transaction.amount != row.coin_units or row.coin_transaction.reversal_of_id
+                or row.coin_transaction.coin_units_per_coin != credit_units
+                or row.coin_transaction.amount != convert_coin_units(row.coin_units, LEGACY_COIN_UNITS, credit_units)
+                or row.coin_transaction.reversal_of_id
                 or row.coin_transaction.operator_id != row.refund.operator_id
                 or row.coin_transaction.operator_account_id != row.refund.operator_account_id
                 or row.coin_transaction.reversals.exists()
@@ -144,7 +199,7 @@ def verify_refund_history_locked(refund_id):
     return found
 
 
-def refund_assets_locked(*, order_id, refund_id, equivalent_units):
+def refund_assets_locked(*, order_id, refund_id, equivalent_units, assigned_wallet_basis=None):
     if not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分订单退款必须在门店事务内执行')
     order = Order.objects.select_for_update().get(pk=order_id)
@@ -167,15 +222,26 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units):
         raise ValidationError('退款店币与原支付构成不一致，请重新核对')
     if receipt.payment.wallet_id != wallet.pk:
         raise ValidationError('原付款钱包与退款账号不一致，请先核对')
-    if wallet.balance + plan.coin_units > 2147483647:
+    if assigned_wallet_basis is not None:
+        if (not wallet.is_active or not plan.is_final or plan.coin_units != receipt.paid_units
+                or plan.point_hundredths != receipt.points_hundredths
+                or assigned_wallet_basis != assigned_cutover_basis(order, receipt, wallet)):
+            raise ValidationError('旧积分单的百分位退款方案待核对')
+        credit_units = COIN_HUNDREDTHS
+    else:
+        credit_units = LEGACY_COIN_UNITS
+    if plan.coin_units and wallet.coin_units_per_coin != credit_units:
+        raise ValidationError('积分退款的钱包记账单位待核对')
+    credit_amount = convert_coin_units(plan.coin_units, LEGACY_COIN_UNITS, credit_units)
+    if wallet.balance + credit_amount > coin_amount_limit(credit_units):
         raise ValidationError('退款后钱包余额超过系统范围')
     coin_tx = None
     if plan.coin_units:
-        refund_locked_order_funding(order, wallet, plan.coin_units)
+        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=assigned_wallet_basis is not None)
         before = wallet.balance
-        wallet.balance += plan.coin_units
+        wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])
-        coin_tx = Transaction.objects.create(wallet=wallet, order=order, amount=plan.coin_units,
+        coin_tx = Transaction.objects.create(wallet=wallet, order=order, amount=credit_amount, coin_units_per_coin=credit_units,
             tx_type=Transaction.TxType.REFUND, balance_before=before, balance_after=wallet.balance,
             operator=refund.operator, operator_account=refund.operator_account, remark=refund.reason[:255])
     ledger = None

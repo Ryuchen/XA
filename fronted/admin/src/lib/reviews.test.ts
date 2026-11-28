@@ -89,6 +89,43 @@ test("a mixed refund retains its original request until the wallet credit is ver
   }
 })
 
+test("a points refund keeps the original request until both assets are verified", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { pendingMixedRefund, reviewedMixedRefund } = await import("./mixed-refund-review.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 40 } })
+  const intent = { path: "/admin/orders/83/refund/", order_id: 83, plan_token: "confirmed-points-plan",
+    reason: "退回原本金与积分", client_request_id: "original-points-refund", wallet_credit_amount: 40000,
+    coin_units_per_coin: 100 as const, points_hundredths: 10000 }
+  const submitted: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      submitted.push(JSON.parse(String(init?.body)))
+      const credit = { amount: 40000, coin_units_per_coin: 100, transaction_id: 89 }
+      const refund = { client_request_id: intent.client_request_id, wallet_credit: credit,
+        points_return_hundredths: submitted.length === 1 ? null : 10000 }
+      return new Response(JSON.stringify({code: 0, data: {id: 83, refund_summary: {records: [refund]}}}), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      })
+    }
+    await assert.rejects(reviewedMixedRefund(intent, false), /入账回执待核对/)
+    assert.deepEqual(pendingMixedRefund(83), intent)
+    await reviewedMixedRefund(pendingMixedRefund(83)!, true)
+    assert.equal(pendingMixedRefund(83), null)
+    const payload = {client_request_id: intent.client_request_id, plan_token: intent.plan_token,
+      reason: intent.reason, refund_amount: 40000, coin_units_per_coin: 100}
+    assert.deepEqual(submitted, [payload, payload])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("pending precise adjustment resumes only its original request in the original store", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
