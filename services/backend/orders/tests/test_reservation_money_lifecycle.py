@@ -1,6 +1,7 @@
 """Real reservation-to-order lifecycle and committed wallet invalidation."""
 import asyncio
 from datetime import timedelta
+from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
@@ -111,6 +112,222 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
 
     def test_precise_hourly_booking_notifies_wallet_and_settles_original_provider_share(self):
         self.exercise_booking_lifecycle(precise=True)
+
+    def start_precise_hourly_order(self):
+        from wallet.models import SystemConfig, get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.service.price_unit, self.service.price, self.service.commission_rate = '小时', 100, 0
+        self.service.save(update_fields=['price_unit', 'price', 'commission_rate'])
+        profile = self.provider.escort_profile
+        profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        provider_wallet = get_wallet(account=profile.account, user=self.provider)
+        Wallet.objects.filter(pk__in=(provider_wallet.pk, get_platform_wallet().pk)).update(coin_units_per_coin=100)
+        self.login(self.admin)
+        self.ok(self.client.post('/api/admin/wallets/recharge/', {
+            'account_id': self.accounts[self.boss.pk].pk,
+            'amount': 20000, 'gift_amount': 0, 'trade_no': 'hourly-recharge',
+            'proof_image': flow.screenshot(), 'client_request_id': 'hourly-recharge',
+        }, format='multipart'))
+        Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+            coin_units_per_coin=100, balance=200000, total_recharge=200000)
+        SystemConfig.objects.create(key=CONFIG_KEY, value='{"aftersale_hours":0,"income_freeze_hours":0,"version":1}')
+        self.login(self.boss)
+        start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        booking = self.ok(self.client.post('/api/orders/reservations/', {
+            'service_id': self.service.pk, 'provider_account_id': self.accounts[self.provider.pk].pk, 'game_rounds': 7,
+            'start_time': start.isoformat(), 'end_time': (start + timedelta(hours=1)).isoformat(),
+        }, format='json'))
+        booking_url = f"/api/orders/reservations/{booking['id']}/"
+        self.login(self.provider)
+        self.ok(self.client.post(booking_url + 'confirm/', {}, format='json'))
+        self.login(self.boss)
+        quote = self.ok(self.client.get(booking_url + 'quote/'))
+        started_at = timezone.now() - timedelta(seconds=2700)
+        with patch('django.utils.timezone.now', return_value=started_at):
+            order_id = self.ok(self.client.post(booking_url + 'convert/', {
+                'client_request_id': 'hourly-early-booking', 'expected_amount': quote['amount'],
+                'expected_service': quote['service'], 'coin_units_per_coin': quote['coin_units_per_coin'],
+            }, format='json'))['order']['id']
+        order = Order.objects.get(pk=order_id)
+        prefix = f'/api/orders/orders/{order_id}/'
+        self.login(self.provider)
+        with patch('django.utils.timezone.now', return_value=started_at):
+            self.ok(self.client.post(prefix + 'start/', {'entry_image': flow.screenshot()}, format='multipart'))
+        order.refresh_from_db()
+        return order, prefix
+
+    def confirm_hours(self, url, actual, key):
+        response = self.client.post(url, {'actual_seconds': actual, 'client_request_id': key}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data['data']
+
+    @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
+    def test_hourly_early_completion_refunds_exact_principal_after_both_confirm(self):
+        from club_accounts.models import ClubAccount
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import ordinary_negotiation_cost, period_revenue
+        from engagement.confirmation import process_order
+        from engagement.default_funding_refunds import verified_sources
+        from engagement.models import ConsumptionConfirmation, DefaultPaymentSource
+        from site_messages.models import OrderRefundNotice
+        from stores.db import transaction
+        from wallet.models import IdempotencyKey
+
+        order, prefix = self.start_precise_hourly_order()
+        url = prefix + 'early-completion/hours/'
+        actual = 2699
+        key = 'provider-agrees-hourly'
+        with patch('orders.early_completion_hours.now', return_value=order.in_service_at + timedelta(seconds=actual)):
+            future = self.client.post(url, {'actual_seconds': actual + 1, 'client_request_id': 'future-hourly'}, format='json')
+            self.assertEqual(future.status_code, 400, future.data)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='future-hourly').exists())
+            first = self.confirm_hours(url, actual, key)
+            self.assertEqual((first['state'], first['purchased_seconds']), ('AWAITING_OTHER_PARTY', 3600))
+            self.assertEqual(first, self.confirm_hours(url, actual, key))
+            self.assertEqual(self.client.post(url,
+                {'actual_seconds': actual - 1, 'client_request_id': key}, format='json').status_code, 409)
+            self.assertFalse(order.refund_records.exists())
+            self.login(self.boss)
+            disagrees = self.confirm_hours(url, actual - 1, 'boss-disagrees-hourly')
+            self.assertEqual(disagrees['state'], 'DISAGREEMENT')
+            agreed = self.confirm_hours(url, actual, 'boss-agrees-hourly')
+        self.assertEqual((agreed['state'], agreed['billable_seconds'], agreed['refund_amount'],
+                          agreed['coin_units_per_coin']), ('AGREED', 1800, 500, 100))
+        self.assertFalse(order.refund_records.exists())
+        self.login(self.admin)
+        self.assertEqual(self.client.post(url, {'actual_seconds': actual, 'client_request_id': key},
+                                          format='json').status_code, 403)
+        self.login(self.provider)
+
+        def complete():
+            return self.client.post(prefix + 'complete/', {'completion_image': flow.screenshot(),
+                'client_request_id': 'hourly-complete'}, format='multipart')
+
+        share = order.precise_settlement.shares.get()
+        order.precise_settlement.shares.filter(pk=share.pk).update(provider_income=999)
+        self.assertNotEqual(complete().data['code'], 0)
+        order.precise_settlement.shares.filter(pk=share.pk).update(provider_income=share.provider_income)
+        cycle = order.business_cycle
+        ClubAccount.objects.filter(pk=order.customer_account_id).update(business_cycle=cycle + 1)
+        self.assertNotEqual(complete().data['code'], 0)
+        ClubAccount.objects.filter(pk=order.customer_account_id).update(business_cycle=cycle)
+        self.assertFalse(order.refund_records.exists())
+        self.assertFalse(IdempotencyKey.objects.filter(request_id='hourly-complete').exists())
+
+        if transaction.get_connection().vendor == 'mysql':
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            from django.db import connections
+            from rest_framework.test import APIClient
+            from console.payroll_models import PayrollEventBarrier
+
+            PayrollEventBarrier.objects.get_or_create(pk=1)
+            gate = Barrier(2, timeout=10)
+            authorization = self.client._credentials['HTTP_AUTHORIZATION']
+
+            def complete_same_request():
+                try:
+                    gate.wait()
+                    client = APIClient(HTTP_AUTHORIZATION=authorization)
+                    return client.post(prefix + 'complete/', {'completion_image': flow.screenshot(),
+                        'client_request_id': 'hourly-complete'}, format='multipart')
+                finally:
+                    connections.close_all()
+
+            with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(complete_same_request) for _ in range(2)]
+                    results = [self.ok(future.result(timeout=20)) for future in futures]
+            self.assertEqual(sorted(bool(result.get('request_replayed')) for result in results), [False, True])
+            completed = next(result for result in results if not result.get('request_replayed'))
+        else:
+            completed = self.ok(complete())
+        self.assertEqual(completed['precise_income']['expected_income'], 500)
+        self.assertTrue(self.ok(complete())['request_replayed'])
+        order.refresh_from_db()
+        self.assertEqual((order.amount, order.payment_status), (100, Order.PaymentStatus.PARTIALLY_REFUNDED))
+        self.assertEqual(self.ok(self.client.get(url))['state'], 'APPLIED')
+        self.assertEqual(first, self.confirm_hours(url, actual, key))
+        refund = order.refund_records.get()
+        self.assertEqual((refund.amount, refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
+                         (50, 500, 100))
+        notices = OrderRefundNotice.objects.filter(refund=refund, wallet_transaction=refund.customer_transaction,
+                                                    message__isnull=False)
+        self.assertEqual(set(notices.values_list('account_id', flat=True)),
+                         {order.customer_account_id, order.provider_account_id})
+        self.assertEqual(sum(row.refunded_amount for row in verified_sources(
+            order, order.default_points_snapshot, lock=False)), 500)
+        self.assertEqual(Wallet.objects.get(account=self.accounts[self.boss.pk]).balance, 199500)
+        report = ProviderReport.objects.get(order=order, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+            {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/'))
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
+        process_order(order.pk)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1000, 100), ('REFUND', 500, 100), ('INCOME', 500, 100)])
+        self.assertEqual(Wallet.objects.get(account=order.provider_account_id).balance, 500)
+        consumption = ConsumptionConfirmation.objects.get(order=order)
+        self.assertEqual((consumption.amount, consumption.refunded_amount), (100, 50))
+        for user, detail_url in ((self.boss, prefix), (self.provider, prefix),
+                                 (self.admin, f'/api/admin/orders/{order.pk}/')):
+            self.login(user)
+            data = self.ok(self.client.get(detail_url))['early_completion_hours']
+            self.assertEqual((data['state'], data['refund_amount'], data['refund_coins']), ('APPLIED', 500, 5))
+        with self.subTest('原付款与退款按实际发生时点计入经营'):
+            credit = verify_refund_wallet_event(refund)
+            start, end = order.in_service_at - timedelta(seconds=1), credit.created_at + timedelta(seconds=1)
+            self.assertEqual(ordinary_negotiation_cost(order, start, end), {
+                'coin_units_per_coin': 100, 'provider': 500, 'referral': 0, 'gift_compensation': 0,
+            })
+            self.assertEqual(period_revenue(start, end)['net_units'], 50)
+            source = DefaultPaymentSource.objects.get(snapshot=order.default_points_snapshot)
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=499)
+            self.assertEqual(period_revenue(start, end)['invalid_order_ids'], [order.pk])
+            self.assertIsNone(ordinary_negotiation_cost(order, start, end))
+
+    @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
+    def test_hourly_draft_does_not_block_ordinary_completion(self):
+        order, prefix = self.start_precise_hourly_order()
+        url = prefix + 'early-completion/hours/'
+        self.assertEqual(self.confirm_hours(url, 1, 'draft-hourly')['state'], 'AWAITING_OTHER_PARTY')
+        self.ok(self.client.post(prefix + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
+        self.assertEqual(self.ok(self.client.get(url))['state'], 'CLOSED_WITHOUT_AGREEMENT')
+        self.assertFalse(order.refund_records.exists())
+
+    @override_settings(EARLY_COMPLETION_HOURS_ENABLED=True)
+    def test_hourly_confirmation_retains_original_threshold_version(self):
+        from console.models import AdminAuditLog
+        from console.test_reservation_deadlines import ReservationDeadlineConfigTest
+
+        order, prefix = self.start_precise_hourly_order()
+        url = prefix + 'early-completion/hours/'
+        config_path = '/api/admin/config/hourly-completion/'
+        self.login(self.admin)
+        self.assertEqual(self.ok(self.client.get(config_path)), {'threshold_seconds': 2700, 'version': 0})
+        original = {'threshold_seconds': 2400, 'version': 0}
+        self.assertEqual(self.client.put(config_path, original, format='json').status_code, 403)
+        editor = ReservationDeadlineConfigTest.client_for(self, ['dictionary:edit'])
+        self.assertEqual(self.ok(editor.put(config_path, original, format='json'))['version'], 1)
+        self.assertEqual(editor.put(config_path, original, format='json').status_code, 409)
+        self.login(self.boss)
+        self.assertEqual(self.confirm_hours(url, 2400, 'boss-threshold')['threshold_version'], 1)
+        self.assertEqual(self.ok(editor.put(config_path,
+            {'threshold_seconds': 2500, 'version': 1}, format='json'))['version'], 2)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='hourly-completion').count(), 2)
+        self.login(self.provider)
+        state = self.confirm_hours(url, 2400, 'provider-threshold')
+        self.assertEqual((state['state'], state['threshold_seconds'], state['billable_seconds'],
+                          state['refund_coins']), ('AGREED', 2400, 3600, 0))
+        self.ok(self.client.post(prefix + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
+        self.assertEqual(self.ok(self.client.get(url))['state'], 'APPLIED')
+        self.assertFalse(order.refund_records.exists())
 
     def exercise_booking_lifecycle(self, *, precise=False):
         self.ok(self.recharge())

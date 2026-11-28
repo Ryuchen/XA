@@ -82,13 +82,26 @@ def execution_for_order(order, *, lock=False):
 
 
 def report_allowed(order, report):
-    """Only a verified completed negotiation can reopen refunded-order reports.
+    """A verified service agreement establishes which reports remain valid.
 
     The caller owns the order lock for changes; serializers may call this in
     their own read transaction.  Verification itself also locks money evidence.
     """
     if not report.provider_account_id or not report.provider_id:
         return False
+    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        from .early_completion_hours import has_posted_return, posted_return
+        if has_posted_return(order):
+            from .models import Order
+            with transaction.atomic():
+                order = Order.objects.select_for_update().get(pk=order.pk)
+                lock_existing_order_money()
+                hourly = posted_return(order)
+                if not hourly or not hourly[1]['refund_amount']:
+                    raise SettlementError('预约小时单退款凭证待核对')
+                assignment = hourly[0].assignment
+                return (report.provider_account_id, report.provider_id, report.amount) == (
+                    assignment.provider_account_id, assignment.provider_id, assignment.settlement_base)
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.exists():
         from .points_funding_plan import PointsFundingPlanError

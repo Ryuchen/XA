@@ -59,6 +59,7 @@ from .capacity_config import CapacityConfigView
 from .grab_config import GrabConfigView
 from orders.grab_review import GrabReviewActionView, GrabReviewView
 from .reservation_deadlines import ReservationDeadlineConfigView
+from .hourly_completion import HourlyCompletionConfigView
 from .room_confirmation_config import RoomConfirmationConfigView
 from .points_redemption_config import PointsRedemptionConfigView
 from .points_usage import PointsUsageConfigView
@@ -405,6 +406,7 @@ urlpatterns = [
     path('grab-reviews/<int:order_id>/', GrabReviewView.as_view()),
     path('grab-reviews/<int:order_id>/actions/', GrabReviewActionView.as_view()),
     path('config/reservation-deadlines/', ReservationDeadlineConfigView.as_view()),
+    path('config/hourly-completion/', HourlyCompletionConfigView.as_view()),
     path('config/room-confirmation/', RoomConfirmationConfigView.as_view()),
     path('config/points-redemption/', PointsRedemptionConfigView.as_view()),
     path('config/order-account-fields/targets/', OrderAccountFieldsTargetsView.as_view()),

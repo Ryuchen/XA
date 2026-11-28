@@ -40,7 +40,9 @@ def legacy_report_clock_chain_enabled(order):
         return False
     if order.refund_records.exists():
         from .models import NegotiationExecution
-        if not NegotiationExecution.objects.filter(Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
+        from .early_completion_hours import has_posted_return
+        if not has_posted_return(order) and not NegotiationExecution.objects.filter(
+                Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
                 | Q(proposal__precise_basis__partial_refund__isnull=False), refund__order=order,
                 refund__recovered_coin_units_per_coin=COIN_HUNDREDTHS).exists():
             return False
@@ -178,7 +180,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     clock = require_clock()
     if not aftersale_wait_elapsed(order, clock=clock):
         return []
-    if order.status != order.Status.COMPLETED or order.payment_status != order.PaymentStatus.PAID:
+    from .early_completion_hours import has_posted_return
+    hourly_return = has_posted_return(order) if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED else False
+    if order.status != order.Status.COMPLETED or (order.payment_status != order.PaymentStatus.PAID and not hourly_return):
         return []
     if (order.service_aftersale_hours is None or order.service_freeze_hours is None
             or order.service_deposit_percent is None or not 0 <= order.service_deposit_percent <= 100):
@@ -194,7 +198,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount
             or payments[0].reversals.exists()):
         raise SettlementError('订单付款流水不完整，请先核对')
-    if order.refund_records.exists():
+    if not hourly_return and order.refund_records.exists():
         raise SettlementError('退款后的服务收益须先核对，暂不能自动结算')
 
     rows = list(order.providers.select_for_update().order_by('pk'))
@@ -227,7 +231,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             else:
                 snapshot = verify_default_principal_posting(order, customer_wallet)
                 sources = verified_sources(order, snapshot)
-                if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                if any(row.kind != 'PREPAID' or (row.refunded_amount and not hourly_return) for row in sources):
                     raise ValidationError('百分位分账缺少完整原本金来源')
         except ValidationError as exc:
             raise SettlementError('百分位分账的原付款资金来源待核对') from exc
@@ -267,7 +271,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 if mapped != account_id:
                     raise SettlementError('已结算陪玩账号归属待核对')
                 credits = credits.filter(wallet__account_id=account_id)
-            posted_amount = precise_shares[row.pk].provider_income - main_deduction if precision else amount
+            posted_amount = precise_shares[row.pk].current_income - main_deduction if precision else amount
             credits = list(credits[:2])
             if len(credits) != (1 if posted_amount else 0):
                 raise SettlementError('已结算陪玩收益流水待核对')
@@ -297,6 +301,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     profiles = {profile.user_id: profile for profile in EscortProfile.objects.select_for_update().filter(user_id__in=ids).order_by('user_id')}
     if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
         from .precise_settlement import lock_recipients
+        if hourly_return and eligible:
+            from .early_completion_hours import require_cash_deposit
+            require_cash_deposit(rows[0], lock=True)
         lock_recipients(precision, precise_shares, profiles)
         if addon:
             profile = profiles.get(order.provider_id)
@@ -305,7 +312,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     settled_users, settled_accounts = [], []
     for row, user_id, account_id, amount in eligible:
         share = precise_shares.get(row.pk) if row else None
-        posted_amount = share.provider_income - main_deduction if share else amount
+        posted_amount = share.current_income - main_deduction if share else amount
         profile = profiles.get(user_id)
         allow_conversion = bool(legacy_wallet_conversion and profile and profile.account_id == account_id
                                 and profile.deposit_mode == 'CASH' and profile.deposit_paid >= profile.effective_deposit_required)
@@ -315,7 +322,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             allow_legacy_wallet_conversion=allow_conversion)
         hold_provider_income(income, profile=profile, hold_hours=0,
             deposit_percent=order.service_deposit_percent, apply_without_hold=True,
-            allow_precise_earnings_deposit=share is not None)
+            allow_precise_earnings_deposit=share is not None and not hourly_return)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
             share.income_transaction = income

@@ -449,6 +449,8 @@ def _credit_wallet(
     log_after_commit=False,
     coin_units_per_coin=None,
     allow_legacy_wallet_conversion=False,
+    operator=None,
+    operator_account=None,
 ):
     """给某个主体的钱包入账并落流水 + 结构化日志。
 
@@ -498,6 +500,8 @@ def _credit_wallet(
         balance_before=balance_before,
         balance_after=wallet.balance,
         remark=remark,
+        operator=operator,
+        operator_account=operator_account,
     )
     log_values = dict(
         account_id=account_id,
@@ -576,7 +580,9 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
             or order.service_deposit_percent is None):
         return []
     from engagement.selected_funding_precision import uses_precise_funding
-    if uses_precise_funding(order):
+    from .early_completion_hours import has_posted_return
+    if uses_precise_funding(order) or (order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
+                                      and has_posted_return(order)):
         from .service_settlement import settle_due_service_shares
         return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     from .segment_settlement import completion_transfer_order_eligible

@@ -52,6 +52,13 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
         if uncached_ids:
             direct_ids.update(DirectPaymentIntent.objects.filter(order_id__in=uncached_ids).values_list('order_id', flat=True))
         eligible_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PAID'}
+        partial_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PARTIALLY_REFUNDED'}
+        hourly_ids = set()
+        if partial_ids:
+            from orders.early_completion_models import EarlyCompletionHours
+            hourly_ids.update(EarlyCompletionHours.objects.filter(order_id__in=partial_ids,
+                refund__isnull=False, applied_at__isnull=False).values_list('order_id', flat=True))
+            eligible_ids.update(hourly_ids)
         # An order list's unsettled PENDING status returns before consulting
         # shares or identities. Report displays require the full data even for
         # partially settled orders, and therefore never use this shortcut.
@@ -105,6 +112,7 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             order._display_shares = shares[order.pk]
             order._display_entries = entries[order.pk]
             order._display_has_refund = order.pk in refund_ids
+            order._display_hourly_return = order.pk in hourly_ids
             order._display_legacy_accounts = legacy_accounts
             order._display_subsidies = subsidies[order.pk]
             order._display_order_only = bool(order_list_only and order.pk in eligible_ids and order.pk not in detailed_ids)
@@ -245,7 +253,7 @@ def precise_order_income(order):
         return None
     plan, shares, addon = projection
     from orders.precise_settlement import shop_amount
-    provider_total = sum(row.provider_income for row in shares.values()) if shares else None
+    provider_total = sum(row.current_income for row in shares.values()) if shares else None
     shop_total = shop_amount(plan, shares) if shares else None
     if addon:
         provider_total += addon.provider - addon.main_deduction
@@ -286,7 +294,7 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
     if known and report is not None:
         from .reporting import report_has_valid_order_share
         known = report_has_valid_order_share(report)
-    income = share.provider_income if known else None
+    income = share.current_income if known else None
     if addon and known:
         income -= addon.main_deduction
         if include_addons:
@@ -301,6 +309,11 @@ def _order_settlement_status(order):
     refunded = _precise_refunded_share(order)
     if refunded:
         return SETTLED if refunded.settled_at else WAITING
+    if getattr(order, '_display_hourly_return', False):
+        projection = _precise_projection(order)
+        if not projection or not projection[1]:
+            return REVIEW
+        return SETTLED if projection[0].finalized_at else WAITING
     from orders.points_service_payment import display_has_points
     from orders.points_checkout_test import ordinary_settlement_order
     if display_has_points(order) or ordinary_settlement_order(order):

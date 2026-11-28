@@ -173,14 +173,16 @@ def verify_plan(order, plan, assignments, *, clock=None):
     count = order.required_provider_count
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
+    from .early_completion_hours import posted_return
+    hourly = posted_return(order) if order.refund_records.exists() else None
+    returned = hourly[1]['refund_amount'] if hourly else 0
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS or not _ordinary_service(order)
-            or order.refund_records.exists()
-            or order.payment_status != order.PaymentStatus.PAID
+            or (not hourly and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id):
         raise SettlementError('百分位分账的原订单或付款流水待核对')
-    if order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+    if not hourly and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
             Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
     from .precise_prestart_handoff import verified_versions
@@ -236,7 +238,10 @@ def verify_plan(order, plan, assignments, *, clock=None):
                                              report.audited_at, payment.created_at)):
                 raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
-        provider_income = share.provider_income - main_deduction
+        share._verified_hourly_refund = returned
+        provider_income = share.current_income - main_deduction
+        if provider_income < 0:
+            raise SettlementError('订单退差额超过原陪玩收益')
         if share.posted_at and provider_income:
             if (not _valid_credit(tx, order_id=order.pk, amount=provider_income,
                     kind=Transaction.TxType.INCOME, units=units)
@@ -301,7 +306,7 @@ def lock_recipients(plan, shares, profiles):
             raise SettlementError('陪玩押金待核对')
         wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
         if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
-                or wallet.balance + share.provider_income > limit):
+                or wallet.balance + share.current_income > limit):
             raise SettlementError('陪玩钱包单位或余额范围待核对')
     shop = get_platform_wallet(for_update=True)
     if not shop.is_active or shop.coin_units_per_coin != plan.coin_units_per_coin or shop.balance + shop_amount(plan, shares) > limit:

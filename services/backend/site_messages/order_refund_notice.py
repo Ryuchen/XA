@@ -21,6 +21,15 @@ def _is_precise_gift(order, refund):
                 and refund.benefit_effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
 
 
+def _hourly_refund_wallet_transaction(order, refund):
+    from orders.early_completion_hours import verify_refund
+    from orders.settlement import SettlementError
+    try:
+        return verify_refund(order, refund).pk
+    except SettlementError:
+        return None
+
+
 def prepare(order, refund, amount):
     from wallet.models import Transaction
     if not refund or refund.order_id != order.pk or refund.amount != amount or amount <= 0:
@@ -28,6 +37,9 @@ def prepare(order, refund, amount):
         return None
     if _is_precise_gift(order, refund):
         return refund, amount, _precise_gift_wallet_transaction(order, refund)
+    from orders.early_completion_hours import is_hourly_refund
+    if is_hourly_refund(refund):
+        return refund, amount, _hourly_refund_wallet_transaction(order, refund)
     # Historical refund rows may lack a direct credit reference.
     wallet_tx = None
     if order.refund_records.filter(amount=amount).count() == 1:
@@ -61,13 +73,17 @@ def deliver(intent_id):
     from .notifier import notify_messages_after_commit
     from .order_cycle import recipient_cycle
 
-    initial = OrderRefundNotice.objects.filter(pk=intent_id).values('account_id', 'refund_id').first()
+    initial = OrderRefundNotice.objects.filter(pk=intent_id).values(
+        'account_id', 'refund_id', 'refund__order_id', 'refund__hourly_completion__id').first()
     if not initial:
         return
     with transaction.atomic():
+        order_rows = Order.objects.select_for_update()
+        if initial['refund__hourly_completion__id']:
+            order = order_rows.filter(pk=initial['refund__order_id']).first()
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
-        order_id = OrderRefund.objects.filter(pk=initial['refund_id']).values_list('order_id', flat=True).first()
-        order = Order.objects.select_for_update().filter(pk=order_id).first()
+        if not initial['refund__hourly_completion__id']:
+            order = order_rows.filter(pk=initial['refund__order_id']).first()
         refund = OrderRefund.objects.select_for_update().filter(pk=initial['refund_id'], order=order).first() if order else None
         intent = OrderRefundNotice.objects.select_for_update().filter(pk=intent_id,
             account_id=initial['account_id'], refund_id=initial['refund_id']).first()
@@ -85,6 +101,12 @@ def deliver(intent_id):
             wallet_tx = _precise_gift_wallet_transaction(order, refund)
             wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
                             and wallet_tx == intent.wallet_transaction_id)
+        elif refund:
+            from orders.early_completion_hours import is_hourly_refund
+            if is_hourly_refund(refund):
+                wallet_tx = _hourly_refund_wallet_transaction(order, refund)
+                wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
+                                and wallet_tx == intent.wallet_transaction_id)
         owner_valid = (intent.legacy_user_id is None or LegacyAccountMap.objects.filter(
             account_id=intent.account_id, legacy_user_id=intent.legacy_user_id).exists())
         valid = bool(wallet_valid and owner_valid and account and account.account_type in ('BOSS', 'PROVIDER')

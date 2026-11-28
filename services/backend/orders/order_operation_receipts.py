@@ -10,7 +10,7 @@ from wallet.models import IdempotencyKey
 from .models import Order
 
 
-def order_receipt(scope, action, fingerprint_for, *, prepare=None):
+def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=None):
     def decorate(view):
         @wraps(view)
         def wrapped(self, request, order_id):
@@ -20,6 +20,10 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None):
                     return view(self, request, order_id)
             request_id = request.data.get('client_request_id', '')
             if not request_id:
+                if before_order is not None:
+                    with transaction.atomic():
+                        before_order(order_id)
+                        return view(self, request, order_id)
                 return view(self, request, order_id)
             if not isinstance(request_id, str) or len(request_id) > 64:
                 return Response({'code': 400, 'msg': '订单操作请求编号无效'})
@@ -30,6 +34,8 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None):
 
             try:
                 with transaction.atomic():
+                    if before_order is not None:
+                        before_order(order_id)
                     order = Order.objects.select_for_update().filter(pk=order_id).first()
                     if not order:
                         return Response({'code': 404, 'msg': '订单不存在'})
@@ -94,7 +100,9 @@ def fulfillment_receipt(action, image_field):
         ensure_provider_dispatch_locks([request.account.pk])
         return [request.account.pk]
     def decorate(view):
-        receipt_view = order_receipt('order.fulfillment', action, fingerprint, prepare=prepare)(view)
+        from .early_completion_hours import lock_payroll_events_for_completion
+        receipt_view = order_receipt('order.fulfillment', action, fingerprint, prepare=prepare,
+            before_order=lock_payroll_events_for_completion if action == 'complete' else None)(view)
         from wallet.report_lifecycle import provider_report_operation
         protected_view = provider_report_operation(receipt_view)
 

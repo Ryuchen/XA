@@ -161,9 +161,16 @@ def period_revenue(start, end):
             else:
                 zero_cancellation_ids.add(row.pk)
     originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
-        'order', 'customer_transaction__wallet')
+        'order', 'customer_transaction__wallet', 'hourly_completion')
+    from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.settlement import SettlementError
     for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
-        if requires_proof(row):
+        if is_hourly_refund(row):
+            try:
+                verify_refund(row.order, row)
+            except SettlementError:
+                invalid.add(row.order_id)
+        elif requires_proof(row):
             try:
                 verify_mixed_return(row)
             except RefundError:
@@ -275,6 +282,10 @@ def ordinary_negotiation_cost(order, start, end):
     from orders.negotiation_execution import verify_execution
     from orders.referral_evidence import ReferralEvidenceError, paid_referral_credits
     from orders.refund_math import RefundCalculationError, wallet_source_refund
+    from orders.early_completion_hours import has_posted_return
+
+    if has_posted_return(order):
+        return _precise_service_payment_cost(order.pk, start, end)
 
     addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                   .select_related('intent', 'buyer_transaction__wallet'))
@@ -510,6 +521,7 @@ def _precise_service_payment_cost(order_id, start, end):
             if not plan:
                 return None
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
+            returned = sum(share.provider_income - share.current_income for share in shares.values())
             gift_compensation = 0
             if uses_precise_funding(order):
                 original = verify_selected_sources(order, plan.payment)
@@ -519,7 +531,7 @@ def _precise_service_payment_cost(order_id, start, end):
             else:
                 original = verify_default_principal_posting(order, plan.payment.wallet)
                 sources = verified_sources(order, original)
-                if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                if any(row.kind != 'PREPAID' for row in sources) or sum(row.refunded_amount for row in sources) != returned:
                     return None
             addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                           .select_related('intent', 'buyer_transaction__wallet'))
@@ -528,6 +540,8 @@ def _precise_service_payment_cost(order_id, start, end):
                 return None
             units = plan.coin_units_per_coin
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
+            if returned and start <= order.early_completion_hours.refund.customer_transaction.created_at < end:
+                main -= returned
             return {'provider': main + convert_coin_units(costs['provider'], LEGACY_COIN_UNITS, units),
                     'coin_units_per_coin': units, 'referral': 0,
                     'gift_compensation': gift_compensation + costs['gift_compensation']}

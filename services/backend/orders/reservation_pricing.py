@@ -6,6 +6,8 @@ from rest_framework.exceptions import ValidationError
 
 HOURLY_UNITS = frozenset(('小时', '时', 'hour', '人·小时'))
 LEDGER_UNITS_PER_COIN = 10
+HOUR_SECONDS = 3600
+DEFAULT_EARLY_COMPLETION_THRESHOLD_SECONDS = 45 * 60
 
 
 def hourly_purchase_minutes(service, start_time, end_time):
@@ -24,6 +26,21 @@ def hourly_minutes(reservation):
     if reservation.end_time - reservation.start_time != timedelta(minutes=reservation.duration_minutes):
         raise ValidationError('预约时间与时长不一致，请联系客服核对')
     return hourly_purchase_minutes(reservation.service, reservation.start_time, reservation.end_time)
+
+
+def early_completion_seconds(purchased_seconds, actual_seconds, *,
+                             threshold_seconds=DEFAULT_EARLY_COMPLETION_THRESHOLD_SECONDS):
+    if type(purchased_seconds) is not int or purchased_seconds <= 0 or purchased_seconds % HOUR_SECONDS:
+        raise ValidationError('原购买时长须为整小时')
+    if type(actual_seconds) is not int or actual_seconds <= 0:
+        raise ValidationError('实际服务时长须为正整数秒')
+    if type(threshold_seconds) is not int or not 0 < threshold_seconds < HOUR_SECONDS:
+        raise ValidationError('本店小时单取整门槛待核对')
+    complete_hours, remainder = divmod(min(purchased_seconds, actual_seconds), HOUR_SECONDS)
+    billable = complete_hours * HOUR_SECONDS
+    if remainder:
+        billable += HOUR_SECONDS if remainder >= threshold_seconds else HOUR_SECONDS // 2
+    return billable
 
 
 def original_amount(service, units, duration_minutes=None):

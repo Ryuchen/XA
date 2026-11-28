@@ -46,7 +46,7 @@ def _visible_orders(request):
         return Order.objects.filter(customer_account_id=account.pk)
     if account.account_type == Confirmation.Party.PROVIDER:
         return Order.objects.filter(provider_account_id=account.pk)
-    raise PermissionDenied('提前完成局数由老板和本单陪玩本人确认')
+    raise PermissionDenied('提前完成由老板和本单陪玩本人确认')
 
 
 def _assignment(order):

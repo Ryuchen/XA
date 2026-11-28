@@ -577,9 +577,12 @@ class OrderDetailView(APIView):
                                _provider_pool_refund_deficits=read_state.refund_deficits)
         if order is None:
             return Response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
-        return Response({'code': 0, 'data': OrderSerializer(
-            order, context=context,
-        ).data})
+        data = OrderSerializer(order, context=context).data
+        from .early_completion_hours import detail_summary
+        if not context.get('_provider_pool_view'):
+            data['early_completion_hours'] = detail_summary(
+                order, None if context.get('_staff_order_view') else account)
+        return Response({'code': 0, 'data': data})
 
 
 class CreateOrderView(APIView):
@@ -2185,6 +2188,8 @@ class CompleteOrderView(APIView):
                 completion_evidence(order, request.account.pk, report.completion_image.name)
 
         def finish_order(order):
+            from .early_completion_hours import apply_locked
+            apply_locked(order, operator=request.legacy_user, actor=request.account)
             side_effect(order)
             complete_fulfillment(order, operator=request.legacy_user, operator_account=request.account)
 

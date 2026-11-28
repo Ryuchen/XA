@@ -883,6 +883,11 @@ class AdminOrderWithIdentitySerializer(AdminOrderSerializer):
 class AdminOrderDetailSerializer(AdminOrderWithIdentitySerializer):
     reservation_origin = serializers.SerializerMethodField()
     negotiation_continuation_supported = serializers.SerializerMethodField()
+    early_completion_hours = serializers.SerializerMethodField()
+
+    def get_early_completion_hours(self, obj):
+        from orders.early_completion_hours import detail_summary
+        return detail_summary(obj)
 
     def get_negotiation_continuation_supported(self, obj):
         # Capability, not an authorization or eligibility decision: the
@@ -899,7 +904,7 @@ class AdminOrderDetailSerializer(AdminOrderWithIdentitySerializer):
 
     class Meta(AdminOrderWithIdentitySerializer.Meta):
         fields = [*AdminOrderWithIdentitySerializer.Meta.fields, 'game_region', 'game_nickname', 'game_uid',
-                  'reservation_origin', 'negotiation_continuation_supported']
+                  'reservation_origin', 'negotiation_continuation_supported', 'early_completion_hours']
 
 
 class AdminOrderLogSerializer(EntityNumberModelSerializer):

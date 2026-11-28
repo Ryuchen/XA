@@ -45,6 +45,10 @@ class OrderPreciseSettlementShare(models.Model):
                                               null=True, blank=True, related_name='+')
     posted_at = models.DateTimeField(null=True, blank=True)
 
+    @property
+    def current_income(self):
+        return self.provider_income - getattr(self, '_verified_hourly_refund', 0)
+
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['settlement', 'provider_account', 'version'], name='precise_settlement_version_provider'),

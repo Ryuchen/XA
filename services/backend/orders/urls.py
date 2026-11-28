@@ -52,6 +52,7 @@ from .traffic_views import TrafficStatusView, NetworkReportView
 
 from .aftersale import AfterSaleView
 from .early_completion_rounds import EarlyCompletionRoundsView
+from .early_completion_hours import EarlyCompletionHoursView
 from .negotiation_proposals import UserNegotiationProposalView
 from .participation_entry import TransferParticipationStartView, TransferParticipationCompletionEvidenceView
 from .segment_reports import SegmentReportActionView
@@ -104,6 +105,7 @@ urlpatterns = [
     path('orders/<int:order_id>/addons/payments/<int:payment_id>/handovers/<int:handover_id>/decision/', UserAddonHandoverDecisionView.as_view()),
     path('orders/<int:order_id>/aftersale/', AfterSaleView.as_view()),
     path('orders/<int:order_id>/early-completion/rounds/', EarlyCompletionRoundsView.as_view()),
+    path('orders/<int:order_id>/early-completion/hours/', EarlyCompletionHoursView.as_view()),
     path('orders/<int:order_id>/room/', OrderRoomView.as_view()),
     path('orders/<int:order_id>/room/objections/', RoomObjectionView.as_view()),
     path('orders/<int:order_id>/room/messages/', OrderRoomMessageView.as_view()),
