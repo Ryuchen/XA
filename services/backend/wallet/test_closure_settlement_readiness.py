@@ -343,8 +343,12 @@ class ClosureSettlementReadinessTests(TransactionTestCase):
         left = self.funded_account(self.first, 910001, 100, nickname='隐私老板甲')
         right = self.funded_account(self.first, 910002, 200, nickname='隐私老板乙')
         self.enter_settlement(self.first)
-        self.paid(self.first, left, 100, 'duplicate-left', external='OFFLINE-SHARED-SECRET')
-        self.paid(self.first, right, 200, 'duplicate-right', external='OFFLINE-SHARED-SECRET')
+        left_case = self.paid(self.first, left, 100, 'duplicate-left', external='OFFLINE-SHARED-SECRET')
+        right_case = self.paid(self.first, right, 200, 'duplicate-right')
+        with store_context(self.first):
+            # Historic data can still contain duplicates created before the writer rejected them.
+            digest = ClosureReturnCase.objects.get(pk=left_case).external_reference_sha256
+            ClosureReturnCase.objects.filter(pk=right_case).update(external_reference_sha256=digest)
         result = self.readiness(self.first)
         self.assertEqual(result['status'], 'UNKNOWN')
         self.assertEqual(self.codes(result).count('DUPLICATE_EXTERNAL_REFERENCE'), 2)

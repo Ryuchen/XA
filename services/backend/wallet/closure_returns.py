@@ -12,19 +12,24 @@ import hmac
 import json
 import re
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone as datetime_timezone
 
+from django.conf import settings
 from django.db import DatabaseError, IntegrityError, InterfaceError
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
 from engagement.models import MemberProfile, PointFundingLot, PointLedger
+from orders.financial_lock import lock_order_money
 from stores.closure import ClosureError, read_platform_closure
-from stores.context import store_context
+from stores.context import current_store, store_context
 from stores.db import transaction
 from stores.models import Store
 from stores.platform_permissions import platform_may
 
+from .book_snapshot import read_wallet_book
+from .book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
 from .models import (
     ClosureReturnCase, ClosureReturnEvent, ClosureReturnLot, ClosureReturnOutbox,
@@ -352,13 +357,28 @@ def closure_return_detail(case_id):
         row = _historical_row(case)
     else:
         row = closure_return_row(account, case=case)
-    events = [{
+    events = list(case.events.order_by('created_at', 'id'))
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        from .closure_return_audit import already_recorded
+
+        if not events:
+            raise ClosureReturnError('原返还事件待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
+        for event in events:
+            _verify_return_event(event)
+            try:
+                recorded = already_recorded(current_store(), event.pk)
+            except ValueError as exc:
+                raise ClosureReturnError('原返还审计待核对，请保留原请求编号', 503,
+                                         'CLOSURE_RETURN_AUDIT_REVIEW') from exc
+            if not recorded:
+                raise ClosureReturnError('返还金额已登记，平台审计待补，请保留原请求编号', 503,
+                                         'CLOSURE_RETURN_AUDIT_UNAVAILABLE')
+    return {**row, 'channel_status': 'NOT_REQUESTED', 'events': [{
         'event_id': str(event.pk), 'kind': event.kind,
         'client_request_id': event.client_request_id, 'platform_actor_id': str(event.platform_actor_id),
         'from_status': event.from_status, 'to_status': event.to_status,
         'detail': event.detail, 'created_at': event.created_at.isoformat(),
-    } for event in case.events.order_by('created_at', 'id')]
-    return {**row, 'events': events, 'channel_status': 'NOT_REQUESTED'}
+    } for event in events]}
 
 
 def _revalidate_control(actor, store):
@@ -392,24 +412,76 @@ def _lock_wallet_account(account_id, cycle, *, wallet_id=None):
     return wallet, account
 
 
-def _prior(request_id, fingerprint, kind, *, actor, case_id=None, account_id=None):
-    prior = ClosureReturnEvent.objects.select_for_update().select_related('case').filter(
-        client_request_id=request_id,
-    ).first()
+def _prior(request_id, fingerprint, kind, *, actor, case_id=None, account_id=None, lock=False):
+    events = ClosureReturnEvent.objects.select_related('case')
+    if lock:
+        events = events.select_for_update()
+    prior = events.filter(client_request_id=request_id).first()
     if prior is None:
         return None
-    valid = bool(
-        prior.kind == kind and prior.platform_actor_id == actor.pk
-        and (case_id is None or str(prior.case_id) == str(case_id))
-        and (account_id is None or prior.case.account_id == account_id)
-        and hmac.compare_digest(prior.request_fingerprint, fingerprint)
-        and isinstance(prior.response, dict)
-    )
-    if not valid:
+    if (prior.kind != kind or prior.platform_actor_id != actor.pk
+            or case_id is not None and str(prior.case_id) != str(case_id)
+            or account_id is not None and prior.case.account_id != account_id):
         raise ClosureReturnError('请求编号已用于其他返还内容', 409, 'REQUEST_ID_CONFLICT')
+    if not SHA256.fullmatch(prior.request_fingerprint or ''):
+        raise ClosureReturnError('原返还指纹待核对，请保留原请求编号', 503, 'CLOSURE_RETURN_HISTORY_INVALID')
+    if not hmac.compare_digest(prior.request_fingerprint, fingerprint):
+        raise ClosureReturnError('请求编号已用于其他返还内容', 409, 'REQUEST_ID_CONFLICT')
+    if not isinstance(prior.response, dict):
+        raise ClosureReturnError('原返还回执待核对，请保留原请求编号', 503, 'CLOSURE_RETURN_HISTORY_INVALID')
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        _verify_return_event(prior, status=503)
     if kind in ('PAYMENT_RECORDED', 'TAIL_SETTLED'):
         _payment_fee(prior)
-    return {**prior.response, 'replayed': True}, prior
+    return {**prior.response, 'replayed': True}, False, prior.pk
+
+
+def _verify_return_event(event, *, status=409):
+    from .closure_settlement_readiness import closure_return_event_verified
+
+    if not closure_return_event_verified(event):
+        raise ClosureReturnError('原返还流水或回执待核对，请保留原请求编号', status, 'CLOSURE_RETURN_HISTORY_INVALID')
+
+
+def _read_prior(request_id, fingerprint, kind, *, actor, **scope):
+    try:
+        with read_wallet_book():
+            return _prior(request_id, fingerprint, kind, actor=actor, **scope)
+    except ClosureReturnError:
+        raise
+    except (ValueError, DatabaseError, InterfaceError) as exc:
+        raise ClosureReturnError('返还原请求暂不可核对，请按原号重试', 503,
+                                 'CLOSURE_RETURN_READ_UNAVAILABLE') from exc
+
+
+@contextmanager
+def _return_mutation(actor, store, request_id, fingerprint, kind, **scope):
+    with store_context(store):
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            _revalidate_control(actor, store)
+            prior = _read_prior(request_id, fingerprint, kind, actor=actor, **scope)
+            if prior:
+                _revalidate_control(actor, store)
+                yield prior
+                return
+        with transaction.atomic():
+            try:
+                admit_wallet_write()
+            except WalletBookWritePaused as exc:
+                pending = exc
+            except WalletBookGateUnavailable as exc:
+                raise ClosureReturnError(str(exc.detail), exc.status_code, exc.default_code) from exc
+            else:
+                _revalidate_control(actor, store)
+                yield _prior(request_id, fingerprint, kind, actor=actor, lock=True, **scope)
+                return
+        # A preceding writer may have committed while this request waited.
+        _revalidate_control(actor, store)
+        prior = _read_prior(request_id, fingerprint, kind, actor=actor, **scope)
+        if prior is None:
+            raise ClosureReturnError(str(pending.detail), pending.status_code, pending.default_code)
+        _revalidate_control(actor, store)
+        yield prior
 
 
 def _event(case, kind, request_id, fingerprint, actor, from_status, to_status, detail, response):
@@ -444,12 +516,9 @@ def prepare_return(actor, store, data):
         values['coin_units_per_coin'] = units
     fingerprint = _fingerprint(store.pk, actor.pk, 'PREPARED', values)
     try:
-        with store_context(store), transaction.atomic():
-            _revalidate_control(actor, store)
-            # A durable original receipt precedes every current-cycle check.
-            replay = _prior(request_id, fingerprint, 'PREPARED', actor=actor, account_id=account_id)
+        with _return_mutation(actor, store, request_id, fingerprint, 'PREPARED', account_id=account_id) as replay:
             if replay:
-                return replay[0], False, replay[1].pk
+                return replay
             wallet, account = _lock_wallet_account(account_id, cycle)
             if wallet.coin_units_per_coin != units:
                 raise ClosureReturnError('店币单位已变化，请重新清点', 409, 'CLOSURE_RETURN_EXPECTATION_CONFLICT')
@@ -481,6 +550,7 @@ def prepare_return(actor, store, data):
                 raise ClosureReturnError('可退本金批次已变化，请重新清点', 409, 'CLOSURE_RETURN_LOT_MISMATCH')
             if wallet.frozen_amount + expected_principal > coin_amount_limit(units):
                 raise ClosureReturnError('冻结金额超出账本上限', 409, 'CLOSURE_RETURN_LIMIT_EXCEEDED')
+            _revalidate_control(actor, store)
             balance_before, frozen_before = wallet.balance, wallet.frozen_amount
             freeze = Transaction.objects.create(
                 wallet=wallet, tx_type=Transaction.TxType.CLOSURE_FREEZE, amount=-expected_principal,
@@ -642,17 +712,22 @@ def _settle_return(actor, store, case_id, request_id, values, *, payment):
     amount = payment['paid_fen'] if payment else 0
     fingerprint = _fingerprint(store.pk, actor.pk, kind, values)
     try:
-        with store_context(store), transaction.atomic():
-            _revalidate_control(actor, store)
-            replay = _prior(request_id, fingerprint, kind, actor=actor, case_id=case_id)
+        with _return_mutation(actor, store, request_id, fingerprint, kind, case_id=case_id) as replay:
             if replay:
-                return replay[0], False, replay[1].pk
+                return replay
+            if payment:
+                lock_order_money()
             case, account, wallet = _locked_case(case_id)
             if case.status != ClosureReturnCase.Status.FROZEN:
                 raise ClosureReturnError('仅冻结中的返还单可以结清', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
             if amount != case.principal_refund_fen:
                 raise ClosureReturnError('实付须等于应返人民币分数', 409, 'CLOSURE_RETURN_AMOUNT_CONFLICT')
+            if payment and ClosureReturnCase.objects.select_for_update().filter(
+                    status='PAID', external_reference_sha256=payment['external_reference_sha256']).exists():
+                raise ClosureReturnError('此线下实付编号已用于本店另一返还单', 409,
+                                         'CLOSURE_RETURN_REFERENCE_CONFLICT')
             _validate_frozen_sources(case, account, wallet)
+            _revalidate_control(actor, store)
             units = wallet.coin_units_per_coin
             frozen_before = wallet.frozen_amount
             frozen_after = frozen_before - case.principal_in(units)
@@ -671,7 +746,8 @@ def _settle_return(actor, store, case_id, request_id, values, *, payment):
             }
             detail = {
                 'amount_fen': amount, **PRINCIPAL_RETURN_FEE, 'frozen_before': frozen_before,
-                'frozen_after': wallet.frozen_amount, 'channel_status': 'NOT_REQUESTED',
+                'frozen_after': wallet.frozen_amount, 'wallet_balance_at_settlement': wallet.balance,
+                'channel_status': 'NOT_REQUESTED',
             }
             if units != LEGACY_COIN_UNITS:
                 detail.update(coin_units_per_coin=units, tail_hundredths=case.tail_hundredths,
@@ -717,11 +793,9 @@ def release_return(actor, store, case_id, data):
     request_id = _request_id(data['client_request_id'])
     fingerprint = _fingerprint(store.pk, actor.pk, 'RELEASED', {'case_id': str(case_id), 'reason': reason})
     try:
-        with store_context(store), transaction.atomic():
-            _revalidate_control(actor, store)
-            replay = _prior(request_id, fingerprint, 'RELEASED', actor=actor, case_id=case_id)
+        with _return_mutation(actor, store, request_id, fingerprint, 'RELEASED', case_id=case_id) as replay:
             if replay:
-                return replay[0], False, replay[1].pk
+                return replay
             case, account, wallet = _locked_case(case_id)
             if case.status != ClosureReturnCase.Status.FROZEN:
                 raise ClosureReturnError('已实付或非冻结返还单不可解除', 409, 'CLOSURE_RETURN_STATE_CONFLICT')
@@ -730,6 +804,7 @@ def release_return(actor, store, case_id, data):
             principal = case.principal_in(units)
             if wallet.balance + principal > coin_amount_limit(units):
                 raise ClosureReturnError('解除后钱包金额超出账本上限', 409, 'CLOSURE_RETURN_LIMIT_EXCEEDED')
+            _revalidate_control(actor, store)
             balance_before, frozen_before = wallet.balance, wallet.frozen_amount
             for snapshot in snapshots:
                 lot = lots[snapshot.source_lot_id]

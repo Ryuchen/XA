@@ -1,7 +1,9 @@
 """Recoverable control audit for already committed closure-return events."""
 from __future__ import annotations
 
-from django.db import transaction
+import logging
+
+from django.db import DatabaseError, transaction
 from django.db.models import F
 from django.utils import timezone
 
@@ -12,6 +14,7 @@ from stores.models import PlatformAccount, PlatformAuditEvent, Store
 from .models import ClosureReturnEvent, ClosureReturnOutbox
 
 
+logger = logging.getLogger(__name__)
 ACTIONS = {
     'PREPARED': 'closure_return.prepared',
     'PAYMENT_RECORDED': 'closure_return.payment_recorded',
@@ -38,6 +41,12 @@ def read_event(store, event_id):
                 or event.case.principal_units <= 0 or len(event.request_fingerprint) != 64
                 or not isinstance(event.detail, dict)):
             raise ValueError('闭店返还事件事实待核对')
+        if event.kind == 'TAIL_SETTLED':
+            from .closure_returns import _fingerprint
+
+            fingerprint = _fingerprint(store.pk, event.platform_actor_id, event.kind, {'case_id': str(event.case_id)})
+            if event.request_fingerprint != fingerprint:
+                raise ValueError('闭店尾额原经办或请求凭证待核对')
         return {
             'event_id': str(event.pk), 'case_id': str(event.case_id),
             'account_id': event.case.account_id, 'business_cycle': event.case.business_cycle,
@@ -62,6 +71,24 @@ def _matches(audit, store, facts):
         and audit.target_id == facts['event_id'] and isinstance(audit.detail, dict)
         and audit.detail == _audit_detail(facts)
     )
+
+
+def already_recorded(store, event_id):
+    """Check a delivered audit without changing the store or its outbox."""
+    with store_context(store):
+        outbox = ClosureReturnOutbox.objects.filter(event_id=event_id).first()
+        if outbox is None:
+            raise ValueError('闭店返还审计投递状态缺失')
+        if outbox.status == 'PENDING':
+            return False
+        if outbox.status != 'RECORDED':
+            raise ValueError('闭店返还审计待核对')
+        facts = read_event(store, event_id)
+    audits = list(PlatformAuditEvent.objects.filter(action=facts['action'], target_store_slug=store.slug,
+                  target_type='closure_return_event', target_id=facts['event_id']).order_by('id')[:2])
+    if len(audits) != 1 or audits[0].pk != outbox.audit_id or not _matches(audits[0], store, facts):
+        raise ValueError('闭店返还审计与店库事实不一致')
+    return True
 
 
 def record_committed_event(store, facts):
@@ -102,8 +129,12 @@ def mark_recorded(store, event_id, audit_id):
         outbox = ClosureReturnOutbox.objects.select_for_update().filter(event_id=event_id).first()
         if outbox is None:
             raise ValueError('闭店返还审计投递状态缺失')
-        if outbox.status == 'RECORDED' and outbox.audit_id != audit_id:
-            raise ValueError('闭店返还审计投递状态不一致')
+        if outbox.status == 'RECORDED':
+            if outbox.audit_id != audit_id:
+                raise ValueError('闭店返还审计投递状态不一致')
+            return
+        if outbox.status != 'PENDING':
+            raise ValueError('闭店返还审计待核对')
         ClosureReturnOutbox.objects.filter(pk=outbox.pk).update(
             status='RECORDED', audit_id=audit_id, attempts=F('attempts') + 1,
             last_error='', updated_at=timezone.now(),
@@ -122,3 +153,37 @@ def mark_pending(store, event_id, error='AUDIT_UNAVAILABLE'):
         # Never convert a durable funds result into a claimed rollback merely
         # because its delivery bookkeeping is also unavailable.
         pass
+
+
+def recover_pending_audits(store, *, limit=100):
+    """Repair only the audit phase of verified, committed money events."""
+    from .book_snapshot import read_wallet_book
+    from .closure_settlement_readiness import closure_return_event_verified
+
+    with store_context(store):
+        pending = list(ClosureReturnOutbox.objects.filter(status='PENDING').order_by('updated_at', 'pk')
+                       .values_list('event_id', flat=True)[:limit])
+        recovered = 0
+        for event_id in pending:
+            try:
+                with read_wallet_book():
+                    event = ClosureReturnEvent.objects.select_related('case').get(pk=event_id)
+                    try:
+                        facts = read_event(store, event_id) if closure_return_event_verified(event) else None
+                    except ValueError:
+                        facts = None
+                if facts is None:
+                    ClosureReturnOutbox.objects.filter(event_id=event_id, status='PENDING').update(
+                        status='REVIEW', attempts=F('attempts') + 1, last_error='RETURN_EVENT_INVALID',
+                        updated_at=timezone.now(),
+                    )
+                    logger.warning('闭店返还审计原事件待核对 store=%s event=%s', store.slug, event_id)
+                    continue
+                audit, _ = record_committed_event(store, facts)
+                mark_recorded(store, event_id, audit.pk)
+                recovered += 1
+            except DatabaseError:
+                mark_pending(store, event_id)
+            except ValueError:
+                mark_pending(store, event_id, 'AUDIT_REVIEW_REQUIRED')
+        return recovered

@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone as datetime_timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from django.conf import settings
@@ -339,6 +339,280 @@ class PlatformClosureReturnTests(TransactionTestCase):
             self.assertEqual(case.lots.get().source_lot.remaining, 125_000)
             event = ClosureReturnEvent.objects.get(case=case, kind='RELEASED')
             self.assertEqual((event.detail['principal_units'], event.detail['coin_units_per_coin']), (125_000, 100))
+
+    def enable_wallet_cutover(self):
+        from wallet.models import WalletBookWriteGate
+        from .db import connection
+
+        if not settings.ISOLATED_CONTROL_PLANE:
+            self.skipTest('闭店资金停写需要物理隔离的门店 MySQL')
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True))
+        for store in (self.first, self.second):
+            with store_context(store):
+                if connection.vendor != 'mysql':
+                    self.skipTest('闭店资金停写需要 MySQL 共享行锁')
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.enter_settlement(store)
+
+    def test_wallet_cutover_blocks_all_new_closure_writes_and_preserves_legacy_freeze(self):
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enable_wallet_cutover()
+        store = self.second
+        response = self.prepare(store)
+        self.assertEqual(response.status_code, 201, response.content)
+        original = response.data['data']
+        case_id = original['case_id']
+        with store_context(store):
+            self.assertTrue(pause_wallet_writes('close-returns-before-cutover'))
+        for action in (
+            self.prepare(store, request_id='new-prepare-during-cutover'),
+            self.payment(store, case_id, amount_fen=7700), self.release(store, case_id),
+            self.client.post(self.url(store, f'/{case_id}/settle-tail'),
+                             {'client_request_id': 'new-tail-during-cutover'}, format='json'),
+        ):
+            self.assertEqual((action.status_code, action.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), action.content)
+            self.assertEqual(action['Cache-Control'], 'no-store')
+        self.assertEqual(self.prepare(store).data['data'], {**original, 'replayed': True})
+        self.assertEqual(self.prepare(store, expected_principal_units=7699).data['errorCode'], 'REQUEST_ID_CONFLICT')
+        self.assertEqual(self.prepare(store, client=self.finance_client).status_code, 403)
+        other = self.prepare(self.first)
+        self.assertEqual(other.status_code, 201, other.content)
+        self.assertEqual(other.data['data']['principal_units'], 12500)
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            self.assertEqual((case.status, case.wallet.frozen_amount, case.events.count()), ('FROZEN', 7700, 1))
+            event = case.events.get()
+            self.assertEqual(event.outbox.attempts, 1)
+            ClosureReturnEvent._base_manager.filter(pk=event.pk).update(request_fingerprint='坏账据')
+        invalid = self.prepare(store)
+        self.assertEqual((invalid.status_code, invalid.data.get('errorCode')),
+                         (503, 'CLOSURE_RETURN_HISTORY_INVALID'), invalid.content)
+        with store_context(store):
+            ClosureReturnEvent._base_manager.filter(pk=event.pk).update(request_fingerprint=event.request_fingerprint)
+        from wallet.closure_returns import _account_projection
+
+        reading, converted = Event(), Event()
+
+        def wait_for_conversion(account, **kwargs):
+            reading.set()
+            if not converted.wait(timeout=10):
+                raise AssertionError('清单读请求未观察到换算完成')
+            return _account_projection(account, **kwargs)
+
+        def read_list():
+            close_old_connections()
+            try:
+                return self.platform_client(self.finance).get(self.url(store))
+            finally:
+                close_old_connections()
+
+        with patch('wallet.closure_returns._account_projection', side_effect=wait_for_conversion):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                before_cutover = executor.submit(read_list)
+                try:
+                    self.assertTrue(reading.wait(timeout=10))
+                    with store_context(store):
+                        self.assertTrue(convert_live_wallets(pause_request_id='close-returns-before-cutover')['changed'])
+                finally:
+                    converted.set()
+                listing = before_cutover.result(timeout=10)
+        self.assertEqual(listing.status_code, 200, listing.content)
+        listed = listing.data['data']['list'][0]
+        self.assertEqual((listed['principal_units'], listed.get('coin_units_per_coin', 10)), (7700, 10))
+        self.assertEqual(self.prepare(store).data['data'], {**original, 'replayed': True})
+        detail = self.client.get(self.url(store, f'/{case_id}'))
+        self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual((detail.data['data']['principal_units'], detail.data['data']['coin_units_per_coin']), (77000, 100))
+        with store_context(store):
+            self.assertTrue(resume_wallet_writes('close-returns-before-cutover', expected_coin_units=100))
+        released = self.release(store, case_id)
+        self.assertEqual(released.status_code, 200, released.content)
+        self.assertEqual((released.data['data']['wallet_balance'], released.data['data']['coin_units_per_coin']), (77000, 100))
+        with store_context(store):
+            self.assertEqual(list(Transaction.objects.filter(tx_type__in=('CLOSURE_FREEZE', 'CLOSURE_RELEASE'))
+                                  .order_by('pk').values_list('amount', 'coin_units_per_coin')), [(-7700, 10), (77000, 100)])
+            self.assertTrue(pause_wallet_writes('close-returns-after-release'))
+        self.assertEqual(self.release(store, case_id).data['data'], {**released.data['data'], 'replayed': True})
+
+    def test_cutover_replays_paid_and_tail_receipts_only_with_the_original_ledger(self):
+        from wallet.precision_upgrade import pause_wallet_writes
+
+        self.enable_wallet_cutover()
+        for store, principal in ((self.first, 100009), (self.second, 9)):
+            with self.subTest(store=store.slug):
+                shop_id = self.hundredth_balance(store, principal)
+                prepared = self.prepare(store, expected_wallet_units=principal, expected_principal_units=principal,
+                                        coin_units_per_coin=100)
+                self.assertEqual(prepared.status_code, 201, prepared.content)
+                case_id = prepared.data['data']['case_id']
+
+                def submit():
+                    if principal >= 10:
+                        return self.payment(store, case_id, amount_fen=principal // 10)
+                    return self.client.post(self.url(store, f'/{case_id}/settle-tail'),
+                                            {'client_request_id': 'tail-during-cutover'}, format='json')
+
+                original = submit()
+                self.assertEqual(original.status_code, 200, original.content)
+                with store_context(store):
+                    self.assertTrue(pause_wallet_writes('close-returns-after-payment'))
+                replay = submit()
+                self.assertEqual(replay.data['data'], {**original.data['data'], 'replayed': True})
+                with store_context(store):
+                    case = ClosureReturnCase.objects.get(pk=case_id)
+                    self.assertEqual((case.wallet.frozen_amount, case.events.count(), case.paid_fen),
+                                     (0, 2, principal // 10))
+                    self.assertEqual(Wallet.objects.get(pk=shop_id).balance, 9)
+                    event = case.events.exclude(kind='PREPARED').get()
+                    self.assertEqual(event.outbox.attempts, 1)
+                    ClosureReturnEvent._base_manager.filter(pk=event.pk).update(
+                        response={**event.response, 'wallet_balance': 999, 'wallet_units': 999})
+                damaged_response = submit()
+                self.assertEqual((damaged_response.status_code, damaged_response.data.get('errorCode')),
+                                 (503, 'CLOSURE_RETURN_HISTORY_INVALID'), damaged_response.content)
+                with store_context(store):
+                    ClosureReturnEvent._base_manager.filter(pk=event.pk).update(response=event.response)
+                    Transaction.objects.filter(pk=case.tail_transaction_id).update(amount=8)
+                damaged = submit()
+                self.assertEqual((damaged.status_code, damaged.data.get('errorCode')),
+                                 (503, 'CLOSURE_RETURN_HISTORY_INVALID'), damaged.content)
+                detail = self.client.get(self.url(store, f'/{case_id}'))
+                self.assertEqual((detail.status_code, detail.data.get('errorCode')),
+                                 (409, 'CLOSURE_RETURN_HISTORY_INVALID'), detail.content)
+
+    def test_original_closure_payment_completes_only_pending_audit_during_cutover(self):
+        from wallet.precision_upgrade import pause_wallet_writes
+
+        self.enable_wallet_cutover()
+        store = self.second
+        case_id = self.prepare(store).data['data']['case_id']
+        with patch('wallet.closure_return_audit.record_committed_event', side_effect=DatabaseError):
+            response = self.payment(store, case_id, amount_fen=7700)
+        self.assertEqual((response.status_code, response.data.get('errorCode')),
+                         (503, 'CLOSURE_RETURN_AUDIT_UNAVAILABLE'), response.content)
+        with store_context(store):
+            event = ClosureReturnEvent.objects.get(case_id=case_id, kind='PAYMENT_RECORDED')
+            self.assertEqual((event.case.status, event.outbox.status), ('PAID', 'PENDING'))
+            self.assertTrue(pause_wallet_writes('close-returns-awaiting-audit'))
+        replay = self.payment(store, case_id, amount_fen=7700)
+        self.assertEqual(replay.data['data'], {**event.response, 'replayed': True})
+        with store_context(store):
+            pending = ClosureReturnOutbox.objects.get(event=event)
+            self.assertEqual((pending.status, pending.attempts), ('RECORDED', 2))
+            self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_PAYMENT').count(), 1)
+        self.assertEqual(PlatformAuditEvent.objects.filter(action='closure_return.payment_recorded',
+                         target_store_slug=store.slug, target_id=str(event.pk)).count(), 1)
+
+    def test_cutover_audit_worker_repairs_pending_tail_before_read_only_recovery(self):
+        from wallet.closure_return_audit import mark_recorded
+        from wallet.precision_upgrade import pause_wallet_writes
+        from wallet.tasks import recover_closure_return_audits
+
+        self.enable_wallet_cutover()
+        store = self.second
+        shop_id = self.hundredth_balance(store, 9)
+        prepared = self.prepare(store, expected_wallet_units=9, expected_principal_units=9, coin_units_per_coin=100)
+        case_id = prepared.data['data']['case_id']
+        path = self.url(store, f'/{case_id}')
+        with patch('wallet.closure_return_audit.record_committed_event', side_effect=DatabaseError):
+            uncertain = self.client.post(path + '/settle-tail', {'client_request_id': 'tail-audit-scan'}, format='json')
+        self.assertEqual((uncertain.status_code, uncertain.data.get('errorCode')),
+                         (503, 'CLOSURE_RETURN_AUDIT_UNAVAILABLE'), uncertain.content)
+        with store_context(store):
+            self.assertTrue(pause_wallet_writes('pause-for-tail-audit'))
+        waiting = self.client.get(path)
+        self.assertEqual((waiting.status_code, waiting.data.get('errorCode')),
+                         (503, 'CLOSURE_RETURN_AUDIT_UNAVAILABLE'), waiting.content)
+
+        self.hundredth_balance(self.first, 9)
+        other = self.prepare(self.first, expected_wallet_units=9, expected_principal_units=9, coin_units_per_coin=100)
+        other_id = other.data['data']['case_id']
+        with patch('wallet.closure_return_audit.record_committed_event', side_effect=DatabaseError):
+            failed = self.client.post(self.url(self.first, f'/{other_id}/settle-tail'),
+                                      {'client_request_id': 'tail-audit-scan'}, format='json')
+        self.assertEqual(failed.data['errorCode'], 'CLOSURE_RETURN_AUDIT_UNAVAILABLE')
+        with store_context(self.first):
+            tampered = ClosureReturnEvent.objects.get(case_id=other_id, kind='TAIL_SETTLED')
+            ClosureReturnEvent._base_manager.filter(pk=tampered.pk).update(platform_actor_id=self.second_super.pk)
+            self.assertEqual(recover_closure_return_audits(), 0)
+            self.assertEqual(tampered.outbox.status, 'REVIEW')
+            with self.assertRaises(ValueError):
+                mark_recorded(self.first, tampered.pk, 1)
+        self.assertFalse(PlatformAuditEvent.objects.filter(action='closure_return.tail_settled',
+                         target_store_slug=self.first.slug, target_id=str(tampered.pk)).exists())
+        with store_context(store):
+            self.assertEqual(recover_closure_return_audits(), 1)
+            self.assertEqual(recover_closure_return_audits(), 0)
+            self.assertEqual(Wallet.objects.get(pk=shop_id).balance, 9)
+            self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_TAIL').count(), 1)
+        complete = self.client.get(path)
+        self.assertEqual(complete.status_code, 200, complete.content)
+        self.assertEqual(complete.data['data']['status'], 'TAIL_SETTLED')
+
+    def test_cutover_rechecks_closure_permission_after_waiting_for_wallet_lock(self):
+        from wallet.closure_returns import _lock_wallet_account
+
+        self.enable_wallet_cutover()
+        store = self.second
+        case_id = self.prepare(store).data['data']['case_id']
+        entered = Event()
+
+        def observe_wallet_lock(*args, **kwargs):
+            entered.set()
+            return _lock_wallet_account(*args, **kwargs)
+
+        def register_payment():
+            close_old_connections()
+            try:
+                return self.payment(store, case_id, client=self.platform_client(self.super), amount_fen=7700)
+            finally:
+                close_old_connections()
+
+        with patch('wallet.closure_returns._lock_wallet_account', side_effect=observe_wallet_lock):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with store_context(store), transaction.atomic():
+                    Wallet.objects.select_for_update().get(pk=self.wallets[store.slug].pk)
+                    submitted = executor.submit(register_payment)
+                    self.assertTrue(entered.wait(timeout=10))
+                    PlatformRoleGrant.objects.filter(account=self.super).update(is_active=False)
+                denied = submitted.result(timeout=10)
+        self.assertEqual((denied.status_code, denied.data.get('errorCode')), (403, 'PLATFORM_FORBIDDEN'), denied.content)
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            self.assertEqual((case.status, case.wallet.frozen_amount, case.events.count()), ('FROZEN', 7700, 1))
+            self.assertFalse(Transaction.objects.filter(tx_type='CLOSURE_PAYMENT').exists())
+
+    def test_same_offline_receipt_cannot_settle_two_different_closure_cases(self):
+        self.enable_wallet_cutover()
+        store = self.first
+        first = self.prepare(store).data['data']['case_id']
+        second = self.prepare(store, self.releasable, request_id='shared-cash-reference-prepare').data['data']['case_id']
+        parallel = Barrier(2)
+
+        def payment(case, amount):
+            close_old_connections()
+            try:
+                client = self.platform_client(self.super)
+                parallel.wait(timeout=10)
+                return self.payment(store, case, client=client, amount_fen=amount, request_id=f'case-payment-{amount}')
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = (executor.submit(payment, first, 12500), executor.submit(payment, second, 2300))
+            responses = [future.result(timeout=20) for future in futures]
+        self.assertCountEqual([(response.status_code, response.data.get('errorCode')) for response in responses],
+                              [(200, None), (409, 'CLOSURE_RETURN_REFERENCE_CONFLICT')])
+        with store_context(store):
+            cases = list(ClosureReturnCase.objects.order_by('status').select_related('wallet'))
+            self.assertEqual(len(cases), 2)
+            frozen, paid = cases
+            self.assertEqual((frozen.status, frozen.wallet.frozen_amount), ('FROZEN', frozen.principal_units))
+            self.assertEqual((paid.status, paid.wallet.frozen_amount, paid.paid_fen), ('PAID', 0, paid.principal_units))
+            self.assertEqual(ClosureReturnEvent.objects.filter(kind='PAYMENT_RECORDED').count(), 1)
+            self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_PAYMENT').count(), 1)
 
     def test_permissions_scope_host_status_and_no_store(self):
         self.assertEqual(APIClient(HTTP_HOST='admin.esports.club').get(self.url(self.first)).status_code, 401)
@@ -873,7 +1147,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
             recovered = self.prepare(self.second, request_id='isolated-audit-recovery')
         self.assertEqual(recovered.status_code, 200, recovered.content)
         self.assertTrue(recovered.data['data']['replayed'])
-        self.assertEqual(observations, [False, False])
+        self.assertEqual(observations, [False, False, False])
         with store_context(self.second):
             account = self.accounts[self.second.slug]
             wallet = Wallet.objects.get(account=account)

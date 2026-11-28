@@ -15,6 +15,7 @@ from stores.context import store_context
 from stores.db import transaction
 from stores.models import PlatformAuditEvent
 
+from .book_snapshot import read_wallet_book
 from .closure_return_audit import _matches as audit_matches, read_event
 from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
 from .closure_returns import (COIN_TOTAL_FIELDS, PRINCIPAL_RETURN_FEE, SETTLED_STATUSES,
@@ -182,7 +183,8 @@ def _tail_valid(case, detail, response):
         and ((tail is None and not amount) or (
             tail is not None and amount > 0 and tail.amount == amount
             and tail.coin_units_per_coin == COIN_HUNDREDTHS and tail.wallet_id != case.wallet_id
-            and tail.wallet.user_id is not None and tail.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
+            and tail.wallet.account_id is None and tail.wallet.user_id is not None
+            and tail.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
             and tail.tx_type == 'CLOSURE_TAIL' and tail.status == 'SUCCESS'
             and tail.balance_after - tail.balance_before == amount
             and tail.external_tx_id == str(case.pk) and tail.reversal_of_id is None and not tail.reversals.exists()
@@ -324,6 +326,69 @@ def _release_errors(case, events):
             or release is not None and response.get('wallet_balance') != release.balance_after):
         errors.append('RELEASE_EVENT_INVALID')
     return list(dict.fromkeys(errors))
+
+
+def closure_return_event_verified(event):
+    """Recompute the original response from the case and its immutable money facts."""
+    case = event.case
+    detail, response = event.detail, event.response
+    if (case.migration_review_required or case.wallet.account_id != case.account_id
+            or case.freeze_transaction.reversal_of_id
+            or not isinstance(detail, dict) or not isinstance(response, dict)
+            or response.get('account_id') != case.account_id or response.get('case_id') != str(case.pk)
+            or response.get('business_cycle') != case.business_cycle or response.get('status') != event.to_status
+            or type(response.get('wallet_balance')) is not int or type(response.get('wallet_frozen_units')) is not int
+            or response.get('wallet_balance') != response.get('wallet_units')
+            or response.get('wallet_frozen_units') != response.get('frozen_units')
+            or _common_case_errors(case)):
+        return False
+    events = {row.kind: row for row in case.events.all()}
+    if event.kind == 'PREPARED':
+        freeze, units = case.freeze_transaction, case.coin_units_per_coin
+        return (not _prepare_errors(case, events)
+                and list(freeze.reversals.values_list('pk', flat=True)) == (
+                    [case.release_transaction_id] if case.status == 'RELEASED' else [])
+                and response.get('coin_units_per_coin', LEGACY_COIN_UNITS) == units
+                and response.get('principal_units') == case.principal_units
+                and response.get('refund_fen') == case.principal_refund_fen
+                and response.get('tail_hundredths', 0) == case.tail_hundredths
+                and response.get('paid_fen') == 0
+                and detail.get('wallet_before') == freeze.balance_before
+                and detail.get('wallet_after') == response.get('wallet_balance') == freeze.balance_after
+                and detail.get('frozen_before') == 0
+                and detail.get('frozen_after') == response.get('wallet_frozen_units') == case.principal_units)
+    if event.kind == 'PAYMENT_RECORDED':
+        return (not _paid_errors(case, events) and not case.freeze_transaction.reversals.exists()
+                and response['wallet_balance'] == case.payment_transaction.balance_after
+                and _settlement_balances_match(case, event)
+                and not ClosureReturnCase.objects.filter(status='PAID', external_reference_sha256=case.external_reference_sha256)
+                .exclude(pk=case.pk).exists())
+    if event.kind == 'TAIL_SETTLED':
+        return (not _tail_settled_errors(case, events) and not case.freeze_transaction.reversals.exists()
+                and _settlement_balances_match(case, event))
+    if event.kind == 'RELEASED':
+        if _release_errors(case, events):
+            return False
+        release = case.release_transaction
+        before, after = detail.get('frozen_before'), detail.get('frozen_after')
+        return (not release.reversals.exists()
+                and list(case.freeze_transaction.reversals.values_list('pk', flat=True)) == [release.pk]
+                and detail.get('coin_units_per_coin', LEGACY_COIN_UNITS) == release.coin_units_per_coin
+                and response.get('principal_units') == release.amount
+                and detail.get('wallet_before') == release.balance_before
+                and detail.get('wallet_after') == release.balance_after
+                and type(before) is int and type(after) is int and before - after == release.amount
+                and after >= 0 and response.get('wallet_frozen_units') == after)
+    return False
+
+
+def _settlement_balances_match(case, event):
+    detail, response = event.detail, event.response
+    before, after = detail.get('frozen_before'), detail.get('frozen_after')
+    return (type(before) is int and type(after) is int and after >= 0
+            and before - after == case.principal_in(detail.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            and after == response['wallet_frozen_units']
+            and detail.get('wallet_balance_at_settlement', response['wallet_balance']) == response['wallet_balance'])
 
 
 def _row_facts(row):
@@ -518,7 +583,7 @@ def _build_funds(store):
 def build_closure_funds_readiness(store):
     """Return only serializable funds facts; all database operations are reads."""
     try:
-        with store_context(store), transaction.atomic():
+        with store_context(store), (read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else transaction.atomic()):
             return {'funds': _build_funds(store)}
     except (DatabaseError, InterfaceError):
         # Transport/storage failures are unavailable reads, not unknown zeroes.

@@ -1,11 +1,14 @@
 """Platform API for SA02 per-account closure principal returns."""
 from collections.abc import Mapping
+from contextlib import nullcontext
 
+from django.conf import settings
 from django.db import DatabaseError, InterfaceError
 from django.utils.dateparse import parse_datetime
 from rest_framework.response import Response
 
-from wallet.closure_return_audit import mark_pending, mark_recorded, publish_committed_event
+from wallet.book_snapshot import read_wallet_book
+from wallet.closure_return_audit import already_recorded, mark_pending, mark_recorded, publish_committed_event
 from wallet.closure_returns import (
     ClosureReturnError, closure_return_detail, closure_return_list, prepare_return,
     record_payment, release_return, settle_tail,
@@ -40,8 +43,9 @@ def _require_settlement(store):
 def _committed_response(store, result, created, event_id, *, created_status=200):
     """Tenant money is committed before this best-effort control audit phase."""
     try:
-        audit, _created = publish_committed_event(store, event_id)
-        mark_recorded(store, event_id, audit.pk)
+        if created or not settings.WALLET_BOOK_WRITE_GATE_ENABLED or not already_recorded(store, event_id):
+            audit, _created = publish_committed_event(store, event_id)
+            mark_recorded(store, event_id, audit.pk)
     except (DatabaseError, InterfaceError):
         mark_pending(store, event_id)
         return _unavailable(code='CLOSURE_RETURN_AUDIT_UNAVAILABLE')
@@ -50,6 +54,11 @@ def _committed_response(store, result, created, event_id, *, created_status=200)
         return _unavailable('店库结果已保留，平台审计待核对；请使用原请求编号恢复',
                             'CLOSURE_RETURN_AUDIT_REVIEW')
     return _response({'code': 0, 'data': result}, created_status if created else 200)
+
+
+def _read_returns(store, reader, **arguments):
+    with store_context(store), (read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()):
+        return reader(**arguments)
 
 
 class PlatformStoreClosureReturnsView(PlatformClosureBase):
@@ -64,12 +73,11 @@ class PlatformStoreClosureReturnsView(PlatformClosureBase):
                     raise ValueError()
             except (TypeError, ValueError):
                 raise ClosureReturnError('分页参数无效') from None
-            with store_context(store):
-                data = closure_return_list(page=page, page_size=page_size)
+            data = _read_returns(store, closure_return_list, page=page, page_size=page_size)
             return _response({'code': 0, 'data': data})
         except (ClosureError, ClosureReturnError) as error:
             return _error(error)
-        except (DatabaseError, InterfaceError):
+        except (DatabaseError, InterfaceError, ValueError):
             return _unavailable('闭店返还清单暂不可用', 'CLOSURE_RETURN_READ_UNAVAILABLE')
 
     def post(self, request, pk):
@@ -95,12 +103,11 @@ class PlatformStoreClosureReturnDetailView(PlatformClosureBase):
         try:
             store = self.authorized_store(request, pk, 'closure:view')
             _require_settlement(store)
-            with store_context(store):
-                data = closure_return_detail(case_id)
+            data = _read_returns(store, closure_return_detail, case_id=case_id)
             return _response({'code': 0, 'data': data})
         except (ClosureError, ClosureReturnError) as error:
             return _error(error)
-        except (DatabaseError, InterfaceError):
+        except (DatabaseError, InterfaceError, ValueError):
             return _unavailable('闭店返还详情暂不可用', 'CLOSURE_RETURN_READ_UNAVAILABLE')
 
 

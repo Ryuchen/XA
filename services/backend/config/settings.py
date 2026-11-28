@@ -461,6 +461,7 @@ CELERY_BEAT_SCHEDULE = {
     'retry-completion-subsidies': {'task': 'engagement.tasks.retry_completion_subsidies', 'schedule': 60.0},
     'release-provider-income': {'task': 'wallet.tasks.release_due_provider_income', 'schedule': 30.0},
     'recover-withdrawal-notices': {'task': 'wallet.tasks.recover_withdrawal_notice_messages', 'schedule': 30.0},
+    'recover-closure-return-audits': {'task': 'wallet.tasks.recover_closure_return_audits', 'schedule': 60.0},
     'publish-club-birthdays': {'task': 'engagement.tasks.publish_birthdays', 'schedule': 3600.0},
     'drain-club-broadcasts': {'task': 'engagement.tasks.drain_broadcast_outbox', 'schedule': 30.0},
     'drain-chat-notifications': {'task': 'chat.tasks.drain_chat_notifications', 'schedule': 30.0},
