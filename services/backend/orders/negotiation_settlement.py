@@ -1,6 +1,7 @@
 """Release verified negotiated service earnings after each overlapping clock."""
 from datetime import timedelta
 
+from django.conf import settings
 from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -715,6 +716,10 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                     verify_refund(execution)
                 except ValidationError as exc:
                     raise SettlementError('百分位协商结算凭证待核对') from exc
+                if settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED and selected_principal:
+                    from .platform_service_fee import record_at_settlement
+                    record_at_settlement(order, order.precise_settlement.payment, clock,
+                                         negotiated_refund=execution.refund)
     return settled_users
 
 

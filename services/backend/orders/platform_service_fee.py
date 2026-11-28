@@ -126,14 +126,15 @@ def _original_order_basis(order):
     return convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
 
 
-def record_at_settlement(order, payment, clock, *, addon_settlement=None):
+def record_at_settlement(order, payment, clock, *, addon_settlement=None, negotiated_refund=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     store = current_store()
     if not store or order._state.db != current_database() or payment.reversals.exists():
         return
     if (order.required_provider_count != 1 or order.escort_mode != Order.EscortMode.SINGLE
-            or order.is_gift_snapshot or order.experience_kind or order.source_order_id or order.funding_terms is not None
+            or order.is_gift_snapshot or order.experience_kind or order.source_order_id
+            or (order.funding_terms is not None and negotiated_refund is None)
             or hasattr(order, 'reservation')
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
@@ -152,7 +153,16 @@ def record_at_settlement(order, payment, clock, *, addon_settlement=None):
         return
 
     original = _original_order_basis(order)
-    _accrue(store, order, payment, clock, original=original, net_original=original)
+    net = original
+    if negotiated_refund is not None:
+        from .platform_service_fee_refunds import primary_cash_basis
+
+        if original is not None:
+            try:
+                net = primary_cash_basis(payment, clock.at, original, [negotiated_refund])
+            except (SettlementError, ValidationError, ValueError):
+                net = None
+    _accrue(store, order, payment, clock, original=original, net_original=net)
     if addon:
         original, net = _addon_basis(addon, clock.at)
         _accrue(store, order, addon.buyer_transaction, clock, original=original, net_original=net,

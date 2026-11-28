@@ -1266,6 +1266,65 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_negotiated_main_refund_before_settlement_accrues_on_the_cash_net(self):
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order = self.exercise_selected_principal_refund()
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths, fee.status),
+                         (order.precise_settlement.payment_id, 3000, 2500, 25, 'ACCRUED'))
+        self.assertFalse(fee.reversals.exists())
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['fee_coin_hundredths'], detail['status']), (25, 'ACCRUED'))
+        with transaction.atomic():
+            credit = order.refund_records.get().customer_transaction
+            Transaction.objects.filter(pk=credit.pk).update(balance_after=credit.balance_after + 1)
+            unreadable = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((unreadable['fee_coin_hundredths'], unreadable['status']), (None, 'REVIEW'))
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            order.platform_service_fees.update(fee_coin_hundredths=26)
+            unreadable = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+            self.assertEqual((unreadable['fee_coin_hundredths'], unreadable['status']), (None, 'REVIEW'))
+            transaction.set_rollback(True)
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_negotiated_main_full_refund_has_no_fee_on_provider_compensation(self):
+        self.authorize_platform_service_fee_store()
+        order = self.exercise_selected_principal_refund(fixed_commission=73)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths, fee.status), (3000, 0, 0, 'NOT_DUE'))
+        self.assertFalse(fee.reversals.exists())
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['fee_coin_hundredths'], detail['status']), (0, 'NOT_DUE'))
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_negotiated_mixed_main_fee_uses_original_price_less_actual_refund(self):
+        self.authorize_platform_service_fee_store()
+        order = self.exercise_selected_principal_refund(mixed=True)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths, fee.status), (3000, 2500, 25, 'ACCRUED'))
+        self.assertFalse(fee.reversals.exists())
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['fee_coin_hundredths'], detail['status']), (25, 'ACCRUED'))
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
                        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_precise_selected_mixed_payment_partial_refund_retains_original_nonprincipal_sources(self):
         self.exercise_selected_principal_refund(mixed=True)
@@ -1639,6 +1698,7 @@ class MaturedSettlementRealTest(APITestCase):
             roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
             self.assertEqual((roi['net_consumption_fen'], roi['provider_cost_fen'], roi['realized_shop_income_fen'],
                               roi['gift_compensation_cost_fen'], roi['unknown_cost_order_ids']), (250, 229, 1, 20, []))
+        return order
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,

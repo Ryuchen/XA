@@ -34,7 +34,7 @@ class PlatformServiceFeeAccrual(models.Model):
                 | models.Q(status='NOT_DUE', original_coin_hundredths__gt=0,
                            original_coin_hundredths__isnull=False, net_original_coin_hundredths=0,
                            net_original_coin_hundredths__isnull=False, fee_coin_hundredths=0,
-                           fee_coin_hundredths__isnull=False, review_reason='', addon_settlement__isnull=False)
+                           fee_coin_hundredths__isnull=False, review_reason='')
             ), name='platform_service_fee_evidence'),
             models.CheckConstraint(condition=(
                 models.Q(net_original_coin_hundredths__isnull=True)

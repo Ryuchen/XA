@@ -13,6 +13,32 @@ def _hundredths(amount, units):
     return convert_coin_units(amount, units, COIN_HUNDREDTHS)
 
 
+def _primary_credit(refund, payment):
+    from console.payroll_refund_performance import verify_refund_wallet_event
+
+    if not refund.customer_transaction_id:
+        raise ValueError('退款缺少原返款关联')
+    credit = verify_refund_wallet_event(refund)
+    if (credit.pk != refund.customer_transaction_id or credit.wallet_id != payment.wallet_id
+            or refund.order_id != payment.order_id or credit.created_at < payment.created_at):
+        raise ValueError('退款返款与原付款关联不唯一')
+    return credit
+
+
+def primary_cash_basis(payment, settled_at, gross, refunds):
+    """Original basis after the cash actually returned by settlement."""
+    paid = _hundredths(-payment.amount, payment.coin_units_per_coin)
+    returned = 0
+    for refund in refunds:
+        credit = _primary_credit(refund, payment)
+        if refund.created_at > settled_at or credit.created_at > settled_at:
+            raise ValueError('原返款晚于结算')
+        returned += _hundredths(credit.amount, credit.coin_units_per_coin)
+    if not 0 <= returned <= paid <= gross:
+        raise ValueError('原返款与原价待核对')
+    return 0 if returned == paid else gross - returned
+
+
 def _refund_source(fee):
     if fee.addon_settlement_id:
         addon = fee.addon_settlement.payment
@@ -25,7 +51,7 @@ def _refund_source(fee):
 
 
 def _adjustment_facts(fee, refunds):
-    from console.payroll_refund_performance import verify_addon_refund_wallet_event, verify_refund_wallet_event
+    from console.payroll_refund_performance import verify_addon_refund_wallet_event
     from .platform_service_fee import _addon_basis, _original_order_basis, fee_hundredths
 
     gross = fee.original_coin_hundredths
@@ -47,7 +73,7 @@ def _adjustment_facts(fee, refunds):
                 or _addon_basis(addon_settlement.payment, fee.settled_at) != (gross, basis) or gross != paid):
             raise ValueError('加购原计提基数待核对')
     elif (payment.order_id != fee.order_id or paid != _hundredths(fee.order.amount, LEGACY_COIN_UNITS)
-            or gross != _original_order_basis(fee.order) or basis != gross or hasattr(fee.order, 'points_redemption')):
+            or gross != _original_order_basis(fee.order) or hasattr(fee.order, 'points_redemption')):
         raise ValueError('主单原付款或原计提基数待核对')
 
     events = []
@@ -55,20 +81,14 @@ def _adjustment_facts(fee, refunds):
         addon = isinstance(refund, OrderAddonRefund)
         if addon:
             credit = verify_addon_refund_wallet_event(refund)
-            if credit.created_at <= fee.settled_at or refund.created_at <= fee.settled_at:
-                raise ValueError('加购原返款与退款记录跨越结算时点')
         else:
-            if not refund.customer_transaction_id:
-                raise ValueError('退款缺少原返款关联')
-            credit = verify_refund_wallet_event(refund)
-            if credit.pk != refund.customer_transaction_id:
-                raise ValueError('退款返款关联不唯一')
-        if (credit.wallet_id != payment.wallet_id or credit.created_at < fee.settled_at
-                or refund.created_at < fee.settled_at):
+            credit = _primary_credit(refund, payment)
+        if (credit.wallet_id != payment.wallet_id or credit.created_at <= fee.settled_at
+                or refund.created_at <= fee.settled_at):
             raise ValueError('原退款金额或结算次序待核对')
         events.append((credit.created_at, credit.pk, refund.pk, credit))
 
-    returned = gross - basis if fee.addon_settlement_id else 0
+    returned = gross - basis
     facts = {}
     for at, _, refund_id, credit in sorted(events):
         returned += _hundredths(credit.amount, credit.coin_units_per_coin)
@@ -93,6 +113,24 @@ def _verified_history(fee, *, pending_refund_id=None):
         ).values_list('pk', flat=True))
         if actual != {refund.customer_transaction_id for refund in refunds}:
             raise ValueError('主单实退流水与原退款凭证不完整')
+        before = [refund for refund in refunds if refund.created_at <= fee.settled_at
+                  and refund.customer_transaction.created_at <= fee.settled_at]
+        if before or fee.net_original_coin_hundredths != fee.original_coin_hundredths:
+            from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
+
+            original = _original_order_basis(fee.order)
+            basis = fee.net_original_coin_hundredths
+            if basis is None:
+                basis = fee.original_coin_hundredths
+            if (original is None or original != fee.original_coin_hundredths
+                    or primary_cash_basis(fee.payment, fee.settled_at, original, before) != basis):
+                raise ValueError('结算前实退与计提基数不符')
+            if fee.status != PlatformServiceFeeAccrual.Status.REVIEW and (
+                    fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
+                    or fee_hundredths(basis, fee.rate_bps) != fee.fee_coin_hundredths):
+                raise ValueError('结算前实退款的计提值不符')
+        before_ids = {refund.pk for refund in before}
+        refunds = [refund for refund in refunds if refund.pk not in before_ids]
     rows = list(fee.reversals.all())
     if not refunds and not rows:
         return {}, True
