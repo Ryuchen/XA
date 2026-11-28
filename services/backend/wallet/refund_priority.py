@@ -234,15 +234,20 @@ def cash_gap_service_precedes_gift_hold(hold, profile, clock, *, recover=False):
 
 
 def gift_hold_has_priority_evidence(hold, clock):
+    from orders.gift_wallet_evidence import gift_uses_precise_wallet
     from .income import PRIORITY_GIFT_FREEZE_REMARK
     from .money import COIN_HUNDREDTHS
 
     source, freeze = hold.income_transaction, hold.freeze_transaction
     order = source.order
+    precise = order and order.is_gift_snapshot and (
+        source.coin_units_per_coin == COIN_HUNDREDTHS or gift_uses_precise_wallet(order))
+    if precise and source.coin_units_per_coin != COIN_HUNDREDTHS:
+        raise ValidationError('待补差礼物收益与订单原记账单位不符')
     valid = _uncontested_gift_hold(hold, now=clock.at)
-    if (not valid and source.coin_units_per_coin == COIN_HUNDREDTHS and order and order.is_gift_snapshot
+    if (not valid and precise
             and ((order.gift_aftersale_hours, order.gift_freeze_hours) == (0, 0)
-                 or freeze and freeze.remark == PRIORITY_GIFT_FREEZE_REMARK)):
+                 or freeze and freeze.remark == PRIORITY_GIFT_FREEZE_REMARK or not order.aftersales.exists())):
         raise ValidationError('待补差礼物原付款或冻结凭证待核对')
     return valid
 

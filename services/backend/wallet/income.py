@@ -618,10 +618,7 @@ def release_due_income(*, now=None, limit=500):
             if original_units > units:
                 logging.getLogger(__name__).warning('冻结收益原单位高于当前钱包 hold_id=%s', hold.pk)
                 continue
-            remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
-            if wallet.frozen_amount < remaining:
-                raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
-            if original_units == COIN_HUNDREDTHS and order_id and order.is_gift_snapshot:
+            if units == COIN_HUNDREDTHS and order_id and order.is_gift_snapshot:
                 from rest_framework.exceptions import ValidationError
                 from .refund_priority import gift_hold_has_priority_evidence
                 try:
@@ -629,6 +626,9 @@ def release_due_income(*, now=None, limit=500):
                 except ValidationError as exc:
                     logging.getLogger(__name__).warning('礼物收益凭证待核对 hold_id=%s reason=%s', hold.pk, exc)
                     continue
+            remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
+            if wallet.frozen_amount < remaining:
+                raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
             if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
                     or deferred_deposit):
                 logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
