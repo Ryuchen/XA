@@ -1392,6 +1392,10 @@ class OrderQuoteView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def post(self, request):
+        from django.db import DatabaseError
+        from engagement.funding_wallet import funding_quote
+        from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
+
         preview_requested = isinstance(request.data, Mapping) and 'preview_points_hundredths' in request.data
         selected_points = request.data.get('preview_points_hundredths') if preview_requested else None
         if preview_requested:
@@ -1407,10 +1411,12 @@ class OrderQuoteView(APIView):
             return Response({'code': 400, 'msg': _format_serializer_errors(serializer.errors)})
 
         data = serializer.validated_data
-        wallet = get_wallet(user=request.legacy_user, account=request.account)
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        wallet = None if book_enabled else get_wallet(user=request.legacy_user, account=request.account)
         promotion = data.get('promotion')
         amount = data['amount']
         points_preview = None
+        formal_payable = None
         if preview_requested:
             from .points_redemption_preview import preview_service_points
             try:
@@ -1434,7 +1440,6 @@ class OrderQuoteView(APIView):
                         if not grab_ready:
                             raise rest_serializers.ValidationError('抢单暂不可用，请稍后重新报价')
                     from .points_checkout_test import quote_for_checkout
-                    from engagement.funding_wallet import funding_quote as points_funding_quote
                     try:
                         if data.get('personal_game_snapshots') is not None:
                             from .services import ensure_provider_dispatch_locks
@@ -1448,37 +1453,51 @@ class OrderQuoteView(APIView):
                                     lock_provider_dispatch([item.pk for item in data['provider_accounts']])
                                 verify_formal_points_checkout(data, account=request.account, service=locked_service)
                             calculation, token = quote_for_checkout(request.account, data, selected_points)
-                            current_funding = points_funding_quote(wallet, calculation['calculation']['payable_units'],
-                                data['gift_balance_amount'], data['compensation_balance_amount'])
                     except rest_serializers.ValidationError as exc:
                         return Response({'code': 409, 'msg': _format_serializer_errors(exc.detail)}, status=409)
+                    formal_payable = calculation['calculation']['payable_units']
                     points_preview.update(checkout_test_token=token, checkout_test_only=False, preview_only=False,
-                        payment_available=current_funding['balance_sufficient'],
                         notice='报价按当前余额与规则计算，付款时会重新核对')
         gift = data['gift_balance_amount']
         compensation = data['compensation_balance_amount']
-        from engagement.funding_wallet import funding_quote
         from engagement.service_funding_route import use_order_funding_allocation
         default_wallet_units = not preview_requested and not use_order_funding_allocation(
             amount=amount, funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
-        precise_provider = None
-        fixed_precise = (wallet.coin_units_per_coin == COIN_HUNDREDTHS
-                         and data['commission_spec'].get('commission_type') == 'FIXED')
-        if wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not preview_requested and (not default_wallet_units or fixed_precise):
-            from engagement.selected_funding_precision import provider_entitlement
-            if data.get('coin_units_per_coin', LEGACY_COIN_UNITS) != wallet.coin_units_per_coin and (gift or compensation):
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                 'msg': '请按当前钱包记账单位选择赠送和赔付余额'}, status=409)
-            if default_wallet_units:
-                from .fixed_wallet_commission import entitlement as fixed_entitlement
-                precise_provider = fixed_entitlement(data, request.account, data['provider_profiles'])
-            else:
-                precise_provider = provider_entitlement(data, payer=request.account)
-            if fixed_precise and precise_provider is None:
-                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                    'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
-        funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
-                                precise_provider=precise_provider)
+        snapshot = read_wallet_book() if book_enabled else nullcontext()
+        try:
+            with snapshot:
+                account_id = request.account.pk if book_enabled else None
+                if book_enabled:
+                    wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
+                units = wallet.coin_units_per_coin
+                if formal_payable is not None:
+                    try:
+                        points_funding = funding_quote(wallet, formal_payable, gift, compensation, account_id=account_id)
+                    except rest_serializers.ValidationError as exc:
+                        return Response({'code': 409, 'msg': _format_serializer_errors(exc.detail)}, status=409)
+                    points_preview['payment_available'] = points_funding['balance_sufficient']
+                precise_provider = None
+                fixed_precise = units == COIN_HUNDREDTHS and data['commission_spec'].get('commission_type') == 'FIXED'
+                if units != LEGACY_COIN_UNITS and not preview_requested and (not default_wallet_units or fixed_precise):
+                    from engagement.selected_funding_precision import provider_entitlement
+                    if data.get('coin_units_per_coin', LEGACY_COIN_UNITS) != units and (gift or compensation):
+                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                         'msg': '请按当前钱包记账单位选择赠送和赔付余额'}, status=409)
+                    if default_wallet_units:
+                        from .fixed_wallet_commission import entitlement as fixed_entitlement
+                        precise_provider = fixed_entitlement(data, request.account, data['provider_profiles'])
+                    else:
+                        precise_provider = provider_entitlement(data, payer=request.account)
+                    if fixed_precise and precise_provider is None:
+                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                            'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
+                funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
+                                        precise_provider=precise_provider, account_id=account_id)
+        except (DatabaseError, ValueError, WalletAddressingError):
+            if not book_enabled:
+                raise
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
         from .timeout import current_timeout_config
         recommended = None
         from .purchase_benefits import is_experience
@@ -1488,7 +1507,6 @@ class OrderQuoteView(APIView):
             from dataclasses import asdict
             from .discount_recommendation import service_discount_options
             recommended = asdict(service_discount_options(request.account, service, data['game_rounds'])[0])
-        units = wallet.coin_units_per_coin
         amount_fields = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
         quoted_amounts = {key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in amount_fields}
         if recommended and units != LEGACY_COIN_UNITS:

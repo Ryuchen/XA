@@ -1,6 +1,6 @@
 import json
 import logging
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, time, timedelta
 
 from django.contrib.auth import get_user_model
@@ -1443,6 +1443,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'], url_path='dispatch-quote')
     def dispatch_quote(self, request):
         from dataclasses import asdict
+        from django.db import DatabaseError
+
+        from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         try:
             rounds = int(request.query_params.get('game_rounds', 1))
@@ -1533,12 +1536,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from engagement.funding_wallet import funding_quote, parse_funding_selection
         from engagement.service_funding_route import use_order_funding_allocation
         gift, compensation = parse_funding_selection(request.query_params)
-        try:
-            wallet = get_wallet(account=boss, create=False, bind_missing=False)
-        except WalletAddressingError:
-            return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                             'msg': '该老板的钱包归属待核对'}, status=409)
-        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
         funding_selection = getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)
         payable = points_quote['calculation']['payable_units'] if points_quote else pricing.amount
         data['user_coupon_id'] = coupon.pk if coupon else None
@@ -1549,35 +1547,51 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             data.update(quote(service, pricing.amount, promotion=promotion, override=override_from(request.query_params)))
         except PricingError as exc:
             return Response({'code':400,'msg':str(exc)},status=400)
+        snapshot = read_wallet_book() if book_enabled else nullcontext()
+        try:
+            with snapshot:
+                wallet = (read_addressed_wallet(account=boss, user=None) if book_enabled
+                          else get_wallet(account=boss, create=False, bind_missing=False))
+                units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+                if units != LEGACY_COIN_UNITS:
+                    from orders.grab_single_flow import enabled as single_grab_enabled
+                    from orders.grab_team_flow import enabled as team_grab_enabled
+                    from orders.inviter import buyer_inviter
+                    from orders.paid_service_scope import enabled as paid_scope_enabled
+                    seats = service.fulfillment_provider_count
+                    if seats not in (1, 2) or not (single_grab_enabled() if seats == 1 else team_grab_enabled()):
+                        return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
+                                         'msg': '抢单暂不可用，请稍后代下单'}, status=503)
+                    legacy_id = LegacyAccountMap.objects.filter(account=boss).values_list('legacy_user_id', flat=True).first()
+                    legacy_boss = User.objects.filter(pk=legacy_id).first() if legacy_id else None
+                    inviter, inviter_account, _ = buyer_inviter(boss, legacy_boss)
+                    if (not paid_scope_enabled() or service.is_addon or is_experience(service) or points_quote or discount_enabled
+                            or (service.service_category_id and service.service_category.is_gift) or inviter or inviter_account
+                            or coupon or promotion or pricing.amount <= 0 or pricing.amount != pricing.original_amount
+                            or pricing.amount % seats
+                            or use_order_funding_allocation(amount=payable, funding_selection_enabled=funding_selection)
+                            or data['commission_type'] != 'PERCENT' or data.get('commission_allocation_pending')):
+                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                                         'msg': '该服务的百分位代下单条件待核对'}, status=409)
+                if funding_selection or units != LEGACY_COIN_UNITS:
+                    data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote,
+                                              account_id=boss.pk if book_enabled else None))
+                else:
+                    data['funding_selection_enabled'] = False
+        except (DatabaseError, ValueError, WalletAddressingError) as exc:
+            if book_enabled:
+                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                                 'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            if not isinstance(exc, WalletAddressingError):
+                raise
+            return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
+                             'msg': '该老板的钱包归属待核对'}, status=409)
         if units != LEGACY_COIN_UNITS:
-            from orders.grab_single_flow import enabled as single_grab_enabled
-            from orders.grab_team_flow import enabled as team_grab_enabled
-            from orders.inviter import buyer_inviter
-            from orders.paid_service_scope import enabled as paid_scope_enabled
-            seats = service.fulfillment_provider_count
-            if seats not in (1, 2) or not (single_grab_enabled() if seats == 1 else team_grab_enabled()):
-                return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
-                                 'msg': '抢单暂不可用，请稍后代下单'}, status=503)
-            legacy_id = LegacyAccountMap.objects.filter(account=boss).values_list('legacy_user_id', flat=True).first()
-            legacy_boss = User.objects.filter(pk=legacy_id).first() if legacy_id else None
-            inviter, inviter_account, _ = buyer_inviter(boss, legacy_boss)
-            if (not paid_scope_enabled() or service.is_addon or is_experience(service) or points_quote or discount_enabled
-                    or (service.service_category_id and service.service_category.is_gift) or inviter or inviter_account
-                    or coupon or promotion or pricing.amount <= 0 or pricing.amount != pricing.original_amount
-                    or pricing.amount % seats
-                    or use_order_funding_allocation(amount=payable, funding_selection_enabled=funding_selection)
-                    or data['commission_type'] != 'PERCENT' or data.get('commission_allocation_pending')):
-                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                 'msg': '该服务的百分位代下单条件待核对'}, status=409)
             for field in ('amount', 'original_amount', 'boss_discount', 'promo_discount', 'coupon_discount'):
                 data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
                 if recommended:
                     recommended[field] = convert_coin_units(recommended[field], LEGACY_COIN_UNITS, units)
             data['coin_units_per_coin'] = units
-        if funding_selection or units != LEGACY_COIN_UNITS:
-            data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote))
-        else:
-            data['funding_selection_enabled'] = False
         return Response({'code': 0, 'data': data})
 
     @action(detail=True, methods=['get', 'post'], url_path='dispatch-message')

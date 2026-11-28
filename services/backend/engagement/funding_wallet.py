@@ -31,7 +31,8 @@ def parse_funding_selection(data):
     return tuple(values)
 
 
-def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None):
+def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None, account_id=None):
+    """Quote against the wallet and its verified owner, including an unbound legacy wallet."""
     if gift + compensation > amount:
         raise ValidationError('赠送和赔付不能超过应付金额')
     enabled = bool(getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False) and amount > 0)
@@ -41,15 +42,18 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
     if enabled and amount % LEGACY_COIN_UNITS:
         raise ValidationError('订单金额不是整数店币，请联系门店核对价格')
     if wallet:
-        rows = list(PointFundingLot.objects.filter(account_id=wallet.account_id, remaining__gt=0)
+        owner_id = wallet.account_id if account_id is None else account_id
+        if not owner_id or wallet.account_id not in (None, owner_id):
+            raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
+        rows = list(PointFundingLot.objects.filter(account_id=owner_id, remaining__gt=0)
                     .values('remaining', 'coin_units_per_coin', 'kind', 'gift_remaining'))
-        if (not wallet.account_id or any(row['coin_units_per_coin'] > units for row in rows)
+        if (any(row['coin_units_per_coin'] > units for row in rows)
                 or sum(convert_coin_units(row['remaining'], row['coin_units_per_coin'], units) for row in rows) != wallet.balance):
             raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
         if units != LEGACY_COIN_UNITS and any(row['kind'] == PointFundingLot.Kind.RECHARGE
                                              and row['gift_remaining'] is None for row in rows):
             raise ValidationError('充值资金来源缺少赠送快照，请先核对')
-    balances = wallet_funding_parts(wallet) if wallet else {
+    balances = wallet_funding_parts(wallet, account_id=account_id) if wallet else {
         'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
     gift, compensation = (gift, compensation) if enabled else (0, 0)
     principal = convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
