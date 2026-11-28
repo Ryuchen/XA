@@ -1567,7 +1567,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_immediate_gift_posts_rounding_without_original_store_share(self):
         self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, zero_shop=True)
 
-    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False):
+    def test_legacy_immediate_gift_uses_cash_deposit_after_available_balance(self):
+        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, use_cash_deposit=True)
+
+    def test_legacy_immediate_whole_coin_gift_uses_cash_deposit(self):
+        self._legacy_immediate_referral_gift(same_wallet=True, zero_shop=True, use_cash_deposit=True)
+
+    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False, use_cash_deposit=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from uuid import uuid4
@@ -1591,8 +1597,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from stores.models import (PlatformAccount, PlatformPassRepaymentOperation, PlatformReferralFundingOperation,
                                    PlatformRoleGrant, StoreDomain)
         from stores.platform_auth import issue_tokens
-        from users.models import PassReceiptUsageEvent
-        from wallet.models import WalletBookWriteGate, get_platform_wallet
+        from users.models import EscortProfile, PassReceiptUsageEvent
+        from wallet.models import CashDepositTopup, WalletBookWriteGate, get_platform_wallet
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
         from wallet.services import get_wallet
 
@@ -1604,7 +1610,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
             PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True, RECEIPT_USAGE_LEDGER_ENABLED=True,
             REFERRAL_REFUND_FUNDING_ENABLED=True, ORDER_REFUND_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False,
-            WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+            WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False,
+            REFUND_DEPOSIT_DEFICIT_ENABLED=use_cash_deposit))
         StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
         gift = GiftLifecycleMySQLTest._store(self, store, host)
         finance = PlatformAccount(username='legacy-gift-finance', phone='13800001111', is_phone_verified=True)
@@ -1620,8 +1627,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
         with store_context(store), transaction.atomic():
             WalletBookWriteGate.objects.get_or_create(pk=1)
-            employee = make_console_user(['order:view', 'order:refund', 'roi:view', 'salary:edit'])
-            staff = get_or_create_account_for_legacy_user(employee)
+            employee = make_console_user(['order:view', 'order:refund', 'roi:view', 'salary:edit',
+                                          'escort:deposit_topup', 'escort:deposit_refund', 'wallet:adjust'])
+            if use_cash_deposit and zero_shop:
+                staff = ClubAccount.objects.create_account(username='gift-cash-staff', account_type='STAFF')
+            else:
+                staff = get_or_create_account_for_legacy_user(employee)
             employee.admin_membership.account = staff
             employee.admin_membership.save(update_fields=['account'])
             staff_token = issue_account_tokens(staff)[0]
@@ -1643,7 +1654,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             provider_amount = paid_amount - platform_cut
             paid_referral = platform_cut if zero_shop else platform_cut // 2
             shop_amount = platform_cut - paid_referral
-            if zero_shop:
+            if zero_shop and not use_cash_deposit:
                 # Give the provider separate available funds for the extra debit.
                 provider.balance += 2
                 provider.save(update_fields=['balance'])
@@ -1675,6 +1686,19 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     record_referral_principal(posting)
 
         operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+        deposit_start = 0
+        deposit_used = 0
+        if use_cash_deposit:
+            with store_context(store):
+                profile = EscortProfile.objects.get(account=gift['provider'])
+                profile.deposit_mode = 'CASH'
+                profile.deposit_paid = 0
+                profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+                initial_paid = profile.effective_deposit_required
+            ok(operator.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                'amount': initial_paid, 'reason': '隔离旧礼物现金押金', 'reference': 'GIFT-CASH-TEST',
+                'client_request_id': 'gift-cash-deposit'}, format='multipart'))
+            deposit_start = initial_paid * 10
         case = ok(gift['client'].post(f'/api/orders/orders/{order.pk}/aftersale/',
             {'reason': '隔离历史礼物退款', 'client_request_id': 'legacy-referral-gift-case'}, format='json'))
         with store_context(store):
@@ -1685,6 +1709,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         rounding = (-provider_amount % 10) * 10
         refund_credit = paid_amount * 10
         provider_recovery = provider_amount * 10
+        if use_cash_deposit:
+            cash_wallet_shortfall = 10 if zero_shop else 11
+            deposit_used = rounding + cash_wallet_shortfall
+            ok(operator.post(f'/api/admin/wallets/{provider.pk}/adjust/', {
+                'amount': -cash_wallet_shortfall - (paid_referral * 10 if same_wallet else 0), 'coin_units_per_coin': 100,
+                'remark': '隔离先使用部分已入账余额',
+                'client_request_id': 'gift-cash-available'}, format='json'))
         shop_recovery = shop_amount * 10
         self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
         prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
@@ -1702,7 +1733,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             {'refund_amount': paid_amount}).status_code, 404)
         case_path = f"/api/admin/aftersales/{case['id']}/refund/"
         actual_at = paid_at + timedelta(hours=73)
-        if zero_shop:
+        if zero_shop and not use_cash_deposit:
             local_midnight = timezone.localtime(actual_at).replace(hour=0, minute=0, second=0, microsecond=0)
             actual_at = (local_midnight + timedelta(days=1)).astimezone(paid_at.tzinfo)
         with store_context(store), mysql_settlement_time(actual_at):
@@ -1713,7 +1744,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=actual_at + timedelta(seconds=1))
             self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
             PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=operation.completed_at)
-            if zero_shop:
+            if zero_shop and not use_cash_deposit:
                 Wallet.objects.filter(pk=provider.pk).update(balance=provider_recovery)
                 short = ok(operator.get(preview_path))
                 self.assertFalse(short['eligible'])
@@ -1725,11 +1756,34 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(blocked.data.get('errorCode'), 'REFUND_RECOVERY_INSUFFICIENT')
                 self.assertFalse(order.refund_records.exists())
                 Wallet.objects.filter(pk=provider.pk).update(balance=provider_recovery + rounding)
+            if use_cash_deposit:
+                original_cash = CashDepositTopup.objects.get(profile=profile)
+                CashDepositTopup.objects.filter(pk=original_cash.pk).update(reference_key=None)
+                self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_DEPOSIT_SOURCE_REVIEW')
+                CashDepositTopup.objects.filter(pk=original_cash.pk).update(reference_key=original_cash.reference_key)
+            if use_cash_deposit and shop_recovery:
+                Wallet.objects.filter(pk=store_wallet.pk).update(balance=deposit_start + shop_recovery - 1)
+                short = ok(operator.get(preview_path))
+                self.assertFalse(short['eligible'])
+                self.assertEqual(short['shortfalls'], [{'wallet_id': store_wallet.pk, 'account_id': None,
+                    'required': shop_recovery, 'available': shop_recovery - 1, 'shortfall': 1}])
+                blocked = operator.post(case_path, {'refund_amount': refund_credit, 'coin_units_per_coin': 100,
+                    'plan_token': short['plan_token'], 'resolution': '门店自有余额不足', 'client_request_id': 'gift-cash-store-short'},
+                    format='json')
+                self.assertEqual(blocked.data.get('errorCode'), 'REFUND_RECOVERY_INSUFFICIENT')
+                self.assertFalse(order.refund_records.exists())
+                profile.refresh_from_db()
+                self.assertEqual(profile.deposit_paid_hundredths, deposit_start)
+                Wallet.objects.filter(pk=store_wallet.pk).update(balance=deposit_start + shop_recovery)
             quote = ok(operator.get(preview_path))
             self.assertEqual((quote['eligible'], quote['coin_units_per_coin'], quote['refund_amount'],
                               quote['recovery_total'], quote['referral_store_funding']),
                              (True, 100, refund_credit, provider_recovery + shop_recovery, paid_referral * 10))
             self.assertEqual(quote.get('rounding_to_store_amount', 0), rounding)
+            if use_cash_deposit:
+                provider_plan = next(item for item in quote['recoveries'] if item['role'] == 'PROVIDER')
+                self.assertEqual((provider_plan['available_required'], provider_plan['deposit_amount']),
+                                 (provider_recovery - cash_wallet_shortfall, deposit_used))
             request = {'refund_amount': refund_credit, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
                        'resolution': '凭原已发佣金和补资退清', 'client_request_id': 'legacy-referral-refund'}
             self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
@@ -1748,7 +1802,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertFalse(IncomeHold.objects.filter(income_transaction__order=order).exists())
             inviter_wallet.refresh_from_db()
             self.assertEqual((inviter_wallet.balance, inviter_wallet.coin_units_per_coin),
-                             (paid_referral * 10 - rounding if same_wallet else paid_referral * 10, 100))
+                             (0 if same_wallet and use_cash_deposit else paid_referral * 10 - (rounding if same_wallet else 0),
+                              100))
             self.assertEqual(refund.notice_intents.filter(account=gift['provider'],
                 wallet_transaction_id=refund.customer_transaction_id, message__isnull=False).count(), 1)
             admin_record = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records'][0]
@@ -1759,6 +1814,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(costs(order.pk, paid_at, actual_at)['referral'], paid_referral * 10)
             self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['provider'], -provider_recovery)
             self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['referral'], 0)
+            if rounding or use_cash_deposit:
+                provider_auth = issue_account_tokens(gift['provider'])[0]
+                provider_client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {provider_auth}')
+                provider_summary = ok(provider_client.get(f'/api/orders/orders/{order.pk}/'))['refund_summary']
+                self.assertEqual(provider_summary['income_coin_units_per_coin'], 100)
             if rounding:
                 result = admin_record['rounding_to_store']
                 self.assertEqual((result['amount'], result['coin_units_per_coin']), (rounding, 100))
@@ -1768,13 +1828,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((credit.wallet_id, credit.tx_type, credit.amount), (store_wallet.pk, 'SHOP_INCOME', rounding))
                 self.assertEqual(debit.balance_after, debit.balance_before - rounding)
                 self.assertEqual(credit.balance_after, credit.balance_before + rounding)
-                self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, rounding)
+                self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, deposit_start - deposit_used + rounding)
                 provider.refresh_from_db()
                 self.assertEqual(provider.balance, paid_referral * 10 - rounding if same_wallet else 0)
-                provider_auth = issue_account_tokens(gift['provider'])[0]
-                provider_client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {provider_auth}')
-                provider_summary = ok(provider_client.get(f'/api/orders/orders/{order.pk}/'))['refund_summary']
-                self.assertEqual(provider_summary['income_coin_units_per_coin'], 100)
                 self.assertEqual(provider_summary['records'][0]['rounding_to_store_amount'], rounding)
                 self.assertEqual(provider_summary['referral_net_income'], paid_referral * 10 if same_wallet else 0)
                 if zero_shop:
@@ -1830,6 +1886,56 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                  0 if zero_shop else (rounding - shop_recovery) // 10)
                 self.assertTrue(refund_roi['provisional']['complete'], refund_roi['provisional']['invalid_salary_months'])
                 self.assertEqual(refund_roi['provisional']['profit_fen'], -paid_amount + provider_amount + rounding // 10)
+            if use_cash_deposit:
+                from wallet.cash_deposits import verify_cash_deposit_balance
+                from wallet.deposit_amounts import deposit_pool_balance
+
+                gap = refund.deposit_deficits.get()
+                profile.refresh_from_db()
+                store_wallet.refresh_from_db()
+                provider.refresh_from_db()
+                self.assertEqual((gap.source_kind, gap.amount_hundredths, gap.remaining_hundredths),
+                                 ('DIRECT', deposit_used, deposit_used))
+                self.assertEqual(profile.deposit_paid_hundredths, deposit_start - deposit_used)
+                self.assertEqual(deposit_pool_balance(store_wallet), deposit_start - deposit_used)
+                self.assertEqual((provider.balance, store_wallet.balance), (0, deposit_start - deposit_used + rounding))
+                self.assertEqual(admin_record['deduction_coin_units_per_coin'], 100)
+                for view in (admin_record, provider_summary, provider_summary['records'][0]):
+                    self.assertEqual((view['wallet_deduction'], view['deposit_deduction']),
+                                     (provider_recovery - cash_wallet_shortfall, deposit_used))
+                cash_proof = admin_record['cash_deposit_funding']
+                deposit_credit = order.transactions.get(pk=cash_proof['credit_id'])
+                self.assertEqual((deposit_credit.amount, gap.source_store_transaction.amount), (deposit_used, -deposit_used))
+                self.assertEqual((deposit_credit.coin_units_per_coin, cash_proof['store_debit_id']),
+                                 (100, gap.source_store_transaction_id))
+                if zero_shop:
+                    self.assertIsNone(deposit_credit.operator_id)
+                    self.assertEqual(deposit_credit.operator_account_id, staff.pk)
+                self.assertTrue(verify_cash_deposit_balance(profile, provider, store_wallet))
+                topup_path = f'/api/admin/escorts/{profile.pk}/deposit-topups/'
+                topup_amount = deposit_used // 10
+                topup = {'amount': topup_amount, 'reason': '隔离实收部分押金补差', 'reference': 'GIFT-POST-CASH-TEST',
+                         'client_request_id': 'gift-cash-deposit-later'}
+                Transaction.objects.filter(pk=refund.customer_transaction_id).update(amount=refund_credit - 1)
+                refused = operator.post(topup_path, topup, format='multipart')
+                self.assertEqual(refused.status_code, 409, refused.data)
+                self.assertEqual(CashDepositTopup.objects.filter(profile=profile).count(), 1)
+                Transaction.objects.filter(pk=refund.customer_transaction_id).update(amount=refund_credit)
+                original_topup = ok(operator.post(topup_path, topup, format='multipart'))
+                self.assertEqual(ok(operator.post(topup_path, topup, format='multipart')), original_topup)
+                gap.refresh_from_db()
+                profile.refresh_from_db()
+                store_wallet.refresh_from_db()
+                tail = deposit_used % 10
+                self.assertEqual((gap.remaining_hundredths, profile.deposit_paid_hundredths), (tail, deposit_start - tail))
+                self.assertTrue(verify_cash_deposit_balance(profile, provider, store_wallet))
+                wait = ok(operator.get(f'/api/admin/escorts/{profile.pk}/deposit-refund/'))
+                self.assertEqual(wait['wait_status'], 'BLOCKED' if tail else 'WAITING', wait)
+                if not tail:
+                    from console.deposit_clearance import refund_wait_state
+
+                    after_wait = refund_wait_state(profile, provider, now=actual_at + timedelta(days=7))
+                    self.assertEqual(after_wait['status'], 'READY', after_wait)
             self.assertTrue(pause_wallet_writes('legacy-referral-replay'))
             self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
             if rounding:

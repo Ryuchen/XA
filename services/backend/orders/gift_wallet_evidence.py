@@ -8,6 +8,7 @@ from django.db.models import Exists, OuterRef, Prefetch, Q
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
+from .gift_refund_deposit import CASH_DEPOSIT, GiftRefundDeposit, read as read_deposit
 from .gift_refund_rounding import ROUNDING, STORE_REMARK, GiftRefundRounding, amount_in_hundredths, read as read_rounding
 from .settlement import compute_split
 
@@ -35,6 +36,7 @@ class GiftWalletEvidence:
     recoveries: tuple[GiftRecovery, ...] = ()
     referral: tuple[Transaction, ...] = ()
     rounding: GiftRefundRounding | None = None
+    deposit: GiftRefundDeposit | None = None
 
     @property
     def provider_net(self):
@@ -165,13 +167,11 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     if flows is None:
         flows = list(_gift_flows(order.transactions.all()))
     rounding = None
+    deposit = None
     referral = []
     if immediate:
         from .referral_evidence import ReferralEvidenceError, paid_referral_credits
-        if order.transactions.filter(status=Transaction.Status.SUCCESS).exclude(tx_type__in=[
-            Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME, Transaction.TxType.REFUND, Transaction.TxType.INCOME,
-        ]).exists():
-            return None
+        allowed_deposits = ()
         if posted_refunds:
             if len(posted_refunds) != 1:
                 return None
@@ -187,6 +187,16 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
                 flows = [row for row in flows if row.pk not in (rounding.debit.pk, rounding.credit.pk)]
             elif isinstance(cutover, dict) and ROUNDING in cutover:
                 return None
+            if isinstance(cutover, dict) and CASH_DEPOSIT in cutover:
+                deposit = read_deposit(order, refund, cutover[CASH_DEPOSIT])
+                if not deposit:
+                    return None
+                allowed_deposits = (deposit.store_debit.pk, deposit.credit.pk)
+                flows = [row for row in flows if row.pk not in allowed_deposits]
+        if order.transactions.filter(status=Transaction.Status.SUCCESS).exclude(tx_type__in=[
+            Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME, Transaction.TxType.REFUND, Transaction.TxType.INCOME,
+        ]).exclude(pk__in=allowed_deposits).exists():
+            return None
         try:
             referral = paid_referral_credits(order, [row for row in flows if row.status == Transaction.Status.SUCCESS
                 and not row.reversal_of_id and row.amount > 0], expected_amount=order.inviter_commission)
@@ -243,7 +253,7 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
         return None
     if rounding and (rounding.debit.wallet_id != income.wallet_id or (shop and rounding.credit.wallet_id != shop.wallet_id)):
         return None
-    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral), rounding=rounding)
+    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral), rounding=rounding, deposit=deposit)
 
 
 def precise_gift_history(order, *, draft_refund_id=None, allow_legacy=False):

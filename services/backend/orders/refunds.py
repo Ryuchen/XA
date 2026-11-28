@@ -642,6 +642,12 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         if hold.recovered_amount == hold.amount:
             hold.cancelled_at,hold.cancelled_by_refund = timezone.now(),refund
         hold.save(update_fields=['recovered_amount','cancelled_at','cancelled_by_refund'])
+    if state.get('gift_cash_profile'):
+        from .gift_refund_deposit import CASH_DEPOSIT, post
+
+        payout = post(refund, state['gift_cash_profile'], state['wallets'],
+                      refund._gift_cutover[CASH_DEPOSIT], operator, operator_account)
+        refund._gift_cutover = {**refund._gift_cutover, CASH_DEPOSIT: payout.evidence()}
     for credit in state['credits']:
         delta = state['deltas'][credit.pk]
         if delta:
@@ -650,7 +656,7 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         from .gift_refund_rounding import ROUNDING, post
         rounding = state['gift_cutover'].get(ROUNDING)
         if rounding:
-            refund._gift_cutover = {**state['gift_cutover'], ROUNDING: post(order, refund, state['wallets'], rounding).evidence()}
+            refund._gift_cutover[ROUNDING] = post(order, refund, state['wallets'], rounding).evidence()
     if state['referral_funding']:
         funding = state['referral_funding']
         funding.refund = refund
@@ -1177,6 +1183,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 'allocation_id': funding.pk, 'receipt_id': funding.receipt_id} if funding and not gift_history_unavailable else None)
             if gift_proof and gift_proof.rounding:
                 item['rounding_to_store'] = gift_proof.rounding.evidence()
+            if gift_proof and gift_proof.deposit:
+                deposit = gift_proof.deposit
+                item.update(cash_deposit_funding=deposit.evidence(), deposit_deduction=deposit.credit.amount,
+                            wallet_deduction=deposit.credit.balance_before, deduction_coin_units_per_coin=COIN_HUNDREDTHS)
             all_lines.extend(item['recovery_lines'])
         elif provider and commissioned:
             mine = exact if exact and exact.account_id == account.pk else None
@@ -1190,6 +1200,9 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         elif provider:
             if gift_proof and gift_proof.rounding and gift_proof.rounding.debit.wallet.account_id == account.pk:
                 item['rounding_to_store_amount'] = gift_proof.rounding.credit.amount
+            if gift_proof and gift_proof.deposit and gift_proof.deposit.credit.wallet.account_id == account.pk:
+                credit = gift_proof.deposit.credit
+                item.update(deposit_deduction=credit.amount, wallet_deduction=credit.balance_before)
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
             item['recovered_amount'] = item['referral_recovered_amount'] = 0
@@ -1266,6 +1279,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             wallet_id__in=owned,income_transaction__order=order,released_at__isnull=True,cancelled_at__isnull=True))
         if precise_gift:
             data['income_coin_units_per_coin'] = COIN_HUNDREDTHS
+            if gift_proof and gift_proof.deposit and 'deposit_deduction' in records[0]:
+                data.update(wallet_deduction=records[0]['wallet_deduction'], deposit_deduction=records[0]['deposit_deduction'])
             if gift_proof is None:
                 for key in ('recovered_amount', 'net_income', 'referral_recovered_amount',
                             'referral_net_income', 'remaining_frozen_amount'):

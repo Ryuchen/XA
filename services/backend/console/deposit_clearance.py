@@ -190,9 +190,11 @@ def _verified_ordinary_negotiated_person(order, assignment):
 
 def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reservation_evidence=None):
     from wallet.cash_deposits import valid_cash_topup
-    from wallet.money import legacy_coin_units_to_hundredths
+    from wallet.money import COIN_HUNDREDTHS, legacy_coin_units_to_hundredths
     from wallet.refund_deposit import cash_repayment_hundredths, income_repayment_hundredths, verify_income_repayment
     from orders.aftersale_scope import applies_to
+    from orders.case_wallet_refund import MARKER
+    from orders.gift_wallet_evidence import precise_gift_history
     from orders.models import (AfterSale, Order, OrderPlatformSubsidyShare, OrderProvider,
                                OrderRefund, OrderSegmentPersonSettlement)
     from orders.precise_settlement import legacy_wallet_conversion_supported
@@ -234,7 +236,10 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
     # earnings have settled. Their actual repayment and permit events are
     # part of the seven-day clock for both deposit modes.
     from wallet.models import RefundDepositDeficit, RefundDepositRecoveryPermit
-    for deficit in RefundDepositDeficit.objects.filter(profile=profile, account_id=account_id).iterator():
+    deficits = RefundDepositDeficit.objects.filter(profile=profile, account_id=account_id)
+    gift_deposit_orders = set(deficits.filter(source_kind='DIRECT', coin_units_per_coin=COIN_HUNDREDTHS,
+        refund__order__is_gift_snapshot=True).values_list('refund__order_id', flat=True))
+    for deficit in deficits.iterator():
         has_business = True
         income_rows = list(deficit.repayments.select_related(
             'application__source_transaction', 'provider_transaction__wallet', 'store_transaction__wallet__user'))
@@ -298,6 +303,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
         from .deposit_addon_clearance import addon_clearance
         addon_evidence = addon_clearance(profile, wallet, now=now)
     incomes = {}
+    gift_deposit_credits = set()
+    gift_case_episodes = set()
     if wallet:
         from django.db.models import Exists, OuterRef
         for income in Transaction.objects.filter(wallet=wallet, order_id__in=order_ids,
@@ -331,7 +338,19 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             invalid = True
         # Participant-specific settlement timestamps are considered below;
         # an unrelated teammate settling later does not reset this clock.
-        if order.settled_at and order.pk not in orders_with_shares:
+        if order.pk in gift_deposit_orders:
+            proof = precise_gift_history(order)
+            if (not proof or not proof.deposit or not wallet or proof.income.wallet_id != wallet.pk
+                    or proof.deposit.deficit.profile_id != profile.pk):
+                invalid = True
+            else:
+                refund = proof.recoveries[0].refund
+                case = refund.benefit_effects[MARKER]
+                gift_deposit_credits.add(proof.deposit.credit.pk)
+                gift_case_episodes.add((case['case_id'], case['case_opened_at'], case['case_request_id']))
+                record(proof.income.created_at, no_earlier_than=order.created_at)
+                record(refund.customer_transaction.created_at, no_earlier_than=proof.deposit.credit.created_at)
+        elif order.settled_at and order.pk not in orders_with_shares:
             record(order.settled_at)
             if order.provider_income:
                 kind = Transaction.TxType.GIFT if order.is_gift_snapshot else Transaction.TxType.INCOME
@@ -512,6 +531,9 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
                 invalid = True
                 continue
             scope = item.get('affected_provider_account_ids')
+            episode = (case.pk, item.get('created_at'), item.get('client_request_id'))
+            if scope == [] and all(isinstance(value, str) for value in episode[1:]) and episode in gift_case_episodes:
+                scope = None
             if scope is not None and (not isinstance(scope, list) or not scope
                     or any(type(value) is not int or value <= 0 for value in scope)
                     or len(scope) != len(set(scope))):
@@ -531,7 +553,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
         # Every order-backed earnings deposit (including a refund reversal)
         # must carry its own owner/cycle and an explicit opposing ledger row.
         for debit in Transaction.objects.filter(wallet=wallet, order__isnull=False,
-                tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS).iterator():
+                tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS).exclude(
+                    pk__in=gift_deposit_credits).iterator():
             has_business = True
             counterpart = Transaction.objects.filter(deposit_pair_id=debit.pk).select_related('wallet__user').first()
             from django.conf import settings

@@ -82,14 +82,18 @@ def verify_cash_deposit_balance(profile, wallet, store_wallet, *, now=None):
         movements.append((row.platform_transaction_id, legacy_coin_units_to_hundredths(row.paid_before),
                           legacy_coin_units_to_hundredths(row.amount), row.created_at, row.paid_after == row.target_snapshot))
 
+    from orders.gift_refund_deposit import applies, marker_of
     from .refund_deposit import _verify_direct_deficit, verify_income_repayment
     direct = RefundDepositDeficit.objects.filter(profile=profile, account_business_cycle=cycle, source_kind='DIRECT'
-        ).select_related('profile', 'source_store_transaction', 'refund', 'addon_refund__payment__intent')
+        ).select_related('profile', 'source_store_transaction', 'refund__order', 'addon_refund__payment__intent')
     for gap in direct:
         _verify_direct_deficit(gap, store_wallet, lock=False)
         debit = gap.source_store_transaction
         if timezone.is_naive(debit.created_at) or debit.created_at > now:
             raise ValueError('退款押金直接扣款时间待核对')
+        if applies(gap):
+            # The store debit counts this refund once. Its gift wallet credit is consumed in the same refund.
+            debits.add(marker_of(gap.refund)['credit_id'])
         movements.append((debit.pk, None, -gap.amount_hundredths, None, False))
 
     deposits = wallet.transactions.filter(tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS,

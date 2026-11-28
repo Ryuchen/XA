@@ -236,13 +236,24 @@ def direct_deficit_debit(deficit, platform, *, lock=False):
     if platform.coin_units_per_coin == COIN_HUNDREDTHS:
         operators = ((source.legacy_operator_id, source.operator_id) if deficit.addon_refund_id
                      else (source.operator_id, source.operator_account_id))
-        if tx.deposit_pair_id or not all(operators) or (tx.operator_id, tx.operator_account_id) != operators:
+        from orders.gift_refund_deposit import applies
+
+        if (tx.deposit_pair_id or not operators[1] or (not operators[0] and not applies(deficit))
+                or (tx.operator_id, tx.operator_account_id) != operators):
             raise ValueError('原退款押金扣款经办或配对来源待核对')
     return tx
 
 
 def _verify_direct_deficit(deficit, platform, *, lock=True):
     direct_deficit_debit(deficit, platform, lock=lock)
+    from orders.gift_refund_deposit import applies
+
+    if applies(deficit):
+        from orders.precise_gift_refunds import posted_gift_refund
+
+        proof = posted_gift_refund(deficit.refund.order, deficit.refund)
+        if not proof or not proof.deposit or proof.deposit.deficit.pk != deficit.pk:
+            raise ValueError('礼物退款的押金补足凭证待核对')
     if deficit.addon_refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS:
         from orders.points_native_addon_refund import original_receipt
 
