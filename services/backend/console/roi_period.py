@@ -33,8 +33,8 @@ def gift_refund_event_time(refund):
     if not refund.amount:
         return refund.created_at
     tx = refund.customer_transaction
-    from orders.gift_wallet_evidence import gift_uses_precise_wallet
-    if refund.order.is_gift_snapshot and gift_uses_precise_wallet(refund.order):
+    from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence
+    if refund.order.is_gift_snapshot and gift_uses_exact_refund_evidence(refund.order):
         from orders.precise_gift_refunds import posted_gift_refund
         if posted_gift_refund(refund.order, refund) is None:
             raise ValueError('礼物退款钱包入账凭证待核对')
@@ -304,8 +304,8 @@ def period_revenue(start, end):
             except (ValidationError, SettlementError):
                 invalid.add(order_id)
         elif order.is_gift_snapshot:
-            from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
-            if gift_uses_precise_wallet(order) and precise_gift_history(order) is None:
+            from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence, precise_gift_history
+            if gift_uses_exact_refund_evidence(order) and precise_gift_history(order) is None:
                 invalid.add(order_id)
     # A refund period may not include the original add-on payment. Verify
     # that original receipt as well before recognizing its refund as revenue.

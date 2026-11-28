@@ -1543,6 +1543,167 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNone(Wallet.objects.get(pk=buyer['wallet'].pk).account_id)
             self.assertFalse(Wallet.objects.filter(account=missing).exists())
 
+    def test_legacy_frozen_gift_full_refund_uses_current_wallet_and_original_sources(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import ClubOperationConfig, ConsumptionConfirmation, PointLedger
+        from orders.models import AfterSale, Order, OrderRefund
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.income import release_due_income
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            ORDER_REFUND_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+
+        def ok(response):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']
+
+        orders = []
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            gift = GiftLifecycleMySQLTest._store(self, store, host)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                ClubOperationConfig.objects.update_or_create(pk=1, defaults={
+                    'vip_enabled': True, 'points_enabled': True, 'base_points_rate': 10,
+                })
+                staff_user = make_console_user(['order:view', 'order:refund'])
+                staff = get_or_create_account_for_legacy_user(staff_user)
+                staff_user.admin_membership.account = staff
+                staff_user.admin_membership.save(update_fields=['account'])
+                auth, _ = issue_account_tokens(staff)
+            operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {auth}')
+            send = GiftLifecycleMySQLTest.single(gift, 'gift-cutover-original-payment')
+            created = ok(gift['client'].post('/api/orders/gifts/send/', send, format='json'))
+            case = ok(gift['client'].post(f"/api/orders/orders/{created['id']}/aftersale/", {
+                'reason': '核对冻结礼物原支付金额', 'client_request_id': 'gift-cutover-case',
+            }, format='json'))
+            orders.append((store, gift, operator, created['id'], case['id']))
+
+        store, gift, operator, order_id, case_id = orders[0]
+        preview_path = f'/api/admin/orders/{order_id}/refund-preview/'
+        case_path = f'/api/admin/aftersales/{case_id}/refund/'
+        old = ok(operator.get(preview_path))
+        self.assertEqual(old['refund_amount'], 2100)
+        with store_context(store):
+            order = Order.objects.get(pk=order_id)
+            original = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+            deadline = IncomeHold.objects.get(income_transaction__order=order).release_at
+            self.assertTrue(pause_wallet_writes('legacy-gift-cutover'))
+            self.assertTrue(convert_live_wallets(pause_request_id='legacy-gift-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('legacy-gift-cutover', expected_coin_units=100))
+
+        intent = {'resolution': '按原本金和冻结办理', 'client_request_id': 'gift-cutover-refund'}
+        with store_context(store), mysql_settlement_time(deadline + timedelta(seconds=1)):
+            self.assertEqual(release_due_income(), 0)
+            quote = ok(operator.get(preview_path, {'refund_amount': 21000, 'coin_units_per_coin': 100}))
+            self.assertEqual((quote['eligible'], quote['refund_amount'], quote['coin_units_per_coin']), (True, 21000, 100))
+            stale = operator.post(case_path, {**intent, 'refund_amount': 2100, 'coin_units_per_coin': 10,
+                                             'plan_token': old['plan_token']}, format='json')
+            self.assertEqual(stale.data.get('errorCode'), 'REFUND_PLAN_CHANGED', stale.data)
+            request = {**intent, 'refund_amount': 21000, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token']}
+            case = AfterSale.objects.get(pk=case_id)
+            AfterSale.objects.filter(pk=case_id).update(history=[*case.history,
+                {**case.history[-1], 'status': 'RESOLVED', 'resolved_at': deadline.isoformat()}])
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            AfterSale.objects.filter(pk=case_id).update(history=case.history)
+            bypass = operator.post(f'/api/admin/orders/{order_id}/refund/', {
+                key: value for key, value in {**request, 'reason': intent['resolution']}.items() if key != 'resolution'
+            }, format='json')
+            self.assertEqual(bypass.data.get('errorCode'), 'REFUND_CASE_REQUIRED', bypass.data)
+            source = order.point_allocations.select_related('lot').get()
+            substitute = PointFundingLot.objects.create(account=gift['boss'], kind='PREPAID',
+                source_key='other-original-batch', remaining=0, coin_units_per_coin=100)
+            order.point_allocations.update(lot=substitute)
+            changed = operator.post(case_path, request, format='json')
+            self.assertEqual(changed.data.get('errorCode'), 'REFUND_PLAN_CHANGED', changed.data)
+            order.point_allocations.update(lot=source.lot)
+            PointFundingLot.objects.filter(pk=source.lot_id).update(coin_units_per_coin=10)
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            PointFundingLot.objects.filter(pk=source.lot_id).update(coin_units_per_coin=100)
+            self.assertFalse(order.refund_records.exists())
+            self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+        with store_context(store):
+            refund = OrderRefund.objects.get(order_id=order_id)
+            self.assertEqual((refund.amount, refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
+                             (2100, 21000, 100))
+            self.assertEqual(list(order.transactions.filter(pk__in=[row[0] for row in original]).order_by('pk')
+                                  .values_list('pk', 'amount', 'coin_units_per_coin')), original)
+            hold = IncomeHold.objects.get(income_transaction__order_id=order_id)
+            self.assertEqual((hold.amount, hold.recovered_amount, hold.wallet.frozen_amount), (1680, 1680, 0))
+            self.assertCountEqual(list(refund.recovery_lines.values_list('source', 'amount',
+                              'original_transaction__coin_units_per_coin', 'reversal_transaction__coin_units_per_coin')),
+                                  [('HOLD', 16800, 10, 100), ('INCOME', -16800, 10, 100), ('COMMISSION', -4200, 10, 100)])
+            source = order.point_allocations.select_related('lot').get()
+            self.assertEqual((source.amount, source.refunded_amount, source.lot.remaining, source.lot.coin_units_per_coin),
+                             (2100, 2100, 1000000, 100))
+            self.assertEqual(Wallet.objects.get(pk=gift['wallet'].pk).balance, 1000000)
+            self.assertEqual(ConsumptionConfirmation.objects.get(order_id=order_id).reversed_by_refund_id, refund.pk)
+            points = PointLedger.objects.get(order_id=order_id, event_key=f'order:{order_id}:points').amount
+            self.assertGreater(points, 0)
+            self.assertEqual(list(PointLedger.objects.filter(order_id=order_id, kind='REFUND').values_list('amount', flat=True)), [-points])
+            from console.gift_roi import costs
+            from site_messages.order_refund_notice import deliver
+
+            order.refresh_from_db()
+            self.assertEqual(costs(order_id, order.created_at - timedelta(seconds=1), deadline)['provider'], 16800)
+            self.assertEqual(costs(order_id, deadline, deadline + timedelta(days=1))['provider'], -16800)
+            notices = list(refund.notice_intents.order_by('account_id'))
+            self.assertCountEqual([notice.account_id for notice in notices], [gift['boss'].pk, gift['provider'].pk])
+            for notice in notices:
+                self.assertEqual(notice.wallet_transaction_id, refund.customer_transaction_id)
+                deliver(notice.pk)
+                notice.refresh_from_db()
+                self.assertIsNotNone(notice.message_id)
+                original_message_id = notice.message_id
+                deliver(notice.pk)
+                notice.refresh_from_db()
+                self.assertEqual(notice.message_id, original_message_id)
+            self.assertTrue(pause_wallet_writes('legacy-gift-replay'))
+        self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+        detail = ok(gift['client'].get(f'/api/orders/orders/{order_id}/'))
+        self.assertEqual(detail['refund_summary']['records'][0]['wallet_credit']['amount'], 21000)
+        staff_detail = ok(operator.get(f'/api/admin/orders/{order_id}/'))
+        self.assertEqual(staff_detail['refund_summary']['records'][0]['wallet_credit']['amount'], 21000)
+        with store_context(store):
+            provider_token, _ = issue_account_tokens(gift['provider'])
+        provider = APIClient(HTTP_HOST=operator.defaults['HTTP_HOST'], HTTP_AUTHORIZATION=f'Bearer {provider_token}')
+        provider_detail = ok(provider.get(f'/api/orders/orders/{order_id}/'))
+        provider_refund = provider_detail['refund_summary']
+        self.assertEqual((provider_refund['recovered_amount'], provider_refund['net_income'],
+                          provider_refund['income_coin_units_per_coin']), (16800, 0, 100))
+        with store_context(store):
+            order.point_allocations.update(lot=substitute)
+        changed = operator.post(case_path, request, format='json')
+        self.assertEqual((changed.status_code, changed.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'))
+        damaged = ok(gift['client'].get(f'/api/orders/orders/{order_id}/'))
+        self.assertIsNone(damaged['refund_summary']['records'][0]['wallet_credit'])
+        damaged_staff = ok(operator.get(f'/api/admin/orders/{order_id}/'))['refund_summary']
+        self.assertIsNone(damaged_staff['recovered_amount'])
+        self.assertEqual(damaged_staff['recovery_lines'], [])
+        with store_context(store):
+            order.point_allocations.update(lot=source.lot)
+        right, _, right_staff, right_order_id, _ = orders[1]
+        self.assertEqual(ok(right_staff.get(f'/api/admin/orders/{right_order_id}/refund-preview/'))['refund_amount'], 2100)
+        with store_context(right):
+            self.assertFalse(OrderRefund.objects.filter(order_id=right_order_id).exists())
+
     def test_precise_gift_case_refunds_recover_original_episode_during_book_pause(self):
         from concurrent.futures import ThreadPoolExecutor
         from datetime import timedelta

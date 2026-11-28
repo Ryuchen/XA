@@ -1341,7 +1341,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
 @transaction.atomic
 def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=None, operator_account=None,
                        allow_settled_recovery=False, plan_token=None, refund_amount=None, client_request_id=None,
-                       negotiated=None, before_post=None):
+                       negotiated=None, before_post=None, gift_case_id=None):
     """Refund an authorized amount; caller holds the order and saves its state."""
     from .financial_lock import lock_order_money
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
@@ -1395,9 +1395,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if amount <= 0 and not zero_payment:
         raise RefundError('订单已无可退余款',code='REFUND_INVALID_AMOUNT')
     settled = posted_settlement(order)
-    from .gift_wallet_evidence import gift_uses_precise_wallet
-    native_gift = order.is_gift_snapshot and gift_uses_precise_wallet(order)
-    if not native_gift:
+    from .gift_wallet_evidence import GIFT_REFUND_CUTOVER, gift_refund_uses_hundredths
+    precise_gift = order.is_gift_snapshot and gift_refund_uses_hundredths(order)
+    if not precise_gift:
         reject_precise_settlement_refund(order)
     elif not settled or negotiated is not None or not client_request_id:
         raise RefundError('百分位礼物须凭原冻结分账及操作号退款', code='REFUND_INVALID_AMOUNT')
@@ -1411,7 +1411,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if settled and not (allow_settled_recovery and authorized_refund(operator_account)):
         raise SettlementError('已结算订单仅可由有退款权限的后台核算追回')
     from engagement.confirmation import refund_within_aftersale_window
-    if not native_gift and not refund_within_aftersale_window(order):
+    if not precise_gift and not refund_within_aftersale_window(order):
         raise SettlementError('售后期限已结束或截止时间无法核实，不能新建退款')
     if not settled and order.consumption_confirmed_at:
         raise SettlementError('订单已确认实销但结算记录不完整，请核对后处理')
@@ -1432,10 +1432,10 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         from .legacy_funding_refunds import basis_for, verify_confirmed_plan
         legacy_return = basis_for(order, customer_wallet, amount, lock=True)
         verify_confirmed_plan(order, amount, legacy_return, plan_token)
-    if not native_gift and not legacy_return and units != LEGACY_COIN_UNITS and (
+    if not precise_gift and not legacy_return and units != LEGACY_COIN_UNITS and (
             settled or order.is_gift_snapshot or order.funding_terms is not None):
         raise SettlementError('该退款方式的钱包记账单位待核对')
-    if units != LEGACY_COIN_UNITS and not native_gift and not legacy_return:
+    if units != LEGACY_COIN_UNITS and not precise_gift and not legacy_return:
         from rest_framework.exceptions import ValidationError
         from engagement.default_funding_refunds import verify_default_principal_posting
         try:
@@ -1462,7 +1462,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     changed_wallets = [customer_wallet] if customer_wallet else []
     if settled:
         changed_wallets += recover_settlement(order,refund,plan_token=plan_token,operator=operator,operator_account=operator_account,
-                                              negotiated=negotiated)
+                                              negotiated=negotiated, gift_case_id=gift_case_id)
         customer_wallet.refresh_from_db()
     if customer_wallet:
         before = customer_wallet.balance
@@ -1491,7 +1491,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         refund_default_sources(order, amount, wallet_units=units)
     reverse_order_points(order,refund=refund if amount else None)
     if order.funding_terms is None and (not amount or order.is_gift_snapshot):
-        release_order_allocations(order,refund=refund if amount else None)
+        release_order_allocations(order, refund=refund if amount else None, wallet_units=units if precise_gift else None)
     coupon_results = []
     if full:
         from coupons.benefits import restore_order_coupons
@@ -1516,6 +1516,8 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     refund.benefit_effects = reverse_refund_benefits(order,refund,operator_account, vip_operation=vip_operation)
     if units != LEGACY_COIN_UNITS:
         refund.benefit_effects['wallet_coin_units_per_coin'] = units
+    if getattr(refund, '_gift_cutover', None):
+        refund.benefit_effects[GIFT_REFUND_CUTOVER] = refund._gift_cutover
     if legacy_return:
         from .legacy_funding_refunds import evidence_key
         refund.benefit_effects[evidence_key(legacy_return)] = legacy_return

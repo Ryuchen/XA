@@ -10,7 +10,10 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .settlement import compute_split
 
+GIFT_REFUND_CUTOVER = 'gift_refund_cutover'
+
 if TYPE_CHECKING:
+    from engagement.models import OrderPointAllocation
     from .models import OrderRefund
 
 
@@ -26,6 +29,7 @@ class GiftWalletEvidence:
     payment: Transaction
     income: Transaction
     shop: Transaction | None
+    sources: tuple['OrderPointAllocation', ...]
     recoveries: tuple[GiftRecovery, ...] = ()
 
     @property
@@ -43,19 +47,49 @@ def gift_wallet_units(order):
 
 
 def gift_has_precise_flow():
-    return Exists(Transaction.objects.filter(order_id=OuterRef('pk'), coin_units_per_coin=COIN_HUNDREDTHS,
-        tx_type__in=[Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME]))
+    from .models import OrderRefund
+    return (Exists(Transaction.objects.filter(order_id=OuterRef('pk'), coin_units_per_coin=COIN_HUNDREDTHS,
+        tx_type__in=[Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME, Transaction.TxType.REFUND,
+                     Transaction.TxType.EARNINGS_FREEZE]))
+        | Exists(OrderRefund.objects.filter(order_id=OuterRef('pk'), benefit_effects__has_key=GIFT_REFUND_CUTOVER)))
 
 
 def gift_uses_precise_wallet(order):
     snapshot = order.gift_points_snapshot
-    if isinstance(snapshot, dict) and 'coin_units_per_coin' in snapshot:
+    if isinstance(snapshot, dict) and snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) != LEGACY_COIN_UNITS:
         return True
-    if hasattr(order, '_display_entries'):
-        return any(row['coin_units_per_coin'] == COIN_HUNDREDTHS and row['tx_type'] in ('GIFT', 'SHOP_INCOME')
-                   for row in order._display_entries)
+    flows = getattr(order, '_gift_wallet_flows', None)
+    if flows is not None:
+        return any(row.coin_units_per_coin == COIN_HUNDREDTHS and row.tx_type in ('GIFT', 'SHOP_INCOME')
+                   and not row.reversal_of_id for row in flows)
     return order.transactions.filter(tx_type__in=[Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME],
-                                     coin_units_per_coin=COIN_HUNDREDTHS).exists()
+                                     coin_units_per_coin=COIN_HUNDREDTHS, reversal_of__isnull=True).exists()
+
+
+def gift_uses_exact_refund_evidence(order):
+    if gift_uses_precise_wallet(order):
+        return True
+    return (order.refund_records.filter(benefit_effects__has_key=GIFT_REFUND_CUTOVER).exists()
+            or order.transactions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
+                .filter(Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists())
+
+
+def gift_refund_uses_hundredths(order):
+    if gift_uses_exact_refund_evidence(order):
+        return True
+    if not (settings.WALLET_HUNDREDTHS_API_ENABLED and settings.WALLET_BOOK_WRITE_GATE_ENABLED):
+        return False
+    from wallet.models import new_wallet_coin_units
+    from .refunds import RefundError
+    try:
+        return new_wallet_coin_units() == COIN_HUNDREDTHS
+    except ValueError as exc:
+        raise RefundError('本店礼物退款记账单位待核对', code='REFUND_LEDGER_INCOMPLETE') from exc
+
+
+def gift_source_evidence(sources):
+    return [[row.pk, row.lot_id, row.lot.account_id, row.lot.source_key, row.lot.kind, row.amount, row.source_gift_amount]
+            for row in sorted(sources, key=lambda row: row.pk)]
 
 
 def with_gift_ledger_evidence(orders):
@@ -77,8 +111,8 @@ def _gift_flows(transactions):
         gift_reversed=Exists(Transaction.objects.filter(reversal_of_id=OuterRef('pk')))).order_by('pk')
 
 
-def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
-    """Only the precise gift writer opts into this evidence."""
+def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allow_legacy=False):
+    """Verify the original payment and split in the gift's recorded unit."""
     from .refunds import proportional_targets
 
     units = gift_wallet_units(order)
@@ -88,7 +122,8 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
     expected_status = ((order.Status.CANCELLED, order.PaymentStatus.REFUNDED) if refunded == order.amount
                        else (order.Status.COMPLETED, order.PaymentStatus.PARTIALLY_REFUNDED if refunded
                              else order.PaymentStatus.PAID))
-    if (type(units) is not int or units != COIN_HUNDREDTHS or not order.is_gift_snapshot or order.amount <= 0
+    permitted_units = (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if allow_legacy else (COIN_HUNDREDTHS,)
+    if (type(units) is not int or units not in permitted_units or not order.is_gift_snapshot or order.amount <= 0
             or order.amount != order.original_amount or type(order.unit_price_snapshot) is not int
             or order.amount != order.unit_price_snapshot * order.game_rounds
             or (order.status, order.payment_status) != expected_status
@@ -119,6 +154,8 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
     if (not sources or sum(row.amount for row in sources) != paid
             or any(row.lot.account_id != order.customer_account_id or row.amount <= 0
                    or row.lot.kind not in ('PREPAID', 'RECHARGE') or row.source_gift_amount not in (0, None)
+                   or (allow_legacy and (row.lot.source_key.startswith('wallet:')
+                                        or row.lot.source_key.endswith(':prior-balance')))
                    or (row.lot.kind == 'RECHARGE' and row.source_gift_amount is None) for row in sources)):
         return None
     targets = proportional_targets({row.pk: row.amount for row in sources},
@@ -133,15 +170,15 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
     payment, income, *shop_rows = flows
     shop = shop_rows[0] if shop_rows else None
     reversed_ids = set(recovered.values())
-    if (not _matches(payment, Transaction.TxType.GIFT, -paid, order.customer_account_id, order.customer_id)
+    if (not _matches(payment, Transaction.TxType.GIFT, -paid, order.customer_account_id, order.customer_id, units)
             or not _matches(income, Transaction.TxType.GIFT, split.provider_income, order.provider_account_id,
-                            order.provider_id, reversed=income.pk in reversed_ids)):
+                            order.provider_id, units, reversed=income.pk in reversed_ids)):
         return None
-    if shop and (not _matches(shop, Transaction.TxType.SHOP_INCOME, split.shop_income, None, shop.wallet.user_id,
+    if shop and (not _matches(shop, Transaction.TxType.SHOP_INCOME, split.shop_income, None, shop.wallet.user_id, units,
                               reversed=shop.pk in reversed_ids)
                  or not shop.wallet.user_id or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
         return None
-    return GiftWalletEvidence(payment, income, shop)
+    return GiftWalletEvidence(payment, income, shop, tuple(sources))
 
 
 def precise_gift_history(order, *, draft_refund_id=None):
@@ -156,9 +193,9 @@ def precise_gift_history(order, *, draft_refund_id=None):
     return verify_refunds(order, sorted(refunds, key=lambda row: row.pk))
 
 
-def _matches(entry, kind, amount, account_id, user_id, *, reversed=False):
+def _matches(entry, kind, amount, account_id, user_id, units, *, reversed=False):
     return (entry.tx_type == kind and entry.status == Transaction.Status.SUCCESS
-            and entry.amount == amount and entry.coin_units_per_coin == COIN_HUNDREDTHS
+            and entry.amount == amount and entry.coin_units_per_coin == units
             and entry.wallet.account_id == account_id and entry.wallet.user_id == user_id
             and entry.balance_before + entry.amount == entry.balance_after
             and not entry.reversal_of_id and entry.gift_reversed == reversed)

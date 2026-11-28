@@ -303,7 +303,8 @@ class ProviderBenefitRecordsView(APIView):
                     amount = estimated = received = frozen_income = None
                     settlement_status = 'CHECK_REQUIRED'
                 elif order.payment_status == Order.PaymentStatus.REFUNDED:
-                    amount, estimated = -proof.payment.amount, proof.income.amount
+                    amount = convert_coin_units(-proof.payment.amount, proof.payment.coin_units_per_coin, units)
+                    estimated = convert_coin_units(proof.income.amount, proof.income.coin_units_per_coin, units)
                     received = frozen_income = 0
                     settlement_status = 'REFUNDED'
                 else:

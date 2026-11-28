@@ -310,12 +310,14 @@ def precise_order_income(order):
         except (PointsFundingPlanError, SettlementError, ValidationError, DatabaseError, Order.DoesNotExist):
             return data
     if order.is_gift_snapshot:
-        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
-        if gift_uses_precise_wallet(order):
+        from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence, precise_gift_history
+        if gift_uses_exact_refund_evidence(order):
             proof = precise_gift_history(order)
             return {'coin_units_per_coin': COIN_HUNDREDTHS,
-                    'provider_income': proof.provider_net if proof else None,
-                    'shop_income': proof.shop_net if proof else None}
+                    'provider_income': convert_coin_units(proof.provider_net, proof.income.coin_units_per_coin,
+                                                          COIN_HUNDREDTHS) if proof else None,
+                    'shop_income': convert_coin_units(proof.shop_net, proof.income.coin_units_per_coin,
+                                                      COIN_HUNDREDTHS) if proof else None}
     funded = _precise_direct_subsidy(order)
     if funded:
         from orders.subsidy_wallet import precise_subsidy_income
@@ -468,8 +470,8 @@ def _order_settlement_status(order):
         if not subsidy_agreement_evidence_valid(order):
             return REVIEW
     if order.is_gift_snapshot:
-        from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
-        if gift_uses_precise_wallet(order):
+        from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence, precise_gift_history
+        if gift_uses_exact_refund_evidence(order):
             return SETTLED if precise_gift_history(order) else REVIEW
     if order.payment_status != 'PAID':
         return REVIEW

@@ -1731,10 +1731,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if row.addon_payment_id is not None:
             raise serializers.ValidationError('该售后仅适用于指定加购，不能退款主单')
         from .case_wallet_refund import MARKER, audits_for, record_case_refund, verify_case_origin, verify_gift_case_origin
-        from .gift_wallet_evidence import gift_uses_precise_wallet
+        from .gift_wallet_evidence import gift_uses_exact_refund_evidence
         from .refunds import apply_admin_refund, current_refund_staff, refund_amount_in_order_units, replay_refund
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
-        precise_gift = order.is_gift_snapshot and gift_uses_precise_wallet(order)
+        precise_gift = order.is_gift_snapshot and gift_uses_exact_refund_evidence(order)
         actor = current_refund_staff(request.account) if book_enabled else request.account
         resolution = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
         try:
@@ -1758,7 +1758,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 plan_token=request.data.get('plan_token'),refund_amount=request.data.get('refund_amount'),
                 client_request_id=request.data.get('client_request_id'),notify=False,
                 refund_amount_units=request.data.get('coin_units_per_coin'),
-                book_admitted=getattr(request, '_admin_refund_book_admitted', False))
+                book_admitted=getattr(request, '_admin_refund_book_admitted', False),
+                gift_case_id=row.pk if order.is_gift_snapshot else None)
         except RefundError as exc:
             return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
                              'errorCode':exc.code,'msg':str(exc),'data':exc.data})
@@ -1775,5 +1776,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if request_id and (book_enabled or precise_gift):
             refund = order.refund_records.get(client_request_id=request_id)
             record_case_refund(row, refund, request, actor)
+        if order.is_gift_snapshot:
+            from .refunds import schedule_refund_notices
+
+            latest = order.refund_records.order_by('-pk').first()
+            schedule_refund_notices(order, latest.amount, partial=row.status == 'PARTIALLY_REFUNDED')
         transaction.on_commit(lambda: notify_order_update(order))
         return Response({'code': 0, 'data': self.get_serializer(row).data})

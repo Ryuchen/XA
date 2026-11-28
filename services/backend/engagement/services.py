@@ -477,7 +477,7 @@ def allocate_order_points(order, wallet, balance_before, *, principal_only=False
         raise ValidationError('本金余额不足，请联系门店充值')
 
 
-def release_order_allocations(order,*,refund=None):
+def release_order_allocations(order, *, refund=None, wallet_units=None):
     if refund is not None:
         from orders.refunds import refunded_amount,proportional_targets
         rows = list(order.point_allocations.select_for_update().order_by('lot_id'))
@@ -496,8 +496,10 @@ def release_order_allocations(order,*,refund=None):
                 gift = allocation.source_gift_amount
                 prior_gift = max(0, allocation.refunded_amount - (allocation.amount - gift)) if gift is not None else 0
                 target_gift = max(0, targets[allocation.pk] - (allocation.amount - gift)) if gift is not None else 0
-                _restore_legacy_funding_lot(lot, delta, target_gift - prior_gift,
-                                            units=source_units if source_units != LEGACY_COIN_UNITS else None)
+                target_units = wallet_units or source_units
+                _restore_legacy_funding_lot(lot, convert_coin_units(delta, source_units, target_units),
+                    convert_coin_units(target_gift - prior_gift, source_units, target_units),
+                    units=target_units if target_units != LEGACY_COIN_UNITS else None)
                 allocation.refunded_amount = targets[allocation.pk]
                 allocation.released = allocation.refunded_amount == allocation.amount
                 allocation.save(update_fields=['refunded_amount','released'])

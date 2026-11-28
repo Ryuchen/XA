@@ -210,8 +210,8 @@ def recover_case_refund(view, request, case_id, request_id):
                 order=case.order, client_request_id=request_id).first()
             if refund is None:
                 return None
-            from .gift_wallet_evidence import gift_uses_precise_wallet
-            precise_gift = case.order.is_gift_snapshot and gift_uses_precise_wallet(case.order)
+            from .gift_wallet_evidence import gift_uses_exact_refund_evidence
+            precise_gift = case.order.is_gift_snapshot and gift_uses_exact_refund_evidence(case.order)
             marker = (verify_gift_case_origin if precise_gift else verify_case_origin)(case, refund, request, actor)
             if not precise_gift and (case.status != 'REFUNDED' or case.affected_provider_account_ids
                                      or case.affected_segment_ids or not _supports_full_restoration(case.order)):

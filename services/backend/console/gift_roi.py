@@ -3,7 +3,7 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
-from wallet.money import COIN_HUNDREDTHS
+from wallet.money import COIN_HUNDREDTHS, convert_coin_units
 
 
 def _precise_costs(order, start, end):
@@ -14,7 +14,8 @@ def _precise_costs(order, start, end):
     provider_cost = proof.income.amount if start <= proof.payment.created_at < end else 0
     provider_cost -= sum(row.provider_amount for row in proof.recoveries
                          if start <= row.refund.customer_transaction.created_at < end)
-    return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
+    return {'provider': convert_coin_units(provider_cost, proof.income.coin_units_per_coin, COIN_HUNDREDTHS),
+            'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
 
 
 def costs(order_id, start, end):
@@ -35,8 +36,8 @@ def costs(order_id, start, end):
                     or OrderPointsRedemption.objects.filter(order=order).exists() or order.addon_intents.exists()):
                 return None
             lock_order_money()
-            from orders.gift_wallet_evidence import gift_uses_precise_wallet
-            if gift_uses_precise_wallet(order):
+            from orders.gift_wallet_evidence import gift_uses_exact_refund_evidence
+            if gift_uses_exact_refund_evidence(order):
                 return _precise_costs(order, start, end)
             prelock(order)
             originals = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True)
