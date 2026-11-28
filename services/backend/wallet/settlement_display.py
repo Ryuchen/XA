@@ -114,8 +114,9 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                                        .values_list('legacy_user_id', 'account_id'))
         from orders.models import OrderSegmentSettlementManifest
         matured_ids = [order.pk for order in chunk if order.settled_at and order.pk in eligible_ids]
-        cutover_manifests = {row.order_id: row for row in OrderSegmentSettlementManifest.objects.filter(
-            order_id__in=matured_ids, legacy_wallet_cutover__isnull=False)}
+        precise_manifests = {row.order_id: row for row in OrderSegmentSettlementManifest.objects.filter(
+            Q(legacy_wallet_cutover__isnull=False) | Q(plan__has_key='native_wallet_transfer'),
+            order_id__in=matured_ids)}
         for order in chunk:
             if hasattr(order, '_display_precise_projection'):
                 del order._display_precise_projection
@@ -128,7 +129,7 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             order._display_completion_return = order.pk in completion_return_ids
             order._display_legacy_accounts = legacy_accounts
             order._display_subsidies = subsidies[order.pk]
-            order._display_segment_cutover_manifest = cutover_manifests.get(order.pk)
+            order._display_segment_cutover_manifest = precise_manifests.get(order.pk)
             order._display_order_only = bool(order_list_only and order.pk in eligible_ids and order.pk not in detailed_ids)
 
 
@@ -266,6 +267,21 @@ def _precise_direct_subsidy(order):
 
 
 def precise_order_income(order):
+    from orders.segment_native_wallet import has_transfer
+    if has_transfer(order):
+        from orders.models import OrderSegmentSettlementManifest
+        from orders.segment_settlement import verify_finalized
+        from orders.settlement import SettlementError
+        data = {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': None, 'shop_income': None}
+        manifest = OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False).first()
+        if manifest:
+            try:
+                plan = verify_finalized(order, manifest)
+            except SettlementError:
+                return data
+            return {**data, 'provider_income': sum(person.income for person in plan.persons),
+                    'shop_income': plan.store_income}
+        return data
     from orders.points_service_payment import uses_native_payment
     if uses_native_payment(order):
         from django.db import DatabaseError
@@ -348,6 +364,17 @@ def precise_report_income(report, *, include_addons=True):
 
 
 def precise_provider_income(order, account_id, user_id, *, report=None, include_addons=True):
+    from orders.segment_native_wallet import has_transfer
+    if has_transfer(order):
+        from orders.models import OrderSegmentPersonSettlement
+        from orders.segment_settlement import verified_person_credit
+        amount = None
+        if report is None and LegacyAccountMap.objects.filter(account_id=account_id, legacy_user_id=user_id).exists():
+            _, amount = verified_person_credit(order, account_id, native=True)
+        posted_at = OrderSegmentPersonSettlement.objects.filter(manifest__order=order, account_id=account_id).values_list(
+            'settled_at', flat=True).first() if amount is not None else None
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount,
+                'posted_income': amount, 'posted_at': posted_at}
     from orders.points_service_payment import uses_native_payment
     if uses_native_payment(order):
         from orders.points_settlement_test import native_provider_income_display

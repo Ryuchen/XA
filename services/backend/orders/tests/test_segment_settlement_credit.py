@@ -6,7 +6,7 @@ from unittest.mock import patch
 from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
-from stores.db import transaction
+from stores.db import connection, transaction
 
 from orders.models import AfterSale, OrderSegmentPersonSettlement, OrderSegmentReportSubmission, OrderSegmentSettlementManifest
 from orders.segment_settlement import settle_due_segment_people
@@ -57,6 +57,146 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
         with patch('django.utils.timezone.now', return_value=observed), transaction.atomic():
             locked = Order.objects.select_for_update().get(pk=order.pk)
             return settle_due_segment_people(locked)
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def test_native_principal_transfer_credits_each_frozen_rate_in_hundredths(self):
+        self.exercise_native_principal_transfer()
+
+    def exercise_native_principal_transfer(self, *, converted_store=False):
+        from common.mysql_test_support import mysql_settlement_time
+        from console.segmented_roi import costs
+        from engagement.tasks import confirm_due_consumption
+        from orders.models import Order, OrderParticipationSegment, OrderSegmentTransferBasis
+        from orders.tests.test_release_flow import screenshot
+        from wallet.models import SystemConfig, Wallet, WALLET_COIN_UNITS_KEY, get_platform_wallet
+
+        replacement = self.replacement()
+        wallets = [get_platform_wallet()]
+        for provider in (self.provider, replacement):
+            profile = provider.escort_profile
+            profile.deposit_mode = 'CASH'
+            profile.deposit_paid = profile.effective_deposit_required
+            profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+            wallets.append(get_wallet(account=self.accounts[provider.pk], user=provider))
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        self.ok(self.recharge())
+        if converted_store:
+            from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+            key = 'native-service-transfer-wallet-conversion'
+            self.assertTrue(pause_wallet_writes(key))
+            self.assertTrue(convert_live_wallets(pause_request_id=key)['changed'])
+            self.assertTrue(resume_wallet_writes(key, expected_coin_units=100))
+        else:
+            Wallet.objects.filter(pk__in=[wallet.pk for wallet in wallets]).update(coin_units_per_coin=100)
+            Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
+                coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
+            )
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        self.login(self.boss)
+        bought = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+            'support_contact_id': self.card.pk, 'client_request_id': 'native-transfer-purchase',
+        }, format='json'))
+        order = Order.objects.get(pk=bought['id'])
+        original = order.precise_settlement.shares.get()
+        payment = order.precise_settlement.payment
+        self.assertEqual((payment.amount, payment.coin_units_per_coin, original.provider_income), (-1500, 100, 1395))
+        path = f'/api/orders/orders/{order.pk}/'
+        self.login(self.provider)
+        self.ok(self.client.post(f'{path}start/', {'entry_image': screenshot()}, format='multipart'))
+        self.service.commission_rate = 13
+        self.service.save(update_fields=['commission_rate'])
+        self.login(self.admin)
+        transfer_path = f'/api/admin/orders/{order.pk}/transfer/'
+        payload = {'reason': '客服协调更换', 'client_request_id': 'native-transfer-confirmed',
+                   'penalty_coin_units_per_coin': 100, 'transfers': [{
+                       'old_provider_id': self.accounts[self.provider.pk].pk,
+                       'new_provider_id': self.accounts[replacement.pk].pk,
+                       'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
+                       'original_share': {'retained': 50, 'transferred': 100, 'agreement': '双方确认原价份额'},
+                   }]}
+        with transaction.atomic():
+            Wallet.objects.filter(account=self.accounts[self.provider.pk]).update(coin_units_per_coin=10)
+            response = self.client.post(transfer_path, payload, format='json')
+            self.assertEqual(response.data['code'], 400)
+            self.assertEqual(OrderParticipationSegment.objects.filter(attribution__order=order).count(), 1)
+            transaction.set_rollback(True)
+        receipt = self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt']
+        self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
+        self.assertEqual(self.client.post(transfer_path, {**payload, 'reason': '修改原指令'}, format='json').status_code, 409)
+        with transaction.atomic():
+            OrderSegmentTransferBasis.objects.filter(transfer_id=receipt['event_id']).update(remainder_numerator=1)
+            self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
+            transaction.set_rollback(True)
+        old, new = OrderParticipationSegment.objects.filter(attribution__order=order).order_by('pk')
+        self.service.commission_rate = 20
+        self.service.save(update_fields=['commission_rate'])
+        self.login(self.provider)
+        self.ok(self.client.post(f'{path}participation-evidence/', {
+            'segment_id': old.pk, 'completion_image': screenshot(),
+        }, format='multipart'))
+        self.login(replacement)
+        self.ok(self.client.post(f'{path}participation-start/', {
+            'segment_id': new.pk, 'entry_image': screenshot(),
+        }, format='multipart'))
+        self.ok(self.client.post(f'{path}complete/', {'completion_image': screenshot()}, format='multipart'))
+        self.submit_and_approve(order, old, self.provider)
+        self.mature(order)
+        def observed():
+            if connection.vendor == 'mysql':
+                return mysql_settlement_time(self.settlement_time)
+            return patch('django.utils.timezone.now', return_value=self.settlement_time)
+
+        with observed(), transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            self.assertEqual(settle_due_segment_people(locked), [self.provider.pk])
+            self.assertEqual(settle_due_segment_people(locked), [])
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        self.submit_and_approve(order, new, replacement)
+        self.mature(order)
+        with observed():
+            with transaction.atomic():
+                Transaction.objects.create(wallet=get_platform_wallet(), order=order, tx_type='DEPOSIT_INCOME',
+                    amount=1, coin_units_per_coin=100, balance_before=0, balance_after=1)
+                with self.assertLogs('engagement.tasks', 'ERROR'):
+                    self.assertEqual(confirm_due_consumption(), 0)
+                self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+                transaction.set_rollback(True)
+            self.assertEqual(confirm_due_consumption(), 1)
+            self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -1500, 100), ('INCOME', 465, 100), ('INCOME', 870, 100), ('SHOP_INCOME', 165, 100)])
+        original.refresh_from_db()
+        self.assertEqual((original.provider_income, original.posted_at), (1395, None))
+        with observed():
+            period = payment.created_at, payment.created_at + timedelta(days=1)
+            self.assertEqual(costs(order.pk, *period),
+                             {'provider': 1335, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+            self.login(self.provider)
+            detail = self.ok(self.client.get(path))
+            self.assertEqual((detail['expected_income'], detail['settlement_status'], detail['coin_units_per_coin']),
+                             (465, 'SETTLED', 100))
+            breakdown = self.ok(self.client.get(f'{path}settlement-breakdown/'))
+            self.assertEqual((breakdown['totals']['posted_income_raw'], breakdown['coin_units_per_coin']), (465, 100))
+            self.login(self.boss)
+            detail = self.ok(self.client.get(path))
+            self.assertEqual((detail['amount'], detail['settlement_status'], detail['coin_units_per_coin']),
+                             (1500, 'SETTLED', 100))
+            self.login(self.admin)
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+            self.assertEqual((detail['provider_income'], detail['shop_income'], detail['settlement_status']),
+                             (1335, 165, 'SETTLED'))
+            self.assertEqual(self.ok(self.client.post(transfer_path, payload, format='json'))['native_transfer_receipt'], receipt)
+            with transaction.atomic():
+                Transaction.objects.filter(pk=payment.pk).update(coin_units_per_coin=10)
+                self.assertEqual(self.client.post(transfer_path, payload, format='json').status_code, 409)
+                detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+                self.assertEqual((detail['shop_income'], detail['settlement_status']), (None, 'REVIEW'))
+                self.assertIsNone(costs(order.pk, *period))
+                transaction.set_rollback(True)
 
     @skipUnless(os.environ.get('XA_SEGMENT_TRANSFER_FORMAL') == '1',
                 '逐段结算押金账号周期核验/转入陪玩抽成快照能力尚未接通属正式契约深水区（18-盘点 逐段结算/转单待联调）；最终联调启用')

@@ -120,6 +120,8 @@ def _terms(order, plan, *, points_funding=None, ordinary_transfer_funding=None):
         'inviter_rate':order.inviter_commission_rate_snapshot, 'deposit_percent':order.service_deposit_percent,
         'aftersale_hours':order.service_aftersale_hours, 'freeze_hours':order.service_freeze_hours,
         'completed_at':order.completed_at.isoformat() if order.completed_at else None}
+    if plan.native_wallet_transfer:
+        terms['native_wallet_transfer'] = plan.native_wallet_transfer
     if points_funding is not None:
         terms['points_funding'] = points_funding
         if 'third_addon_rounding' in points_funding:
@@ -531,12 +533,13 @@ def _verify_person_credit(order, row, prior):
     from wallet.models import IncomeHold, Transaction
     from .segment_wallet_cutover import precise_deposit_pair
 
-    units = COIN_HUNDREDTHS if prior is not None and row.pk not in prior else LEGACY_COIN_UNITS
+    source_units = COIN_HUNDREDTHS if 'native_wallet_transfer' in row.manifest.plan else LEGACY_COIN_UNITS
+    units = COIN_HUNDREDTHS if prior is not None and row.pk not in prior else source_units
     if row.amount:
         if not _valid_tx(row.income_transaction, order=order, account_id=row.account_id,
-                amount=convert_coin_units(row.amount, LEGACY_COIN_UNITS, units), kind=Transaction.TxType.INCOME, units=units):
+                amount=convert_coin_units(row.amount, source_units, units), kind=Transaction.TxType.INCOME, units=units):
             raise SettlementError('已结算人员的收益流水异常')
-        if prior is not None and row.income_transaction.created_at < row.settled_at:
+        if units == COIN_HUNDREDTHS and row.income_transaction.created_at < row.settled_at:
             raise SettlementError('逐段收益流水早于原结算时点')
     elif row.income_transaction_id:
         raise SettlementError('零收益人员存在异常收益流水')
@@ -557,9 +560,17 @@ def verify_person_posting(order, row):
     from .segment_wallet_cutover import verify_cutover
     from wallet.models import Transaction
 
-    prior = verify_cutover(order, row.manifest)
+    manifest = row.manifest
+    if not isinstance(manifest.plan, dict):
+        raise SettlementError('逐段收益清单待核对')
+    prior = verify_cutover(order, manifest)
+    native = 'native_wallet_transfer' in manifest.plan
+    if native:
+        rebuilt = build_segment_settlement_plan(order, allow_recorded=True)
+        if (manifest.plan != _terms(order, rebuilt) or manifest.plan_hash != _hash(manifest.plan)):
+            raise SettlementError('百分位转单人员的原始凭证待核对')
     _verify_person_credit(order, row, prior)
-    if prior is not None:
+    if prior is not None or native:
         verify_clock(order, 'PERSON', row.pk, 'PERSON', row.settled_at, require_clock())
         actual = set(order.transactions.filter(wallet__account_id=row.account_id,
             tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
@@ -568,7 +579,7 @@ def verify_person_posting(order, row):
             raise SettlementError('陪玩存在无法归属的逐段收益流水')
 
 
-def verified_person_credit(order, account_id):
+def verified_person_credit(order, account_id, *, native=False):
     """Return (segmented order, amount) without exposing an old assignment amount."""
     if account_id:
         subsidy_manifest = OrderSegmentSettlementManifest.objects.filter(order=order, order__platform_subsidy__isnull=False).first()
@@ -578,10 +589,12 @@ def verified_person_credit(order, account_id):
     if not account_id:
         return False, None
     manifest = OrderSegmentSettlementManifest.objects.filter(order=order).first()
-    if not manifest or (not protection_enabled() and manifest.legacy_wallet_cutover is None):
+    if not manifest:
         return False, None
-    if manifest.plan_hash != _hash(manifest.plan) or not isinstance(manifest.plan, dict):
+    if not isinstance(manifest.plan, dict) or manifest.plan_hash != _hash(manifest.plan):
         return True, None
+    if not protection_enabled() and manifest.legacy_wallet_cutover is None and 'native_wallet_transfer' not in manifest.plan:
+        return False, None
     row = OrderSegmentPersonSettlement.objects.filter(manifest=manifest, account_id=account_id).select_related(
         'income_transaction__wallet').first()
     expected = next((item for item in manifest.plan.get('people', []) if item.get('account_id') == account_id), None)
@@ -594,6 +607,8 @@ def verified_person_credit(order, account_id):
         verify_person_posting(order, row)
     except SettlementError:
         return True, None
+    if 'native_wallet_transfer' in manifest.plan:
+        return True, row.amount if native else row.amount * LEGACY_COIN_UNITS // COIN_HUNDREDTHS
     return True, row.amount
 
 
@@ -637,6 +652,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     people = {person.account_id:person for person in plan.persons}
     from .segment_wallet_cutover import verify_cutover
     prior = verify_cutover(order, manifest)
+    precise = prior is not None or plan.native_wallet_transfer is not None
     known = set()
     accounted_deposits = set()
     for row in records:
@@ -738,7 +754,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     elif (snapshot_ids is None and manifest.plan.get('points_funding', {}).get('addon_refund_ids')
           and manifest.addon_settlements.exists()):
         raise SettlementError('全额退款加购存在多余逐段结算记录')
-    if prior is not None and snapshot_ids is None:
+    if precise and snapshot_ids is None:
         observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
             tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME)).values_list('pk', flat=True))
         if observed != accounted_deposits:
@@ -792,13 +808,13 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
         if not 0 <= all_rounding <= plan.store_income:
             raise SettlementError('退款取整差额待核对')
         store_amount = plan.store_income - all_rounding
-        store_units = COIN_HUNDREDTHS if prior is not None else LEGACY_COIN_UNITS
+        store_units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
         if store_amount:
-            if (not store_tx or store_tx.order_id != order.pk or not _store_wallet_matches(store_tx, cutover=prior is not None)
+            if (not store_tx or store_tx.order_id != order.pk or not _store_wallet_matches(store_tx, cutover=precise)
                     or store_tx.tx_type != Transaction.TxType.SHOP_INCOME or store_tx.status != 'SUCCESS'
                     or store_tx.coin_units_per_coin != store_units or store_tx.amount != convert_coin_units(
-                        store_amount, LEGACY_COIN_UNITS, store_units) or store_tx.reversal_of_id or store_tx.reversals.exists()
-                    or (prior is not None and store_tx.created_at < manifest.finalized_at)
+                        store_amount, plan.coin_units_per_coin, store_units) or store_tx.reversal_of_id or store_tx.reversals.exists()
+                    or (precise and store_tx.created_at < manifest.finalized_at)
                     or store_tx.balance_after != store_tx.balance_before + store_tx.amount):
                 raise SettlementError('已结算门店收入流水异常')
         elif store_tx:
@@ -890,17 +906,20 @@ def verify_finalized(order, manifest):
 
 
 def _verify_finalized(order, manifest):
-    if isinstance(manifest.plan, dict) and manifest.plan.get('kind') == 'PLATFORM_SUBSIDY':
+    if not isinstance(manifest.plan, dict):
+        raise SettlementError('逐段结算清单待核对')
+    if manifest.plan.get('kind') == 'PLATFORM_SUBSIDY':
         from .subsidy_segment_settlement import verify_locked
         return verify_locked(order, manifest, finalized=True)[0]
     if not order.settled_at or not manifest.finalized_at or order.settled_at != manifest.finalized_at:
         raise SettlementError('逐段结算完成时间不一致')
     verify_clock(order, 'MANIFEST', manifest.pk, 'FINALIZE', order.settled_at, require_clock())
-    if manifest.legacy_wallet_cutover is None:
+    precise_manifest = manifest.legacy_wallet_cutover is not None or 'native_wallet_transfer' in manifest.plan
+    if not precise_manifest:
         from .segment_addon_settlement_revision import verify_revisions
         verify_revisions(manifest)
     from .points_service_payment import needs_integrated_processing
-    if manifest.legacy_wallet_cutover is not None:
+    if precise_manifest:
         if (manifest.revisions.exists() or manifest.addon_revisions.exists()
                 or manifest.voluntary_payment_revisions.exists() or manifest.paid_handover_revisions.exists()
                 or manifest.paid_completion_revisions.exists() or manifest.ordinary_followup_revisions.exists()):
@@ -940,8 +959,9 @@ def _verify_finalized(order, manifest):
         plan = build_segment_settlement_plan(order, allow_recorded=True)
         terms = _terms(order, plan)
     if (manifest.plan != terms or manifest.plan_hash != _hash(terms)
-            or order.provider_income != sum(p.income for p in plan.persons)
-            or order.inviter_commission != plan.inviter_income or order.shop_income != plan.store_income):
+            or order.provider_income != sum(p.income for p in plan.persons) * LEGACY_COIN_UNITS // plan.coin_units_per_coin
+            or order.inviter_commission != plan.inviter_income
+            or order.shop_income != plan.store_income * LEGACY_COIN_UNITS // plan.coin_units_per_coin):
         raise SettlementError('逐段结算汇总与原快照不一致')
     if 'round_posting_ids' in terms.get('points_funding', {}):
         from .points_round_settlement_plan import verify_manifest_locked
@@ -983,8 +1003,8 @@ def _finalize(order, manifest, plan, *, trace_id):
         return False
     from .segment_wallet_cutover import capture_cutover
     has_cutover = manifest.legacy_wallet_cutover is not None
-    units = COIN_HUNDREDTHS if capture_cutover(order, manifest, clock) else LEGACY_COIN_UNITS
-    if not has_cutover and units == COIN_HUNDREDTHS:
+    units = COIN_HUNDREDTHS if plan.native_wallet_transfer or capture_cutover(order, manifest, clock) else LEGACY_COIN_UNITS
+    if not has_cutover and not plan.native_wallet_transfer and units == COIN_HUNDREDTHS:
         _validate_records(order, manifest, plan, now=clock)
     submissions = list(OrderSegmentReportSubmission.objects.filter(
         report__segment_id__in=[segment for person in plan.persons for segment in person.segment_ids],
@@ -1023,7 +1043,7 @@ def _finalize(order, manifest, plan, *, trace_id):
                     + sum(item['amount'] for item in addon_rounding) + sum(item['amount'] for item in points_rounding))
     if not 0 <= all_rounding <= plan.store_income:
         raise SettlementError('退款取整差额资金待核对')
-    store_tx = _credit_wallet(order=order, amount=convert_coin_units(plan.store_income - all_rounding, LEGACY_COIN_UNITS, units),
+    store_tx = _credit_wallet(order=order, amount=convert_coin_units(plan.store_income - all_rounding, plan.coin_units_per_coin, units),
         tx_type=Transaction.TxType.SHOP_INCOME, coin_units_per_coin=units,
         remark=f'平台收入：{order.order_no}', event='order.settle.platform', trace_id=trace_id, platform=True,
         log_after_commit=units == COIN_HUNDREDTHS or 'points_funding' in manifest.plan)
@@ -1067,8 +1087,9 @@ def _finalize(order, manifest, plan, *, trace_id):
     manifest.inviter_transaction = inviter_tx; manifest.store_transaction = store_tx
     manifest.rounding_transaction = rounding_tx; manifest.finalized_at = now
     manifest.save(update_fields=['inviter_transaction', 'store_transaction', 'rounding_transaction', 'finalized_at'])
-    order.provider_income = sum(p.income for p in plan.persons)
-    order.inviter_commission = plan.inviter_income; order.shop_income = plan.store_income
+    order.provider_income = sum(p.income for p in plan.persons) * LEGACY_COIN_UNITS // plan.coin_units_per_coin
+    order.inviter_commission = plan.inviter_income
+    order.shop_income = plan.store_income * LEGACY_COIN_UNITS // plan.coin_units_per_coin
     order.settlement_store_funding = manifest.plan.get('ordinary_transfer_funding', {}).get('required_units',
         manifest.plan.get('points_funding', {}).get('calculation', {}).get('additional_store_funding_units', 0))
     order.settlement_addon_contribution = _addon_contribution(manifest.plan)
@@ -1147,8 +1168,11 @@ def _settle_due_segment_people(order, *, operator=None, operator_account=None, t
     customer = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status='SUCCESS',
         reversal_of__isnull=True).order_by('pk'))
-    if (len(payments) != 1 or payments[0].wallet_id != customer.pk or payments[0].amount != -order.amount
-            or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS
+    from .segment_native_wallet import has_transfer as native_transfer
+    units = COIN_HUNDREDTHS if native_transfer(order) else LEGACY_COIN_UNITS
+    paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    if (len(payments) != 1 or payments[0].wallet_id != customer.pk or payments[0].amount != -paid
+            or payments[0].coin_units_per_coin != units
             or payments[0].reversals.exists() or payments[0].balance_after != payments[0].balance_before + payments[0].amount):
         raise SettlementError('订单付款流水不完整，请先核对')
     if customer.coin_units_per_coin == COIN_HUNDREDTHS:
@@ -1389,9 +1413,9 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             from .points_transfer_followup_settlement import verify_manifest_locked
             verify_manifest_locked(order, manifest, terms, None)
     has_cutover = manifest.legacy_wallet_cutover is not None
-    units = COIN_HUNDREDTHS if capture_cutover(order, manifest, clock) else LEGACY_COIN_UNITS
+    units = COIN_HUNDREDTHS if plan.native_wallet_transfer or capture_cutover(order, manifest, clock) else LEGACY_COIN_UNITS
     if units == COIN_HUNDREDTHS:
-        if not has_cutover:
+        if not has_cutover and not plan.native_wallet_transfer:
             _validate_records(order, manifest, plan, now=clock)
         from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
         from wallet.services import get_wallet
@@ -1409,7 +1433,7 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
     settled_users, settled_accounts = [], []
     for person in due:
         user_id, profile = mappings[person.account_id], profiles[person.account_id]
-        income = _credit_wallet(order=order, amount=convert_coin_units(person.income, LEGACY_COIN_UNITS, units),
+        income = _credit_wallet(order=order, amount=convert_coin_units(person.income, plan.coin_units_per_coin, units),
             tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'订单收入：{order.order_no}', event='order.settle.segment', trace_id=trace_id,
             user_id=user_id, account_id=person.account_id, log_after_commit=points_order or units == COIN_HUNDREDTHS)

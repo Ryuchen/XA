@@ -56,6 +56,10 @@ def _costs(order_id, start, end, *, points_addon_refund=False):
             partial_evidence = None
             if order.settled_at:
                 plan = verify_finalized(order, manifest)
+                if plan.native_wallet_transfer:
+                    paid_in_period = start <= manifest.order.precise_settlement.payment.created_at < end
+                    return {'provider': sum(person.income for person in plan.persons) if paid_in_period else 0,
+                            'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': plan.coin_units_per_coin}
             else:
                 from .points_transfer_partial_roi import verified_partial
                 plan, partial_evidence = verified_partial(order, manifest, start, end)

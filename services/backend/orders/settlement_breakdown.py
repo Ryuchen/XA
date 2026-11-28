@@ -251,7 +251,7 @@ def _manifest_main(order, account, segments, unknowns):
         record_valid = bool(hash_valid and person_plan and amount == person_income
             and settlement.segment_ids == person_segment_ids and _report_versions_match(settlement)
             and tx_valid)
-        if tx_valid and (record_valid or manifest.legacy_wallet_cutover is None):
+        if tx_valid and (record_valid or (manifest.legacy_wallet_cutover is None and 'native_wallet_transfer' not in plan)):
             posted = amount
         if not tx_valid:
             unknowns.append(_unknown('PERSON_INCOME_TRANSACTION_INVALID',
@@ -335,6 +335,7 @@ def _manifest_main(order, account, segments, unknowns):
         'freeze_until': freeze_until,
         'transactions': main_refs,
         'lines': lines,
+        'coin_units_per_coin': COIN_HUNDREDTHS if 'native_wallet_transfer' in plan else LEGACY_COIN_UNITS,
     }
 
 

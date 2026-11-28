@@ -1658,7 +1658,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """
         order = self.get_object()
         from orders.precise_prestart_handoff import HandoffReceiptReview, HandoffRequestConflict
-        from orders.transfer_penalties import (SCOPE as penalty_scope, TransferPenaltyConflict, TransferPenaltyUnitChanged,
+        from orders.transfer_penalties import (NATIVE_TRANSFER_SCOPE, SCOPE as penalty_scope, TransferPenaltyConflict, TransferPenaltyUnitChanged,
             current_staff as current_transfer_staff, participant_id, post_penalty, replay as replay_penalty, request_key)
         from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
@@ -1868,12 +1868,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if locked_order.status != Order.Status.IN_SERVICE:
                     raise IllegalTransitionError('订单状态已变更，无法转单')
                 from orders.precise_settlement_models import OrderPreciseSettlement
-                if OrderPreciseSettlement.objects.filter(order=locked_order).exists():
-                    raise IllegalTransitionError('订单已有百分位分账，转单前须核对原陪玩份额')
                 # Serialize persisted payment evidence with refund and settlement
                 # before using it to authorize any part of this transfer.
                 from orders.financial_lock import lock_order_money
                 lock_order_money()
+                precise_plan = OrderPreciseSettlement.objects.select_for_update().filter(order=locked_order).first()
+                if precise_plan is None and locked_order.transactions.filter(
+                        tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists():
+                    raise IllegalTransitionError('百分位转单的原付款分账待核对')
                 incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
                 penalty_ids = {cmd['old_provider_account_id'] for cmd in parsed if precise_penalty and cmd['penalty']}
                 provider_cycles = lifecycle_cycles if lifecycle_cycles is not None else lock_incoming_cycles(incoming_ids | penalty_ids)
@@ -2051,7 +2053,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 profile_user_ids.update(cmd['new_provider'].pk for cmd in parsed)
                 locked_profiles = {profile.user_id: profile for profile in
                     EscortProfile.objects.select_for_update().filter(user_id__in=profile_user_ids).order_by('user_id')}
-
                 # A converted reservation still owns its original time slot.
                 # Check the incoming provider while holding the same profile
                 # lock used by reservation creation, then transfer the active
@@ -2126,6 +2127,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             [cmd['new_profile'] for cmd in parsed])
                         for cmd in parsed:
                             cmd['_segment_commission_plan'] = plans[cmd['new_provider_account'].pk]
+                native_transfer = None
+                if precise_plan:
+                    from orders.segment_native_wallet import prepare
+                    if not request_key(original_id):
+                        raise IllegalTransitionError('百分位转单须提供原操作编号')
+                    native_transfer = prepare(locked_order, precise_plan, list(rows.values()), parsed, locked_profiles)
                 from orders.transfer_limit import record_locked
                 penalty_operator = request.account
                 outgoing_wallets = {}
@@ -2138,6 +2145,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             account_id=account_id, for_update=True)
                     penalty_operator = current_transfer_staff(request.account)
                     allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=penalty_scope)
+                    if not allowed:
+                        raise TransferPenaltyConflict(duplicate)
+                if native_transfer:
+                    native_operator = current_transfer_staff(request.account)
+                    allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=NATIVE_TRANSFER_SCOPE)
                     if not allowed:
                         raise TransferPenaltyConflict(duplicate)
                 seat_events = record_locked(locked_order, [(cmd['old_provider_account_id'], cmd['new_provider_account'].pk)
@@ -2423,7 +2435,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             record_latest_revision_locked(locked_order)
                     except (rest_serializers.ValidationError, ValueError, DatabaseError) as exc:
                         raise IllegalTransitionError('积分转单补资调整凭证待核对') from exc
-                if recovery_transfer_enabled:
+                if recovery_transfer_enabled and not native_transfer:
                     from wallet.refund_recovery_order import reserve_many
                     try:
                         reserve_many([cmd['new_profile'] for cmd in parsed], locked_order, allow_in_service=True)
@@ -2438,11 +2450,19 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     operator_account=request.account,
                     reason=reason,
                 )
+                if native_transfer:
+                    from orders.segment_native_wallet import record as record_native_transfer
+                    native_event = record_native_transfer(locked_order, native_transfer, transfer_at, seat_events[0], transfer_log)
                 from site_messages.service_transfer_assignment_notice import record_or_schedule
                 record_or_schedule(locked_order, transfer_log, seat_events, rows,
                                    transferred_at=transfer_at, subsidy_segment=subsidy_segment)
                 order = locked_order
                 transaction.on_commit(lambda: notify_order_update(order))
+                if native_transfer:
+                    data = {**self.get_serializer(order).data, 'native_transfer_receipt': {
+                        'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': native_operator.business_cycle,
+                        'transfer_log_id': transfer_log.pk, 'event_id': native_event.pk}}
+                    return fund_success(request, NATIVE_TRANSFER_SCOPE, data=data, msg='转单成功')
                 if precise_penalty:
                     data = {**self.get_serializer(order).data, 'transfer_penalty_receipt': {
                         'order_id': order.pk, 'client_request_id': original_id, 'operator_cycle': penalty_operator.business_cycle,

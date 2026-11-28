@@ -1632,6 +1632,38 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     [('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100), ('INCOME', 930, 100), ('SHOP_INCOME', 70, 100)])
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
+    def test_native_service_transfer_reconciles_in_both_converted_store_books(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from orders.tests.test_segment_settlement_credit import SegmentSettlementCreditTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+            SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
+            PRESTART_SCOPE_SNAPSHOT_ENABLED=True, PRESTART_HANDOFF_ENABLED=True,
+            ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
+            ORDINARY_SERVICE_FUNDING_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False,
+            LEGACY_FORCE_AUTH_COMPAT=False, LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            with self.subTest(store=store.slug):
+                StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+                fixture = SegmentSettlementCreditTest(
+                    methodName='test_native_principal_transfer_credits_each_frozen_rate_in_hundredths')
+                fixture.client = APIClient(HTTP_HOST=host)
+                self.addCleanup(fixture.doCleanups)
+                with store_context(store):
+                    WalletBookWriteGate.objects.get_or_create(pk=1)
+                    fixture.setUp()
+                    fixture.exercise_native_principal_transfer(converted_store=True)
+
     def test_transferred_service_finishes_after_the_wallet_cutover(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

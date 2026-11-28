@@ -576,8 +576,8 @@ function SegmentSettlementPlan({ orderId, revision }: { orderId: number; revisio
     <p className="text-xs text-muted-foreground">核对结果不代表已结算；资金流水、钱包和退款仍须另行核验。</p>
     {feedback && <p role="status">{feedback}</p>}
     {plan && <div className="space-y-2 text-sm">
-      {(plan.segments || []).map((item: Row) => <p key={item.segment_id}>履约段 #{item.segment_id} · 陪玩 #{item.account_id} · 成交基数 {amountToXaCoin(item.basis)} · 抽成 {amountToXaCoin(item.fee)} · 预计收益 {amountToXaCoin(item.income)} {coinUnit()}</p>)}
-      <p>预计门店留存 {amountToXaCoin(plan.store_income)} · 推荐佣金 {amountToXaCoin(plan.inviter_income)} · 门店承担固定抽成差额 {amountToXaCoin(plan.fixed_fee_shortfall)} {coinUnit()}（已反映在留存中）</p>
+      {(plan.segments || []).map((item: Row) => <p key={item.segment_id}>履约段 #{item.segment_id} · 陪玩 #{item.account_id} · 成交基数 {amountToXaCoin(item.basis, plan.coin_units_per_coin)} · 抽成 {amountToXaCoin(item.fee, plan.coin_units_per_coin)} · 预计收益 {amountToXaCoin(item.income, plan.coin_units_per_coin)} {coinUnit()}</p>)}
+      <p>预计门店留存 {amountToXaCoin(plan.store_income, plan.coin_units_per_coin)} · 推荐佣金 {amountToXaCoin(plan.inviter_income, plan.coin_units_per_coin)} · 门店承担固定抽成差额 {amountToXaCoin(plan.fixed_fee_shortfall, plan.coin_units_per_coin)} {coinUnit()}（已反映在留存中）</p>
       {(plan.persons || []).map((person: Row) => <p key={person.account_id}>陪玩 #{person.account_id}：{person.blockers?.length ? person.blockers.join("；") : "报单和等待条件已满足"}{person.freeze_until ? ` · 报单冻结参考截止 ${formatDateTime(person.freeze_until)}` : ""}</p>)}
     </div>}
   </div>
@@ -1666,6 +1666,7 @@ function TransferDialog({
           )
         const preciseHandoff = beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
         const precisePenalty = hasPenalty && latest.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+        const preciseTransfer = !beforeStart && latest.precise_income?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
         const base = {
           reason: reason.trim(),
           ...(needsMinimumReview ? { legacy_minimum_review: {
@@ -1690,16 +1691,16 @@ function TransferDialog({
           if (preciseHandoff) {
             await reviewedFundRequest(transferPath(order.id), {...base, prestart_handoff: true,
               coin_units_per_coin: HUNDREDTH_COIN_UNIT, client_request_id: requestId("prestart-handoff")}, "capture")
-          } else if (precisePenalty) {
+          } else if (precisePenalty || preciseTransfer) {
             await reviewedFundRequest(transferPath(order.id), {...base, penalty_coin_units_per_coin: HUNDREDTH_COIN_UNIT,
-              client_request_id: requestId("transfer-penalty")}, "capture")
+              client_request_id: requestId(precisePenalty ? "transfer-penalty" : "service-transfer")}, "capture")
           } else {
             await request({url: `/orders/${order.id}/transfer/`, method: "POST", data: base})
           }
           toast.success("转单已完成")
           onSaved()
         } catch (cause: any) {
-          if (preciseHandoff || precisePenalty) setPending(pendingTransfer(order.id))
+          if (preciseHandoff || precisePenalty || preciseTransfer) setPending(pendingTransfer(order.id))
           if (!cause.status || cause.status >= 500) setUnknown(true)
           throw cause
         }

@@ -26,6 +26,7 @@ from console.permissions import get_account_permissions, is_console_account
 from stores.db import transaction
 from wallet.settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope,
                                       require_clock, verify)
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,11 @@ class SegmentSettlementPlan:
     inviter_income: int
     store_income: int
     fixed_fee_shortfall: int
+    native_wallet_transfer: dict | None = None
+
+    @property
+    def coin_units_per_coin(self):
+        return COIN_HUNDREDTHS if self.native_wallet_transfer else LEGACY_COIN_UNITS
 
 
 def _fail(message):
@@ -172,6 +178,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     allocations = {a.transfer_id: a for a in OrderSegmentTransferBasis.objects.filter(transfer__in=events)}
     if not segments or not events or len(snapshots) != len(segments) or len(allocations) != len(events):
         _fail('履约段、转单或抽成快照缺失')
+    from .segment_native_wallet import verify as verify_native
+    native = verify_native(order, events)
+    units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     by_id = {s.pk: s for s in segments}
     outgoing = {e.previous_segment_id: e for e in events}
     incoming = {e.next_segment_id: e for e in events}
@@ -258,11 +267,12 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             if fee > basis:
                 _fail('履约段固定抽成超过成交基数')
         else:
-            fee = basis * snap.commission_rate // 100
+            fee = convert_coin_units(basis, LEGACY_COIN_UNITS, units) * snap.commission_rate // 100
         if basis and not segment.started_at:
             if not _preview_unstarted or segment.released_at or order.status != order.Status.IN_SERVICE:
                 _fail('有收益份额缺少本人实际履约记录')
-        lines.append(SegmentAmount(segment.pk, segment.provider_account_id, basis, fee, basis - fee))
+        basis_amount = convert_coin_units(basis, LEGACY_COIN_UNITS, units)
+        lines.append(SegmentAmount(segment.pk, segment.provider_account_id, basis_amount, fee, basis_amount - fee))
         if segment.started_at and (not segment.released_at or segment.original_share > 0):
             required[segment.provider_account_id].append(segment.pk)
     if points_internal and not order.refund_records.exists():
@@ -309,7 +319,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
                     _fail('加购收益对应的履约段待核对')
                 if share.basis and segment.pk not in required[segment.provider_account_id]:
                     required[segment.provider_account_id].append(segment.pk)
-    if sum(line.basis for line in lines) != coverage.deal_amount:
+    deal_amount = convert_coin_units(coverage.deal_amount, LEGACY_COIN_UNITS, units)
+    if sum(line.basis for line in lines) != deal_amount:
         _fail('各履约段成交基数合计与订单不符')
     if any(line.basis and line.account_id not in required
            and not (_preview_unstarted and not by_id[line.segment_id].started_at) for line in lines):
@@ -353,8 +364,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     if not 0 <= rate <= 100:
         _fail('推荐佣金比例快照无效')
     inviter = order.amount * rate // 100 if order.inviter_account_id or order.inviter_id else 0
-    return SegmentSettlementPlan(coverage.deal_amount, tuple(lines), tuple(people), inviter,
-                                 max(order.amount - sum(line.income for line in lines) - inviter, 0), shortfall)
+    paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    return SegmentSettlementPlan(deal_amount, tuple(lines), tuple(people), inviter,
+                                 max(paid_amount - sum(line.income for line in lines) - inviter, 0), shortfall, native)
 
 
 class SegmentSettlementPlanView(APIView):
@@ -407,4 +419,8 @@ class SegmentSettlementPlanView(APIView):
                 return Response({'code':503, 'msg':str(exc)}, status=503)
             except (SettlementError, PointsFundingPlanError) as exc:
                 return Response({'code':409, 'msg':str(exc)}, status=409)
-            return Response({'code':0, 'data':asdict(plan)})
+            data = asdict(plan)
+            data.pop('native_wallet_transfer')
+            if plan.native_wallet_transfer:
+                data['coin_units_per_coin'] = plan.coin_units_per_coin
+            return Response({'code':0, 'data':data})

@@ -1,4 +1,4 @@
-"""Post and reread the wallet debit attached to a service transfer."""
+"""Post transfer penalties and recover confirmed financial transfer receipts."""
 
 from django.db import DatabaseError
 from rest_framework.exceptions import PermissionDenied
@@ -16,10 +16,12 @@ from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 from .models import OrderStatusLog, OrderTransferSeatEvent
+from .settlement import SettlementError
 from .state_machine import IllegalTransitionError
 
 
 SCOPE = 'admin.transfer.penalty'
+NATIVE_TRANSFER_SCOPE = 'admin.transfer.native'
 
 
 class TransferPenaltyUnitChanged(IllegalTransitionError):
@@ -86,27 +88,44 @@ def replay(order, request):
     found = IdempotencyKey.objects.filter(account=request.account, request_id=request_id).first()
     if found is None:
         return None
-    if found.scope != SCOPE and 'penalty_coin_units_per_coin' not in request.data:
+    transfer_scopes = (SCOPE, NATIVE_TRANSFER_SCOPE)
+    if found.scope not in transfer_scopes and 'penalty_coin_units_per_coin' not in request.data:
         return None
-    if found.scope != SCOPE or found.request_fingerprint != fingerprint_for(request.path, request.data):
+    if found.scope not in transfer_scopes or found.request_fingerprint != fingerprint_for(request.path, request.data):
         return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '操作编号已用于其他请求'}, status=409)
+    native = found.scope == NATIVE_TRANSFER_SCOPE
     try:
         if connection.vendor == 'mysql' and not connection.in_atomic_block:
             with read_wallet_book():
-                verified = _verified(order, request, request_id, found.response)
+                verified = _verified(order, request, request_id, found.response, native=native)
         else:
-            verified = _verified(order, request, request_id, found.response)
+            verified = _verified(order, request, request_id, found.response, native=native)
+    except SettlementError:
+        verified = False
     except (DatabaseError, ValueError) as exc:
         raise WalletBookGateUnavailable() from exc
     if not verified:
+        if native:
+            return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_RECEIPT_REVIEW',
+                             'msg': '原转单分账凭证待核对'}, status=409)
         return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_RECEIPT_REVIEW',
                          'msg': '原转单罚款凭证待核对'}, status=409)
     current_staff(request.account)
     return Response(found.response)
 
 
-def _verified(order, request, request_id, response):
+def _verified(order, request, request_id, response, *, native=False):
     data = response.get('data') if isinstance(response, dict) and response.get('code') == 0 else None
+    if native:
+        proof = data.get('native_transfer_receipt') if isinstance(data, dict) and data.get('id') == order.pk else None
+        if not isinstance(proof, dict):
+            return False
+        from .segment_native_wallet import verify
+        terms = verify(order)
+        return bool(terms and proof == {
+            'order_id': order.pk, 'client_request_id': request_id, 'operator_cycle': request.account.business_cycle,
+            'transfer_log_id': terms['transfer']['status_log_id'], 'event_id': terms['transfer']['event_id'],
+        } and terms['transfer']['operator_id'] == request.account.pk)
     proof = data.get('transfer_penalty_receipt') if isinstance(data, dict) and data.get('id') == order.pk else None
     moves = request.data.get('transfers')
     if not isinstance(proof, dict) or not isinstance(moves, list):

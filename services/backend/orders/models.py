@@ -896,6 +896,7 @@ class OrderOriginalShareTransfer(models.Model):
     operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     agreement = models.CharField(max_length=500)
     created_at = models.DateTimeField()
+    native_wallet_proof = models.JSONField(null=True, blank=True)
 
     class Meta:
         constraints = [

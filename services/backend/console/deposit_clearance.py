@@ -30,7 +30,7 @@ def verified_segment_credit(order, account_id):
             order=order, order__platform_subsidy__isnull=False).exists():
         return False, None
     from orders.segment_settlement import verified_person_credit
-    return verified_person_credit(order, account_id)
+    return verified_person_credit(order, account_id, native=True)
 
 
 def _verified_refund_execution(refund):

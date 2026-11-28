@@ -6,6 +6,7 @@ from stores.context import current_currency_name
 from django.contrib.auth import get_user_model
 from django.core.validators import URLValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q
 from stores.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -555,14 +556,17 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
         if transfer_income_pending(obj):
             from orders.models import OrderSegmentSettlementManifest
             if data['settlement_status'] != 'SETTLED' or not OrderSegmentSettlementManifest.objects.filter(
-                    order=obj, legacy_wallet_cutover__isnull=False).exists():
+                    order=obj).filter(Q(legacy_wallet_cutover__isnull=False) |
+                                      Q(plan__has_key='native_wallet_transfer')).exists():
                 for field in ('provider_income', 'inviter_commission', 'shop_income'):
                     data[field] = None
         from orders.amount_contract import project_order_amounts
         data = project_order_amounts(data, self.context)
         from orders.points_service_payment import uses_native_payment
+        from orders.segment_native_wallet import has_transfer
         precise = data.get('precise_income')
-        if uses_native_payment(obj) and precise and data.get('coin_units_per_coin') == precise['coin_units_per_coin']:
+        if (precise and data.get('coin_units_per_coin') == precise['coin_units_per_coin']
+                and (uses_native_payment(obj) or has_transfer(obj))):
             data.update(provider_income=precise['provider_income'], shop_income=precise['shop_income'])
         return data
 
