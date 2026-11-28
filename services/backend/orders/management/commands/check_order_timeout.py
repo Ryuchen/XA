@@ -30,11 +30,11 @@ class Command(BaseCommand):
             # legacy timeout refund, just like the Celery timeout worker.
             from orders.grab_single_flow import applies as single_applies, resolve as resolve_single
             from orders.grab_team_flow import applies as team_applies, resolve as resolve_team
-            if single_applies(order.pk):
-                cancelled += int(resolve_single(order.pk) == 'CANCELLED')
-                continue
-            if team_applies(order.pk):
-                cancelled += int(resolve_team(order.pk) == 'CANCELLED')
+            single = single_applies(order.pk)
+            if single or team_applies(order.pk):
+                outcome = (resolve_single if single else resolve_team)(order.pk)
+                cancelled += int(outcome == 'CANCELLED')
+                paused += int(outcome == 'WALLET_BOOK_WRITE_PAUSED')
                 continue
             from orders.direct_payment_models import DirectPaymentIntent
             if DirectPaymentIntent.objects.filter(order_id=order.pk).exists():

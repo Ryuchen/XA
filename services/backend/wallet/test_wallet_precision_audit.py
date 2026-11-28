@@ -1632,6 +1632,104 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     [('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100), ('INCOME', 930, 100), ('SHOP_INCOME', 70, 100)])
                 self.assertEqual((Wallet.objects.get(pk=recipient_id).balance, Wallet.objects.get(pk=shop_id).balance), (2325, 175))
 
+    def test_open_single_grab_timeout_waits_for_store_book_and_recovers_the_same_round(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from common.mysql_test_support import mysql_settlement_time
+        from console.grab_config import save_grab_window
+        from console.payroll_models import PayrollEventBarrier
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.grab_config import current_rules
+        from orders.models import Order, OrderGrabRound
+        from orders.tasks import auto_cancel_pending_order, finalize_single_grab, open_committed_grab_order
+        from site_messages.models import OrderTimeoutNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
+            GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+            GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+            ORDER_TIMEOUT_NOTICE_RECOVERY_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        rounds = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_order_matures_once_and_all_roles_see_settlement')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                fixture.setUp()
+                save_grab_window(30, current_rules()['version'], lambda *_: None)
+                fixture.ok(fixture.recharge())
+                fixture.login(fixture.boss)
+                with patch.object(open_committed_grab_order, 'delay') as enqueue:
+                    bought = fixture.ok(fixture.client.post('/api/orders/create/', {
+                        'service_id': fixture.service.pk, 'support_contact_id': fixture.card.pk,
+                        'dispatch_route': 'PUBLIC', 'dispatch_mode': 'AUTO_GRAB',
+                        'client_request_id': 'book-open-single-wallet-payment',
+                    }, format='json'))
+                enqueue.assert_called_once_with(bought['id'])
+                self.assertEqual(open_committed_grab_order.run(bought['id']), 'OPENED')
+                round_ = OrderGrabRound.objects.get(pool__order_id=bought['id'])
+                self.assertEqual((round_.single_state.status, round_.pool.order.grab_opening_intent.state),
+                                 ('OPEN', 'OBSERVED'))
+                rounds[store.slug] = round_
+
+        def resolve_due(store, *, command=False):
+            round_ = rounds[store.slug]
+            order_id = round_.pool.order_id
+            deadline = round_.total_deadline + timedelta(seconds=1)
+            with store_context(store), mysql_settlement_time(deadline):
+                if not command:
+                    return auto_cancel_pending_order.run(order_id)
+                stdout = StringIO()
+                call_command('store_command', '--store', store.slug, 'check_order_timeout', stdout=stdout)
+                return stdout.getvalue()
+
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('single-window-timeout-cutover'))
+        self.assertEqual(resolve_due(left), 'wallet_book_write_paused')
+        self.assertIn('已取消 0 笔，暂停待处理 1 笔', resolve_due(left, command=True))
+        self.assertEqual(resolve_due(right), 'cancelled')
+        with store_context(left):
+            left_round = rounds[left.slug]
+            order = Order.objects.get(pk=left_round.pool.order_id)
+            left_round.single_state.refresh_from_db()
+            self.assertEqual((order.status, left_round.single_state.status), ('PENDING', 'OPEN'))
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(OrderTimeoutNotice.objects.filter(order=order).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='single-window-timeout-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('single-window-timeout-cutover', expected_coin_units=100))
+        self.assertIn('已取消 1 笔', resolve_due(left, command=True))
+
+        for store, units in ((left, 100), (right, 10)):
+            round_ = rounds[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=round_.pool.order_id)
+                self.assertEqual(finalize_single_grab.run(order.pk, round_.pk), 'CANCELLED')
+                self.assertEqual((order.status, order.payment_status), ('CANCELLED', 'REFUNDED'))
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                                 [('PAY', -10000, 10), ('REFUND', 1000 * units, units)])
+                source = DefaultPaymentSource.objects.get(snapshot__order=order)
+                self.assertEqual((source.amount, source.refunded_amount, source.allocation.lot.remaining),
+                                 (10000, 10000, 2100 * units))
+                self.assertEqual(order.status_logs.filter(action='AUTO_CANCEL').count(), 1)
+                self.assertEqual(OrderTimeoutNotice.objects.get(order=order).refund_id, order.refund_records.get().pk)
+
     def test_unpooled_timeout_wallet_refund_waits_for_store_book_and_retries_from_command(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

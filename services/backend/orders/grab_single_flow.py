@@ -291,11 +291,9 @@ def resolve(order_id, *, _cancel_only=False, expected_round_id=None):
         book_admitted = False
         gate_enabled = getattr(settings, 'WALLET_BOOK_WRITE_GATE_ENABLED', False)
         if gate_enabled:
-            from .points_service_payment import needs_integrated_processing
             from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 
-            candidate = Order.objects.filter(pk=order_id, status=Order.Status.PENDING).first()
-            if candidate and needs_integrated_processing(candidate):
+            if Order.objects.filter(pk=order_id, status=Order.Status.PENDING).exists():
                 try:
                     admit_wallet_write()
                     book_admitted = True
@@ -319,7 +317,7 @@ def resolve(order_id, *, _cancel_only=False, expected_round_id=None):
         if expected_round_id is not None and locked_latest_round_id(order.pk) != expected_round_id:
             return 'STALE_ROUND'
         if order.status == Order.Status.PENDING:
-            if gate_enabled and not book_admitted and needs_integrated_processing(order):
+            if gate_enabled and not book_admitted:
                 return 'WALLET_BOOK_GATE_UNAVAILABLE'
             from .applications import ApplicationError, _enter_assignment_scope
             try:
