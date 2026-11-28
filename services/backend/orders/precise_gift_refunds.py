@@ -11,7 +11,7 @@ from django.db.models import Sum
 from stores.context import current_store
 from wallet.deposit_amounts import deposit_pool_balance
 from wallet.income import _require_freeze_clock, valid_freeze_transaction, valid_release_transaction
-from wallet.models import IncomeHold, Transaction, Wallet
+from wallet.models import IncomeHold, SettlementClockEvidence, Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.settlement_clocks import SettlementClockError, receipt, sample, valid_evidence
 
@@ -102,6 +102,7 @@ def _has_hold_movements(order, *, deposit=None):
     if deposit:
         movements = movements.exclude(pk__in=(deposit.store_debit.pk, deposit.credit.pk))
     return (IncomeHold.objects.filter(income_transaction__order=order).exists()
+            or SettlementClockEvidence.objects.filter(order=order, subject_type='HOLD').exists()
             or movements.exists())
 
 
@@ -163,7 +164,7 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                 tx_type__in=[Transaction.TxType.EARNINGS_RELEASE, Transaction.TxType.DEPOSIT,
                             Transaction.TxType.DEPOSIT_INCOME]).exists()):
         raise RefundError('原礼物分账或收益冻结待核对', code='REFUND_LEDGER_INCOMPLETE')
-    immediate = bool(proof.referral)
+    immediate = proof.immediate_legacy
     if immediate and _has_hold_movements(original):
         raise RefundError('原即时礼物退款或冻结流水待核对', code='REFUND_LEDGER_INCOMPLETE')
     paid = _original_amount(original)
@@ -450,7 +451,7 @@ def verify_refunds(order, refunds):
     proof = precise_gift_posting(order, posted_refunds=refunds, allow_legacy=legacy)
     if not proof:
         return None
-    immediate = bool(proof.referral)
+    immediate = proof.immediate_legacy
     hold = IncomeHold.objects.filter(income_transaction=proof.income).select_related(
         'freeze_transaction', 'income_transaction', 'release_transaction').first()
     hours = max(order.gift_aftersale_hours or 0, order.gift_freeze_hours or 0)

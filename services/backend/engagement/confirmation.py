@@ -43,6 +43,10 @@ def refresh_report_clock(order):
 
 def aftersale_deadline(order):
     snapshot = order.gift_aftersale_hours if order.is_gift_snapshot else order.service_aftersale_hours
+    if (snapshot is None and order.is_gift_snapshot and order.gift_provider_business_cycle is not None
+            and not order.inviter_commission):
+        # The gift writer captured both clocks when it began recording the recipient cycle.
+        return None
     # Historical orders have no verified configuration snapshot; their old
     # completion-based deadline was 72 hours. Never use today's store config.
     hours = snapshot if snapshot is not None else 72

@@ -38,6 +38,7 @@ class GiftWalletEvidence:
     referral: tuple[Transaction, ...] = ()
     rounding: GiftRefundRounding | None = None
     deposit: GiftRefundDeposit | None = None
+    immediate_legacy: bool = False
 
     @property
     def provider_net(self):
@@ -58,10 +59,18 @@ def legacy_immediate_referral_gift(order):
             and order.inviter_commission > 0 and order.gift_freeze_hours in (None, 0))
 
 
+def legacy_immediate_gift(order):
+    return legacy_immediate_referral_gift(order) or (
+        order.is_gift_snapshot and gift_wallet_units(order) == LEGACY_COIN_UNITS
+        and order.gift_provider_business_cycle is None
+        and order.gift_aftersale_hours is None and order.gift_freeze_hours is None
+        and not order.inviter_commission and not order.inviter_account_id and not order.inviter_id)
+
+
 def gift_recipient_cycle(order):
     if order.gift_provider_business_cycle:
         return order.gift_provider_business_cycle
-    if legacy_immediate_referral_gift(order) and order.completed_at and order.provider_account_id:
+    if legacy_immediate_gift(order) and order.completed_at and order.provider_account_id:
         from club_accounts.models import ClubAccount
         if ClubAccount.objects.filter(pk=order.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER,
                                       business_cycle=1, created_at__lte=order.completed_at).exists():
@@ -141,7 +150,7 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     from .refunds import proportional_targets
 
     units = gift_wallet_units(order)
-    immediate = allow_legacy and legacy_immediate_referral_gift(order)
+    immediate = allow_legacy and legacy_immediate_gift(order)
     refunded = sum(row.amount for row in posted_refunds)
     if not 0 <= refunded <= order.amount:
         return None
@@ -197,7 +206,7 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
                 and not row.reversal_of_id and row.amount > 0], expected_amount=order.inviter_commission)
         except ReferralEvidenceError:
             return None
-        if (not order.inviter_account_id or len(referral) != 1
+        if order.inviter_commission and (not order.inviter_account_id or len(referral) != 1
                 or any(not _matches(row, Transaction.TxType.INCOME, order.inviter_commission,
                     order.inviter_account_id, order.inviter_id, LEGACY_COIN_UNITS)
                     or row.remark != f'礼物推荐分佣：{order.order_no}' for row in referral)):
@@ -243,12 +252,15 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
                               reversed=shop.pk in reversed_ids)
                  or not shop.wallet.user_id or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
         return None
-    if immediate and (not order.completed_at <= payment.created_at <= income.created_at <= referral[0].created_at
-                      or (shop and shop.created_at < referral[0].created_at)):
-        return None
+    if immediate:
+        last_income = referral[0] if referral else income
+        if (not order.completed_at <= payment.created_at <= income.created_at <= last_income.created_at
+                or (shop and shop.created_at < last_income.created_at)):
+            return None
     if rounding and (rounding.debit.wallet_id != income.wallet_id or (shop and rounding.credit.wallet_id != shop.wallet_id)):
         return None
-    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral), rounding=rounding, deposit=deposit)
+    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral), rounding=rounding,
+                             deposit=deposit, immediate_legacy=immediate)
 
 
 def precise_gift_history(order, *, draft_refund_id=None, allow_legacy=False):

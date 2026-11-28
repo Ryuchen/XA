@@ -1556,37 +1556,101 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self._legacy_frozen_gift_cutover(prior_amount=501, provider_remainder=12790, release_before_cutover=True)
 
     def test_legacy_immediate_gift_refund_keeps_paid_referral_and_uses_store_receipt(self):
-        self._legacy_immediate_referral_gift(same_wallet=False)
+        self._legacy_immediate_gift(same_wallet=False)
 
     def test_legacy_immediate_gift_refund_keeps_referral_in_the_recipient_wallet(self):
-        self._legacy_immediate_referral_gift(same_wallet=True)
+        self._legacy_immediate_gift(same_wallet=True)
 
     def test_legacy_immediate_gift_rounds_provider_recovery_and_posts_store_difference(self):
-        self._legacy_immediate_referral_gift(same_wallet=True, paid_amount=2110)
+        self._legacy_immediate_gift(same_wallet=True, paid_amount=2110)
 
     def test_legacy_immediate_gift_posts_rounding_without_original_store_share(self):
-        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, zero_shop=True)
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, zero_shop=True)
 
     def test_legacy_immediate_gift_uses_cash_deposit_after_available_balance(self):
-        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, use_cash_deposit=True)
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, use_cash_deposit=True)
 
     def test_legacy_immediate_whole_coin_gift_uses_cash_deposit(self):
-        self._legacy_immediate_referral_gift(same_wallet=True, zero_shop=True, use_cash_deposit=True)
+        self._legacy_immediate_gift(same_wallet=True, zero_shop=True, use_cash_deposit=True)
 
     def test_legacy_immediate_gift_with_referral_replays_old_case_and_refunds_remainder(self):
-        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case')
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, prior_route='case')
 
     def test_legacy_immediate_gift_with_referral_replays_old_direct_refund_and_refunds_remainder(self):
-        self._legacy_immediate_referral_gift(same_wallet=True, paid_amount=2110, prior_route='direct')
+        self._legacy_immediate_gift(same_wallet=True, paid_amount=2110, prior_route='direct')
 
     def test_legacy_immediate_gift_remainder_requires_no_new_referral_funding_when_prior_used_it_all(self):
-        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case', near_full=True)
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, prior_route='case', near_full=True)
 
     def test_legacy_immediate_gift_remainder_uses_cash_deposit_after_old_case_refund(self):
-        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, prior_route='case', use_cash_deposit=True)
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, prior_route='case', use_cash_deposit=True)
 
-    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False,
-                                       use_cash_deposit=False, prior_route=None, near_full=False):
+    def test_legacy_immediate_gift_without_referral_refunds_through_timely_case(self):
+        self._legacy_immediate_gift(same_wallet=False, paid_amount=2110, has_referral=False)
+
+    def test_legacy_immediate_gift_without_referral_uses_verified_cash_deposit(self):
+        self._legacy_immediate_gift(same_wallet=True, paid_amount=2110, has_referral=False, use_cash_deposit=True)
+
+    def test_modern_zero_clock_gift_with_missing_clocks_does_not_gain_legacy_refund_window(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from console.settlement_clocks import save_clocks
+        from orders.models import Order
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.settlement_clocks import current_rules
+
+        store = self.stores[0]
+        host = 'sl.esports.club'
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=[host], LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+        StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+        gift = GiftLifecycleMySQLTest._store(self, store, host)
+        with store_context(store):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            save_clocks({'aftersale_hours': 0, 'income_freeze_hours': 0, 'expected_version': current_rules()['version']})
+            employee = make_console_user(['order:view', 'order:refund'])
+            actor = get_or_create_account_for_legacy_user(employee)
+            employee.admin_membership.account = actor
+            employee.admin_membership.save(update_fields=['account'])
+            token = issue_account_tokens(actor)[0]
+        response = gift['client'].post('/api/orders/gifts/send/', GiftLifecycleMySQLTest.single(gift, 'modern-zero-clocks'),
+                                      format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        order_id = response.data['data']['id']
+        with store_context(store):
+            order = Order.objects.get(pk=order_id)
+            self.assertEqual((order.gift_aftersale_hours, order.gift_freeze_hours, order.gift_provider_business_cycle),
+                             (0, 0, gift['provider'].business_cycle))
+            self.assertFalse(IncomeHold.objects.filter(income_transaction__order=order).exists())
+            Order.objects.filter(pk=order.pk).update(gift_aftersale_hours=None, gift_freeze_hours=None)
+            self.assertTrue(pause_wallet_writes('modern-zero-clocks-cutover'))
+            self.assertTrue(convert_live_wallets(pause_request_id='modern-zero-clocks-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('modern-zero-clocks-cutover', expected_coin_units=100))
+        opened = gift['client'].post(f'/api/orders/orders/{order_id}/aftersale/', {
+            'reason': '隔离核对丢失的售后时钟', 'client_request_id': 'modern-zero-clock-invalid-case',
+        }, format='json')
+        self.assertNotEqual(opened.data['code'], 0, opened.data)
+        operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {token}')
+        preview = operator.get(f'/api/admin/orders/{order_id}/refund-preview/')
+        self.assertEqual(preview.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE', preview.data)
+        with store_context(store):
+            self.assertFalse(order.aftersales.exists())
+            self.assertFalse(order.refund_records.exists())
+
+    def _legacy_immediate_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False,
+                                       use_cash_deposit=False, prior_route=None, near_full=False, has_referral=True):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from uuid import uuid4
@@ -1601,7 +1665,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from console.payroll_models import OperatingCost, PayrollEventBarrier, SalaryPlan
         from engagement.services import allocate_order_points
         from orders.gift_wallet_evidence import gift_uses_precise_wallet
-        from orders.models import Order, OrderRefund, ReferralRefundFunding
+        from orders.models import AfterSale, Order, OrderRefund, ReferralRefundFunding
         from orders.referral_evidence import record_referral_principal
         from orders.referral_refund_funding import verify_replay
         from orders.tests.factories import make_console_user, make_order, make_user
@@ -1627,12 +1691,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             REFUND_DEPOSIT_DEFICIT_ENABLED=use_cash_deposit))
         StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
         gift = GiftLifecycleMySQLTest._store(self, store, host)
-        finance = PlatformAccount(username='legacy-gift-finance', phone='13800001111', is_phone_verified=True)
-        finance.set_password('platform-password')
-        finance.save()
-        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=store.slug)
-        platform = APIClient(HTTP_HOST='admin.esports.club',
-                             HTTP_AUTHORIZATION=f"Bearer {issue_tokens(finance, 'SMS', finance.phone)[0]}")
+        if has_referral:
+            finance = PlatformAccount(username='legacy-gift-finance', phone='13800001111', is_phone_verified=True)
+            finance.set_password('platform-password')
+            finance.save()
+            PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=store.slug)
+            platform = APIClient(HTTP_HOST='admin.esports.club',
+                                 HTTP_AUTHORIZATION=f"Bearer {issue_tokens(finance, 'SMS', finance.phone)[0]}")
 
         def ok(response):
             self.assertEqual((response.status_code, response.data['code']), (200, 0), response.data)
@@ -1650,7 +1715,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             employee.admin_membership.save(update_fields=['account'])
             staff_token = issue_account_tokens(staff)[0]
             provider = Wallet.objects.get(account=gift['provider'])
-            if same_wallet:
+            if not has_referral:
+                inviter = inviter_account = inviter_wallet = None
+            elif same_wallet:
                 inviter, inviter_account, inviter_wallet = provider.user, gift['provider'], provider
             else:
                 inviter = make_user()
@@ -1665,7 +1732,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             gift['first'].save(update_fields=['price'])
             platform_cut = paid_amount * 20 // 100
             provider_amount = paid_amount - platform_cut
-            paid_referral = platform_cut if zero_shop else platform_cut // 2
+            paid_referral = (platform_cut if zero_shop else platform_cut // 2) if has_referral else 0
             shop_amount = platform_cut - paid_referral
             if zero_shop and not use_cash_deposit:
                 # Give the provider separate available funds for the extra debit.
@@ -1714,11 +1781,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             deposit_start = initial_paid * 10
         preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
         case_entry = f'/api/orders/orders/{order.pk}/aftersale/'
-        prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
-        claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
-            'amount': paid_referral, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
-        claim_path = f"{prefix}/{claim['claim_id']}"
-        ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
+        if has_referral:
+            prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
+            claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
+                'amount': paid_referral, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
+            claim_path = f"{prefix}/{claim['claim_id']}"
+            ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
 
         def open_case(key):
             return ok(gift['client'].post(case_entry, {
@@ -1754,6 +1822,71 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(pause_wallet_writes('legacy-referral-gift'))
             self.assertTrue(convert_live_wallets(pause_request_id='legacy-referral-gift')['changed'])
             self.assertTrue(resume_wallet_writes('legacy-referral-gift', expected_coin_units=100))
+        if not has_referral:
+            path = f"/api/admin/aftersales/{case['id']}/refund/"
+            with store_context(store), mysql_settlement_time(paid_at + timedelta(hours=73)):
+                ok(operator.post(f'/api/admin/wallets/{provider.pk}/adjust/', {
+                    'amount': -11 if use_cash_deposit else 20, 'coin_units_per_coin': 100,
+                    'remark': '隔离即时礼物退款的可用余额', 'client_request_id': 'legacy-gift-no-referral-available',
+                }, format='json'))
+                if not use_cash_deposit:
+                    from wallet.models import SettlementClockEvidence
+
+                    # A clock receipt without its original hold cannot prove an immediate payout.
+                    with transaction.atomic():
+                        SettlementClockEvidence.objects.create(order=order, subject_type='HOLD', subject_id=order.pk,
+                            operation='FREEZE', observed_at=paid_at, clock_evidence={})
+                        self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                        transaction.set_rollback(True)
+                    with transaction.atomic():
+                        order.transactions.filter(tx_type='SHOP_INCOME').update(amount=421)
+                        self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                        transaction.set_rollback(True)
+                    with transaction.atomic():
+                        Order.objects.filter(pk=order.pk).update(gift_aftersale_hours=0, gift_freeze_hours=0)
+                        self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+                        transaction.set_rollback(True)
+                    with transaction.atomic():
+                        AfterSale.objects.filter(pk=case['id']).update(status='RESOLVED')
+                        self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_CASE_REQUIRED')
+                        late = gift['client'].post(case_entry, {'reason': '隔离验证逾期重开',
+                            'client_request_id': 'legacy-gift-no-referral-late'}, format='json')
+                        self.assertNotEqual(late.data['code'], 0, late.data)
+                        self.assertFalse(order.aftersales.filter(status='OPEN').exists())
+                        transaction.set_rollback(True)
+                quote = ok(operator.get(preview_path))
+                self.assertEqual((quote['eligible'], quote['refund_amount'], quote['referral_store_funding'],
+                                  quote['rounding_to_store_amount']), (True, 21100, 0, 20))
+                request = {'refund_amount': 21100, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                           'resolution': '退清历史即时礼物本金', 'client_request_id': 'legacy-gift-no-referral-refund'}
+                direct = {'refund_amount': 21100, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                          'reason': request['resolution'], 'client_request_id': 'legacy-gift-no-referral-direct'}
+                blocked = operator.post(f'/api/admin/orders/{order.pk}/refund/', direct, format='json')
+                self.assertEqual(blocked.data.get('errorCode'), 'REFUND_CASE_REQUIRED', blocked.data)
+                self.assertFalse(order.refund_records.exists())
+                self.assertEqual(ok(operator.post(path, request, format='json'))['status'], 'REFUNDED')
+                refund = order.refund_records.get()
+                self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
+                                 (21100, 100))
+                self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount'),
+                                      [('INCOME', -16880), ('COMMISSION', -4220)])
+                self.assertFalse(ReferralRefundFunding.objects.filter(order=order).exists())
+                self.assertFalse(IncomeHold.objects.filter(income_transaction__order=order).exists())
+                self.assertCountEqual(refund.notice_intents.filter(wallet_transaction=refund.customer_transaction,
+                    message__isnull=False).values_list('account_id', flat=True), (gift['boss'].pk, gift['provider'].pk))
+                self.assertEqual(Wallet.objects.get(pk=gift['wallet'].pk).balance, 1000000)
+                self.assertEqual(Wallet.objects.get(pk=provider.pk).balance, 0)
+                deposit = 31 if use_cash_deposit else 0
+                self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, deposit_start + 20 - deposit)
+                row = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records'][0]
+                self.assertEqual((row['rounding_to_store']['amount'], row.get('deposit_deduction', 0)), (20, deposit))
+                self.assertIsNone(row['referral_store_funding'])
+                if deposit:
+                    self.assertEqual(refund.deposit_deficits.get().amount_hundredths, deposit)
+                self.assertTrue(pause_wallet_writes('legacy-gift-no-referral-replay'))
+                self.assertEqual(ok(operator.post(path, request, format='json'))['status'], 'REFUNDED')
+                self.assertEqual(order.refund_records.count(), 1)
+            return
         if prior_route:
             remainder, final_provider, final_shop, final_referral, final_rounding = (
                 (1, 1, 0, 0, 90) if near_full else (1609, 1287, 161, 161, 30))
