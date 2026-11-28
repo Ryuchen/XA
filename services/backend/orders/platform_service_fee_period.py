@@ -1,5 +1,7 @@
 """Store service fee reconciliation by original charge and actual refund period."""
+from calendar import monthrange
 from contextlib import nullcontext
+from datetime import datetime, time, timedelta
 
 from django.db.models import F, Prefetch, Q
 from django.utils import timezone
@@ -97,7 +99,7 @@ def _late_return_events(service, start, end):
             list(addon_review.order_by('pk').values_list('order_id', 'pk', 'created_at', 'buyer_transaction_id')))
 
 
-def _period_candidates(month, start, end):
+def _period_candidates(complete_months, start, end):
     snapshot = (read_wallet_book() if connection.vendor == 'mysql' and not connection.in_atomic_block
                 and connection.get_autocommit() else nullcontext())
     with snapshot:
@@ -108,7 +110,7 @@ def _period_candidates(month, start, end):
                         .order_by('pk').values_list('order_id', 'pk', 'settled_at', 'fee_coin_hundredths'))
         late = _late_return_events(settled, start, end)
         adjustments = list(PlatformServiceFeeReversal.objects.filter(
-            Q(refund_month=month) | Q(refunded_at__gte=start, refunded_at__lt=end)
+            Q(refund_month__in=complete_months) | Q(refunded_at__gte=start, refunded_at__lt=end)
         ).order_by('pk').values_list('accrual__order_id', 'pk', 'refund_month', 'refunded_at',
                                     'reversed_fee_coin_hundredths'))
     charge_orders = {row[0] for row in charges} | {row[0] for row in recorded}
@@ -117,7 +119,7 @@ def _period_candidates(month, start, end):
     return charge_orders, returned_orders, refund_review_orders, (charges, recorded, late, adjustments)
 
 
-def _month_reversed(order, fees, month, start, end):
+def _reversed_in_period(order, fees, start, end):
     main_credits = order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
         amount__gt=0, created_at__gte=start, created_at__lt=end, created_at__gt=order.settled_at)
     addon_credits = order.addon_refunds.filter(
@@ -134,18 +136,14 @@ def _month_reversed(order, fees, month, start, end):
         if not complete:
             return None
         for event in facts.values():
-            if start <= event['refunded_at'] < end and event['refund_month'] == month:
+            if start <= event['refunded_at'] < end:
                 amounts.append(event['reversed_fee_coin_hundredths'])
                 verified_ids.add(event['refund_transaction_id'])
     return sum(amounts) if amounts and verified_ids == expected_ids else None
 
 
-def fee_period(month):
-    from console.payroll_calculation import month_bounds
-
-    with timezone.override(timezone.get_default_timezone()):
-        start, end = month_bounds(month)
-    charge_orders, returned_orders, refund_review_orders, inventory = _period_candidates(month, start, end)
+def _fee_totals(start, end, complete_months):
+    charge_orders, returned_orders, refund_review_orders, inventory = _period_candidates(complete_months, start, end)
 
     fees = PlatformServiceFeeAccrual.objects.select_related('payment').order_by('pk')
     orders = Order.objects.filter(pk__in=charge_orders | returned_orders).prefetch_related(
@@ -163,23 +161,23 @@ def fee_period(month):
                 pending_charges.append(order.pk)
             else:
                 accrued += amount
-        if order.pk in returned_orders - refund_review_orders:
+        if order.pk in returned_orders and order.pk not in refund_review_orders:
             try:
-                amount = _month_reversed(order, entries, month, start, end)
+                amount = _reversed_in_period(order, entries, start, end)
             except (SettlementError, ValidationError, ValueError):
                 amount = None
             if amount is None:
                 pending_returns.append(order.pk)
             else:
                 reversed_amount += amount
-    current_charges, current_returns, _, current_inventory = _period_candidates(month, start, end)
+    current_charges, current_returns, _, current_inventory = _period_candidates(complete_months, start, end)
     changed = inventory != current_inventory
     if changed:
         pending_charges = sorted(charge_orders | current_charges)
         pending_returns = sorted(returned_orders | current_returns)
     net = accrued - reversed_amount if not changed and not pending_charges and not pending_returns else None
     return {
-        'month': month.strftime('%Y-%m'), 'status': 'VERIFIED' if net is not None else 'REVIEW',
+        'status': 'VERIFIED' if net is not None else 'REVIEW',
         'coin_units_per_coin': COIN_HUNDREDTHS,
         'accrued_coin_hundredths': accrued if not changed and not pending_charges else None,
         'reversed_coin_hundredths': reversed_amount if not changed and not pending_returns else None,
@@ -191,6 +189,30 @@ def fee_period(month):
         'pending_accrual_order_ids': sorted(pending_charges), 'pending_refund_order_ids': sorted(pending_returns),
         'snapshot_changed': changed,
     }
+
+
+def fee_period(month):
+    from console.payroll_calculation import month_bounds
+
+    with timezone.override(timezone.get_default_timezone()):
+        start, end = month_bounds(month)
+    return {'month': month.strftime('%Y-%m'), **_fee_totals(start, end, (month,))}
+
+
+def fee_date_range(first, last):
+    zone = timezone.get_default_timezone()
+    start = timezone.make_aware(datetime.combine(first, time.min), zone)
+    end = timezone.make_aware(datetime.combine(last + timedelta(days=1), time.min), zone)
+    complete_months = []
+    month = first.replace(day=1)
+    while month <= last:
+        month_last = month.replace(day=monthrange(month.year, month.month)[1])
+        if first <= month and month_last <= last:
+            complete_months.append(month)
+        if month_last >= last:
+            break
+        month = month_last + timedelta(days=1)
+    return _fee_totals(start, end, complete_months)
 
 
 class PlatformServiceFeePeriodView(APIView):

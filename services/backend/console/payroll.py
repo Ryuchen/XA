@@ -1,5 +1,5 @@
 """Permission-scoped payroll, provenance, operating costs and ROI endpoints."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from django.conf import settings
 from django.db import IntegrityError
@@ -916,9 +916,20 @@ class OperatingRoiView(APIView):
     permission_classes = [IsConsoleUser]
 
     def get(self, request):
+        from stores.context import current_database, current_store
+
         require(request, 'roi:view')
         first = serializers.DateField().run_validation(request.query_params.get('start_date'))
         last = serializers.DateField().run_validation(request.query_params.get('end_date'))
         if first > last or (last - first).days > 366:
             raise serializers.ValidationError('日期范围须按先后排列且不超过367天')
-        return Response({'code': 0, 'data': operating_roi(first, last)})
+        if last == date.max:
+            raise serializers.ValidationError('查询结束日期无法确定次日边界')
+        include_fees = (current_store() is not None and request.account._state.db == current_database()
+                        and {'order:view', 'order:platform_fee_view'}.issubset(get_account_permissions(request.account)))
+        if include_fees and not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+            from orders.models import PlatformServiceFeeAccrual
+
+            include_fees = PlatformServiceFeeAccrual.objects.exists()
+        return Response({'code': 0, 'data': operating_roi(first, last, include_platform_service_fees=include_fees)},
+                        headers={'Cache-Control': 'no-store'})

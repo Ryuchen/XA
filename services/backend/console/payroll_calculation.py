@@ -658,10 +658,22 @@ def subsidy_liability(share):
     return convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if amount >= 0 else None
 
 
-def operating_roi(first, last):
+def operating_roi(first, last, *, include_platform_service_fees=False):
     zone = timezone.get_current_timezone()
     start = timezone.make_aware(datetime.combine(first, time.min), zone)
     end = timezone.make_aware(datetime.combine(last + timedelta(days=1), time.min), zone)
+    fee_cost, fee_fields = 0, {}
+    if include_platform_service_fees:
+        from orders.platform_service_fee_period import fee_date_range
+
+        fees = fee_date_range(first, last)
+        raw_fee = fees['net_coin_hundredths']
+        fee_cost = raw_to_fen(raw_fee, COIN_HUNDREDTHS) if raw_fee is not None else None
+        fee_fields['platform_service_fee'] = {
+            **fees, 'cost_fen': fee_cost,
+            'conversion_remainder_coin_hundredths': (raw_fee - fee_cost * COIN_HUNDREDTHS_PER_FEN
+                                                     if fee_cost is not None else None),
+        }
     from .roi_period import ordinary_negotiation_cost, period_revenue, points_negotiation_cost, service_payment_cost
     revenue = period_revenue(start, end)
     net_consumption = raw_to_fen(revenue['net_units']) if revenue['net_units'] is not None else None
@@ -879,10 +891,11 @@ def operating_roi(first, last):
     from .continuation_roi import continuation_reward_cost
     continuation_units, invalid_continuation_rewards = continuation_reward_cost(start, end)
     continuation_cost = raw_to_fen(continuation_units)
-    complete = (net_consumption is not None and not cost_review and not unknown and not unknown_referral
+    complete = (net_consumption is not None and fee_cost is not None and not cost_review and not unknown and not unknown_referral
                 and not unknown_subsidy and not invalid_continuation_rewards and not unconfirmed
                 and not invalid_salary and not missing_ad_dates)
-    total_cost = provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost + salary_cost + ad_spend + other_cost if complete else None
+    total_cost = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
+                  + salary_cost + ad_spend + other_cost + fee_cost) if complete else None
     profit = net_consumption - total_cost if total_cost is not None else None
     warnings = []
     if revenue['invalid_order_ids']:
@@ -899,6 +912,8 @@ def operating_roi(first, last):
         warnings.append('部分订单的平台补贴支出无法由现有凭证证明，经营ROI待核对')
     if invalid_continuation_rewards:
         warnings.append('部分续单奖励凭证与钱包流水不一致，经营ROI待核对')
+    if fee_cost is None:
+        warnings.append('平台服务费计提或冲回凭证待核对，期间成本和经营 ROI 暂不可用')
     if unconfirmed:
         warnings.append('查询范围内存在未确认薪资月份；提供有明确人员安排的暂估结果，不将未知薪资当作零成本')
     if invalid_salary:
@@ -907,9 +922,10 @@ def operating_roi(first, last):
         warnings.append('查询范围内部分日期尚未录入投流成本；未投放请明确录入0元，缺失不视为已核对0成本')
     if ad_spend == 0:
         warnings.append('投流成本为0，净消费/投流指标不计算比值')
-    provisional_complete = (net_consumption is not None and not cost_review and not unknown and not unknown_referral
+    provisional_complete = (net_consumption is not None and fee_cost is not None and not cost_review and not unknown and not unknown_referral
                             and not unknown_subsidy and not invalid_continuation_rewards and not invalid_salary and not missing_ad_dates)
-    provisional_total = provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost + estimated_salary_cost + ad_spend + other_cost if provisional_complete else None
+    provisional_total = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
+                         + estimated_salary_cost + ad_spend + other_cost + fee_cost) if provisional_complete else None
     provisional_profit = net_consumption - provisional_total if provisional_total is not None else None
     partial_settlements = []
     verified_settlements = []
@@ -960,6 +976,7 @@ def operating_roi(first, last):
                           'verified_provider_settlement_evidence': verified_settlements,
                           'verified_provider_settlement_evidence_scope': '仅列本次查询适配且已核实的积分服务订单；期间入账按钱包流水时间，待结算和结算状态按查询时现状，不代表全店汇总或历史期末余额',
                           'salary_cost_fen': None if unconfirmed or invalid_salary else salary_cost,
+                          **fee_fields,
                           'ad_spend_fen': ad_spend, 'other_cost_fen': other_cost, 'total_cost_fen': total_cost,
                           'profit_fen': profit, 'roi': profit / total_cost if total_cost else None,
                           'realized_shop_income_fen': shop_income, 'order_count': len(revenue['order_ids']),
@@ -981,7 +998,8 @@ def operating_roi(first, last):
                             'salary_unconfirmed_months': unconfirmed, 'invalid_salary_months': invalid_salary,
                             'missing_ad_dates': missing_ad_dates},
             'daily': [{'day': day, **values} for day, values in sorted(daily.items())], 'warnings': warnings,
-            'basis': {'operating': '(期间净消费－陪玩成本－推荐分佣－续单奖励－平台补贴－赠送及赔付成本－员工薪资－投流费－其他已录成本)÷总成本',
+            'basis': {'operating': ('(期间净消费－陪玩成本－推荐分佣－续单奖励－平台补贴－赠送及赔付成本－员工薪资－投流费－其他已录成本'
+                                    + ('－平台服务费' if include_platform_service_fees else '') + ')÷总成本'),
                       'orders': '付款和退款分别按各自发生时间归属；模拟直付订单不计入',
                       'provider_cost': '按付款时可证明的收益快照确认应付成本；已接通的协商退款在退款日冲减实际承担，其他无法核对的成本标记待核对',
                       'salary': '已确认用快照，未确认提供明确标注暂估；仅底薪按当月日历天数累计整数分摊，绩效和提成按真实业绩日，历史快照不随方案改变',

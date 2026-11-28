@@ -2,7 +2,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.db import InterfaceError
-from django.test import override_settings
+from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 from rest_framework_simplejwt.tokens import AccessToken
@@ -298,6 +298,128 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             missing = self.ok(self.client.get(path, {'month': later.strftime('%Y-%m')}))
             self.assertEqual((missing['status'], missing['net_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
+
+    def test_operating_roi_includes_authorized_fee_after_summing_period_hundredths(self):
+        self.exercise_operating_fee_cost()
+
+    @skipUnlessDBFeature('has_select_for_update')
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
+    def test_operating_roi_adds_the_fee_once_to_each_complete_cost_total(self):
+        self.exercise_operating_fee_cost(verify_totals=True)
+
+    def exercise_operating_fee_cost(self, *, verify_totals=False):
+        from console.models import BusinessDictionaryItem, SalaryPlan
+        from console.payroll_models import PayrollEventBarrier
+        from console.test_operating_workflow import seed_payroll_fixture
+        from stores.db import transaction
+        from wallet.models import SystemConfig, get_platform_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        if verify_totals:
+            seed_payroll_fixture()
+            PayrollEventBarrier.objects.get_or_create(pk=1)
+        self.authorize_store()
+        self.service.price = 2560
+        self.service.save(update_fields=['price'])
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
+        Wallet.objects.filter(account=self.accounts[self.provider.pk]).update(coin_units_per_coin=100)
+        Wallet.objects.filter(user=self.provider).update(coin_units_per_coin=100)
+        Wallet.objects.filter(user=self.boss).update(coin_units_per_coin=100, balance=500000)
+        orders = []
+        for _ in range(2):
+            order_id, _ = self.prepare()
+            with store_context(self.store):
+                self.assertTrue(process_order(order_id))
+            orders.append(Order.objects.get(pk=order_id))
+        day = timezone.localdate(orders[-1].settled_at)
+        first = timezone.localdate(orders[0].transactions.get(tx_type='PAY').created_at)
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'roi:view', 'salary:view', 'salary:edit', 'salary:confirm', 'cost:edit']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        if verify_totals:
+            position = BusinessDictionaryItem.objects.get(type='SALARY_POSITION', code='OPERATIONS')
+            plan = SalaryPlan.objects.create(position=position, name='隔离费用成本零薪资')
+            days = [first + timedelta(days=offset) for offset in range((day - first).days + 1)]
+            for month in sorted({item.strftime('%Y-%m') for item in days}):
+                result = self.client.post('/api/admin/salary-assignments/', {
+                    'month': month, 'account': self.accounts[self.staff.pk].pk, 'plan': plan.pk,
+                }, format='json')
+                self.assertEqual((result.status_code, result.data['code']), (201, 0), result.data)
+                preview = self.ok(self.client.get('/api/admin/payroll/preview/', {'month': month}))
+                self.ok(self.client.post('/api/admin/payroll/confirm/', {
+                    'month': month, 'fingerprint': preview['fingerprint'],
+                }, format='json'))
+            ad = BusinessDictionaryItem.objects.get(type='COST_CATEGORY', code='AD_SPEND')
+            channel = BusinessDictionaryItem.objects.get(type='AD_CHANNEL', code='UNKNOWN')
+            for item in days:
+                result = self.client.post('/api/admin/operating-costs/', {
+                    'day': item.isoformat(), 'category': ad.pk, 'channel': channel.pk, 'amount_fen': 0,
+                    'note': '隔离成本核对：当日未投流', 'client_request_id': f'fee-cost-ad-{item.isoformat()}',
+                }, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+
+        path = '/api/admin/operating-roi/'
+        params = {'start_date': first.isoformat(), 'end_date': day.isoformat()}
+        before = self.ok(self.client.get(path, params))
+        self.assertNotIn('platform_service_fee', before['operating'])
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        result = self.ok(self.client.get(path, params))
+        fee = result['operating']['platform_service_fee']
+        self.assertEqual((fee['status'], fee['net_coin_hundredths'], fee['cost_fen'],
+                          fee['conversion_remainder_coin_hundredths']), ('VERIFIED', 512, 51, 2))
+        with override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=False):
+            historical = self.ok(self.client.get(path, params))
+            self.assertEqual(historical['operating']['platform_service_fee'], fee)
+        if verify_totals:
+            for view in ('operating', 'provisional'):
+                self.assertTrue(before[view]['complete'], before)
+                self.assertEqual(result[view]['total_cost_fen'], before[view]['total_cost_fen'] + 51)
+                self.assertEqual(result[view]['profit_fen'], before[view]['profit_fen'] - 51)
+        prior_day = (first - timedelta(days=1)).isoformat()
+        early = self.ok(self.client.get(path, {'start_date': prior_day, 'end_date': prior_day}))
+        self.assertEqual(early['operating']['platform_service_fee']['net_coin_hundredths'], 0)
+        with transaction.atomic():
+            orders[0].platform_service_fees.all().delete()
+            unknown = self.ok(self.client.get(path, params))
+            fee = unknown['operating']['platform_service_fee']
+            self.assertEqual((fee['status'], fee['cost_fen'], fee['verified_accrued_coin_hundredths']),
+                             ('REVIEW', None, 256))
+            self.assertIsNone(unknown['provisional']['total_cost_fen'])
+            transaction.set_rollback(True)
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=False)
+    def test_operating_roi_keeps_previous_scope_when_no_fee_has_been_recorded(self):
+        self.authorize_store()
+        order_id, _ = self.prepare()
+        self.settle(order_id)
+        order = Order.objects.get(pk=order_id)
+        self.assertFalse(order.platform_service_fees.exists())
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'roi:view', 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        day = timezone.localdate(order.settled_at).isoformat()
+        result = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))
+        self.assertNotIn('platform_service_fee', result['operating'])
+
+    def test_operating_roi_recognizes_reversed_fee_on_actual_refund_day(self):
+        fee, _, _ = self.exercise_late_legacy_refund(separate_refund_month=True)
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'roi:view']
+        role.save(update_fields=['permissions'])
+        self.login(self.staff)
+        first = fee.reversals.order_by('refunded_at').first()
+        day = timezone.localdate(first.refunded_at).isoformat()
+        result = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))
+        cost = result['operating']['platform_service_fee']
+        self.assertEqual((cost['status'], cost['net_coin_hundredths'], cost['cost_fen']), ('VERIFIED', -400, -40))
 
     def test_period_fee_rejects_a_new_settlement_between_candidate_reads(self):
         from orders.platform_service_fee_period import _period_candidates
