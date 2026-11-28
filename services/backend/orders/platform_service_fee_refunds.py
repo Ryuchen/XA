@@ -238,8 +238,11 @@ def fee_after_refunds(fee):
     from .platform_service_fee_evidence import accrued_amount
 
     try:
-        if accrued_amount(fee) is None:
+        original_fee = accrued_amount(fee)
+        if original_fee is None:
             return None, 'ACCRUAL_EVIDENCE_UNVERIFIED'
+        if fee.cancellation_refund_id:
+            return original_fee, None
         facts, complete = _verified_history(fee)
     except (SettlementError, ValidationError, ValueError):
         return None, 'REFUND_EVIDENCE_UNVERIFIED'

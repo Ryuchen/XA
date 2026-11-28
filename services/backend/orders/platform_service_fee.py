@@ -62,11 +62,12 @@ def _authorization(store, payment, settled_at):
         return {}, 'LICENSE_UNCONFIRMED'
 
 
-def _accrue(store, order, payment, settled_at, *, original, net_original, addon_settlement=None):
+def _accrue(store, order, payment, settled_at, *, original, net_original, addon_settlement=None, cancellation_refund=None):
     prior = PlatformServiceFeeAccrual.objects.filter(payment=payment).first()
     if prior:
         if (prior.order_id != order.pk or prior.settled_at != settled_at
-                or prior.addon_settlement_id != getattr(addon_settlement, 'pk', None)):
+                or prior.addon_settlement_id != getattr(addon_settlement, 'pk', None)
+                or prior.cancellation_refund_id != getattr(cancellation_refund, 'pk', None)):
             raise SettlementError('原付款已有平台服务费凭证，须核对结算记录')
         return
 
@@ -90,6 +91,7 @@ def _accrue(store, order, payment, settled_at, *, original, net_original, addon_
                 reason = 'FEE_PRECISION_UNVERIFIED'
 
     PlatformServiceFeeAccrual.objects.create(order=order, payment=payment, addon_settlement=addon_settlement,
+        cancellation_refund=cancellation_refund,
         original_coin_hundredths=original, net_original_coin_hundredths=net_original,
         fee_coin_hundredths=amount, rate_bps=RATE_BPS,
         policy_version=POLICY_VERSION, settled_at=settled_at, recorded_at=timezone.now(), license_reference=terms.get('id', ''),
@@ -402,6 +404,7 @@ class PlatformServiceFeeView(APIView):
     default_perm = ('order:view', 'order:platform_fee_view')
 
     def get(self, request, order_id):
+        from .platform_service_fee_cancellation import CANCELLATION_MARKER
         from .platform_service_fee_refunds import fee_after_refunds
 
         if not current_store() or request.account._state.db != current_database():
@@ -418,6 +421,10 @@ class PlatformServiceFeeView(APIView):
                     'fee_coins': whole_coins(amount), 'fee_coin_hundredths': amount,
                     'settled_at': fee.settled_at, 'payment_id': fee.payment_id, 'review_reason': reason,
                     'coin_units_per_coin': COIN_HUNDREDTHS}
+            if fee.cancellation_refund_id:
+                data.update(settled_at=None, refund_id=fee.cancellation_refund_id, refunded_at=fee.settled_at)
+        elif order.refund_records.filter(benefit_effects__has_key=CANCELLATION_MARKER).exists():
+            data.update(status='REVIEW', fee_coin_hundredths=None, review_reason='CANCELLATION_FEE_UNVERIFIED')
         addons = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
             'intent', 'buyer_transaction__wallet')) if fees and order.settled_at else []
         if addons or any(item.addon_settlement_id is not None or item.payment.order_id != order.pk for item in fees):

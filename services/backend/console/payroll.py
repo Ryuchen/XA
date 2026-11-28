@@ -928,8 +928,10 @@ class OperatingRoiView(APIView):
         include_fees = (current_store() is not None and request.account._state.db == current_database()
                         and {'order:view', 'order:platform_fee_view'}.issubset(get_account_permissions(request.account)))
         if include_fees and not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
-            from orders.models import PlatformServiceFeeAccrual
+            from orders.models import OrderRefund, PlatformServiceFeeAccrual
+            from orders.platform_service_fee_cancellation import CANCELLATION_MARKER
 
-            include_fees = PlatformServiceFeeAccrual.objects.exists()
+            include_fees = (PlatformServiceFeeAccrual.objects.exists()
+                            or OrderRefund.objects.filter(benefit_effects__has_key=CANCELLATION_MARKER).exists())
         return Response({'code': 0, 'data': operating_roi(first, last, include_platform_service_fees=include_fees)},
                         headers={'Cache-Control': 'no-store'})

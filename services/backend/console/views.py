@@ -3611,6 +3611,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             update_fields=['cancel_reason', 'payment_status', 'refunded_at'],
             allow_settled_refund=action == OrderStatusLog.Action.REFUND,
         )
+        from orders.platform_service_fee_cancellation import record_full_cancellation
+        record_full_cancellation(order)
         # Refund and cancel share this commit boundary. Never announce a state
         # that an enclosing transaction may still roll back.
         transaction.on_commit(lambda: notify_order_update(order))

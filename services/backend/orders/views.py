@@ -2501,6 +2501,8 @@ class CancelOrderView(APIView):
                 if record_receipt:
                     record_sources(order, refund_fact['refund'])
                     refund = verify_paid_cancellation(order, request.account, key, reason)
+                    from .platform_service_fee_cancellation import record_full_cancellation
+                    record_full_cancellation(order)
                     data = dict(OrderSerializer(order, context={'request': request}).data)
                     data.update(client_request_id=key, wallet_credit=wallet_credit(refund))
                     stored_response = fund_success(request, SCOPE, msg=success_msg, data=data)

@@ -105,6 +105,10 @@ def accrued_amount(fee):
     from .platform_service_fee_points import fee_for_settled_points
 
     order, payment = fee.order, fee.payment
+    if fee.cancellation_refund_id:
+        from .platform_service_fee_cancellation import accrued_cancellation_amount
+
+        return accrued_cancellation_amount(fee) if fee.policy_version == POLICY_VERSION and fee.rate_bps == RATE_BPS else None
     if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
             or fee.settled_at != order.settled_at or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
             or not accrued_license_matches(fee)):

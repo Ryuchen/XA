@@ -17,6 +17,7 @@ from wallet.models import Transaction
 
 from .models import Order, OrderAddonPayment, OrderAddonRefund, OrderRefund, PlatformServiceFeeAccrual, PlatformServiceFeeReversal
 from .platform_service_fee import COIN_HUNDREDTHS, _addon_fee_scope, whole_coins
+from .platform_service_fee_cancellation import CANCELLATION_MARKER
 from .platform_service_fee_evidence import accrued_amount
 from .platform_service_fee_refunds import _verified_history
 from .settlement import SettlementError
@@ -77,15 +78,20 @@ def _period_candidates(complete_months, start, end):
                        .values_list('pk', 'settled_at'))
         recorded = list(PlatformServiceFeeAccrual.objects.filter(settled_at__gte=start, settled_at__lt=end)
                         .order_by('pk').values_list('order_id', 'pk', 'settled_at', 'fee_coin_hundredths'))
+        cancellations = list(OrderRefund.objects.filter(benefit_effects__has_key=CANCELLATION_MARKER).filter(
+            Q(customer_transaction__created_at__gte=start, customer_transaction__created_at__lt=end)
+            | Q(customer_transaction__isnull=True, created_at__gte=start, created_at__lt=end)
+        ).order_by('pk').values_list('order_id', 'pk', 'customer_transaction_id', 'customer_transaction__created_at',
+                                    'customer_transaction__amount', 'customer_transaction__coin_units_per_coin', 'amount'))
         late = _late_return_events(settled, start, end)
         adjustments = list(PlatformServiceFeeReversal.objects.filter(
             Q(refund_month__in=complete_months) | Q(refunded_at__gte=start, refunded_at__lt=end)
         ).order_by('pk').values_list('accrual__order_id', 'pk', 'refund_month', 'refunded_at',
                                     'reversed_fee_coin_hundredths'))
-    charge_orders = {row[0] for row in charges} | {row[0] for row in recorded}
+    charge_orders = {row[0] for group in (charges, recorded, cancellations) for row in group}
     returned_orders = {row[0] for events in (*late, adjustments) for row in events}
     refund_review_orders = {row[0] for events in (late[1], late[3]) for row in events}
-    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, late, adjustments)
+    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, late, adjustments)
 
 
 def _reversed_in_period(order, fees, start, end):

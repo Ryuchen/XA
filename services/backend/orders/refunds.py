@@ -920,6 +920,8 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         order = transition(order.pk,'CANCELLED',operator=operator,operator_account=operator_account,action='REFUND',
             reason=reason,side_effect=effect,allow_settled_refund=True,
             update_fields=['cancel_reason','payment_status','refunded_at'])
+        from .platform_service_fee_cancellation import record_full_cancellation
+        record_full_cancellation(order)
         refresh_escort_status(provider_ids=[order.provider_id,*order.providers.values_list('provider_id',flat=True)],
             account_ids=[order.provider_account_id,*order.providers.values_list('provider_account_id',flat=True)],exclude_order_ids=[order.pk])
     schedule_refund_notices(order, amount, partial=partial)

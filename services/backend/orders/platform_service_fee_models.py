@@ -13,6 +13,7 @@ class PlatformServiceFeeAccrual(models.Model):
     payment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='platform_service_fee')
     addon_settlement = models.OneToOneField('orders.OrderAddonSettlement', on_delete=models.PROTECT,
                                             related_name='platform_service_fee', null=True, blank=True)
+    cancellation_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT, related_name='+', null=True)
     original_coin_hundredths = models.PositiveBigIntegerField(null=True)
     net_original_coin_hundredths = models.PositiveBigIntegerField(null=True)
     fee_coin_hundredths = models.PositiveBigIntegerField(null=True)
@@ -42,6 +43,9 @@ class PlatformServiceFeeAccrual(models.Model):
                 | models.Q(original_coin_hundredths__isnull=False,
                            net_original_coin_hundredths__lte=models.F('original_coin_hundredths'))
             ), name='platform_service_fee_net_basis_valid'),
+            models.CheckConstraint(condition=(models.Q(cancellation_refund__isnull=True)
+                | models.Q(addon_settlement__isnull=True, status__in=['NOT_DUE', 'REVIEW'])),
+                name='platform_fee_cancellation_shape'),
         ]
 
 

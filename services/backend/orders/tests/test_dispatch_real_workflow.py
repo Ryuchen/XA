@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from unittest import skipUnless
+from unittest.mock import patch
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
@@ -1412,10 +1413,12 @@ class DispatchRealWorkflowTest(APITestCase):
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 100000)
         self.assertEqual(Transaction.objects.filter(order=order, tx_type='REFUND').count(), 1)
 
-    @override_settings(PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
+    @override_settings(PRESTART_SCOPE_SNAPSHOT_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_staff_cancel_of_paid_pending_order_verifies_hundredth_refund(self):
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import period_revenue
+        from orders.settlement import SettlementError
+        from stores.db import transaction
 
         Wallet.objects.filter(user=self.boss).update(account=self.boss_account, coin_units_per_coin=100, balance=1000000)
         quote = self.quote()
@@ -1428,6 +1431,13 @@ class DispatchRealWorkflowTest(APITestCase):
         payment = order.transactions.get(tx_type='PAY')
         self.assertEqual((payment.amount, payment.coin_units_per_coin), (-100000, 100))
         url = f'/api/admin/orders/{order.pk}/cancel/'
+        with patch('orders.platform_service_fee_cancellation._accrue', side_effect=SettlementError('隔离计费记录写入失败')):
+            failed = self.client.post(url, {'reason': '隔离取消待接单主单'}, format='json')
+        self.assertNotEqual(failed.data['code'], 0, failed.data)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ('PENDING', 'PAID'))
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_after)
+        self.assertFalse(order.refund_records.exists())
         cancelled = self.client.post(url, {'reason': '隔离取消待接单主单'}, format='json')
         self.assertEqual(cancelled.data['code'], 0, cancelled.data)
         order.refresh_from_db()
@@ -1438,6 +1448,36 @@ class DispatchRealWorkflowTest(APITestCase):
         self.assertEqual(period_revenue(payment.created_at, credit.created_at + timedelta(seconds=1))['net_units'], 0)
         self.assertNotEqual(self.client.post(url, {}, format='json').data['code'], 0)
         self.assertEqual(order.transactions.filter(tx_type='REFUND').count(), 1)
+        self.assertIsNone(order.settled_at)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.status, fee.original_coin_hundredths,
+                          fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         (payment.pk, 'NOT_DUE', 100000, 0, 0))
+        self.assertEqual(fee.cancellation_refund_id, refund.pk)
+        self.assertEqual(fee.settled_at, credit.created_at)
+        self.assertFalse(fee.reversals.exists())
+
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        detail_path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+        period_path = '/api/admin/orders/platform-service-fees/'
+        month = {'month': timezone.localdate(credit.created_at).strftime('%Y-%m')}
+        with override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=False):
+            detail = self.client.get(detail_path).data['data']
+            self.assertEqual((detail['status'], detail['fee_coins'], detail['settled_at'], detail['refund_id']),
+                             ('NOT_DUE', 0, None, refund.pk))
+            self.assertEqual(self.client.get(period_path, month).data['data']['net_coin_hundredths'], 0)
+            with transaction.atomic():
+                order.refund_records.filter(pk=refund.pk).update(amount=refund.amount - 1)
+                self.assertIsNone(self.client.get(detail_path).data['data']['fee_coin_hundredths'])
+                self.assertIsNone(self.client.get(period_path, month).data['data']['net_coin_hundredths'])
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                order.platform_service_fees.filter(pk=fee.pk).delete()
+                self.assertIsNone(self.client.get(period_path, month).data['data']['net_coin_hundredths'])
+                self.assertEqual(self.client.get(detail_path).data['data']['status'], 'REVIEW')
+                transaction.set_rollback(True)
 
     @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
     @skipUnless(os.environ.get('XA_STAFF_TEAM_ASSIGN_FORMAL') == '1',

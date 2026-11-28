@@ -2903,7 +2903,37 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((source.amount, source.refunded_amount), (180000, 180000))
         buyer.refresh_from_db()
         self.assertEqual(buyer.balance, initial)
-        self.assertFalse(order.platform_service_fees.exists())
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.status, fee.payment_id, fee.cancellation_refund_id, fee.original_coin_hundredths,
+                          fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         ('NOT_DUE', order.precise_settlement.payment_id, order.refund_records.get().pk, 200000, 0, 0))
+
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_prestart_continuation_full_refund_records_zero_without_changing_the_parent_fee(self):
+        from orders.models import OrderContinuation
+        from orders.tasks import award_continuations
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True, before_start=True)
+        claim = OrderContinuation.objects.get(pk=claim_id)
+        parent_fee = claim.original_order.platform_service_fees.get()
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}/refund/'
+        token = self.ok(self.client.get(path.replace('/refund/', '/refund-preview/')))['plan_token']
+        payload = {'reason': '续单开工前全退', 'plan_token': token, 'client_request_id': 'cancel-unstarted-renewal'}
+        first = self.ok(self.client.post(path, payload, format='json'))
+        second = self.ok(self.client.post(path, payload, format='json'))
+        self.assertEqual(first['refund_summary']['records'], second['refund_summary']['records'])
+        fee = order.platform_service_fees.get()
+        refund = order.refund_records.get()
+        self.assertEqual((fee.status, fee.payment_id, fee.cancellation_refund_id, fee.fee_coin_hundredths),
+                         ('NOT_DUE', order.transactions.get(tx_type='PAY').pk, refund.pk, 0))
+        self.assertEqual(refund.customer_transaction.amount, 189000)
+        parent_fee.refresh_from_db()
+        self.assertEqual((parent_fee.status, parent_fee.fee_coin_hundredths), ('ACCRUED', 100))
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 0)
+        self.assertEqual(award_continuations(), 0)
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
@@ -3337,7 +3367,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
         return order, payment
 
-    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False, vip_price=None):
+    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False, vip_price=None, before_start=False):
         from wallet.models import get_platform_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -3377,6 +3407,8 @@ class MaturedSettlementRealTest(APITestCase):
         path = f'/api/orders/orders/{order.pk}/continuation/'
         claim = self.ok(self.client.post(path, {'original_order_id': original.pk,
             'client_request_id': 'precise-continuation-submit'}, format='json'))
+        if before_start:
+            return order, path, claim['id']
         self.finish(order)
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()

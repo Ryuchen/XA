@@ -2968,6 +2968,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
             LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
             CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+            ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
             ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
         orders = {}
@@ -3065,6 +3066,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                       .values_list('amount', 'refunded_amount')), [(10000, 10000)])
                 self.assertEqual(order.status_logs.filter(action='CANCEL').count(), 1)
                 self.assertEqual(CustomerCancellationNotice.objects.filter(order=order, refund=refund, message__isnull=False).count(), 1)
+                fee = order.platform_service_fees.get()
+                self.assertEqual((fee.payment.coin_units_per_coin, fee.cancellation_refund_id,
+                                  fee.original_coin_hundredths, fee.fee_coin_hundredths), (10, refund.pk, 100000, 0))
+                self.assertEqual(fee.settled_at, tx.created_at)
 
     def test_staff_pending_order_cancellation_waits_and_replays_only_with_cancel_permission(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -3091,6 +3096,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
             ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
             LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False,
+            ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
             ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
         orders = {}
@@ -3216,6 +3222,18 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                  [operator.pk])
                 self.assertEqual(DefaultPaymentSource.objects.get(snapshot__order=order).refunded_amount, 10000)
                 self.assertEqual(AdminAuditLog.objects.filter(resource='order-cancellation', object_id=str(order_id)).count(), 1)
+                fee = order.platform_service_fees.get()
+                self.assertEqual((fee.payment.coin_units_per_coin, fee.cancellation_refund_id,
+                                  fee.original_coin_hundredths, fee.fee_coin_hundredths), (10, refund.pk, 100000, 0))
+                self.assertEqual(fee.settled_at, tx.created_at)
+                if units == 100:
+                    from orders.platform_service_fee_evidence import accrued_amount
+
+                    with transaction.atomic():
+                        Transaction.objects.filter(pk=tx.pk).update(coin_units_per_coin=10, amount=tx.amount // 10,
+                            balance_before=tx.balance_before // 10, balance_after=tx.balance_after // 10)
+                        self.assertIsNone(accrued_amount(order.platform_service_fees.get()))
+                        transaction.set_rollback(True)
 
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
