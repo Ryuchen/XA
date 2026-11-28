@@ -1,6 +1,6 @@
 """Authoritative online license status; does not yet provide offline caching."""
 from django.db import transaction
-from django.db.models import Count, Exists, F, OuterRef, Subquery
+from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
@@ -13,7 +13,7 @@ MAX_GRACE_DAYS = 999999999
 
 
 def _activated_grants(store):
-    return (StoreLicenseCode.objects.filter(store=store, activated_at__isnull=False, voided_at__isnull=True)
+    return (StoreLicenseCode.objects.filter(store=store, activated_at__isnull=False)
             .annotate(effective_at=Greatest(F('starts_at'), F('activated_at'))))
 
 
@@ -23,7 +23,7 @@ def status_for_store(store, *, now=None):
     default_days = 7 if default_days is None else default_days
     override = StoreLicenseSettings.objects.filter(store=store).values_list('grace_days_override', flat=True).first()
     grace_days = default_days if override is None else override
-    activated = _activated_grants(store)
+    activated = _activated_grants(store).filter(voided_at__isnull=True)
     current = activated.filter(effective_at__lte=now).order_by('-effective_at', '-activated_at', '-id').first()
     future = activated.filter(effective_at__gt=now).order_by('effective_at', 'activated_at', 'id').first()
 
@@ -57,6 +57,8 @@ def continuous_renewal_terms(store, *, paid_at, settled_at, settlement_terms):
                                           created_at__gte=OuterRef('activated_at'), created_at__lte=settled_at)
     activation_count = activations.values('license_code_id').annotate(total=Count('pk')).values('total')
     history = list(_activated_grants(store).filter(effective_at__lte=settled_at)
+                   .filter(Q(voided_at__isnull=True) | Q(voided_at__lt=F('activated_at'))
+                           | Q(voided_at__gte=F('effective_at')))
                    .select_related('contract').annotate(activation_proved=Exists(valid_activation),
                                                         activation_count=Subquery(activation_count))
                    .order_by('-effective_at', '-activated_at', '-id'))
@@ -65,7 +67,7 @@ def continuous_renewal_terms(store, *, paid_at, settled_at, settlement_terms):
     chain = []
     successor = None
     for grant in history:
-        if (not grant.activation_proved or grant.activation_count != 1
+        if (grant.voided_at or not grant.activation_proved or grant.activation_count != 1
                 or not grant.contract or grant.contract.store_id != store.pk
                 or grant.effective_at >= grant.ends_at):
             return None

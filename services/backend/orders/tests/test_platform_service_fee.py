@@ -44,7 +44,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             with clock:
                 self.assertTrue(process_order(order_id))
 
-    def authorize_store(self, *, renewal_offset=None):
+    def authorize_store(self, *, renewal_offset=None, renewal_duration=None):
         store = self.store
         actor = PlatformAccount.objects.create(username=f'service-fee-owner-{store.slug}',
                                                phone='13800001115', is_phone_verified=True)
@@ -58,11 +58,13 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             starts_at=now - timedelta(days=1), ends_at=initial_end, backdate_reason='隔离测试')
         _activate_after_verified_store_auth(store=store, actor_id=owner.pk, code=code)
         if renewal_offset is not None:
+            starts_at = initial_end + renewal_offset
             renewal, code = issue(AccessToken(token), store_slug=store.slug, tier='PRO', kind='RENEW',
-                starts_at=initial_end + renewal_offset)
+                starts_at=starts_at, ends_at=starts_at + renewal_duration if renewal_duration else None)
             _activate_after_verified_store_auth(store=store, actor_id=owner.pk, code=code)
         from stores.license_status import status_for_store
-        status = status_for_store(store, now=now + timedelta(days=4))
+        observed = renewal.starts_at + timedelta(seconds=1) if renewal_duration else now + timedelta(days=4)
+        status = status_for_store(store, now=observed)
         self.assertEqual(status['status'], 'ACTIVE', (status['status'], status['current'], status['scheduled']))
         return license_ if renewal_offset is None else (license_, renewal)
 
@@ -165,6 +167,36 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         _, renewal = self.authorize_store(renewal_offset=timedelta())
         order_id, _ = self.prepare()
         renewal.activation_events.update(created_at=timezone.now() + timedelta(days=10))
+        self.settle(order_id)
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+
+    def prepare_two_continuous_renewals(self):
+        initial, interim = self.authorize_store(renewal_offset=-timedelta(hours=2), renewal_duration=timedelta(hours=12))
+        order_id, _ = self.prepare()
+        actor = PlatformAccount.objects.get(username=f'service-fee-owner-{self.store.slug}')
+        activation = interim.activation_events.get()
+        with patch('django.utils.timezone.now', return_value=interim.starts_at + timedelta(minutes=1)):
+            token, _ = issue_tokens(actor, 'SMS', actor.phone)
+            final, code = issue(AccessToken(token), store_slug=self.store.slug, tier='PRO', kind='RENEW',
+                                starts_at=initial.ends_at - timedelta(minutes=30))
+            _activate_after_verified_store_auth(store=self.store, actor_id=activation.actor_id, code=code)
+        return order_id, initial, interim, final, actor
+
+    def test_continuous_renewals_preserve_the_interim_grant(self):
+        order_id, initial, interim, final, _ = self.prepare_two_continuous_renewals()
+        self.settle(order_id)
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertEqual(fee.status, 'ACCRUED')
+        self.assertEqual(fee.license_reference, str(initial.pk))
+        self.assertEqual([terms['id'] for terms in fee.license_terms['intermediate_renewals']], [str(interim.pk)])
+        self.assertEqual(fee.license_terms['settlement_license']['id'], str(final.pk))
+
+    def test_renewal_chain_cannot_skip_an_interim_grant_voided_after_it_began(self):
+        order_id, _, interim, _, actor = self.prepare_two_continuous_renewals()
+        type(interim).objects.filter(pk=interim.pk).update(voided_at=interim.starts_at + timedelta(minutes=2),
+                                                         voided_by=actor, void_reason='隔离异常记录')
         self.settle(order_id)
         fee = Order.objects.get(pk=order_id).platform_service_fees.get()
         self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
