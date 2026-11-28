@@ -90,7 +90,7 @@ def verify_cash_deposit_balance(profile, wallet, store_wallet, *, now=None):
         debit = gap.source_store_transaction
         if timezone.is_naive(debit.created_at) or debit.created_at > now:
             raise ValueError('退款押金直接扣款时间待核对')
-        movements.append((debit.pk, None, -legacy_coin_units_to_hundredths(gap.amount), None, False))
+        movements.append((debit.pk, None, -gap.amount_hundredths, None, False))
 
     deposits = wallet.transactions.filter(tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS,
         deposit_owner_id=profile.account_id, deposit_business_cycle=cycle).exclude(pk__in=debits).select_related('wallet')

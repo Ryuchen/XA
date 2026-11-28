@@ -51,6 +51,19 @@ class RoiPaymentEventsTest(APITransactionTestCase):
 
     def refund_with_cash_deposit_deduction(self, *, refund_units=9000):
         seed_payroll_fixture()
+        profile = self.register_fixture_cash_deposit()
+        self.login(self.boss)
+        order_id = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
+            'provider_id': self.accounts[self.provider.pk].pk, 'client_request_id': 'roi-deposit-order'}, format='json'))['id']
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': image()}, format='multipart'))
+        execution_path, execution_request = self.accept_fixture_refund(order_id, refund_units)
+        execution = self.ok(self.client.post(execution_path, execution_request, format='json'))
+        profile.refresh_from_db()
+        self.assertEqual(profile.deposit_paid, 40000 - (refund_units - 8000))
+        return profile, order_id, execution_path, execution_request, execution
+
+    def register_fixture_cash_deposit(self):
         profile = self.provider.escort_profile
         profile.deposit_mode = 'CASH'
         profile.deposit_paid = 0
@@ -62,18 +75,23 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         self.ok(self.client.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
             'amount': 40000, 'reason': '隔离测试线下押金', 'reference': 'ROI-DEP',
             'client_request_id': 'roi-deposit-topup'}, format='multipart'))
-        self.login(self.boss)
-        order_id = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
-            'provider_id': self.accounts[self.provider.pk].pk, 'client_request_id': 'roi-deposit-order'}, format='json'))['id']
-        self.login(self.provider)
-        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': image()}, format='multipart'))
+        profile.refresh_from_db()
+        return profile
+
+    def accept_fixture_refund(self, order_id, refund_units, *, units=10, finish=False):
         self.login(self.staff)
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {'order_id': order_id,
             'affected_provider_account_ids': [self.accounts[self.provider.pk].pk], 'reason': '押金承担退款',
             'client_request_id': 'roi-deposit-case'}, format='json'))
+        if finish:
+            self.login(self.provider)
+            self.ok(self.client.post(f'/api/orders/orders/{order_id}/complete/',
+                                     {'completion_image': image()}, format='multipart'))
+            self.login(self.staff)
         proposal = self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/negotiation-proposal/", {
             'request_id': 'roi-deposit-plan', 'expected_version': 0, 'refund_units': refund_units,
             'provider_terms': [{'account_id': self.accounts[self.provider.pk].pk, 'retained_units': 0}],
+            **({'coin_units_per_coin': units} if units != 10 else {}),
             'explanation': '收益和押金承担退款'}, format='json'))
         for user in (self.boss, self.provider):
             self.login(user)
@@ -82,10 +100,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         self.login(self.staff)
         execution_path = f"/api/admin/aftersales/{case['id']}/negotiation-execution/"
         execution_request = {'proposal_id': proposal['id'], 'client_request_id': 'roi-deposit-refund'}
-        execution = self.ok(self.client.post(execution_path, execution_request, format='json'))
-        profile.refresh_from_db()
-        self.assertEqual(profile.deposit_paid, 40000 - (refund_units - 8000))
-        return profile, order_id, execution_path, execution_request, execution
+        return execution_path, execution_request
 
     @staticmethod
     def convert_fixture_wallets(buyer, recipient, store):
@@ -372,6 +387,126 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                     transaction.set_rollback(True)
                 self.login(self.boss)
                 self.assertEqual(self.client.post('/api/orders/create/', payload, format='json').data['fundResult']['data'], created)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_full_refund_records_original_cash_debit_when_income_is_short(self):
+        self.exercise_native_cash_debit(available=0)
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_full_refund_uses_pending_and_available_before_cash_deposit(self):
+        self.exercise_native_cash_debit(available=30, finish=True)
+
+    def exercise_native_cash_debit(self, *, available, finish=False):
+        from engagement.tasks import confirm_due_consumption
+        from orders.models import NegotiationExecution, NegotiationProposal
+        from stores.db import transaction
+        from wallet.cash_deposits import verify_cash_deposit_balance
+        from wallet.models import (CashDepositTopup, ProviderReport, RefundDepositDeficit, SystemConfig,
+                                   WALLET_COIN_UNITS_KEY, get_platform_wallet)
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        seed_payroll_fixture()
+        profile = self.register_fixture_cash_deposit()
+        buyer = get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
+        recipient = get_wallet(account=profile.account, user_id=profile.user_id)
+        store = get_platform_wallet()
+        self.convert_fixture_wallets(buyer, recipient, store)
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        if available:
+            role = self.staff.admin_membership.roles.first()
+            role.permissions = [*role.permissions, 'wallet:adjust']
+            role.save(update_fields=['permissions'])
+            self.ok(self.client.post(f'/api/admin/wallets/{recipient.pk}/adjust/', {
+                'amount': available, 'coin_units_per_coin': 100, 'remark': '隔离测试余额调整凭证',
+                'client_request_id': 'roi-native-gap-available'}, format='json'))
+        self.service.price, self.service.commission_rate = 150, 7
+        self.service.save(update_fields=['price', 'commission_rate'])
+        self.login(self.boss)
+        order_id = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
+            'provider_id': profile.account_id, 'expected_amount': 1500, 'coin_units_per_coin': 100,
+            'client_request_id': 'roi-native-precise-gap-order'}, format='json'))['id']
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': image()}, format='multipart'))
+        path, request = self.accept_fixture_refund(order_id, 1500, units=100, finish=finish)
+        signed = NegotiationProposal.objects.get(pk=request['proposal_id'])
+        recipient.refresh_from_db(); buyer.refresh_from_db(); store.refresh_from_db()
+        before = (recipient.balance, buyer.balance, store.balance)
+        due = 105 - available
+        preview = self.ok(self.client.get(path.replace('negotiation-execution', 'negotiation-funding'),
+                                          {'refund_units': 1500, 'coin_units_per_coin': 100}))
+        estimate = preview['providers'][0]
+        self.assertEqual((preview['coin_units_per_coin'], estimate['pending_income_units'],
+                          estimate['wallet_units'], estimate['deposit_units'], estimate['shortfall_units']),
+                         (100, 1395, available, due, 0))
+        with transaction.atomic():
+            original_topup = CashDepositTopup.objects.get(profile=profile)
+            Transaction.objects.filter(pk=original_topup.platform_transaction_id).update(coin_units_per_coin=100)
+            failed = self.client.post(path, request, format='json')
+            self.assertNotEqual(failed.data['code'], 0, failed.data)
+            self.assertFalse(Order.objects.get(pk=order_id).refund_records.exists())
+            self.assertFalse(RefundDepositDeficit.objects.filter(profile=profile).exists())
+            for wallet, balance in zip((recipient, buyer, store), before):
+                wallet.refresh_from_db()
+                self.assertEqual(wallet.balance, balance)
+            transaction.set_rollback(True)
+        executed = self.ok(self.client.post(path, request, format='json'))
+        with override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=False):
+            self.assertEqual(self.ok(self.client.post(path, request, format='json')), executed)
+        current = NegotiationProposal.objects.get(pk=signed.pk)
+        self.assertEqual((current.precise_basis, current.terms_hash), (signed.precise_basis, signed.terms_hash))
+        execution = NegotiationExecution.objects.get(refund__order_id=order_id)
+        share = execution.shares.get()
+        gap = RefundDepositDeficit.objects.get(refund=execution.refund)
+        debit = gap.source_store_transaction
+        profile.refresh_from_db(); recipient.refresh_from_db(); buyer.refresh_from_db(); store.refresh_from_db()
+        self.assertEqual((share.pending_deduction, share.wallet_deduction, share.deposit_deduction, share.coin_units_per_coin),
+                         (1395, available, due, 100))
+        self.assertEqual((gap.amount, gap.coin_units_per_coin, gap.remaining, gap.remaining_coin_units_per_coin,
+                          debit.amount, debit.coin_units_per_coin, debit.deposit_business_cycle),
+                         (due, 100, due, 100, -due, 100, profile.deposit_business_cycle))
+        self.assertEqual((recipient.balance, buyer.balance, store.balance, profile.deposit_paid_hundredths),
+                         (before[0] - available, before[1] + 1500, before[2] - due, 400000 - due))
+        self.assertIsNotNone(verify_cash_deposit_balance(profile, recipient, store))
+        if finish:
+            report = ProviderReport.objects.get(order_id=order_id, provider=self.provider)
+            self.login(self.provider)
+            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                     {'kind': 'RESULT', 'image': image()}, format='multipart'))
+            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+            self.login(self.staff)
+            self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            confirm_due_consumption()
+            self.assertEqual(confirm_due_consumption(), 0)
+            execution.refresh_from_db()
+            self.assertIsNotNone(execution.finalized_at)
+            self.assertEqual((execution.shop_transaction.amount, execution.shop_transaction.coin_units_per_coin), (105, 100))
+            with override_settings(WALLET_HUNDREDTHS_API_ENABLED=True):
+                SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+                detail = self.ok(self.client.get(f'/api/admin/orders/{order_id}/'))
+                returned = detail['refund_summary']['records'][0]
+                self.assertEqual((detail['settlement_status'], returned['wallet_deduction'],
+                                  returned['deposit_deduction'], returned['recovered_amount'],
+                                  returned['recovered_coin_units_per_coin']), ('SETTLED', available, due, 105, 100))
+                self.login(self.provider)
+                summary = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))['refund_summary']
+                self.assertEqual((summary['wallet_deduction'], summary['deposit_deduction'], summary['recovered_amount'],
+                                  summary['net_income'], summary['income_coin_units_per_coin']),
+                                 (available, due, 105, -available, 100))
+                self.assertNotIn('wallet_credit', summary['records'][0])
+                self.login(self.boss)
+                summary = self.ok(self.client.get(f'/api/orders/orders/{order_id}/'))['refund_summary']
+                self.assertEqual((summary['amount'], summary['coin_units_per_coin'],
+                                  summary['records'][0]['wallet_credit']['amount']), (1500, 100, 1500))
+                self.assertNotIn('wallet_deduction', summary['records'][0])
+                self.assertNotIn('deposit_deduction', summary['records'][0])
+            self.login(self.staff)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=debit.pk).update(coin_units_per_coin=10)
+            self.assertNotEqual(self.client.post(path, request, format='json').data['code'], 0)
+            transaction.set_rollback(True)
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

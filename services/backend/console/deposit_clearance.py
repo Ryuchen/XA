@@ -246,7 +246,7 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             invalid = True
             continue
         if (deficit.remaining or not deficit.closed_at or not deficit.account_business_cycle
-                or repaid != legacy_coin_units_to_hundredths(deficit.amount)):
+                or repaid != deficit.amount_hundredths):
             invalid = True
             continue
         record(deficit.closed_at, no_earlier_than=deficit.created_at)

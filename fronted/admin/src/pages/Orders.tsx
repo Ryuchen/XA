@@ -826,7 +826,8 @@ function OrderDetail({
                         </div>
                         {row.refund_summary.recovered_amount != null && (
                           <div>
-                            <dt>累计追回收益</dt>
+                            <dt>{row.refund_summary.records?.some((refund: Row) => refund.deposit_deduction != null)
+                              ? "累计资金追回" : "累计追回收益"}</dt>
                             <dd>
                               {amountToXaCoin(
                                 row.refund_summary.recovered_amount,
@@ -857,6 +858,12 @@ function OrderDetail({
                                   已追回{" "}
                                   {amountToXaCoin(refund.recovered_amount, refund.recovered_coin_units_per_coin)}{" "}
                                   {coinUnit()}
+                                </p>
+                              )}
+                              {refund.deposit_deduction != null && refund.wallet_deduction != null && (
+                                <p>
+                                  可用钱包扣款 {amountToXaCoin(refund.wallet_deduction, refund.recovered_coin_units_per_coin)} {coinUnit()}
+                                  {" · "}现金押金扣款 {amountToXaCoin(refund.deposit_deduction, refund.recovered_coin_units_per_coin)} {coinUnit()}
                                 </p>
                               )}
                             </article>

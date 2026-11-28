@@ -624,7 +624,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             amount = precise_negotiation.request_amount(order, requested, units)
             calculated = preview(order, proposals._scope(order, case), amount)
             result = funding_preview(order, calculated['provider_terms'],
-                                     units=precise_negotiation.terms_unit(calculated['precise_basis']))
+                                     units=precise_negotiation.terms_unit(calculated['precise_basis']),
+                                     precise_basis=calculated['precise_basis'])
             result['refund_units'] = amount
             return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, calculated['precise_basis'],
                 amount_fields=('refund_units',), row_field='providers',

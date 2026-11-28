@@ -136,7 +136,7 @@ def apply_cash_topup_locked(*, topup, profile, platform):
             if verified.pk != deficit.pk:
                 raise ValueError('退款押金缺口原始凭证异常')
             paid = _repaid_hundredths(deficit, platform)
-            if paid + deficit.remaining_hundredths != deficit.amount * COIN_HUNDREDTHS_PER_LEGACY_UNIT or deficit.closed_at:
+            if paid + deficit.remaining_hundredths != deficit.amount_hundredths or deficit.closed_at:
                 raise ValueError('退款押金缺口历史记录不一致')
     available = topup.amount * COIN_HUNDREDTHS_PER_LEGACY_UNIT
     clock = None
@@ -226,7 +226,7 @@ def direct_deficit_debit(deficit, platform, *, lock=False):
             or not deficit.account_business_cycle or tx.deposit_owner_id != deficit.account_id
             or tx.deposit_business_cycle != deficit.account_business_cycle
             or not _valid(tx, kind='DEPOSIT_INCOME', amount=-deficit.amount,
-                          wallet_id=platform.pk, order_id=source.order_id)
+                          wallet_id=platform.pk, order_id=source.order_id, units=deficit.coin_units_per_coin)
             or tx.reversal_of_id or (tx.reversals.select_for_update() if lock else tx.reversals).exists()):
         raise ValueError('退款押金直接扣款凭证异常')
     if platform.coin_units_per_coin == COIN_HUNDREDTHS:
@@ -243,7 +243,7 @@ def _verify_direct_deficit(deficit, platform, *, lock=True):
         'provider_transaction__wallet', 'store_transaction')
     repayments = list(repayments.select_for_update() if lock else repayments)
     paid = sum(income_repayment_hundredths(row) for row in repayments) + _cash_repaid(deficit, platform, lock=lock)
-    if (paid + deficit.remaining_hundredths != deficit.amount * COIN_HUNDREDTHS_PER_LEGACY_UNIT
+    if (paid + deficit.remaining_hundredths != deficit.amount_hundredths
             or bool(deficit.closed_at) != (deficit.remaining == 0)):
         raise ValueError('退款押金缺口余额与还款流水不一致')
     for row in repayments:
@@ -345,7 +345,7 @@ def _verify_deposit_sources(profile, wallet, rows, platform):
             raise ValueError('陪玩押金流水缺少可核对的门店配对凭证')
 
 
-def charge_refund_deposit(*, refund, profile, amount, operator, operator_account):
+def charge_refund_deposit(*, refund, profile, amount, operator, operator_account, units=LEGACY_COIN_UNITS):
     """Post a refund-funded deposit deficit without crediting the provider wallet.
 
     The caller must hold the order/money locks, have locked the provider
@@ -359,10 +359,10 @@ def charge_refund_deposit(*, refund, profile, amount, operator, operator_account
     # the savepoint still rolls back every change made by this primitive.
     with transaction.atomic():
         return _charge_refund_deposit(refund=refund, profile=profile, amount=amount,
-                                      operator=operator, operator_account=operator_account)
+                                      operator=operator, operator_account=operator_account, units=units)
 
 
-def _charge_refund_deposit(*, refund, profile, amount, operator, operator_account):
+def _charge_refund_deposit(*, refund, profile, amount, operator, operator_account, units):
     if not enabled():
         raise ValueError('退款押金缺口功能未启用')
     from orders.refunds import authorized_refund
@@ -371,7 +371,8 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from .models import CashDepositTopup, Wallet
     if (not authorized_refund(operator_account) or not operator_account.is_active or not operator_account.can_login
             or not refund.pk
-            or not profile.pk or not profile.account_id or type(amount) is not int or amount <= 0):
+            or not profile.pk or not profile.account_id or type(amount) is not int or amount <= 0
+            or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
         raise ValueError('退款押金操作人或金额无效')
     # Keep the same order -> refund -> profile lock order as the refund
     # coordinator, including when a points refund has no coin transaction.
@@ -400,6 +401,10 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     allowed_amount = participant.burden if addon else refund.amount
     from orders.points_service_payment import needs_integrated_processing
     points_refund = not addon and needs_integrated_processing(order)
+    if units == COIN_HUNDREDTHS:
+        if addon or points_refund:
+            raise ValueError('当前退款资金尚未接通百分位直接扣押金')
+        allowed_amount = convert_coin_units(allowed_amount, LEGACY_COIN_UNITS, units)
     if points_refund:
         from rest_framework.exceptions import ValidationError as RestValidationError
         from orders.models import PointsNegotiationPosting
@@ -451,7 +456,8 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         platform = get_platform_wallet(for_update=True)
         _verify_direct_deficit(existing, platform)
         if ((existing.addon_refund_id if addon else existing.refund_id) != refund.pk or existing.profile_id != profile.pk
-                or existing.account_id != profile.account_id or existing.amount != amount):
+                or existing.account_id != profile.account_id or existing.amount != amount
+                or existing.coin_units_per_coin != units):
             raise ValueError('退款押金操作凭证与原记录不一致')
         return existing
     from .deposit_cycle import deposit_cycle
@@ -469,6 +475,9 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         raise ValueError('陪玩押金钱包归属不一致') from exc
     wallets = [wallet] if wallet else []
     platform = get_platform_wallet(for_update=True)
+    if units == COIN_HUNDREDTHS:
+        return _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount,
+                                            operator, operator_account, cycle, key)
     if (platform.coin_units_per_coin != LEGACY_COIN_UNITS or profile.deposit_paid_tail_hundredths
             or (wallet and wallet.coin_units_per_coin != LEGACY_COIN_UNITS)):
         raise ValueError('退款直接扣押金的记账单位待核对')
@@ -509,6 +518,48 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         amount=amount, remaining=amount, source_store_transaction=store_tx, source_kind='DIRECT', direct_key=key)
 
 
+def _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount, operator, operator_account, cycle, key):
+    from orders.models import NegotiationExecution
+    from orders.precise_negotiation import cash_deposit_recovery_allowed
+    from .cash_deposits import verify_cash_deposit_balance
+    from .deposit_amounts import deposit_pool_balance, precise_cash_deposit_ready
+
+    execution = NegotiationExecution.objects.select_related('proposal', 'customer_transaction').filter(refund=refund).first()
+    if (not execution or execution.proposal.status != 'ACCEPTED' or execution.operator_id != operator_account.pk
+            or not cash_deposit_recovery_allowed(order, execution.proposal.precise_basis)
+            or not wallet or not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS
+            or (wallet.user_id, wallet.account_id) != (profile.user_id, profile.account_id) or wallet.balance
+            or not platform.is_active or platform.coin_units_per_coin != COIN_HUNDREDTHS
+            or not precise_cash_deposit_ready(profile)):
+        raise ValueError('百分位退款的原协商或现金押金待核对')
+    term = next((row for row in execution.proposal.provider_terms if row['account_id'] == profile.account_id), None)
+    deductions = list(wallet.transactions.filter(order=order, tx_type='REFUND', status='SUCCESS'))
+    if (not term or len(deductions) > 1 or any(
+            debit.coin_units_per_coin != COIN_HUNDREDTHS or debit.amount >= 0
+            or debit.operator_account_id != operator_account.pk or debit.operator_id != operator.pk
+            or debit.balance_after != 0 or debit.balance_after != debit.balance_before + debit.amount
+            or debit.reversal_of_id or debit.reversals.exists() for debit in deductions)
+            or amount - sum(debit.amount for debit in deductions) != term['burden_units'] - term['original_income_units']):
+        raise ValueError('百分位退款的现金押金承担与原确认金额不一致')
+    verify_cash_deposit_balance(profile, wallet, platform)
+    pool = deposit_pool_balance(platform)
+    if amount > profile.deposit_paid_hundredths or amount > pool or platform.balance < pool:
+        raise ValueError('陪玩押金或门店押金资金不足')
+    before = platform.balance
+    platform.balance -= amount
+    platform.save(update_fields=['balance'])
+    profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(
+        profile.deposit_paid_hundredths - amount, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+    profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
+    debit = Transaction.objects.create(wallet=platform, order=order, amount=-amount, coin_units_per_coin=COIN_HUNDREDTHS,
+        deposit_owner_id=profile.account_id, deposit_business_cycle=cycle, tx_type='DEPOSIT_INCOME',
+        balance_before=before, balance_after=platform.balance, operator=operator, operator_account=operator_account,
+        remark=f'退款 {refund.pk} 直接扣陪玩押金')
+    return RefundDepositDeficit.objects.create(refund=refund, profile=profile, account_id=profile.account_id,
+        account_business_cycle=cycle, amount=amount, coin_units_per_coin=COIN_HUNDREDTHS, remaining=amount,
+        remaining_coin_units_per_coin=COIN_HUNDREDTHS, source_store_transaction=debit, source_kind='DIRECT', direct_key=key)
+
+
 def _verify_application(application, *, source, profile):
     if (application.profile_id != profile.pk or application.account_id != profile.account_id
             or application.available_amount != source.amount):
@@ -523,7 +574,7 @@ def _verify_application(application, *, source, profile):
         else:
             verify_income_repayment(row, platform, lock=True)
             paid = _repaid_hundredths(row.deficit, platform)
-            if (paid + row.deficit.remaining_hundredths != row.deficit.amount * COIN_HUNDREDTHS_PER_LEGACY_UNIT
+            if (paid + row.deficit.remaining_hundredths != row.deficit.amount_hundredths
                     or bool(row.deficit.closed_at) != (row.deficit.remaining == 0)):
                 raise ValueError('退款押金缺口余额与还款流水不一致')
     return application.applied_amount
@@ -597,7 +648,7 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         else:
             paid = _repaid_hundredths(deficit, platform)
         remaining_hundredths = deficit.remaining_hundredths
-        if paid + remaining_hundredths != deficit.amount * COIN_HUNDREDTHS_PER_LEGACY_UNIT or deficit.closed_at:
+        if paid + remaining_hundredths != deficit.amount_hundredths or deficit.closed_at:
             raise ValueError('退款押金缺口历史记录不一致')
         amount = min(remaining, convert_coin_units(remaining_hundredths, COIN_HUNDREDTHS, units))
         exact = convert_coin_units(amount, units, COIN_HUNDREDTHS)

@@ -14,7 +14,8 @@ from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
-from .precise_negotiation import FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION, agreement_cycles, exact_terms, terms_unit
+from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION,
+                                  agreement_cycles, cash_deposit_recovery_allowed, exact_terms, terms_unit)
 from .refunds import authorized_refund
 
 
@@ -142,6 +143,8 @@ def prepare_locked(case_id, proposal_id, *, operator):
             verify_locked(order)
     plans = []
     burden_units = terms_unit(proposal.precise_basis)
+    from wallet.refund_deposit import enabled as refund_deposit_enabled
+    exact_cash = refund_deposit_enabled() and cash_deposit_recovery_allowed(order, proposal.precise_basis)
     for term in proposal.provider_terms:
         account_id = term['account_id']
         assignment, profile = assignments[account_id], profiles.get(account_id)
@@ -175,7 +178,7 @@ def prepare_locked(case_id, proposal_id, *, operator):
                     or assignment.provider_business_cycle != assignment.provider_account.business_cycle
                     or not precise_cash_deposit_ready(profile)):
                 raise ValidationError('陪玩百分位钱包、押金或业务周期待核对')
-            deposit_available = 0
+            deposit_available = profile.deposit_paid_hundredths if exact_cash else 0
         if remaining and wallet and wallet.coin_units_per_coin != burden_units:
             raise ValidationError('陪玩钱包的百分位退款承担待核对')
         available = min(remaining, wallet.balance if wallet else 0)
@@ -305,7 +308,7 @@ def verify_execution(execution):
                 or row.original_income != term['original_income_units']
                 or (burden_units == LEGACY_COIN_UNITS and not transfer_evidence and row.original_income != row.assignment.provider_income
                     - prior_addon_deductions.get(row.account_id, 0))
-                or (exact and (row.deposit_deduction or row.retained_income != exact.get('retained_income', 0)
+                or (exact and (row.retained_income != exact.get('retained_income', 0)
                     or row.original_income != exact['provider_income']))
                 or row.burden != term['burden_units']
                 or row.retained_income != term['retained_units']
@@ -326,11 +329,15 @@ def verify_execution(execution):
             raise ValidationError('陪玩钱包扣款凭证异常')
         if row.deposit_deduction:
             if (not deficit or deficit.refund_id != refund.pk or deficit.account_id != row.account_id
-                    or deficit.amount != row.deposit_deduction or deficit.source_kind != 'DIRECT'):
+                    or deficit.amount != row.deposit_deduction or deficit.coin_units_per_coin != burden_units
+                    or deficit.source_kind != 'DIRECT'):
                 raise ValidationError('陪玩押金扣款凭证异常')
             from wallet.models import get_platform_wallet
             from wallet.refund_deposit import _verify_direct_deficit
-            _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
+            try:
+                _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
         elif deficit:
             raise ValidationError('陪玩押金扣款凭证异常')
     allocations = refund.negotiated_allocation
@@ -491,6 +498,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     refund.benefit_effects['negotiation_execution_version'] = 1
     if precise:
         refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
+        if burden_units == COIN_HUNDREDTHS and any(item['deposit_units'] for item in plan['providers']):
+            refund.benefit_effects[CASH_DEPOSIT_RECOVERY_VERSION] = 1
         if proposal.precise_basis.get('fixed_commission'):
             refund.benefit_effects[FIXED_REFUND_VERSION] = 1
         if selected_principal:
@@ -523,8 +532,11 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
                 remark=f'协商退款承担：{order.order_no}')
         if item['deposit_units']:
             from wallet.refund_deposit import charge_refund_deposit
-            deficit = charge_refund_deposit(refund=refund, profile=item['profile'], amount=item['deposit_units'],
-                                            operator=legacy_operator, operator_account=operator)
+            try:
+                deficit = charge_refund_deposit(refund=refund, profile=item['profile'], amount=item['deposit_units'],
+                                                operator=legacy_operator, operator_account=operator, units=burden_units)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
         term = affected[item['account_id']]
         NegotiationExecutionShare.objects.create(execution=execution, assignment=item['assignment'],
             account_id=item['account_id'], original_income=term['original_income_units'], burden=term['burden_units'],

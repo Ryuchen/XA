@@ -20,7 +20,8 @@ class RefundDepositDeficit(models.Model):
     profile = models.ForeignKey('users.EscortProfile', on_delete=models.PROTECT, related_name='refund_deposit_deficits')
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     account_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
-    amount = models.PositiveIntegerField()
+    amount = models.PositiveBigIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     remaining = models.PositiveBigIntegerField()
     remaining_coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, choices=COIN_UNIT_CHOICES)
     source_provider_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+',
@@ -32,6 +33,10 @@ class RefundDepositDeficit(models.Model):
     closed_at = models.DateTimeField(null=True, blank=True)
 
     @property
+    def amount_hundredths(self):
+        return convert_coin_units(self.amount, self.coin_units_per_coin, COIN_HUNDREDTHS)
+
+    @property
     def remaining_hundredths(self):
         return convert_coin_units(self.remaining, self.remaining_coin_units_per_coin, COIN_HUNDREDTHS)
 
@@ -39,10 +44,13 @@ class RefundDepositDeficit(models.Model):
         indexes = [models.Index(fields=['account', 'remaining', 'id'], name='refund_deposit_due_idx')]
         constraints = [models.CheckConstraint(condition=models.Q(amount__gt=0), name='refund_deposit_amount_positive'),
             models.CheckConstraint(condition=(
-                models.Q(remaining_coin_units_per_coin=LEGACY_COIN_UNITS, remaining__lte=models.F('amount')) |
-                models.Q(remaining_coin_units_per_coin=COIN_HUNDREDTHS,
-                         remaining__lte=models.F('amount') * COIN_HUNDREDTHS_PER_LEGACY_UNIT)
-            ), name='refund_deposit_remaining_unit_valid'),
+                models.Q(coin_units_per_coin=LEGACY_COIN_UNITS, remaining_coin_units_per_coin=LEGACY_COIN_UNITS,
+                         remaining__lte=models.F('amount')) |
+                models.Q(coin_units_per_coin=LEGACY_COIN_UNITS, remaining_coin_units_per_coin=COIN_HUNDREDTHS,
+                         remaining__lte=models.F('amount') * COIN_HUNDREDTHS_PER_LEGACY_UNIT) |
+                models.Q(coin_units_per_coin=COIN_HUNDREDTHS, remaining_coin_units_per_coin=COIN_HUNDREDTHS,
+                         source_kind='DIRECT', remaining__lte=models.F('amount'))
+            ), name='refund_deposit_original_and_live_units'),
             models.CheckConstraint(condition=(models.Q(refund__isnull=False, addon_refund__isnull=True) |
                 models.Q(refund__isnull=True, addon_refund__isnull=False)), name='refund_deposit_refund_kind_valid'),
             models.CheckConstraint(condition=(models.Q(source_kind='PAIRED', source_provider_transaction__isnull=False, direct_key__isnull=True) |

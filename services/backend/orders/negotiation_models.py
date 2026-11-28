@@ -223,8 +223,7 @@ class NegotiationExecutionShare(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['execution', 'account'], name='neg_exec_share_account_uniq'),
-            models.CheckConstraint(condition=models.Q(coin_units_per_coin=10)
-                                   | models.Q(coin_units_per_coin=100, deposit_deduction=0),
+            models.CheckConstraint(condition=models.Q(coin_units_per_coin__in=(10, 100)),
                                    name='neg_exec_share_coin_units_valid'),
             models.CheckConstraint(condition=models.Q(burden=models.F('pending_deduction') + models.F('wallet_deduction') + models.F('deposit_deduction')),
                                    name='neg_exec_burden_balanced'),

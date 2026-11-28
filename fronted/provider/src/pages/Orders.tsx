@@ -121,6 +121,8 @@ type Refund = {
   negotiated_provider_burden?: number | null
   negotiated_provider_retained?: number | null
   recovered_amount?: number | null
+  wallet_deduction?: number | null
+  deposit_deduction?: number | null
   net_income?: number | null
   referral_recovered_amount?: number | null
   referral_net_income?: number | null
@@ -286,7 +288,9 @@ export function RefundSummary({ refund }: { refund: Refund }) {
         [
           ["negotiated_provider_burden", "本人协商承担"],
           ["negotiated_provider_retained", "协商时保留收益"],
-          ["recovered_amount", "本人服务收益追回"],
+          ["recovered_amount", refund.deposit_deduction != null ? "本人退款追回" : "本人服务收益追回"],
+          ["wallet_deduction", "本人可用钱包扣款"],
+          ["deposit_deduction", "本人现金押金扣款"],
           ["net_income", "本人服务收益流水净额"],
           ["referral_recovered_amount", "推荐分佣追回"],
           ["referral_net_income", "推荐分佣流水净额"],

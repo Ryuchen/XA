@@ -1026,24 +1026,29 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 recovery_lines = recovery_lines.select_related('wallet', 'reversal_transaction', 'original_transaction')
             lines = list(recovery_lines)
         if detailed:
-            item.update(recovered_amount=(exact.wallet_deduction if exact else None) if commissioned else row.recovered_amount,
+            item.update(recovered_amount=(exact.wallet_deduction + exact.deposit_deduction if exact else None)
+                if commissioned else row.recovered_amount,
                 benefit_effects=row.benefit_effects, negotiated_allocation=row.negotiated_allocation,
                 recovery_lines=[{'original_transaction_id':r.original_transaction_id,'reversal_transaction_id':r.reversal_transaction_id,
                 'wallet_id':r.wallet_id,'account_id':owner_account_id(r.wallet),'tx_type':r.reversal_transaction.tx_type,'amount':r.amount,
                 'coin_units_per_coin':r.reversal_transaction.coin_units_per_coin,'source':r.source} for r in lines])
             if commissioned:
                 item['recovered_coin_units_per_coin'] = COIN_HUNDREDTHS
+                if exact and exact.deposit_deduction:
+                    item.update(wallet_deduction=exact.wallet_deduction, deposit_deduction=exact.deposit_deduction)
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'allocation_id': funding.pk,
                 'receipt_id': funding.receipt_id} if funding else None)
             all_lines.extend(item['recovery_lines'])
         elif provider and commissioned:
             mine = exact if exact and exact.account_id == account.pk else None
-            item.update(recovered_amount=mine.wallet_deduction if mine else None,
+            item.update(recovered_amount=mine.wallet_deduction + mine.deposit_deduction if mine else None,
                 referral_recovered_amount=0 if mine else None,
                 negotiated_provider_burden=mine.burden if mine else None,
                 negotiated_provider_retained=mine.retained_income if mine else None,
                 net_income=((mine.retained_income if mine.settled_at else 0) - mine.wallet_deduction) if mine else None)
+            if mine and mine.deposit_deduction:
+                item.update(wallet_deduction=mine.wallet_deduction, deposit_deduction=mine.deposit_deduction)
         elif provider:
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
@@ -1078,6 +1083,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             negotiated_provider_burden=receipt['negotiated_provider_burden'],
             negotiated_provider_retained=receipt['negotiated_provider_retained'], net_income=receipt['net_income'],
             referral_recovered_amount=0, referral_net_income=0, remaining_frozen_amount=0)
+        if 'deposit_deduction' in receipt:
+            data.update(wallet_deduction=receipt['wallet_deduction'], deposit_deduction=receipt['deposit_deduction'])
     elif provider:
         wallets = evidence['wallets'] if evidence is not None else [r for r in Wallet.objects.filter(pk__in=order.transactions.values('wallet_id')) if owner_account_id(r) == account.pk]
         owned = [r.pk for r in wallets]

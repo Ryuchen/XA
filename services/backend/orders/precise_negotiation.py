@@ -13,6 +13,7 @@ from .settlement import SettlementError, compute_provider_income
 
 FIXED_REFUND_VERSION = 'precise_fixed_refund_version'
 SELECTED_PRINCIPAL_REFUND_VERSION = 'precise_selected_principal_refund_version'
+CASH_DEPOSIT_RECOVERY_VERSION = 'precise_cash_deposit_recovery_version'
 
 
 def applies(order):
@@ -37,6 +38,14 @@ def exact_terms(basis):
 
 def terms_unit(basis):
     return COIN_HUNDREDTHS if exact_terms(basis) else LEGACY_COIN_UNITS
+
+
+def cash_deposit_recovery_allowed(order, basis):
+    full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
+    return bool(isinstance(full, dict) and type(full.get('commission_rate')) is int and full['commission_rate'] > 0
+        and not basis.get('partial_refund') and not basis.get('fixed_commission')
+        and not basis.get('selected_principal') and order.funding_terms is None
+        and order.required_provider_count == 1 and not hasattr(order, 'reservation'))
 
 
 def agreement_cycles(basis):
@@ -237,20 +246,42 @@ def verify_refund(execution):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     expected_refund_ids = {tx.pk}
+    deposit_ids = set()
     if exact:
         from django.conf import settings
         debit = share.wallet_transaction
+        deficit = share.deposit_deficit
+        deposit = deficit.source_store_transaction if deficit else None
         if not execution.accepted_at <= refund.created_at <= tx.created_at <= execution.created_at:
             raise ValidationError('百分位本单退款时间待核对')
-        if bool(debit) != bool(recovery) or (debit and (tx.pk >= debit.pk or execution.created_at > debit.created_at)):
+        if (share.wallet_deduction + share.deposit_deduction != recovery
+                or bool(debit) != bool(share.wallet_deduction) or bool(deposit) != bool(share.deposit_deduction)
+                or debit and (tx.pk >= debit.pk or execution.created_at > debit.created_at)
+                or (effects.get(CASH_DEPOSIT_RECOVERY_VERSION) != 1 if deposit else CASH_DEPOSIT_RECOVERY_VERSION in effects)):
             raise ValidationError('陪玩百分位退款承担流水时间待核对')
         if debit:
             expected_refund_ids.add(debit.pk)
+        last_money = debit or tx
+        if deposit:
+            from wallet.refund_deposit import direct_deficit_debit
+            if (not cash_deposit_recovery_allowed(order, basis) or deficit.refund_id != refund.pk
+                    or (deficit.account_id, deficit.account_business_cycle) != (
+                        share.account_id, share.assignment.provider_business_cycle)
+                    or deficit.amount != share.deposit_deduction or deficit.coin_units_per_coin != COIN_HUNDREDTHS
+                    or deposit.pk <= last_money.pk or deposit.created_at < max(execution.created_at, last_money.created_at)
+                    or deposit.wallet.account_id or not deposit.wallet.user
+                    or deposit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
+                raise ValidationError('百分位现金押金的原协商扣款待核对')
+            try:
+                direct_deficit_debit(deficit, deposit.wallet)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            deposit_ids.add(deposit.pk)
+            last_money = deposit
         shop = execution.shop_transaction
         from wallet.settlement_clocks import receipt, require_clock, verify
         if execution.finalized_at:
             retained = exact.get('retained_income', 0)
-            last_money = debit or tx
             income = share.income_transaction
             report = share.settled_report
             if (not share.settled_at or share.assignment.settled_at != share.settled_at
@@ -288,8 +319,8 @@ def verify_refund(execution):
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
         elif shop or share.income_transaction_id or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
             raise ValidationError('百分位协商未成熟时出现门店流水')
-        if (basis.get('partial_refund') or fixed or selected) and order.transactions.exclude(
-                pk__in={basis['payment_id'], *expected_refund_ids, *settlement_transactions}).exists():
+        if (basis.get('partial_refund') or fixed or selected or deposit) and order.transactions.exclude(
+                pk__in={basis['payment_id'], *expected_refund_ids, *deposit_ids, *settlement_transactions}).exists():
             raise ValidationError('百分位协商退款存在未核对的资金流水')
     expected_status = order.PaymentStatus.REFUNDED if refund.amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     if (not 0 < refund.amount <= order.amount or refund.customer_transaction_id != tx.pk

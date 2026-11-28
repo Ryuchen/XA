@@ -86,20 +86,20 @@ def _read_deposit_deficits(store):
         RefundDepositDeficit.objects.using(store.database_alias)
         .filter(closed_at__isnull=True)
         .order_by('pk')
-        .values_list('pk', 'amount', 'remaining', 'remaining_coin_units_per_coin')
+        .values_list('pk', 'amount', 'remaining', 'coin_units_per_coin', 'remaining_coin_units_per_coin')
     )
     facts = [
         {
             'id': pk, 'type': 'refund_deposit_deficit', 'status': 'OPEN',
             'amount': amount, 'remaining': remaining,
-            **({'coin_units_per_coin': LEGACY_COIN_UNITS, 'remaining_coin_units_per_coin': units}
-               if units != LEGACY_COIN_UNITS else {}),
+            **({'coin_units_per_coin': original_units, 'remaining_coin_units_per_coin': units}
+               if original_units != LEGACY_COIN_UNITS or units != LEGACY_COIN_UNITS else {}),
         }
-        for pk, amount, remaining, units in rows
+        for pk, amount, remaining, original_units, units in rows
     ]
     blockers = [
         _record_blocker('DEPOSIT_DEFICITS_OPEN', 'refund_deposit_deficit', pk)
-        for pk, _amount, _remaining, _units in rows
+        for pk, _amount, _remaining, _original_units, _units in rows
     ]
     return len(facts), facts, blockers, 'VERIFIED'
 
