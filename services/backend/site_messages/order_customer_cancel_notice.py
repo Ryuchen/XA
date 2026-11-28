@@ -105,6 +105,7 @@ def deliver(intent_id):
     from club_accounts.models import ClubAccount
     from engagement.models import PointLedger
     from orders.models import Order, OrderRefund, OrderGrabReceiptProbe
+    from orders.points_grab_review_refund import MARKER as POINTS_STAFF_REFUND
     from orders.points_payment_models import OrderPointsRefund
     from orders.points_service_refund import GRAB_CANCEL_KEYS, points_cutover_refund_ids, verify_refund_history_locked
     from rest_framework.exceptions import ValidationError
@@ -141,9 +142,14 @@ def deliver(intent_id):
         if points and points_valid and refund.pk in points_cutover_refund_ids([refund]):
             try:
                 verified = verify_refund_history_locked(refund.pk)
-                basis = verified.refund.benefit_effects.get(GRAB_CANCEL_KEYS.get(order.required_provider_count))
-                points_valid = (verified.pk == points.pk and isinstance(basis, dict)
-                                and basis.get('cancel_probe_id') == intent.receipt_id)
+                effects = verified.refund.benefit_effects
+                if POINTS_STAFF_REFUND in effects:
+                    points_valid = (verified.pk == points.pk and not intent.receipt_id
+                                    and effects[POINTS_STAFF_REFUND]['audit_id'] == intent.review_audit_id)
+                else:
+                    basis = effects.get(GRAB_CANCEL_KEYS.get(order.required_provider_count))
+                    points_valid = (verified.pk == points.pk and isinstance(basis, dict)
+                                    and basis.get('cancel_probe_id') == intent.receipt_id)
             except ValidationError:
                 points_valid = False
         receipt_valid = (not intent.receipt_id or bool(order and OrderGrabReceiptProbe.objects.filter(

@@ -169,6 +169,11 @@ class GrabReviewActionView(APIView):
             return Response({'code': 400, 'msg': '请填写处理方式、原因和请求编号'}, status=400)
         if data['action'] == 'CANCEL' and not _allowed(request.account, 'order:refund'):
             return Response({'code': 403, 'msg': '无权执行订单退款'}, status=403)
+        from .points_grab_review_refund import recover_original as recover_points_refund
+        if data['action'] == 'CANCEL':
+            recovered = recover_points_refund(request, order_id)
+            if recovered is not None:
+                return recovered
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED and data['action'] == 'CANCEL'
         if not book_enabled:
             return self._apply(request, order_id, data, book_enabled=False)
@@ -178,6 +183,9 @@ class GrabReviewActionView(APIView):
         try:
             return self._apply(request, order_id, data, book_enabled=True)
         except WalletBookWritePaused:
+            recovered = recover_points_refund(request, order_id)
+            if recovered is not None:
+                return recovered
             original = recover_original(request, order_id)
             if original is not None:
                 return original
@@ -207,6 +215,10 @@ class GrabReviewActionView(APIView):
                     if audit.operator_account_id != request.account.pk or body != dict(data):
                         return Response({'code': 409, 'msg': '请求编号已用于其他处理'}, status=409)
                     if data['action'] == 'CANCEL':
+                        from .points_grab_review_refund import recover_original as recover_points_refund
+                        recovered = recover_points_refund(request, order_id)
+                        if recovered is not None:
+                            return recovered
                         if verify_original(order, audit, request, actor) is not None:
                             current_review_staff(actor)
                             request._request._business_audit_recorded = True
@@ -315,7 +327,7 @@ class GrabReviewActionView(APIView):
                             locked, operator=request.legacy_user, operator_account=actor,
                             reason=data['reason'], grab_single_state=state if order.required_provider_count == 1 else None,
                             grab_team_state=state if order.required_provider_count == 2 else None,
-                            opening_intent=opening if not state else None)
+                            opening_intent=opening if not state else None, request_id=data['client_request_id'])
                     else:
                         refund_result = refund_to_customer(locked, reason=data['reason'],
                             operator=request.legacy_user, operator_account=actor,
@@ -344,6 +356,9 @@ class GrabReviewActionView(APIView):
             if application is not None:
                 application.refresh_from_db()
                 record_verified_refund(order, refund_result, state, application, audit, actor)
+            if data['action'] == 'CANCEL':
+                from .points_grab_review_refund import record_finished
+                record_finished(order, refund_result, state, audit, actor)
             if data['action'] == 'CANCEL' and completed_application:
                 from site_messages.order_customer_cancel_notice import prepare
                 prepare(order, refund=refund_result, review_audit=audit)

@@ -53,7 +53,7 @@ def refund_customer_cancel_locked(order, *, operator=None, operator_account=None
 
 
 def refund_staff_review_locked(order, *, operator, operator_account, reason, grab_team_state=None,
-                               grab_single_state=None, opening_intent=None):
+                               grab_single_state=None, opening_intent=None, request_id=None):
     from console.permissions import get_account_permissions, is_console_account
     if (not operator_account or not is_console_account(operator_account)
             or not {'order:dispatch', 'order:refund'}.issubset(get_account_permissions(operator_account))
@@ -61,12 +61,12 @@ def refund_staff_review_locked(order, *, operator, operator_account, reason, gra
         raise SettlementError('抢单核对退款权限或原因无效')
     return _refund_unassigned_locked(order, customer_cancel=True, operator=operator, operator_account=operator_account,
         grab_team_state=grab_team_state, grab_single_state=grab_single_state, staff_review=True,
-        review_reason=reason, opening_intent=opening_intent)
+        review_reason=reason, opening_intent=opening_intent, staff_request_id=request_id)
 
 
 def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator_account=None, grab_team_state=None,
                               grab_single_state=None, staff_review=False, review_reason='', opening_intent=None,
-                              grab_cancel_probe=None):
+                              grab_cancel_probe=None, staff_request_id=None):
     """Return original assets and coupon as one all-or-nothing operation."""
     from .points_business_access import permits
     formal = permits(order, phase='assignment', kind='service')
@@ -128,7 +128,9 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     cancel_state = (grab_single_state or grab_team_state) if customer_cancel and grab_cancel_probe else None
     from .points_service_refund import (GRAB_CANCEL_KEYS, GRAB_TIMEOUT_KEYS, grab_cancel_cutover_basis,
                                         grab_timeout_cutover_basis, refund_assets_locked)
-    if formal and (timeout_state or cancel_state):
+    from . import points_grab_review_refund
+    precise_review = False
+    if formal and (timeout_state or cancel_state or staff_review):
         from club_accounts.models import ClubAccount
         from wallet.models import Wallet
         from wallet.money import COIN_HUNDREDTHS
@@ -141,7 +143,23 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
         if wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS:
             if not buyer:
                 raise SettlementError('老板或原取消登记周期待核对')
-            if timeout_state:
+            if staff_review:
+                if not isinstance(staff_request_id, str) or not 1 <= len(staff_request_id) <= 64:
+                    raise SettlementError('积分抢单核对退款缺少客服请求编号')
+                try:
+                    if grab_single_state and grab_single_state.status in ('OPEN', 'PARKED'):
+                        from .grab_review import mark_round_review
+                        from .models import OrderGrabReviewCancellation
+                        if OrderGrabReviewCancellation.objects.select_for_update().filter(order=persisted,
+                                customer_id=buyer.pk, status='PENDING').exists():
+                            mark_round_review(grab_single_state, '原老板取消申请待客服退款')
+                    basis = points_grab_review_refund.capture(persisted, receipt, wallet)
+                except (ValidationError, ValueError) as exc:
+                    raise SettlementError('积分抢单原申请或付款凭证待核对') from exc
+                precise_review = True
+                refund_key = staff_request_id
+                fingerprint = request_fingerprint(receipt.paid_units, reason)
+            elif timeout_state:
                 from .grab_receipt_probe import _db_clock
                 timeout_at, _, _ = _db_clock()
                 try:
@@ -166,9 +184,14 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
     refund = OrderRefund.objects.create(order_id=order.pk, amount=receipt.paid_units, reason=reason,
         operator=operator, operator_account=operator_account, client_request_id=refund_key, request_fingerprint=fingerprint,
         created_at=refund_at)
+    before_post = None
+    if precise_review:
+        from .grab_review_refund import current_review_staff
+        before_post = lambda: current_review_staff(operator_account)
     try:
         result = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, equivalent_units=receipt.deal_units,
-            wallet_cutover_basis=basis, grab_cancel_probe=grab_cancel_probe if basis else None, grab_timeout_at=timeout_at)
+            wallet_cutover_basis=basis, grab_cancel_probe=grab_cancel_probe if basis else None, grab_timeout_at=timeout_at,
+            grab_staff_review=precise_review, before_post=before_post)
     except (ValidationError, ObjectDoesNotExist) as exc:
         raise SettlementError('积分订单原付款或退款凭据需要核对') from exc
     if not result.is_final or result.coin_units != order.amount or result.points_hundredths != receipt.points_hundredths:
@@ -186,6 +209,8 @@ def _refund_unassigned_locked(order, *, customer_cancel, operator=None, operator
         refund.benefit_effects[timeout_key] = basis
         timeout_state.ranking_snapshot = {**timeout_state.ranking_snapshot, timeout_key: refund.pk}
         timeout_state.save(update_fields=['ranking_snapshot'])
+    elif precise_review:
+        refund.benefit_effects[points_grab_review_refund.MARKER] = {'basis': basis}
     elif basis:
         cancel_key = GRAB_CANCEL_KEYS[order.required_provider_count]
         refund.benefit_effects[cancel_key] = basis

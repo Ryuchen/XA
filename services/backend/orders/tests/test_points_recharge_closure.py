@@ -855,6 +855,134 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_owner_cancels_legacy_points_team_grab_after_wallet_conversion(self):
         self.assert_owner_cancels_legacy_points_grab(team=True)
 
+    def test_staff_refunds_original_points_review_application_after_wallet_conversion(self):
+        self.assert_staff_points_review_refund(convert=True)
+
+    def test_staff_refunds_original_points_review_application_in_legacy_wallet(self):
+        self.assert_staff_points_review_refund(convert=False)
+
+    def test_staff_refunds_points_review_requested_during_open_round(self):
+        self.assert_staff_points_review_refund(convert=True, boundary=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+        GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
+        GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, CUSTOMER_CANCEL_NOTICE_RECOVERY_ENABLED=True)
+    def assert_staff_points_review_refund(self, *, convert, boundary=False):
+        from datetime import timedelta
+        from common.mysql_test_support import mysql_settlement_time
+        from console.models import AdminAuditLog
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from orders.grab_review import mark_round_review
+        from orders.grab_round_opening import cutoff_bounds
+        from orders.models import OrderGrabReviewCancellation, OrderGrabSingleRoundState
+        from orders.tasks import open_committed_grab_order
+        from site_messages.models import CustomerCancellationNotice
+        from stores.db import transaction
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        with patch.object(open_committed_grab_order, 'delay') as enqueue:
+            self.create_paid_order(auto_grab=True)
+        enqueue.assert_called_once_with(self.order.pk)
+        with store_context(self.second):
+            self.assertEqual(open_committed_grab_order.run(self.order.pk), 'OPENED')
+            state = OrderGrabSingleRoundState.objects.select_related('round').get(round__pool__order=self.order)
+            if not boundary:
+                mark_round_review(state, '本轮登记时间待客服核对')
+            admin = self.native_points_staff('order:dispatch', 'order:refund')
+            self.assertTrue(pause_wallet_writes('staff-points-review-conversion'))
+        cancel = f'/api/orders/orders/{self.order.pk}/cancel/'
+        buyer_body = {'reason': '请核对并取消原抢单', 'client_request_id': 'buyer-points-grab-review'}
+        review_time = None
+        if boundary:
+            with store_context(self.second):
+                review_time = cutoff_bounds(state.round, 'PARKED')[0]
+                with mysql_settlement_time(review_time), patch('django.utils.timezone.now', return_value=review_time):
+                    asked = self.client.post(cancel, buyer_body, format='json')
+        else:
+            asked = self.client.post(cancel, buyer_body, format='json')
+        self.assertEqual(asked.data.get('data'), {'status': 'PENDING'}, asked.data)
+        path = f'/api/admin/grab-reviews/{self.order.pk}/actions/'
+        body = {'action': 'CANCEL', 'reason': '核对原本金和积分后办理取消', 'client_request_id': 'staff-points-grab-review'}
+        paused = admin.post(path, body, format='json')
+        self.assertEqual(paused.data.get('errorCode'), 'WALLET_BOOK_WRITE_PAUSED', paused.data)
+        with store_context(self.second):
+            application = OrderGrabReviewCancellation.objects.get(order=self.order)
+            state.refresh_from_db()
+            self.assertEqual(state.status, 'OPEN' if boundary else 'REVIEW')
+            self.assertEqual((application.request_key, application.status), (buyer_body['client_request_id'], 'PENDING'))
+            self.assertFalse(self.order.refund_records.exists())
+            self.assertFalse(CustomerCancellationNotice.objects.filter(order=self.order).exists())
+            self.assertFalse(AdminAuditLog.objects.filter(resource='grab-review', object_id=str(self.order.pk)).exists())
+            units = 100 if convert else 10
+            if convert:
+                self.assertTrue(convert_live_wallets(pause_request_id='staff-points-review-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('staff-points-review-conversion', expected_coin_units=units))
+        if review_time:
+            audited_at = review_time + timedelta(seconds=1)
+            with store_context(self.second), mysql_settlement_time(audited_at), patch('django.utils.timezone.now', return_value=audited_at):
+                result = admin.post(path, body, format='json')
+        else:
+            result = admin.post(path, body, format='json')
+        self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
+        with store_context(self.second):
+            audit = AdminAuditLog.objects.filter(resource='grab-review', object_id=str(self.order.pk)).get()
+            self.assertEqual(audit.request_body, body)
+            refund = OrderPointsRefund.objects.get(redemption__order=self.order)
+            self.assertEqual((refund.coin_units, refund.coin_transaction.amount, refund.coin_transaction.coin_units_per_coin,
+                              refund.points_hundredths), (4000, 400 * units, units, 10000))
+            application.refresh_from_db()
+            self.assertEqual(application.status, 'CANCELLED')
+            self.wallet.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.assertEqual((self.wallet.balance, self.profile.points_balance), (800 * units, 15000))
+            self.assertEqual(verify_refund_wallet_event(refund.refund).pk, refund.coin_transaction_id)
+            paid_at = refund.redemption.payment.created_at
+            revenue = period_revenue(paid_at, refund.coin_transaction.created_at + timedelta(seconds=1))
+            self.assertEqual((revenue['paid_units'], revenue['refunded_units'], revenue['refunded_points_hundredths']),
+                             (4000, 4000, 10000))
+            notice = CustomerCancellationNotice.objects.get(order=self.order)
+            self.assertEqual((notice.review_audit_id, notice.wallet_transaction_id, notice.message.recipient_account_id),
+                             (audit.pk, refund.coin_transaction_id, self.account.pk))
+            if convert:
+                self.assertTrue(pause_wallet_writes('staff-points-review-replay'))
+        repeated = admin.post(path, body, format='json')
+        self.assertEqual(repeated.data, result.data)
+        changed = admin.post(path, {**body, 'reason': '改用其他退款原因'}, format='json')
+        self.assertEqual(changed.status_code, 409, changed.data)
+        if convert:
+            with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=False, GRAB_SINGLE_WINDOW_ENABLED=False):
+                self.assertEqual(admin.post(path, body, format='json').data, result.data)
+            with store_context(self.second), transaction.atomic():
+                state.refresh_from_db()
+                state.ranking_snapshot['review_phase'] = 'PARKED'
+                state.save(update_fields=['ranking_snapshot'])
+                damaged_phase = admin.post(path, body, format='json')
+                self.assertEqual(damaged_phase.data['errorCode'], 'REFUND_RECEIPT_REVIEW', damaged_phase.data)
+                transaction.set_rollback(True)
+            with store_context(self.second), transaction.atomic():
+                OrderGrabReviewCancellation.objects.filter(pk=application.pk).update(request_key='other-buyer-application')
+                damaged = admin.post(path, body, format='json')
+                self.assertEqual(damaged.data['errorCode'], 'REFUND_RECEIPT_REVIEW', damaged.data)
+                detail = self.client.get(f'/api/orders/orders/{self.order.pk}/').data['data']
+                self.assertIsNone(detail['refund_summary']['records'][0]['wallet_credit'])
+                transaction.set_rollback(True)
+            with store_context(self.second), transaction.atomic():
+                audit.request_body = {**body, 'reason': '已损坏的原审计'}
+                audit.save(update_fields=['request_body'])
+                damaged_audit = admin.post(path, body, format='json')
+                self.assertEqual(damaged_audit.data['errorCode'], 'REFUND_RECEIPT_REVIEW', damaged_audit.data)
+                transaction.set_rollback(True)
+            with store_context(self.second), transaction.atomic():
+                from console.models import AdminMembership
+                membership = AdminMembership.objects.get(account_id=audit.operator_account_id)
+                role = membership.roles.get()
+                role.permissions = ['order:dispatch']
+                role.save(update_fields=['permissions'])
+                self.assertEqual(admin.post(path, body, format='json').status_code, 403)
+                transaction.set_rollback(True)
+
     @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_TEAM_WINDOW_ENABLED=True,
         GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,

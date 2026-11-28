@@ -18,6 +18,7 @@ from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import Transaction, Wallet
 from .models import Order, OrderPointsRedemption, OrderPointsRefund, OrderRefund, OrderStatusLog
+from . import points_grab_review_refund
 from .refund_math import RefundCalculationError, payment_refund, wallet_source_refund
 
 
@@ -33,18 +34,22 @@ GRAB_TIMEOUT_REASON = '超时未接单自动取消'
 
 def points_cutover_refund_ids(refunds):
     marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
-              and {ASSIGNED_CUTOVER_KEY, *GRAB_CANCEL_KEYS.values(), *GRAB_TIMEOUT_KEYS.values()}.intersection(row.benefit_effects)}
+              and {ASSIGNED_CUTOVER_KEY, points_grab_review_refund.MARKER, *GRAB_CANCEL_KEYS.values(),
+                   *GRAB_TIMEOUT_KEYS.values()}.intersection(row.benefit_effects)}
     owner_pool_return = Q(refund__client_request_id__isnull=False, refund__operator_account_id=F('refund__order__customer_account_id'),
         refund__order__dispatch_route=Order.DispatchRoute.PUBLIC, refund__order__commission_allocation_pending=True,
         refund__order__grab_pool_snapshot__required_provider_count__in=GRAB_CANCEL_KEYS.keys())
     team_return = Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_CUTOVER_KEY)
+    staff_return = (Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=points_grab_review_refund.MARKER)
+        | Q(refund__client_request_id__isnull=False, refund__order__grab_pool_snapshot__required_provider_count=1,
+            refund__order__commission_allocation_pending=True, refund__operator_account__account_type='STAFF'))
     timeout_return = (
         Q(refund__order__grab_pool_snapshot__rounds__single_state__ranking_snapshot__has_key=SINGLE_GRAB_TIMEOUT_KEY)
         | Q(refund__order__grab_pool_snapshot__rounds__team_state__ranking_snapshot__has_key=TEAM_GRAB_TIMEOUT_KEY)
     )
     from .points_service_payment import NATIVE_WALLET_MARKER
     return marked | set(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]).filter(
-        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | team_return | timeout_return
+        Q(coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS) | owner_pool_return | team_return | timeout_return | staff_return
         | Q(refund__order__funding_terms__has_key=NATIVE_WALLET_MARKER)
     ).values_list('refund_id', flat=True))
 
@@ -171,7 +176,8 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     from .refunds import request_fingerprint
 
     credit, refund = row.coin_transaction, row.refund
-    kinds = {ASSIGNED_CUTOVER_KEY, *GRAB_CANCEL_KEYS.values(), *GRAB_TIMEOUT_KEYS.values()}.intersection(effects)
+    kinds = {ASSIGNED_CUTOVER_KEY, points_grab_review_refund.MARKER,
+             *GRAB_CANCEL_KEYS.values(), *GRAB_TIMEOUT_KEYS.values()}.intersection(effects)
     if (len(kinds) != 1 or not only_refund or not credit or not row.is_final
             or refund.customer_transaction_id not in (None, credit.pk)
             or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
@@ -191,6 +197,9 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
         action, from_status = OrderStatusLog.Action.REFUND, Order.Status.GRABBED
         if effects.get('points_assigned_prestart_cancel') is not True:
             raise ValidationError('原积分退款入口待核对')
+    elif kind == points_grab_review_refund.MARKER:
+        basis = points_grab_review_refund.completed_effect(order, receipt, row, saved)
+        action, from_status = OrderStatusLog.Action.CANCEL, Order.Status.PENDING
     elif kind in GRAB_CANCEL_KEYS.values():
         if kind != GRAB_CANCEL_KEYS.get(order.required_provider_count):
             raise ValidationError('旧积分单的取消凭证与原抢单人数不一致')
@@ -218,7 +227,8 @@ def _verify_cutover_refund(order, receipt, row, effects, *, only_refund):
     logs = order.status_logs.filter(action=action, from_status=from_status, to_status=Order.Status.CANCELLED,
         operator_id=refund.operator_id, operator_account_id=refund.operator_account_id,
         reason=reason, created_at__gte=credit.created_at)
-    if saved != basis or not logs.exists() or ((timed_out or kind == TEAM_GRAB_CUTOVER_KEY) and logs.count() != 1):
+    if (saved != basis or not logs.exists()
+            or ((timed_out or kind in (TEAM_GRAB_CUTOVER_KEY, points_grab_review_refund.MARKER)) and logs.count() != 1)):
         raise ValidationError('旧积分单的取消审计待核对')
 
 
@@ -367,7 +377,7 @@ def verify_refund_history_locked(refund_id):
 
 
 def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutover_basis=None, grab_cancel_probe=None,
-                         grab_timeout_at=None):
+                         grab_timeout_at=None, grab_staff_review=False, before_post=None):
     if not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分订单退款必须在门店事务内执行')
     order = Order.objects.select_for_update().get(pk=order_id)
@@ -395,6 +405,8 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
             expected = grab_timeout_cutover_basis(order, receipt, wallet, observed_at=grab_timeout_at)
         elif grab_cancel_probe is not None:
             expected = grab_cancel_cutover_basis(order, receipt, wallet, grab_cancel_probe)
+        elif grab_staff_review:
+            expected = points_grab_review_refund.capture(order, receipt, wallet)
         else:
             expected = assigned_cutover_basis(order, receipt, wallet)
         if (not wallet.is_active or not plan.is_final or plan.coin_units != receipt.paid_units
@@ -411,6 +423,8 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         raise ValidationError('退款后钱包余额超过系统范围')
     coin_tx = None
     if plan.coin_units:
+        if before_post is not None:
+            before_post()
         refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None)
         before = wallet.balance
         wallet.balance += credit_amount
