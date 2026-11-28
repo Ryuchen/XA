@@ -6,7 +6,7 @@ from django.db import IntegrityError, models
 from stores.db import transaction
 from stores.context import current_currency_name
 
-from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units
+from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units, submitted_coin_units
 
 # 抽成率配置在 SystemConfig 中的键名
 COMMISSION_RATE_KEY = 'platform_commission_rate'
@@ -14,6 +14,7 @@ COMMISSION_RATE_KEY = 'platform_commission_rate'
 MIN_WITHDRAW_AMOUNT_KEY = 'min_withdraw_amount'
 # 提现税率配置在 SystemConfig 中的键名
 WITHDRAW_TAX_RATE_KEY = 'withdraw_tax_rate'
+WALLET_COIN_UNITS_KEY = 'wallet_coin_units_per_coin'
 
 # 陪玩通行证配置在 SystemConfig 中的键名前缀。
 # 每档位两条记录，便于后台单独调价而不必编辑 JSON：
@@ -618,6 +619,14 @@ class SystemConfig(models.Model):
         return f"{self.key}={self.value}"
 
 
+def new_wallet_coin_units(*, using=None):
+    """Read the book unit for a new wallet on its owning physical database."""
+    value = SystemConfig.objects.using(using).filter(key=WALLET_COIN_UNITS_KEY).values_list('value', flat=True).first()
+    if value is None:
+        return LEGACY_COIN_UNITS
+    return submitted_coin_units(value)
+
+
 def get_commission_rate():
     """返回当前平台抽成率（百分比，0-100 的整数）。
 
@@ -763,7 +772,7 @@ def get_platform_wallet(for_update=False):
     qs = Wallet.objects.all()
     if for_update:
         qs = qs.select_for_update()
-    wallet, _ = qs.get_or_create(user=user)
+    wallet, _ = qs.get_or_create(user=user, defaults={'coin_units_per_coin': new_wallet_coin_units})
     return wallet
 
 

@@ -165,6 +165,46 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertEqual(damaged['review_reasons']['CLOSURE_FREEZE_LOT_UNKNOWN'], 1)
         self.assertIsNone(damaged['frozen_coin_hundredths']['closure_returns'])
 
+    def test_new_wallets_observe_their_physical_stores_currency_version(self):
+        from django.contrib.auth import get_user_model
+        from django.test import override_settings
+        from wallet.models import SystemConfig, get_platform_wallet
+        from wallet.services import get_wallet
+
+        left, right = self.stores
+        user_model = get_user_model()
+        with store_context(left):
+            old_account = ClubAccount.objects.create_account(username='preexisting-precision-wallet', password='test-only', account_type='BOSS')
+            old = get_wallet(account=old_account)
+            SystemConfig.objects.create(key='wallet_coin_units_per_coin', value='100')
+            left_account = ClubAccount.objects.create_account(username='new-precision-wallet', password='test-only', account_type='BOSS')
+            self.assertEqual(get_wallet(account=left_account).coin_units_per_coin, 100)
+            self.assertEqual(get_wallet(account=old_account).coin_units_per_coin, 10)
+            person = user_model.objects.create(username='native-signal-precision-wallet', boss_no='XA998001')
+            self.assertEqual(Wallet.objects.get(user=person).coin_units_per_coin, 100)
+            with override_settings(PLATFORM_SYSTEM_USERNAME='__precision_tenant_test__'):
+                self.assertEqual(get_platform_wallet().coin_units_per_coin, 100)
+            user_model.objects.bulk_create([user_model(username='__imported_precision_platform__',
+                boss_no='XA998003', role=user_model.Role.ADMIN, is_active=False)])
+            with override_settings(PLATFORM_SYSTEM_USERNAME='__imported_precision_platform__'):
+                self.assertEqual(get_platform_wallet().coin_units_per_coin, 100)
+
+            other = user_model.objects.using(right.database_alias).create(username='legacy-signal-precision-wallet',
+                                                                         boss_no='XA998002')
+            self.assertFalse(Wallet.objects.filter(user__username=other.username).exists())
+        with store_context(right):
+            self.assertEqual(Wallet.objects.get(user_id=other.pk).coin_units_per_coin, 10)
+            right_account = ClubAccount.objects.create_account(username='new-precision-wallet', password='test-only', account_type='BOSS')
+            self.assertEqual(get_wallet(account=right_account).coin_units_per_coin, 10)
+        with store_context(left):
+            old.refresh_from_db()
+            self.assertEqual(old.coin_units_per_coin, 10)
+            SystemConfig.objects.filter(key='wallet_coin_units_per_coin').update(value='unknown')
+            account = ClubAccount.objects.create_account(username='unknown-precision-wallet', password='test-only', account_type='BOSS')
+            with self.assertRaisesMessage(ValueError, '店币金额单位无效'):
+                get_wallet(account=account)
+            self.assertFalse(Wallet.objects.filter(account=account).exists())
+
 
 @skipUnless('store_b' in settings.DATABASES, 'Requires two store databases')
 class WalletPrecisionAuditTests(TestCase):

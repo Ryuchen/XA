@@ -19,7 +19,8 @@ from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration, RecruitmentAdmission
 from users.provider_registration import decrypt_identity, recruitment_summary
-from wallet.models import CashDepositTopup, Wallet, Transaction, get_platform_wallet
+from wallet.models import CashDepositTopup, Transaction, get_platform_wallet
+from wallet.services import get_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
 from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
@@ -188,9 +189,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         boss_no=account.account_no,
                     )
                     LegacyAccountMap.objects.create(account=account, legacy_user_id=user.pk, legacy_role='PROVIDER')
-                    wallet, _ = Wallet.objects.get_or_create(user=user)
-                    wallet.account = account
-                    wallet.save(update_fields=['account'])
+                    wallet = get_wallet(user=user, account=account)
                     profile = EscortProfile.objects.create(
                         account=account, user=user, display_name=row.display_name, level=data['level_id'],
                         is_verified=True, deposit_mode=row.deposit_mode,

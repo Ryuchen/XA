@@ -25,7 +25,7 @@
 from django.db import IntegrityError
 from stores.db import transaction
 
-from .models import IdempotencyKey, Wallet
+from .models import IdempotencyKey, Wallet, new_wallet_coin_units
 
 #: 幂等键的最大长度，与 ``IdempotencyKey.request_id`` 字段保持一致。
 MAX_REQUEST_ID_LENGTH = 64
@@ -276,7 +276,8 @@ def get_wallet(
 
     try:
         with transaction.atomic():
-            wallet = Wallet.objects.create(user_id=user_id, account_id=account_id)
+            wallet = Wallet.objects.create(user_id=user_id, account_id=account_id,
+                                           coin_units_per_coin=new_wallet_coin_units())
     except IntegrityError:
         # 并发下被其它事务抢先创建，重查一次即可
         wallet = _qs().filter(user_id=user_id).first() if user_id else None
