@@ -556,7 +556,7 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     units = precise['coin_units_per_coin'] if precise is not None else LEGACY_COIN_UNITS
     paid_addons = OrderAddonPayment.objects.filter(intent__order=order, intent__provider=account,
         paid_at__isnull=False).exists()
-    from .early_completion_hours import has_posted_return
+    from .early_completion_returns import has_posted_return
     hourly_refund = precise is not None and has_posted_return(order)
     unsupported = bool((not hourly_refund and order.refund_records.exists()) or paid_addons or order.is_gift_snapshot
         or hasattr(order, 'platform_subsidy') or len(segments) > 1)

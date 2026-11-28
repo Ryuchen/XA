@@ -169,7 +169,7 @@ def period_revenue(start, end):
                 zero_cancellation_ids.add(row.pk)
     originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
         'order', 'customer_transaction__wallet', 'hourly_completion')
-    from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.precise_negotiation import (
         requires_fixed_refund_proof, requires_selected_principal_refund_proof, verified_precise_refund_credit,
@@ -190,7 +190,7 @@ def period_revenue(start, end):
             except ValidationError:
                 invalid.add(row.order_id)
                 bad_cutover_points.add(row.order_id)
-        elif is_hourly_refund(row):
+        elif is_completion_refund(row):
             try:
                 verify_refund(row.order, row)
             except SettlementError:
@@ -351,7 +351,7 @@ def ordinary_negotiation_cost(order, start, end):
     from orders.negotiation_execution import verify_execution
     from orders.referral_evidence import ReferralEvidenceError, paid_referral_credits
     from orders.refund_math import RefundCalculationError, wallet_source_refund
-    from orders.early_completion_hours import has_posted_return
+    from orders.early_completion_returns import has_posted_return
 
     if has_posted_return(order):
         return _precise_service_payment_cost(order.pk, start, end)
@@ -625,7 +625,7 @@ def _precise_service_payment_cost(order_id, start, end):
             if costs is None:
                 return None
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
-            if returned and start <= order.early_completion_hours.refund.customer_transaction.created_at < end:
+            if returned and start <= order.refund_records.get().customer_transaction.created_at < end:
                 main -= sum(share.provider_income - share.current_income for share in shares.values())
             return {'provider': main + costs['provider'],
                     'coin_units_per_coin': units, 'referral': 0,

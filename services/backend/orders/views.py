@@ -2323,7 +2323,9 @@ class CompleteOrderView(APIView):
 
         def finish_order(order):
             from .early_completion_hours import apply_locked
+            from .precise_round_completion import apply_locked as apply_rounds
             apply_locked(order, operator=request.legacy_user, actor=request.account)
+            apply_rounds(order, operator=request.legacy_user, actor=request.account)
             side_effect(order)
             complete_fulfillment(order, operator=request.legacy_user, operator_account=request.account)
 

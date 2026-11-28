@@ -16,7 +16,7 @@ def _hundredths(amount, units):
 
 def _primary_credit(refund, payment):
     from console.payroll_refund_performance import verify_refund_wallet_event
-    from .early_completion_hours import is_hourly_refund
+    from .early_completion_returns import is_completion_refund
 
     if not refund.customer_transaction_id:
         raise ValueError('退款缺少原返款关联')
@@ -30,13 +30,13 @@ def _primary_credit(refund, payment):
         credit = share.execution.customer_transaction
     else:
         credit = verify_refund_wallet_event(refund)
-        if is_hourly_refund(refund):
+        if is_completion_refund(refund):
             from .precise_settlement import verify_plan
             from .precise_settlement_models import OrderPreciseSettlement
 
             plan = OrderPreciseSettlement.objects.filter(order_id=refund.order_id, payment=payment).first()
             if not plan:
-                raise ValueError('预约小时单缺少原百分位分账')
+                raise ValueError('提前完成的订单缺少原百分位分账')
             verify_plan(refund.order, plan, list(refund.order.providers.order_by('pk')))
     if (credit.pk != refund.customer_transaction_id or credit.wallet_id != payment.wallet_id
             or refund.order_id != payment.order_id or credit.created_at < payment.created_at):

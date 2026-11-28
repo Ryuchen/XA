@@ -682,9 +682,9 @@ def schedule_refund_notices(order, amount, *, partial):
     from site_messages.order_refund_notice import enabled as refund_notice_enabled, prepare as prepare_refund_notice
     from .points_service_payment import needs_integrated_processing
     from .direct_payment_models import DirectPaymentIntent
-    from .early_completion_hours import is_hourly_refund
+    from .early_completion_returns import is_completion_refund
     from engagement.default_funding_refunds import requires_staff_prestart_proof
-    exact_notice = latest and (is_hourly_refund(latest) or requires_staff_prestart_proof(latest, order))
+    exact_notice = latest and (is_completion_refund(latest) or requires_staff_prestart_proof(latest, order))
     recovery = ((refund_notice_enabled() or exact_notice) and not needs_integrated_processing(order)
                 and not DirectPaymentIntent.objects.filter(order=order).exists())
     source = prepare_refund_notice(order, latest, amount) if recovery else None

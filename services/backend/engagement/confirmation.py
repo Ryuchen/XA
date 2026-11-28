@@ -374,7 +374,7 @@ def _process_order(order_id, *, lifecycle=None):
         return False
     from orders.addon_settlement import enabled as addon_settlement_enabled, has_paid_addons
     if order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
-        from orders.early_completion_hours import has_posted_return
+        from orders.early_completion_returns import has_posted_return
         if has_posted_return(order):
             from orders.precise_settlement import verify_plan
             verify_plan(order, order.precise_settlement, list(order.providers.order_by('pk')), clock=service_clock)

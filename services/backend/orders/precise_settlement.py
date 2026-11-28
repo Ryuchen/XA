@@ -194,19 +194,19 @@ def verify_plan(order, plan, assignments, *, clock=None):
     count = order.required_provider_count
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
-    from .early_completion_hours import posted_return
-    hourly = posted_return(order) if order.refund_records.exists() else None
-    returned = hourly[1]['refund_amount'] if hourly else 0
-    commissioned_hourly = bool(hourly and hourly[0].assignment.commission_rate)
+    from .early_completion_returns import posted_return
+    completion = posted_return(order) if order.refund_records.exists() else None
+    returned = completion[1]['refund_amount'] if completion else 0
+    commissioned_hourly = bool(completion and completion[0].assignment.commission_rate)
     vip_discount = plan.vip_discount_terms is not None
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS
             or not _ordinary_service(order, vip_discount=vip_discount)
-            or (not hourly and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
+            or (not completion and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id):
         raise SettlementError('百分位分账的原订单或付款流水待核对')
-    if not hourly and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+    if not completion and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
             Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
     vip_terms = None
@@ -278,7 +278,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
                                              report.audited_at, payment.created_at)):
                 raise SettlementError('百分位分账时间早于原付款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
-        share._verified_hourly_refund = returned
+        share._verified_completion_refund = returned
         provider_income = share.current_income - main_deduction
         if provider_income < 0:
             raise SettlementError('订单退差额超过原陪玩收益')

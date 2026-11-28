@@ -91,16 +91,16 @@ def report_allowed(order, report):
     if not report.provider_account_id or not report.provider_id:
         return False
     if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
-        from .early_completion_hours import has_posted_return, posted_return
+        from .early_completion_returns import has_posted_return, posted_return
         if has_posted_return(order):
             from .models import Order
             with transaction.atomic():
                 order = Order.objects.select_for_update().get(pk=order.pk)
                 lock_existing_order_money()
-                hourly = posted_return(order)
-                if not hourly or not hourly[1]['refund_amount']:
-                    raise SettlementError('预约小时单退款凭证待核对')
-                assignment = hourly[0].assignment
+                completion = posted_return(order)
+                if not completion or not completion[1]['refund_amount']:
+                    raise SettlementError('提前完成退款凭证待核对')
+                assignment = completion[0].assignment
                 return (report.provider_account_id, report.provider_id, report.amount) == (
                     assignment.provider_account_id, assignment.provider_id, assignment.settlement_base)
     from .points_service_payment import needs_integrated_processing

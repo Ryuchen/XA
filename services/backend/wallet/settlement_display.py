@@ -53,12 +53,15 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             direct_ids.update(DirectPaymentIntent.objects.filter(order_id__in=uncached_ids).values_list('order_id', flat=True))
         eligible_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PAID'}
         partial_ids = {order.pk for order in chunk if order.pk not in direct_ids and order.payment_status == 'PARTIALLY_REFUNDED'}
-        hourly_ids = set()
+        completion_return_ids = set()
         if partial_ids:
             from orders.early_completion_models import EarlyCompletionHours
-            hourly_ids.update(EarlyCompletionHours.objects.filter(order_id__in=partial_ids,
+            from orders.precise_round_completion import RECEIPT
+            completion_return_ids.update(EarlyCompletionHours.objects.filter(order_id__in=partial_ids,
                 refund__isnull=False, applied_at__isnull=False).values_list('order_id', flat=True))
-            eligible_ids.update(hourly_ids)
+            completion_return_ids.update(OrderRefund.objects.filter(order_id__in=partial_ids,
+                benefit_effects__has_key=RECEIPT).values_list('order_id', flat=True))
+            eligible_ids.update(completion_return_ids)
         # An order list's unsettled PENDING status returns before consulting
         # shares or identities. Report displays require the full data even for
         # partially settled orders, and therefore never use this shortcut.
@@ -114,7 +117,7 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
             order._display_shares = shares[order.pk]
             order._display_entries = entries[order.pk]
             order._display_has_refund = order.pk in refund_ids
-            order._display_hourly_return = order.pk in hourly_ids
+            order._display_completion_return = order.pk in completion_return_ids
             order._display_legacy_accounts = legacy_accounts
             order._display_subsidies = subsidies[order.pk]
             order._display_order_only = bool(order_list_only and order.pk in eligible_ids and order.pk not in detailed_ids)
@@ -393,7 +396,7 @@ def _order_settlement_status(order):
     if cutover is not None:
         execution, _ = cutover
         return (SETTLED if execution.finalized_at else WAITING) if execution else REVIEW
-    if getattr(order, '_display_hourly_return', False):
+    if getattr(order, '_display_completion_return', False):
         projection = _precise_projection(order)
         if not projection or not projection[1]:
             return REVIEW

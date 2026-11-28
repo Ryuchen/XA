@@ -56,18 +56,18 @@ def verify_refund_wallet_event(refund):
     from orders.legacy_funding_refunds import requires_proof, verify_posted
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.refunds import RefundError
-    from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.precise_negotiation import (
         requires_fixed_refund_proof, requires_selected_principal_refund_proof, verified_precise_refund_credit,
     )
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from orders.settlement import SettlementError
 
-    if is_hourly_refund(refund):
+    if is_completion_refund(refund):
         try:
             return verify_refund(refund.order, refund)
         except SettlementError as exc:
-            raise ValidationError('预约小时单退款流水待核对，不能核算工资') from exc
+            raise ValidationError('提前完成退款流水待核对，不能核算工资') from exc
     if requires_selected_principal_refund_proof(refund):
         return verified_precise_refund_credit(refund, basis_key='selected_principal')
     if requires_fixed_refund_proof(refund):

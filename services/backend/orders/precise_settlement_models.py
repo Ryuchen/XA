@@ -57,7 +57,7 @@ class OrderPreciseSettlementShare(models.Model):
 
     @property
     def current_settlement_base(self):
-        return self.settlement_base - getattr(self, '_verified_hourly_refund', 0)
+        return self.settlement_base - getattr(self, '_verified_completion_refund', 0)
 
     @property
     def current_income(self):

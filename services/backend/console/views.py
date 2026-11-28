@@ -3262,6 +3262,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 raise IllegalTransitionError('订单未支付或已退款，不能完成服务')
             from orders.early_completion_hours import require_provider_completion
             require_provider_completion(o)
+            from orders.precise_round_completion import agreed_precise_rounds
+            if agreed_precise_rounds(o):
+                raise IllegalTransitionError('双方已确认提前完成局数，请由本单陪玩提交结单凭证')
             if not o.provider_id:
                 raise IllegalTransitionError('订单没有履约陪玩，请先核对派单')
             from orders.participation_entry import pending_transfer_segments

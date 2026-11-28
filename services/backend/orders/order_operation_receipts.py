@@ -16,7 +16,7 @@ from .amount_contract import order_amount_units
 from .models import Order
 
 
-def _receipt_response(request, order, receipt, scope, action, fingerprint, *, hourly_only=False):
+def _receipt_response(request, order, receipt, scope, action, fingerprint, *, completion_return_only=False):
     if receipt.scope != scope or receipt.request_fingerprint != fingerprint:
         return Response({'code': 409, 'msg': '订单操作请求编号已用于其他操作，请核对订单'}, status=409)
     body = receipt.response
@@ -25,14 +25,14 @@ def _receipt_response(request, order, receipt, scope, action, fingerprint, *, ho
     units = body.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     if units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
         return Response({'code': 409, 'msg': '原操作金额单位待核对，请查看订单'}, status=409)
-    if action == 'complete' and settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-        from .early_completion_hours import verify_completion_receipt
+    if action == 'complete' and (settings.WALLET_BOOK_WRITE_GATE_ENABLED or order.price_unit_snapshot == '局'):
+        from .early_completion_returns import verify_completion_receipt
         from .settlement import SettlementError
         try:
-            hourly_applied = verify_completion_receipt(order)
+            completion_return_applied = verify_completion_receipt(order)
         except SettlementError:
-            return Response({'code': 409, 'msg': '原预约结单的时长或退款流水待核对'}, status=409)
-        if hourly_only and not hourly_applied:
+            return Response({'code': 409, 'msg': '原提前结单或退款流水待核对'}, status=409)
+        if completion_return_only and not completion_return_applied:
             # Other settlement verifiers may lock the order or funds. Keep
             # their original verification path outside the read-only book.
             return None
@@ -65,7 +65,7 @@ def _recover_completion(request, order_id, fingerprint_for):
             if not report_order_cycle_matches(order, actor):
                 return Response({'code': 409, 'msg': '订单陪玩所属周期待核对，请联系客服'}, status=409)
             return _receipt_response(request, order, receipt, 'order.fulfillment', 'complete', fingerprint_for(request, order_id),
-                                     hourly_only=True)
+                                     completion_return_only=True)
     except (DatabaseError, ValueError) as exc:
         raise WalletBookGateUnavailable() from exc
 
@@ -155,7 +155,7 @@ def fulfillment_receipt(action, image_field):
         ensure_provider_dispatch_locks([request.account.pk])
         return [request.account.pk]
     def decorate(view):
-        from .early_completion_hours import lock_payroll_events_for_completion
+        from .early_completion_returns import lock_payroll_events_for_completion
         receipt_view = order_receipt('order.fulfillment', action, fingerprint, prepare=prepare,
             before_order=lock_payroll_events_for_completion if action == 'complete' else None)(view)
         from wallet.report_lifecycle import provider_report_operation

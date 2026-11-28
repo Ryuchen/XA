@@ -33,7 +33,6 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
     ok = flow.ReleaseFlowTest.ok
     recharge = flow.ReleaseFlowTest.recharge
     finish = flow.ReleaseFlowTest.finish
-    settle_after_window = flow.ReleaseFlowTest.settle_after_window
 
     def test_paid_reservation_cannot_be_rejected_into_public_pool(self):
         self.ok(self.recharge())
@@ -515,7 +514,15 @@ class ReservationMoneyLifecycleTest(APITransactionTestCase):
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/'))
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
-        self.settle_after_window()
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import process_order
+        from stores.db import transaction
+
+        maturity = timezone.now() + timedelta(hours=73)
+        clock = (mysql_settlement_time(maturity) if transaction.get_connection().vendor == 'mysql'
+                 else patch('django.utils.timezone.now', return_value=maturity))
+        with clock:
+            process_order(order.pk)
         order.refresh_from_db()
         self.assertIsNotNone(order.settled_at)
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 1395 if precise else 8000)

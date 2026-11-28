@@ -646,6 +646,109 @@ class MaturedSettlementRealTest(APITestCase):
                              (100, 1600, 1600, 1455))
             transaction.set_rollback(True)
 
+    @override_settings(EARLY_COMPLETION_ROUNDS_CONFIRMATION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_round_completion_returns_unplayed_rounds_and_accrues_on_retained_price(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import ordinary_negotiation_cost
+        from engagement.models import OrderPointAllocation
+        from stores.db import transaction
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.authorize_platform_service_fee_store()
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        self.service.price, self.service.price_unit, self.service.commission_rate = 200, '局', 0
+        self.service.save(update_fields=['price', 'price_unit', 'commission_rate'])
+        profile = self.provider.escort_profile
+        profile.deposit_mode = 'CASH'
+        profile.save(update_fields=['deposit_mode'])
+        buyer = get_wallet(user=self.boss, account=self.accounts[self.boss.pk])
+        earner = get_wallet(user=self.provider, account=profile.account)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=(buyer.pk, earner.pk, shop.pk)).update(coin_units_per_coin=100)
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'wallet:adjust']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        self.ok(self.client.post(f'/api/admin/wallets/{buyer.pk}/adjust/', {
+            'amount': 10000, 'coin_units_per_coin': 100, 'balance_kind': 'PREPAID',
+            'remark': '隔离局单原付款本金', 'client_request_id': 'early-rounds-principal',
+        }, format='json'))
+        self.login(self.boss)
+        order_id = self.ok(self.client.post('/api/orders/create/', {
+            'service_id': self.service.pk, 'provider_id': profile.account_id, 'game_rounds': 5,
+            'support_contact_id': self.card.pk, 'client_request_id': 'early-rounds-payment',
+        }, format='json'))['id']
+        order = Order.objects.get(pk=order_id)
+        base = f'/api/orders/orders/{order.pk}/'
+        self.login(self.provider)
+        self.ok(self.client.post(base + 'start/', {'entry_image': flow.screenshot()}, format='multipart'))
+        for user, key in ((self.boss, 'buyer'), (self.provider, 'provider')):
+            self.login(user)
+            confirmed = self.client.post(base + 'early-completion/rounds/', {
+                'completed_rounds': 3, 'client_request_id': f'early-rounds-{key}',
+            }, format='json')
+            self.assertEqual(confirmed.status_code, 201, confirmed.data)
+        self.assertEqual(confirmed.data['data']['state'], 'AGREED')
+        self.login(self.admin)
+        past_admin = self.client.post(f'/api/admin/orders/{order.pk}/complete/', {}, format='json')
+        self.assertNotEqual(past_admin.data['code'], 0, past_admin.data)
+        self.login(self.provider)
+        with transaction.atomic():
+            order.transactions.filter(tx_type='PAY').update(coin_units_per_coin=10)
+            refused = self.client.post(base + 'complete/', {
+                'completion_image': flow.screenshot(), 'client_request_id': 'early-rounds-complete',
+            }, format='multipart')
+            self.assertNotEqual(refused.data['code'], 0, refused.data)
+            self.assertEqual(Order.objects.get(pk=order.pk).status, 'IN_SERVICE')
+            self.assertFalse(order.refund_records.exists())
+            transaction.set_rollback(True)
+        self.ok(self.client.post(base + 'complete/', {
+            'completion_image': flow.screenshot(), 'client_request_id': 'early-rounds-complete',
+        }, format='multipart'))
+        replay = self.ok(self.client.post(base + 'complete/', {
+            'completion_image': flow.screenshot(), 'client_request_id': 'early-rounds-complete',
+        }, format='multipart'))
+        self.assertTrue(replay['request_replayed'])
+        order.refresh_from_db()
+        buyer.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status, buyer.balance), ('COMPLETED', 'PARTIALLY_REFUNDED', 4000))
+        with override_settings(EARLY_COMPLETION_ROUNDS_CONFIRMATION_ENABLED=False):
+            applied = self.ok(self.client.get(base + 'early-completion/rounds/'))
+        self.assertEqual((applied['state'], applied['refund_amount'], applied['refund_coins'], applied['coin_units_per_coin']),
+                         ('APPLIED', 4000, 40, 100))
+        refund = order.refund_records.get()
+        self.assertEqual((refund.pk, verify_refund_wallet_event(refund).pk), (applied['refund_id'], refund.customer_transaction_id))
+        self.assertEqual(sum(OrderPointAllocation.objects.filter(order=order).values_list('refunded_amount', flat=True)), 4000)
+        self.assertFalse(order.platform_service_fees.exists())
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -10000, 100), ('REFUND', 4000, 100), ('INCOME', 6000, 100)])
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         (10000, 6000, 60))
+        order.refresh_from_db()
+        cost = ordinary_negotiation_cost(order, order.transactions.get(tx_type='PAY').created_at,
+                                         fee.settled_at + timedelta(seconds=1))
+        self.assertEqual((cost['provider'], cost['coin_units_per_coin']), (6000, 100))
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 60)
+        month = {'month': timezone.localtime(fee.settled_at).strftime('%Y-%m')}
+        period = '/api/admin/orders/platform-service-fees/'
+        self.assertEqual(self.ok(self.client.get(period, month))['net_coin_hundredths'], 60)
+        with transaction.atomic():
+            order.early_rounds_confirmations.filter(party='BOSS').update(completed_rounds=2)
+            self.assertIsNone(self.ok(self.client.get(period, month))['net_coin_hundredths'])
+            self.login(self.boss)
+            self.assertEqual(self.client.get(base + 'early-completion/rounds/').status_code, 409)
+            transaction.set_rollback(True)
+
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_selected_single_uses_original_fixed_commission(self):
         self.exercise_precise_fixed_commission()

@@ -15,6 +15,7 @@ from engagement.db_conflict import api_lock_conflict
 from stores.context import current_store
 from stores.db import transaction
 from wallet.models import IdempotencyKey, Transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
 
 from .models import EarlyCompletionRoundsConfirmation as Confirmation
@@ -76,10 +77,20 @@ def _verify_order(order):
     if len(payments) != 1:
         raise EarlyCompletionConflict('主单付款凭证待核对')
     payment = payments[0]
-    if (payment.wallet.account_id != order.customer_account_id or payment.amount != -order.amount
+    if (payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
+            or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
             or payment.balance_after != payment.balance_before + payment.amount
             or payment.reversal_of_id or payment.reversals.exists()):
         raise EarlyCompletionConflict('主单付款凭证待核对')
+    if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+        from .precise_round_completion import basis
+        from .settlement import SettlementError
+
+        try:
+            basis(order)
+        except SettlementError as exc:
+            raise EarlyCompletionConflict(str(exc)) from exc
+    return payment
 
 
 def _confirmation_data(row):
@@ -130,6 +141,17 @@ class EarlyCompletionRoundsView(APIView):
         order = get_object_or_404(_visible_orders(request), pk=order_id)
         assignment = _assignment(order)
         _participant_cycle(order, assignment, request.account)
+        from .precise_round_completion import agreed_precise_rounds, posted_return
+        from .settlement import SettlementError
+
+        try:
+            applied = posted_return(order)
+        except SettlementError as exc:
+            raise EarlyCompletionConflict(str(exc)) from exc
+        if applied:
+            return _body(applied[1])
+        if order.status == Order.Status.COMPLETED and agreed_precise_rounds(order):
+            raise EarlyCompletionConflict('原局单结单缺少提前完成执行凭证')
         if not order.early_rounds_confirmations.exists():
             self._require_enabled()
             _verify_order(order)
@@ -160,9 +182,9 @@ class EarlyCompletionRoundsView(APIView):
             return _body(receipt.response, status=201)
 
         self._require_enabled()
-        _verify_order(order)
-        if completed >= order.game_rounds:
-            raise ValidationError('提前完成局数须小于已购买局数')
+        payment = _verify_order(order)
+        if completed >= order.game_rounds or (payment.coin_units_per_coin == COIN_HUNDREDTHS and completed == 0):
+            raise ValidationError('提前完成局数不在此付款支持的范围内')
         if _state(order, assignment)['state'] == 'AGREED':
             raise EarlyCompletionConflict('双方已确认同一局数，请查看原确认记录')
         if not claim_idempotency_key(account=account, request_id=key, scope=SCOPE):

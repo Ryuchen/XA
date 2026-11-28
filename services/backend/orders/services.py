@@ -580,7 +580,7 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
             or order.service_deposit_percent is None):
         return []
     from engagement.selected_funding_precision import uses_precise_funding
-    from .early_completion_hours import has_posted_return
+    from .early_completion_returns import has_posted_return
     from .legacy_negotiation_wallet import has_cutover_refund
     precise_funding = uses_precise_funding(order)
     cutover_refund = order.funding_terms is not None and not precise_funding and has_cutover_refund(order)

@@ -22,7 +22,7 @@ def _is_precise_gift(order, refund):
 
 
 def _hourly_refund_wallet_transaction(order, refund):
-    from orders.early_completion_hours import verify_refund
+    from orders.early_completion_returns import verify_refund
     from orders.settlement import SettlementError
     try:
         return verify_refund(order, refund).pk
@@ -46,8 +46,8 @@ def prepare(order, refund, amount):
         return None
     if _is_precise_gift(order, refund):
         return refund, amount, _precise_gift_wallet_transaction(order, refund)
-    from orders.early_completion_hours import is_hourly_refund
-    if is_hourly_refund(refund):
+    from orders.early_completion_returns import is_completion_refund
+    if is_completion_refund(refund):
         return refund, amount, _hourly_refund_wallet_transaction(order, refund)
     from engagement.default_funding_refunds import requires_staff_prestart_proof
     if requires_staff_prestart_proof(refund, order):
@@ -114,9 +114,9 @@ def deliver(intent_id):
             wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
                             and wallet_tx == intent.wallet_transaction_id)
         elif refund:
-            from orders.early_completion_hours import is_hourly_refund
+            from orders.early_completion_returns import is_completion_refund
             from engagement.default_funding_refunds import requires_staff_prestart_proof
-            if is_hourly_refund(refund):
+            if is_completion_refund(refund):
                 wallet_tx = _hourly_refund_wallet_transaction(order, refund)
                 wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
                                 and wallet_tx == intent.wallet_transaction_id)

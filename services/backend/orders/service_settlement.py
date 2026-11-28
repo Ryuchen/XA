@@ -40,7 +40,7 @@ def legacy_report_clock_chain_enabled(order):
         return False
     if order.refund_records.exists():
         from .models import NegotiationExecution
-        from .early_completion_hours import has_posted_return
+        from .early_completion_returns import has_posted_return
         if not has_posted_return(order) and not NegotiationExecution.objects.filter(
                 Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
                 | Q(proposal__precise_basis__partial_refund__isnull=False), refund__order=order,
@@ -180,9 +180,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     clock = require_clock()
     if not aftersale_wait_elapsed(order, clock=clock):
         return []
-    from .early_completion_hours import has_posted_return
-    hourly_return = has_posted_return(order) if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED else False
-    if order.status != order.Status.COMPLETED or (order.payment_status != order.PaymentStatus.PAID and not hourly_return):
+    from .early_completion_returns import has_posted_return
+    completion_return = has_posted_return(order) if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED else False
+    if order.status != order.Status.COMPLETED or (order.payment_status != order.PaymentStatus.PAID and not completion_return):
         return []
     if (order.service_aftersale_hours is None or order.service_freeze_hours is None
             or order.service_deposit_percent is None or not 0 <= order.service_deposit_percent <= 100):
@@ -198,7 +198,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount
             or payments[0].reversals.exists()):
         raise SettlementError('订单付款流水不完整，请先核对')
-    if not hourly_return and order.refund_records.exists():
+    if not completion_return and order.refund_records.exists():
         raise SettlementError('退款后的服务收益须先核对，暂不能自动结算')
 
     rows = list(order.providers.select_for_update().order_by('pk'))
@@ -231,7 +231,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             else:
                 snapshot = verify_default_principal_posting(order, customer_wallet)
                 sources = verified_sources(order, snapshot)
-                if any(row.kind != 'PREPAID' or (row.refunded_amount and not hourly_return) for row in sources):
+                if any(row.kind != 'PREPAID' or (row.refunded_amount and not completion_return) for row in sources):
                     raise ValidationError('百分位分账缺少完整原本金来源')
         except ValidationError as exc:
             raise SettlementError('百分位分账的原付款资金来源待核对') from exc
@@ -302,11 +302,11 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     recovery_accounts = set()
     if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
         from .precise_settlement import lock_recipients
-        if hourly_return and eligible:
+        if completion_return and eligible:
             from .early_completion_hours import require_cash_deposit
             require_cash_deposit(rows[0], lock=True)
         recovery_accounts = lock_recipients(
-            precision, precise_shares, profiles, clock=clock, allow_cash_recovery=not addon and not hourly_return)
+            precision, precise_shares, profiles, clock=clock, allow_cash_recovery=not addon and not completion_return)
         if recovery_accounts is None:
             return []
         if addon:
@@ -330,7 +330,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         else:
             hold_provider_income(income, profile=profile, hold_hours=0,
                 deposit_percent=order.service_deposit_percent, apply_without_hold=True,
-                allow_precise_earnings_deposit=share is not None and not hourly_return,
+                allow_precise_earnings_deposit=share is not None and not completion_return,
                 allow_precise_refund_deposit=account_id in recovery_accounts)
         if share:
             record_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', clock)
@@ -378,7 +378,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             precision.shop_transaction = shop
             precision.finalized_at = now
             precision.finalized_handoff_id = next((share.handoff_id for share in precise_shares.values() if share.handoff_id), None)
-            if hourly_return and rows[0].commission_rate:
+            if completion_return and rows[0].commission_rate:
                 precision.finalized_hourly_shop_income = current_shop
             precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff', 'finalized_hourly_shop_income'])
         addon_settlements = []
@@ -391,7 +391,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         order.save(update_fields=['settled_at'])
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
-                             prior_refund=order.refund_records.get() if hourly_return else None)
+                             prior_refund=order.refund_records.get() if completion_return else None)
         if precision and any(share.commission_type == 'FIXED' for share in precise_shares.values()):
             verify_plan(order, precision, rows, clock=clock)
         from engagement.services import award_order_points
