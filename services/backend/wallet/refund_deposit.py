@@ -10,7 +10,7 @@ from django.db.models import Q, Sum
 from stores.db import transaction
 
 from .settlement_clocks import require_clock
-from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS
+from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import (RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment,
                      Transaction, get_platform_wallet)
@@ -463,6 +463,8 @@ def _verify_application(application, *, source, profile):
     rows = list(application.repayments.select_related('provider_transaction', 'store_transaction', 'deficit'))
     if sum(row.amount for row in rows) != application.applied_amount:
         raise ValueError('收益补押金汇总与明细不一致')
+    if source.coin_units_per_coin == COIN_HUNDREDTHS and rows:
+        raise ValueError('百分位收益的原补押金明细待核对')
     platform = get_platform_wallet(for_update=True) if rows else None
     for row in rows:
         if row.deficit.source_kind == 'DIRECT':
@@ -492,8 +494,9 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
     _atomic()
     if not enabled():
         return 0
-    if (wallet.coin_units_per_coin != LEGACY_COIN_UNITS or source.coin_units_per_coin != LEGACY_COIN_UNITS
-            or (profile and profile.deposit_paid_tail_hundredths)):
+    units = source.coin_units_per_coin
+    if (units != wallet.coin_units_per_coin or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or (units == LEGACY_COIN_UNITS and profile and profile.deposit_paid_tail_hundredths)):
         raise ValueError('释放收益补押金的记账单位待核对')
     if (not profile or not profile.account_id or wallet.pk != source.wallet_id
             or wallet.account_id != profile.account_id or wallet.user_id != profile.user_id
@@ -518,7 +521,8 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         clock = require_clock(now)
         if (not source.order_id or not hold or hold.wallet_id != wallet.pk or hold.income_transaction.order_id != source.order_id
                 or hold.released_at or hold.cancelled_at or hold.release_at > clock.at
-                or source.amount != hold.amount - hold.recovered_amount):
+                or source.amount != convert_coin_units(hold.amount - hold.recovered_amount,
+                                                       hold.income_transaction.coin_units_per_coin, units)):
             raise ValueError('解冻收益或释放时间不一致')
     prior = RefundDepositIncomeApplication.objects.select_for_update().filter(source_transaction=source).first()
     if prior:
@@ -528,6 +532,8 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
     deficits = list(RefundDepositDeficit.objects.select_for_update().filter(
         profile=profile, account_id=profile.account_id, remaining__gt=0).order_by('created_at', 'pk'))
     if deficits:
+        if units != LEGACY_COIN_UNITS:
+            raise ValueError('释放收益补押金的记账单位待核对')
         from .deposit_cycle import deposit_cycle
         cycle = deposit_cycle(profile, increase=True)
         if any(row.account_business_cycle != cycle for row in deficits):

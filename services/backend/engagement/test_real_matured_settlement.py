@@ -518,8 +518,9 @@ class MaturedSettlementRealTest(APITestCase):
         Transaction.objects.filter(pk=shop_entry.pk).update(tx_type='INCOME', wallet=recipient_wallet)
         self.assertTrue(clearance_evidence(second.escort_profile, recipient_wallet).needs_review)
 
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
     def test_precise_selected_single_pays_original_commission_on_maturity(self):
-        from wallet.models import get_platform_wallet
+        from wallet.models import RefundDepositIncomeApplication, get_platform_wallet
         from wallet.services import get_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -558,6 +559,9 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(confirm_due_consumption(), 0)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          [('PAY', -1500, 100), ('INCOME', 1395, 100), ('SHOP_INCOME', 105, 100)])
+        application = RefundDepositIncomeApplication.objects.get(source_transaction=order.transactions.get(tx_type='INCOME'))
+        self.assertEqual((application.available_amount, application.applied_amount), (1395, 0))
+        self.assertFalse(application.repayments.exists())
         provider_wallet.refresh_from_db()
         shop.refresh_from_db()
         self.assertEqual((provider_wallet.balance, shop.balance), (1395, 105))

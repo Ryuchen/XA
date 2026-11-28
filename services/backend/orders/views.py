@@ -1699,9 +1699,8 @@ class TipOrderView(APIView):
             split = compute_split(amount, commission_rate)
             posting = split if units == LEGACY_COIN_UNITS else compute_split(wallet_amount, commission_rate)
             if units != LEGACY_COIN_UNITS:
-                from wallet.refund_deposit import enabled as deficit_enabled
                 from wallet.models import RefundDepositDeficit
-                if deficit_enabled() or RefundDepositDeficit.objects.filter(account=provider_account, remaining__gt=0).exists():
+                if RefundDepositDeficit.objects.filter(account=provider_account, remaining__gt=0).exists():
                     return Response({'code': 409, 'msg': '收礼陪玩的收益补押金待核对'})
             provider_wallet = get_wallet(user=provider, account=provider_account, for_update=True)
             if provider_wallet.coin_units_per_coin != units:

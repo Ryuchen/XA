@@ -323,11 +323,8 @@ def verify_plan(order, plan, assignments, *, clock=None):
 
 
 def lock_recipients(plan, shares, profiles):
-    from wallet.refund_deposit import enabled as deficit_repayment_enabled
     from wallet.models import RefundDepositRecoveryPermit
     pending = sorted((share for share in shares.values() if not share.posted_at), key=lambda row: row.provider_account_id)
-    if any(share.commission_type != 'FIXED' for share in pending) and deficit_repayment_enabled():
-        raise SettlementError('百分位收益自动补押金待核对')
     limit = coin_amount_limit(plan.coin_units_per_coin)
     for share in pending:
         account = share.provider_account

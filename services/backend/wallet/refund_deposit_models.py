@@ -35,8 +35,8 @@ class RefundDepositIncomeApplication(models.Model):
     source_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='refund_deposit_application')
     profile = models.ForeignKey('users.EscortProfile', on_delete=models.PROTECT, related_name='+')
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
-    available_amount = models.PositiveIntegerField()
-    applied_amount = models.PositiveIntegerField(default=0)
+    available_amount = models.PositiveBigIntegerField()  # 原收益流水单位
+    applied_amount = models.PositiveBigIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

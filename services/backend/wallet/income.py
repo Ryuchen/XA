@@ -110,7 +110,7 @@ def hold_gift_income(income_tx, *, paid_at, aftersale_hours, freeze_hours, now=N
             if outstanding and (not deficit_enabled() or not profile):
                 raise ValueError('礼物收益对应的退款押金缺口待处理')
             if deficit_enabled() and profile and profile.account_id:
-                if income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
+                if outstanding and income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
                     raise ValueError('礼物收益补押金的记账单位待核对')
                 wallet = Wallet.objects.select_for_update().get(pk=income_tx.wallet_id)
                 if outstanding:
@@ -174,7 +174,7 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                      and income_tx.remark.startswith('订单收入：')
                      and income_tx.order.status in (income_tx.order.Status.IN_SERVICE,
                          income_tx.order.Status.COMPLETED, income_tx.order.Status.CANCELLED))
-        if income_tx.coin_units_per_coin != LEGACY_COIN_UNITS and (has_deficit or (deficit_enabled() and supported)):
+        if has_deficit and income_tx.coin_units_per_coin != LEGACY_COIN_UNITS:
             raise ValueError('收益补押金的记账单位待核对')
         if has_deficit and (not deficit_enabled() or not supported):
             raise ValueError('退款押金缺口须待该收益可直接释放后补足')
@@ -336,7 +336,8 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
             _refund_profile=Exists(EscortProfile.objects.filter(
                 account_id=OuterRef('wallet__account_id'), user_id=OuterRef('wallet__user_id'))))
         if enabled():
-            candidates = candidates.exclude(_refund_gap=True, deposit_amount__gt=0,
+            candidates = candidates.exclude(_refund_gap=True, wallet__coin_units_per_coin=COIN_HUNDREDTHS).exclude(
+                _refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_debit__isnull=True).exclude(_refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_credit__isnull=True).exclude(
                 _refund_gap=True, income_transaction__order__isnull=True).exclude(
@@ -560,11 +561,13 @@ def release_due_income(*, now=None, limit=500):
             if wallet.frozen_amount < remaining:
                 raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
             if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
-                    or deferred_deposit or (deficit_enabled() and profile and profile.account_id and order_id)):
+                    or deferred_deposit):
                 logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
                 continue
             if deficit_protected() or deferred_deposit:
                 outstanding = RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exists() if wallet.account_id else False
+                if outstanding and units != LEGACY_COIN_UNITS:
+                    continue
                 # The unlocked candidate list can race with order changes. A
                 # service hold deferred during partial settlement is eligible
                 # only after the whole order has completed; gifts use their
