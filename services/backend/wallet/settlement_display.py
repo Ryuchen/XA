@@ -108,6 +108,8 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
         for order in chunk:
             if hasattr(order, '_display_precise_projection'):
                 del order._display_precise_projection
+            if hasattr(order, '_display_cutover_refund'):
+                del order._display_cutover_refund
             order._display_has_direct = order.pk in direct_ids
             order._display_shares = shares[order.pk]
             order._display_entries = entries[order.pk]
@@ -215,6 +217,24 @@ def _precise_refunded_share(order):
     return order._display_precise_refunded_share
 
 
+def _cutover_refund_evidence(order):
+    if not hasattr(order, '_display_cutover_refund'):
+        from orders.legacy_negotiation_wallet import has_cutover_refund, verified_execution
+        from rest_framework.exceptions import ValidationError
+
+        evidence = None
+        if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED and has_cutover_refund(order):
+            evidence = (None, None)
+            refunds = list(order.refund_records.all()[:2])
+            if len(refunds) == 1:
+                try:
+                    evidence = verified_execution(refunds[0], check_finalized=True)
+                except ValidationError:
+                    pass
+        order._display_cutover_refund = evidence
+    return order._display_cutover_refund
+
+
 def _precise_direct_subsidy(order):
     """Find the funded share that needs the original or actual exact unit."""
     if order.amount or order.is_gift_snapshot:
@@ -254,6 +274,12 @@ def precise_order_income(order):
         return {'coin_units_per_coin': COIN_HUNDREDTHS,
                 'provider_income': convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS),
                 'shop_income': terms['shop_income'] if terms else 0}
+    cutover = _cutover_refund_evidence(order)
+    if cutover is not None:
+        _, share = cutover
+        return {'coin_units_per_coin': COIN_HUNDREDTHS,
+                'provider_income': convert_coin_units(share.retained_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if share else None,
+                'shop_income': convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if share else None}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -302,6 +328,16 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount if known else None,
                 'posted_income': amount if known and refunded.settled_at else None,
                 'posted_at': refunded.settled_at if known else None}
+    cutover = _cutover_refund_evidence(order)
+    if cutover is not None and (order.provider_account_id, order.provider_id) == (account_id, user_id):
+        from .reporting import report_has_valid_order_share
+        _, share = cutover
+        known = share and (report is None or (report_has_valid_order_share(report)
+            and (not share.settled_at or share.settled_report_id == report.pk)))
+        amount = convert_coin_units(share.retained_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if known else None
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount,
+                'posted_income': amount if known and share.settled_at else None,
+                'posted_at': share.settled_at if known else None}
     projection = _precise_projection(order)
     if projection is None:
         return None
@@ -327,6 +363,10 @@ def _order_settlement_status(order):
     refunded = _precise_refunded_share(order)
     if refunded:
         return SETTLED if refunded.settled_at else WAITING
+    cutover = _cutover_refund_evidence(order)
+    if cutover is not None:
+        execution, _ = cutover
+        return (SETTLED if execution.finalized_at else WAITING) if execution else REVIEW
     if getattr(order, '_display_hourly_return', False):
         projection = _precise_projection(order)
         if not projection or not projection[1]:

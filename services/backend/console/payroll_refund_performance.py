@@ -51,6 +51,7 @@ def verify_refund_wallet_event(refund):
     from django.utils import timezone
     from orders.models import NegotiationExecution, OrderPointsRefund
     from orders.legacy_funding_refunds import requires_proof, verify_posted
+    from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.refunds import RefundError
     from orders.early_completion_hours import is_hourly_refund, verify_refund
     from orders.precise_negotiation import (
@@ -70,6 +71,8 @@ def verify_refund_wallet_event(refund):
         return verified_precise_refund_credit(refund, basis_key='fixed_commission')
     if requires_staff_prestart_proof(refund):
         return verify_staff_prestart_refund(refund)
+    if requires_cutover_proof(refund):
+        return verified_wallet_credit(refund)
 
     if requires_proof(refund):
         try:

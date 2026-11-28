@@ -352,8 +352,12 @@ def _verify_settled_assignment(order, execution, assignment, share, report):
         if (len(credits) != (1 if amount else 0)
                 or (credits and credits[0].pk != share.income_transaction_id)):
             raise SettlementError('协商收益结算流水待核对')
-        _check_credit(share.income_transaction, order=order, amount=amount, account_id=account_id, user_id=user_id,
-                      units=share.coin_units_per_coin)
+        from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
+        wallet_units = (COIN_HUNDREDTHS if execution.refund_id and requires_cutover_proof(
+            execution.refund, execution=execution) else share.coin_units_per_coin)
+        _check_credit(share.income_transaction, order=order,
+                      amount=convert_coin_units(amount, share.coin_units_per_coin, wallet_units),
+                      account_id=account_id, user_id=user_id, units=wallet_units)
         from wallet.refund_recovery_order import tracking_enabled
         if tracking_enabled():
             from wallet.models import RefundDepositRecoveryPermit
@@ -530,6 +534,9 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     net_inviter_commission = (order.amount - refund_amount) * referral_rate // 100
     net_store_income = order.shop_income + order.inviter_commission - net_inviter_commission
     burden_units = terms_unit(execution.proposal.precise_basis)
+    from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
+    wallet_units = (COIN_HUNDREDTHS if not is_zero and requires_cutover_proof(
+        execution.refund, execution=execution) else burden_units)
     if burden_units == COIN_HUNDREDTHS:
         net_store_income = exact_terms(execution.proposal.precise_basis)['shop_income']
     expected_status = (order.PaymentStatus.PAID if is_zero else order.PaymentStatus.REFUNDED
@@ -624,17 +631,18 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         profile = EscortProfile.objects.select_for_update().filter(account_id=account_id, user_id=user_id).first()
         if not profile:
             raise SettlementError('陪玩资料与收益归属不一致')
-        if amount and burden_units == COIN_HUNDREDTHS:
+        if amount and wallet_units == COIN_HUNDREDTHS:
             from wallet.deposit_amounts import precise_cash_deposit_ready
             wallet = get_wallet(account_id=account_id, user_id=user_id, for_update=True,
                                 create=False, bind_missing=False)
             if (not precise_cash_deposit_ready(profile) or not wallet or not wallet.is_active
-                    or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, burden_units)
+                    or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, wallet_units)
                     or assignment.provider_business_cycle != assignment.provider_account.business_cycle):
                 raise SettlementError('陪玩百分位收益、押金或钱包归属待核对')
-        income = _credit(order, amount=amount, kind='INCOME', remark=f'订单收入：{order.order_no}',
-            event='order.settle.negotiated', trace_id=trace_id, account_id=account_id, user_id=user_id, units=burden_units)
-        if burden_units == COIN_HUNDREDTHS:
+        income = _credit(order, amount=convert_coin_units(amount, burden_units, wallet_units), kind='INCOME',
+            remark=f'订单收入：{order.order_no}', event='order.settle.negotiated', trace_id=trace_id,
+            account_id=account_id, user_id=user_id, units=wallet_units)
+        if wallet_units == COIN_HUNDREDTHS:
             if income:
                 from wallet.notifier import notify_wallet_update
                 transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet))
@@ -662,11 +670,12 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         EscortProfile.objects.filter(user_id__in=settled_users).update(completed_order_count=F('completed_order_count') + 1)
         refresh_escort_status(provider_ids=settled_users, account_ids=settled_accounts, exclude_order_ids=[order.pk])
     if not open_cases and all(row.settled_at for row in rows):
+        wallet_store_income = convert_coin_units(net_store_income, burden_units, wallet_units)
         if execution.finalized_at or order.settled_at:
             if execution.finalized_at != order.settled_at:
                 raise SettlementError('协商订单最终结算状态不一致')
-            _check_credit(execution.shop_transaction, order=order, amount=net_store_income,
-                          kind='SHOP_INCOME', platform=True, units=burden_units)
+            _check_credit(execution.shop_transaction, order=order, amount=wallet_store_income,
+                          kind='SHOP_INCOME', platform=True, units=wallet_units)
             _check_credit(execution.rounding_transaction, order=order, amount=execution.rounding_to_store_units,
                           kind='SHOP_INCOME', platform=True)
             _check_credit(execution.inviter_transaction, order=order, amount=net_inviter_commission,
@@ -688,9 +697,9 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                     PointFundingLot.objects.create(account_id=execution.inviter_transaction.wallet.account_id,
                         source_key=f'negotiation-referral:{execution.pk}', kind=PointFundingLot.Kind.PREPAID,
                         remaining=net_inviter_commission)
-            execution.shop_transaction = _credit(order, amount=net_store_income,
+            execution.shop_transaction = _credit(order, amount=wallet_store_income,
                 kind='SHOP_INCOME', remark=f'平台收入：{order.order_no}', event='order.settle.platform',
-                trace_id=trace_id, platform=True, units=burden_units)
+                trace_id=trace_id, platform=True, units=wallet_units)
             execution.rounding_transaction = _credit(order, amount=execution.rounding_to_store_units,
                 kind='SHOP_INCOME', remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding',
                 trace_id=trace_id, platform=True)
@@ -715,6 +724,13 @@ def verify_finalized(order, execution):
     if (not order.settled_at or execution.finalized_at != order.settled_at
             or not order.providers.exists() or order.providers.filter(settled_at__isnull=True).exists()):
         raise SettlementError('协商订单最终结算凭证不完整')
+    from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verify_finalized_credits
+    if execution.refund_id and requires_cutover_proof(execution.refund, execution=execution):
+        from .negotiation_termination import verify_termination_evidence
+        shares = verify_execution(execution)
+        verify_termination_evidence(execution)
+        verify_finalized_credits(order, execution, shares[0])
+        return
     from django.conf import settings
     from .models import NegotiationFollowupLink
     from .ordinary_addon_followup_settlement import is_followup

@@ -211,9 +211,15 @@ def verify_execution(execution):
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
     _verified(episode, proposal)
     _decisions(episode, proposal, lock=True)
+    from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verify_credit
+    cutover = requires_cutover_proof(refund, execution=execution)
     if proposal.precise_basis is not None:
+        if cutover:
+            raise ValidationError('协商原付款单位待核对')
         from .precise_negotiation import verify_refund
         verify_refund(execution)
+    elif cutover:
+        verify_credit(execution)
     if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
             or execution.accepted_at != proposal.accepted_at or refund.order_id != case.order_id
             or refund.operator_account_id != execution.operator_id or refund.amount != proposal.refund_units
@@ -223,7 +229,7 @@ def verify_execution(execution):
             or refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason,
                 {'proposal_id':proposal.pk, 'terms_hash':proposal.terms_hash})
             or tx.order_id != case.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
-            or (proposal.precise_basis is None and (tx.amount != refund.amount
+            or (proposal.precise_basis is None and not cutover and (tx.amount != refund.amount
                 or tx.coin_units_per_coin != LEGACY_COIN_UNITS))
             or tx.wallet.account_id != case.account_id
             or tx.wallet.user_id != case.order.customer_id or tx.operator_account_id != execution.operator_id
@@ -445,7 +451,26 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     payment = order.transactions.select_for_update().select_related('wallet').get(
         tx_type='PAY', status='SUCCESS', reversal_of__isnull=True)
     customer = Wallet.objects.select_for_update().get(pk=payment.wallet_id)
-    units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
+    legacy_wallet_basis = None
+    if not precise and customer.coin_units_per_coin == COIN_HUNDREDTHS:
+        from .legacy_negotiation_wallet import basis_for
+        from wallet.deposit_amounts import precise_cash_deposit_ready
+        providers = plan['providers']
+        if len(providers) != 1 or not customer.is_active or order.business_cycle != order.customer_account.business_cycle:
+            raise ValidationError('旧协商老板钱包或业务周期待核对')
+        item = providers[0]
+        wallet, assignment, profile = item['wallet'], item['assignment'], item['profile']
+        if (item['wallet_units'] or item['deposit_units'] or item['shortfall_units']
+                or plan['calculation']['rounding_to_store_units'] or not wallet or wallet.coin_units_per_coin != COIN_HUNDREDTHS
+                or not precise_cash_deposit_ready(profile)
+                or assignment.provider_business_cycle != assignment.provider_account.business_cycle):
+            raise ValidationError('旧协商的陪玩待结收益、钱包或业务周期待核对')
+        from wallet.models import get_platform_wallet
+        shop = get_platform_wallet(for_update=True)
+        if not shop.is_active or shop.coin_units_per_coin != COIN_HUNDREDTHS:
+            raise ValidationError('旧协商的门店钱包单位待核对')
+        legacy_wallet_basis = basis_for(order, proposal, customer)
+    units = COIN_HUNDREDTHS if precise or legacy_wallet_basis else LEGACY_COIN_UNITS
     credit = convert_coin_units(proposal.refund_units, LEGACY_COIN_UNITS, units)
     if customer.coin_units_per_coin != units or not customer.is_active:
         raise ValidationError('老板钱包归属或记账单位待核对')
@@ -489,6 +514,10 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         from engagement.default_funding_refunds import refund_default_sources
         refund_default_sources(order, refund.amount, wallet_units=units)
         refund.customer_transaction = customer_tx
+    elif legacy_wallet_basis:
+        from engagement.funding_wallet import refund_locked_order_funding
+        refund_locked_order_funding(order, customer, refund.amount, legacy_signed_principal=True)
+        refund.customer_transaction = customer_tx
     elif order.funding_terms is not None:
         from engagement.funding_wallet import refund_locked_order_funding
         refund_locked_order_funding(order, customer, proposal.refund_units)
@@ -497,6 +526,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     from engagement.refunds import reverse_refund_benefits
     refund.benefit_effects = reverse_refund_benefits(order, refund, operator, vip_operation=vip_operation)
     refund.benefit_effects['negotiation_execution_version'] = 1
+    if legacy_wallet_basis:
+        from .legacy_negotiation_wallet import EVIDENCE_KEY
+        refund.benefit_effects[EVIDENCE_KEY] = legacy_wallet_basis
     if precise:
         refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
         if burden_units == COIN_HUNDREDTHS and any(item['deposit_units'] for item in plan['providers']):

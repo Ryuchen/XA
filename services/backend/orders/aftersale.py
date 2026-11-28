@@ -1220,6 +1220,14 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         basis = receipt.proposal.precise_basis
         if basis is not None:
             result.update(proposal_id=receipt.proposal_id, customer_transaction_id=receipt.customer_transaction_id)
+        elif not zero:
+            from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
+            if requires_cutover_proof(receipt.refund, execution=receipt):
+                from wallet.money import LEGACY_COIN_UNITS
+                credit = receipt.customer_transaction
+                result.update(coin_units_per_coin=LEGACY_COIN_UNITS, proposal_id=receipt.proposal_id,
+                              customer_transaction_id=credit.pk, wallet_amount=credit.amount,
+                              wallet_coin_units_per_coin=credit.coin_units_per_coin)
         return Response({'code':0, 'data':project_amounts(result, basis, amount_fields=('refund_units',)),
             'msg':'协商终止已完成' if zero else '协商退款已完成'})
 

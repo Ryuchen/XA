@@ -19,7 +19,8 @@ def evidence_key(basis):
 def requires_proof(refund, order=None):
     order = order or refund.order
     from .precise_negotiation import requires_selected_principal_refund_proof
-    if requires_selected_principal_refund_proof(refund, order):
+    from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
+    if requires_selected_principal_refund_proof(refund, order) or requires_cutover_proof(refund):
         return False
     effects = refund.benefit_effects if isinstance(refund.benefit_effects, dict) else {}
     return (EVIDENCE_KEY in effects or PRECISE_EVIDENCE_KEY in effects or order.funding_terms is not None and (

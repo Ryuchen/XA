@@ -959,6 +959,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         from club_accounts.models import LegacyAccountMap
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
+    from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from .models import NegotiationExecution
     exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
         Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
@@ -987,6 +988,15 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             try:
                 credit = mixed_return_posted(row)
             except RefundError:
+                item['wallet_credit'] = None
+            else:
+                item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                         'transaction_id': credit.pk}
+        if (detailed or customer_owner) and requires_cutover_proof(row):
+            from rest_framework.exceptions import ValidationError
+            try:
+                credit = verified_wallet_credit(row)
+            except ValidationError:
                 item['wallet_credit'] = None
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,

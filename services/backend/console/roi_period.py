@@ -163,6 +163,7 @@ def period_revenue(start, end):
     originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_hours import is_hourly_refund, verify_refund
+    from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.precise_negotiation import (
         requires_fixed_refund_proof, requires_selected_principal_refund_proof, verified_precise_refund_credit,
     )
@@ -188,6 +189,11 @@ def period_revenue(start, end):
         elif requires_staff_prestart_proof(row):
             try:
                 verify_staff_prestart_refund(row)
+            except ValidationError:
+                invalid.add(row.order_id)
+        elif requires_cutover_proof(row):
+            try:
+                verified_wallet_credit(row)
             except ValidationError:
                 invalid.add(row.order_id)
         elif requires_proof(row):

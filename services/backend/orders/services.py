@@ -581,13 +581,18 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
         return []
     from engagement.selected_funding_precision import uses_precise_funding
     from .early_completion_hours import has_posted_return
-    if uses_precise_funding(order) and order.refund_records.exists():
+    from .legacy_negotiation_wallet import has_cutover_refund
+    precise_funding = uses_precise_funding(order)
+    cutover_refund = order.funding_terms is not None and not precise_funding and has_cutover_refund(order)
+    if cutover_refund or (precise_funding and order.refund_records.exists()):
         from .negotiation_settlement import execution_for_order, settle_due_negotiated
         execution = execution_for_order(order)
-        if execution and (execution.proposal.precise_basis or {}).get('selected_principal'):
+        if cutover_refund and not execution:
+            raise SettlementError('旧协商缺少原执行凭证')
+        if execution and (cutover_refund or (execution.proposal.precise_basis or {}).get('selected_principal')):
             return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
                                          trace_id=trace_id)
-    if uses_precise_funding(order) or (order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
+    if precise_funding or (order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
                                       and has_posted_return(order)):
         from .service_settlement import settle_due_service_shares
         return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)

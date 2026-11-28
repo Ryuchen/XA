@@ -115,7 +115,10 @@ def ordinary_refund_production_order(order, *, allow_open=False):
         return False
     from .models import NegotiationExecution, OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .points_service_payment import needs_integrated_processing
+    from .legacy_negotiation_wallet import requires_proof as uses_wallet_cutover
     refunds = list(order.refund_records.all()[:2])
+    if any(uses_wallet_cutover(row) for row in refunds):
+        return False
     return bool(order.customer_account_id and order.funding_terms is not None and order.funding_allocations.exists()
         and not needs_integrated_processing(order) and len(refunds) == 1 and 0 < refunds[0].amount <= order.amount
         and NegotiationExecution.objects.filter(refund=refunds[0], termination_processed_at__isnull=False).count() == 1
