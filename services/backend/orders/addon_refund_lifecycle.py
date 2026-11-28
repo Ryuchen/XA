@@ -10,19 +10,7 @@ from stores.db import transaction
 from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import COIN_HUNDREDTHS
-
-
-def current_refund_staff(actor):
-    from club_accounts.models import ClubAccount
-    from .refunds import authorized_refund
-
-    if actor._state.db != transaction.get_connection().alias:
-        raise PermissionDenied('无权操作本店加购退款')
-    current = ClubAccount.objects.filter(pk=actor.pk, business_cycle=actor.business_cycle, account_type='STAFF',
-        is_active=True, can_login=True, license_membership_active=True).first()
-    if not authorized_refund(current):
-        raise PermissionDenied('无权操作本店加购退款')
-    return current
+from .refunds import current_refund_staff
 
 
 def _recover_precise_refund(request, order_id, payment_id, proposal_id):

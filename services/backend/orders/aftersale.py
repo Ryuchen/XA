@@ -929,15 +929,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                                   (case.status == 'OPEN' and case.order.status == Order.Status.COMPLETED
                                                    and not completed_followup_execution_enabled())))))),
                                               'zero_execution_enabled':getattr(settings, 'NEGOTIATION_ZERO_EXECUTION_ENABLED', False)}})
-        if set(data) != {'proposal_id', 'client_request_id'}:
-            raise serializers.ValidationError('协商退款请求格式无效')
-        raw_id = data.get('proposal_id')
-        if request.method == 'POST' and type(raw_id) is not int:
-            raise serializers.ValidationError('协商方案编号无效')
-        proposal_id = serializers.IntegerField(min_value=1).run_validation(raw_id)
-        request_id = data.get('client_request_id')
-        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64 or request_id != request_id.strip():
-            raise serializers.ValidationError('退款操作凭证无效')
+        from .negotiation_execution import execution_response, parse_execution_request
+        proposal_id, request_id = parse_execution_request(data, post=request.method == 'POST')
         initial = self.get_object()
         from .points_service_payment import needs_integrated_processing
         from .points_negotiation_termination import enabled as points_termination_enabled
@@ -1251,26 +1244,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         verify_termination_evidence(receipt)
                 except (SettlementError, ValueError) as exc:
                     raise serializers.ValidationError('协商退款凭证待核对') from exc
-        zero = not receipt.refund_id
-        result = {'status':'COMPLETED', 'execution_id':receipt.pk,
-            'order_id':receipt.zero_order_id if zero else receipt.refund.order_id, 'refund_id':receipt.refund_id,
-            'refund_units':0 if zero else receipt.refund.amount, 'processed_at':receipt.termination_processed_at,
-            'client_request_id':receipt.zero_request_id if zero else receipt.refund.client_request_id}
-        from .precise_negotiation import project_amounts
-        basis = receipt.proposal.precise_basis
-        if basis is not None:
-            result.update(proposal_id=receipt.proposal_id, customer_transaction_id=receipt.customer_transaction_id)
-        elif not zero:
-            from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
-            if requires_cutover_proof(receipt.refund, execution=receipt):
-                from wallet.money import LEGACY_COIN_UNITS
-                credit = receipt.customer_transaction
-                result.update(coin_units_per_coin=LEGACY_COIN_UNITS, proposal_id=receipt.proposal_id,
-                              customer_transaction_id=credit.pk, wallet_amount=credit.amount,
-                              wallet_coin_units_per_coin=credit.coin_units_per_coin)
-        return Response({'code':0, 'data':project_amounts(result, basis, api_units=receipt.proposal.api_coin_units_per_coin,
-            amount_fields=('refund_units',)),
-            'msg':'协商终止已完成' if zero else '协商退款已完成'})
+        return execution_response(receipt)
 
     @action(detail=False, methods=['post'], url_path='open-negotiation')
     @protect_open(staff=True)

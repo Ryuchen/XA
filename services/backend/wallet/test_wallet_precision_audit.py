@@ -2222,6 +2222,132 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                                  [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
 
+    def test_signed_main_refund_waits_for_wallet_and_replays_the_original_execution(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from console.models import AdminAuditLog
+        from console.payroll_event_barrier import lock_payment_refund_events
+        from console.payroll_models import PayrollEventBarrier
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.legacy_negotiation_wallet import EVIDENCE_KEY
+        from orders.models import NegotiationExecution, NegotiationProposal
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+            PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+            NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        agreements = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_legacy_signed_partial_refund_posts_in_hundredths_after_wallet_cutover')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                fixture.setUp()
+                order, profile, pay, prefix, case_path = fixture.open_legacy_partial_refund_case()
+                proposal = fixture.sign_legacy_partial_refund(case_path, prefix,
+                    fixture.legacy_partial_refund_body(profile, 20, 120, {}))
+                body = {'proposal_id': proposal['id'], 'client_request_id': 'signed-refund-before-cutover'}
+                signed = NegotiationProposal.objects.get(pk=proposal['id'])
+                agreements[store.slug] = (fixture, order, pay, case_path + 'negotiation-execution/', body, signed)
+
+        left_fixture, left_order, left_pay, left_path, left_body, left_signed = agreements[left.slug]
+        right_fixture, right_order, right_pay, right_path, right_body, _ = agreements[right.slug]
+        with store_context(left):
+            original_balance = Wallet.objects.get(pk=left_pay.wallet_id).balance
+            self.assertTrue(pause_wallet_writes('signed-refund-conversion'))
+        paused = left_fixture.client.post(left_path, left_body, format='json')
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        self.assertEqual(left_fixture.ok(left_fixture.client.get(left_path, left_body))['status'], 'NOT_FOUND')
+        with store_context(left):
+            self.assertFalse(left_order.refund_records.exists())
+            self.assertFalse(NegotiationExecution.objects.filter(proposal=left_signed).exists())
+            self.assertFalse(AdminAuditLog.objects.filter(path=left_path, status_code=200).exists())
+            self.assertEqual(Wallet.objects.get(pk=left_pay.wallet_id).balance, original_balance)
+            self.assertTrue(convert_live_wallets(pause_request_id='signed-refund-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('signed-refund-conversion', expected_coin_units=100))
+
+        right_result = right_fixture.ok(right_fixture.client.post(right_path, right_body, format='json'))
+        self.assertEqual((right_result['refund_units'], right_result.get('coin_units_per_coin', 10)), (20, 10))
+        with store_context(right):
+            self.assertEqual(Wallet.objects.get(pk=right_pay.wallet_id).balance, original_balance + 20)
+            self.assertEqual(list(right_order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -150, 10), ('REFUND', 20, 10)])
+            self.assertTrue(pause_wallet_writes('verify-legacy-signed-refund'))
+        self.assertEqual(right_fixture.ok(right_fixture.client.post(right_path, right_body, format='json')), right_result)
+
+        waiting = Event()
+
+        def enter_payroll():
+            waiting.set()
+            lock_payment_refund_events()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with store_context(left):
+                role = left_fixture.admin.admin_membership.roles.first()
+                permissions = role.permissions
+                with transaction.atomic():
+                    lock_payment_refund_events()
+                    with patch('console.payroll_event_barrier.lock_payment_refund_events', side_effect=enter_payroll):
+                        request = executor.submit(left_fixture.client.post, left_path, left_body, format='json')
+                        self.assertTrue(waiting.wait(8))
+                        role.permissions = [permission for permission in permissions if permission != 'order:refund']
+                        role.save(update_fields=['permissions'])
+                revoked = request.result(8)
+                self.assertEqual(revoked.status_code, 403, revoked.data)
+                self.assertFalse(left_order.refund_records.exists())
+                role.permissions = permissions
+                role.save(update_fields=['permissions'])
+
+        result = left_fixture.ok(left_fixture.client.post(left_path, left_body, format='json'))
+        self.assertEqual((result['refund_units'], result['coin_units_per_coin'], result['wallet_amount'],
+                          result['wallet_coin_units_per_coin']), (20, 10, 200, 100))
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('verify-signed-refund-while-paused'))
+        self.assertEqual(left_fixture.ok(left_fixture.client.post(left_path, left_body, format='json')), result)
+        self.assertEqual(left_fixture.ok(left_fixture.client.get(left_path, left_body)), result)
+        wrong_key = left_fixture.client.post(left_path, {**left_body, 'client_request_id': 'different-key'}, format='json')
+        self.assertEqual(wrong_key.status_code, 400, wrong_key.data)
+        extra_fields = left_fixture.client.post(left_path, {**left_body, 'refund_units': 21}, format='json')
+        self.assertEqual(extra_fields.status_code, 400, extra_fields.data)
+        with store_context(left):
+            persisted = NegotiationProposal.objects.get(pk=left_signed.pk)
+            self.assertEqual((persisted.terms_hash, persisted.refund_units, persisted.accepted_at),
+                             (left_signed.terms_hash, 20, left_signed.accepted_at))
+            self.assertEqual(list(left_order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -150, 10), ('REFUND', 200, 100)])
+            self.assertEqual(left_order.refund_records.count(), 1)
+            self.assertEqual(AdminAuditLog.objects.filter(path=left_path, status_code=200).count(), 1)
+            self.assertEqual(Wallet.objects.get(pk=left_pay.wallet_id).balance, original_balance * 10 + 200)
+            refund = left_order.refund_records.get()
+            refund.benefit_effects.pop(EVIDENCE_KEY)
+            refund.save(update_fields=['benefit_effects'])
+            credit = Transaction.objects.get(pk=result['customer_transaction_id'])
+            Transaction.objects.filter(pk=credit.pk).update(amount=20, coin_units_per_coin=10,
+                                                            balance_after=credit.balance_before + 20)
+        self.assertNotEqual(left_fixture.client.post(left_path, left_body, format='json').data.get('code'), 0)
+        self.assertNotEqual(left_fixture.client.get(left_path, left_body).data.get('code'), 0)
+
     def test_addon_refund_waits_for_wallet_and_replays_the_original_proposal(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

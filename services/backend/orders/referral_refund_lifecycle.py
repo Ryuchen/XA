@@ -2,10 +2,76 @@
 from functools import wraps
 
 from django.conf import settings
+from django.db import DatabaseError
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
+from wallet.money import LEGACY_COIN_UNITS
+from .refunds import current_refund_staff
+
+
+def _recover_signed_principal(case_id, proposal_id, request_id, request):
+    """Reconcile a first ordinary refund with no wallet or deposit burden on the provider."""
+    from wallet.models import Transaction
+    from .financial_lock import lock_existing_order_money
+    from .legacy_negotiation_wallet import supports_original_order
+    from .models import NegotiationExecution, NegotiationFollowupLink
+    from .negotiation_execution import execution_response, verify_execution
+    from .negotiation_proposals import _lock_case
+    from .negotiation_termination import verify_termination_evidence
+    from .settlement import SettlementError
+
+    receipts = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
+        proposal__precise_basis__isnull=True, refund_id__isnull=False, termination_processed_at__isnull=False)
+    try:
+        if not receipts.exists():
+            return None
+        with transaction.atomic():
+            order, case = _lock_case(case_id)
+            if (case.addon_payment_id or not supports_original_order(order)
+                    or NegotiationFollowupLink.objects.filter(order=order).exists()
+                    or order.funding_allocations.exclude(kind='PREPAID').exists()):
+                return None
+            lock_existing_order_money()
+            receipt = receipts.select_for_update().first()
+            if not receipt:
+                return None
+            refund = receipt.refund
+            if (receipt.operator_id != request.account.pk or refund.client_request_id != request_id
+                    or refund.operator_id != getattr(request.legacy_user, 'pk', None)):
+                raise ValidationError('退款操作凭证不匹配，请联系原经办人核对')
+            share = list(receipt.shares.select_for_update().values(
+                'pending_deduction', 'wallet_deduction', 'deposit_deduction')[:2])
+            if (len(share) != 1 or share[0]['wallet_deduction'] or share[0]['deposit_deduction']
+                    or share[0]['pending_deduction'] != refund.amount or receipt.rounding_to_store_units):
+                return None
+            credit = receipt.customer_transaction
+            payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY)[:2])
+            if (not credit or len(payments) != 1 or not 0 < refund.amount < order.amount
+                    or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
+                    or list(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
+                        .values_list('pk', flat=True)) != [credit.pk]
+                    or refund.customer_transaction_id not in (None, credit.pk)
+                    or not receipt.accepted_at <= refund.created_at <= credit.created_at <= receipt.created_at):
+                raise ValidationError('协商退款资金凭证待核对')
+            payment = payments[0]
+            if (payment.wallet_id != credit.wallet_id or payment.status != Transaction.Status.SUCCESS
+                    or payment.coin_units_per_coin != LEGACY_COIN_UNITS or payment.amount != -order.amount
+                    or payment.balance_after != payment.balance_before + payment.amount
+                    or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > receipt.accepted_at):
+                raise ValidationError('协商退款原付款凭证待核对')
+            verify_execution(receipt)
+            verify_termination_evidence(receipt)
+            response = execution_response(receipt)
+    except (SettlementError, ValueError) as exc:
+        raise ValidationError('协商退款凭证待核对') from exc
+    except DatabaseError as exc:
+        raise WalletBookGateUnavailable() from exc
+    current_refund_staff(request.account)
+    request._request._business_audit_recorded = True
+    return response
 
 
 def _completed(case_id, proposal_id, request_id, operator_id):
@@ -25,21 +91,55 @@ def _completed(case_id, proposal_id, request_id, operator_id):
 def protect_execution(method):
     @wraps(method)
     def wrapped(self, request, *args, **kwargs):
-        if request.method != 'POST' or not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
+        if request.method != 'POST':
             return method(self, request, *args, **kwargs)
+        from .negotiation_proposals import enabled
+        if (not settings.WALLET_BOOK_WRITE_GATE_ENABLED or not enabled()
+                or not getattr(settings, 'NEGOTIATION_REFUND_EXECUTION_ENABLED', False)):
+            return protected(self, request, *args, **kwargs)
+        from .negotiation_execution import parse_execution_request
+        current_refund_staff(request.account)
+        proposal_id, request_id = parse_execution_request(request.data, post=True)
+        case = self.get_object()
+        response = _recover_signed_principal(case.pk, proposal_id, request_id, request)
+        if response is not None:
+            return response
+        try:
+            return protected(self, request, *args, book_enabled=True, **kwargs)
+        except WalletBookWritePaused:
+            response = _recover_signed_principal(case.pk, proposal_id, request_id, request)
+            if response is not None:
+                return response
+            raise
+
+    def protected(self, request, *args, book_enabled=False, **kwargs):
+        lifecycle = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
+        if not lifecycle:
+            if not book_enabled:
+                return method(self, request, *args, **kwargs)
+            with transaction.atomic():
+                admit_wallet_write()
+                current_refund_staff(request.account)
+                return method(self, request, *args, **kwargs)
         case = self.get_object()
         proposal_id = request.data.get('proposal_id')
         request_id = request.data.get('client_request_id')
         if not isinstance(proposal_id, int) or not isinstance(request_id, str):
             return method(self, request, *args, **kwargs)
-        if _completed(case.pk, proposal_id, request_id, request.account.pk):
+        completed = _completed(case.pk, proposal_id, request_id, request.account.pk)
+        if completed and not book_enabled:
             return method(self, request, *args, **kwargs)
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from engagement.settlement_lifecycle import capture, lock, verify
         from .models import Order
         try:
-            accounts = capture(case.order_id)
+            accounts = [] if completed else capture(case.order_id)
             with transaction.atomic():
+                if book_enabled:
+                    admit_wallet_write()
+                    current_refund_staff(request.account)
+                if completed:
+                    return method(self, request, *args, **kwargs)
                 lock(accounts)
                 if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                     from console.payroll_event_barrier import lock_payment_refund_events

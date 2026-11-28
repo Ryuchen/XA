@@ -1286,16 +1286,7 @@ class MaturedSettlementRealTest(APITestCase):
     def test_legacy_payment_new_proposal_accepts_the_switched_api_amounts(self):
         self.exercise_legacy_partial_refund_after_cutover(propose_after_cutover=True)
 
-    def exercise_legacy_partial_refund_after_cutover(self, *, propose_after_cutover=False):
-        from django.db.models import F
-        from console.payroll_refund_performance import verify_refund_wallet_event
-        from console.roi_period import period_revenue
-        from engagement.models import PointFundingLot
-        from orders.legacy_negotiation_wallet import EVIDENCE_KEY
-        from orders.models import NegotiationProposal, OrderRefund
-        from stores.db import transaction
-        from wallet.models import CashDepositTopup, get_platform_wallet
-        from wallet.services import get_wallet
+    def open_legacy_partial_refund_case(self):
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
@@ -1328,6 +1319,39 @@ class MaturedSettlementRealTest(APITestCase):
             'reason': '钱包升级前的原协商', 'client_request_id': 'old-wallet-agreement-case',
         }, format='json'))
         endpoint = f'/api/admin/aftersales/{case["id"]}/'
+        return order, profile, pay, prefix, endpoint
+
+    @staticmethod
+    def legacy_partial_refund_body(profile, display_amount, display_income, unit_params):
+        return {
+            'request_id': 'old-wallet-agreement', 'expected_version': 0, 'refund_units': display_amount,
+            'provider_terms': [{'account_id': profile.account_id, 'retained_units': display_income}],
+            'explanation': '按原本金退回实际未提供的服务',
+            **unit_params,
+        }
+
+    def sign_legacy_partial_refund(self, endpoint, prefix, proposal_body):
+        proposal = self.ok(self.client.post(endpoint + 'negotiation-proposal/', proposal_body, format='json'))
+        for user in (self.boss, self.provider):
+            self.login(user)
+            accepted = self.ok(self.client.post(prefix + 'negotiation-proposal/',
+                {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+            self.assertEqual(accepted['refund_units'], proposal_body['refund_units'])
+        self.login(self.admin)
+        return proposal
+
+    def exercise_legacy_partial_refund_after_cutover(self, *, propose_after_cutover=False):
+        from django.db.models import F
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from engagement.models import PointFundingLot
+        from orders.legacy_negotiation_wallet import EVIDENCE_KEY
+        from orders.models import NegotiationProposal, OrderRefund
+        from stores.db import transaction
+        from wallet.models import CashDepositTopup, get_platform_wallet
+        from wallet.services import get_wallet
+
+        order, profile, pay, prefix, endpoint = self.open_legacy_partial_refund_case()
         recipient = get_wallet(account_id=profile.account_id, user_id=profile.user_id)
         shop = get_platform_wallet()
         shop_before = shop.balance * 10
@@ -1354,24 +1378,14 @@ class MaturedSettlementRealTest(APITestCase):
             funding = self.ok(self.client.get(endpoint + 'negotiation-funding/', {'refund_units': 200, **unit_params}))
             self.assertEqual((funding['coin_units_per_coin'], funding['refund_units'],
                               funding['providers'][0]['pending_income_units']), (100, 200, 200))
-        proposal_body = {
-            'request_id': 'old-wallet-agreement', 'expected_version': 0, 'refund_units': display_amount,
-            'provider_terms': [{'account_id': profile.account_id, 'retained_units': display_income}],
-            'explanation': '按原本金退回实际未提供的服务',
-            **unit_params,
-        }
+        proposal_body = self.legacy_partial_refund_body(profile, display_amount, display_income, unit_params)
         if propose_after_cutover:
             wrong_units = self.client.post(proposal_path, {**proposal_body, 'coin_units_per_coin': 10}, format='json')
             self.assertNotEqual(wrong_units.data['code'], 0, wrong_units.data)
             self.assertFalse(NegotiationProposal.objects.exists())
-        proposal = self.ok(self.client.post(proposal_path, proposal_body, format='json'))
+        proposal = self.sign_legacy_partial_refund(endpoint, prefix, proposal_body)
         self.assertEqual((proposal['refund_units'], proposal.get('coin_units_per_coin', 10)),
                          (display_amount, 100 if propose_after_cutover else 10))
-        for user in (self.boss, self.provider):
-            self.login(user)
-            accepted = self.ok(self.client.post(prefix + 'negotiation-proposal/',
-                {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
-            self.assertEqual(accepted['refund_units'], display_amount)
         signed = NegotiationProposal.objects.get(pk=proposal['id'])
         self.assertIsNone(signed.precise_basis)
         self.assertEqual(signed.api_coin_units_per_coin, 100 if propose_after_cutover else None)

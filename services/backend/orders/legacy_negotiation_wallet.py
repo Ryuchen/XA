@@ -20,18 +20,21 @@ def requires_proof(refund, *, execution=None):
     if execution is None:
         execution = getattr(refund, 'negotiation_execution', None)
     return bool(execution and execution.proposal.precise_basis is None and execution.customer_transaction_id
-                and execution.customer_transaction.coin_units_per_coin == COIN_HUNDREDTHS)
+                and (refund.customer_transaction_id
+                     or execution.customer_transaction.coin_units_per_coin == COIN_HUNDREDTHS))
 
 
 def has_cutover_refund(order):
     from django.db.models import Q
 
-    return order.refund_records.filter(Q(benefit_effects__has_key=EVIDENCE_KEY) | Q(
-        negotiation_execution__proposal__precise_basis__isnull=True,
-        negotiation_execution__customer_transaction__coin_units_per_coin=COIN_HUNDREDTHS)).exists()
+    actual_credit = Q(customer_transaction_id__isnull=False) | Q(
+        negotiation_execution__customer_transaction__coin_units_per_coin=COIN_HUNDREDTHS)
+    return order.refund_records.filter(Q(benefit_effects__has_key=EVIDENCE_KEY) | (
+        Q(negotiation_execution__proposal__precise_basis__isnull=True, negotiation_execution__isnull=False)
+        & actual_credit)).exists()
 
 
-def _supported_original_order(order):
+def supports_original_order(order):
     from .models import (OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderPointsFundingAllocation,
                          OrderPrestartHandoff, OrderStatusLog)
     from .points_service_payment import needs_integrated_processing
@@ -57,7 +60,7 @@ def _supported_original_order(order):
 
 def has_supported_wallet(order):
     """Identify orders eligible for a new first partial refund, independent of editor settings."""
-    if not _supported_original_order(order) or order.settled_at or order.consumption_confirmed_at or order.refund_records.exists():
+    if not supports_original_order(order) or order.settled_at or order.consumption_confirmed_at or order.refund_records.exists():
         return False
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY).select_related('wallet')[:2])
     if len(payments) != 1:
@@ -95,7 +98,7 @@ def basis_for(order, proposal, wallet, *, refund=None):
     amount = proposal.refund_units
     payments = list(order.transactions.select_for_update().filter(tx_type=Transaction.TxType.PAY).order_by('pk')[:2])
     assignments = list(order.providers.order_by('pk')[:2])
-    if (proposal.precise_basis is not None or not _supported_original_order(order)
+    if (proposal.precise_basis is not None or not supports_original_order(order)
             or len(assignments) != 1 or len(payments) != 1 or not 0 < amount < order.amount
             or (not refund and (order.settled_at or order.consumption_confirmed_at or order.refund_records.exists()))):
         raise ValidationError('旧协商按百分位返款的原付款范围待核对')

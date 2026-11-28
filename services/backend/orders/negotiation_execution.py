@@ -16,7 +16,7 @@ from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
 from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION,
                                   agreement_cycles, cash_deposit_recovery_allowed, exact_terms, terms_unit)
-from .refunds import authorized_refund
+from .refunds import authorized_refund, current_refund_staff
 
 
 def _allocation_hash(allocations):
@@ -193,6 +193,46 @@ def prepare_locked(case_id, proposal_id, *, operator):
             raise ValidationError('陪玩可用钱包余额不足，本次不能退款')
         raise ValidationError('陪玩待结算收益、可用余额及押金不足，本次不能退款')
     return {'order': order, 'case': case, 'proposal': proposal, 'calculation': calculation, 'providers': plans}
+
+
+def parse_execution_request(data, *, post):
+    from collections.abc import Mapping
+    from rest_framework.serializers import IntegerField
+
+    if not isinstance(data, Mapping) or set(data) != {'proposal_id', 'client_request_id'}:
+        raise ValidationError('协商退款请求格式无效')
+    raw_id = data.get('proposal_id')
+    if post and type(raw_id) is not int:
+        raise ValidationError('协商方案编号无效')
+    proposal_id = IntegerField(min_value=1).run_validation(raw_id)
+    request_id = data.get('client_request_id')
+    if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64 or request_id != request_id.strip():
+        raise ValidationError('退款操作凭证无效')
+    return proposal_id, request_id
+
+
+def execution_response(receipt):
+    from rest_framework.response import Response
+
+    zero = not receipt.refund_id
+    result = {'status':'COMPLETED', 'execution_id':receipt.pk,
+        'order_id':receipt.zero_order_id if zero else receipt.refund.order_id, 'refund_id':receipt.refund_id,
+        'refund_units':0 if zero else receipt.refund.amount, 'processed_at':receipt.termination_processed_at,
+        'client_request_id':receipt.zero_request_id if zero else receipt.refund.client_request_id}
+    from .precise_negotiation import project_amounts
+    basis = receipt.proposal.precise_basis
+    if basis is not None:
+        result.update(proposal_id=receipt.proposal_id, customer_transaction_id=receipt.customer_transaction_id)
+    elif not zero:
+        from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
+        if requires_cutover_proof(receipt.refund, execution=receipt):
+            credit = receipt.customer_transaction
+            result.update(coin_units_per_coin=LEGACY_COIN_UNITS, proposal_id=receipt.proposal_id,
+                          customer_transaction_id=credit.pk, wallet_amount=credit.amount,
+                          wallet_coin_units_per_coin=credit.coin_units_per_coin)
+    return Response({'code':0, 'data':project_amounts(result, basis, api_units=receipt.proposal.api_coin_units_per_coin,
+        amount_fields=('refund_units',)),
+        'msg':'协商终止已完成' if zero else '协商退款已完成'})
 
 
 def verify_execution(execution):
@@ -393,8 +433,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
         from console.payroll_event_barrier import lock_payment_refund_events
         lock_payment_refund_events()
-    if (not enabled() or not authorized_refund(operator) or not operator.is_active or not operator.can_login
-            or not isinstance(request_id, str) or not 1 <= len(request_id) <= 64 or request_id != request_id.strip()):
+    book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+    if (not enabled() or not isinstance(request_id, str) or not 1 <= len(request_id) <= 64
+            or request_id != request_id.strip() or (not book_enabled and not authorized_refund(operator))):
         raise ValidationError('退款权限或操作凭证无效')
     if legacy_operator is not None:
         from club_accounts.models import LegacyAccountMap
@@ -403,6 +444,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     order, case = _lock_case(case_id)
     lock_order_money()
     _lock_reverse_addon_people(order)
+    if book_enabled:
+        operator = current_refund_staff(operator)
     existing = NegotiationExecution.objects.select_for_update().filter(proposal_id=proposal_id, proposal__case=case).first()
     if existing:
         if not existing.refund_id or existing.operator_id != operator.pk or existing.refund.client_request_id != request_id:

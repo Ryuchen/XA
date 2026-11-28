@@ -10,6 +10,7 @@ from stores.context import current_currency_name
 from django.db.models import Sum,OuterRef,Subquery,F,Value,BigIntegerField,Q
 from django.db.models.functions import Coalesce
 from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
 from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
@@ -30,6 +31,15 @@ class RefundError(SettlementError):
 def authorized_refund(account):
     return bool(account and account.account_type == ClubAccount.AccountType.STAFF
                 and is_console_account(account) and 'order:refund' in get_account_permissions(account))
+
+def current_refund_staff(actor):
+    if actor is None or actor._state.db != transaction.get_connection().alias:
+        raise PermissionDenied('无权操作本店退款')
+    current = ClubAccount.objects.filter(pk=actor.pk, business_cycle=actor.business_cycle,
+        account_type=ClubAccount.AccountType.STAFF, is_active=True, can_login=True, license_membership_active=True).first()
+    if not authorized_refund(current):
+        raise PermissionDenied('退款权限已变化，请重新登录核对')
+    return current
 
 def posted_settlement(order):
     return bool(order.settled_at or order.transactions.filter(status='SUCCESS',reversal_of__isnull=True,

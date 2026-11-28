@@ -13,7 +13,8 @@ from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .aftersale_scope import applies_to, normalize_scope
 from .points_business_access import scoped_addon_refund_action
-from .addon_refund_lifecycle import current_refund_staff, protect_addon_refund
+from .addon_refund_lifecycle import protect_addon_refund
+from .refunds import current_refund_staff
 from .models import (AfterSale, Order, OrderAddonPayment, OrderAddonRefundDecision, OrderAddonRefundParticipant,
                      OrderAddonRefundProposal, OrderParticipationSegment)
 
