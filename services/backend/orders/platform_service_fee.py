@@ -4,13 +4,15 @@ from django.db import DatabaseError, InterfaceError, transaction as directory_tr
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from console.permissions import HasConsolePerm, IsConsoleUser
 from stores.context import current_database, current_store
 from stores.license_status import status_for_store
+from wallet.models import Transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .addon_payment_models import OrderAddonPayment
 from .models import Order, OrderOriginalShareTransfer, OrderPrestartHandoff, OrderStatusLog, PlatformServiceFeeAccrual
@@ -19,8 +21,6 @@ from .settlement import SettlementError
 
 RATE_BPS = 100
 POLICY_VERSION = 'SA01_ORIGINAL_PRICE_V1'
-COIN_HUNDREDTHS = 100
-HUNDREDTHS_PER_LEGACY_UNIT = 10
 
 
 def fee_hundredths(original_hundredths):
@@ -56,7 +56,7 @@ def _authorization(store, payment, settled_at):
     return terms, ''
 
 
-def _accrue(store, order, payment, clock, *, original, addon_settlement=None):
+def _accrue(store, order, payment, clock, *, original, net_original, addon_settlement=None):
     prior = PlatformServiceFeeAccrual.objects.filter(payment=payment).first()
     if prior:
         if (prior.order_id != order.pk or prior.settled_at != clock.at
@@ -64,23 +64,58 @@ def _accrue(store, order, payment, clock, *, original, addon_settlement=None):
             raise SettlementError('原付款已有平台服务费凭证，须核对结算记录')
         return
 
-    basis = None
     amount = None
     terms = {}
-    reason = 'ORIGINAL_PRICE_UNVERIFIED'
-    if original is not None:
-        basis = original * HUNDREDTHS_PER_LEGACY_UNIT
+    status = PlatformServiceFeeAccrual.Status.REVIEW
+    reason = ''
+    if original is None:
+        reason = 'ORIGINAL_PRICE_UNVERIFIED'
+    elif net_original is None:
+        reason = 'REFUND_BASIS_UNVERIFIED'
+    elif net_original == 0:
+        status, amount = PlatformServiceFeeAccrual.Status.NOT_DUE, 0
+    else:
         terms, reason = _authorization(store, payment, clock.at)
         if not reason:
             try:
-                amount = fee_hundredths(basis)
+                amount = fee_hundredths(net_original)
+                status = PlatformServiceFeeAccrual.Status.ACCRUED
             except ValueError:
                 reason = 'FEE_PRECISION_UNVERIFIED'
 
     PlatformServiceFeeAccrual.objects.create(order=order, payment=payment, addon_settlement=addon_settlement,
-        original_coin_hundredths=basis, fee_coin_hundredths=amount, rate_bps=RATE_BPS,
+        original_coin_hundredths=original, net_original_coin_hundredths=net_original,
+        fee_coin_hundredths=amount, rate_bps=RATE_BPS,
         policy_version=POLICY_VERSION, settled_at=clock.at, license_reference=terms.get('id', ''),
-        license_terms=terms, status='REVIEW' if reason else 'ACCRUED', review_reason=reason)
+        license_terms=terms, status=status, review_reason=reason)
+
+
+def _addon_basis(payment, settled_at):
+    from .addon_refund import _execution_receipt
+
+    intent = payment.intent
+    original = intent.unit_price * intent.quantity
+    debit = payment.buyer_transaction
+    if (not 0 < original == intent.amount or not payment.matches_buyer_debit_amount()
+            or debit.created_at > settled_at or debit.order_id is not None
+            or debit.tx_type != Transaction.TxType.PAY or debit.status != Transaction.Status.SUCCESS
+            or debit.wallet.account_id != intent.buyer_id or debit.operator_account_id != payment.operator_id
+            or debit.balance_after != debit.balance_before + debit.amount
+            or debit.reversal_of_id or debit.reversals.exists()):
+        return None, None
+    gross = convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    refunds = payment.refund_records.select_related('proposal', 'buyer_transaction')
+    returned = 0
+    for refund in refunds:
+        credit = refund.buyer_transaction
+        if credit.created_at > settled_at and refund.created_at > settled_at:
+            continue
+        if credit.created_at > settled_at or refund.created_at > settled_at:
+            return gross, None
+        if not _execution_receipt(refund.proposal, refund, verify_payment=False):
+            return gross, None
+        returned += convert_coin_units(credit.amount, credit.coin_units_per_coin, COIN_HUNDREDTHS)
+    return gross, gross - returned if 0 <= returned <= gross else None
 
 
 def record_at_settlement(order, payment, clock, *, addon_settlement=None):
@@ -112,15 +147,18 @@ def record_at_settlement(order, payment, clock, *, addon_settlement=None):
     if (not 0 < original == order.unit_price_snapshot * order.game_rounds
             or original - order.boss_discount - order.promo_discount - order.coupon_discount != order.amount):
         original = None
-    _accrue(store, order, payment, clock, original=original)
-    if addon and not addon.refund_records.exists():
-        original = addon.intent.unit_price * addon.intent.quantity
-        if not 0 < original == addon.intent.amount or not addon.matches_buyer_debit_amount():
-            original = None
-        _accrue(store, order, addon.buyer_transaction, clock, original=original, addon_settlement=addon_settlement)
+    else:
+        original = convert_coin_units(original, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    _accrue(store, order, payment, clock, original=original, net_original=original)
+    if addon:
+        original, net = _addon_basis(addon, clock.at)
+        _accrue(store, order, addon.buyer_transaction, clock, original=original, net_original=net,
+                addon_settlement=addon_settlement)
 
 
 def _addon_fee_scope(order, addons, fees):
+    from .addon_payment import verify_receipt
+
     plan = getattr(order, 'precise_settlement', None)
     if plan is None or plan.finalized_at != order.settled_at:
         return False
@@ -129,10 +167,33 @@ def _addon_fee_scope(order, addons, fees):
     if len(settlement_ids) != len(settlements) or set(settlement_ids) != {addon.pk for addon in addons}:
         return False
     expected = {plan.payment_id: None}
-    expected.update({addon.buyer_transaction_id: settlement_ids[addon.pk] for addon in addons
-                     if not addon.refund_records.filter(created_at__lte=plan.finalized_at).exists()})
-    return ({fee.payment_id: fee.addon_settlement_id for fee in fees} == expected
-            and all(fee.settled_at == plan.finalized_at for fee in fees))
+    expected.update({addon.buyer_transaction_id: settlement_ids[addon.pk] for addon in addons})
+    if ({fee.payment_id: fee.addon_settlement_id for fee in fees} != expected
+            or any(fee.settled_at != plan.finalized_at for fee in fees)):
+        return False
+    by_payment = {fee.payment_id: fee for fee in fees}
+    for addon in addons:
+        fee = by_payment[addon.buyer_transaction_id]
+        try:
+            verify_receipt(addon)
+        except (SettlementError, ValidationError):
+            return False
+        original, net = _addon_basis(addon, plan.finalized_at)
+        recorded_net = fee.net_original_coin_hundredths
+        if recorded_net is None and fee.status == PlatformServiceFeeAccrual.Status.ACCRUED:
+            recorded_net = fee.original_coin_hundredths  # Accruals before refund basis was saved.
+        if (original, net) != (fee.original_coin_hundredths, recorded_net):
+            return False
+    for fee in fees:
+        if fee.status == PlatformServiceFeeAccrual.Status.REVIEW:
+            continue
+        basis = fee.net_original_coin_hundredths
+        if basis is None:
+            basis = fee.original_coin_hundredths
+        if (fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS or basis is None
+                or fee.fee_coin_hundredths is None or fee.fee_coin_hundredths * 10_000 != basis * fee.rate_bps):
+            return False
+    return True
 
 
 class PlatformServiceFeeView(APIView):
@@ -150,13 +211,15 @@ class PlatformServiceFeeView(APIView):
             data = {'status': fee.status, 'original_coins': whole_coins(fee.original_coin_hundredths),
                     'fee_coins': whole_coins(fee.fee_coin_hundredths), 'settled_at': fee.settled_at,
                     'payment_id': fee.payment_id, 'review_reason': fee.review_reason or None}
-        addons = list(OrderAddonPayment.objects.filter(intent__order=order)) if fees and order.settled_at else []
+        addons = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
+            'intent', 'buyer_transaction__wallet')) if fees and order.settled_at else []
         if addons or any(item.addon_settlement_id is not None for item in fees):
             verified = _addon_fee_scope(order, addons, fees)
             original = (sum(item.original_coin_hundredths for item in fees)
                         if verified and all(item.original_coin_hundredths is not None for item in fees) else None)
             amount = (sum(item.fee_coin_hundredths for item in fees)
-                      if verified and all(item.status == PlatformServiceFeeAccrual.Status.ACCRUED
+                      if verified and all(item.status in (PlatformServiceFeeAccrual.Status.ACCRUED,
+                                                          PlatformServiceFeeAccrual.Status.NOT_DUE)
                                           and item.fee_coin_hundredths is not None for item in fees) else None)
             data.update(status='REVIEW' if amount is None else 'ACCRUED', coin_units_per_coin=COIN_HUNDREDTHS,
                         original_coins=whole_coins(original), original_coin_hundredths=original,
@@ -166,7 +229,8 @@ class PlatformServiceFeeView(APIView):
                         items=[{'status': item.status, 'payment_id': item.payment_id,
                                 'addon_settlement_id': item.addon_settlement_id,
                                 'original_coin_hundredths': item.original_coin_hundredths,
+                                'net_original_coin_hundredths': item.net_original_coin_hundredths,
                                 'fee_coin_hundredths': item.fee_coin_hundredths,
                                 'fee_coins': whole_coins(item.fee_coin_hundredths), 'settled_at': item.settled_at}
-                               for item in fees])
+                               for item in fees] if verified else [])
         return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'no-store'})

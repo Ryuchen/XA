@@ -1967,6 +1967,57 @@ class MaturedSettlementRealTest(APITestCase):
         self.store = resolve_store()
         return PlatformServiceFeeTests.authorize_store(self)
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_addon_fee_uses_actual_refund_before_accrual(self):
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, payment = self._exercise_precise_addon_refund(500)
+        addon_fee = order.platform_service_fees.get(payment=payment.buyer_transaction)
+        self.assertEqual((addon_fee.original_coin_hundredths, addon_fee.net_original_coin_hundredths,
+                          addon_fee.fee_coin_hundredths, addon_fee.status), (1000, 500, 5, 'ACCRUED'))
+        data = self._platform_service_fee_detail(order)
+        self.assertEqual((data['status'], data['fee_coin_hundredths']), ('ACCRUED', 20))
+        refund = payment.refund_records.get()
+        credit = refund.buyer_transaction
+        path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+        with self.subTest(evidence='refund balance'), transaction.atomic():
+            Transaction.objects.filter(pk=credit.pk).update(balance_after=credit.balance_after + 1)
+            missing = self.ok(self.client.get(path))
+            self.assertEqual((missing['status'], missing['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+        with self.subTest(evidence='refund and credit time'), transaction.atomic():
+            payment.refund_records.update(created_at=order.settled_at + timedelta(seconds=1))
+            missing = self.ok(self.client.get(path))
+            self.assertEqual((missing['status'], missing['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+        with self.subTest(evidence='original agreement'), transaction.atomic():
+            refund.proposal.decisions.filter(role='PROVIDER').update(accepted=False)
+            missing = self.ok(self.client.get(path))
+            self.assertEqual((missing['status'], missing['fee_coin_hundredths']), ('REVIEW', None))
+            transaction.set_rollback(True)
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_addon_fee_is_zero_when_fully_refunded_before_accrual(self):
+        self.authorize_platform_service_fee_store()
+        order, payment = self._exercise_precise_addon_refund(1000)
+        addon_fee = order.platform_service_fees.get(payment=payment.buyer_transaction)
+        self.assertEqual((addon_fee.original_coin_hundredths, addon_fee.net_original_coin_hundredths,
+                          addon_fee.fee_coin_hundredths, addon_fee.status), (1000, 0, 0, 'NOT_DUE'))
+        data = self._platform_service_fee_detail(order)
+        self.assertEqual((data['status'], data['fee_coin_hundredths']), ('ACCRUED', 15))
+
+    def _platform_service_fee_detail(self, order):
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        return self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
                        ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_continuation_accrues_on_its_own_original_price(self):
@@ -2415,6 +2466,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', net_provider))
         self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], addon_income - addon_recovery)
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
+        return order, payment
 
     def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False):
         from wallet.models import get_platform_wallet
