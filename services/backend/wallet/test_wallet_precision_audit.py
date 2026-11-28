@@ -783,6 +783,151 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
 
+    def test_staff_prestart_refund_respects_store_pause_and_keeps_original_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from console.models import AdminMembership
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import Order, OrderRefund
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.book_write_gate import admit_wallet_write, lock_wallet_book_gate
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+
+        def create_order(fixture, key):
+            fixture.login(fixture.boss)
+            result = fixture.ok(fixture.client.post('/api/orders/create/', {
+                'service_id': fixture.service.pk, 'provider_id': fixture.accounts[fixture.provider.pk].pk,
+                'support_contact_id': fixture.card.pk, 'client_request_id': key,
+            }, format='json'))
+            fixture.login(fixture.admin)
+            return result['id']
+
+        def refund_request(fixture, order_id, key):
+            quote = fixture.ok(fixture.client.get(f'/api/admin/orders/{order_id}/refund-preview/'))
+            return {'reason': '隔离开工前原路全退', 'client_request_id': key, 'plan_token': quote['plan_token'],
+                    'refund_amount': quote['refund_amount'], 'coin_units_per_coin': quote.get('coin_units_per_coin', 10)}
+
+        tenants = {}
+        original_id = original_body = original_receipt = None
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_order_matures_once_and_all_roles_see_settlement')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                fixture.ok(fixture.recharge(trade_no='book-refund-recharge', request_id='book-refund-recharge'))
+                if store == left:
+                    original_id = create_order(fixture, 'book-refund-old-order')
+                    original_body = refund_request(fixture, original_id, 'book-refund-original')
+                    fixture.ok(fixture.client.post(f'/api/admin/orders/{original_id}/refund/', original_body, format='json'))
+                    original_receipt = OrderRefund.objects.get(order_id=original_id).customer_transaction_id
+                pending_id = create_order(fixture, 'book-refund-next-order')
+                pending_body = refund_request(fixture, pending_id, 'book-refund-next')
+                tenants[store.slug] = (fixture, pending_id, pending_body)
+
+        fixture, order_id, pending = tenants[left.slug]
+        admin_path = f'/api/admin/orders/{order_id}/refund/'
+        legacy_path = f'/api/orders/orders/{order_id}/refund/'
+        old_path = f'/api/admin/orders/{original_id}/refund/'
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-refund-cutover'))
+        blocked = fixture.client.post(admin_path, pending, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        with override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=False):
+            blocked = fixture.client.post(legacy_path, pending, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        self.assertEqual(fixture.client.post(old_path, original_body, format='json').data.get('code'), 0)
+        wrong = fixture.client.post(old_path, {**original_body, 'reason': '隔离变更原退款原因'}, format='json')
+        self.assertEqual((wrong.data.get('code'), wrong.data.get('errorCode')), (409, 'REFUND_REQUEST_CONFLICT'))
+
+        other, other_id, other_body = tenants[right.slug]
+        other.ok(other.client.post(f'/api/orders/orders/{other_id}/refund/', other_body, format='json'))
+        with store_context(left):
+            self.assertFalse(OrderRefund.objects.filter(order_id=order_id).exists())
+            self.assertEqual(Order.objects.get(pk=order_id).status, 'GRABBED')
+            source = DefaultPaymentSource.objects.get(snapshot__order_id=original_id)
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=0)
+        damaged = fixture.client.post(old_path, original_body, format='json')
+        self.assertEqual((damaged.status_code, damaged.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'), damaged.data)
+        with store_context(left):
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=source.amount)
+            OrderRefund.objects.filter(order_id=original_id).update(amount=9990)
+        damaged = fixture.client.post(old_path, original_body, format='json')
+        self.assertEqual((damaged.status_code, damaged.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'), damaged.data)
+        with store_context(left):
+            OrderRefund.objects.filter(order_id=original_id).update(amount=10000)
+            self.assertTrue(convert_live_wallets(pause_request_id='book-refund-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('book-refund-cutover', expected_coin_units=100))
+
+        current = refund_request(fixture, order_id, pending['client_request_id'])
+        self.assertEqual((current['refund_amount'], current['coin_units_per_coin']), (100000, 100))
+        entered = Event()
+
+        def observe_admission():
+            entered.set()
+            admit_wallet_write()
+
+        def request_while_waiting():
+            try:
+                return fixture.client.post(admin_path, current, format='json')
+            finally:
+                connections.close_all()
+
+        with patch('wallet.book_write_gate.admit_wallet_write', side_effect=observe_admission):
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with store_context(left), transaction.atomic():
+                    lock_wallet_book_gate(exclusive=True)
+                    waiting = worker.submit(request_while_waiting)
+                    self.assertTrue(entered.wait(10), '退款请求未到达钱包门禁')
+                    self.assertFalse(waiting.done())
+                    AdminMembership.objects.filter(user=fixture.admin).update(is_active=False)
+                revoked = waiting.result(timeout=10)
+        self.assertEqual(revoked.status_code, 403, revoked.data)
+        with store_context(left):
+            self.assertFalse(OrderRefund.objects.filter(order_id=order_id).exists())
+            AdminMembership.objects.filter(user=fixture.admin).update(is_active=True)
+        fixture.ok(fixture.client.post(admin_path, current, format='json'))
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-refund-recovery'))
+        fixture.ok(fixture.client.post(old_path, original_body, format='json'))
+        fixture.ok(fixture.client.post(admin_path, current, format='json'))
+        for store, paid_order, refund_amount, units in ((left, order_id, 100000, 100), (right, other_id, 10000, 10)):
+            with store_context(store):
+                order = Order.objects.get(pk=paid_order)
+                refund = OrderRefund.objects.get(order=order)
+                old_debit = order.transactions.get(tx_type='PAY')
+                source = DefaultPaymentSource.objects.get(snapshot__order=order)
+                self.assertEqual((old_debit.amount, old_debit.coin_units_per_coin), (-10000, 10))
+                self.assertEqual((refund.amount, refund.customer_transaction.amount,
+                                  refund.customer_transaction.coin_units_per_coin), (10000, refund_amount, units))
+                self.assertEqual((source.amount, source.refunded_amount, source.snapshot.coin_units_per_coin), (10000, 10000, 10))
+                self.assertEqual(refund.customer_transaction.wallet.balance, 21000 * (units // 10))
+                self.assertEqual(order.status_logs.filter(action='REFUND', to_status='CANCELLED').count(), 1)
+                if store == left:
+                    old_tx = OrderRefund.objects.get(order_id=original_id).customer_transaction
+                    self.assertEqual((old_tx.pk, old_tx.amount, old_tx.coin_units_per_coin), (original_receipt, 10000, 10))
+
     def test_staff_dispatch_waits_for_wallet_book_resume_and_preserves_receipt(self):
         from tempfile import TemporaryDirectory
 

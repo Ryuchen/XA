@@ -5,14 +5,17 @@ from django.conf import settings
 from rest_framework.response import Response
 
 from stores.db import transaction
+from wallet import book_write_gate
 from .models import Order, OrderRefund
 
 
-def protect_gift_refund(kind):
+def protect_gift_refund(kind, *, protect_book=False):
     def decorate(method):
         @wraps(method)
         def wrapped(self, request, *args, **kwargs):
-            if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
+            lifecycle_enabled = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
+            book_enabled = protect_book and settings.WALLET_BOOK_WRITE_GATE_ENABLED
+            if not lifecycle_enabled and not book_enabled:
                 return method(self, request, *args, **kwargs)
             if kind == 'case':
                 order_id = self.get_object().order_id
@@ -24,17 +27,32 @@ def protect_gift_refund(kind):
             if not order:
                 return method(self, request, *args, **kwargs)
             request_id = request.data.get('client_request_id')
-            if isinstance(request_id, str) and OrderRefund.objects.filter(
-                    order_id=order_id, client_request_id=request_id).exists():
+
+            def original_exists():
+                return isinstance(request_id, str) and 1 <= len(request_id) <= 64 and OrderRefund.objects.filter(
+                    order_id=order_id, client_request_id=request_id).exists()
+
+            if original_exists():
                 return method(self, request, *args, **kwargs)
             from club_accounts.models import ClubAccount
             from club_accounts.provider_lifecycle import ProviderLifecycleError
             from engagement.settlement_lifecycle import capture, lock, verify
-            try:
-                accounts = capture(order_id)
-            except (ProviderLifecycleError, ValueError):
-                return Response({'code': 409, 'msg': '退款陪玩或推荐人来源周期待核对'}, status=409)
+            if lifecycle_enabled:
+                try:
+                    accounts = capture(order_id)
+                except (ProviderLifecycleError, ValueError):
+                    return Response({'code': 409, 'msg': '退款陪玩或推荐人来源周期待核对'}, status=409)
             with transaction.atomic():
+                if book_enabled:
+                    try:
+                        book_write_gate.admit_wallet_write()
+                    except book_write_gate.WalletBookWritePaused:
+                        if original_exists():
+                            return method(self, request, *args, **kwargs)
+                        raise
+                    request._admin_refund_book_admitted = True
+                if not lifecycle_enabled:
+                    return method(self, request, *args, **kwargs)
                 try:
                     lock(accounts)
                     if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):

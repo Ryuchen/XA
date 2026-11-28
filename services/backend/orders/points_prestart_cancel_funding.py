@@ -101,8 +101,12 @@ def verify_replay_locked(refund):
         raise ValidationError('服务前取消到账分配快照异常')
     from users.models import PassRefundRepaymentReceipt
     from users.receipt_usage_sources import verify_allocations_locked
-    from .financial_lock import lock_order_money
-    lock_order_money()
+    from .financial_lock import lock_existing_order_money
+    from .settlement import SettlementError
+    try:
+        lock_existing_order_money()
+    except SettlementError as exc:
+        raise ValidationError(str(exc)) from exc
     ids = {row[1] for row in entries}
     receipts = list(PassRefundRepaymentReceipt.objects.select_for_update().filter(pk__in=ids).order_by('pk'))
     if {item.pk for item in receipts} != ids:

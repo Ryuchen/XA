@@ -140,7 +140,7 @@ def refund_amount_in_order_units(order, amount, request_id, *, units=None):
         raise
 
 
-def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_account=None):
+def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_account=None,verify_legacy_prestart=False):
     if not request_id:
         return None
     if not isinstance(request_id,str) or not 1 <= len(request_id) <= 64:
@@ -174,10 +174,12 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
                 raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             verify_posted(existing)
         from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
-        if requires_staff_prestart_proof(existing, order):
+        if requires_staff_prestart_proof(existing, order, include_legacy=verify_legacy_prestart):
+            if verify_legacy_prestart and (not operator_account or existing.operator_account_id != operator_account.pk):
+                raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             from rest_framework.exceptions import ValidationError
             try:
-                verify_staff_prestart_refund(existing, order)
+                verify_staff_prestart_refund(existing, order, include_legacy=verify_legacy_prestart)
             except ValidationError as exc:
                 raise RefundError('开工前原退款凭证待核对', code='REFUND_RECEIPT_REVIEW') from exc
     return existing
@@ -687,7 +689,7 @@ def schedule_refund_notices(order, amount, *, partial):
 
 @transaction.atomic
 def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount=None,client_request_id=None,plan_token=None,notify=True,
-                       refund_amount_units=None):
+                       refund_amount_units=None,book_admitted=False):
     from .points_service_payment import needs_integrated_processing
     candidate = Order.objects.filter(pk=order_id).first()
     formal_enabled = getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
@@ -696,8 +698,8 @@ def apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amount
         and candidate.payment_status == Order.PaymentStatus.PAID
         and needs_integrated_processing(candidate))
     formal_assigned = prestart_points and formal_enabled
-    points_book_admitted = False
-    if prestart_points and not candidate.aftersales.exists():
+    points_book_admitted = book_admitted
+    if prestart_points and not points_book_admitted and not candidate.aftersales.exists():
         from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         try:
             admit_wallet_write()
@@ -733,7 +735,15 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         from console.payroll_event_barrier import lock_payment_refund_events
         lock_payment_refund_events()
     order = Order.objects.select_for_update().get(pk=order_id)
+    verify_wallet_book = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+    if verify_wallet_book:
+        operator_account = ClubAccount.objects.filter(pk=operator_account.pk, business_cycle=operator_account.business_cycle,
+            account_type=ClubAccount.AccountType.STAFF).first() if (
+                operator_account and operator_account._state.db == transaction.get_connection().alias) else None
     if not authorized_refund(operator_account):
+        if verify_wallet_book:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('退款权限已变化，请重新登录核对')
         raise RefundError('仅有退款权限的后台账号可操作退款')
     refund_amount = refund_amount_in_order_units(order, refund_amount, client_request_id, units=refund_amount_units)
     from .models import OrderPlatformSubsidy
@@ -741,7 +751,8 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     if zero_subsidy and (refund_amount is None or type(refund_amount) is int and refund_amount == 0
                          or refund_amount == '0'):
         refund_amount = None
-    replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account)
+    replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account,
+                            verify_legacy_prestart=verify_wallet_book)
     if replayed:
         if zero_subsidy:
             from .subsidy_wallet import requires_native_subsidy
@@ -752,7 +763,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         from .referral_refund_funding import verify_replay
         try:
             verify_replay(replayed)
-        except DjangoValidationError as exc:
+        except (DjangoValidationError, SettlementError) as exc:
             raise RefundError('推荐佣金退款凭据不一致，请先核对', code='REFUND_LEDGER_INCOMPLETE') from exc
         from .points_service_payment import needs_integrated_processing
         if needs_integrated_processing(order):
@@ -765,7 +776,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
                 from .points_prestart_cancel_funding import verify_replay_locked as verify_cancel_funding_replay
                 verify_cancel_funding_replay(replayed)
                 verify_refund_history_locked(replayed.pk)
-            except (ValidationError, DjangoValidationError) as exc:
+            except (ValidationError, DjangoValidationError, SettlementError) as exc:
                 raise RefundError('积分退款凭据不一致，请先核对', code='REFUND_LEDGER_INCOMPLETE') from exc
         order._refund_replayed = True
         return order

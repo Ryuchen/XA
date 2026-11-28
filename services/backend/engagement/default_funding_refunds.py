@@ -124,27 +124,34 @@ def refund_default_sources(order, amount, *, wallet_units=LEGACY_COIN_UNITS):
         allocation.save(update_fields=['refunded_amount', 'released'])
 
 
-def requires_staff_prestart_proof(refund, order=None):
+def requires_staff_prestart_proof(refund, order=None, *, include_legacy=False):
     """Identify the ordinary staff return even if one of its unit markers is missing."""
     order = order or refund.order
-    if (order.status != order.Status.CANCELLED or order.funding_terms is not None or order.is_gift_snapshot
+    if (order.funding_terms is not None or order.is_gift_snapshot or hasattr(order, 'points_redemption')
+            or hasattr(order, 'platform_subsidy') or hasattr(order, 'direct_payment')):
+        return False
+    if include_legacy and ((order.status == order.Status.CANCELLED and not order.in_service_at and not order.settled_at)
+            or order.status_logs.filter(Q(action='REFUND', from_status__in=['PENDING', 'GRABBED'])
+                | Q(action='CANCEL', from_status='PENDING'), to_status=order.Status.CANCELLED).exists()):
+        return True
+    if (order.status != order.Status.CANCELLED
             or not refund.amount or not refund.operator_account_id
             or refund.operator_account.account_type != 'STAFF'):
         return False
     effects = refund.benefit_effects
-    has_hundredths = ((isinstance(effects, dict) and effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
+    return bool((isinstance(effects, dict) and effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
         or (refund.customer_transaction_id and refund.customer_transaction.coin_units_per_coin == COIN_HUNDREDTHS)
         or order.transactions.filter(tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
-    return bool(has_hundredths and not hasattr(order, 'points_redemption') and not hasattr(order, 'platform_subsidy')
-                and not hasattr(order, 'direct_payment'))
 
 
-def verify_staff_prestart_refund(refund, order=None):
+def verify_staff_prestart_refund(refund, order=None, *, include_legacy=False):
     """Verify the completed return against the original payment and all restored principal."""
     order = order or refund.order
     tx = refund.customer_transaction
-    if (not requires_staff_prestart_proof(refund, order) or refund.order_id != order.pk
-            or order.payment_status != order.PaymentStatus.REFUNDED or not order.refunded_at
+    accepted_units = (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if include_legacy else (COIN_HUNDREDTHS,)
+    if (not requires_staff_prestart_proof(refund, order, include_legacy=include_legacy) or refund.order_id != order.pk
+            or order.status != order.Status.CANCELLED or order.payment_status != order.PaymentStatus.REFUNDED or not order.refunded_at
+            or not refund.operator_account_id or refund.operator_account.account_type != 'STAFF'
             or order.in_service_at or order.settled_at or order.consumption_confirmed_at
             or order.status_logs.filter(action='START', to_status=order.Status.IN_SERVICE).exists()
             or order.work_stints.filter(started_at__isnull=False).exists()
@@ -153,7 +160,7 @@ def verify_staff_prestart_refund(refund, order=None):
             or refund.amount != order.amount or refund.recovered_amount or refund.negotiated_allocation
             or refund.recovery_lines.exists()
             or not tx or tx.order_id != order.pk or tx.tx_type != Transaction.TxType.REFUND
-            or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != COIN_HUNDREDTHS
+            or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin not in accepted_units
             or tx.amount != convert_coin_units(refund.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
             or (tx.wallet.account_id, tx.wallet.user_id) != (order.customer_account_id, order.customer_id)
             or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)
@@ -171,11 +178,13 @@ def verify_staff_prestart_refund(refund, order=None):
     snapshot = verify_default_principal_posting(order, tx.wallet)
     payment = order.transactions.get(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
                                      reversal_of__isnull=True)
-    if (payment.created_at > refund.created_at or payment.pk >= tx.pk
+    if (payment.coin_units_per_coin > tx.coin_units_per_coin
+            or payment.created_at > refund.created_at or payment.pk >= tx.pk
             or set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
                 != {payment.pk, tx.pk}):
         raise ValidationError('开工前退款发现未核对付款、返款或收益')
     sources = verified_sources(order, snapshot, lock=False)
-    if not sources or any(row.kind != 'PREPAID' or row.refunded_amount != row.amount for row in sources):
+    principal_only = tx.coin_units_per_coin == COIN_HUNDREDTHS
+    if not sources or any(row.refunded_amount != row.amount or (principal_only and row.kind != 'PREPAID') for row in sources):
         raise ValidationError('开工前退款的原本金批次待核对')
     return tx

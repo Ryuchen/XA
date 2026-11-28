@@ -433,11 +433,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 finally:
                     close_old_connections()
 
-            with patch('wallet.book_write_gate.admit_wallet_write', side_effect=admit_together):
+            with patch('wallet.book_write_gate.admit_wallet_write', side_effect=admit_together) as admit:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     first = pool.submit(send_original)
                     second = pool.submit(send_original)
                     result, concurrent = first.result(timeout=25), second.result(timeout=25)
+            self.assertEqual(admit.call_count, 2)
             self.assertEqual(result.data['code'], 0, result.data)
             self.assertEqual(concurrent.data['code'], 0, concurrent.data)
             self.wallet.refresh_from_db()

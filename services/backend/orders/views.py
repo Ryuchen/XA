@@ -2479,7 +2479,7 @@ class RefundOrderView(APIView):
 
     from .gift_refund_lifecycle import protect_gift_refund
 
-    @protect_gift_refund('id')
+    @protect_gift_refund('id', protect_book=True)
     def post(self, request, order_id):
         if request.account.account_type != ClubAccount.AccountType.STAFF:
             return Response({'code': 403, 'msg': '仅客服可强制退款'})
@@ -2493,7 +2493,8 @@ class RefundOrderView(APIView):
             order = apply_admin_refund(order_id,reason=f'客服强制退款：{reason}',operator=request.legacy_user,
                 operator_account=request.account,plan_token=request.data.get('plan_token'),
                 refund_amount=request.data.get('refund_amount'),client_request_id=request.data.get('client_request_id'),notify=False,
-                refund_amount_units=request.data.get('coin_units_per_coin'))
+                refund_amount_units=request.data.get('coin_units_per_coin'),
+                book_admitted=getattr(request, '_admin_refund_book_admitted', False))
         except Order.DoesNotExist:
             return Response({'code': 404, 'msg': '订单不存在'})
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:

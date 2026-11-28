@@ -220,9 +220,9 @@ def verify_replay(refund):
     order = refund.order
     if not ReferralRefundFunding.objects.filter(refund=refund).exists():
         return
-    from .financial_lock import lock_order_money
+    from .financial_lock import lock_existing_order_money
     from .referral_evidence import paid_referral_credits, ReferralEvidenceError
-    lock_order_money()
+    lock_existing_order_money()
     prelock(order)
     credits = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True,
         tx_type__in=['INCOME', 'GIFT', 'SHOP_INCOME'], amount__gt=0).order_by('pk'))
