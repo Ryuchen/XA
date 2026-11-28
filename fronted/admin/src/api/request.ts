@@ -1,4 +1,4 @@
-import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, requestId as sharedRequestId } from "@xa/shared"
+import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, matchesReservationPayment, requestId as sharedRequestId } from "@xa/shared"
 import { clearReview, reviewDescriptor, storeReviewKey, trackReview } from "../lib/reviews"
 
 export interface ApiResult<T = any> {
@@ -107,15 +107,7 @@ export function reviewedFundRequest<T = any>(
           receipt.reference === payload.reference && Number.isSafeInteger(receipt.wallet_id) && Number(receipt.wallet_id) > 0 &&
           Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
       }
-      if (reservationId) {
-        const record = receipt?.reservation as Record<string, unknown> | null
-        const order = receipt?.order as Record<string, unknown> | null
-        const payment = receipt?.payment as Record<string, unknown> | null
-        return !!record && record.id === reservationId && !!order && Number.isSafeInteger(order.id) &&
-          Number(order.id) > 0 && !!payment && payment.amount === payload.expected_amount &&
-          payment.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(payment.transaction_id) &&
-          Number(payment.transaction_id) > 0
-      }
+      if (reservationId) return matchesReservationPayment(receipt, reservationId, payload)
       if (handoffOrderId) {
         const handoff = receipt?.prestart_handoff_receipt as Record<string, unknown> | null
         const move = Array.isArray(payload.transfers) && payload.transfers.length === 1 ? payload.transfers[0] : null

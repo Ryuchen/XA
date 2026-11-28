@@ -853,8 +853,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
     def test_reservation_conversion_waits_for_wallet_book_and_preserves_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
         from datetime import timedelta
         from tempfile import TemporaryDirectory
+        from threading import Event, current_thread
+        from unittest.mock import patch
 
         from django.test import override_settings
         from rest_framework.test import APIClient
@@ -863,6 +866,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from club_accounts.tokens import issue_account_tokens
         from console.reservation_deadlines import save_deadlines
         from engagement.default_funding_refunds import verified_sources
+        from engagement.funding_wallet import funding_quote
         from engagement.models import DefaultPaymentPointsSnapshot
         from engagement.services import config
         from orders.models import Order, Reservation
@@ -949,8 +953,48 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             pending = Reservation.objects.get(customer_account=boss, status='CONFIRMED')
             self.assertFalse(pending.clock_receipts.filter(action='CONVERT_CHECK').exists())
             self.assertFalse(IdempotencyKey.objects.filter(account=staff, request_id=fresh['client_request_id']).exists())
-            self.assertTrue(convert_live_wallets(pause_request_id='book-reservation-checkout')['changed'])
-            self.assertTrue(resume_wallet_writes('book-reservation-checkout', expected_coin_units=100))
+
+        wallet_read, continue_reading = Event(), Event()
+
+        def before_funding(wallet, *args, **kwargs):
+            if current_thread().name.startswith('reservation-quote'):
+                wallet_read.set()
+                if not continue_reading.wait(10):
+                    raise TimeoutError('预约报价本金读取等待超时')
+            return funding_quote(wallet, *args, **kwargs)
+
+        def fetch_original_quote():
+            try:
+                return operator.get(next_booking + 'quote/')
+            finally:
+                connections.close_all()
+
+        with patch('engagement.funding_wallet.funding_quote', side_effect=before_funding):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='reservation-quote') as worker:
+                read_pending = worker.submit(fetch_original_quote)
+                try:
+                    self.assertTrue(wallet_read.wait(10))
+                    with store_context(left):
+                        self.assertTrue(convert_live_wallets(pause_request_id='book-reservation-checkout')['changed'])
+                        self.assertTrue(resume_wallet_writes('book-reservation-checkout', expected_coin_units=100))
+                finally:
+                    continue_reading.set()
+                original_quote = read_pending.result(timeout=10)
+        self.assertEqual(original_quote.data.get('code'), 0, original_quote.data)
+        old_amounts = original_quote.data['data']
+        self.assertEqual((old_amounts['wallet_balance'], old_amounts['prepaid_balance'], old_amounts['amount'],
+                          old_amounts.get('coin_units_per_coin', 10)), (99850, 99850, 150, 10))
+
+        with store_context(left):
+            buyer_wallet_id = Wallet.objects.get(account=boss).pk
+            Wallet.objects.filter(pk=buyer_wallet_id).update(account=None)
+        owner_quote = owner.get(next_booking + 'quote/')
+        self.assertEqual(owner_quote.data.get('code'), 0, owner_quote.data)
+        amounts = owner_quote.data['data']
+        self.assertEqual((amounts['wallet_balance'], amounts['prepaid_balance'], amounts['amount'],
+                          amounts['coin_units_per_coin']), (998500, 998500, 1500, 100))
+        with store_context(left):
+            self.assertIsNone(Wallet.objects.get(pk=buyer_wallet_id).account_id)
 
         stale = operator.post(next_booking + 'convert/', fresh, format='json')
         self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'), stale.data)

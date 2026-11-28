@@ -1,6 +1,6 @@
 import { DataRegion, DataValue } from "@/components/page-data-state"
 import { RecordHeading as PageHeader, RecordNotice } from "./OrderRecordVisual"
-import { HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
@@ -102,7 +102,8 @@ export default function ReservationsPage() {
   const conversionPath = `/orders/reservations/${id}/convert/`
   const pending = id && pendingReviews().find(item => item.key === storeReviewKey(conversionPath))
   const original = pending ? pending.originalPayload : undefined
-  const pendingConversion = original?.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+  const originalUnits = original?.coin_units_per_coin ?? COIN_UNIT
+  const pendingConversion = original && (originalUnits === COIN_UNIT || originalUnits === HUNDREDTH_COIN_UNIT) &&
     original.client_request_id === (pending || undefined)?.requestId && Number.isSafeInteger(original.expected_amount)
     ? original : null
   const recoveringConversion = action === "convert" && pendingConversion !== null
@@ -528,15 +529,15 @@ export default function ReservationsPage() {
                       {
                         expected_amount: quote!.amount,
                         expected_service: quote!.service,
-                        ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT,
-                          client_request_id: requestId("reservation") } : {}),
+                        client_request_id: requestId("reservation"),
+                        ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT } : {}),
                         ...(quote!.discount_selection_enabled ? {discount_selection_token: quote!.discount_selection_token} : {}),
                         ...(quote!.funding_selection_enabled ? {gift_balance_amount: giftBalance * 10,
                           compensation_balance_amount: compensationBalance * 10} : {}),
                         ...((quote!.funding_selection_enabled || quote!.discount_selection_enabled)
                           ? {boss_confirmation: bossConfirmation.trim()} : {}),
                       },
-                      precise ? "capture" : undefined
+                      "capture"
                     )
                   } else
                     await api(`${id}/${action}/`, "POST", {

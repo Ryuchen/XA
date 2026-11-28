@@ -368,9 +368,13 @@ class ReservationPointsTest(ReservationApiTestBase):
             case_id = opened.data['data']['id']
             proposal = client.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
                 'request_id': 'reservation-points-proposal', 'expected_version': 0, 'refund_units': 2500,
-                'provider_terms': [{'account_id': accounts[0].pk, 'retained_units': 5500}],
+                'provider_terms': [{'account_id': accounts[0].pk, 'retained_units': 6500}],
                 'explanation': '退回部分费用并保留已履约收入'}, format='json')
             self.assertEqual(proposal.data['code'], 0, proposal.data)
+            self.assertEqual(proposal.data['data']['provider_terms'], [{
+                'account_id': accounts[0].pk, 'original_income_units': 8000, 'burden_units': 1500,
+                'retained_units': 6500, 'additional_units': 0,
+            }])
             proposal_id = proposal.data['data']['id']
             for actor in (self.boss_client, player):
                 result = actor.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
@@ -387,7 +391,7 @@ class ReservationPointsTest(ReservationApiTestBase):
             from orders.points_funding_evidence import verify_order_funding
             with transaction.atomic():
                 funding = verify_order_funding(order.pk)
-            self.assertEqual((funding.required, funding.allocated, funding.remaining), (1000, 0, 1000))
+            self.assertEqual((funding.required, funding.allocated, funding.remaining), (2000, 0, 2000))
             self.assertFalse(Transaction.objects.filter(order=order, tx_type='INCOME').exists())
             order.refresh_from_db()
             self.assertIsNone(order.consumption_confirmed_at)

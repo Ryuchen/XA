@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import {
   createReservationRequest,
   executeReservationRequest,
+  matchesReservationPayment,
   readReservationRequest,
   reservationRequestFailure,
   reservationRequestNotice,
@@ -47,6 +48,20 @@ function fixture() {
 }
 
 const accepted = (result: { id: number }) => result.id === 7
+
+test("reservation receipts preserve the original unit and link payment to the converted booking", () => {
+  const old = { reservation: { id: 7, status: "CONVERTED", order: 16 }, order: { id: 16, amount: 150 } }
+  const precise = { ...old, payment: { amount: 1500, coin_units_per_coin: 100, transaction_id: 402 } }
+  assert.equal(matchesReservationPayment(old, 7, { expected_amount: 150 }), true)
+  assert.equal(matchesReservationPayment(precise, 7, { expected_amount: 1500, coin_units_per_coin: 100 }), true)
+  assert.equal(matchesReservationPayment(precise, 7, { expected_amount: 150 }), false)
+  assert.equal(matchesReservationPayment({ ...old, order: { ...old.order, coin_units_per_coin: 100 } },
+    7, { expected_amount: 150 }), false)
+  assert.equal(matchesReservationPayment(old, 7, { expected_amount: 1500, coin_units_per_coin: 100 }), false)
+  assert.equal(matchesReservationPayment(precise, 8, { expected_amount: 1500, coin_units_per_coin: 100 }), false)
+  assert.equal(matchesReservationPayment({ ...precise, payment: { ...precise.payment, transaction_id: 0 } },
+    7, { expected_amount: 1500, coin_units_per_coin: 100 }), false)
+})
 
 test("writes the original decision key before POST and same content adopts it after a lost reply", async () => {
   const { storage, key, request } = fixture()

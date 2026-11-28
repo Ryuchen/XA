@@ -8,6 +8,7 @@ import {
   executeReservationRequest,
   getSession,
   getStoreSlug,
+  matchesReservationPayment,
   readReservationRequest,
   reservationRebookTarget,
   reservationRequestActionLabel,
@@ -238,11 +239,7 @@ export function ReservationPage() {
     }
     try {
       const result = await submitIntent("reservation-convert-" + id, originalWithDecision,
-        original.payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? data =>
-          data?.reservation?.id === Number(id) && Number.isSafeInteger(data.order?.id) && data.order.id > 0 &&
-          data.payment?.amount === original.payload.expected_amount &&
-          data.payment?.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
-          Number.isSafeInteger(data.payment?.transaction_id) && data.payment.transaction_id > 0 : undefined)
+        data => matchesReservationPayment(data, Number(id), original.payload))
       setOperationNotice("")
       if (result.order?.id) navigate("/order-detail?id=" + result.order.id)
       else load.reload()

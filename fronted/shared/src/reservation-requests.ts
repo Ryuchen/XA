@@ -1,3 +1,4 @@
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT } from "@xa/money"
 import { randomUuid } from "./ids.ts"
 import { getStoreSlug, storeStorageKey } from "./store.ts"
 
@@ -84,6 +85,20 @@ function canonical(value: unknown): string {
 
 function positiveId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+}
+
+export function matchesReservationPayment(result: unknown, reservationId: number, payload: Record<string, unknown>): boolean {
+  if (!record(result) || !record(result.reservation) || !record(result.order) ||
+      result.reservation.id !== reservationId || result.reservation.status !== "CONVERTED" ||
+      !positiveId(result.order.id) || result.reservation.order !== result.order.id ||
+      !Number.isSafeInteger(payload.expected_amount) || Number(payload.expected_amount) < 0) return false
+
+  const units = payload.coin_units_per_coin ?? COIN_UNIT
+  if (units === COIN_UNIT) return result.payment === undefined &&
+    (result.order.coin_units_per_coin ?? COIN_UNIT) === units && result.order.amount === payload.expected_amount
+  return units === HUNDREDTH_COIN_UNIT && record(result.payment) &&
+    result.payment.coin_units_per_coin === units && result.payment.amount === payload.expected_amount &&
+    positiveId(result.payment.transaction_id)
 }
 
 export function reservationRequestPath(

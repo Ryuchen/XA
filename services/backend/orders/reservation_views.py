@@ -12,9 +12,11 @@
 """
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 from stores.db import transaction
 from django.conf import settings
+from django.db import DatabaseError
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
@@ -778,8 +780,10 @@ class ReservationQuoteView(APIView):
             return Response({'code': 409, 'msg': '仅已确认的预约可转订单'})
         if not reservation.customer_account_id or not reservation.provider_id:
             return Response({'code': 400, 'msg': '预约账号资料不完整，请联系客服核对'})
+        from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         from wallet.services import get_wallet, WalletAddressingError
         from engagement.funding_wallet import funding_quote, parse_funding_selection
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
         gift, compensation = parse_funding_selection(request.query_params)
         token = request.query_params.get('discount_selection_token')
         try:
@@ -822,7 +826,8 @@ class ReservationQuoteView(APIView):
             discount_enabled = True
         try:
             data = reservation_order_pricing(reservation, token, gift, compensation, user_coupon_id=coupon_id)
-            wallet = get_wallet(account=reservation.customer_account, user=reservation.customer, create=False)
+            wallet = None if book_enabled else get_wallet(
+                account=reservation.customer_account, user=reservation.customer, create=False)
         except (ReservationError, WalletAddressingError) as exc:
             return Response({'code': 400, 'msg': str(exc)})
         if discount_enabled:
@@ -830,7 +835,6 @@ class ReservationQuoteView(APIView):
                 if option['key'] == data.get('discount_option_key'):
                     option['selection_token'] = token
                     break
-        balance = wallet.balance if wallet else 0
         points_preview = None
         if 'preview_points_hundredths' in request.query_params:
             if not getattr(settings, 'POINTS_REDEMPTION_PREVIEW_ENABLED', False):
@@ -869,12 +873,23 @@ class ReservationQuoteView(APIView):
         funding_amount = (points_preview['estimated_payable_units'] if points_preview and points_preview.get('applicable')
                           else data['amount'])
         from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
-        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
-        precise = units != LEGACY_COIN_UNITS
-        if precise and not supports_precise_reservation(reservation, data, gift=gift, compensation=compensation,
-                                                        points=points_preview is not None):
-            return Response({'code': 409, 'msg': '该预约计价或资金来源的百分位结算待核对'}, status=409)
-        funding = funding_quote(wallet, funding_amount, gift, compensation, default_wallet_units=precise)
+        try:
+            with read_wallet_book() if book_enabled else nullcontext():
+                if book_enabled:
+                    wallet = read_addressed_wallet(account=reservation.customer_account, user=reservation.customer)
+                units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+                balance = wallet.balance if wallet else 0
+                precise = units != LEGACY_COIN_UNITS
+                if precise and not supports_precise_reservation(reservation, data, gift=gift, compensation=compensation,
+                                                                points=points_preview is not None):
+                    return Response({'code': 409, 'msg': '该预约计价或资金来源的百分位结算待核对'}, status=409)
+                funding = funding_quote(wallet, funding_amount, gift, compensation, default_wallet_units=precise,
+                                        account_id=reservation.customer_account_id if book_enabled else None)
+        except (DatabaseError, ValueError, WalletAddressingError):
+            if not book_enabled:
+                raise
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
         from .reservation_clock import (
             ClockConflict, fingerprint_request, record_probe, require_before, validate_decision_key,
         )

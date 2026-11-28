@@ -221,6 +221,37 @@ test("staff checkout can refresh a refused quote and recover the original debit 
   }
 })
 
+test("staff can recover the original legacy reservation payment after reopening", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 164 } })
+  const path = "/orders/reservations/82/convert/"
+  const original = { expected_amount: 150, client_request_id: "legacy-appointment-payment" }
+  const receipt = { reservation: { id: 82, status: "CONVERTED", order: 941 }, order: { id: 941, amount: 150 } }
+  const bodies: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      if (bodies.length === 1) throw new TypeError("连接中断")
+      const data = bodies.length === 2 ? { ...receipt, order: { id: 942, amount: 150 } } : receipt
+      return new Response(JSON.stringify({ code: 409, errorCode: "FUND_ALREADY_PROCESSED", fundResult: { code: 0, data } }),
+        { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, original)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(bodies, [original, original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("a pending one-hundredth deposit refund requires the matching original receipt", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
