@@ -2487,6 +2487,157 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(order.status_logs.filter(action='CANCEL').count(), 1)
                 self.assertEqual(CustomerCancellationNotice.objects.filter(order=order, refund=refund, message__isnull=False).count(), 1)
 
+    def test_staff_pending_order_cancellation_waits_and_replays_only_with_cancel_permission(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import patch
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from console.models import AdminAuditLog
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.customer_wallet_cancellation import ORIGINAL_SOURCES
+        from orders.models import Order, OrderGrabPoolOpeningIntent
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.book_write_gate import admit_wallet_write, lock_wallet_book_gate
+        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False,
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        orders = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_order_matures_once_and_all_roles_see_settlement')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture.setUp()
+                fixture.ok(fixture.recharge(trade_no='staff-cancel-bank', request_id='staff-cancel-recharge'))
+                fixture.login(fixture.boss)
+                paid = fixture.ok(fixture.client.post('/api/orders/create/', {
+                    'service_id': fixture.service.pk, 'support_contact_id': fixture.card.pk, 'dispatch_route': 'PUBLIC',
+                    'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'staff-cancel-payment',
+                }, format='json'))
+                order = Order.objects.get(pk=paid['id'])
+                self.assertEqual((order.status, order.payment_status), ('PENDING', 'PAID'))
+                role = fixture.admin.admin_membership.roles.get()
+                role.permissions = ['order:cancel', 'order:view']
+                role.save(update_fields=['permissions'])
+                fixture.login(fixture.admin)
+                detail = fixture.ok(fixture.client.get(f'/api/admin/orders/{order.pk}/'))
+                self.assertTrue(detail['wallet_cancel_receipt_available'])
+                orders[store.slug] = (fixture, order.pk, role)
+
+        payload = {'reason': '经老板确认取消待接单', 'client_request_id': 'book-staff-cancel-original'}
+
+        def cancel(store, body=None):
+            fixture, order_id, _ = orders[store.slug]
+            return fixture.client.post(f'/api/admin/orders/{order_id}/cancel/', body or payload, format='json')
+
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-staff-cancel-conversion'))
+        paused = cancel(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        with store_context(left):
+            order = Order.objects.get(pk=orders[left.slug][1])
+            self.assertEqual(order.status, 'PENDING')
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='book-staff-cancel-conversion')['changed'])
+
+        right_fixture, _, right_role = orders[right.slug]
+        right_result = right_fixture.ok(cancel(right))
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('book-staff-cancel-replay'))
+            self.assertTrue(convert_live_wallets(pause_request_id='book-staff-cancel-replay')['changed'])
+        self.assertEqual(right_fixture.ok(cancel(right)), right_result)
+        self.assertEqual(cancel(right, {**payload, 'reason': '更改原取消说明'}).status_code, 409)
+        with store_context(right):
+            right_role.permissions = ['order:refund', 'order:view']
+            right_role.save(update_fields=['permissions'])
+        self.assertEqual(cancel(right).status_code, 403)
+        right_order_id = orders[right.slug][1]
+        other_action = right_fixture.client.post(f'/api/admin/orders/{right_order_id}/refund/', payload, format='json')
+        self.assertEqual(other_action.data.get('errorCode'), 'REFUND_REQUEST_CONFLICT', other_action.data)
+        with store_context(right):
+            original_refund = Order.objects.get(pk=right_order_id).refund_records.get()
+            effects = dict(original_refund.benefit_effects)
+            effects.pop(ORIGINAL_SOURCES)
+            type(original_refund).objects.filter(pk=original_refund.pk).update(benefit_effects=effects)
+        conflicted = right_fixture.client.post(f'/api/admin/orders/{right_order_id}/refund/', payload, format='json')
+        self.assertEqual(conflicted.data.get('errorCode'), 'REFUND_REQUEST_CONFLICT', conflicted.data)
+        with store_context(right):
+            type(original_refund).objects.filter(pk=original_refund.pk).update(benefit_effects=original_refund.benefit_effects)
+
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('book-staff-cancel-conversion', expected_coin_units=100))
+        left_fixture, left_order_id, left_role = orders[left.slug]
+        with store_context(left):
+            order = Order.objects.get(pk=left_order_id)
+            opening = OrderGrabPoolOpeningIntent.objects.create(order=order, payment=order.transactions.get(tx_type='PAY'),
+                paid_amount=order.amount)
+        declined = cancel(left)
+        self.assertEqual((declined.status_code, declined.data.get('errorCode')), (409, 'CANCEL_STATE_CHANGED'))
+        with store_context(left):
+            opening.delete()
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+        admission_attempted = Event()
+
+        def before_admission():
+            admission_attempted.set()
+            return admit_wallet_write()
+
+        def cancel_in_worker():
+            try:
+                return cancel(left)
+            finally:
+                connections.close_all()
+
+        with patch('wallet.book_write_gate.admit_wallet_write', side_effect=before_admission):
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with store_context(left), transaction.atomic():
+                    self.assertEqual(lock_wallet_book_gate(exclusive=True)[0], False)
+                    waiting = worker.submit(cancel_in_worker)
+                    self.assertTrue(admission_attempted.wait(10))
+                    left_role.permissions = ['order:view']
+                    left_role.save(update_fields=['permissions'])
+                self.assertEqual(waiting.result(timeout=10).status_code, 403)
+        with store_context(left):
+            self.assertFalse(Order.objects.get(pk=left_order_id).refund_records.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=payload['client_request_id']).exists())
+            left_role.permissions = ['order:cancel', 'order:view']
+            left_role.save(update_fields=['permissions'])
+        left_result = left_fixture.ok(cancel(left))
+        self.assertEqual(left_fixture.ok(cancel(left)), left_result)
+        self.assertEqual((right_result['amount'], right_result.get('coin_units_per_coin', 10),
+                          left_result['amount'], left_result['coin_units_per_coin']), (10000, 10, 100000, 100))
+        for store, units, returned in ((left, 100, 100000), (right, 10, 10000)):
+            fixture, order_id, _ = orders[store.slug]
+            with store_context(store):
+                order = Order.objects.get(pk=order_id)
+                refund = order.refund_records.get()
+                tx = refund.customer_transaction
+                self.assertEqual((refund.amount, tx.amount, tx.coin_units_per_coin, tx.wallet.balance),
+                                 (10000, returned, units, 210000))
+                operator = fixture.accounts[fixture.admin.pk]
+                self.assertEqual(refund.operator_account_id, operator.pk)
+                self.assertEqual(list(order.status_logs.filter(action='CANCEL').values_list('operator_account_id', flat=True)),
+                                 [operator.pk])
+                self.assertEqual(DefaultPaymentSource.objects.get(snapshot__order=order).refunded_amount, 10000)
+                self.assertEqual(AdminAuditLog.objects.filter(resource='order-cancellation', object_id=str(order_id)).count(), 1)
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

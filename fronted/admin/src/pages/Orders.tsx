@@ -1224,13 +1224,13 @@ function OrderDetail({
                           </Button>
                         )}
                       {auth.hasPerm("order:cancel") &&
-                        row.status === "PENDING" && (
+                        (row.status === "PENDING" || pendingOrderCancellation(row.id)) && (
                           <Button
                             size="sm"
                             variant="outline"
                             onClick={() => onOperation("cancel", row)}
                           >
-                            取消订单
+                            {pendingOrderCancellation(row.id) ? "核对原取消" : "取消订单"}
                           </Button>
                         )}
                       {auth.hasPerm("order:refund") &&
@@ -1386,6 +1386,16 @@ function AssignDialog({
     </MutationDialog>
   )
 }
+function orderCancellationPath(orderId: number) {
+  return `/admin/orders/${orderId}/cancel/`
+}
+
+function pendingOrderCancellation(orderId: number) {
+  const pending = pendingReviews().find(item => item.key === storeReviewKey(orderCancellationPath(orderId)))
+  const payload = pending?.originalPayload
+  return typeof payload?.reason === "string" && payload.client_request_id === pending?.requestId ? payload : null
+}
+
 function OrderAction({
   kind,
   order,
@@ -1397,7 +1407,8 @@ function OrderAction({
   onClose: () => void
   onSaved: () => void
 }) {
-  const [reason, setReason] = useState("")
+  const [pendingCancel, setPendingCancel] = useState(() => kind === "cancel" ? pendingOrderCancellation(order.id) : null)
+  const [reason, setReason] = useState(typeof pendingCancel?.reason === "string" ? pendingCancel.reason : "")
   const title = (
     {
       cancel: "取消订单",
@@ -1409,14 +1420,31 @@ function OrderAction({
   )[kind]
   return (
     <MutationDialog
-      title={title}
+      title={pendingCancel ? "核对原取消" : title}
       contentClassName="admin-order-action-dialog sm:max-w-md"
       submitVariant={kind === "cancel" ? "destructive" : "default"}
       description={`${(order.entity_no || order.order_no)} · ${order.service_name_snapshot} · ${amountToXaCoin(order.amount, order.coin_units_per_coin)} ${coinUnit()}。请核对订单后确认。`}
       onClose={onClose}
       disabled={["cancel", "resolve"].includes(kind) && !reason.trim()}
-      submitText={`确认${title}`}
+      submitText={pendingCancel ? "核对原请求" : `确认${title}`}
       onSubmit={async () => {
+        if (kind === "cancel") {
+          const path = orderCancellationPath(order.id)
+          const available = pendingCancel || (order.payment_status === "PAID" &&
+            (await request<Row>({ url: `/orders/${order.id}/` })).data.wallet_cancel_receipt_available === true)
+          if (available) {
+            const payload = pendingCancel ?? { reason: reason.trim(), client_request_id: requestId("order-cancel") }
+            try {
+              await reviewedFundRequest(path, payload, pendingCancel ? "resume" : "capture")
+              toast.success("取消订单已核对")
+              onSaved()
+            } catch (error) {
+              setPendingCancel(pendingOrderCancellation(order.id))
+              throw error
+            }
+            return
+          }
+        }
         await request({
           url:
             kind === "resolve"
@@ -1442,10 +1470,12 @@ function OrderAction({
         <Textarea
           id="order-action-reason"
           value={reason}
+          disabled={!!pendingCancel}
           onChange={(event) => setReason(event.target.value)}
           maxLength={255}
         />
       </div>
+      {pendingCancel && <p role="status" className="text-sm text-muted-foreground">退款结果待确认，将按原请求核对。</p>}
       {kind === "resolve" && (
         <p className="text-sm text-muted-foreground">
           此操作记录处理说明并结案；需要退款时请先使用退款试算入口。

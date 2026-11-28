@@ -1,5 +1,6 @@
 import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, matchesReservationPayment, requestId as sharedRequestId } from "@xa/shared"
 import { clearReview, reviewDescriptor, storeReviewKey, trackReview } from "../lib/reviews"
+import { matchesStaffWalletCancellation } from "../lib/order-cancellation"
 
 export interface ApiResult<T = any> {
   code: number
@@ -76,6 +77,7 @@ export function reviewedFundRequest<T = any>(
   const reservationId = recovery && Number(path.match(/^\/(?:admin\/)?orders\/reservations\/(\d+)\/convert\/$/)?.[1])
   const handoffOrderId = recovery && payload.prestart_handoff === true &&
     Number(path.match(/^\/admin\/orders\/(\d+)\/transfer\/$/)?.[1])
+  const cancelOrderId = recovery && Number(path.match(/^\/admin\/orders\/(\d+)\/cancel\/$/)?.[1])
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
@@ -108,6 +110,7 @@ export function reviewedFundRequest<T = any>(
           Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
       }
       if (reservationId) return matchesReservationPayment(receipt, reservationId, payload)
+      if (cancelOrderId) return matchesStaffWalletCancellation(receipt, cancelOrderId, payload)
       if (handoffOrderId) {
         const handoff = receipt?.prestart_handoff_receipt as Record<string, unknown> | null
         const move = Array.isArray(payload.transfers) && payload.transfers.length === 1 ? payload.transfers[0] : null
@@ -126,11 +129,12 @@ export function reviewedFundRequest<T = any>(
   const reviewed = trackReview(path, descriptor, requestId, run,
     recovery ? { originalPayload: payload, resume: recovery === "resume" } : undefined)
   const resolvesKnownRefusal = disposeProfileId ||
-    (recovery && (path === dispatchPath || depositProfileId || platformTopup || reservationId || handoffOrderId))
+    (recovery && (path === dispatchPath || depositProfileId || platformTopup || reservationId || handoffOrderId || cancelOrderId))
   if (!resolvesKnownRefusal || !requestId) return reviewed
   return reviewed.catch(error => {
     const refused = path === dispatchPath || reservationId ? isDispatchQuoteConflict(error) :
-      error instanceof ApiError && (handoffOrderId ? error.errorCode === "PRESTART_HANDOFF_STATE_CHANGED" : disposeProfileId
+      error instanceof ApiError && (cancelOrderId ? error.errorCode === "CANCEL_STATE_CHANGED" :
+        handoffOrderId ? error.errorCode === "PRESTART_HANDOFF_STATE_CHANGED" : disposeProfileId
         ? error.errorCode === "WALLET_UNIT_CHANGED" || error.errorCode === "DISPOSE_REFUSED"
         : platformTopup ? error.errorCode === "WALLET_UNIT_CHANGED" : error.errorCode === "DEPOSIT_REFUND_REFUSED")
     if (refused) clearReview(recovery ? storeReviewKey(path) : path, requestId)

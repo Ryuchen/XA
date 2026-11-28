@@ -1219,6 +1219,15 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return AdminOrderWithIdentitySerializer
         return super().get_serializer_class()
 
+    def retrieve(self, request, *args, **kwargs):
+        order = self.get_object()
+        data = self.get_serializer(order).data
+        if (settings.WALLET_BOOK_WRITE_GATE_ENABLED and 'order:cancel' in get_account_permissions(request.account)
+                and order.status == Order.Status.PENDING and order.payment_status == Order.PaymentStatus.PAID):
+            from orders.customer_wallet_cancellation import supports_receipt
+            data['wallet_cancel_receipt_available'] = supports_receipt(order)
+        return Response({'code': 0, 'data': data})
+
     @action(detail=True, methods=['post'], url_path='enable-team-evidence')
     @transaction.atomic
     def enable_team_evidence(self, request, pk=None):
@@ -3444,30 +3453,62 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
+        from orders.customer_wallet_cancellation import CancellationReceiptConflict, request_key
         from orders.direct_payment import DirectPaymentCancellationUnconfirmed
         from orders.grab_customer_review import PendingGrabCancellationReview
         from orders.grab_round_facts import GrabRoundReviewRequired
+        from orders.staff_wallet_cancellation import (AUDIT_RESOURCE, SCOPE, audit_body, recover_cancellation,
+            verify_staff_cancellation)
+        from wallet.book_write_gate import WalletBookWritePaused
+        from wallet.receipts import fund_success
         order = self.get_object()
         reason = (request.data.get('reason') or '').strip()[:255]
+        reason = reason or '后台取消'
+        key = request_key(request) if settings.WALLET_BOOK_WRITE_GATE_ENABLED else ''
+        replay = recover_cancellation(request, order.pk, key, reason)
+        if replay is not None:
+            return replay
         if order.status != Order.Status.PENDING:
             return Response({'code': 400, 'msg': '仅待接单订单可直接取消，其它状态请用退款'})
         try:
-            order = self._do_refund(
-                order.id,
-                request.legacy_user,
-                request.account,
-                reason or '后台取消',
-                action=OrderStatusLog.Action.CANCEL,
-            )
+            with transaction.atomic():
+                order = self._do_refund(
+                    order.id,
+                    request.legacy_user,
+                    request.account,
+                    reason,
+                    action=OrderStatusLog.Action.CANCEL,
+                    client_request_id=key,
+                )
+                data = self.get_serializer(order).data
+                refund = getattr(order, '_cancel_receipt_refund', None)
+                if refund:
+                    actor = refund.operator_account
+                    verify_staff_cancellation(order, refund, actor, key, reason)
+                    AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=actor,
+                        operator_name=(actor.nickname or actor.username)[:150], method='POST', path=request.path[:255],
+                        resource=AUDIT_RESOURCE, object_id=str(order.pk), request_body=audit_body(refund, actor),
+                        status_code=200)
+                    response = fund_success(request, SCOPE, msg='已取消', data=data)
+                    request._request._business_audit_recorded = True
+                    return response
         except DirectPaymentCancellationUnconfirmed as exc:
             return Response({'code': 409, 'errorCode': 'DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED', 'msg': str(exc)})
         except GrabRoundReviewRequired as exc:
             return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': str(exc)}, status=409)
         except PendingGrabCancellationReview as exc:
             return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_REVIEW_PENDING', 'msg': str(exc)}, status=409)
+        except (WalletBookWritePaused, CancellationReceiptConflict):
+            replay = recover_cancellation(request, order.pk, key, reason)
+            if replay is not None:
+                return replay
+            raise
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
+            replay = recover_cancellation(request, order.pk, key, reason)
+            if replay is not None:
+                return replay
             return Response({'code': 400, 'msg': str(exc) or '当前状态不允许取消'})
-        return Response({'code': 0, 'data': self.get_serializer(order).data, 'msg': '已取消'})
+        return Response({'code': 0, 'data': data, 'msg': '已取消'})
 
     @staticmethod
     @transaction.atomic
@@ -3491,10 +3532,24 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if not getattr(order,'_refund_replayed',False):
                 transaction.on_commit(lambda:notify_order_update(order))
             return order
+        from orders.customer_wallet_cancellation import CancellationReceiptConflict, record_sources, supports_receipt
+        from orders.direct_payment_models import DirectPaymentIntent
+        from orders.staff_wallet_cancellation import CancellationStateChanged, SCOPE, current_staff
+        from wallet.book_write_gate import admit_wallet_write
+        from wallet.services import claim_fund_write
+
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        external = book_enabled and DirectPaymentIntent.objects.filter(order_id=order_id).exists()
+        if book_enabled and not external:
+            admit_wallet_write()
         if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
             from console.payroll_event_barrier import lock_payment_refund_events
             lock_payment_refund_events()
         def pre_check(order):
+            if book_enabled:
+                current_staff(operator_account)
+            if external and not DirectPaymentIntent.objects.filter(order_id=order.pk).exists():
+                raise IllegalTransitionError('订单原付款渠道待核对')
             # The initial view lookup is not locked: a provider may have
             # accepted the order before transition acquired its row lock.
             if action == OrderStatusLog.Action.CANCEL and order.status != Order.Status.PENDING:
@@ -3510,8 +3565,21 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             require_cancel_channel_confirmation(order)
 
         def side_effect(order):
-            refund_to_customer(order, reason=reason, operator=operator, operator_account=operator_account,
-                               allow_settled_recovery=action == OrderStatusLog.Action.REFUND, plan_token=plan_token)
+            record_receipt = bool(client_request_id)
+            if record_receipt and (order.payment_status != Order.PaymentStatus.PAID or not supports_receipt(order)):
+                raise CancellationStateChanged()
+
+            def claim_receipt():
+                current_staff(operator_account)
+                if not claim_fund_write(account=operator_account, request_id=client_request_id, scope=SCOPE)[0]:
+                    raise CancellationReceiptConflict()
+
+            refund = refund_to_customer(order, reason=reason, operator=operator, operator_account=operator_account,
+                plan_token=plan_token, client_request_id=client_request_id if record_receipt else None,
+                before_post=claim_receipt if record_receipt else None)
+            if record_receipt:
+                record_sources(order, refund)
+                order._cancel_receipt_refund = refund
             order.cancel_reason = reason
             provider_ids = list(order.providers.values_list('provider_id', flat=True))
             account_ids = list(

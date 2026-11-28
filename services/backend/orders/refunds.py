@@ -152,6 +152,14 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
         if existing.request_fingerprint != request_fingerprint(intended,reason,allocation):
             raise RefundError('同一操作凭证不能用于不同退款意图',code='REFUND_REQUEST_CONFLICT')
         effects = existing.benefit_effects
+        from wallet.models import IdempotencyKey
+        from .customer_wallet_cancellation import ORIGINAL_SOURCES, SCOPE as customer_cancel_scope
+        from .staff_wallet_cancellation import SCOPE as staff_cancel_scope
+        if ((isinstance(effects, dict) and ORIGINAL_SOURCES in effects)
+                or (existing.operator_account_id and IdempotencyKey.objects.filter(
+                    account_id=existing.operator_account_id, request_id=request_id,
+                    scope__in=(customer_cancel_scope, staff_cancel_scope)).exists())):
+            raise RefundError('此操作凭证属于原取消请求', code='REFUND_REQUEST_CONFLICT')
         marker = (effects.get('wallet_coin_units_per_coin', LEGACY_COIN_UNITS)
                   if isinstance(effects, dict) else LEGACY_COIN_UNITS)
         posting = existing.customer_transaction

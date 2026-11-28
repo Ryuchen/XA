@@ -63,13 +63,22 @@ def supports_receipt(order, *, for_new=True):
 
 
 def _original_sources(order):
-    return [list(row) for row in order.default_points_snapshot.sources.order_by('pk').values_list(
+    snapshot = getattr(order, 'default_points_snapshot', None)
+    if snapshot is None:
+        return None
+    return [list(row) for row in snapshot.sources.order_by('pk').values_list(
         'pk', 'allocation_id', 'allocation__lot_id', 'kind', 'amount')]
 
 
 def record_sources(order, refund):
     refund.benefit_effects = {**refund.benefit_effects, ORIGINAL_SOURCES: _original_sources(order)}
     refund.save(update_fields=['benefit_effects'])
+
+
+def original_sources_match(order, refund):
+    sources = _original_sources(order)
+    return bool(sources and isinstance(refund.benefit_effects, dict)
+                and refund.benefit_effects.get(ORIGINAL_SOURCES) == sources)
 
 
 def verify_paid_cancellation(order, actor, key, reason):
@@ -87,8 +96,7 @@ def verify_paid_cancellation(order, actor, key, reason):
     if (refund.client_request_id != key or refund.reason != REFUND_REASON or refund.operator_account_id != actor.pk
             or refund.request_fingerprint != request_fingerprint(order.amount, REFUND_REASON, None)
             or refund.amount != order.amount or refund.recovered_amount or refund.negotiated_allocation
-            or not isinstance(refund.benefit_effects, dict)
-            or refund.benefit_effects.get(ORIGINAL_SOURCES) != _original_sources(order)
+            or not original_sources_match(order, refund)
             or refund.recovery_lines.exists() or not credit or credit.order_id != order.pk
             or credit.tx_type != Transaction.TxType.REFUND or credit.status != Transaction.Status.SUCCESS
             or (credit.wallet.account_id, credit.wallet.user_id) != (order.customer_account_id, order.customer_id)
