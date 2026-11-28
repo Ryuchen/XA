@@ -75,9 +75,11 @@ def protect_gift_refund(kind, *, protect_book=False):
             from club_accounts.models import ClubAccount
             from club_accounts.provider_lifecycle import ProviderLifecycleError
             from engagement.settlement_lifecycle import capture, lock, verify
+            from .gift_wallet_evidence import gift_refund_uses_hundredths, legacy_immediate_referral_gift
+            preserve_referral = legacy_immediate_referral_gift(order) and gift_refund_uses_hundredths(order)
             if lifecycle_enabled and not existing:
                 try:
-                    accounts = capture(order_id)
+                    accounts = capture(order_id, include_inviter=False) if preserve_referral else capture(order_id)
                 except (ProviderLifecycleError, ValueError):
                     return Response({'code': 409, 'msg': '退款陪玩或推荐人来源周期待核对'}, status=409)
             with transaction.atomic():
@@ -97,23 +99,29 @@ def protect_gift_refund(kind, *, protect_book=False):
                         from console.payroll_event_barrier import lock_payment_refund_events
                         lock_payment_refund_events()
                     locked = Order.objects.select_for_update().get(pk=order_id)
-                    verify(order_id, accounts)
+                    if preserve_referral:
+                        if not legacy_immediate_referral_gift(locked) or not gift_refund_uses_hundredths(locked):
+                            raise ValueError('礼物退款原记账方式已变化')
+                        verify(order_id, accounts, include_inviter=False)
+                    else:
+                        verify(order_id, accounts)
                     cycles = {account.pk: account.business_cycle for account in accounts}
                     if any(not ClubAccount.objects.filter(pk=account.pk,
                             account_type=ClubAccount.AccountType.PROVIDER, license_membership_active=True,
                             business_cycle=account.business_cycle).exists() for account in accounts):
                         raise ValueError('退款陪玩账号周期待核对')
-                    if (locked.is_gift_snapshot and (not locked.provider_account_id
-                            or not locked.gift_provider_business_cycle
-                            or cycles.get(locked.provider_account_id) != locked.gift_provider_business_cycle)):
-                        raise ValueError('礼物收礼陪玩来源周期待核对')
+                    if locked.is_gift_snapshot:
+                        from .gift_wallet_evidence import gift_recipient_cycle
+                        cycle = gift_recipient_cycle(locked)
+                        if not cycle or cycles.get(locked.provider_account_id) != cycle:
+                            raise ValueError('礼物收礼陪玩来源周期待核对')
                     from .models import OrderParticipationSegment
                     if (not locked.is_gift_snapshot and locked.provider_account_id
                             and not locked.providers.filter(provider_account_id=locked.provider_account_id).exists()
                             and not OrderParticipationSegment.objects.filter(attribution__order=locked,
                                 provider_account_id=locked.provider_account_id).exists()):
                         raise ValueError('退款陪玩履约来源缺失')
-                    if (locked.inviter_account_id and ClubAccount.objects.filter(
+                    if (not preserve_referral and locked.inviter_account_id and ClubAccount.objects.filter(
                             pk=locked.inviter_account_id, account_type=ClubAccount.AccountType.PROVIDER).exists()
                             and not hasattr(locked, 'referral_cycle_snapshot')):
                         raise ValueError('推荐人来源周期待核对')
@@ -123,6 +131,9 @@ def protect_gift_refund(kind, *, protect_book=False):
                         reversal_of__isnull=True, amount__gt=0, tx_type__in=('INCOME', 'GIFT')).filter(
                             Q(wallet__account__account_type=ClubAccount.AccountType.PROVIDER)
                             | Q(wallet__account__isnull=True, wallet__user__role='PROVIDER'))
+                    if preserve_referral:
+                        provider_credits = provider_credits.exclude(tx_type='INCOME', wallet__account_id=locked.inviter_account_id,
+                            amount=locked.inviter_commission, remark=f'礼物推荐分佣：{locked.order_no}')
                     if any(account_id not in cycles for account_id in provider_credits.values_list(
                             'wallet__account_id', flat=True)):
                         raise ValueError('退款原入账陪玩归属待核对')

@@ -1555,6 +1555,197 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_gift_refund_replays_after_original_income_release(self):
         self._legacy_frozen_gift_cutover(prior_amount=501, provider_remainder=12790, release_before_cutover=True)
 
+    def test_legacy_immediate_gift_refund_keeps_paid_referral_and_uses_store_receipt(self):
+        self._legacy_immediate_referral_gift(same_wallet=False)
+
+    def test_legacy_immediate_gift_refund_keeps_referral_in_the_recipient_wallet(self):
+        self._legacy_immediate_referral_gift(same_wallet=True)
+
+    def test_legacy_immediate_gift_fractional_provider_recovery_requires_rounding_evidence(self):
+        self._legacy_immediate_referral_gift(same_wallet=True, paid_amount=2110)
+
+    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+        from uuid import uuid4
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+        from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from console.gift_roi import costs
+        from engagement.services import allocate_order_points
+        from orders.models import Order, ReferralRefundFunding
+        from orders.referral_evidence import record_referral_principal
+        from orders.tests.factories import make_console_user, make_order, make_user
+        from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
+        from stores.db import transaction
+        from stores.models import (PlatformAccount, PlatformPassRepaymentOperation, PlatformReferralFundingOperation,
+                                   PlatformRoleGrant, StoreDomain)
+        from stores.platform_auth import issue_tokens
+        from users.models import PassReceiptUsageEvent
+        from wallet.models import WalletBookWriteGate, get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.services import get_wallet
+
+        store, other_store = self.stores[::-1] if same_wallet else self.stores
+        host = 'xa.esports.club' if same_wallet else 'sl.esports.club'
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=[host, 'admin.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True, RECEIPT_USAGE_LEDGER_ENABLED=True,
+            REFERRAL_REFUND_FUNDING_ENABLED=True, ORDER_REFUND_NOTICE_RECOVERY_ENABLED=True, KOOK_ENABLED=False,
+            WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+        gift = GiftLifecycleMySQLTest._store(self, store, host)
+        finance = PlatformAccount(username='legacy-gift-finance', phone='13800001111', is_phone_verified=True)
+        finance.set_password('platform-password')
+        finance.save()
+        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=store.slug)
+        platform = APIClient(HTTP_HOST='admin.esports.club',
+                             HTTP_AUTHORIZATION=f"Bearer {issue_tokens(finance, 'SMS', finance.phone)[0]}")
+
+        def ok(response):
+            self.assertEqual((response.status_code, response.data['code']), (200, 0), response.data)
+            return response.data['data']
+
+        with store_context(store), transaction.atomic():
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            employee = make_console_user(['order:view', 'order:refund'])
+            staff = get_or_create_account_for_legacy_user(employee)
+            employee.admin_membership.account = staff
+            employee.admin_membership.save(update_fields=['account'])
+            staff_token = issue_account_tokens(staff)[0]
+            provider = Wallet.objects.get(account=gift['provider'])
+            if same_wallet:
+                inviter, inviter_account, inviter_wallet = provider.user, gift['provider'], provider
+            else:
+                inviter = make_user()
+                inviter_account = get_or_create_account_for_legacy_user(inviter)
+                link_legacy_relations(inviter, inviter_account)
+                inviter_wallet = get_wallet(user=inviter, account=inviter_account, for_update=True)
+            store_wallet = get_platform_wallet(for_update=True)
+            paid_at = timezone.now()
+            # Recreate the old import journal. The pre-freeze writer posted all
+            # three shares directly, including the labelled inviter credit.
+            gift['first'].price = paid_amount
+            gift['first'].save(update_fields=['price'])
+            platform_cut = paid_amount * 20 // 100
+            provider_amount = paid_amount - platform_cut
+            paid_referral = platform_cut // 2
+            shop_amount = platform_cut - paid_referral
+            order = make_order(gift['wallet'].user, service=gift['first'], provider=provider.user,
+                customer_account=gift['boss'], provider_account=gift['provider'], inviter=inviter,
+                inviter_account=inviter_account, amount=paid_amount, original_amount=paid_amount, game_rounds=1,
+                status=Order.Status.COMPLETED, payment_status=Order.PaymentStatus.PAID, completed_at=paid_at,
+                settled_at=paid_at, settlement_mode=Order.SettlementMode.COMPLETION,
+                commission_rate=20, provider_income=provider_amount, inviter_commission=paid_referral, shop_income=shop_amount)
+            Order.objects.filter(pk=order.pk).update(gift_aftersale_hours=None, gift_freeze_hours=None)
+            allocate_order_points(order, gift['wallet'], gift['wallet'].balance, principal_only=True, units=10)
+            for wallet, kind, delta, remark in (
+                (gift['wallet'], 'GIFT', -paid_amount, '礼物打赏'),
+                (provider, 'GIFT', provider_amount, '收到礼物'),
+                (inviter_wallet, 'INCOME', paid_referral, '礼物推荐分佣'),
+                (store_wallet, 'SHOP_INCOME', shop_amount, '礼物平台收入'),
+            ):
+                before = wallet.balance
+                wallet.balance += delta
+                wallet.save(update_fields=['balance'])
+                posting = Transaction.objects.create(order=order, wallet=wallet, tx_type=kind, amount=delta,
+                    balance_before=before, balance_after=wallet.balance, remark=f'{remark}：{order.order_no}')
+                if kind == 'INCOME':
+                    referral = posting
+                    record_referral_principal(posting)
+
+        operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {staff_token}')
+        case = ok(gift['client'].post(f'/api/orders/orders/{order.pk}/aftersale/',
+            {'reason': '隔离历史礼物退款', 'client_request_id': 'legacy-referral-gift-case'}, format='json'))
+        with store_context(store):
+            self.assertTrue(pause_wallet_writes('legacy-referral-gift'))
+            self.assertTrue(convert_live_wallets(pause_request_id='legacy-referral-gift')['changed'])
+            self.assertTrue(resume_wallet_writes('legacy-referral-gift', expected_coin_units=100))
+        preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
+        if provider_amount % 10:
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            result = platform.get(f'/api/admin/platform/referral-funding/{store.slug}/orders/{order.pk}/quote',
+                                  {'refund_amount': paid_amount})
+            self.assertEqual((result.status_code, result.data.get('errorCode')), (409, 'REFERRAL_FUNDING_REVIEW'))
+            with store_context(store):
+                self.assertFalse(order.refund_records.exists())
+                self.assertFalse(ReferralRefundFunding.objects.filter(order=order).exists())
+                self.assertFalse(referral.reversals.exists())
+            return
+        self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
+        prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
+        claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
+            'amount': 210, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
+        claim_path = f"{prefix}/{claim['claim_id']}"
+        ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
+        reservation = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 210, 'refund_amount': 2100}
+        funding = ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json'))
+        self.assertEqual(ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json')), funding)
+        operation = PlatformReferralFundingOperation.objects.get(pk=funding['operation_id'])
+        verification = PlatformPassRepaymentOperation.objects.get(claim_id=operation.claim_id, kind='VERIFY')
+        self.assertEqual(platform.get(
+            f'/api/admin/platform/referral-funding/{other_store.slug}/orders/{order.pk}/quote',
+            {'refund_amount': 2100}).status_code, 404)
+        case_path = f"/api/admin/aftersales/{case['id']}/refund/"
+        actual_at = paid_at + timedelta(hours=73)
+        with store_context(store), mysql_settlement_time(actual_at):
+            event = PassReceiptUsageEvent.objects.get(state__receipt_id=funding['receipt_id'], kind='REFERRAL')
+            PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash='0' * 64)
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
+            PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash=event.event_hash)
+            PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=actual_at + timedelta(seconds=1))
+            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
+            PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=operation.completed_at)
+            quote = ok(operator.get(preview_path))
+            self.assertEqual((quote['eligible'], quote['coin_units_per_coin'], quote['refund_amount'],
+                              quote['recovery_total'], quote['referral_store_funding']), (True, 100, 21000, 18900, 2100))
+            request = {'refund_amount': 21000, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                       'resolution': '凭原已发佣金和补资退清', 'client_request_id': 'legacy-referral-refund'}
+            self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+            order.refresh_from_db()
+            refund = order.refund_records.get()
+            self.assertEqual((refund.amount, refund.recovered_amount, refund.customer_transaction.amount,
+                              refund.customer_transaction.coin_units_per_coin), (2100, 1890, 21000, 100))
+            self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount'),
+                                  [('INCOME', -16800), ('COMMISSION', -2100)])
+            self.assertEqual(ReferralRefundFunding.objects.get(refund=refund).pk, funding['allocation_id'])
+            self.assertFalse(referral.reversals.exists())
+            self.assertFalse(IncomeHold.objects.filter(income_transaction__order=order).exists())
+            inviter_wallet.refresh_from_db()
+            self.assertEqual((inviter_wallet.balance, inviter_wallet.coin_units_per_coin), (2100, 100))
+            self.assertEqual(refund.notice_intents.filter(account=gift['provider'],
+                wallet_transaction_id=refund.customer_transaction_id, message__isnull=False).count(), 1)
+            admin_record = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records'][0]
+            self.assertEqual(admin_record['wallet_credit']['amount'], 21000)
+            self.assertEqual(admin_record['referral_store_funding']['amount'], 210)
+            self.assertEqual(admin_record['referral_store_funding']['coin_units_per_coin'], 10)
+            self.assertEqual(costs(order.pk, paid_at, actual_at)['provider'], 16800)
+            self.assertEqual(costs(order.pk, paid_at, actual_at)['referral'], 2100)
+            self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['provider'], -16800)
+            self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['referral'], 0)
+            self.assertTrue(pause_wallet_writes('legacy-referral-replay'))
+            self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+            PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash='0' * 64)
+            damaged = operator.post(case_path, request, format='json')
+            self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+            PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash=event.event_hash)
+            PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=actual_at + timedelta(seconds=1))
+            damaged = operator.post(case_path, request, format='json')
+            self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+            PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=operation.completed_at)
+            PlatformPassRepaymentOperation.objects.filter(pk=verification.pk).update(completed_at=actual_at + timedelta(seconds=1))
+            damaged = operator.post(case_path, request, format='json')
+            self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+            PlatformPassRepaymentOperation.objects.filter(pk=verification.pk).update(completed_at=verification.completed_at)
+            self.assertEqual(order.refund_records.count(), 1)
+        with store_context(other_store):
+            self.assertFalse(ReferralRefundFunding.objects.exists())
+
     def test_audited_direct_legacy_gift_refund_remainder_posts_in_hundredths(self):
         self._audited_direct_legacy_gift_refund(prior_compat=False)
 

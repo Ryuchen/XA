@@ -32,6 +32,7 @@ class GiftWalletEvidence:
     shop: Transaction | None
     sources: tuple['OrderPointAllocation', ...]
     recoveries: tuple[GiftRecovery, ...] = ()
+    referral: tuple[Transaction, ...] = ()
 
     @property
     def provider_net(self):
@@ -45,6 +46,22 @@ class GiftWalletEvidence:
 def gift_wallet_units(order):
     snapshot = order.gift_points_snapshot
     return snapshot.get('coin_units_per_coin', LEGACY_COIN_UNITS) if isinstance(snapshot, dict) else LEGACY_COIN_UNITS
+
+
+def legacy_immediate_referral_gift(order):
+    return (order.is_gift_snapshot and gift_wallet_units(order) == LEGACY_COIN_UNITS
+            and order.inviter_commission > 0 and order.gift_freeze_hours in (None, 0))
+
+
+def gift_recipient_cycle(order):
+    if order.gift_provider_business_cycle:
+        return order.gift_provider_business_cycle
+    if legacy_immediate_referral_gift(order) and order.completed_at and order.provider_account_id:
+        from club_accounts.models import ClubAccount
+        if ClubAccount.objects.filter(pk=order.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER,
+                                      business_cycle=1, created_at__lte=order.completed_at).exists():
+            return 1
+    return None
 
 
 def gift_has_precise_flow():
@@ -117,6 +134,7 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     from .refunds import proportional_targets
 
     units = gift_wallet_units(order)
+    immediate = allow_legacy and legacy_immediate_referral_gift(order)
     refunded = sum(row.amount for row in posted_refunds)
     if not 0 <= refunded <= order.amount:
         return None
@@ -125,12 +143,13 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
                              else order.PaymentStatus.PAID))
     permitted_units = (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if allow_legacy else (COIN_HUNDREDTHS,)
     if (type(units) is not int or units not in permitted_units or not order.is_gift_snapshot or order.amount <= 0
-            or order.amount != order.original_amount or type(order.unit_price_snapshot) is not int
-            or order.amount != order.unit_price_snapshot * order.game_rounds
+            or order.amount != order.original_amount or (not (immediate and order.unit_price_snapshot is None)
+                and (type(order.unit_price_snapshot) is not int or order.amount != order.unit_price_snapshot * order.game_rounds))
             or (order.status, order.payment_status) != expected_status
-            or not order.customer_account_id or not order.provider_account_id or not order.gift_provider_business_cycle
-            or order.inviter_commission or not order.completed_at or order.settled_at != order.completed_at
-            or any(type(hours) is not int or hours < 0 for hours in (order.gift_aftersale_hours, order.gift_freeze_hours))):
+            or not order.customer_account_id or not order.provider_account_id
+            or (not immediate and (not order.gift_provider_business_cycle or order.inviter_commission
+                or any(type(hours) is not int or hours < 0 for hours in (order.gift_aftersale_hours, order.gift_freeze_hours))))
+            or not order.completed_at or order.settled_at != order.completed_at):
         return None
     if not posted_refunds:
         has_refund = (order.gift_has_refund if hasattr(order, 'gift_has_refund') and not draft_refund_id
@@ -141,12 +160,29 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     flows = getattr(order, '_gift_wallet_flows', None)
     if flows is None:
         flows = list(_gift_flows(order.transactions.all()))
+    referral = []
+    if immediate:
+        from .referral_evidence import ReferralEvidenceError, paid_referral_credits
+        if order.transactions.filter(status=Transaction.Status.SUCCESS).exclude(tx_type__in=[
+            Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME, Transaction.TxType.REFUND, Transaction.TxType.INCOME,
+        ]).exists():
+            return None
+        try:
+            referral = paid_referral_credits(order, [row for row in flows if row.status == Transaction.Status.SUCCESS
+                and not row.reversal_of_id and row.amount > 0], expected_amount=order.inviter_commission)
+        except ReferralEvidenceError:
+            return None
+        if (not order.inviter_account_id or len(referral) != 1
+                or any(not _matches(row, Transaction.TxType.INCOME, order.inviter_commission,
+                    order.inviter_account_id, order.inviter_id, LEGACY_COIN_UNITS)
+                    or row.remark != f'礼物推荐分佣：{order.order_no}' for row in referral)):
+            return None
     from .models import RefundRecoveryLine
     recovered = dict(RefundRecoveryLine.objects.filter(refund__in=posted_refunds)
                      .values_list('reversal_transaction_id', 'original_transaction_id')) if posted_refunds else {}
     receipt_ids = {row.customer_transaction_id for row in posted_refunds}
     if any(row.status == Transaction.Status.SUCCESS and (
-            (row.reversal_of_id and row.pk not in recovered) or row.tx_type == Transaction.TxType.INCOME
+            (row.reversal_of_id and row.pk not in recovered) or (row.tx_type == Transaction.TxType.INCOME and row not in referral)
             or (row.tx_type == Transaction.TxType.REFUND and row.pk not in receipt_ids)) for row in flows):
         return None
     sources = getattr(order, '_gift_wallet_sources', None)
@@ -164,9 +200,12 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     if any(row.refunded_amount != targets[row.pk] or row.released != (targets[row.pk] == row.amount) for row in sources):
         return None
     split = compute_split(paid, order.commission_rate)
+    shop_amount = split.shop_income - order.inviter_commission if immediate else split.shop_income
+    if immediate and (shop_amount < 0 or order.provider_income != split.provider_income or order.shop_income != shop_amount):
+        return None
     flows = [row for row in flows if not row.reversal_of_id and row.tx_type in (
         Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME)]
-    if len(flows) != (3 if split.shop_income else 2):
+    if len(flows) != (3 if shop_amount else 2):
         return None
     payment, income, *shop_rows = flows
     shop = shop_rows[0] if shop_rows else None
@@ -175,11 +214,14 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
             or not _matches(income, Transaction.TxType.GIFT, split.provider_income, order.provider_account_id,
                             order.provider_id, units, reversed=income.pk in reversed_ids)):
         return None
-    if shop and (not _matches(shop, Transaction.TxType.SHOP_INCOME, split.shop_income, None, shop.wallet.user_id, units,
+    if shop and (not _matches(shop, Transaction.TxType.SHOP_INCOME, shop_amount, None, shop.wallet.user_id, units,
                               reversed=shop.pk in reversed_ids)
                  or not shop.wallet.user_id or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
         return None
-    return GiftWalletEvidence(payment, income, shop, tuple(sources))
+    if immediate and (not order.completed_at <= payment.created_at <= income.created_at <= referral[0].created_at
+                      or (shop and shop.created_at < referral[0].created_at)):
+        return None
+    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral))
 
 
 def precise_gift_history(order, *, draft_refund_id=None, allow_legacy=False):

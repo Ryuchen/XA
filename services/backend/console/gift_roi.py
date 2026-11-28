@@ -14,8 +14,10 @@ def _precise_costs(order, start, end):
     provider_cost = proof.income.amount if start <= proof.payment.created_at < end else 0
     provider_cost -= sum(row.provider_amount for row in proof.recoveries
                          if start <= row.refund.customer_transaction.created_at < end)
+    referral_cost = sum(convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)
+                        for row in proof.referral if start <= row.created_at < end)
     return {'provider': convert_coin_units(provider_cost, proof.income.coin_units_per_coin, COIN_HUNDREDTHS),
-            'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
+            'referral': referral_cost, 'gift_compensation': 0, 'coin_units_per_coin': COIN_HUNDREDTHS}
 
 
 def costs(order_id, start, end):

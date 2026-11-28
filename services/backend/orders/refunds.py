@@ -1168,8 +1168,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 if exact and exact.deposit_deduction:
                     item.update(wallet_deduction=exact.wallet_deduction, deposit_deduction=exact.deposit_deduction)
             funding = funding_by_refund.get(row.pk)
-            item['referral_store_funding'] = ({'amount': funding.amount, 'allocation_id': funding.pk,
-                'receipt_id': funding.receipt_id} if funding else None)
+            item['referral_store_funding'] = ({'amount': funding.amount, 'coin_units_per_coin': LEGACY_COIN_UNITS,
+                'allocation_id': funding.pk, 'receipt_id': funding.receipt_id} if funding and not gift_history_unavailable else None)
             all_lines.extend(item['recovery_lines'])
         elif provider and commissioned:
             mine = exact if exact and exact.account_id == account.pk else None

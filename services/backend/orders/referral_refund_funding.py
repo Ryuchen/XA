@@ -27,7 +27,7 @@ def related_receipt_ids(order):
     return ids
 
 
-def _verified_platform_completion(item, action):
+def _verified_platform_completion(item, action, *, read_only=False, as_of=None):
     import json
     from uuid import UUID
     from stores.context import current_store
@@ -49,8 +49,16 @@ def _verified_platform_completion(item, action):
                 or operation.payload_digest != expected or operation.tenant_action_id != action.pk
                 or not operation.completed_at or operation.rejected_at):
             raise ValueError('invalid binding')
+        if as_of is not None and not operation.created_at <= item.created_at <= action.created_at <= operation.completed_at <= as_of:
+            raise ValueError('invalid funding time')
         receipt = _claimed_receipt(operation.claim, store.slug)
-        _verified_receipt(operation.claim, receipt)
+        verified_before = item.created_at if as_of is not None else None
+        if read_only:
+            from users.receipt_usage_guard import capture_allocation_usage_for_read
+            _verified_receipt(operation.claim, receipt, verified_usage=capture_allocation_usage_for_read(receipt),
+                              verified_before=verified_before)
+        else:
+            _verified_receipt(operation.claim, receipt, verified_before=verified_before)
     except Exception as exc:
         # A control-plane outage or pending intent never authorizes a refund.
         raise ValidationError('平台到账补资操作尚未完成或无法核验') from exc
@@ -76,6 +84,14 @@ def required_for_refund(order, refund_amount):
         reject_legacy_refund(order)
     except RefundError as exc:
         raise ValidationError('逐段收益的推荐佣金退款尚待核对') from exc
+    from .gift_wallet_evidence import legacy_immediate_referral_gift, gift_refund_uses_hundredths
+    if legacy_immediate_referral_gift(order) and gift_refund_uses_hundredths(order):
+        from .precise_gift_refunds import immediate_referral_basis
+        try:
+            proof = immediate_referral_basis(order, refund_amount)
+        except RefundError as exc:
+            raise ValidationError(str(exc)) from exc
+        return sum(row.amount for row in proof.referral)
     credits = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True,
         tx_type__in=['INCOME', 'GIFT', 'SHOP_INCOME'], amount__gt=0).order_by('pk'))
     try:
@@ -156,7 +172,8 @@ def prelock(order):
     return allocations
 
 
-def checked_allocation(order, *, refund_amount, referral_amount, lock=False, exclude_refund_id=None):
+def checked_allocation(order, *, refund_amount, referral_amount, lock=False, exclude_refund_id=None, read_only=False,
+                       as_of=None):
     allocations = list(ReferralRefundFunding.objects.filter(order=order, refund__isnull=True,
                                                               release__isnull=True).order_by('pk'))
     if (not continuation_enabled() or len(allocations) != 1 or referral_amount <= 0):
@@ -170,7 +187,7 @@ def checked_allocation(order, *, refund_amount, referral_amount, lock=False, exc
                                   'order_id': order.pk, 'amount': item.amount,
                                   'refund_amount': item.target_refund_amount}):
         raise ValidationError('推荐佣金补资操作凭据不完整')
-    _verified_platform_completion(item, action)
+    _verified_platform_completion(item, action, read_only=read_only, as_of=as_of)
     if lock:
         from users.receipt_usage_ledger import _locked_receipt
         from users.receipt_usage_sources import verify_allocations_locked
@@ -182,7 +199,7 @@ def checked_allocation(order, *, refund_amount, referral_amount, lock=False, exc
     return item
 
 
-def verify_referral_history(order, credits, referral, refunds):
+def verify_referral_history(order, credits, referral, refunds, *, read_only=False):
     """Rebuild each past store-funded portion from immutable order refunds."""
     from .refunds import proportional_targets
     weights = {row.pk: row.amount for row in credits}
@@ -209,7 +226,8 @@ def verify_referral_history(order, credits, referral, refunds):
         if (not action or action.actor != funding.allocated_by or action.request_key != funding.request_key
                 or action.result != expected_action):
             raise ValidationError('历史推荐佣金补资操作异常')
-        _verified_platform_completion(funding, action)
+        _verified_platform_completion(funding, action, read_only=read_only,
+                                      as_of=refund.created_at if read_only else None)
         used_ids.add(funding.pk)
     if ReferralRefundFunding.objects.filter(order=order, refund__isnull=False).exclude(pk__in=used_ids).exists():
         raise ValidationError('存在无法关联的推荐佣金补资')

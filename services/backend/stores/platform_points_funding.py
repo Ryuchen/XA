@@ -133,12 +133,14 @@ def _checked_points_action_for_locked_order(operation, receipt, order_id, amount
     return action
 
 
-def _verified_receipt(claim, receipt, *, verified_usage=None):
+def _verified_receipt(claim, receipt, *, verified_usage=None, verified_before=None):
     operations = list(PlatformPassRepaymentOperation.objects.filter(claim=claim, kind='VERIFY',
         tenant_action_id__isnull=False, completed_at__isnull=False, rejected_at__isnull=True, voided_at__isnull=True))
     for operation in operations:
         action = _checked_action(operation, receipt, 'VERIFY', None, None, verified_usage=verified_usage)
-        if action and action.pk == operation.tenant_action_id:
+        if (action and action.pk == operation.tenant_action_id
+                and (verified_before is None
+                     or receipt.verified_at <= action.created_at <= operation.completed_at <= verified_before)):
             return
     raise RepaymentError('到账核实记录不完整，请先核对', 409, 'POINTS_FUNDING_REVIEW')
 

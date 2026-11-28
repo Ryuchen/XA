@@ -52,15 +52,16 @@ def _digest(receipt, version, key, kind, allocation_key, amount, source_digest, 
     return hashlib.sha256(json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def _validate_locked(receipt, state):
+def _validate_state(receipt, state, *, lock):
     totals = {'PASS': 0, 'ORDER': 0, 'RELEASE': 0, 'REFERRAL': 0, 'REFERRAL_RELEASE': 0}
     allocated, released, pass_keys = {}, {}, set()
     referral_allocated, referral_released = {}, set()
     previous = ZERO_HASH
     def event_pages():
+        events = state.events.select_for_update() if lock else state.events.all()
         last = 0
         while True:
-            page = list(state.events.select_for_update().filter(version__gt=last).order_by('version')[:256])
+            page = list(events.filter(version__gt=last).order_by('version')[:256])
             if not page:
                 break
             yield from page
@@ -108,6 +109,10 @@ def _validate_locked(receipt, state):
                 totals['RELEASE'], previous)):
         raise ValidationError('到账用途汇总与事件不一致，请先核对')
     return state
+
+
+def _validate_locked(receipt, state):
+    return _validate_state(receipt, state, lock=True)
 
 
 def initialize_empty_locked(receipt_id):

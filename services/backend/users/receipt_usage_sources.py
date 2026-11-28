@@ -1105,3 +1105,19 @@ def verify_allocations_locked(receipt_id):
     _validate_locked(receipt, state)
     from .receipt_usage_paged import verify_sources
     return verify_sources(receipt, state)
+
+
+def verify_allocations_for_read(receipt):
+    """Review an existing allocation without taking a lock or authorizing a write."""
+    from stores.context import current_store
+    from .receipt_usage_ledger import _validate_state
+    from .receipt_usage_paged import verify_sources
+
+    store = current_store()
+    if (not store or receipt._state.db != store.database_alias or not receipt.verified_at or not receipt.verified_by):
+        raise ValidationError('到账不存在或尚未核实')
+    state = PassReceiptUsageState.objects.filter(receipt=receipt).first()
+    if not state:
+        raise ValidationError('到账用途账本尚未初始化')
+    _validate_state(receipt, state, lock=False)
+    return verify_sources(receipt, state)

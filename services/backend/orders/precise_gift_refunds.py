@@ -5,6 +5,7 @@ import hashlib
 import json
 
 from django.core import signing
+from django.core.exceptions import ValidationError
 from django.db.models import Sum
 from stores.context import current_store
 from wallet.deposit_amounts import deposit_pool_balance
@@ -13,8 +14,8 @@ from wallet.models import IncomeHold, Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.settlement_clocks import SettlementClockError, receipt, sample, valid_evidence
 
-from .gift_wallet_evidence import (GIFT_REFUND_CUTOVER, GiftRecovery, gift_source_evidence, gift_wallet_units, precise_gift_history,
-                                   precise_gift_posting)
+from .gift_wallet_evidence import (GIFT_REFUND_CUTOVER, GiftRecovery, gift_recipient_cycle, gift_source_evidence,
+                                   gift_wallet_units, precise_gift_history, precise_gift_posting)
 from .refunds import PLAN_SALT, RefundError, parse_refund_amount, proportional_targets, request_fingerprint
 
 
@@ -70,7 +71,51 @@ def _case_episode(case):
             and not any(row.get(key) for key in ('addon_payment_id', 'affected_provider_account_ids', 'affected_segment_ids'))]
 
 
+def _open_case(order, payment, *, lock=False):
+    from engagement.confirmation import aftersale_deadline
+
+    deadline = aftersale_deadline(order)
+    if deadline is None:
+        return None
+    cases = order.aftersales.filter(status='OPEN', created_at__lt=deadline)
+    case = (cases.select_for_update() if lock else cases).first()
+    if case:
+        episode = _case_episode(case)
+        if (case.account_id != order.customer_account_id or case.addon_payment_id or case.resolved_at
+                or case.affected_provider_account_ids or case.affected_segment_ids
+                or payment.created_at > case.created_at
+                or len(episode) != 1 or episode[0] != case.history[-1]
+                or episode[0].get('status') != 'OPEN' or episode[0].get('resolved_at')):
+            raise RefundError('原礼物售后开启凭证待核对', code='REFUND_LEDGER_INCOMPLETE')
+    return case
+
+
+def _has_hold_movements(order):
+    return (IncomeHold.objects.filter(income_transaction__order=order).exists()
+            or order.transactions.filter(tx_type__in=[
+                Transaction.TxType.EARNINGS_FREEZE, Transaction.TxType.EARNINGS_RELEASE,
+                Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME,
+            ]).exists())
+
+
+def immediate_referral_basis(order, amount):
+    """Verify a historical referral share before reserving its U10 funding."""
+    proof = precise_gift_posting(order, allow_legacy=True)
+    if (not proof or not proof.referral or type(amount) is not int or amount != order.amount
+            or proof.income.amount % LEGACY_COIN_UNITS
+            or not gift_recipient_cycle(order) or _has_hold_movements(order)
+            or not _open_case(order, proof.payment)):
+        raise RefundError('原即时礼物分账、整笔退款或及时工单待核对', code='REFUND_LEDGER_INCOMPLETE')
+    return proof
+
+
+def _referral_facts(funding, referral):
+    return {'allocation_id': funding.pk, 'receipt_id': funding.receipt_id, 'amount': funding.amount,
+            'request_key': funding.request_key, 'credits': [[row.pk, row.amount, row.wallet_id] for row in referral]}
+
+
 def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_id=None):
+    from django.utils import timezone
     from django.utils.dateparse import parse_datetime
     from club_accounts.models import ClubAccount
     from engagement.confirmation import refund_within_aftersale_window
@@ -89,6 +134,9 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                 tx_type__in=[Transaction.TxType.EARNINGS_RELEASE, Transaction.TxType.DEPOSIT,
                             Transaction.TxType.DEPOSIT_INCOME]).exists()):
         raise RefundError('原礼物分账或收益冻结待核对', code='REFUND_LEDGER_INCOMPLETE')
+    immediate = bool(proof.referral)
+    if immediate and (proof.recoveries or proof.income.amount % LEGACY_COIN_UNITS or _has_hold_movements(original)):
+        raise RefundError('原即时礼物退款或冻结流水待核对', code='REFUND_LEDGER_INCOMPLETE')
     paid = _original_amount(original)
     original_prior = sum(row.provider_amount + row.shop_amount for row in proof.recoveries)
     prior = convert_coin_units(original_prior, original_units, COIN_HUNDREDTHS)
@@ -103,7 +151,19 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
     credits = [proof.income] + ([proof.shop] if proof.shop else [])
     original_amount = convert_coin_units(amount, COIN_HUNDREDTHS, original_units)
     deltas = {key: convert_coin_units(delta, original_units, COIN_HUNDREDTHS)
-              for key, delta in _credit_deltas(credits, original_prior, original_amount).items()}
+              for key, delta in _credit_deltas([*credits, *proof.referral], original_prior, original_amount).items()}
+    referral_funding = None
+    referral_amount = sum(row.amount for row in proof.referral)
+    if immediate:
+        from .referral_refund_funding import checked_allocation
+        as_of = (original.refund_records.values_list('created_at', flat=True).get(pk=draft_refund_id)
+                 if draft_refund_id else timezone.now())
+        try:
+            referral_funding = checked_allocation(original, refund_amount=original_amount,
+                referral_amount=referral_amount, lock=lock, read_only=not lock, as_of=as_of)
+        except ValidationError as exc:
+            raise RefundError('已发推荐佣金的门店到账补资待核对',
+                              code='REFUND_REFERRAL_STORE_FUNDING_REQUIRED') from exc
     wallet_ids = [proof.payment.wallet_id, *[entry.wallet_id for entry in credits]]
     if len(set(wallet_ids)) != len(wallet_ids):
         raise RefundError('原礼物收付款钱包归属待核对', code='REFUND_LEDGER_INCOMPLETE')
@@ -114,12 +174,11 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
             raise RefundError('收礼陪玩资料归属待核对', code='REFUND_LEDGER_INCOMPLETE')
         queryset = Wallet.objects.select_for_update() if lock else Wallet.objects.all()
         wallets[key] = queryset.get(pk=key)
-    if any(row.coin_units_per_coin != COIN_HUNDREDTHS for row in wallets.values()):
+    if any(row.coin_units_per_coin != COIN_HUNDREDTHS or (immediate and not row.is_active) for row in wallets.values()):
         raise RefundError('原礼物收付款钱包单位待核对', code='REFUND_LEDGER_INCOMPLETE')
     cutover = None
     if legacy:
         from engagement.models import PointFundingLot
-        from engagement.confirmation import aftersale_deadline
 
         buyer = wallets[proof.payment.wallet_id]
         accounts = ClubAccount.objects.select_for_update() if lock else ClubAccount.objects.all()
@@ -136,20 +195,15 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                 or lots.exclude(coin_units_per_coin=COIN_HUNDREDTHS).exists()
                 or (lots.aggregate(total=Sum('remaining'))['total'] or 0) != buyer.balance):
             raise RefundError('原礼物本金分配或当前批次余额待核对', code='REFUND_LEDGER_INCOMPLETE')
-        cases = original.aftersales.filter(status='OPEN', created_at__lt=aftersale_deadline(original))
-        case = (cases.select_for_update() if lock else cases).first()
-        if case:
-            episode = _case_episode(case)
-            if (case.account_id != original.customer_account_id or case.addon_payment_id or case.resolved_at
-                    or case.affected_provider_account_ids or case.affected_segment_ids
-                    or not proof.payment.created_at <= case.created_at
-                    or len(episode) != 1 or episode[0] != case.history[-1]
-                    or episode[0].get('status') != 'OPEN' or episode[0].get('resolved_at')):
-                raise RefundError('原礼物售后开启凭证待核对', code='REFUND_LEDGER_INCOMPLETE')
+        case = _open_case(original, proof.payment, lock=lock)
+        if immediate and not case:
+            raise RefundError('原即时礼物须从及时开启的售后办理', code='REFUND_CASE_REQUIRED')
         if lock and gift_case_id != (case.pk if case else None):
             raise RefundError('请从该礼物的原售后工单办理退款', code='REFUND_CASE_REQUIRED')
         cutover = {'original_coin_units_per_coin': LEGACY_COIN_UNITS, 'sources': source_evidence,
                    'case': [case.pk, case.created_at.isoformat(), case.client_request_id] if case else None}
+        if referral_funding:
+            cutover['referral_funding'] = _referral_facts(referral_funding, proof.referral)
         if proof.recoveries:
             cutover['prior'] = _prior_facts(proof.recoveries)
             case_receipts = [row['case_receipt'] for row in cutover['prior'] if row['case_receipt']]
@@ -162,14 +216,15 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
                 raise RefundError('原礼物售后轮次先后待核对', code='REFUND_LEDGER_INCOMPLETE')
             if not case:
                 cutover['direct'] = True
-    if not ClubAccount.objects.filter(pk=original.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER,
-            license_membership_active=True, business_cycle=original.gift_provider_business_cycle).exists():
+    recipient_cycle = gift_recipient_cycle(original)
+    if not recipient_cycle or not ClubAccount.objects.filter(pk=original.provider_account_id,
+            account_type=ClubAccount.AccountType.PROVIDER, license_membership_active=True, business_cycle=recipient_cycle).exists():
         raise RefundError('收礼陪玩业务周期待核对', code='REFUND_INCOME_CYCLE_REVIEW')
     holds = IncomeHold.objects.filter(income_transaction=proof.income).select_related('freeze_transaction', 'income_transaction')
     hold = (holds.select_for_update() if lock else holds).first()
-    hours = max(original.gift_aftersale_hours, original.gift_freeze_hours)
+    hours = max(original.gift_aftersale_hours or 0, original.gift_freeze_hours or 0)
     provider_wallet = wallets[proof.income.wallet_id]
-    if (not hold or not hours or hold.wallet_id != provider_wallet.pk or hold.amount != proof.income.amount
+    if not immediate and (not hold or not hours or hold.wallet_id != provider_wallet.pk or hold.amount != proof.income.amount
             or (legacy and (hold.deposit_amount or hold.initial_deposit_debit_id or hold.initial_deposit_credit_id))
             or hold.account_business_cycle != original.gift_provider_business_cycle
             or hold.recovered_amount != proof.income.amount - proof.provider_net
@@ -182,7 +237,8 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
         raise RefundError('须核对本笔礼物剩余冻结的原凭证', code='REFUND_LEDGER_INCOMPLETE')
     try:
         clock = sample(fresh=lock)
-        _require_freeze_clock(hold, clock)
+        if hold:
+            _require_freeze_clock(hold, clock)
     except SettlementClockError as exc:
         raise RefundError(str(exc), code='REFUND_LEDGER_INCOMPLETE') from exc
 
@@ -195,7 +251,7 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
             continue
         wallet = wallets[credit.wallet_id]
         provider_credit = credit.pk == proof.income.pk
-        held = due if provider_credit else 0
+        held = due if provider_credit and hold else 0
         protected = deposit_pool if credit.pk != proof.income.pk else 0
         required = due - held
         available = max(0, wallet.balance - protected)
@@ -213,12 +269,12 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
     eligible = refund_within_aftersale_window(original, now=clock.at) and not shortfalls
     facts = {'store': current_store().slug, 'order': original.pk, 'amount': amount, 'units': COIN_HUNDREDTHS,
              'buyer': (original.customer_account_id, original.business_cycle),
-             'recipient': (original.provider_account_id, original.gift_provider_business_cycle),
+             'recipient': (original.provider_account_id, recipient_cycle),
              'terms': (original.unit_price_snapshot, original.game_rounds, original.commission_rate,
                        original.completed_at, original.gift_aftersale_hours, original.gift_freeze_hours),
              'payment': proof.payment.pk, 'credits': [(entry.pk, entry.amount) for entry in credits],
              'wallets': [(item.pk, item.balance, item.frozen_amount) for item in wallets.values()],
-             'hold': (hold.pk, hold.freeze_transaction_id, hold.amount, hold.release_at),
+             'hold': (hold.pk, hold.freeze_transaction_id, hold.amount, hold.release_at) if hold else None,
              'recoveries': recoveries}
     if prior or amount != paid:
         facts['prior'] = [(item.refund.pk, item.refund.customer_transaction_id, item.provider_amount, item.shop_amount)
@@ -228,16 +284,17 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
     fingerprint = hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
     signed = {'order_id': order.pk, 'store': current_store().slug, 'coin_units_per_coin': COIN_HUNDREDTHS,
               'refund_amount': amount, 'fingerprint': fingerprint}
+    funded_amount = convert_coin_units(referral_amount, original_units, COIN_HUNDREDTHS)
     public = {'order_id': order.pk, 'coin_units_per_coin': COIN_HUNDREDTHS, 'is_settled': True, 'eligible': eligible,
               'original_amount': paid, 'refunded_amount': prior, 'remaining_amount': remaining, 'refund_amount': amount,
               'remaining_after_refund': remaining - amount, 'full_refund': amount == remaining,
-              'recovery_total': amount, 'referral_store_funding': 0,
+              'recovery_total': amount - funded_amount, 'referral_store_funding': funded_amount,
               'recoveries': recoveries, 'shortfalls': shortfalls,
               'plan_token': signing.dumps(signed, salt=PLAN_SALT, compress=True)}
     held = deltas[proof.income.pk]
     return public, {'wallets': wallets, 'credits': credits, 'deltas': deltas,
-                    'hold_freezes': [(hold, hold.freeze_transaction, held)] if held else [], 'deposit_pairs': [],
-                    'referral_funding': None, 'fingerprint': fingerprint, 'signed': signed, 'gift_cutover': cutover}
+                    'hold_freezes': [(hold, hold.freeze_transaction, held)] if hold and held else [], 'deposit_pairs': [],
+                    'referral_funding': referral_funding, 'fingerprint': fingerprint, 'signed': signed, 'gift_cutover': cutover}
 
 
 def _legacy_refund_closed_at(order, refund, cutoff, *, earliest, full, cutover):
@@ -310,28 +367,49 @@ def verify_refunds(order, refunds):
     proof = precise_gift_posting(order, posted_refunds=refunds, allow_legacy=legacy)
     if not proof:
         return None
+    immediate = bool(proof.referral)
     hold = IncomeHold.objects.filter(income_transaction=proof.income).select_related(
         'freeze_transaction', 'income_transaction', 'release_transaction').first()
-    hours = max(order.gift_aftersale_hours, order.gift_freeze_hours)
-    if (not hold or hold.wallet_id != proof.income.wallet_id or hold.amount != proof.income.amount
+    hours = max(order.gift_aftersale_hours or 0, order.gift_freeze_hours or 0)
+    if not immediate and (not hold or hold.wallet_id != proof.income.wallet_id or hold.amount != proof.income.amount
             or (legacy and (hold.deposit_amount or hold.initial_deposit_debit_id or hold.initial_deposit_credit_id))
             or hold.account_business_cycle != order.gift_provider_business_cycle or not hours
             or hold.release_at != order.completed_at + timedelta(hours=hours) or not valid_freeze_transaction(hold)):
         return None
-    if list(order.transactions.filter(tx_type=Transaction.TxType.EARNINGS_FREEZE, reversal_of__isnull=True,
-                                      status=Transaction.Status.SUCCESS).values_list('pk', flat=True)) != [hold.freeze_transaction_id]:
-        return None
-    freeze_receipt = _freeze_receipt(order, proof, hold)
-    if not freeze_receipt:
-        return None
-
     credits = [proof.income] + ([proof.shop] if proof.shop else [])
-    original_ids = [entry.pk for entry in credits] + [hold.freeze_transaction_id]
+    all_credits = [*credits, *proof.referral]
+    original_ids = [entry.pk for entry in all_credits]
+    freeze_receipt = None
+    funding = None
+    if immediate:
+        from .models import ReferralRefundFunding
+        from .referral_refund_funding import verify_referral_history
+        if (_has_hold_movements(order) or proof.income.amount % LEGACY_COIN_UNITS
+                or len(refunds) != 1 or refunds[0].amount != order.amount
+                or refunds[0].customer_transaction_id is None
+                or refunds[0].customer_transaction.coin_units_per_coin != COIN_HUNDREDTHS):
+            return None
+        funding = ReferralRefundFunding.objects.filter(order=order, refund=refunds[0]).first()
+        if not funding:
+            return None
+        try:
+            verify_referral_history(order, all_credits, proof.referral, refunds, read_only=True)
+        except ValidationError:
+            return None
+    else:
+        if list(order.transactions.filter(tx_type=Transaction.TxType.EARNINGS_FREEZE, reversal_of__isnull=True,
+                                          status=Transaction.Status.SUCCESS).values_list('pk', flat=True)) != [hold.freeze_transaction_id]:
+            return None
+        freeze_receipt = _freeze_receipt(order, proof, hold)
+        if not freeze_receipt:
+            return None
+        original_ids.append(hold.freeze_transaction_id)
     accounted_reversals = set()
     prior = provider_total = 0
     reports = []
     exhausted = None
-    previous = max(proof.payment.created_at, hold.freeze_transaction.created_at)
+    previous = max(row.created_at for row in [proof.payment, *all_credits]) if immediate else max(
+        proof.payment.created_at, hold.freeze_transaction.created_at)
     earliest_opening = proof.payment.created_at
     from engagement.confirmation import aftersale_deadline
     cutoff = aftersale_deadline(order) if legacy else None
@@ -343,7 +421,8 @@ def verify_refunds(order, refunds):
         historical = legacy and units == LEGACY_COIN_UNITS
         full = prior + amount == paid
         direct_evidence = None
-        if (refund.order_id != order.pk or not refund.plan_fingerprint or refund.recovered_amount != refund.amount
+        recovered_amount = refund.amount - (funding.amount if funding else 0)
+        if (refund.order_id != order.pk or not refund.plan_fingerprint or refund.recovered_amount != recovered_amount
                 or refund.recovered_coin_units_per_coin != LEGACY_COIN_UNITS
                 or not 0 < amount <= paid - prior
                 or (not legacy and not full and amount % COIN_HUNDREDTHS)
@@ -365,6 +444,9 @@ def verify_refunds(order, refunds):
                     or (not historical and (not full or not isinstance(cutover, dict)
                         or cutover.get('original_coin_units_per_coin') != LEGACY_COIN_UNITS or 'case' not in cutover
                         or cutover.get('sources') != gift_source_evidence(proof.sources)
+                        or (immediate and (cutover['case'] is None
+                            or cutover.get('referral_funding') != _referral_facts(funding, proof.referral)))
+                        or (not immediate and 'referral_funding' in cutover)
                         or cutover.get('prior', []) != _prior_facts(reports)))):
                 return None
             if historical and MARKER not in effects:
@@ -383,12 +465,13 @@ def verify_refunds(order, refunds):
                 order, refund, cutoff, earliest=earliest_opening, full=full, cutover=cutover)
             if earliest_opening is None:
                 return None
-        deltas = _credit_deltas(credits, prior, amount)
+        deltas = _credit_deltas(all_credits, prior, amount)
         provider, shop = deltas[proof.income.pk], deltas[proof.shop.pk] if proof.shop else 0
         expected = {}
         if provider:
             expected[proof.income.pk] = (proof.income, -provider, 'INCOME')
-            expected[hold.freeze_transaction_id] = (hold.freeze_transaction, provider, 'HOLD')
+            if hold:
+                expected[hold.freeze_transaction_id] = (hold.freeze_transaction, provider, 'HOLD')
         if shop:
             expected[proof.shop.pk] = (proof.shop, -shop, 'COMMISSION')
         lines = list(refund.recovery_lines.select_related('reversal_transaction'))
@@ -410,12 +493,14 @@ def verify_refunds(order, refunds):
             accounted_reversals.add(tx.pk)
         prior += amount
         provider_total += provider
-        if provider and provider_total == hold.amount:
+        if hold and provider and provider_total == hold.amount:
             exhausted = refund
         reports.append(GiftRecovery(refund, provider, shop, direct_evidence))
         previous = payment.created_at
     if set(Transaction.objects.filter(reversal_of_id__in=original_ids).values_list('pk', flat=True)) != accounted_reversals:
         return None
+    if immediate:
+        return replace(proof, recoveries=tuple(reports))
     if (provider_total != hold.recovered_amount
             or (hold.cancelled_by_refund_id, bool(hold.cancelled_at)) != (exhausted.pk if exhausted else None, bool(exhausted))
             or (exhausted and not exhausted.created_at <= hold.cancelled_at <= exhausted.customer_transaction.created_at)):

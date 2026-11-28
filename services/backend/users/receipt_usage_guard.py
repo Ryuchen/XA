@@ -62,6 +62,17 @@ def capture_allocation_usage_locked(receipt):
     return _VerifiedAllocationUsage(receipt, _receipt_details(receipt), scope, _used_units(ledger))
 
 
+def capture_allocation_usage_for_read(receipt):
+    """Use the same receipt and usage version to check a committed result."""
+    from .receipt_usage_sources import verify_allocations_for_read
+
+    scope = _usage_scope()
+    if receipt._state.db != scope[0].alias or receipt.usage_version is None:
+        raise ValidationError('到账用途须在本店到账记录上核对')
+    ledger = verify_allocations_for_read(receipt)
+    return _VerifiedAllocationUsage(receipt, _receipt_details(receipt), scope, _used_units(ledger))
+
+
 def used_allocation_units_locked(receipt, *, verified_usage=None):
     if verified_usage is None:
         ledger = isolated_allocation_state_locked(receipt)

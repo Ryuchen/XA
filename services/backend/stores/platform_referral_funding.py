@@ -72,6 +72,7 @@ def reserve(token, slug, claim_id, data):
                 allocation, action = reserve_locked(order_id=order_id, receipt_id=receipt.pk, amount=amount,
                     refund_amount=refund_amount, resume=True,
                     request_key=f'referral:{operation.pk.hex}', actor=str(actor.pk))
+                allocation_status = 'RELEASED' if hasattr(allocation, 'release') else 'COMPLETED'
                 if operation.tenant_action_id is not None and operation.tenant_action_id != action.pk:
                     raise RepaymentError('原操作结果不一致，请核对', 409, 'REFERRAL_FUNDING_REVIEW')
             if operation.tenant_action_id is None:
@@ -80,8 +81,7 @@ def reserve(token, slug, claim_id, data):
                 PlatformAuditEvent.objects.create(account=actor, action='referral_funding.completed',
                     target_store_slug=slug, target_type='referral_funding_operation', target_id=str(operation.pk),
                     detail={'tenant_action_id': action.pk})
-            return {'operation_id': str(operation.pk),
-                    'status': 'RELEASED' if hasattr(allocation, 'release') else 'COMPLETED', **action.result}
+            return {'operation_id': str(operation.pk), 'status': allocation_status, **action.result}
     except ValidationError as exc:
         raise RepaymentError('补资结果或条件待核对，请使用原请求重试', 409, 'REFERRAL_FUNDING_REVIEW') from exc
     except DatabaseError as exc:
