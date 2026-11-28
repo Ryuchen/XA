@@ -242,6 +242,14 @@ def verify_replay(refund):
     from .referral_evidence import paid_referral_credits, ReferralEvidenceError
     lock_existing_order_money()
     prelock(order)
+    if order.is_gift_snapshot:
+        from .gift_wallet_evidence import gift_uses_exact_refund_evidence
+        from .precise_gift_refunds import posted_gift_refund
+
+        if gift_uses_exact_refund_evidence(order):
+            if posted_gift_refund(order, refund) is None:
+                raise ValidationError('推荐佣金礼物的原退款凭据不一致')
+            return
     credits = list(order.transactions.filter(status='SUCCESS', reversal_of__isnull=True,
         tx_type__in=['INCOME', 'GIFT', 'SHOP_INCOME'], amount__gt=0).order_by('pk'))
     try:

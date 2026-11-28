@@ -646,6 +646,11 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         delta = state['deltas'][credit.pk]
         if delta:
             reverse(credit,-delta,'COMMISSION' if credit.tx_type == 'SHOP_INCOME' else 'INCOME')
+    if state.get('gift_cutover'):
+        from .gift_refund_rounding import ROUNDING, post
+        rounding = state['gift_cutover'].get(ROUNDING)
+        if rounding:
+            refund._gift_cutover = {**state['gift_cutover'], ROUNDING: post(order, refund, state['wallets'], rounding).evidence()}
     if state['referral_funding']:
         funding = state['referral_funding']
         funding.refund = refund
@@ -1170,6 +1175,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'coin_units_per_coin': LEGACY_COIN_UNITS,
                 'allocation_id': funding.pk, 'receipt_id': funding.receipt_id} if funding and not gift_history_unavailable else None)
+            if gift_proof and gift_proof.rounding:
+                item['rounding_to_store'] = gift_proof.rounding.evidence()
             all_lines.extend(item['recovery_lines'])
         elif provider and commissioned:
             mine = exact if exact and exact.account_id == account.pk else None
@@ -1181,6 +1188,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             if mine and mine.deposit_deduction:
                 item.update(wallet_deduction=mine.wallet_deduction, deposit_deduction=mine.deposit_deduction)
         elif provider:
+            if gift_proof and gift_proof.rounding and gift_proof.rounding.debit.wallet.account_id == account.pk:
+                item['rounding_to_store_amount'] = gift_proof.rounding.credit.amount
             own_income = [r for r in lines if r.reversal_transaction.tx_type in ('INCOME','GIFT') and
                           (r.wallet_id in evidence['wallet_ids'] if evidence is not None else owner_account_id(r.wallet) == account.pk)]
             item['recovered_amount'] = item['referral_recovered_amount'] = 0

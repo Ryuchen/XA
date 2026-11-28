@@ -8,6 +8,7 @@ from django.db.models import Exists, OuterRef, Prefetch, Q
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
+from .gift_refund_rounding import ROUNDING, STORE_REMARK, GiftRefundRounding, amount_in_hundredths, read as read_rounding
 from .settlement import compute_split
 
 GIFT_REFUND_CUTOVER = 'gift_refund_cutover'
@@ -33,6 +34,7 @@ class GiftWalletEvidence:
     sources: tuple['OrderPointAllocation', ...]
     recoveries: tuple[GiftRecovery, ...] = ()
     referral: tuple[Transaction, ...] = ()
+    rounding: GiftRefundRounding | None = None
 
     @property
     def provider_net(self):
@@ -79,9 +81,11 @@ def gift_uses_precise_wallet(order):
     flows = getattr(order, '_gift_wallet_flows', None)
     if flows is not None:
         return any(row.coin_units_per_coin == COIN_HUNDREDTHS and row.tx_type in ('GIFT', 'SHOP_INCOME')
-                   and not row.reversal_of_id for row in flows)
+                   and not row.reversal_of_id
+                   and not (row.tx_type == 'SHOP_INCOME' and row.remark.startswith(STORE_REMARK)) for row in flows)
     return order.transactions.filter(tx_type__in=[Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME],
-                                     coin_units_per_coin=COIN_HUNDREDTHS, reversal_of__isnull=True).exists()
+                                     coin_units_per_coin=COIN_HUNDREDTHS, reversal_of__isnull=True).exclude(
+                                         tx_type=Transaction.TxType.SHOP_INCOME, remark__startswith=STORE_REMARK).exists()
 
 
 def gift_uses_exact_refund_evidence(order):
@@ -160,6 +164,7 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     flows = getattr(order, '_gift_wallet_flows', None)
     if flows is None:
         flows = list(_gift_flows(order.transactions.all()))
+    rounding = None
     referral = []
     if immediate:
         from .referral_evidence import ReferralEvidenceError, paid_referral_credits
@@ -167,6 +172,21 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
             Transaction.TxType.GIFT, Transaction.TxType.SHOP_INCOME, Transaction.TxType.REFUND, Transaction.TxType.INCOME,
         ]).exists():
             return None
+        if posted_refunds:
+            if len(posted_refunds) != 1:
+                return None
+            refund = posted_refunds[0]
+            effects = refund.benefit_effects
+            cutover = effects.get(GIFT_REFUND_CUTOVER) if isinstance(effects, dict) else None
+            marker = cutover.get(ROUNDING) if isinstance(cutover, dict) else None
+            expected = amount_in_hundredths(order.provider_income)
+            if expected:
+                rounding = read_rounding(order, refund, marker, expected)
+                if rounding is None:
+                    return None
+                flows = [row for row in flows if row.pk not in (rounding.debit.pk, rounding.credit.pk)]
+            elif isinstance(cutover, dict) and ROUNDING in cutover:
+                return None
         try:
             referral = paid_referral_credits(order, [row for row in flows if row.status == Transaction.Status.SUCCESS
                 and not row.reversal_of_id and row.amount > 0], expected_amount=order.inviter_commission)
@@ -221,7 +241,9 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=(), allo
     if immediate and (not order.completed_at <= payment.created_at <= income.created_at <= referral[0].created_at
                       or (shop and shop.created_at < referral[0].created_at)):
         return None
-    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral))
+    if rounding and (rounding.debit.wallet_id != income.wallet_id or (shop and rounding.credit.wallet_id != shop.wallet_id)):
+        return None
+    return GiftWalletEvidence(payment, income, shop, tuple(sources), referral=tuple(referral), rounding=rounding)
 
 
 def precise_gift_history(order, *, draft_refund_id=None, allow_legacy=False):

@@ -8,8 +8,9 @@ from datetime import date, datetime, time, timedelta, timezone as datetime_timez
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db.models import DateTimeField, Exists, F, OuterRef, Q, Subquery, Sum
-from django.db.models.functions import Coalesce
+from django.db.models import CharField, DateTimeField, Exists, F, OuterRef, Q, Subquery, Sum
+from django.db.models.fields.json import KT
+from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -692,12 +693,26 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     rows.extend(Order.objects.filter(pk__in=revenue['payment_order_ids'] - completed_ids)
                 .prefetch_related('providers'))
     candidates = {row.pk: row for row in rows}
-    related_ids = revenue['refund_order_ids'] | revenue['addon_order_ids']
+    from orders.gift_refund_rounding import ROUNDING, STORE_REMARK
+    from orders.gift_wallet_evidence import GIFT_REFUND_CUTOVER
+    from orders.models import OrderAddonPayment, OrderPointsRedemption, OrderRefund
+
+    period_transactions = Transaction.objects.filter(created_at__gte=start, created_at__lt=end)
+    shop_transactions = period_transactions.filter(
+        wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, tx_type='SHOP_INCOME', status='SUCCESS',
+        order__direct_payment__isnull=True)
+    # A damaged type or status must still trigger review before reporting the period's income.
+    credit_path = f'benefit_effects__{GIFT_REFUND_CUTOVER}__{ROUNDING}__credit_id'
+    rounding_receipt = OrderRefund.objects.filter(order_id=OuterRef('order_id')).alias(
+        recorded_credit=KT(credit_path)).filter(recorded_credit=Cast(OuterRef('pk'), CharField()))
+    pending_shop_credits = dict(period_transactions.filter(
+        Q(remark__startswith=STORE_REMARK) | Q(Exists(rounding_receipt))
+    ).values_list('pk', 'order_id'))
+    related_ids = revenue['refund_order_ids'] | revenue['addon_order_ids'] | set(pending_shop_credits.values())
     for order in Order.objects.filter(pk__in=related_ids - set(candidates)).prefetch_related('providers'):
         candidates[order.pk] = order
     event_costs = {}
     invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
-    from orders.models import OrderAddonPayment, OrderPointsRedemption, OrderRefund
     refunded_candidates = set(OrderRefund.objects.filter(order_id__in=candidates).values_list('order_id', flat=True))
     points_candidates = set(OrderPointsRedemption.objects.filter(order_id__in=candidates)
                             .values_list('order_id', flat=True))
@@ -757,7 +772,11 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
             partial[order.pk] = partial_share_rows(Order.objects.filter(pk=order.pk), include_refunded=True)
     provider_cost = sum(convert_coin_units(row['provider'], row.get('coin_units_per_coin', LEGACY_COIN_UNITS), COIN_HUNDREDTHS)
                         for row in event_costs.values())
-    referral_cost = sum(row['referral'] for row in event_costs.values())
+    referral_cost = sum(convert_coin_units(row['referral'],
+                        row.get('referral_coin_units_per_coin', LEGACY_COIN_UNITS), COIN_HUNDREDTHS)
+                        for row in event_costs.values())
+    gift_rounding_income = raw_to_fen(sum(row.get('gift_refund_rounding_hundredths', 0)
+                                         for row in event_costs.values()), COIN_HUNDREDTHS)
     subsidy_cost_hundredths = 0
     unknown, unknown_referral, unknown_subsidy = [], [], []
     for order in rows:
@@ -765,7 +784,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         if referral is None:
             unknown_referral.append(order.pk)
         else:
-            referral_cost += referral
+            referral_cost += convert_coin_units(referral, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         if order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED'):
             shares = partial[order.pk]
             if not shares or any(row['income'] is None for row in shares):
@@ -782,7 +801,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
             else:
                 unknown.append(order.pk)
     provider_cost = raw_to_fen(provider_cost, COIN_HUNDREDTHS)
-    referral_cost = raw_to_fen(referral_cost)
+    referral_cost = raw_to_fen(referral_cost, COIN_HUNDREDTHS)
     # Existing cost snapshots describe a fulfilled-order cohort, not arbitrary
     # payment/refund events. Use them only when the two periods coincide;
     # otherwise show the real revenue and leave ROI pending reconciliation.
@@ -875,12 +894,13 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
             else:
                 invalid_salary.append({'month': month.strftime('%Y-%m'), 'warnings': preview['warnings']})
         month = month + timedelta(days=calendar.monthrange(month.year, month.month)[1])
-    shop_totals = Transaction.objects.filter(
-        wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, tx_type='SHOP_INCOME', status='SUCCESS',
-        order__direct_payment__isnull=True, created_at__gte=start, created_at__lt=end
-    ).order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
-    shop_income = raw_to_fen(sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
-                                 for row in shop_totals), COIN_HUNDREDTHS)
+    verified_shop_ids = {row.get('gift_refund_rounding_credit_id') for row in event_costs.values()}
+    invalid_rounding_income = bool(pending_shop_credits.keys() - verified_shop_ids)
+    shop_income = None
+    if not invalid_rounding_income:
+        shop_totals = shop_transactions.order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
+        shop_income = raw_to_fen(sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
+                                     for row in shop_totals), COIN_HUNDREDTHS)
     ad_days = {row.day for row in costs if row.category.code == 'AD_SPEND'}
     missing_ad_dates = []
     cursor = first
@@ -896,8 +916,10 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                 and not invalid_salary and not missing_ad_dates)
     total_cost = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
                   + salary_cost + ad_spend + other_cost + fee_cost) if complete else None
-    profit = net_consumption - total_cost if total_cost is not None else None
+    profit = net_consumption + gift_rounding_income - total_cost if total_cost is not None else None
     warnings = []
+    if invalid_rounding_income:
+        warnings.append('部分礼物退款取整流水待核对，实际门店收入暂不可用')
     if revenue['invalid_order_ids']:
         warnings.append('部分订单的付款或退款流水待核对，期间净消费暂不可用')
     if revenue['invalid_points_order_ids']:
@@ -926,7 +948,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                             and not unknown_subsidy and not invalid_continuation_rewards and not invalid_salary and not missing_ad_dates)
     provisional_total = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
                          + estimated_salary_cost + ad_spend + other_cost + fee_cost) if provisional_complete else None
-    provisional_profit = net_consumption - provisional_total if provisional_total is not None else None
+    provisional_profit = net_consumption + gift_rounding_income - provisional_total if provisional_total is not None else None
     partial_settlements = []
     verified_settlements = []
     for item in event_costs.values():
@@ -969,6 +991,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                           'continuation_reward_cost_fen': None if invalid_continuation_rewards else continuation_cost,
                           'invalid_continuation_reward_ids': invalid_continuation_rewards,
                           'gift_compensation_cost_fen': None if cost_review else gift_compensation_cost,
+                          'gift_refund_rounding_income_fen': None if cost_review else gift_rounding_income,
                           'subsidy_cost_fen': None if unknown_subsidy or cost_review else subsidy_cost,
                           'known_provider_cost_fen': None if cost_review else provider_cost,
                           'partly_settled_provider_evidence': partial_settlements,
@@ -989,6 +1012,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                             'referral_cost_fen': None if unknown_referral or cost_review else referral_cost,
                             'continuation_reward_cost_fen': None if invalid_continuation_rewards else continuation_cost,
                             'gift_compensation_cost_fen': None if cost_review else gift_compensation_cost,
+                            'gift_refund_rounding_income_fen': None if cost_review else gift_rounding_income,
                             'subsidy_cost_fen': None if unknown_subsidy or cost_review else subsidy_cost,
                             'salary_cost_fen': None if invalid_salary else estimated_salary_cost,
                             'ad_spend_fen': ad_spend, 'other_cost_fen': other_cost,
@@ -998,7 +1022,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                             'salary_unconfirmed_months': unconfirmed, 'invalid_salary_months': invalid_salary,
                             'missing_ad_dates': missing_ad_dates},
             'daily': [{'day': day, **values} for day, values in sorted(daily.items())], 'warnings': warnings,
-            'basis': {'operating': ('(期间净消费－陪玩成本－推荐分佣－续单奖励－平台补贴－赠送及赔付成本－员工薪资－投流费－其他已录成本'
+            'basis': {'operating': ('(期间净消费＋已验证礼物退款取整收入－陪玩成本－推荐分佣－续单奖励－平台补贴－赠送及赔付成本－员工薪资－投流费－其他已录成本'
                                     + ('－平台服务费' if include_platform_service_fees else '') + ')÷总成本'),
                       'orders': '付款和退款分别按各自发生时间归属；模拟直付订单不计入',
                       'provider_cost': '按付款时可证明的收益快照确认应付成本；已接通的协商退款在退款日冲减实际承担，其他无法核对的成本标记待核对',

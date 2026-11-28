@@ -1561,10 +1561,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_immediate_gift_refund_keeps_referral_in_the_recipient_wallet(self):
         self._legacy_immediate_referral_gift(same_wallet=True)
 
-    def test_legacy_immediate_gift_fractional_provider_recovery_requires_rounding_evidence(self):
+    def test_legacy_immediate_gift_rounds_provider_recovery_and_posts_store_difference(self):
         self._legacy_immediate_referral_gift(same_wallet=True, paid_amount=2110)
 
-    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100):
+    def test_legacy_immediate_gift_posts_rounding_without_original_store_share(self):
+        self._legacy_immediate_referral_gift(same_wallet=False, paid_amount=2110, zero_shop=True)
+
+    def _legacy_immediate_referral_gift(self, *, same_wallet, paid_amount=2100, zero_shop=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from uuid import uuid4
@@ -1575,9 +1578,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from club_accounts.tokens import issue_account_tokens
         from common.mysql_test_support import mysql_settlement_time
         from console.gift_roi import costs
+        from console.models import BusinessDictionaryItem
+        from console.payroll_models import OperatingCost, PayrollEventBarrier, SalaryPlan
         from engagement.services import allocate_order_points
-        from orders.models import Order, ReferralRefundFunding
+        from orders.gift_wallet_evidence import gift_uses_precise_wallet
+        from orders.models import Order, OrderRefund, ReferralRefundFunding
         from orders.referral_evidence import record_referral_principal
+        from orders.referral_refund_funding import verify_replay
         from orders.tests.factories import make_console_user, make_order, make_user
         from orders.tests.test_gift_lifecycle_mysql import GiftLifecycleMySQLTest
         from stores.db import transaction
@@ -1613,7 +1620,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
         with store_context(store), transaction.atomic():
             WalletBookWriteGate.objects.get_or_create(pk=1)
-            employee = make_console_user(['order:view', 'order:refund'])
+            employee = make_console_user(['order:view', 'order:refund', 'roi:view', 'salary:edit'])
             staff = get_or_create_account_for_legacy_user(employee)
             employee.admin_membership.account = staff
             employee.admin_membership.save(update_fields=['account'])
@@ -1634,8 +1641,14 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             gift['first'].save(update_fields=['price'])
             platform_cut = paid_amount * 20 // 100
             provider_amount = paid_amount - platform_cut
-            paid_referral = platform_cut // 2
+            paid_referral = platform_cut if zero_shop else platform_cut // 2
             shop_amount = platform_cut - paid_referral
+            if zero_shop:
+                # Give the provider separate available funds for the extra debit.
+                provider.balance += 2
+                provider.save(update_fields=['balance'])
+                Transaction.objects.create(wallet=provider, tx_type='REWARD', amount=2,
+                    balance_before=0, balance_after=2, remark='隔离取整可用余额')
             order = make_order(gift['wallet'].user, service=gift['first'], provider=provider.user,
                 customer_account=gift['boss'], provider_account=gift['provider'], inviter=inviter,
                 inviter_account=inviter_account, amount=paid_amount, original_amount=paid_amount, game_rounds=1,
@@ -1650,6 +1663,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 (inviter_wallet, 'INCOME', paid_referral, '礼物推荐分佣'),
                 (store_wallet, 'SHOP_INCOME', shop_amount, '礼物平台收入'),
             ):
+                if not delta:
+                    continue
                 before = wallet.balance
                 wallet.balance += delta
                 wallet.save(update_fields=['balance'])
@@ -1667,32 +1682,29 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(convert_live_wallets(pause_request_id='legacy-referral-gift')['changed'])
             self.assertTrue(resume_wallet_writes('legacy-referral-gift', expected_coin_units=100))
         preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
-        if provider_amount % 10:
-            self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
-            result = platform.get(f'/api/admin/platform/referral-funding/{store.slug}/orders/{order.pk}/quote',
-                                  {'refund_amount': paid_amount})
-            self.assertEqual((result.status_code, result.data.get('errorCode')), (409, 'REFERRAL_FUNDING_REVIEW'))
-            with store_context(store):
-                self.assertFalse(order.refund_records.exists())
-                self.assertFalse(ReferralRefundFunding.objects.filter(order=order).exists())
-                self.assertFalse(referral.reversals.exists())
-            return
+        rounding = (-provider_amount % 10) * 10
+        refund_credit = paid_amount * 10
+        provider_recovery = provider_amount * 10
+        shop_recovery = shop_amount * 10
         self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
         prefix = f'/api/admin/platform/pass-refund-repayments/{store.slug}'
         claim = ok(platform.post(f'{prefix}/register', {'request_id': str(uuid4()), 'external_reference': 'TEST-GIFT-01',
-            'amount': 210, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
+            'amount': paid_referral, 'received_at': timezone.now().isoformat(), 'evidence': '隔离历史佣金门店到账凭据'}, format='json'))
         claim_path = f"{prefix}/{claim['claim_id']}"
         ok(platform.post(f'{claim_path}/verify', {'request_id': str(uuid4())}, format='json'))
-        reservation = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': 210, 'refund_amount': 2100}
+        reservation = {'request_id': str(uuid4()), 'order_id': order.pk, 'amount': paid_referral, 'refund_amount': paid_amount}
         funding = ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json'))
         self.assertEqual(ok(platform.post(f'{claim_path}/referral-refund-allocation', reservation, format='json')), funding)
         operation = PlatformReferralFundingOperation.objects.get(pk=funding['operation_id'])
         verification = PlatformPassRepaymentOperation.objects.get(claim_id=operation.claim_id, kind='VERIFY')
         self.assertEqual(platform.get(
             f'/api/admin/platform/referral-funding/{other_store.slug}/orders/{order.pk}/quote',
-            {'refund_amount': 2100}).status_code, 404)
+            {'refund_amount': paid_amount}).status_code, 404)
         case_path = f"/api/admin/aftersales/{case['id']}/refund/"
         actual_at = paid_at + timedelta(hours=73)
+        if zero_shop:
+            local_midnight = timezone.localtime(actual_at).replace(hour=0, minute=0, second=0, microsecond=0)
+            actual_at = (local_midnight + timedelta(days=1)).astimezone(paid_at.tzinfo)
         with store_context(store), mysql_settlement_time(actual_at):
             event = PassReceiptUsageEvent.objects.get(state__receipt_id=funding['receipt_id'], kind='REFERRAL')
             PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash='0' * 64)
@@ -1701,35 +1713,136 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=actual_at + timedelta(seconds=1))
             self.assertEqual(operator.get(preview_path).data.get('errorCode'), 'REFUND_REFERRAL_STORE_FUNDING_REQUIRED')
             PlatformReferralFundingOperation.objects.filter(pk=operation.pk).update(completed_at=operation.completed_at)
+            if zero_shop:
+                Wallet.objects.filter(pk=provider.pk).update(balance=provider_recovery)
+                short = ok(operator.get(preview_path))
+                self.assertFalse(short['eligible'])
+                self.assertEqual(short['shortfalls'], [{'wallet_id': provider.pk, 'account_id': gift['provider'].pk,
+                    'required': provider_recovery + rounding, 'available': provider_recovery, 'shortfall': rounding}])
+                blocked = operator.post(case_path, {'refund_amount': refund_credit, 'coin_units_per_coin': 100,
+                    'plan_token': short['plan_token'], 'resolution': '余额不足的隔离退款', 'client_request_id': 'gift-rounding-short'},
+                    format='json')
+                self.assertEqual(blocked.data.get('errorCode'), 'REFUND_RECOVERY_INSUFFICIENT')
+                self.assertFalse(order.refund_records.exists())
+                Wallet.objects.filter(pk=provider.pk).update(balance=provider_recovery + rounding)
             quote = ok(operator.get(preview_path))
             self.assertEqual((quote['eligible'], quote['coin_units_per_coin'], quote['refund_amount'],
-                              quote['recovery_total'], quote['referral_store_funding']), (True, 100, 21000, 18900, 2100))
-            request = {'refund_amount': 21000, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                              quote['recovery_total'], quote['referral_store_funding']),
+                             (True, 100, refund_credit, provider_recovery + shop_recovery, paid_referral * 10))
+            self.assertEqual(quote.get('rounding_to_store_amount', 0), rounding)
+            request = {'refund_amount': refund_credit, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
                        'resolution': '凭原已发佣金和补资退清', 'client_request_id': 'legacy-referral-refund'}
             self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
             order.refresh_from_db()
             refund = order.refund_records.get()
+            self.assertFalse(gift_uses_precise_wallet(order))
             self.assertEqual((refund.amount, refund.recovered_amount, refund.customer_transaction.amount,
-                              refund.customer_transaction.coin_units_per_coin), (2100, 1890, 21000, 100))
-            self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount'),
-                                  [('INCOME', -16800), ('COMMISSION', -2100)])
+                              refund.customer_transaction.coin_units_per_coin),
+                             (paid_amount, provider_amount + shop_amount, refund_credit, 100))
+            expected_lines = [('INCOME', -provider_recovery)]
+            if shop_amount:
+                expected_lines.append(('COMMISSION', -shop_recovery))
+            self.assertCountEqual(refund.recovery_lines.values_list('source', 'amount'), expected_lines)
             self.assertEqual(ReferralRefundFunding.objects.get(refund=refund).pk, funding['allocation_id'])
             self.assertFalse(referral.reversals.exists())
             self.assertFalse(IncomeHold.objects.filter(income_transaction__order=order).exists())
             inviter_wallet.refresh_from_db()
-            self.assertEqual((inviter_wallet.balance, inviter_wallet.coin_units_per_coin), (2100, 100))
+            self.assertEqual((inviter_wallet.balance, inviter_wallet.coin_units_per_coin),
+                             (paid_referral * 10 - rounding if same_wallet else paid_referral * 10, 100))
             self.assertEqual(refund.notice_intents.filter(account=gift['provider'],
                 wallet_transaction_id=refund.customer_transaction_id, message__isnull=False).count(), 1)
             admin_record = ok(operator.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']['records'][0]
-            self.assertEqual(admin_record['wallet_credit']['amount'], 21000)
-            self.assertEqual(admin_record['referral_store_funding']['amount'], 210)
+            self.assertEqual(admin_record['wallet_credit']['amount'], refund_credit)
+            self.assertEqual(admin_record['referral_store_funding']['amount'], paid_referral)
             self.assertEqual(admin_record['referral_store_funding']['coin_units_per_coin'], 10)
-            self.assertEqual(costs(order.pk, paid_at, actual_at)['provider'], 16800)
-            self.assertEqual(costs(order.pk, paid_at, actual_at)['referral'], 2100)
-            self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['provider'], -16800)
+            self.assertEqual(costs(order.pk, paid_at, actual_at)['provider'], provider_recovery)
+            self.assertEqual(costs(order.pk, paid_at, actual_at)['referral'], paid_referral * 10)
+            self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['provider'], -provider_recovery)
             self.assertEqual(costs(order.pk, actual_at, actual_at + timedelta(hours=1))['referral'], 0)
+            if rounding:
+                result = admin_record['rounding_to_store']
+                self.assertEqual((result['amount'], result['coin_units_per_coin']), (rounding, 100))
+                debit = order.transactions.get(pk=result['debit_id'])
+                credit = order.transactions.get(pk=result['credit_id'])
+                self.assertEqual((debit.wallet_id, debit.tx_type, debit.amount), (provider.pk, 'REFUND', -rounding))
+                self.assertEqual((credit.wallet_id, credit.tx_type, credit.amount), (store_wallet.pk, 'SHOP_INCOME', rounding))
+                self.assertEqual(debit.balance_after, debit.balance_before - rounding)
+                self.assertEqual(credit.balance_after, credit.balance_before + rounding)
+                self.assertEqual(Wallet.objects.get(pk=store_wallet.pk).balance, rounding)
+                provider.refresh_from_db()
+                self.assertEqual(provider.balance, paid_referral * 10 - rounding if same_wallet else 0)
+                provider_auth = issue_account_tokens(gift['provider'])[0]
+                provider_client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {provider_auth}')
+                provider_summary = ok(provider_client.get(f'/api/orders/orders/{order.pk}/'))['refund_summary']
+                self.assertEqual(provider_summary['income_coin_units_per_coin'], 100)
+                self.assertEqual(provider_summary['records'][0]['rounding_to_store_amount'], rounding)
+                self.assertEqual(provider_summary['referral_net_income'], paid_referral * 10 if same_wallet else 0)
+                if zero_shop:
+                    # Model one atomic refund whose wallet writes straddle local midnight.
+                    before_midnight = actual_at - timedelta(microseconds=1)
+                    reversals = list(refund.recovery_lines.values_list('reversal_transaction_id', flat=True))
+                    OrderRefund.objects.filter(pk=refund.pk).update(created_at=before_midnight)
+                    Transaction.objects.filter(pk__in=[debit.pk, credit.pk, *reversals]).update(created_at=before_midnight)
+                refund_day = timezone.localdate(actual_at)
+                paid_day = timezone.localdate(paid_at).isoformat()
+                category, _ = BusinessDictionaryItem.objects.get_or_create(type='COST_CATEGORY', code='AD_SPEND',
+                    defaults={'name': '投流'})
+                position, _ = BusinessDictionaryItem.objects.get_or_create(type='SALARY_POSITION', code='OPERATIONS',
+                    defaults={'name': '运营'})
+                OperatingCost.objects.create(day=refund_day, amount_fen=0, created_by=staff, category=category)
+                salary = SalaryPlan.objects.create(name='隔离取整回归零薪资', position=position)
+                assigned = operator.post('/api/admin/salary-assignments/', {
+                    'month': refund_day.strftime('%Y-%m'), 'account': staff.pk, 'plan': salary.pk,
+                }, format='json')
+                self.assertEqual((assigned.status_code, assigned.data['code']), (201, 0), assigned.data)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                with override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True,
+                                       PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+                    paid_roi = ok(operator.get('/api/admin/operating-roi/', {'start_date': paid_day, 'end_date': paid_day}))
+                    refund_roi = ok(operator.get('/api/admin/operating-roi/', {
+                        'start_date': refund_day.isoformat(), 'end_date': refund_day.isoformat()}))
+                    if zero_shop:
+                        prior_day = timezone.localdate(before_midnight).isoformat()
+                        prior_roi = ok(operator.get('/api/admin/operating-roi/', {'start_date': prior_day, 'end_date': prior_day}))
+                        self.assertEqual(prior_roi['operating']['gift_refund_rounding_income_fen'], 0)
+                        self.assertEqual(prior_roi['operating']['realized_shop_income_fen'], rounding // 10)
+                    store_day = prior_day if zero_shop else refund_day.isoformat()
+                    Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+                    damaged_roi = ok(operator.get('/api/admin/operating-roi/', {'start_date': store_day, 'end_date': store_day}))
+                    self.assertIsNone(damaged_roi['operating']['realized_shop_income_fen'])
+                    self.assertIsNone(damaged_roi['operating']['gift_refund_rounding_income_fen'])
+                    Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=100)
+                    if zero_shop:
+                        for field, value in {'remark': '隔离篡改取整备注', 'status': 'FAILED', 'tx_type': 'REFUND'}.items():
+                            with self.subTest(field=field):
+                                Transaction.objects.filter(pk=credit.pk).update(**{field: value})
+                                damaged_roi = ok(operator.get('/api/admin/operating-roi/', {
+                                    'start_date': store_day, 'end_date': store_day}))
+                                Transaction.objects.filter(pk=credit.pk).update(**{field: getattr(credit, field)})
+                                self.assertIsNone(damaged_roi['operating']['realized_shop_income_fen'])
+                if zero_shop:
+                    OrderRefund.objects.filter(pk=refund.pk).update(created_at=refund.created_at)
+                    Transaction.objects.filter(pk__in=[debit.pk, credit.pk, *reversals]).update(created_at=actual_at)
+                self.assertEqual(paid_roi['operating']['referral_cost_fen'], paid_referral)
+                self.assertEqual(paid_roi['operating']['gift_refund_rounding_income_fen'], 0)
+                self.assertEqual(refund_roi['operating']['gift_refund_rounding_income_fen'], rounding // 10)
+                self.assertEqual(refund_roi['operating']['realized_shop_income_fen'],
+                                 0 if zero_shop else (rounding - shop_recovery) // 10)
+                self.assertTrue(refund_roi['provisional']['complete'], refund_roi['provisional']['invalid_salary_months'])
+                self.assertEqual(refund_roi['provisional']['profit_fen'], -paid_amount + provider_amount + rounding // 10)
             self.assertTrue(pause_wallet_writes('legacy-referral-replay'))
             self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+            if rounding:
+                with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False, WALLET_HUNDREDTHS_API_ENABLED=False):
+                    self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
+                    with transaction.atomic():
+                        Order.objects.select_for_update().get(pk=order.pk)
+                        verify_replay(refund)
+                Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+                damaged = operator.post(case_path, request, format='json')
+                self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
+                Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=100)
+                self.assertEqual(ok(operator.post(case_path, request, format='json'))['status'], 'REFUNDED')
             PassReceiptUsageEvent.objects.filter(pk=event.pk).update(event_hash='0' * 64)
             damaged = operator.post(case_path, request, format='json')
             self.assertEqual((damaged.status_code, damaged.data['errorCode']), (409, 'REFUND_RECEIPT_REVIEW'))
