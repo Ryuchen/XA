@@ -10,7 +10,7 @@ from django.db.models import Q, Sum
 from stores.db import transaction
 
 from .settlement_clocks import require_clock
-from .money import LEGACY_COIN_UNITS
+from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS
 
 from .models import (RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment,
                      Transaction, get_platform_wallet)
@@ -38,27 +38,44 @@ def _valid(tx, *, kind, amount, wallet_id, order_id):
         and tx.balance_after == tx.balance_before + tx.amount)
 
 
+def _valid_gap_cash_topup(topup, platform):
+    from .cash_deposits import valid_cash_topup
+    return bool(topup.kind == 'SUPPLEMENT' and not topup.source_registration_id and (topup.reference_key or topup.proof_key)
+                and topup.paid_after * COIN_HUNDREDTHS_PER_LEGACY_UNIT + topup.paid_tail_hundredths
+                    <= topup.target_snapshot * COIN_HUNDREDTHS_PER_LEGACY_UNIT
+                and topup.platform_transaction.wallet_id == platform.pk and valid_cash_topup(topup))
+
+
 def _cash_repaid(deficit, platform):
     """Reconcile real offline receipts without creating a second money flow."""
     rows = list(deficit.cash_repayments.select_for_update().select_related('topup__platform_transaction'))
     for row in rows:
-        topup, tx = row.topup, row.topup.platform_transaction
+        topup = row.topup
         allocations = list(topup.refund_gap_repayments.select_for_update().select_related('deficit'))
         total = sum(item.amount for item in allocations)
         if (topup.profile_id != deficit.profile_id or topup.account_id != deficit.account_id
                 or not deficit.account_business_cycle
                 or topup.account_business_cycle != deficit.account_business_cycle
-                or topup.kind != 'SUPPLEMENT' or not topup.reference_key and not topup.proof_key
-                or topup.paid_after != topup.paid_before + topup.amount
-                or topup.paid_after > topup.target_snapshot or not 0 < total <= topup.amount
+                or not _valid_gap_cash_topup(topup, platform) or not 0 < total <= topup.amount
                 or any(item.deficit.profile_id != topup.profile_id or item.deficit.account_id != topup.account_id
                        or item.deficit.account_business_cycle != topup.account_business_cycle
-                       for item in allocations)
-                or not _valid(tx, kind='DEPOSIT_INCOME', amount=topup.amount, wallet_id=platform.pk, order_id=None)
-                or tx.operator_account_id != topup.operator_id or tx.created_at > topup.created_at
-                or tx.reversal_of_id or tx.reversals.exists()):
+                       for item in allocations)):
             raise ValueError('线下补差与退款押金缺口凭证不一致')
     return sum(row.amount for row in rows)
+
+
+def verify_precise_cash_topup_replay(topup):
+    _atomic()
+    platform = get_platform_wallet(for_update=True)
+    invalid = topup.refund_gap_repayments.exclude(deficit__source_kind='DIRECT', deficit__profile_id=topup.profile_id,
+        deficit__account_id=topup.account_id, deficit__account_business_cycle=topup.account_business_cycle)
+    if not _valid_gap_cash_topup(topup, platform) or invalid.exists():
+        raise ValueError('原线下补差凭证待核对')
+    deficits = RefundDepositDeficit.objects.select_for_update().filter(
+        profile_id=topup.profile_id, account_id=topup.account_id, account_business_cycle=topup.account_business_cycle,
+        source_kind='DIRECT').order_by('pk')
+    for deficit in deficits:
+        _verify_direct_deficit(deficit, platform)
 
 
 def apply_cash_topup_locked(*, topup, profile, platform):
@@ -81,13 +98,8 @@ def apply_cash_topup_locked(*, topup, profile, platform):
     if not enabled():
         raise ValueError('退款押金缺口尚未接通线下补差，请先核对')
     if (topup.profile_id != profile.pk or topup.account_id != profile.account_id
-            or topup.kind != 'SUPPLEMENT' or topup.amount <= 0
-            or topup.paid_after != profile.deposit_paid or topup.paid_after != topup.paid_before + topup.amount
-            or topup.paid_after > topup.target_snapshot or not (topup.reference_key or topup.proof_key)
-            or not _valid(topup.platform_transaction, kind='DEPOSIT_INCOME', amount=topup.amount,
-                          wallet_id=platform.pk, order_id=None)
-            or topup.platform_transaction.operator_account_id != topup.operator_id
-            or topup.platform_transaction.reversal_of_id or topup.platform_transaction.reversals.exists()
+            or topup.paid_after != profile.deposit_paid or topup.paid_tail_hundredths != profile.deposit_paid_tail_hundredths
+            or not _valid_gap_cash_topup(topup, platform)
             or topup.refund_gap_repayments.exists()):
         raise ValueError('线下押金补差凭证异常')
     for deficit in deficits:
@@ -176,20 +188,31 @@ def register_refund_deficit(*, refund, profile, provider_transaction, store_tran
         source_store_transaction=store_transaction)
 
 
-def _verify_direct_deficit(deficit, platform):
-    tx = Transaction.objects.select_for_update().get(pk=deficit.source_store_transaction_id)
+def direct_deficit_debit(deficit, platform, *, lock=False):
+    tx = (Transaction.objects.select_for_update().get(pk=deficit.source_store_transaction_id)
+          if lock else deficit.source_store_transaction)
     source = deficit.addon_refund if deficit.addon_refund_id else deficit.refund
     key = (f'addon:{deficit.addon_refund_id}:{deficit.profile_id}' if deficit.addon_refund_id
            else f'{deficit.refund_id}:{deficit.profile_id}')
-    if (deficit.source_kind != 'DIRECT' or deficit.source_provider_transaction_id is not None
+    if (not source or deficit.source_kind != 'DIRECT' or deficit.source_provider_transaction_id is not None
             or deficit.direct_key != key
             or deficit.account_id != deficit.profile.account_id
             or not deficit.account_business_cycle or tx.deposit_owner_id != deficit.account_id
             or tx.deposit_business_cycle != deficit.account_business_cycle
             or not _valid(tx, kind='DEPOSIT_INCOME', amount=-deficit.amount,
                           wallet_id=platform.pk, order_id=source.order_id)
-            or tx.reversal_of_id or tx.reversals.select_for_update().exists()):
+            or tx.reversal_of_id or (tx.reversals.select_for_update() if lock else tx.reversals).exists()):
         raise ValueError('退款押金直接扣款凭证异常')
+    if platform.coin_units_per_coin == COIN_HUNDREDTHS:
+        operators = ((source.legacy_operator_id, source.operator_id) if deficit.addon_refund_id
+                     else (source.operator_id, source.operator_account_id))
+        if tx.deposit_pair_id or not all(operators) or (tx.operator_id, tx.operator_account_id) != operators:
+            raise ValueError('原退款押金扣款经办或配对来源待核对')
+    return tx
+
+
+def _verify_direct_deficit(deficit, platform):
+    direct_deficit_debit(deficit, platform, lock=True)
     repayments = list(deficit.repayments.select_for_update().select_related('application__source_transaction',
         'provider_transaction__wallet', 'store_transaction'))
     if (sum(row.amount for row in repayments) + _cash_repaid(deficit, platform) + deficit.remaining != deficit.amount

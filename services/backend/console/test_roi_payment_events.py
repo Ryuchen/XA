@@ -29,8 +29,10 @@ from wallet.models import Transaction
 class RoiPaymentEventsTest(APITransactionTestCase):
     def setUp(self):
         negotiation_flow.NegotiationTerminationActualOrderTest.setUp(self)
+        from console.payroll_models import PayrollEventBarrier
         from engagement.models import RechargePackage, PointFundingLot
         from wallet.models import Wallet
+        PayrollEventBarrier.objects.get_or_create(pk=1)
         Wallet.objects.filter(user=self.boss).update(balance=0)
         # 复用夹具留有 PREPAID 批次；清零余额须同步清批次，再充值重建资金来源一致。
         PointFundingLot.objects.filter(account=self.accounts[self.boss.pk]).delete()
@@ -47,8 +49,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     login = negotiation_flow.NegotiationTerminationActualOrderTest.login
     ok = negotiation_flow.NegotiationTerminationActualOrderTest.ok
 
-    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
-    def test_refund_burden_includes_verified_cash_deposit_deduction(self):
+    def refund_with_cash_deposit_deduction(self):
         seed_payroll_fixture()
         profile = self.provider.escort_profile
         profile.deposit_mode = 'CASH'
@@ -79,10 +80,16 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             self.ok(self.client.post(f'/api/orders/orders/{order_id}/negotiation-proposal/',
                 {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
         self.login(self.staff)
-        self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/negotiation-execution/", {
-            'proposal_id': proposal['id'], 'client_request_id': 'roi-deposit-refund'}, format='json'))
+        execution_path = f"/api/admin/aftersales/{case['id']}/negotiation-execution/"
+        execution_request = {'proposal_id': proposal['id'], 'client_request_id': 'roi-deposit-refund'}
+        execution = self.ok(self.client.post(execution_path, execution_request, format='json'))
         profile.refresh_from_db()
         self.assertEqual(profile.deposit_paid, 39000)
+        return profile, order_id, execution_path, execution_request, execution
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_refund_burden_includes_verified_cash_deposit_deduction(self):
+        _, order_id, *_ = self.refund_with_cash_deposit_deduction()
         today = timezone.localdate()
         previous_day = today.replace(day=1) - timedelta(days=1)
         earlier = timezone.make_aware(datetime.combine(previous_day, time(hour=10)))
@@ -94,6 +101,60 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             'start_date': today.isoformat(), 'end_date': today.isoformat()}))['operating']
         self.assertEqual((prior['net_consumption_fen'], prior['provider_cost_fen']), (10000, 8000))
         self.assertEqual((later['net_consumption_fen'], later['provider_cost_fen']), (-9000, -9000))
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_new_cash_receipts_settle_a_verified_old_refund_deposit_gap_in_hundredths(self):
+        from django.db.models import F
+        from stores.db import transaction
+        from wallet.cash_deposits import verify_cash_deposit_balance
+        from wallet.models import CashDepositTopup, RefundDepositCashRepayment, RefundDepositDeficit, Wallet, get_platform_wallet
+        from wallet.services import get_wallet
+
+        profile, order_id, execution_path, execution_request, original = self.refund_with_cash_deposit_deduction()
+        deficit = RefundDepositDeficit.objects.get(refund__order_id=order_id)
+        store_wallet = get_platform_wallet()
+        wallet = get_wallet(account=profile.account, user_id=profile.user_id)
+        old = deficit.source_store_transaction
+        self.assertEqual((deficit.source_kind, deficit.amount, deficit.remaining, old.amount, old.coin_units_per_coin),
+                         ('DIRECT', 1000, 1000, -1000, 10))
+        Wallet.objects.filter(pk__in=(wallet.pk, store_wallet.pk)).update(coin_units_per_coin=100,
+            balance=F('balance') * 10, frozen_amount=F('frozen_amount') * 10)
+        wallet.refresh_from_db(); store_wallet.refresh_from_db()
+        available, frozen, store_before = wallet.balance, wallet.frozen_amount, store_wallet.balance
+        path = f'/api/admin/escorts/{profile.pk}/deposit-topups/'
+        first = {'amount': 400, 'reason': '旧退款缺口首次现金补差', 'reference': 'roi-gap-first',
+                 'client_request_id': 'roi-gap-first'}
+        with transaction.atomic():
+            Transaction.objects.filter(pk=old.pk).update(coin_units_per_coin=100)
+            self.assertEqual(self.client.post(path, first, format='multipart').status_code, 409)
+            self.assertFalse(CashDepositTopup.objects.filter(client_request_id=first['client_request_id']).exists())
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=old.pk).update(operator_account_id=profile.account_id)
+            self.assertEqual(self.client.post(path, first, format='multipart').status_code, 409)
+            self.assertFalse(CashDepositTopup.objects.filter(client_request_id=first['client_request_id']).exists())
+            transaction.set_rollback(True)
+        credited = self.ok(self.client.post(path, first, format='multipart'))
+        self.assertEqual(self.ok(self.client.post(path, first, format='multipart')), credited)
+        deficit.refresh_from_db()
+        self.assertEqual((deficit.remaining, deficit.closed_at), (600, None))
+        with transaction.atomic():
+            RefundDepositCashRepayment.objects.filter(deficit=deficit).update(amount=399)
+            self.assertEqual(self.client.post(path, first, format='multipart').status_code, 409)
+            transaction.set_rollback(True)
+        second = {'amount': 600, 'reason': '付清旧退款缺口', 'reference': 'roi-gap-final',
+                  'client_request_id': 'roi-gap-final'}
+        self.ok(self.client.post(path, second, format='multipart'))
+        deficit.refresh_from_db(); profile.refresh_from_db(); wallet.refresh_from_db(); store_wallet.refresh_from_db()
+        self.assertEqual((deficit.remaining, profile.deposit_paid, wallet.balance, wallet.frozen_amount, store_wallet.balance),
+                         (0, 40000, available, frozen, store_before + 10000))
+        self.assertIsNotNone(deficit.closed_at)
+        self.assertEqual(list(deficit.cash_repayments.order_by('pk').values_list('amount', 'topup__amount',
+            'topup__platform_transaction__amount', 'topup__platform_transaction__coin_units_per_coin')),
+            [(400, 400, 4000, 100), (600, 600, 6000, 100)])
+        self.assertEqual(self.ok(self.client.post(execution_path, execution_request, format='json')), original)
+        self.assertIsNotNone(verify_cash_deposit_balance(profile, wallet, store_wallet))
+        self.assertEqual(Transaction.objects.get(pk=old.pk).coin_units_per_coin, 10)
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

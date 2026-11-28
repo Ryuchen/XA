@@ -100,6 +100,11 @@ def register_topup(request, profile_id):
                         and previous.account_business_cycle == profile.account.business_cycle
                         and previous.amount == amount and previous.reference_key == reference_key
                         and previous.proof_key == proof_key and previous.reason == reason and valid_cash_topup(previous)):
+                    from wallet.refund_deposit import verify_precise_cash_topup_replay
+                    try:
+                        verify_precise_cash_topup_replay(previous)
+                    except ValueError as exc:
+                        return Response({'code': 409, 'msg': str(exc)}, status=409)
                     return Response({'code': 0, 'msg': '现金押金补差已登记', 'data': row_data(previous, request)})
                 return Response({'code': 409, 'msg': '该操作已登记，请核对补差记录'}, status=409)
             if reference_key and CashDepositTopup.objects.filter(profile=profile, reference_key=reference_key).exists():
@@ -124,8 +129,10 @@ def register_topup(request, profile_id):
                 return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
             from wallet.models import RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositRecoveryPermit
             if units == COIN_HUNDREDTHS:
-                if (RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0).exists()
-                        or RefundDepositRecoveryPermit.objects.filter(profile=profile, closed_at__isnull=True).exists()):
+                active_gaps = RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0)
+                if (active_gaps.exclude(source_kind='DIRECT').exists()
+                        or not active_gaps.exists() and RefundDepositRecoveryPermit.objects.filter(
+                            profile=profile, closed_at__isnull=True).exists()):
                     return Response({'code': 409, 'msg': '退款押金缺口的原资金单位待核对'}, status=409)
                 try:
                     owner_wallet = get_wallet(account=profile.account, user_id=profile.user_id,
@@ -162,7 +169,7 @@ def register_topup(request, profile_id):
             from wallet.refund_deposit import apply_cash_topup_locked, protection_enabled
             connection = transaction.get_connection()
             tables = set(connection.introspection.table_names())
-            if units == LEGACY_COIN_UNITS and RefundDepositDeficit._meta.db_table in tables:
+            if RefundDepositDeficit._meta.db_table in tables:
                 if (RefundDepositDeficit.objects.filter(profile=profile, remaining__gt=0).exists()
                         and not {RefundDepositCashRepayment._meta.db_table,
                                  RefundDepositRecoveryPermit._meta.db_table}.issubset(tables)):
@@ -171,7 +178,7 @@ def register_topup(request, profile_id):
                     apply_cash_topup_locked(topup=saved, profile=profile, platform=platform)
                 except ValueError as exc:
                     raise CashGapReconciliationError(str(exc)) from exc
-            elif units == LEGACY_COIN_UNITS and protection_enabled():
+            elif protection_enabled():
                 raise CashGapReconciliationError('退款押金缺口数据尚未就绪，请先核对')
             from site_messages.deposit_event_notice import record_topup
             record_topup(saved)

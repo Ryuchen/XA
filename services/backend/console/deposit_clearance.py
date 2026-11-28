@@ -189,6 +189,7 @@ def _verified_ordinary_negotiated_person(order, assignment):
 
 
 def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reservation_evidence=None):
+    from wallet.cash_deposits import valid_cash_topup
     from orders.aftersale_scope import applies_to
     from orders.models import (AfterSale, Order, OrderPlatformSubsidyShare, OrderProvider,
                                OrderRefund, OrderSegmentPersonSettlement)
@@ -265,11 +266,8 @@ def clearance_evidence(profile, wallet, *, now=None, addon_evidence=None, reserv
             topup, credit = row.topup, row.topup.platform_transaction
             if (topup.profile_id != profile.pk or topup.account_id != account_id
                     or topup.account_business_cycle != deficit.account_business_cycle
-                    or topup.kind != 'SUPPLEMENT' or not credit or row.amount > topup.amount
-                    or credit.tx_type != Transaction.TxType.DEPOSIT_INCOME
-                    or credit.status != Transaction.Status.SUCCESS or credit.amount != topup.amount
-                    or credit.balance_after != credit.balance_before + credit.amount
-                    or credit.reversal_of_id or credit.reversals.exists()):
+                    or topup.kind != 'SUPPLEMENT' or not credit or not 0 < row.amount <= topup.amount
+                    or not valid_cash_topup(topup)):
                 invalid = True
                 continue
             record(credit.created_at)

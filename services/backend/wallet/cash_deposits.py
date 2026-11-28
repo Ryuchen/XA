@@ -2,7 +2,7 @@
 from django.conf import settings
 from django.utils import timezone
 
-from .models import CashDepositTopup, DepositPaymentSnapshot, Transaction
+from .models import CashDepositTopup, DepositPaymentSnapshot, RefundDepositDeficit, Transaction
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
 from .precise_earnings_deposit import verify_deposit_refund_pair
 
@@ -81,6 +81,15 @@ def verify_cash_deposit_balance(profile, wallet, store_wallet, *, now=None):
         debits.add(row.provider_transaction_id)
         movements.append((row.platform_transaction_id, legacy_coin_units_to_hundredths(row.paid_before),
                           legacy_coin_units_to_hundredths(row.amount), row.created_at, row.paid_after == row.target_snapshot))
+
+    from .refund_deposit import direct_deficit_debit
+    direct = RefundDepositDeficit.objects.filter(profile=profile, account_business_cycle=cycle, source_kind='DIRECT'
+        ).select_related('profile', 'source_store_transaction', 'refund', 'addon_refund__payment__intent')
+    for gap in direct:
+        debit = direct_deficit_debit(gap, store_wallet)
+        if timezone.is_naive(debit.created_at) or debit.created_at > now:
+            raise ValueError('退款押金直接扣款时间待核对')
+        movements.append((debit.pk, None, -legacy_coin_units_to_hundredths(gap.amount), None, False))
 
     deposits = wallet.transactions.filter(tx_type=Transaction.TxType.DEPOSIT, status=Transaction.Status.SUCCESS,
         deposit_owner_id=profile.account_id, deposit_business_cycle=cycle).exclude(pk__in=debits).select_related('wallet')
