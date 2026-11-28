@@ -315,6 +315,24 @@ def execute(order_id, payment_id, proposal_id, *, operator, legacy_operator):
     return _execute(order_id, payment_id, proposal_id, operator=operator, legacy_operator=legacy_operator), None
 
 
+def verify_precise_execution(refund):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from .addon_refund import _execution_receipt
+    from .addon_refund_share_allocation import verify as verify_share_allocations
+    from .models import OrderPointsFundingAllocation
+
+    if not _execution_receipt(refund.proposal, refund):
+        raise ValidationError('原加购退款钱包凭证待核对')
+    if OrderPointsFundingAllocation.objects.filter(service_order_id=refund.order_id,
+            created_at__lte=refund.created_at).exists():
+        raise ValidationError('原加购退款的补资凭证待核对')
+    try:
+        verify_share_allocations(refund)
+    except DjangoValidationError as exc:
+        raise ValidationError('原加购退款的逐份额凭证待核对') from exc
+    return refund
+
+
 def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, replay_only=False):
     if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
         from console.payroll_event_barrier import lock_payment_refund_events
@@ -329,21 +347,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                                      buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
     if precise_receipt:
         from .addon_payment import verify_receipt
-        from .addon_refund import _execution_receipt
-        from .models import OrderPointsFundingAllocation
-        if not _execution_receipt(precise_receipt.proposal, precise_receipt):
-            raise ValidationError('原加购退款钱包凭证待核对')
-        if OrderPointsFundingAllocation.objects.filter(service_order=order,
-                created_at__lte=precise_receipt.created_at).exists():
-            raise ValidationError('原加购退款的补资凭证待核对')
-        verify_receipt(precise_receipt.payment)
-        from .addon_refund_share_allocation import verify as verify_share_allocations
-        from django.core.exceptions import ValidationError as DjangoValidationError
-        try:
-            verify_share_allocations(precise_receipt)
-        except DjangoValidationError as exc:
-            raise ValidationError('原加购退款的逐份额凭证待核对') from exc
-        return precise_receipt
+
+        if precise_receipt.payment.coin_units_per_coin == LEGACY_COIN_UNITS:
+            verify_receipt(precise_receipt.payment)
+        return verify_precise_execution(precise_receipt)
     from .points_addon_receipt_usage import prelock as prelock_addon_receipts
     usage_receipts = prelock_addon_receipts(order, payment_id=payment_id)
     from .ordinary_addon_production import eligible as ordinary_addon_eligible

@@ -2222,6 +2222,115 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                                  [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
 
+    def test_addon_refund_waits_for_wallet_and_replays_the_original_proposal(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from console.models import AdminAuditLog
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import OrderAddonRefund
+        from site_messages.models import AddonRefundNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            ADDON_REFUND_NOTICE_RECOVERY_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        proposals = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_precise_addon_refund_keeps_fractional_original_commission')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('addon-refund-original-conversion'))
+                self.assertTrue(convert_live_wallets(pause_request_id='addon-refund-original-conversion')['changed'])
+                self.assertTrue(resume_wallet_writes('addon-refund-original-conversion', expected_coin_units=100))
+                fixture.setUp()
+                order, payment, buyer, _, _, _, _ = fixture._buy_precise_addon(addon_price=150)
+                fixture.login(fixture.admin)
+                case_request = 'cutover-addon-refund-case'
+                case = fixture.ok(fixture.client.post('/api/admin/aftersales/open-negotiation/', {
+                    'order_id': order.pk, 'reason': '隔离同店暂停期间核对加购',
+                    'affected_provider_account_ids': [payment.intent.provider_id],
+                    'affected_segment_ids': [payment.intent.segment_id], 'addon_payment_id': payment.pk,
+                    'client_request_id': case_request,
+                }, format='json'))
+                path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+                proposal = fixture.ok(fixture.client.post(path, {
+                    'case_id': case['id'], 'request_id': 'cutover-addon-refund-proposal', 'case_request_id': case_request,
+                    'create_only': True, 'amount_raw': 1400, 'coin_units_per_coin': 100,
+                    'explanation': '原付款本金按双方确认退回',
+                }, format='json'))
+                decision = f'/api/orders/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
+                for user in (fixture.boss, fixture.provider):
+                    fixture.login(user)
+                    fixture.ok(fixture.client.post(decision, {'accepted': True}, format='json'))
+                fixture.login(fixture.admin)
+                proposals[store.slug] = (fixture, f'{path}{proposal["id"]}/', proposal['id'], buyer.pk)
+
+        def execute(store):
+            fixture, path, _, _ = proposals[store.slug]
+            return fixture.client.post(path + 'execute/', {}, format='json')
+
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('addon-refund-execute-stop'))
+        paused = execute(left)
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        left_fixture, path, proposal_id, buyer_id = proposals[left.slug]
+        self.assertFalse(left_fixture.ok(left_fixture.client.get(path + 'execution-receipt/'))['refund_executed'])
+        with store_context(left):
+            self.assertFalse(OrderAddonRefund.objects.filter(proposal_id=proposal_id).exists())
+            self.assertEqual(Wallet.objects.get(pk=buyer_id).balance, 0)
+
+        right_fixture, _, _, _ = proposals[right.slug]
+        original_right = right_fixture.ok(execute(right))
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('addon-refund-replay-stop'))
+        self.assertEqual(right_fixture.ok(execute(right)), original_right)
+        with store_context(right):
+            role = right_fixture.admin.admin_membership.roles.get()
+            permissions = role.permissions
+            role.permissions = [permission for permission in permissions if permission != 'order:refund']
+            role.save(update_fields=['permissions'])
+        self.assertEqual(execute(right).status_code, 403)
+        with store_context(right):
+            role.permissions = permissions
+            role.save(update_fields=['permissions'])
+            right_credit = original_right['execution_receipt']['buyer_transaction_id']
+            Transaction.objects.filter(pk=right_credit).update(amount=1399)
+        self.assertNotEqual(execute(right).status_code, 200)
+        with store_context(right):
+            Transaction.objects.filter(pk=right_credit).update(amount=1400)
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('addon-refund-execute-stop', expected_coin_units=100))
+        original_left = left_fixture.ok(execute(left))
+        self.assertEqual(left_fixture.ok(execute(left)), original_left)
+
+        for store, original in ((left, original_left), (right, original_right)):
+            _, _, proposal_id, buyer_id = proposals[store.slug]
+            with store_context(store):
+                refund = OrderAddonRefund.objects.get(proposal_id=proposal_id)
+                credit = refund.buyer_transaction
+                self.assertEqual((credit.amount, credit.coin_units_per_coin, Wallet.objects.get(pk=buyer_id).balance),
+                                 (1400, 100, 1400))
+                self.assertEqual(original['execution_receipt']['buyer_transaction_id'], credit.pk)
+                self.assertEqual(list(refund.payment.allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
+                                 [(1, 1), (1399, 1399)])
+                self.assertEqual(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).count(), 1)
+                self.assertEqual(AddonRefundNotice.objects.filter(refund=refund, message__isnull=False).count(), 2)
+
     def test_order_quote_during_cutover_reads_one_unit_and_keeps_legacy_wallet_unbound(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

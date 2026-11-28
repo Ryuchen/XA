@@ -1,5 +1,6 @@
 """Store-local consent for refunds of an individual add-on payment."""
 from collections.abc import Mapping
+from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
@@ -12,7 +13,7 @@ from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .aftersale_scope import applies_to, normalize_scope
 from .points_business_access import scoped_addon_refund_action
-from .addon_refund_lifecycle import protect_addon_refund
+from .addon_refund_lifecycle import current_refund_staff, protect_addon_refund
 from .models import (AfterSale, Order, OrderAddonPayment, OrderAddonRefundDecision, OrderAddonRefundParticipant,
                      OrderAddonRefundProposal, OrderParticipationSegment)
 
@@ -301,11 +302,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
             raise PermissionDenied('仅原退款参与方可查看此方案')
     refund = getattr(proposal, 'refund', None)
     executed = refund is not None
+    units = payment.coin_units_per_coin
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
     order = payment.intent.order
     from .ordinary_transfer_capability import enabled as transferred_enabled, permits as transferred_permits
     transferred = False
-    if transferred_enabled():
+    if units == LEGACY_COIN_UNITS and transferred_enabled():
         with transaction.atomic():
             locked_order = Order.objects.select_for_update().get(pk=order.pk)
             transferred = transferred_permits(locked_order, allow_addon_refund=True,
@@ -324,7 +326,6 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
                   and (ordinary_paid_after_main or not order.providers.filter(settled_at__isnull=False).exists())
                   and 0 < proposal.amount <= _remaining(payment))
     production = production or (transferred and 0 < proposal.amount <= _remaining(payment))
-    units = payment.coin_units_per_coin
     precise_plan = None
     unverified_precise_plan = False
     if requires_precise_refund_receipt(payment) or principal_receipt:
@@ -772,16 +773,17 @@ class StaffAddonRefundExecuteView(APIView):
     def post(self, request, order_id, payment_id, proposal_id):
         if 'order:refund' not in get_account_permissions(request.account):
             return Response({'code': 403, 'msg': '无权执行退款'}, status=403)
+        actor = current_refund_staff(request.account) if settings.WALLET_BOOK_WRITE_GATE_ENABLED else request.account
         from .addon_refund_execution import execute
-        refund, execution_income = execute(order_id, payment_id, proposal_id, operator=request.account,
+        refund, execution_income = execute(order_id, payment_id, proposal_id, operator=actor,
                                            legacy_operator=request.legacy_user)
         from console.models import AdminAuditLog
         if not AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).exists():
-            AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
-                operator_name=(request.account.nickname or request.account.username)[:150], method='POST',
+            AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=actor,
+                operator_name=(actor.nickname or actor.username)[:150], method='POST',
                 path=request.path[:255], resource='addon-refund', object_id=str(refund.pk),
                 request_body={'order_id': order_id, 'payment_id': payment_id, 'proposal_id': proposal_id,
                               'amount': refund.amount}, status_code=200)
         request._request._business_audit_recorded = True
-        return Response({'code': 0, 'data': _data(refund.proposal, account=request.account,
+        return Response({'code': 0, 'data': _data(refund.proposal, account=actor,
             execution_income=execution_income, include_execution_receipt=True)})
