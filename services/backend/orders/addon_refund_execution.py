@@ -871,9 +871,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     source_units = payment.coin_units_per_coin
     wallet_amount = convert_coin_units(proposal.amount, LEGACY_COIN_UNITS, buyer_units)
     if source_units == COIN_HUNDREDTHS:
-        from .precise_addon import first_refund_deductions
-        expected = first_refund_deductions(payment, proposal.amount)
-        if len(plans) != 1 or not expected:
+        from .precise_addon import pending_refund_deductions, refundable
+        expected = pending_refund_deductions(payment, proposal.amount)
+        if len(plans) != 1 or not expected or not refundable(order, payment, case=case):
             raise ValidationError('百分位加购的待结承担待核对')
         person, _, _, deductions, main_pending, _, _ = plans[0]
         expected_addon, expected_main = expected
@@ -886,8 +886,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if (source_units > buyer_units or (buyer_units != LEGACY_COIN_UNITS and (
             not production_addon or transferred_addon or needs_integrated_processing(order)
             or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
-            or (source_units == LEGACY_COIN_UNITS and proposal.amount != payment.intent.amount)
-            or payment.refund_records.exists() or payment.handovers.exists()
+            or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
+            or payment.handovers.exists()
             or usage_receipts or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or any(wallet_deduction or deposit_deduction for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or payment.allocations.exclude(kind='PREPAID').exists()

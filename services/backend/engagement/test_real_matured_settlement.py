@@ -1566,6 +1566,106 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_addon_partial_refund_charges_original_main_pending_for_remainder(self):
         self._exercise_precise_addon_refund(900, commission_rate=20)
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_addon_two_separate_refunds_replay_and_settle_one_payment(self):
+        from console.roi_period import _verified_addon_costs
+        from orders.models import AfterSale
+        from stores.db import transaction
+
+        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon()
+        path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+        case_body = {'order_id': order.pk, 'reason': '逐笔确认实际未提供的加购',
+                     'affected_provider_account_ids': [self.accounts[self.provider.pk].pk],
+                     'affected_segment_ids': [payment.intent.segment_id], 'addon_payment_id': payment.pk}
+        saved_receipts = []
+        cases = []
+        for index, (amount, lots, deductions) in enumerate((
+                (400, [1, 399], (40, 0)), (600, [600], (53, 7))), 1):
+            self.login(self.admin)
+            case_request = f'precise-addon-refund-round-{index}'
+            case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+                **case_body, 'client_request_id': case_request,
+            }, format='json'))
+            cases.append(case)
+            payload = {'case_id': case['id'], 'request_id': f'precise-addon-plan-{index}', 'create_only': True,
+                       'case_request_id': case_request, 'amount_raw': amount, 'coin_units_per_coin': 100,
+                       'explanation': '原履约人和客户确认本次退还金额'}
+            proposal = self.ok(self.client.post(path, payload, format='json'))
+            self.assertEqual([part['amount_raw'] for part in proposal['refund_sources']], lots)
+            decide = f'/api/orders/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
+            for user in (self.boss, self.provider):
+                self.login(user)
+                self.ok(self.client.post(decide, {'accepted': True}, format='json'))
+            self.login(self.admin)
+            if index == 1:
+                extra = {key: value for key, value in payload.items() if key not in ('create_only', 'case_request_id')}
+                repeated = self.client.post(path, {**extra, 'amount_raw': 100, 'request_id': 'same-episode-extra'}, format='json')
+                self.assertNotEqual(repeated.data['code'], 0, repeated.data)
+            execute = f'{path}{proposal["id"]}/execute/'
+            result = self.ok(self.client.post(execute, {}, format='json'))
+            receipt = result['execution_receipt']
+            self.assertEqual((receipt['amount_raw'], receipt['wallet_amount'], receipt['coin_units_per_coin']),
+                             (amount, amount, 100))
+            retained = 530 if index == 1 else 0
+            self.assertEqual(result['provider_income_retained_raw'], retained)
+            saved_receipts.append((execute, receipt, retained))
+            posted = payment.refund_records.get(pk=receipt['refund_id'])
+            self.assertEqual((posted.addon_pending_deduction, posted.main_pending_deduction), deductions)
+            if index == 1:
+                repeated = self.client.post(path, {**extra, 'amount_raw': 100, 'request_id': 'same-episode-extra'}, format='json')
+                self.assertNotEqual(repeated.data['code'], 0, repeated.data)
+            self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '本次协商退款结案'}, format='json'))
+            for original_path, original_receipt, retained in saved_receipts:
+                replay = self.ok(self.client.post(original_path, {}, format='json'))
+                self.assertEqual((replay['execution_receipt'], replay['provider_income_retained_raw']), (original_receipt, retained))
+            if index == 1:
+                with transaction.atomic():
+                    first_case = AfterSale.objects.get(pk=case['id'])
+                    AfterSale.objects.filter(pk=first_case.pk).update(history=first_case.history[:-1])
+                    reopened = self.client.post('/api/admin/aftersales/open-negotiation/', {
+                        **case_body, 'client_request_id': 'precise-addon-refund-round-2',
+                    }, format='json')
+                    self.assertNotEqual(reopened.data['code'], 0, reopened.data)
+                    first_case.refresh_from_db()
+                    self.assertEqual(first_case.status, 'RESOLVED')
+                    transaction.set_rollback(True)
+        self.assertEqual(cases[0]['id'], cases[1]['id'])
+        self.assertNotEqual(cases[0]['created_at'], cases[1]['created_at'])
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, 1000)
+        self.assertEqual(list(payment.allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
+                         [(1, 1), (999, 999)])
+        self.assertEqual(payment.refund_records.count(), 2)
+        with transaction.atomic():
+            current = AfterSale.objects.get(pk=cases[0]['id'])
+            history = [entry for entry in current.history if not (
+                entry['status'] == 'RESOLVED' and entry['client_request_id'] == 'precise-addon-refund-round-1')]
+            AfterSale.objects.filter(pk=current.pk).update(history=history)
+            for original_path, _, _ in saved_receipts:
+                view = original_path.removesuffix('execute/') + 'execution-receipt/'
+                self.assertIsNone(self.ok(self.client.get(view))['execution_receipt'])
+            transaction.set_rollback(True)
+
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {'completion_image': flow.screenshot()}, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        order.refresh_from_db()
+        self.assertIsNotNone(order.consumption_confirmed_at)
+        self.assertEqual(confirm_due_consumption(), 0)
+        recipient.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertEqual((recipient.balance, shop.balance, payment.settlements.get().amount), (1325, 175, 0))
+        self.assertEqual((payment.consumption.refunded_units, payment.consumption.refunded_principal_units), (100, 100))
+        self.assertEqual(_verified_addon_costs([payment], payment.paid_at, timezone.now() + timedelta(seconds=1)),
+                         {'provider': -7, 'gift_compensation': 0})
+        for original_path, original_receipt, retained in saved_receipts:
+            replay = self.ok(self.client.post(original_path, {}, format='json'))
+            self.assertEqual((replay['execution_receipt'], replay['provider_income_retained_raw']), (original_receipt, retained))
+        buyer.refresh_from_db()
+        self.assertEqual((buyer.balance, payment.refund_records.count()), (1000, 2))
+
     def _exercise_precise_addon_refund(self, amount, *, commission_rate=7):
         from console.deposit_addon_clearance import addon_clearance
         from console.roi_period import _verified_addon_costs

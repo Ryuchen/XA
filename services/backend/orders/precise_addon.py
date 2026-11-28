@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction, Wallet
@@ -84,12 +86,60 @@ class AddonAmounts:
     main_deduction: int
 
 
-def first_refund_deductions(payment, amount):
-    """Return the add-on and main pending deductions supported for the first refund."""
-    if not 0 < amount <= payment.intent.amount or amount % LEGACY_COIN_UNITS:
+def pending_refund_deductions(payment, amount, *, refunded_before=None):
+    """Allocate a refund against the original provider's remaining pending income."""
+    if refunded_before is None:
+        refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
+    if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
-    addon_pending = min(amount, payment.provider_income)
+    addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
     return addon_pending, amount - addon_pending
+
+
+def verify_refund_episode(payment, refund, *, next_opened_at=None):
+    from .addon_refund import case_opening_records
+
+    proposal = refund.proposal
+    case, opened = proposal.case, proposal.case_opened_at
+    if (case.order_id != payment.intent.order_id or not opened or not proposal.case_request_id
+            or not proposal.accepted_at or not opened <= proposal.created_at <= proposal.accepted_at
+                <= refund.buyer_transaction.created_at <= refund.created_at):
+        raise ValidationError('百分位加购退款时点或原售后待核对')
+    entries = case_opening_records(case, payment.pk, proposal.case_request_id, opened)
+    if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
+            or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
+        raise ValidationError('百分位加购退款的原付款售后待核对')
+    if next_opened_at is None and case.created_at != opened:
+        next_opened_at = case.created_at
+    if next_opened_at is None and case.status == 'OPEN':
+        return
+    opening_index = case.history.index(entries[0])
+    end_index = len(case.history)
+    if next_opened_at is not None:
+        following_openings = [index for index, entry in enumerate(case.history) if entry.get('status') == 'OPEN'
+                              and entry.get('created_at') == next_opened_at.isoformat()]
+        if len(following_openings) != 1 or following_openings[0] <= opening_index:
+            raise ValidationError('百分位加购缺少下轮开案凭证')
+        end_index = following_openings[0]
+    closures = [entry for entry in case.history[opening_index + 1:end_index]
+                if entry.get('status') == 'RESOLVED'
+                and entry.get('client_request_id') == proposal.case_request_id
+                and entry.get('created_at') == opened.isoformat() and entry.get('addon_payment_id') == payment.pk]
+    if len(closures) != 1:
+        raise ValidationError('百分位加购原售后结案待核对')
+    closure = closures[0]
+    try:
+        resolved = parse_datetime(closure.get('resolved_at', ''))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError('百分位加购上轮结案时间待核对') from exc
+    if (not resolved or timezone.is_naive(resolved) or resolved < refund.created_at
+            or not closure.get('operator_id')
+            or closure.get('affected_segment_ids') != entries[0].get('affected_segment_ids')
+            or closure.get('affected_provider_account_ids') != entries[0].get('affected_provider_account_ids')
+            or (next_opened_at is not None and resolved >= next_opened_at)
+            or (next_opened_at is None and (case.status != 'RESOLVED' or resolved != case.resolved_at
+                                          or closure.get('operator_id') != case.operator_id))):
+        raise ValidationError('百分位加购须核对原结案以及再次开案的顺序')
 
 
 def amounts_for_order(order, plan):
@@ -115,43 +165,35 @@ def amounts_for_order(order, plan):
             or payment.buyer_transaction.created_at < plan.payment.created_at
             or payment.inviter_id or payment.funding_required or payment.handovers.exists()):
         raise SettlementError('百分位加购原资金或履约归属待核对')
-    refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction')[:2])
+    refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
     if not refunds:
         return AddonAmounts(payment, _hundredths(payment.provider_income), _hundredths(payment.store_income), 0)
-    refund = refunds[0]
-    from .addon_refund import _execution_receipt, case_opening_records
+    from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
-    deductions = first_refund_deductions(payment, refund.amount)
-    if (len(refunds) != 1 or not deductions
-            or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions
-            or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
-            or refund.buyer_coin_units_per_coin != COIN_HUNDREDTHS
-            or _hundredths(refund.main_pending_deduction) >= share.provider_income > 0
-            or not _execution_receipt(refund.proposal, refund)):
-        raise SettlementError('百分位加购首笔退款或原待结收益凭证待核对')
-    proposal = refund.proposal
-    if not proposal.case_opened_at:
-        raise SettlementError('百分位加购退款缺少原售后时点')
-    try:
-        openings = case_opening_records(proposal.case, payment.pk, proposal.case_request_id, proposal.case_opened_at)
-    except ValidationError as exc:
-        raise SettlementError(str(exc)) from exc
-    if (len(openings) != 1 or openings[0].get('affected_segment_ids') != [payment.intent.segment_id]
-            or openings[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
-        raise SettlementError('百分位加购退款的原付款售后待核对')
-    try:
-        verify_share_allocations(refund)
-    except DjangoValidationError as exc:
-        raise SettlementError('百分位加购退款的原份额待核对') from exc
-    provider = payment.provider_income - refund.addon_pending_deduction
-    shop = payment.store_income - refund.main_pending_deduction
-    return AddonAmounts(payment, _hundredths(provider), _hundredths(shop), _hundredths(refund.main_pending_deduction))
+    main_deduction = sum(refund.main_pending_deduction for refund in refunds)
+    if _hundredths(main_deduction) >= share.provider_income > 0:
+        raise SettlementError('百分位加购退款的主单待结余额待核对')
+    for refund in refunds:
+        if not _execution_receipt(refund.proposal, refund, verify_payment=False):
+            raise SettlementError('百分位加购退款原凭证待核对')
+        try:
+            verify_share_allocations(refund)
+        except DjangoValidationError as exc:
+            raise SettlementError('百分位加购退款的原份额待核对') from exc
+    provider = payment.provider_income - sum(refund.addon_pending_deduction for refund in refunds)
+    shop = payment.store_income - main_deduction
+    return AddonAmounts(payment, _hundredths(provider), _hundredths(shop), _hundredths(main_deduction))
 
 
-def refundable(order, payment):
+def refundable(order, payment, *, case=None):
     if (payment.coin_units_per_coin != COIN_HUNDREDTHS or order.settled_at
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or payment.refund_records.exists()):
+            or sum(payment.refund_records.values_list('amount', flat=True)) >= payment.intent.amount
+            or (case and (case.addon_payment_id != payment.pk or case.status != 'OPEN'
+                          or case.affected_provider_account_ids != [payment.intent.provider_id]
+                          or case.affected_segment_ids != [payment.intent.segment_id]
+                          or payment.refund_records.filter(proposal__case=case,
+                              proposal__case_opened_at=case.created_at).exists()))):
         return False
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
     if not plan:

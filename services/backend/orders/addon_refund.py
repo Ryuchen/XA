@@ -109,13 +109,13 @@ def _remaining(payment):
     return payment.business_amount(total)
 
 
-def _source_plan(payment, amount, *, original_allocations=None):
+def _source_plan(payment, amount, *, original_allocations=None, returned=None):
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     allocations = list(payment.allocations.order_by('pk')) if original_allocations is None else original_allocations
     units = payment.coin_units_per_coin
     try:
         planned = plan_refund([RefundablePart(row.pk, row.kind, row.amount,
-                                            row.refunded_amount if original_allocations is None else 0)
+                                            row.refunded_amount if returned is None else returned.get(row.pk, 0))
                                for row in allocations], payment.funding_amount(amount))
     except FundingPlanError as exc:
         raise ValidationError(str(exc)) from exc
@@ -245,7 +245,7 @@ def _participants(payment, case, amount, selected):
     return result
 
 
-def _execution_receipt(proposal, refund):
+def _execution_receipt(proposal, refund, *, verify_payment=True):
     """Read back the wallet credit linked to this proposal's posted refund."""
     if refund is None:
         return None
@@ -269,7 +269,7 @@ def _execution_receipt(proposal, refund):
             or credit.reversal_of_id or credit.reversals.exists()):
         return None
     units = payment.coin_units_per_coin
-    if units == COIN_HUNDREDTHS:
+    if units == COIN_HUNDREDTHS and verify_payment:
         from .addon_payment import verify_receipt
         try:
             verify_receipt(payment)
@@ -312,9 +312,12 @@ def _data(proposal, *, account=None, execution_income=None, include_execution_re
     production = production or (transferred and 0 < proposal.amount <= _remaining(payment))
     units = payment.coin_units_per_coin
     if units != LEGACY_COIN_UNITS:
-        from .precise_addon import first_refund_deductions, refundable
-        production = (proposal.case.addon_payment_id == payment.pk
-                      and first_refund_deductions(payment, proposal.amount) is not None and refundable(order, payment))
+        from .precise_addon import pending_refund_deductions, refundable
+        production = (not executed and pending_refund_deductions(payment, proposal.amount) is not None
+                      and refundable(order, payment, case=proposal.case))
+        if executed and execution_income is None:
+            used = sum(payment.refund_records.filter(pk__lte=refund.pk).values_list('addon_pending_deduction', flat=True))
+            execution_income = payment.provider_income - used
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
         from .points_third_addon_responsibilities import current as current_responsibilities
@@ -465,10 +468,9 @@ class StaffAddonRefundProposalView(APIView):
         if amount > _remaining(payment):
             raise ValidationError('退款金额超过加购未退款金额')
         if units != LEGACY_COIN_UNITS:
-            from .precise_addon import first_refund_deductions, refundable
-            if (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]
-                    or first_refund_deductions(payment, amount) is None or not refundable(order, payment)):
-                raise ValidationError('当前退款须为原本金首退，并由原履约人的加购和主单待结收益覆盖')
+            from .precise_addon import pending_refund_deductions, refundable
+            if pending_refund_deductions(payment, amount) is None or not refundable(order, payment, case=case):
+                raise ValidationError('须在当前售后轮次按原付款退款，并由原履约人的加购和主单待结收益覆盖')
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible

@@ -239,30 +239,47 @@ def verify_receipt(payment):
     if (totals['PREPAID'], totals['GIFT'], totals['COMPENSATION']) != tuple(
             convert_coin_units(value, LEGACY_COIN_UNITS, units) for value in (intent.principal, intent.gift, intent.compensation)):
         raise ValidationError('加购支付来源合计不一致')
-    refunds = list(payment.refund_records.select_related('buyer_transaction', 'provider_transaction__wallet'))
+    refunds = list(payment.refund_records.select_related(
+        'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id'))
     if sum(row.refunded_amount for row in rows) != payment.funding_amount(sum(row.amount for row in refunds)):
         raise ValidationError('加购退款与原资金来源不一致')
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
-        from .precise_addon import first_refund_deductions
-        first = refunds[0]
-        deductions = first_refund_deductions(payment, first.amount)
-        if (len(refunds) != 1 or not deductions or first.buyer_coin_units_per_coin != units
-                or (first.addon_pending_deduction, first.main_pending_deduction) != deductions):
-            raise ValidationError('百分位加购首笔退款金额或承担待核对')
-        if first.main_pending_deduction:
+        from .precise_addon import pending_refund_deductions, verify_refund_episode
+        if any(refund.main_pending_deduction for refund in refunds):
             from .precise_settlement_models import OrderPreciseSettlementShare
             main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
                         .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
             if len(main) != 1 or main[0][0] != intent.provider_id:
                 raise ValidationError('加购退款缺少本人原主单待结收益')
             _, posted_at, income_id = main[0]
-            if posted_at and (first.created_at > posted_at or not income_id or first.buyer_transaction_id >= income_id):
+            if posted_at and any(refund.main_pending_deduction and (
+                    refund.created_at > posted_at or not income_id or refund.buyer_transaction_id >= income_id)
+                    for refund in refunds):
                 raise ValidationError('加购退款时该主单收益已入账')
-        original = _source_plan(payment, first.amount, original_allocations=rows)
-        original_amounts = {entry['allocation_id']: entry['amount_raw'] for entry in original}
-        if (first.proposal.source_plan != original
-                or any(row.refunded_amount != original_amounts.get(row.pk, 0) for row in rows)):
+        refunded_actual = defaultdict(int)
+        refunded_before = 0
+        for index, refund in enumerate(refunds):
+            deductions = pending_refund_deductions(payment, refund.amount, refunded_before=refunded_before)
+            if (not deductions or refund.buyer_coin_units_per_coin != units
+                    or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
+                    or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
+                raise ValidationError('百分位加购退款金额或原待结承担待核对')
+            next_opened_at = None
+            if index + 1 < len(refunds):
+                following = refunds[index + 1].proposal
+                next_opened_at = following.case_opened_at
+                if (following.case_id != refund.proposal.case_id or not next_opened_at or next_opened_at <= refund.created_at
+                        or following.case_request_id == refund.proposal.case_request_id):
+                    raise ValidationError('百分位加购退款的售后轮次待核对')
+            verify_refund_episode(payment, refund, next_opened_at=next_opened_at)
+            original = _source_plan(payment, refund.amount, original_allocations=rows, returned=refunded_actual)
+            if refund.proposal.source_plan != original:
+                raise ValidationError('百分位加购退款的原本金批次待核对')
+            for entry in original:
+                refunded_actual[entry['allocation_id']] += entry['amount_raw']
+            refunded_before += refund.amount
+        if any(row.refunded_amount != refunded_actual[row.pk] for row in rows):
             raise ValidationError('百分位加购退款的原本金批次待核对')
     for refund in refunds:
         customer_tx = refund.buyer_transaction
