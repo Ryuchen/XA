@@ -9,7 +9,7 @@ from django.conf import settings
 from django.db import DatabaseError
 from django.db.migrations.recorder import MigrationRecorder
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 
 from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions
@@ -17,9 +17,11 @@ from engagement.funding_plan import AvailablePart, FundingPlanError, plan_paymen
 from engagement.models import PointFundingLot
 from engagement.services import _funding_lot_parts, funding_lot_in_units
 from stores.db import transaction
+from wallet.book_snapshot import read_wallet_book
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
-from wallet.services import get_wallet
+from wallet.services import get_wallet, resolve_identity
 
 from .addon_intents import _commission, _hash
 from .addon_offers import AddonSelectionError, validate_selection
@@ -27,6 +29,12 @@ from .financial_lock import lock_order_money
 from .models import Order, OrderAddonFundingAllocation, OrderAddonIntent, OrderAddonPayment, OrderFinancialLock
 from .points_funding_plan import PointsFundingPlanError, plan_service_funding
 from .settlement import ProviderShare
+
+
+class AddonWalletUnitChanged(APIException):
+    status_code = 409
+    default_code = 'WALLET_UNIT_CHANGED'
+    default_detail = '加购付款的原报价与钱包单位待核对，请重新报价确认'
 
 
 def payment_table_exists():
@@ -645,7 +653,52 @@ def payment_available(intent, *, actor):
     except (ValidationError, AddonSelectionError, PointsFundingPlanError):
         return False
 
+def _recover_payment(intent_id, actor):
+    from .points_service_payment import needs_integrated_processing
+
+    try:
+        with read_wallet_book():
+            payment = OrderAddonPayment.objects.select_related('intent__order', 'intent__operator',
+                'intent__segment__attribution', 'buyer_transaction__wallet').filter(intent_id=intent_id).first()
+            if payment is None:
+                return None
+            if not actor or actor._state.db != transaction.get_connection().alias:
+                raise ValidationError('账号不属于当前门店')
+            current = ClubAccount.objects.filter(pk=actor.pk, account_type=actor.account_type,
+                                                 business_cycle=actor.business_cycle).first()
+            intent = payment.intent
+            _authorization(current, intent)
+            order = intent.order
+            if current.account_type == ClubAccount.AccountType.BOSS and order.business_cycle != current.business_cycle:
+                raise ValidationError('订单属于此前入店周期')
+            # Formal points payments have additional, lock-protected funding receipts.
+            if needs_integrated_processing(order):
+                return None
+            _verify_intent(intent, order)
+            wallet = payment.buyer_transaction.wallet
+            if (wallet.account_id, wallet.user_id) != resolve_identity(
+                    account_id=order.customer_account_id, user_id=order.customer_id):
+                raise ValidationError('加购原付款钱包归属待核对')
+            verify_order_debit_links(order, table_exists=True)
+            return verify_receipt(payment)
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
+
+
 def pay(intent_id, *, actor):
+    if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        return _post_payment(intent_id, actor=actor)
+    if payment := _recover_payment(intent_id, actor):
+        return payment
+    try:
+        return _post_payment(intent_id, actor=actor)
+    except WalletBookWritePaused:
+        if payment := _recover_payment(intent_id, actor):
+            return payment
+        raise
+
+
+def _post_payment(intent_id, *, actor):
     from .points_service_payment import needs_integrated_processing
     initial = OrderAddonIntent.objects.filter(pk=intent_id).select_related('order', 'provider').first()
     lifecycle = None
@@ -657,6 +710,7 @@ def pay(intent_id, *, actor):
         except ProviderLifecycleError as exc:
             raise ValidationError('陪玩账号状态暂不可核验，请稍后重试') from exc
     with transaction.atomic():
+        admit_wallet_write()
         if lifecycle:
             from club_accounts.provider_lifecycle import lock_provider_operation
             try:
@@ -733,6 +787,9 @@ def _pay(intent_id, *, actor, lifecycle=None):
                         license_membership_active=True, business_cycle=lifecycle.business_cycle).exists()):
                 raise ValidationError('加购陪玩账号或履约段已变化，请重新确认')
         wallet = get_wallet(account_id=intent.buyer_id, user_id=order.customer_id, for_update=True, create=False)
+        if (settings.WALLET_BOOK_WRITE_GATE_ENABLED and wallet
+                and wallet.coin_units_per_coin != (intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS)):
+            raise AddonWalletUnitChanged()
         if precise:
             from .precise_addon import verify_purchase
             verify_purchase(order, intent, wallet, lock=True)

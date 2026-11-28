@@ -1022,6 +1022,143 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
+    def test_addon_payments_wait_for_the_wallet_book_and_recover_the_original_posting(self):
+        from tempfile import TemporaryDirectory
+
+        from django.db.models import F
+        from django.test import override_settings
+
+        from console.models import AdminAuditLog
+        from orders.models import OrderAddonPayment
+        from orders.tests.test_addon_intents import AddonIntentTests
+        from orders.tests.test_addon_payment import prepare
+        from site_messages.models import AddonPaymentNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, ADDON_PAYMENT_INTERNAL_TESTING=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
+            LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        tenants = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                fixture = AddonIntentTests(methodName='test_boss_intent_records_sources_snapshot_and_idempotency_without_payment')
+                intent_id, wallet = prepare(fixture, inviter=False, host=host)
+                wallet.balance *= 2
+                wallet.save(update_fields=['balance'])
+                PointFundingLot.objects.filter(account=fixture.boss).update(remaining=F('remaining') * 2)
+                for client in (fixture.staff, fixture.reader, fixture.other_client):
+                    client.defaults['HTTP_HOST'] = host
+                pending = fixture.client.post(fixture.url, {**fixture.payload, 'request_id': 'book-addon-next'}, format='json')
+                self.assertEqual(pending.data.get('code'), 0, pending.data)
+                tenants[store.slug] = (fixture, intent_id, pending.data['data']['id'], wallet.pk)
+
+        fixture, original_id, pending_id, wallet_id = tenants[left.slug]
+        original = fixture.staff.post(f'{fixture.staff_url}{original_id}/pay/', {}, format='json')
+        self.assertEqual(original.data.get('code'), 0, original.data)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('book-addon-checkout'))
+        for client, path in ((fixture.staff, fixture.staff_url), (fixture.client, fixture.url)):
+            blocked = client.post(f'{path}{pending_id}/pay/', {}, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+            recovered = client.post(f'{path}{original_id}/pay/', {}, format='json')
+            self.assertEqual(recovered.data, original.data)
+        self.assertEqual(fixture.reader.post(f'{fixture.staff_url}{original_id}/pay/', {}, format='json').status_code, 403)
+        self.assertEqual(fixture.other_client.post(f'{fixture.url}{original_id}/pay/', {}, format='json').status_code, 404)
+
+        right_fixture, _, other_id, other_wallet_id = tenants[right.slug]
+        other = right_fixture.client.post(f'{right_fixture.url}{other_id}/pay/', {}, format='json')
+        self.assertEqual(other.data.get('code'), 0, other.data)
+        with store_context(left):
+            payment = OrderAddonPayment.objects.get()
+            self.assertEqual((payment.intent_id, payment.buyer_transaction.order_id, payment.coin_units_per_coin),
+                             (original_id, None, 10))
+            self.assertEqual(payment.buyer_transaction.amount, -1500)
+            self.assertEqual(list(payment.allocations.order_by('kind').values_list('kind', 'amount')),
+                             [('COMPENSATION', 100), ('GIFT', 200), ('PREPAID', 1200)])
+            self.assertEqual(AdminAuditLog.objects.filter(resource='order-addon-payment').count(), 1)
+            self.assertEqual(AddonPaymentNotice.objects.filter(payment=payment).count(), 1)
+            self.assertEqual(Wallet.objects.get(pk=wallet_id).balance, 4500)
+            Wallet.objects.filter(pk=wallet_id).update(user=None)
+        damaged = fixture.client.post(f'{fixture.url}{original_id}/pay/', {}, format='json')
+        self.assertEqual((damaged.status_code, damaged.data.get('msg')), (400, '加购原付款钱包归属待核对'))
+        with store_context(left):
+            self.assertIsNone(Wallet.objects.get(pk=wallet_id).user_id)
+            Wallet.objects.filter(pk=wallet_id).update(user_id=fixture.boss_user.pk)
+            self.assertTrue(convert_live_wallets(pause_request_id='book-addon-checkout')['changed'])
+            self.assertTrue(resume_wallet_writes('book-addon-checkout', expected_coin_units=100))
+
+        replay = fixture.client.post(f'{fixture.url}{original_id}/pay/', {}, format='json')
+        self.assertEqual(replay.data, original.data)
+        stale = fixture.client.post(f'{fixture.url}{pending_id}/pay/', {}, format='json')
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'), stale.data)
+        for store, account, target_wallet, wallet_units in ((left, fixture.boss, wallet_id, 100),
+                                                            (right, right_fixture.boss, other_wallet_id, 10)):
+            with store_context(store):
+                multiplier = wallet_units // 10
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(pk=target_wallet),
+                                 (4500 * multiplier, wallet_units))
+                self.assertEqual(dict(PointFundingLot.objects.filter(account=account).values_list('kind', 'remaining')),
+                                 {'PREPAID': 2000 * multiplier, 'GIFT': 1600 * multiplier, 'COMPENSATION': 900 * multiplier})
+                self.assertEqual(list(Transaction.objects.filter(wallet_id=target_wallet, tx_type='PAY')
+                                      .values_list('amount', 'coin_units_per_coin')), [(-1500, 10)])
+
+    def test_native_hundredths_addon_defers_then_posts_exact_payment(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.models import OrderAddonPayment
+        from site_messages.models import AddonPaymentNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, _ = self.stores
+        host = 'sl.esports.club'
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=[host],
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        StoreDomain.objects.update_or_create(hostname=host, defaults={'store': left, 'active': True})
+        fixture = MaturedSettlementRealTest(methodName='test_precise_single_addon_settles_actual_principal_and_original_commission')
+        fixture.client = APIClient(HTTP_HOST=host)
+        self.addCleanup(fixture.doCleanups)
+
+        def defer_first_payment(path, buyer, intent):
+            self.assertTrue(pause_wallet_writes('native-addon-pause'))
+            response = fixture.client.post(path, {}, format='json')
+            self.assertEqual((response.status_code, response.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), response.data)
+            self.assertFalse(OrderAddonPayment.objects.filter(intent_id=intent['id']).exists())
+            self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 1000)
+            self.assertTrue(resume_wallet_writes('native-addon-pause', expected_coin_units=100))
+
+        with store_context(left):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.assertTrue(pause_wallet_writes('native-addon-conversion'))
+            self.assertTrue(convert_live_wallets(pause_request_id='native-addon-conversion')['changed'])
+            self.assertTrue(resume_wallet_writes('native-addon-conversion', expected_coin_units=100))
+            fixture.setUp()
+            _, payment, buyer, _, _, path, receipt = fixture._buy_precise_addon(before_payment=defer_first_payment)
+            self.assertEqual((receipt['amount_raw'], receipt['coin_units_per_coin']), (1000, 100))
+            self.assertTrue(pause_wallet_writes('native-addon-replay'))
+            recovered = fixture.client.post(path, {}, format='json')
+            self.assertEqual(recovered.data.get('data'), receipt)
+            self.assertEqual(OrderAddonPayment.objects.count(), 1)
+            self.assertEqual(AddonPaymentNotice.objects.filter(payment=payment).count(), 1)
+            self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 0)
+
     def test_gift_single_and_basket_wait_for_book_resume_and_replay_original_receipt(self):
         from tempfile import TemporaryDirectory
 

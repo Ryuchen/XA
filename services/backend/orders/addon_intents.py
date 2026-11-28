@@ -79,17 +79,20 @@ def _commission(segment, *, allow_refund_review=False, lock=True):
             'source': snap.commission_source, 'game_rules': snap.game_commission_snapshot}
 
 
-def _data(intent, *, actor, payment_table_known=None):
-    payment = None
-    from .addon_payment import _verify_intent, payment_available, payment_table_exists, verify_receipt
-    from .models import OrderAddonPayment
-    _verify_intent(intent, intent.order)
-    available = payment_table_exists() if payment_table_known is None else payment_table_known
-    if available:
-        payment = OrderAddonPayment.objects.select_related('intent', 'buyer_transaction__wallet').filter(intent=intent).first()
-        if payment:
-            verify_receipt(payment)
-    can_pay = bool(available and not payment and payment_available(intent, actor=actor))
+def _data(intent, *, actor, payment_table_known=None, verified_payment=None):
+    payment = verified_payment
+    can_pay = False
+    if payment is None:
+        from .addon_payment import _verify_intent, payment_available, payment_table_exists, verify_receipt
+        from .models import OrderAddonPayment
+        _verify_intent(intent, intent.order)
+        available = payment_table_exists() if payment_table_known is None else payment_table_known
+        if available:
+            payment = OrderAddonPayment.objects.select_related('intent', 'buyer_transaction__wallet').filter(intent=intent).first()
+            if payment:
+                verify_receipt(payment)
+            else:
+                can_pay = payment_available(intent, actor=actor)
     units = intent.confirmation_coin_units_per_coin or LEGACY_COIN_UNITS
     return {'id': intent.pk, 'order_id': intent.order_id, 'addon_id': intent.addon_id,
             'addon_name': intent.addon_name, 'provider_account_id': intent.provider_id,
@@ -289,7 +292,7 @@ class OrderAddonPaymentView(APIView):
             return Response({'code': 404, 'msg': '加购申请不存在'}, status=404)
         from .addon_payment import pay
         payment = pay(intent_id, actor=request.account)
-        return Response({'code': 0, 'data': _data(payment.intent, actor=request.account)})
+        return Response({'code': 0, 'data': _data(payment.intent, actor=request.account, verified_payment=payment)})
 
 
 class StaffOrderAddonPaymentView(APIView):
@@ -302,4 +305,4 @@ class StaffOrderAddonPaymentView(APIView):
             return Response({'code': 404, 'msg': '加购申请不存在'}, status=404)
         from .addon_payment import pay
         payment = pay(intent_id, actor=request.account)
-        return Response({'code': 0, 'data': _data(payment.intent, actor=request.account)})
+        return Response({'code': 0, 'data': _data(payment.intent, actor=request.account, verified_payment=payment)})

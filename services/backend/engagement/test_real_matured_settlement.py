@@ -1705,7 +1705,7 @@ class MaturedSettlementRealTest(APITestCase):
         start = order.precise_settlement.payment.created_at
         self.assertEqual(period_revenue(start, timezone.now() + timedelta(seconds=1))['net_units'], 0)
 
-    def _buy_precise_addon(self, commission_rate=7, *, mixed=False):
+    def _buy_precise_addon(self, commission_rate=7, *, mixed=False, before_payment=None):
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.tests.factories import make_service
         from wallet.models import get_platform_wallet
@@ -1785,6 +1785,8 @@ class MaturedSettlementRealTest(APITestCase):
         if mixed:
             self.assertEqual(intent['source_raw'], {'principal': 3800, 'gift': 100, 'compensation': 100})
         payment_path = f'{path}intents/{intent["id"]}/pay/'
+        if before_payment is not None:
+            before_payment(payment_path, buyer, intent)
         result = self.ok(self.client.post(payment_path, {}, format='json'))
         payment = OrderAddonPayment.objects.get(pk=result['payment_id'])
         self.assertEqual((payment.buyer_transaction.amount, payment.buyer_transaction.coin_units_per_coin),
