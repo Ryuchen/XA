@@ -197,7 +197,7 @@ def verify_team_fee_settlement(order, payment, settled_at):
     return True
 
 
-def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, prior_refund=None):
+def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), prior_refund=None):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     from .early_completion_hours import is_hourly_refund
@@ -208,18 +208,16 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, p
             or (order.funding_terms is not None and prior_refund is None)):
         return
     if not _supported_solo_payment(order, hourly_return=hourly_return) and (
-            prior_refund or addon_settlement or not verify_team_fee_settlement(order, payment, settled_at)):
+            prior_refund or addon_settlements or not verify_team_fee_settlement(order, payment, settled_at)):
         return
-    paid_addons = order.addon_intents.filter(payment__isnull=False)
-    addon = None
-    if addon_settlement is not None:
-        addon = addon_settlement.payment
-        correct_parent = (addon_settlement.precise_settlement_id
-                          and addon_settlement.precise_settlement.payment_id == payment.pk)
-        if (addon.intent.order_id != order.pk or addon_settlement.settled_at != settled_at or not correct_parent
-                or paid_addons.exclude(payment=addon).exists()):
+    paid_addons = set(OrderAddonPayment.objects.filter(intent__order=order).values_list('pk', flat=True))
+    if addon_settlements:
+        if (len(addon_settlements) != len(paid_addons)
+                or {row.payment_id for row in addon_settlements} != paid_addons
+                or any(row.settled_at != settled_at or not row.precise_settlement_id
+                       or row.precise_settlement.payment_id != payment.pk for row in addon_settlements)):
             raise SettlementError('加购平台服务费的原付款和结算待核对')
-    elif paid_addons.exists():
+    elif paid_addons:
         return
 
     original = _original_order_basis(order)
@@ -233,7 +231,8 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlement=None, p
             except (SettlementError, ValidationError, ValueError):
                 net = None
     _accrue(store, order, payment, settled_at, original=original, net_original=net)
-    if addon:
+    for addon_settlement in addon_settlements:
+        addon = addon_settlement.payment
         original, net = _addon_basis(addon, settled_at)
         _accrue(store, order, addon.buyer_transaction, settled_at, original=original, net_original=net,
                 addon_settlement=addon_settlement)
@@ -346,6 +345,13 @@ def _addon_fee_scope(order, addons, fees):
         if payment is None or not _verify_funded_addons(order, plan, addons):
             return False
         payment_id = payment.pk
+    else:
+        from .precise_settlement import verify_plan
+
+        try:
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
+        except (SettlementError, ValidationError, ValueError):
+            return False
     if plan.finalized_at != order.settled_at:
         return False
     settlements = list(plan.addon_settlements.all())

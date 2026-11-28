@@ -712,6 +712,9 @@ class UserAddonRefundProposalView(APIView):
             raise ValidationError('加购退款金额已变化，请联系客服')
         from .precise_addon import verify_pending_plan
         verify_pending_plan(proposal)
+        if (payment.coin_units_per_coin == COIN_HUNDREDTHS
+                and OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk).exists()):
+            raise ValidationError('多笔百分位加购的退款承担尚待核对')
         if payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation):
             from .precise_addon import pending_refund_deductions, refundable
             if pending_refund_deductions(payment, proposal.amount) is None or not refundable(order, payment, case=case):

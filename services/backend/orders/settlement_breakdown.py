@@ -508,19 +508,20 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
     projection = _precise_projection(order)
     if not projection:
         return None
-    plan, shares, addon = projection
-    if not addon or not shares or segments[0].pk != addon.payment.intent.segment_id:
+    plan, shares, addons = projection
+    if not addons or not shares or any(segments[0].pk != row.payment.intent.segment_id for row in addons.lines):
         return None
     share = next(iter(shares.values()))
     if not _identity_matches(share.assignment, account, legacy_user):
         return None
-    settled = addon.payment.settlements.select_related('income_transaction__wallet').filter(precise_settlement=plan).first()
-    if bool(settled) != bool(plan.finalized_at):
+    settled = {row.payment_id: row.income_transaction
+               for row in plan.addon_settlements.select_related('income_transaction__wallet')}
+    if plan.finalized_at and set(settled) != {row.payment.pk for row in addons.lines}:
         return None
     results = []
     for kind, payment, amount, tx in (
-        ('MAIN', None, share.provider_income - addon.main_deduction, share.income_transaction),
-        ('ADDON', addon.payment, addon.provider, settled.income_transaction if settled else None),
+        ('MAIN', None, share.provider_income - addons.main_deduction, share.income_transaction),
+        *(('ADDON', row.payment, row.provider, settled.get(row.payment.pk)) for row in addons.lines),
     ):
         posted = amount if plan.finalized_at else 0
         frozen, hold_refs, hold_unknowns = _hold_facts(tx, order=order, account_id=account.pk)
@@ -533,7 +534,15 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
         results.append({'main_net' if kind == 'MAIN' else 'net': amount, 'pending': amount - posted,
             'posted': posted, 'frozen': frozen, 'lines': [line], 'transactions': refs,
             'coin_units_per_coin': plan.coin_units_per_coin})
-    return tuple(results)
+    main, *addon_results = results
+    return main, {
+        **{key: (sum(item[key] for item in addon_results)
+                 if all(item[key] is not None for item in addon_results) else None)
+           for key in ('net', 'pending', 'posted', 'frozen')},
+        'lines': [line for item in addon_results for line in item['lines']],
+        'transactions': [tx for item in addon_results for tx in item['transactions']],
+        'coin_units_per_coin': plan.coin_units_per_coin,
+    }
 
 
 def _ordinary_main(order, account, segments, legacy_user, unknowns):

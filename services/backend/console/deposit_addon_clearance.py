@@ -41,8 +41,9 @@ def addon_clearance(profile, wallet, *, now=None):
                 if not plan:
                     raise SettlementError('加购结清缺少原百分位主单')
                 verify_plan(order, plan, list(order.providers.order_by('pk')))
-                precise = amounts_for_order(order, plan)
-                if not precise or precise.payment.pk != payment.pk:
+                addons = amounts_for_order(order, plan)
+                precise = next((line for line in addons.lines if line.payment.pk == payment.pk), None) if addons else None
+                if not precise:
                     raise SettlementError('加购结清缺少原百分位加购')
         except (ValidationError, SettlementError, ValueError, TypeError):
             needs_review = True
