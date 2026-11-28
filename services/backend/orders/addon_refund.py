@@ -468,7 +468,7 @@ class StaffAddonRefundProposalView(APIView):
             from .precise_addon import first_refund_deductions, refundable
             if (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]
                     or first_refund_deductions(payment, amount) is None or not refundable(order, payment)):
-                raise ValidationError('当前退款须为未结算的原本金首退，部分退款须由本笔加购待结收益覆盖')
+                raise ValidationError('当前退款须为原本金首退，并由原履约人的加购和主单待结收益覆盖')
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible

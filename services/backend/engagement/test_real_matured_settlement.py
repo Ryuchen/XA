@@ -1427,7 +1427,7 @@ class MaturedSettlementRealTest(APITestCase):
         start = order.precise_settlement.payment.created_at
         self.assertEqual(period_revenue(start, timezone.now() + timedelta(seconds=1))['net_units'], 0)
 
-    def _buy_precise_addon(self):
+    def _buy_precise_addon(self, commission_rate=7):
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.tests.factories import make_service
         from wallet.models import get_platform_wallet
@@ -1455,7 +1455,7 @@ class MaturedSettlementRealTest(APITestCase):
                 'remark': '隔离本金批次核对', 'client_request_id': f'precise-addon-principal-{index}',
             }, format='json'))
         game = GameCategory.objects.create(name='隔离加购分类')
-        self.service.game_category, self.service.price, self.service.commission_rate = game, 150, 7
+        self.service.game_category, self.service.price, self.service.commission_rate = game, 150, commission_rate
         self.service.save(update_fields=['game_category', 'price', 'commission_rate'])
         profile.service_items.add(self.service)
         addon = make_service(name='隔离加购', game_category=game, is_addon=True)
@@ -1561,14 +1561,23 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_single_addon_partial_refund_preserves_main_and_shop_earnings(self):
         self._exercise_precise_addon_refund(500)
 
-    def _exercise_precise_addon_refund(self, amount):
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_addon_partial_refund_charges_original_main_pending_for_remainder(self):
+        self._exercise_precise_addon_refund(900, commission_rate=20)
+
+    def _exercise_precise_addon_refund(self, amount, *, commission_rate=7):
         from console.deposit_addon_clearance import addon_clearance
         from console.roi_period import _verified_addon_costs
         from engagement.license_addon_review import _denial_baseline, _verify_payment_and_refund_history
         from orders.models import OrderAddonRefundProposal, OrderParticipationSegment
         from stores.db import transaction
 
-        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon()
+        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon(commission_rate)
+        main_shop, addon_shop = 1500 * commission_rate // 100, 1000 * commission_rate // 100
+        main_income, addon_income = 1500 - main_shop, 1000 - addon_shop
+        addon_recovery = min(addon_income, amount)
+        main_recovery = amount - addon_recovery
         self.login(self.admin)
         case_body = {
             'order_id': order.pk, 'reason': '隔离加购未交付',
@@ -1597,13 +1606,12 @@ class MaturedSettlementRealTest(APITestCase):
         self.login(self.admin)
         ready = self.ok(self.client.get(path))[0]
         self.assertTrue(ready['execution_available'])
-        self.assertEqual(ready['provider_income_retained_raw'], max(930 - amount, 0))
+        self.assertEqual(ready['provider_income_retained_raw'], addon_income - addon_recovery)
         execute = f'{path}{proposal["id"]}/execute/'
         result = self.ok(self.client.post(execute, {}, format='json'))
         receipt = result['execution_receipt']
         self.assertEqual((receipt['amount_raw'], receipt['wallet_amount'], receipt['coin_units_per_coin']), (amount, amount, 100))
         refund = payment.refund_records.get()
-        addon_recovery, main_recovery = min(930, amount), max(amount - 930, 0)
         self.assertEqual((refund.addon_pending_deduction, refund.main_pending_deduction,
                           refund.wallet_deduction, refund.deposit_deduction), (addon_recovery // 10, main_recovery // 10, 0, 0))
         self.assertEqual(list(payment.allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
@@ -1618,7 +1626,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
         self.assertNotEqual(self.client.post(execute, {}, format='json').status_code, 200)
         OrderAddonRefundProposal.objects.filter(pk=refund.proposal_id).update(source_plan=stored_sources)
-        if amount < 1000:
+        if amount == 500:
             with transaction.atomic():
                 first, second = payment.allocations.order_by('pk')
                 payment.allocations.filter(pk=first.pk).update(refunded_amount=0)
@@ -1656,17 +1664,29 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(confirm_due_consumption(), 0)
         recipient.refresh_from_db()
         shop.refresh_from_db()
-        self.assertEqual((recipient.balance, shop.balance), (2325 - amount, 175))
+        net_provider = main_income + addon_income - amount
+        self.assertEqual((recipient.balance, shop.balance), (net_provider, main_shop + addon_shop))
         addon_settlement = payment.settlements.get()
-        self.assertEqual(addon_settlement.amount, 930 - addon_recovery)
-        if amount == 500:
-            self.assertEqual((addon_settlement.income_transaction.amount, addon_settlement.shop_income_transaction.amount),
-                             (430, 70))
-            main_settlement = order.precise_settlement.shares.get()
-            self.assertEqual(main_settlement.income_transaction.amount, 1395)
+        self.assertEqual(addon_settlement.amount, addon_income - addon_recovery)
+        self.assertEqual(getattr(addon_settlement.income_transaction, 'amount', 0), addon_income - addon_recovery)
+        self.assertEqual(getattr(addon_settlement.shop_income_transaction, 'amount', 0), addon_shop - main_recovery)
+        main_plan = order.precise_settlement
+        self.assertEqual(main_plan.shares.get().income_transaction.amount, main_income - main_recovery)
+        self.assertEqual(main_plan.shop_transaction.amount, main_shop + main_recovery)
         self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
-        self.assertEqual(_verified_addon_costs([payment], payment.paid_at, timezone.now() + timedelta(seconds=1)),
-                         {'provider': (930 - amount) // 10, 'gift_compensation': 0})
+        if main_recovery and amount < 1000:
+            with transaction.atomic():
+                type(refund).objects.filter(pk=refund.pk).update(created_at=main_plan.finalized_at + timedelta(seconds=1))
+                self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))['execution_receipt'])
+                transaction.set_rollback(True)
+        refund_at = refund.buyer_transaction.created_at
+        end = timezone.now() + timedelta(seconds=1)
+        self.assertEqual(_verified_addon_costs([payment], payment.paid_at, end),
+                         {'provider': (addon_income - amount) // 10, 'gift_compensation': 0})
+        self.assertEqual(_verified_addon_costs([payment], payment.paid_at, refund_at),
+                         {'provider': addon_income // 10, 'gift_compensation': 0})
+        self.assertEqual(_verified_addon_costs([payment], refund_at, end),
+                         {'provider': -(amount // 10), 'gift_compensation': 0})
         consumption = payment.consumption
         _verify_payment_and_refund_history(consumption)
         self.assertEqual((consumption.paid_units, consumption.refunded_units, consumption.refunded_principal_units),
@@ -1675,17 +1695,19 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual(_denial_baseline(consumption)[2], 100)
         else:
             points = consumption.license_decisions['points']
-            self.assertEqual(points['refunded_principal_at_decision'], 50)
+            self.assertEqual(points['refunded_principal_at_decision'], amount // 10)
             self.assertGreater(consumption.awarded_points, 0)
             self.assertEqual(consumption.awarded_points, points['points_at_decision_hundredths'])
         day = timezone.localdate().isoformat()
         roi = self.ok(self.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))['operating']
+        self.assertEqual((roi['paid_consumption_fen'], roi['refunded_consumption_fen'], roi['net_consumption_fen']),
+                         (250, amount // 10, (2500 - amount) // 10))
         self.assertEqual((roi['provider_cost_fen'], roi['realized_shop_income_fen'], roi['unknown_cost_order_ids']),
-                         ((2325 - amount) // 10, 17, []))
+                         (net_provider // 10, (main_shop + addon_shop) // 10, []))
         self.login(self.provider)
         breakdown = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
-        self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', 2325 - amount))
-        self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], 930 - addon_recovery)
+        self.assertEqual((breakdown['status'], breakdown['totals']['posted_income_raw']), ('POSTED', net_provider))
+        self.assertEqual(breakdown['addon_earnings'][0]['posted_income_raw'], addon_income - addon_recovery)
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
 
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True)

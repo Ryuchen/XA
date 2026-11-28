@@ -86,13 +86,10 @@ class AddonAmounts:
 
 def first_refund_deductions(payment, amount):
     """Return the add-on and main pending deductions supported for the first refund."""
-    if amount <= 0 or amount % LEGACY_COIN_UNITS:
+    if not 0 < amount <= payment.intent.amount or amount % LEGACY_COIN_UNITS:
         return None
-    if amount == payment.intent.amount:
-        return payment.provider_income, payment.store_income
-    if amount < payment.intent.amount and amount <= payment.provider_income:
-        return amount, 0
-    return None
+    addon_pending = min(amount, payment.provider_income)
+    return addon_pending, amount - addon_pending
 
 
 def amounts_for_order(order, plan):
@@ -147,7 +144,7 @@ def amounts_for_order(order, plan):
     except DjangoValidationError as exc:
         raise SettlementError('百分位加购退款的原份额待核对') from exc
     provider = payment.provider_income - refund.addon_pending_deduction
-    shop = payment.store_income if refund.amount < payment.intent.amount else 0
+    shop = payment.store_income - refund.main_pending_deduction
     return AddonAmounts(payment, _hundredths(provider), _hundredths(shop), _hundredths(refund.main_pending_deduction))
 
 

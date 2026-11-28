@@ -250,6 +250,15 @@ def verify_receipt(payment):
         if (len(refunds) != 1 or not deductions or first.buyer_coin_units_per_coin != units
                 or (first.addon_pending_deduction, first.main_pending_deduction) != deductions):
             raise ValidationError('百分位加购首笔退款金额或承担待核对')
+        if first.main_pending_deduction:
+            from .precise_settlement_models import OrderPreciseSettlementShare
+            main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
+                        .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
+            if len(main) != 1 or main[0][0] != intent.provider_id:
+                raise ValidationError('加购退款缺少本人原主单待结收益')
+            _, posted_at, income_id = main[0]
+            if posted_at and (first.created_at > posted_at or not income_id or first.buyer_transaction_id >= income_id):
+                raise ValidationError('加购退款时该主单收益已入账')
         original = _source_plan(payment, first.amount, original_allocations=rows)
         original_amounts = {entry['allocation_id']: entry['amount_raw'] for entry in original}
         if (first.proposal.source_plan != original
