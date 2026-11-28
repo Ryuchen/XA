@@ -1717,7 +1717,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return Response({'code': 0, 'data': self.get_serializer(row).data})
 
     @action(detail=True, methods=['post'])
-    @protect_gift_refund('case')
+    @protect_gift_refund('case', protect_book=True)
     @transaction.atomic
     def refund(self, request, pk=None):
         from .state_machine import IllegalTransitionError
@@ -1730,24 +1730,33 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         row = AfterSale.objects.select_for_update().get(pk=initial.pk)
         if row.addon_payment_id is not None:
             raise serializers.ValidationError('该售后仅适用于指定加购，不能退款主单')
-        from .refunds import apply_admin_refund, refund_amount_in_order_units, replay_refund
+        from .case_wallet_refund import MARKER, audits_for, record_case_refund, verify_case_origin
+        from .refunds import apply_admin_refund, current_refund_staff, refund_amount_in_order_units, replay_refund
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        actor = current_refund_staff(request.account) if book_enabled else request.account
         resolution = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('resolution'))
         try:
             request_id = request.data.get('client_request_id')
             original_amount = refund_amount_in_order_units(order, request.data.get('refund_amount'), request_id,
                                                            units=request.data.get('coin_units_per_coin'))
-            existing = replay_refund(order, request_id, original_amount, resolution, operator_account=request.account)
+            existing = replay_refund(order, request_id, original_amount, resolution, operator_account=actor, case_id=row.pk)
         except RefundError as exc:
             return Response({'code':409,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
         if existing:
+            effects = existing.benefit_effects
+            if book_enabled or (isinstance(effects, dict) and MARKER in effects) or audits_for(existing).exists():
+                actor = current_refund_staff(request.account)
+                verify_case_origin(row, existing, request, actor)
+                request._request._business_audit_recorded = True
             return Response({'code':0,'data':self.get_serializer(row).data})
         if row.status != 'OPEN':
             raise serializers.ValidationError('该售后已处理')
         try:
-            order = apply_admin_refund(order.pk,reason=resolution,operator=request.legacy_user,operator_account=request.account,
+            order = apply_admin_refund(order.pk,reason=resolution,operator=request.legacy_user,operator_account=actor,
                 plan_token=request.data.get('plan_token'),refund_amount=request.data.get('refund_amount'),
                 client_request_id=request.data.get('client_request_id'),notify=False,
-                refund_amount_units=request.data.get('coin_units_per_coin'))
+                refund_amount_units=request.data.get('coin_units_per_coin'),
+                book_admitted=getattr(request, '_admin_refund_book_admitted', False))
         except RefundError as exc:
             return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
                              'errorCode':exc.code,'msg':str(exc),'data':exc.data})
@@ -1761,5 +1770,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from wallet.income_priority_evidence import attach_closure
         attach_closure(row)
         row.save()
+        if book_enabled and request_id:
+            refund = order.refund_records.get(client_request_id=request_id)
+            record_case_refund(row, refund, request, actor)
         transaction.on_commit(lambda: notify_order_update(order))
         return Response({'code': 0, 'data': self.get_serializer(row).data})

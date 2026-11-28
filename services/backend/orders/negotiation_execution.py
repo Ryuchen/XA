@@ -536,6 +536,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             'retained':term['retained_units'] if term else income,
             'settled':bool(assignment.settled_at),
             **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
+    if book_enabled:
+        operator = current_refund_staff(operator)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,

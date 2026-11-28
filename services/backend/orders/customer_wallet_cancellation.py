@@ -62,7 +62,7 @@ def supports_receipt(order, *, for_new=True):
             and snapshot.sources.exists() and not snapshot.sources.exclude(kind='PREPAID').exists())
 
 
-def _original_sources(order):
+def original_source_rows(order):
     snapshot = getattr(order, 'default_points_snapshot', None)
     if snapshot is None:
         return None
@@ -71,12 +71,12 @@ def _original_sources(order):
 
 
 def record_sources(order, refund):
-    refund.benefit_effects = {**refund.benefit_effects, ORIGINAL_SOURCES: _original_sources(order)}
+    refund.benefit_effects = {**refund.benefit_effects, ORIGINAL_SOURCES: original_source_rows(order)}
     refund.save(update_fields=['benefit_effects'])
 
 
 def original_sources_match(order, refund):
-    sources = _original_sources(order)
+    sources = original_source_rows(order)
     return bool(sources and isinstance(refund.benefit_effects, dict)
                 and refund.benefit_effects.get(ORIGINAL_SOURCES) == sources)
 

@@ -13,8 +13,26 @@ def protect_gift_refund(kind, *, protect_book=False):
     def decorate(method):
         @wraps(method)
         def wrapped(self, request, *args, **kwargs):
+            if kind != 'case' or not protect_book or not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                return protected(self, request, *args, **kwargs)
+            from .case_wallet_refund import recover_case_refund
+            case = self.get_object()
+            request_id = request.data.get('client_request_id')
+            replay = recover_case_refund(self, request, case.pk, request_id)
+            if replay is not None:
+                return replay
+            try:
+                return protected(self, request, *args, **kwargs)
+            except book_write_gate.WalletBookWritePaused:
+                replay = recover_case_refund(self, request, case.pk, request_id)
+                if replay is not None:
+                    return replay
+                raise
+
+        def protected(self, request, *args, **kwargs):
             lifecycle_enabled = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
             book_enabled = protect_book and settings.WALLET_BOOK_WRITE_GATE_ENABLED
+            case_book = kind == 'case' and book_enabled
             if not lifecycle_enabled and not book_enabled:
                 return method(self, request, *args, **kwargs)
             if kind == 'case':
@@ -32,12 +50,13 @@ def protect_gift_refund(kind, *, protect_book=False):
                 return isinstance(request_id, str) and 1 <= len(request_id) <= 64 and OrderRefund.objects.filter(
                     order_id=order_id, client_request_id=request_id).exists()
 
-            if original_exists():
+            existing = original_exists()
+            if existing and not case_book:
                 return method(self, request, *args, **kwargs)
             from club_accounts.models import ClubAccount
             from club_accounts.provider_lifecycle import ProviderLifecycleError
             from engagement.settlement_lifecycle import capture, lock, verify
-            if lifecycle_enabled:
+            if lifecycle_enabled and not existing:
                 try:
                     accounts = capture(order_id)
                 except (ProviderLifecycleError, ValueError):
@@ -47,11 +66,11 @@ def protect_gift_refund(kind, *, protect_book=False):
                     try:
                         book_write_gate.admit_wallet_write()
                     except book_write_gate.WalletBookWritePaused:
-                        if original_exists():
+                        if not case_book and original_exists():
                             return method(self, request, *args, **kwargs)
                         raise
                     request._admin_refund_book_admitted = True
-                if not lifecycle_enabled:
+                if not lifecycle_enabled or existing:
                     return method(self, request, *args, **kwargs)
                 try:
                     lock(accounts)

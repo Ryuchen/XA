@@ -31,7 +31,8 @@ def console_exception_handler(exc, context):
                       'WALLET_BOOK_WRITE_PAUSED', 'WALLET_BOOK_GATE_UNAVAILABLE', 'WALLET_UNIT_CHANGED'):
         response.data['errorCode'] = error_code
     if response.status_code == 409 and error_code in (
-            'REFUND_REQUEST_CONFLICT', 'REQUEST_ID_CONFLICT', 'FUND_RESULT_UNAVAILABLE', 'CANCEL_STATE_CHANGED'):
+            'REFUND_REQUEST_CONFLICT', 'REFUND_RECEIPT_REVIEW',
+            'REQUEST_ID_CONFLICT', 'FUND_RESULT_UNAVAILABLE', 'CANCEL_STATE_CHANGED'):
         response.data['errorCode'] = error_code
     if response.status_code == 429:
         import math

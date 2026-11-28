@@ -150,7 +150,8 @@ def refund_amount_in_order_units(order, amount, request_id, *, units=None):
         raise
 
 
-def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_account=None,verify_legacy_prestart=False):
+def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_account=None,verify_legacy_prestart=False,
+                  case_id=None):
     if not request_id:
         return None
     if not isinstance(request_id,str) or not 1 <= len(request_id) <= 64:
@@ -170,6 +171,10 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
                     account_id=existing.operator_account_id, request_id=request_id,
                     scope__in=(customer_cancel_scope, staff_cancel_scope)).exists())):
             raise RefundError('此操作凭证属于原取消请求', code='REFUND_REQUEST_CONFLICT')
+        if case_id is None:
+            from .case_wallet_refund import MARKER, audits_for
+            if (isinstance(effects, dict) and MARKER in effects) or audits_for(existing).exists():
+                raise RefundError('此操作凭证属于原售后请求', code='REFUND_REQUEST_CONFLICT')
         marker = (effects.get('wallet_coin_units_per_coin', LEGACY_COIN_UNITS)
                   if isinstance(effects, dict) else LEGACY_COIN_UNITS)
         posting = existing.customer_transaction
@@ -900,6 +905,8 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     partial = amount < order.amount-refunded_amount(order)
     kwargs = dict(reason=reason,operator=operator,operator_account=operator_account,allow_settled_recovery=True,
                   plan_token=plan_token,refund_amount=amount,client_request_id=client_request_id)
+    if verify_wallet_book:
+        kwargs['before_post'] = lambda: current_refund_staff(operator_account)
     if partial:
         if order.status != 'COMPLETED' or not posted_settlement(order):
             raise RefundError('仅已结算完成订单支持部分退款',code='REFUND_PARTIAL_UNSETTLED')

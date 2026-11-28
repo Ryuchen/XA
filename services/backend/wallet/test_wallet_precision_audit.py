@@ -2222,6 +2222,131 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                                  [('PAY', 0, 10), ('SUBSIDY_EXPENSE', -80000, 100), ('INCOME', 80000, 100)])
 
+    def test_completed_main_aftersale_refund_waits_for_wallet_and_recovers_its_case(self):
+        from tempfile import TemporaryDirectory
+
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        from console.models import AdminAuditLog
+        from console.payroll_models import PayrollEventBarrier
+        from engagement.models import DefaultPaymentSource
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from orders.case_wallet_refund import AUDIT_RESOURCE, MARKER
+        from orders.models import AfterSale
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            LEGACY_FORCE_AUTH_COMPAT=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+            BOSS_FUNDING_SELECTION_ENABLED=False, ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        original = {}
+        for store, host in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_open_aftersale_pauses_due_settlement_until_staff_resolves_it')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                fixture.setUp()
+                fixture.service.commission_rate = 0
+                fixture.service.save(update_fields=['commission_rate'])
+                order = fixture.new_order()
+                fixture.finish(order)
+                fixture.login(fixture.boss)
+                case = fixture.ok(fixture.client.post(f'/api/orders/orders/{order.pk}/aftersale/', {
+                    'reason': '隔离完成单未结算本金申请全退', 'client_request_id': 'original-case-episode',
+                }, format='json'))
+                fixture.login(fixture.admin)
+                quote = fixture.ok(fixture.client.get(f'/api/admin/orders/{order.pk}/refund-preview/'))
+                body = {'resolution': '本次原服务订单全额原路退回', 'client_request_id': 'original-case-refund',
+                        'plan_token': quote['plan_token'], 'refund_amount': quote['refund_amount'],
+                        'coin_units_per_coin': quote.get('coin_units_per_coin', 10)}
+                original[store.slug] = (fixture, order, case['id'], body)
+
+        def case_url(case_id):
+            return f'/api/admin/aftersales/{case_id}/refund/'
+
+        left_fixture, left_order, left_case, left_body = original[left.slug]
+        right_fixture, right_order, right_case, right_body = original[right.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('completed-case-before-refund'))
+        paused = left_fixture.client.post(case_url(left_case), left_body, format='json')
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+        with store_context(left):
+            self.assertFalse(left_order.refund_records.exists())
+            self.assertEqual(AfterSale.objects.get(pk=left_case).status, 'OPEN')
+            self.assertTrue(convert_live_wallets(pause_request_id='completed-case-before-refund')['changed'])
+            self.assertTrue(resume_wallet_writes('completed-case-before-refund', expected_coin_units=100))
+
+        with store_context(right):
+            right_order.transactions.filter(tx_type='PAY').update(status=Transaction.Status.FAILED)
+        unknown_payment = right_fixture.client.post(case_url(right_case), right_body, format='json')
+        self.assertEqual((unknown_payment.status_code, unknown_payment.data.get('errorCode')),
+                         (409, 'REFUND_RECEIPT_REVIEW'))
+        with store_context(right):
+            self.assertFalse(right_order.refund_records.exists())
+            self.assertEqual(AfterSale.objects.get(pk=right_case).status, 'OPEN')
+            right_order.transactions.filter(tx_type='PAY').update(status=Transaction.Status.SUCCESS)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False):
+            result_right = right_fixture.ok(right_fixture.client.post(case_url(right_case), right_body, format='json'))
+        self.assertEqual(result_right['status'], 'REFUNDED')
+        with store_context(right):
+            self.assertTrue(pause_wallet_writes('right-case-after-refund'))
+            self.assertTrue(convert_live_wallets(pause_request_id='right-case-after-refund')['changed'])
+            self.assertEqual(list(right_order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -10000, 10), ('REFUND', 10000, 10)])
+        self.assertEqual(right_fixture.ok(right_fixture.client.post(case_url(right_case), right_body, format='json')),
+                         result_right)
+
+        result_left = left_fixture.ok(left_fixture.client.post(case_url(left_case), left_body, format='json'))
+        self.assertEqual(result_left['status'], 'REFUNDED')
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('left-case-after-refund'))
+            self.assertEqual(list(left_order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -10000, 10), ('REFUND', 100000, 100)])
+            sources = DefaultPaymentSource.objects.filter(snapshot__order=left_order)
+            self.assertEqual(list(sources.values_list('amount', 'refunded_amount')), [(10000, 10000)])
+        self.assertEqual(left_fixture.ok(left_fixture.client.post(case_url(left_case), left_body, format='json')),
+                         result_left)
+        changed = left_fixture.client.post(case_url(left_case), {**left_body, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual((changed.status_code, changed.data.get('errorCode')), (409, 'REFUND_REQUEST_CONFLICT'))
+        wrong_path = left_fixture.client.post(f'/api/admin/orders/{left_order.pk}/refund/',
+            {**left_body, 'reason': left_body['resolution']}, format='json')
+        self.assertNotEqual(wrong_path.data.get('code'), 0, wrong_path.data)
+        with store_context(left):
+            refund = left_order.refund_records.get()
+            self.assertEqual(AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE, object_id=str(refund.pk)).count(), 1)
+            case = AfterSale.objects.get(pk=left_case)
+            AfterSale.objects.filter(pk=left_case).update(client_request_id='different-case-episode')
+        wrong_episode = left_fixture.client.post(case_url(left_case), left_body, format='json')
+        self.assertEqual((wrong_episode.status_code, wrong_episode.data.get('errorCode')), (409, 'REFUND_REQUEST_CONFLICT'))
+        with store_context(left):
+            AfterSale.objects.filter(pk=left_case).update(client_request_id=case.client_request_id, history=case.history[1:])
+        missing_open = left_fixture.client.post(case_url(left_case), left_body, format='json')
+        self.assertEqual((missing_open.status_code, missing_open.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'))
+        with store_context(left):
+            AfterSale.objects.filter(pk=left_case).update(history=case.history)
+            Transaction.objects.filter(pk=refund.customer_transaction_id).update(amount=100001)
+        damaged = left_fixture.client.post(case_url(left_case), left_body, format='json')
+        self.assertEqual((damaged.status_code, damaged.data.get('errorCode')), (409, 'REFUND_RECEIPT_REVIEW'))
+        with store_context(left):
+            refund.benefit_effects.pop(MARKER)
+            refund.save(update_fields=['benefit_effects'])
+            Transaction.objects.filter(pk=refund.customer_transaction_id).update(amount=100000)
+        wrong_path = left_fixture.client.post(f'/api/admin/orders/{left_order.pk}/refund/',
+            {**left_body, 'reason': left_body['resolution']}, format='json')
+        self.assertNotEqual(wrong_path.data.get('code'), 0, wrong_path.data)
+
     def test_signed_main_refund_waits_for_wallet_and_replays_the_original_execution(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory
