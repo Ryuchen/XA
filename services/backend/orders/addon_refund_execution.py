@@ -593,10 +593,11 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .precise_addon import pending_refund_deductions, uses_raw_deductions, verify_pending_plan
     precise_pending = verify_pending_plan(proposal)
     precise_cross = uses_raw_deductions(precise_pending)
+    mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
     native_cash = native_points and precise_pending and precise_pending['version'] == 5
-    native_shortfall = (precise_pending.get('wallet_or_deposit_deduction', precise_pending.get('wallet_deduction', 0))
-                        if native_points and precise_pending else 0)
-    native_wallet_due = native_deposit_due = 0
+    precise_shortfall = (precise_pending.get('wallet_or_deposit_deduction', precise_pending.get('wallet_deduction', 0))
+                         if (native_points or mixed_precise) and precise_pending else 0)
+    precise_wallet_due = precise_deposit_due = 0
     deduction_units = COIN_HUNDREDTHS if precise_cross else LEGACY_COIN_UNITS
     participants = list(proposal.participants.select_for_update().order_by('account_id'))
     if points_unaffected_paid and [person.account_id for person in participants] != [assignment.provider_account_id]:
@@ -605,7 +606,6 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if not participants or {row[:3] for row in decisions} != ({(payment.intent.buyer_id, 'BOSS', True)} |
             {(row.account_id, 'PROVIDER', True) for row in participants}):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
-    mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
     strict_precise = mixed_precise or precise_pending is not None
     if strict_precise:
         from .precise_addon import verify_precise_refund_decisions
@@ -684,28 +684,31 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     zero_wallet_states = {}
     main_segment_parts = {}
     for person in participants:
-        if native_shortfall:
+        if precise_shortfall:
             from club_accounts.models import ClubAccount
             from .addon_main_segment_deduction import allocate_locked
             from .points_native_addon_refund import legacy_supplement
 
             profile = profiles.get(person.account_id)
             intent = payment.intent
+            accounts = ClubAccount.objects.filter(pk=person.account_id, account_type='PROVIDER',
+                                                   business_cycle=intent.segment.provider_business_cycle)
+            if mixed_precise:
+                accounts = accounts.filter(is_active=True, license_membership_active=True)
             if (len(participants) != 1 or not profile or person.account_id != intent.provider_id
                     or person.burden != proposal.amount or profile.user_id != order.provider_id
-                    or not ClubAccount.objects.filter(pk=person.account_id, account_type='PROVIDER',
-                        business_cycle=intent.segment.provider_business_cycle).exists()):
-                raise ValidationError('积分加购退款陪玩及原履约周期待核对')
+                    or not accounts.exists()):
+                raise ValidationError('加购退款陪玩及原履约周期待核对')
             seller = get_wallet(account_id=person.account_id, user_id=profile.user_id, for_update=True, create=False)
             if not seller or not seller.is_active or seller.coin_units_per_coin != COIN_HUNDREDTHS:
                 raise ValidationError('陪玩可用钱包待核对')
-            native_wallet_due = min(seller.balance, native_shortfall)
-            native_deposit_due = native_shortfall - native_wallet_due
-            if native_deposit_due:
+            precise_wallet_due = min(seller.balance, precise_shortfall)
+            precise_deposit_due = precise_shortfall - precise_wallet_due
+            if precise_deposit_due:
                 from wallet.refund_recovery_order import enabled as recovery_enabled
                 if not native_cash or not recovery_enabled():
                     raise ValidationError('陪玩可用店币不足，请补足后按原方案重试')
-                if not native_wallet_due:
+                if not precise_wallet_due:
                     zero_wallet_states[person.pk] = (seller.pk, person.account_id, intent.segment.provider_business_cycle,
                         seller.balance, seller.frozen_amount, seller.is_active)
             addon, main = pending_refund_deductions(payment, proposal.amount)
@@ -713,9 +716,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             if main:
                 main_segment_parts[person.account_id] = allocate_locked(order, person.account_id, main)
                 if main_segment_parts[person.account_id] != [(intent.segment_id, main)]:
-                    raise ValidationError('积分加购退款的主单待结归属异常')
+                    raise ValidationError('加购退款的主单待结归属异常')
             legacy_wallet, legacy_deposit = legacy_supplement(proposal.amount, (addon, main),
-                                                             native_wallet_due, native_deposit_due)
+                                                             precise_wallet_due, precise_deposit_due)
             plans.append((person, profile, seller, deductions, main, legacy_wallet, legacy_deposit))
             continue
         if precise_cross:
@@ -969,7 +972,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
             or payment.handovers.exists()
             or usage_receipts or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
-            or any((deposit_deduction and not native_deposit_due) or (wallet_deduction and not native_wallet_due)
+            or any((deposit_deduction and not precise_deposit_due) or (wallet_deduction and not precise_wallet_due)
                    for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or (source_units == LEGACY_COIN_UNITS and payment.allocations.exclude(kind='PREPAID').exists())
             or (not mixed_precise and any(part['kind'] != 'PREPAID' for part in proposal.source_plan))
@@ -1006,13 +1009,13 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         remark=f'订单 {order.order_no} 加购退款')
     for person, profile, provider_wallet, deductions, main_pending, wallet_deduction, deposit_deduction in plans:
         provider_tx = None
-        seller_debit = native_wallet_due if native_shortfall else wallet_deduction
+        seller_debit = precise_wallet_due if precise_shortfall else wallet_deduction
         if seller_debit:
             before = provider_wallet.balance
             provider_wallet.balance -= seller_debit
             provider_wallet.save(update_fields=['balance', 'updated_at'])
             provider_tx = Transaction.objects.create(wallet=provider_wallet, amount=-seller_debit, tx_type='REFUND',
-                coin_units_per_coin=COIN_HUNDREDTHS if native_wallet_due else LEGACY_COIN_UNITS,
+                coin_units_per_coin=COIN_HUNDREDTHS if precise_wallet_due else LEGACY_COIN_UNITS,
                 balance_before=before, balance_after=provider_wallet.balance, operator=legacy_operator,
                 operator_account=operator, remark=f'订单 {order.order_no} 加购退款承担')
         person.addon_pending_deduction = convert_coin_units(sum(row[2] for row in deductions),
@@ -1101,13 +1104,13 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     scope = posting_refund(refund) if production_addon and not needs_integrated_processing(order) else nullcontext()
     with scope:
         for person, profile, _, _, _, _, deposit_deduction in plans:
-            actual_deposit = native_deposit_due if native_shortfall else deposit_deduction
+            actual_deposit = precise_deposit_due if precise_shortfall else deposit_deduction
             if actual_deposit:
                 from wallet.refund_deposit import charge_refund_deposit
                 try:
                     charge_refund_deposit(refund=refund, profile=profile, amount=actual_deposit,
                                           operator=legacy_operator, operator_account=operator,
-                                          units=COIN_HUNDREDTHS if native_deposit_due else LEGACY_COIN_UNITS)
+                                          units=COIN_HUNDREDTHS if precise_deposit_due else LEGACY_COIN_UNITS)
                 except ValueError as exc:
                     raise ValidationError(str(exc)) from exc
     from .addon_consumption import reverse_addon_consumption

@@ -48,7 +48,7 @@ def verify_wallet_debit(refund, person, amount):
             or debit.operator_account_id != refund.operator_id or debit.operator_id != refund.legacy_operator_id
             or debit.remark != f'订单 {refund.order.order_no} 加购退款承担'
             or debit.reversal_of_id or debit.reversals.exists()):
-        raise ValidationError('积分加购退款的原陪玩钱包扣款待核对')
+        raise ValidationError('加购退款的原陪玩钱包扣款待核对')
     return debit
 
 

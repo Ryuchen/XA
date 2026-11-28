@@ -289,15 +289,54 @@ def verify_original_payment(payment):
     return rows
 
 
+def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
+    from .precise_settlement_models import OrderPreciseSettlementShare
+
+    intent = payment.intent
+    shares = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
+                  .select_related('assignment')[:2])
+    if len(shares) != 1 or shares[0].provider_account_id != intent.provider_id:
+        raise ValidationError('加购退款缺少本人原主单待结收益')
+    share = shares[0]
+    if not share.posted_at:
+        return
+    if share.income_transaction_id:
+        if any(refund.created_at > share.posted_at or refund.buyer_transaction_id >= share.income_transaction_id
+               for refund in refunds):
+            raise ValidationError('加购退款时该主单收益已入账')
+        return
+    if not mixed or not share.zero_addon_refund_id:
+        raise ValidationError('加购退款的主单零收益缺少原承担')
+    terms = [(refund, refund.proposal.precise_pending_plan or {}) for refund in refunds]
+    exhaustion = [refund.pk for refund, plan in terms
+                  if plan.get('main_pending_deduction', 0) == plan.get('main_income_before') > 0]
+    main_total = sum(plan.get('main_pending_deduction', convert_coin_units(
+        refund.main_pending_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)) for refund, plan in terms)
+    if (exhaustion != [share.zero_addon_refund_id] or main_total != share.current_income
+            or share.assignment.settled_at != share.posted_at
+            or any(refund.created_at >= share.posted_at or refund.buyer_transaction.created_at >= share.posted_at
+                   or (refund.provider_transaction_id and refund.provider_transaction.created_at >= share.posted_at)
+                   for refund in refunds)
+            or intent.order.transactions.filter(tx_type=Transaction.TxType.INCOME,
+                status=Transaction.Status.SUCCESS, remark=f'订单收入：{intent.order.order_no}').exists()):
+        raise ValidationError('加购退款的主单零收益与原承担不符')
+    from wallet.settlement_clocks import SettlementClockError, require_clock, verify
+
+    try:
+        verify(intent.order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, require_clock())
+    except SettlementClockError as exc:
+        raise ValidationError('加购退款的主单零收益时钟待核对') from exc
+
+
 def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
     """Reconcile a posted debit and refund history from their original terms."""
-    from .precise_addon import uses_raw_deductions, verify_multi_refund_links
+    from .precise_addon import uses_raw_deductions, verify_mixed_refund_links
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     mixed = requires_mixed_precise_receipt(payment)
     if mixed:
-        verify_multi_refund_links(intent.order, cutoff=mixed_refund_cutoff)
+        verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
     later_refunds = False
@@ -352,8 +391,9 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
             if mixed:
                 parts = list(refund.proposal.participants.filter(main_segment_deductions__isnull=False).values_list(
                     'account_id', 'main_segment_deductions__segment_id', 'main_segment_deductions__amount'))
-                if (parts != ([(intent.provider_id, intent.segment_id, main_pending)] if main_pending else [])
-                        or refund.provider_transaction_id or refund.rounding_transaction_id):
+                projected_main = refund.main_pending_deduction
+                if (parts != ([(intent.provider_id, intent.segment_id, projected_main)] if projected_main else [])
+                        or bool(refund.provider_transaction_id) != bool(wallet_due) or refund.rounding_transaction_id):
                     raise ValidationError('混合加购退款的主单待结承担待核对')
             if main_pending:
                 main_usage.append(refund)
@@ -379,15 +419,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
 
             verify_main_deduction_history(intent.order, intent, main_usage)
         elif main_usage:
-            from .precise_settlement_models import OrderPreciseSettlementShare
-            main = list(OrderPreciseSettlementShare.objects.filter(settlement__order_id=intent.order_id)
-                        .values_list('provider_account_id', 'posted_at', 'income_transaction_id')[:2])
-            if len(main) != 1 or main[0][0] != intent.provider_id:
-                raise ValidationError('加购退款缺少本人原主单待结收益')
-            _, posted_at, income_id = main[0]
-            if posted_at and any(refund.created_at > posted_at or not income_id or refund.buyer_transaction_id >= income_id
-                                 for refund in main_usage):
-                raise ValidationError('加购退款时该主单收益已入账')
+            _verify_ordinary_main_deductions(payment, main_usage, mixed=mixed)
     for refund in refunds:
         customer_tx = refund.buyer_transaction
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk

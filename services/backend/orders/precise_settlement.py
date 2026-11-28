@@ -237,6 +237,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     from .precise_addon import amounts_for_order, verified_credits
     addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff)
     main_deduction = addon.main_deduction if addon else 0
+    zero_addon_refund_id = addon.zero_main_refund_id if addon else None
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:
         clock = require_clock(clock)
@@ -287,6 +288,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         share._verified_completion_refund = returned
         if share.zero_completion_refund_id != (zero_refund_id if share.posted_at else None):
             raise SettlementError('退清后的零收益结算缺少原退款凭证')
+        if share.zero_addon_refund_id != (zero_addon_refund_id if share.posted_at else None):
+            raise SettlementError('加购承担后的零收益结算缺少原退款凭证')
         provider_income = share.current_income - main_deduction
         if provider_income < 0:
             raise SettlementError('订单退差额超过原陪玩收益')

@@ -12,7 +12,7 @@ from wallet.money import COIN_HUNDREDTHS
 def addon_clearance(profile, wallet, *, now=None):
     """Return unsettled add-on segments and their actual closing timestamps."""
     from orders.addon_handover import current_responsibilities
-    from orders.addon_payment import verify_receipt
+    from orders.addon_payment import requires_mixed_precise_receipt, verify_receipt
     from orders.models import (OrderAddonPayment, OrderAddonRefund,
                                OrderAddonSettlement, OrderSegmentAddonSettlement)
     from orders.settlement import SettlementError
@@ -220,7 +220,9 @@ def addon_clearance(profile, wallet, *, now=None):
         debit = person.provider_transaction
         plan = refund.proposal.precise_pending_plan
         native = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') in (4, 5))
-        if native:
+        precise_wallet = native or (requires_mixed_precise_receipt(refund.payment) and isinstance(plan, dict)
+                                    and plan.get('version') == 4)
+        if precise_wallet:
             from orders.addon_refund import _execution_receipt
 
             if not _execution_receipt(refund.proposal, refund):
@@ -231,7 +233,7 @@ def addon_clearance(profile, wallet, *, now=None):
             wallet_due = -debit.amount if debit else 0
             deposit_due = plan['wallet_or_deposit_deduction'] - wallet_due
         else:
-            wallet_due = plan['wallet_deduction'] if native else person.wallet_deduction
+            wallet_due = plan['wallet_deduction'] if precise_wallet else person.wallet_deduction
             deposit_due = person.deposit_deduction
         deficits = list(RefundDepositDeficit.objects.filter(addon_refund=refund, profile=profile,
             account_id=account_id).select_related('source_store_transaction__wallet__user'))

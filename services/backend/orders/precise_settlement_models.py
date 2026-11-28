@@ -60,6 +60,8 @@ class OrderPreciseSettlementShare(models.Model):
                                               null=True, blank=True, related_name='+')
     zero_completion_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
                                                   null=True, editable=False, related_name='+')
+    zero_addon_refund = models.OneToOneField('orders.OrderAddonRefund', on_delete=models.PROTECT,
+                                            null=True, editable=False, related_name='+')
     posted_at = models.DateTimeField(null=True, blank=True)
 
     @property
@@ -88,10 +90,14 @@ class OrderPreciseSettlementShare(models.Model):
                            commission_fixed__lte=models.F('settlement_base')),
                 name='precise_settlement_share_commission_rule'),
             models.CheckConstraint(condition=models.Q(posted_at__isnull=True, income_transaction__isnull=True,
-                                                        zero_completion_refund__isnull=True)
-                | models.Q(posted_at__isnull=False, provider_income=0, income_transaction__isnull=True)
-                | models.Q(posted_at__isnull=False, income_transaction__isnull=True, zero_completion_refund__isnull=False)
+                                                        zero_completion_refund__isnull=True, zero_addon_refund__isnull=True)
+                | models.Q(posted_at__isnull=False, provider_income=0, income_transaction__isnull=True,
+                           zero_addon_refund__isnull=True)
+                | models.Q(posted_at__isnull=False, income_transaction__isnull=True,
+                           zero_completion_refund__isnull=False, zero_addon_refund__isnull=True)
+                | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=True,
+                           zero_completion_refund__isnull=True, zero_addon_refund__isnull=False)
                 | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=False,
-                           zero_completion_refund__isnull=True),
+                           zero_completion_refund__isnull=True, zero_addon_refund__isnull=True),
                 name='precise_settlement_share_posting'),
         ]

@@ -9,7 +9,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction, Wallet
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, convert_coin_units
 from .models import OrderAddonPayment, OrderAddonRefund, OrderAddonSettlement, OrderOriginalShareTransfer, OrderPointsFundingAllocation
 from .precise_settlement_models import OrderPreciseSettlement
 from .settlement import SettlementError
@@ -147,7 +147,13 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
     multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
     if split is None:
         if not multiple:
-            return None
+            if (payment.coin_units_per_coin != COIN_HUNDREDTHS
+                    or not (payment.intent.gift or payment.intent.compensation)
+                    or has_other_paid_addons(payment)):
+                return None
+            if refunded_before is None:
+                refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
+            return _mixed_pending_plan(payment, amount, refunded_before)
         split = {'amount': _hundredths(payment.intent.amount), 'provider_income': _hundredths(payment.provider_income),
                  'provider_account_id': payment.intent.provider_id, 'segment_id': payment.intent.segment_id}
     if refunded_before is None:
@@ -184,6 +190,23 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
         if lines:
             plan.update(version=2, addon_pending_deduction=raw, main_pending_deduction=0, addon_deductions=lines)
     return plan
+
+
+def _mixed_pending_plan(payment, amount, refunded_before):
+    pending = _mixed_pending(payment, amount, refunded_before)
+    if not pending:
+        return None
+    addon, addon_before, main, main_before = pending
+    raw = _hundredths(amount)
+    wallet = raw - addon - main
+    if not wallet and not (main > 0 and main == main_before):
+        return None  # Previously confirmed mixed refunds have no precise plan.
+    intent = payment.intent
+    return {'version': 4, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
+            'provider_account_id': intent.provider_id, 'segment_id': intent.segment_id,
+            'amount': raw, 'refunded_before': _hundredths(refunded_before),
+            'provider_income_before': addon_before, 'addon_pending_deduction': addon,
+            'main_pending_deduction': main, 'main_income_before': main_before, 'wallet_deduction': wallet}
 
 
 def verify_pending_plan(proposal, *, refunded_before=None):
@@ -241,29 +264,51 @@ def verify_multi_refund_links(order, *, cutoff=None):
         raise ValidationError('加购实际返款与原退款凭证待核对')
 
 
-def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
-    """Find actual credits even in periods with no linked payment or refund."""
-    prefix, suffix = '订单 ', ' 加购退款'
-    credits = Transaction.objects.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
-        order__isnull=True, amount__gt=0, created_at__gte=start, created_at__lt=end,
-        remark__startswith=prefix, remark__endswith=suffix).exclude(
-            pk__in=OrderAddonRefund.objects.values('buyer_transaction_id'))
+def verify_mixed_refund_links(payment, *, cutoff=None):
+    intent, order = payment.intent, payment.intent.order
+    verify_multi_refund_links(order, cutoff=cutoff)
+    debits = Transaction.objects.filter(wallet__account_id=intent.provider_id, wallet__user_id=order.provider_id,
+        tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, order__isnull=True,
+        remark=f'订单 {order.order_no} 加购退款承担')
+    linked = payment.refund_records.filter(provider_transaction__isnull=False)
     if cutoff is not None:
-        credits = credits.filter(created_at__lte=cutoff)
-    sources = {(wallet_id, remark.removeprefix(prefix).removesuffix(suffix))
-               for wallet_id, remark in credits.values_list('wallet_id', 'remark')}
-    if not sources:
+        debits = debits.filter(created_at__lte=cutoff)
+        linked = linked.filter(provider_transaction__created_at__lte=cutoff)
+    if set(debits.values_list('pk', flat=True)) != set(linked.values_list('provider_transaction_id', flat=True)):
+        raise ValidationError('混合加购退款的陪玩实际扣款待核对')
+
+
+def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
+    """Find unlinked customer credits and provider debits in the event period."""
+    prefix, credit_suffix, debit_suffix = '订单 ', ' 加购退款', ' 加购退款承担'
+    candidates = Transaction.objects.filter(
+        Q(amount__gt=0, remark__endswith=credit_suffix) | Q(amount__lt=0, remark__endswith=debit_suffix),
+        tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, order__isnull=True,
+        created_at__gte=start, created_at__lt=end, remark__startswith=prefix).exclude(
+            pk__in=OrderAddonRefund.objects.values('buyer_transaction_id')).exclude(
+            pk__in=OrderAddonRefund.objects.filter(provider_transaction__isnull=False).values('provider_transaction_id'))
+    if cutoff is not None:
+        candidates = candidates.filter(created_at__lte=cutoff)
+    credits, debits = set(), set()
+    for wallet_id, account_id, user_id, remark in candidates.values_list(
+            'wallet_id', 'wallet__account_id', 'wallet__user_id', 'remark'):
+        number = remark.removeprefix(prefix)
+        if number.endswith(debit_suffix):
+            debits.add((account_id, user_id, number.removesuffix(debit_suffix)))
+        else:
+            credits.add((wallet_id, number.removesuffix(credit_suffix)))
+    if not credits and not debits:
         return set()
     payments = OrderAddonPayment.objects.filter(
         (Q(intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS)
          & (Q(intent__gift__gt=0) | Q(intent__compensation__gt=0)))
         | Q(benefit_terms__has_key='mixed_precise_sources'),
-        intent__order__order_no__in={number for _, number in sources},
-        buyer_transaction__wallet_id__in={wallet_id for wallet_id, _ in sources},
+        intent__order__order_no__in={row[-1] for row in credits | debits},
         intent__order__direct_payment__isnull=True)
-    return {order_id for order_id, wallet_id, number in payments.values_list(
-        'intent__order_id', 'buyer_transaction__wallet_id', 'intent__order__order_no')
-            if (wallet_id, number) in sources}
+    return {order_id for order_id, wallet_id, account_id, user_id, number in payments.values_list(
+        'intent__order_id', 'buyer_transaction__wallet_id', 'intent__provider_id',
+        'intent__order__provider_id', 'intent__order__order_no')
+            if (wallet_id, number) in credits or (account_id, user_id, number) in debits}
 
 
 def verify_purchase(order, intent, wallet, *, lock):
@@ -316,6 +361,7 @@ class AddonAmounts:
     provider: int
     shop: int
     main_deduction: int
+    zero_main_refund_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -333,6 +379,32 @@ class AddonTotals:
     @property
     def main_deduction(self):
         return sum(line.main_deduction for line in self.lines)
+
+    @property
+    def zero_main_refund_id(self):
+        return next((line.zero_main_refund_id for line in self.lines if line.zero_main_refund_id), None)
+
+
+def _mixed_pending(payment, amount, refunded_before):
+    if (refunded_before < 0 or payment.funding_required or not 0 < amount <= payment.intent.amount - refunded_before):
+        return None
+    provider_income = _hundredths(payment.provider_income)
+    prior, raw = _hundredths(refunded_before), _hundredths(amount)
+    addon_before = max(provider_income - prior, 0)
+    addon = min(raw, addon_before)
+    if addon == raw:
+        return addon, addon_before, 0, 0
+    intent = payment.intent
+    plan = OrderPreciseSettlement.objects.filter(
+        order_id=intent.order_id, coin_units_per_coin=COIN_HUNDREDTHS).first()
+    if not plan:
+        return None
+    try:
+        share = _original_provider(intent.order, intent, plan)
+    except SettlementError:
+        return None
+    main_before = max(share.current_income - max(prior - provider_income, 0), 0)
+    return addon, addon_before, min(raw - addon, main_before), main_before
 
 
 def pending_refund_deductions(payment, amount, *, refunded_before=None, before=None):
@@ -358,24 +430,11 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         plan = precise_pending_plan(payment, amount, refunded_before=refunded_before, before=before)
         return (amount, 0) if not plan['main_pending_deduction'] else None
     if payment.intent.gift or payment.intent.compensation:
-        if refunded_before < 0 or payment.funding_required:
+        pending = _mixed_pending(payment, amount, refunded_before)
+        if pending is None:
             return None
-        addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
-        main_pending = amount - addon_pending
-        if main_pending:
-            intent = payment.intent
-            plan = OrderPreciseSettlement.objects.filter(
-                order_id=intent.order_id, coin_units_per_coin=COIN_HUNDREDTHS).first()
-            if not plan:
-                return None
-            try:
-                share = _original_provider(intent.order, intent, plan)
-            except SettlementError:
-                return None
-            cumulative = _hundredths(refunded_before + amount - payment.provider_income)
-            if cumulative >= share.current_income:
-                return None
-        return addon_pending, main_pending
+        addon, _, main, _ = pending
+        return addon // COIN_HUNDREDTHS_PER_LEGACY_UNIT, main // COIN_HUNDREDTHS_PER_LEGACY_UNIT
     addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
     return addon_pending, amount - addon_pending
 
@@ -421,6 +480,11 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
     precise_plan = proposal.precise_pending_plan
+    mixed = bool(payment.intent.gift or payment.intent.compensation)
+    matured_at = payment.intent.order.settled_at if mixed and precise_plan else None
+    if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
+            and refund.provider_transaction.created_at >= matured_at)):
+        raise ValidationError('混合加购退款晚于原收益成熟时点')
     multiple = has_other_paid_addons(payment)
     if multiple:
         order = payment.intent.order
@@ -473,6 +537,8 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
     if next_opened_at is None and case.created_at != opened:
         next_opened_at = case.created_at
     if next_opened_at is None and case.status == 'OPEN':
+        if matured_at:
+            raise ValidationError('混合加购原售后尚未结案，收益成熟待核对')
         return
     end_index = len(case.history)
     if next_opened_at is not None:
@@ -497,6 +563,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             or closure.get('affected_segment_ids') != entries[0].get('affected_segment_ids')
             or closure.get('affected_provider_account_ids') != entries[0].get('affected_provider_account_ids')
             or (next_opened_at is not None and resolved >= next_opened_at)
+            or (matured_at is not None and resolved > matured_at)
             or (next_opened_at is None and (case.status != 'RESOLVED' or resolved != case.resolved_at
                                           or closure.get('operator_id') != case.operator_id))):
         raise ValidationError('百分位加购须核对原结案以及再次开案的顺序')
@@ -565,9 +632,17 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
-    main_deduction = sum(refund.proposal.precise_pending_plan['main_pending_deduction'] if split
+    mixed = bool(payment.intent.gift or payment.intent.compensation)
+    main_deduction = sum(refund.proposal.precise_pending_plan['main_pending_deduction'] if
+                         (split or (mixed and refund.proposal.precise_pending_plan))
                          else _hundredths(refund.main_pending_deduction) for refund in refunds)
-    if main_deduction >= share.provider_income > 0:
+    zero_main = None
+    if mixed and main_deduction == share.current_income > 0:
+        exhaustion = [refund.pk for refund in refunds if (terms := refund.proposal.precise_pending_plan)
+                      and terms['main_pending_deduction'] == terms['main_income_before'] > 0]
+        if len(exhaustion) == 1:
+            zero_main = exhaustion[0]
+    if main_deduction >= share.current_income > 0 and zero_main is None:
         raise SettlementError('百分位加购退款的主单待结余额待核对')
     for refund in refunds:
         if not _execution_receipt(refund.proposal, refund, verify_payment=False):
@@ -580,14 +655,14 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
                           else _hundredths(refund.addon_pending_deduction) for refund in refunds)
     provider = original_provider - addon_deduction
     shop = original_shop - main_deduction
-    if payment.intent.gift or payment.intent.compensation:
-        # Only principal was cash backing. Refunding gift or compensation
-        # restores that liability and must not subtract cash a second time.
+    if mixed:
+        # Principal and the provider's verified wallet debits back the net split.
         sources = payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount')
-        shop = sum(paid - returned for paid, returned in sources) - provider
+        backing = sum((refund.proposal.precise_pending_plan or {}).get('wallet_deduction', 0) for refund in refunds)
+        shop = sum(paid - returned for paid, returned in sources) + backing - provider
     if min(provider, shop) < 0:
         raise SettlementError('百分位加购退款后的本金分账待核对')
-    return AddonAmounts(payment, provider, shop, main_deduction)
+    return AddonAmounts(payment, provider, shop, main_deduction, zero_main)
 
 
 def refundable(order, payment, *, case=None):
@@ -661,6 +736,9 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
             or row.report.order_id != order.pk or row.report.provider_id != share.provider_id
             or row.report.provider_account_id != share.provider_account_id):
         raise SettlementError('百分位加购收益与原履约不一致')
+    intent = addon.payment.intent
+    precise_mixed_refund = bool((intent.gift or intent.compensation) and addon.payment.refund_records.filter(
+        proposal__precise_pending_plan__version=4).exists())
     credits = set()
     for amount, tx, kind in (
         (addon.provider, row.income_transaction, Transaction.TxType.INCOME),
@@ -670,7 +748,9 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
             continue
         if (not amount or not _valid_credit(tx, order_id=order.pk, amount=amount, kind=kind, units=COIN_HUNDREDTHS)
                 or tx.created_at < addon.payment.buyer_transaction.created_at
-                or (multiple and tx.remark != _income_remark(order, addon.payment, kind, multiple=True))):
+                or (precise_mixed_refund and tx.created_at < row.settled_at)
+                or ((multiple or precise_mixed_refund)
+                    and tx.remark != _income_remark(order, addon.payment, kind, multiple=multiple))):
             raise SettlementError('百分位加购实际收益流水待核对')
         if (kind == Transaction.TxType.INCOME
                 and (tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id)

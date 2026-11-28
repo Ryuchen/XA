@@ -341,7 +341,9 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             share.posted_at = now
             if zero_completion:
                 share.zero_completion_refund = completion_refund
-            share.save(update_fields=['income_transaction', 'posted_at', 'zero_completion_refund'])
+            if addon:
+                share.zero_addon_refund_id = addon.zero_main_refund_id
+            share.save(update_fields=['income_transaction', 'posted_at', 'zero_completion_refund', 'zero_addon_refund'])
         if row:
             row.settled_at = now
             row.save(update_fields=['settled_at'])
