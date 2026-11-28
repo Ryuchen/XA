@@ -2988,6 +2988,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
             from engagement.service_funding_route import use_order_funding_allocation
             units = wallet.coin_units_per_coin
+            if audition_payment is not None:
+                audition_payment.verify_wallet_unit(units)
             funding_allocated = use_order_funding_allocation(amount=amount,
                 funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
             if 'expected_amount' in request.data or 'coin_units_per_coin' in request.data:
@@ -3002,7 +3004,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if expected_amount != wallet_amount:
                     return Response({'code': 409, 'errorCode': 'PRICE_CHANGED',
                                      'msg': '价格或优惠已变化，请确认最新报价后重新派单'})
-            if units != LEGACY_COIN_UNITS and (not paid_scope or audition_payment or points_quote or discount_enabled
+            if units != LEGACY_COIN_UNITS and (not paid_scope or points_quote or discount_enabled
                     or service.is_addon or is_experience(service) or promotion or user_coupon or gift_balance_amount
                     or compensation_balance_amount or amount <= 0 or amount != pricing.original_amount or inviter or inviter_account
                     or commission_pending or commission_plan['commission_type'] != 'PERCENT'
@@ -3037,9 +3039,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 raise rest_serializers.ValidationError('安全箱优惠资格已变化，请重新报价')
             receipt_scope = 'admin.dispatch'
             if audition_payment is not None:
+                from orders.staff_audition_checkout import EXECUTION_SCOPE
                 audition_payment.verify_locked(locked_service, current_profiles, pricing, promotion, locked_coupon,
-                                              gift_balance_amount, compensation_balance_amount)
-                receipt_scope = 'staff_audition.execute'
+                                              gift_balance_amount, compensation_balance_amount, units=units,
+                                              staff=request.account)
+                receipt_scope = EXECUTION_SCOPE
             allowed, reason = claim_fund_write(
                 account=request.account, request_id=request.data.get('client_request_id'),
                 scope=receipt_scope,
@@ -3179,8 +3183,16 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 payment_created(order)
             from orders.grab_opening_intent import capture_isolated_payment
             opening = capture_isolated_payment(order, payment, grab_pool)
-            if units != LEGACY_COIN_UNITS and not (grab_pool or opening):
-                raise rest_serializers.ValidationError('百分位代下单缺少原付款开池凭证')
+            if units == COIN_HUNDREDTHS:
+                if audition_payment is not None:
+                    from orders.precise_settlement import capture_selected_service
+                    try:
+                        if not capture_selected_service(order, payment):
+                            raise SettlementError('百分位试音缺少原陪玩分账凭证')
+                    except SettlementError as exc:
+                        raise rest_serializers.ValidationError(str(exc)) from exc
+                elif not (grab_pool or opening):
+                    raise rest_serializers.ValidationError('百分位代下单缺少原付款开池凭证')
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda wallet=wallet: notify_wallet_update(wallet))
             log_only(

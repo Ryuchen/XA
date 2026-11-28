@@ -1,6 +1,8 @@
 from django.db import models
 from django.db.models import F, Q
 
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+
 
 class StaffAuditionGroup(models.Model):
     name = models.CharField(max_length=80, unique=True)
@@ -83,8 +85,12 @@ class StaffAuditionConfirmation(models.Model):
     client_request_id = models.CharField(max_length=64)
     token_digest = models.CharField(max_length=64)
     quote = models.JSONField()
+    quote_coin_units_per_coin = models.PositiveSmallIntegerField(default=LEGACY_COIN_UNITS, editable=False)
     confirmed_at = models.DateTimeField()
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=['audition', 'client_request_id'],
-                                               name='staff_audition_confirmation_once')]
+        constraints = [
+            models.UniqueConstraint(fields=['audition', 'client_request_id'], name='staff_audition_confirmation_once'),
+            models.CheckConstraint(condition=Q(quote_coin_units_per_coin__in=(LEGACY_COIN_UNITS, COIN_HUNDREDTHS)),
+                                   name='staff_audition_quote_coin_unit_valid'),
+        ]

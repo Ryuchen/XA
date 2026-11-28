@@ -15,7 +15,8 @@ from stores.db import transaction
 from wallet.services import DERIVED_KEY_PREFIX
 
 from .models import Order, ServiceItem, StaffAudition, StaffAuditionCandidate, StaffAuditionConfirmation, StaffAuditionGroup
-from .staff_audition_checkout import ConfirmedAuditionPayment, read_quote, signed_quote, terms, verify_service
+from .staff_audition_checkout import (ConfirmedAuditionPayment, confirmed_quote, quote_units, read_quote, signed_quote, terms,
+                                      verify_original_confirmation, verify_service)
 from .staff_auditions import (
     ACTIVE, WAITING, AuditionConflict, check_boss, check_staff, creation_deadline, eligibility, end, expire_if_due,
     locked_audition, locked_session, members, notice, notify_ended_candidates, own_recording,
@@ -102,9 +103,12 @@ def latest(audition):
     return audition.confirmations.order_by('-pk').first()
 
 
-def confirmation_data(confirmation):
-    return {'id': confirmation.pk, 'candidate_id': confirmation.candidate_id,
-            'confirmed_at': confirmation.confirmed_at, 'quote': confirmation.quote['quote']}
+def confirmation_data(confirmation, *, check_posting=False):
+    data = {'id': confirmation.pk, 'candidate_id': confirmation.candidate_id, 'confirmed_at': confirmation.confirmed_at}
+    try:
+        return {**data, 'quote': confirmed_quote(confirmation, check_posting=check_posting)}
+    except AuditionConflict:
+        return {**data, 'quote': None, 'quote_status': 'REVIEW'}
 
 
 def summary(audition):
@@ -137,8 +141,10 @@ def detail(request, audition, *, staff=False):
     body['candidates'] = [candidate_data(request, candidate, playback=boss) for candidate in candidates.order_by('pk')]
     if boss or staff:
         confirmation = latest(audition)
+        confirmed = (confirmation_data(confirmation, check_posting=audition.status == StaffAudition.Status.EXECUTED)
+                     if confirmation else None)
         body.update(session_id=audition.session_id, boss_id=audition.boss_id, details=audition.details,
-                    confirmation=confirmation_data(confirmation) if confirmation else None,
+                    confirmation=confirmed,
                     opened_by_id=audition.opened_by_id, executed_by_id=audition.executed_by_id,
                     ended_at=audition.ended_at)
     return body
@@ -351,6 +357,7 @@ class BossAuditionActionView(StoreAuditionView):
                 if prior:
                     if prior.token_digest != digest:
                         raise AuditionConflict('原确认请求号已用于其他报价')
+                    verify_original_confirmation(prior, data['quote_token'])
                     return ok({**summary(audition), 'confirmation': confirmation_data(prior)})
             now = store_now(audition)
             if expire_if_due(audition, now):
@@ -370,13 +377,19 @@ class BossAuditionActionView(StoreAuditionView):
                 if not candidate:
                     raise NotFound('报名不存在')
                 quote, token = signed_quote(audition, candidate, data)
+                if expire_if_due(audition, store_now(audition)):
+                    return expired()
                 return ok({**quote, 'quote_token': token, 'expires_at': audition.expires_at})
+            session = locked_session(audition)
             candidate, quote = read_quote(audition, data['quote_token'])
+            now = store_now(audition)
+            if expire_if_due(audition, now):
+                return expired()
             confirmation = StaffAuditionConfirmation.objects.create(audition=audition, candidate=candidate,
-                client_request_id=data['client_request_id'], token_digest=digest, quote=quote, confirmed_at=now)
+                client_request_id=data['client_request_id'], token_digest=digest, quote=quote,
+                quote_coin_units_per_coin=quote_units(quote['quote']), confirmed_at=now)
             audition.status = StaffAudition.Status.CONFIRMED
             audition.save(update_fields=['status'])
-            session = locked_session(audition)
             if session.claimed_by_id:
                 notice(audition, session.claimed_by_id, '老板已确认代派试音人选与付款方式')
             return ok({**summary(audition), 'confirmation': confirmation_data(confirmation)})
@@ -468,10 +481,12 @@ class StaffAuditionActionView(StoreAuditionView):
             session = locked_session(audition)
             check_staff(account, session, group, for_write=True)
             if action == 'execute' and audition.status == 'EXECUTED':
-                if (audition.executed_by_id, audition.execution_request_id, latest(audition).pk) != (
+                confirmation = latest(audition)
+                if confirmation is None or (audition.executed_by_id, audition.execution_request_id, confirmation.pk) != (
                         account.pk, data['client_request_id'], data['confirmation_id']):
                     raise AuditionConflict('委托已执行，请核对原订单')
-                return ok(summary(audition))
+                posting = ConfirmedAuditionPayment(audition, confirmation).original_posting(request)
+                return ok({**summary(audition), **({'payment': posting} if posting else {})})
             if paused is not None:
                 raise paused
             now = store_now(audition)
@@ -533,4 +548,5 @@ class StaffAuditionActionView(StoreAuditionView):
         audition.status = StaffAudition.Status.EXECUTED
         audition.save(update_fields=['order', 'executed_by', 'execution_request_id', 'ended_at', 'active_group', 'status'])
         notify_ended_candidates(audition, excluding=confirmation.candidate.provider_ids)
-        return ok(summary(audition))
+        posting = result.data['data'].get('payment')
+        return ok({**summary(audition), **({'payment': posting} if posting else {})})
