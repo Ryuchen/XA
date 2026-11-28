@@ -54,6 +54,65 @@ def require_current_priority_read():
         raise ValidationError('收益释放顺序暂无法核对，请稍后重试')
 
 
+def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
+    """Rank ordinary exact service income before any one order pays the cash gap."""
+    from orders.aftersale_scope import applies_to
+    from orders.models import Order
+    from orders.precise_settlement import assignment_precedes_deposit_gap
+    from orders.precise_settlement_models import OrderPreciseSettlementShare
+    from orders.service_settlement import _verify_legacy_report_review
+    from .models import ProviderReport
+
+    require_current_priority_read()
+    competing_shares = OrderPreciseSettlementShare.objects.filter(
+        provider_account_id=share.provider_account_id, provider_id=share.provider_id,
+        provider_business_cycle=share.provider_business_cycle, posted_at__isnull=True, version=0,
+        commission_type='PERCENT', provider_income__gt=0, settlement__order__status=Order.Status.COMPLETED,
+        settlement__order__payment_status=Order.PaymentStatus.PAID, settlement__order__funding_terms__isnull=True,
+        settlement__order__required_provider_count=1, settlement__order__reservation__isnull=True,
+    ).exclude(settlement__order=order).exclude(
+        settlement__order__addon_intents__payment__isnull=False,
+    ).select_related('assignment', 'settlement__order', 'settlement__payment')
+    latest_debit_id = max(gap.source_store_transaction_id for gap in gaps)
+    candidates = {}
+    for row in competing_shares:
+        if row.settlement.order_id == permit_order_id:
+            candidates[row.settlement.order_id] = True
+        elif row.settlement.payment_id < latest_debit_id:
+            candidates[row.settlement.order_id] = all(
+                assignment_precedes_deposit_gap(row.settlement, row, gap) for gap in gaps)
+    if not candidates:
+        return True
+    candidates[order.pk] = True
+    reports = list(ProviderReport.objects.filter(
+        order_id__in=candidates, provider_account_id=share.provider_account_id, provider_id=share.provider_id,
+        status=ProviderReport.Status.APPROVED,
+    ).select_related('order').prefetch_related('order__aftersales'))
+    if not any(report.order_id != order.pk for report in reports):
+        return True
+    ready = []
+    for report in reports:
+        source_order = report.order
+        cases = [case for case in source_order.aftersales.all() if applies_to(case, share.provider_account_id)]
+        if any(case.status == 'OPEN' for case in cases):
+            continue
+        if (not source_order.completed_at or source_order.service_clock_version is None
+                or source_order.service_aftersale_hours is None or source_order.service_freeze_hours is None
+                or not report.submitted_at or not report.audited_at):
+            raise ValidationError('陪玩主单收益的成熟时间待核对')
+        eligible_at = max(source_order.completed_at + timedelta(hours=source_order.service_aftersale_hours),
+                          report.submitted_at + timedelta(hours=source_order.service_freeze_hours), report.audited_at)
+        if eligible_at > clock.at:
+            continue
+        if not candidates[source_order.pk]:
+            raise ValidationError('同一陪玩的到期主单缺少可核对的原派单凭证')
+        if cases:
+            raise ValidationError('有售后记录的主单收益成熟先后待核对')
+        _verify_legacy_report_review(source_order, report, clock)
+        ready.append((eligible_at, source_order.pk))
+    return not ready or min(ready)[1] == order.pk
+
+
 def _uncontested_gift_hold(hold, *, now, allow_resolved=False):
     """Recognize only a real, unrefunded gift with no after-sale episode.
 

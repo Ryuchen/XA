@@ -339,7 +339,7 @@ def assignment_precedes_deposit_gap(plan, share, gap):
         created_at__lt=gap.created_at).count() == 1
 
 
-def lock_recipients(plan, shares, profiles, *, allow_cash_recovery=False):
+def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False):
     from wallet.models import RefundDepositRecoveryPermit
     from wallet.refund_deposit import enabled as deficit_enabled
     from wallet.refund_recovery_order import tracking_enabled
@@ -377,6 +377,14 @@ def lock_recipients(plan, shares, profiles, *, allow_cash_recovery=False):
                     or (not permitted and not all(assignment_precedes_deposit_gap(plan, share, gap) for gap in current_gaps))
                     or sum(gap.remaining_hundredths for gap in current_gaps) < shortfall):
                 raise SettlementError('陪玩原补差接单凭证或实际缺口待核对')
+            from wallet.refund_priority import cash_gap_service_is_first
+            try:
+                first = cash_gap_service_is_first(order, share, current_gaps,
+                                                  current_permits[0].order_id if current_permits else None, clock)
+            except ValidationError as exc:
+                raise SettlementError(str(exc.detail[0])) from exc
+            if not first:
+                return None
             recovery_accounts.add(account.pk)
         if uses_precise_funding(plan.order) and profile.deposit_mode != 'CASH':
             raise SettlementError('选择式资金订单的陪玩现金押金状态已变化，待核对')
