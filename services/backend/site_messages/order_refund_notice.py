@@ -30,6 +30,15 @@ def _hourly_refund_wallet_transaction(order, refund):
         return None
 
 
+def _staff_prestart_wallet_transaction(order, refund):
+    from engagement.default_funding_refunds import verify_staff_prestart_refund
+    from rest_framework.exceptions import ValidationError
+    try:
+        return verify_staff_prestart_refund(refund, order).pk
+    except ValidationError:
+        return None
+
+
 def prepare(order, refund, amount):
     from wallet.models import Transaction
     if not refund or refund.order_id != order.pk or refund.amount != amount or amount <= 0:
@@ -40,6 +49,9 @@ def prepare(order, refund, amount):
     from orders.early_completion_hours import is_hourly_refund
     if is_hourly_refund(refund):
         return refund, amount, _hourly_refund_wallet_transaction(order, refund)
+    from engagement.default_funding_refunds import requires_staff_prestart_proof
+    if requires_staff_prestart_proof(refund, order):
+        return refund, amount, _staff_prestart_wallet_transaction(order, refund)
     # Historical refund rows may lack a direct credit reference.
     wallet_tx = None
     if order.refund_records.filter(amount=amount).count() == 1:
@@ -103,8 +115,13 @@ def deliver(intent_id):
                             and wallet_tx == intent.wallet_transaction_id)
         elif refund:
             from orders.early_completion_hours import is_hourly_refund
+            from engagement.default_funding_refunds import requires_staff_prestart_proof
             if is_hourly_refund(refund):
                 wallet_tx = _hourly_refund_wallet_transaction(order, refund)
+                wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
+                                and wallet_tx == intent.wallet_transaction_id)
+            elif requires_staff_prestart_proof(refund, order):
+                wallet_tx = _staff_prestart_wallet_transaction(order, refund)
                 wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
                                 and wallet_tx == intent.wallet_transaction_id)
         owner_valid = (intent.legacy_user_id is None or LegacyAccountMap.objects.filter(

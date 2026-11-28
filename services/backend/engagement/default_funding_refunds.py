@@ -3,7 +3,7 @@ from collections import defaultdict
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import Transaction
 
 from .models import DefaultPaymentPointsSnapshot, DefaultPaymentSource, OrderPointAllocation, PointFundingLot
@@ -121,3 +121,59 @@ def refund_default_sources(order, amount, *, wallet_units=LEGACY_COIN_UNITS):
     for allocation in changed_allocations.values():
         allocation.released = allocation.refunded_amount == allocation.amount
         allocation.save(update_fields=['refunded_amount', 'released'])
+
+
+def requires_staff_prestart_proof(refund, order=None):
+    """Identify the ordinary staff return even if one of its unit markers is missing."""
+    order = order or refund.order
+    if (order.status != order.Status.CANCELLED or order.funding_terms is not None or order.is_gift_snapshot
+            or not refund.amount or not refund.operator_account_id
+            or refund.operator_account.account_type != 'STAFF'):
+        return False
+    effects = refund.benefit_effects
+    has_hundredths = ((isinstance(effects, dict) and effects.get('wallet_coin_units_per_coin') == COIN_HUNDREDTHS)
+        or (refund.customer_transaction_id and refund.customer_transaction.coin_units_per_coin == COIN_HUNDREDTHS)
+        or order.transactions.filter(tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists())
+    return bool(has_hundredths and not hasattr(order, 'points_redemption') and not hasattr(order, 'platform_subsidy')
+                and not hasattr(order, 'direct_payment'))
+
+
+def verify_staff_prestart_refund(refund, order=None):
+    """Verify the completed return against the original payment and all restored principal."""
+    order = order or refund.order
+    tx = refund.customer_transaction
+    if (not requires_staff_prestart_proof(refund, order) or refund.order_id != order.pk
+            or order.payment_status != order.PaymentStatus.REFUNDED or not order.refunded_at
+            or order.in_service_at or order.settled_at or order.consumption_confirmed_at
+            or order.status_logs.filter(action='START', to_status=order.Status.IN_SERVICE).exists()
+            or order.work_stints.filter(started_at__isnull=False).exists()
+            or order.addon_intents.filter(payment__isnull=False).exists()
+            or not order.customer_account_id or not order.customer_id
+            or refund.amount != order.amount or refund.recovered_amount or refund.negotiated_allocation
+            or refund.recovery_lines.exists()
+            or not tx or tx.order_id != order.pk or tx.tx_type != Transaction.TxType.REFUND
+            or tx.status != Transaction.Status.SUCCESS or tx.coin_units_per_coin != COIN_HUNDREDTHS
+            or tx.amount != convert_coin_units(refund.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+            or (tx.wallet.account_id, tx.wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)
+            or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()
+            or not refund.created_at <= tx.created_at <= order.refunded_at):
+        raise ValidationError('开工前主单退款及原钱包流水待核对')
+    if list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]:
+        raise ValidationError('开工前退款须核对唯一返款记录')
+    actions = list(order.status_logs.filter(action='REFUND', from_status__in=['PENDING', 'GRABBED'],
+        to_status=order.Status.CANCELLED, operator_id=refund.operator_id,
+        operator_account_id=refund.operator_account_id).values_list('created_at', flat=True)[:2])
+    if len(actions) != 1 or actions[0] < order.refunded_at:
+        raise ValidationError('开工前退款缺少原取消审计')
+    snapshot = verify_default_principal_posting(order, tx.wallet)
+    payment = order.transactions.get(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+                                     reversal_of__isnull=True)
+    if (payment.created_at > refund.created_at or payment.pk >= tx.pk
+            or set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
+                != {payment.pk, tx.pk}):
+        raise ValidationError('开工前退款发现未核对付款、返款或收益')
+    sources = verified_sources(order, snapshot, lock=False)
+    if not sources or any(row.kind != 'PREPAID' or row.refunded_amount != row.amount for row in sources):
+        raise ValidationError('开工前退款的原本金批次待核对')
+    return tx

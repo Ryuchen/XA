@@ -164,6 +164,7 @@ def period_revenue(start, end):
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_hours import is_hourly_refund, verify_refund
     from orders.precise_negotiation import requires_fixed_refund_proof, verified_fixed_refund_credit
+    from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from rest_framework.exceptions import ValidationError
     from orders.settlement import SettlementError
     for row in refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end):
@@ -175,6 +176,11 @@ def period_revenue(start, end):
         elif requires_fixed_refund_proof(row):
             try:
                 verified_fixed_refund_credit(row)
+            except ValidationError:
+                invalid.add(row.order_id)
+        elif requires_staff_prestart_proof(row):
+            try:
+                verify_staff_prestart_refund(row)
             except ValidationError:
                 invalid.add(row.order_id)
         elif requires_proof(row):

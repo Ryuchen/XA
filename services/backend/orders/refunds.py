@@ -154,6 +154,13 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
             if not operator_account or existing.operator_account_id != operator_account.pk:
                 raise RefundError('请使用原经办账号核对退款', code='REFUND_REQUEST_CONFLICT')
             verify_posted(existing)
+        from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
+        if requires_staff_prestart_proof(existing, order):
+            from rest_framework.exceptions import ValidationError
+            try:
+                verify_staff_prestart_refund(existing, order)
+            except ValidationError as exc:
+                raise RefundError('开工前原退款凭证待核对', code='REFUND_RECEIPT_REVIEW') from exc
     return existing
 
 def is_partially_settled_transfer(order):
@@ -632,7 +639,9 @@ def schedule_refund_notices(order, amount, *, partial):
     from .points_service_payment import needs_integrated_processing
     from .direct_payment_models import DirectPaymentIntent
     from .early_completion_hours import is_hourly_refund
-    recovery = ((refund_notice_enabled() or (latest and is_hourly_refund(latest))) and not needs_integrated_processing(order)
+    from engagement.default_funding_refunds import requires_staff_prestart_proof
+    exact_notice = latest and (is_hourly_refund(latest) or requires_staff_prestart_proof(latest, order))
+    recovery = ((refund_notice_enabled() or exact_notice) and not needs_integrated_processing(order)
                 and not DirectPaymentIntent.objects.filter(order=order).exists())
     source = prepare_refund_notice(order, latest, amount) if recovery else None
     seen_users, seen_accounts = set(), set()
@@ -955,6 +964,16 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             try:
                 credit = mixed_return_posted(row)
             except RefundError:
+                item['wallet_credit'] = None
+            else:
+                item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                         'transaction_id': credit.pk}
+        from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
+        if (detailed or customer_owner) and requires_staff_prestart_proof(row, order):
+            from rest_framework.exceptions import ValidationError
+            try:
+                credit = verify_staff_prestart_refund(row, order)
+            except ValidationError:
                 item['wallet_credit'] = None
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,

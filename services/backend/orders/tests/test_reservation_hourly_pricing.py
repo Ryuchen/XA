@@ -124,13 +124,24 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         self.assertFalse(Order.objects.exists())
 
     def test_staff_precise_hourly_payment_and_unstarted_full_refund_release_original_slot(self):
+        self.exercise_staff_hourly_prestart_refund()
+
+    def test_staff_legacy_hourly_payment_refunds_into_hundredths_with_original_source_proof(self):
+        self.exercise_staff_hourly_prestart_refund(upgrade_after_payment=True)
+
+    def exercise_staff_hourly_prestart_refund(self, *, upgrade_after_payment=False):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
         from engagement.default_funding_refunds import verified_sources
-        from engagement.models import DefaultPaymentPointsSnapshot
+        from engagement.models import DefaultPaymentPointsSnapshot, DefaultPaymentSource
+        from site_messages.models import OrderRefundNotice
+        from stores.db import transaction
 
         reservation, path = self.create_and_confirm(60)
         wallet = Wallet.objects.get(account=self.boss_account)
-        wallet.coin_units_per_coin, wallet.balance = 100, 1000000
-        wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        if not upgrade_after_payment:
+            wallet.coin_units_per_coin, wallet.balance = 100, 1000000
+            wallet.save(update_fields=['coin_units_per_coin', 'balance'])
         role = self.staff.admin_membership.roles.first()
         role.permissions = [*role.permissions, 'order:refund']
         role.save(update_fields=['permissions'])
@@ -139,7 +150,8 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         self.assertEqual(response.data['code'], 0, response.data)
         quote = response.data['data']
         payload = {'client_request_id': 'hourly-staff-precise', 'expected_amount': quote['amount'],
-            'expected_service': quote['service'], 'coin_units_per_coin': quote['coin_units_per_coin'],
+            'expected_service': quote['service'],
+            **({'coin_units_per_coin': quote['coin_units_per_coin']} if not upgrade_after_payment else {}),
             'discount_selection_token': quote['discount_selection_token'], 'boss_confirmation': '老板确认整小时预约'}
         response = staff.post(path + 'convert/', payload, format='json')
         self.assertEqual(response.data['code'], 0, response.data)
@@ -147,13 +159,20 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         order = Order.objects.get(pk=data['order']['id'])
         debit = order.transactions.get(tx_type='PAY')
         self.assertEqual((debit.wallet_id, debit.operator_account_id, debit.amount, debit.coin_units_per_coin),
+                         (wallet.pk, None, -10100, 10) if upgrade_after_payment else
                          (wallet.pk, self.staff_account.pk, -101000, 100))
+        if upgrade_after_payment:
+            wallet.refresh_from_db()
+            wallet.coin_units_per_coin = 100
+            wallet.balance *= 10
+            wallet.save(update_fields=['coin_units_per_coin', 'balance'])
         preview = staff.get(f'/api/admin/orders/{order.pk}/refund-preview/')
         self.assertEqual(preview.data['code'], 0, preview.data)
         refund_url = f'/api/admin/orders/{order.pk}/refund/'
         refund_payload = {'plan_token': preview.data['data']['plan_token'], 'reason': '隔离开工前原路退回',
                           'client_request_id': 'hourly-staff-precise-refund'}
-        returned = staff.post(refund_url, refund_payload, format='json')
+        with self.captureOnCommitCallbacks(execute=True):
+            returned = staff.post(refund_url, refund_payload, format='json')
         self.assertEqual(returned.data['code'], 0, returned.data)
         order.refresh_from_db()
         wallet.refresh_from_db()
@@ -162,7 +181,23 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         self.assertEqual((order.status, order.payment_status, wallet.balance), ('CANCELLED', 'REFUNDED', 1000000))
         self.assertEqual((refund.amount, credit.amount, credit.coin_units_per_coin), (10100, 101000, 100))
         snapshot = DefaultPaymentPointsSnapshot.objects.get(order=order)
-        self.assertEqual(sum(row.refunded_amount for row in verified_sources(order, snapshot, lock=False)), 101000)
+        self.assertEqual(sum(row.refunded_amount for row in verified_sources(order, snapshot, lock=False)), -debit.amount)
+        self.assertEqual(verify_refund_wallet_event(refund).pk, credit.pk)
+        notices = OrderRefundNotice.objects.filter(refund=refund, wallet_transaction=credit, message__isnull=False)
+        self.assertEqual(set(notices.values_list('account_id', flat=True)), {self.boss_account.pk, self.provider_account.pk})
+        for client, url in ((staff, f'/api/admin/orders/{order.pk}/'),
+                            (self.boss_client, f'/api/orders/orders/{order.pk}/')):
+            detail = client.get(url).data['data']
+            self.assertEqual(detail['refund_summary']['records'][0]['wallet_credit'],
+                             {'amount': 101000, 'coin_units_per_coin': 100, 'transaction_id': credit.pk})
+        end = credit.created_at + timedelta(seconds=1)
+        self.assertEqual(period_revenue(debit.created_at, end)['net_units'], 0)
+        with transaction.atomic():
+            source = DefaultPaymentSource.objects.get(snapshot=snapshot)
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=source.refunded_amount - 1)
+            self.assertIn(order.pk, period_revenue(debit.created_at, end)['invalid_order_ids'])
+            self.assertNotEqual(staff.post(refund_url, refund_payload, format='json').data['code'], 0)
+            transaction.set_rollback(True)
         self.assertEqual(staff.post(refund_url, refund_payload, format='json').data['code'], 0)
         self.assertEqual(staff.post(path + 'convert/', payload, format='json').data['fundResult']['data'], data)
         self.assertEqual(order.transactions.filter(tx_type='REFUND').count(), 1)
