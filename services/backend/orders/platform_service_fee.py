@@ -339,7 +339,7 @@ def _verify_funded_addons(origin, plan, addons):
         return False
 
 
-def _addon_fee_scope(order, addons, fees):
+def _addon_fee_scope(order, addons, fees, *, mixed_refund_cutoff=None):
     from .addon_payment import verify_receipt
 
     plan = getattr(order, 'precise_settlement', None)
@@ -367,7 +367,7 @@ def _addon_fee_scope(order, addons, fees):
         from .precise_settlement import verify_plan
 
         try:
-            verify_plan(order, plan, list(order.providers.order_by('pk')))
+            verify_plan(order, plan, list(order.providers.order_by('pk')), mixed_refund_cutoff=mixed_refund_cutoff)
         except (SettlementError, ValidationError, ValueError):
             return False
     if plan.finalized_at != order.settled_at:
@@ -385,7 +385,7 @@ def _addon_fee_scope(order, addons, fees):
     for addon in addons:
         fee = by_payment[addon.buyer_transaction_id]
         try:
-            verify_receipt(addon)
+            verify_receipt(addon, mixed_refund_cutoff=mixed_refund_cutoff)
         except (SettlementError, ValidationError):
             return False
         original, net = _addon_basis(addon, plan.finalized_at)

@@ -250,17 +250,18 @@ def _participants(payment, case, amount, selected):
     return result
 
 
-def _execution_receipt(proposal, refund, *, verify_payment=True):
+def _execution_receipt(proposal, refund, *, verify_payment=True, mixed_refund_cutoff=None):
     from .points_service_payment import uses_native_payment
 
     if refund and uses_native_payment(refund.order):
         from .points_native_addon_refund import original_receipt
 
         return original_receipt(proposal, refund)
-    return _wallet_execution_receipt(proposal, refund, verify_payment=verify_payment)
+    return _wallet_execution_receipt(proposal, refund, verify_payment=verify_payment,
+                                     mixed_refund_cutoff=mixed_refund_cutoff)
 
 
-def _wallet_execution_receipt(proposal, refund, *, verify_payment=True):
+def _wallet_execution_receipt(proposal, refund, *, verify_payment=True, mixed_refund_cutoff=None):
     """Read back the wallet credit linked to this proposal's posted refund."""
     if refund is None:
         return None
@@ -292,7 +293,7 @@ def _wallet_execution_receipt(proposal, refund, *, verify_payment=True):
         from .precise_addon import has_other_paid_addons, verify_multi_refund_links
 
         try:
-            verify_receipt(payment)
+            verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
             if has_other_paid_addons(payment):
                 verify_multi_refund_links(intent.order, cutoff=refund.created_at)
                 earlier = intent.order.addon_refunds.filter(

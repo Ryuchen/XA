@@ -1,5 +1,6 @@
 """Actual customer payment and refund events for operating periods."""
 from collections import Counter, defaultdict
+from datetime import timedelta
 
 from django.db.models import F, Q
 
@@ -67,7 +68,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
     result = {'provider': 0, 'gift_compensation': 0}
     try:
         for addon in addons:
-            verify_receipt(addon)
+            verify_receipt(addon, mixed_refund_cutoff=end - timedelta(microseconds=1))
             precise = original_principal_split(addon)
             allocations = list(addon.allocations.order_by('pk'))
             returned = {row.pk: 0 for row in allocations}
@@ -160,6 +161,8 @@ def period_revenue(start, end):
     addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True,
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
     unlinked_addons = _unlinked_native_addon_refund_orders(start, end, {row.buyer_transaction_id for row in addon_refunds})
+    from orders.precise_addon import unlinked_mixed_refund_orders
+    unlinked_addons.update(unlinked_mixed_refund_orders(start, end))
     points_refunds = list(OrderPointsRefund.objects.filter(refund__order__direct_payment__isnull=True,
         points_ledger__created_at__gte=start, points_ledger__created_at__lt=end)
         .select_related('redemption__order', 'refund', 'points_ledger'))
@@ -339,7 +342,7 @@ def period_revenue(start, end):
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.order_id)
         elif (requires_mixed_precise_receipt(row.payment)
-              and not _execution_receipt(row.proposal, row)):
+              and not _execution_receipt(row.proposal, row, mixed_refund_cutoff=end - timedelta(microseconds=1))):
             invalid.add(row.order_id)
     points_orders = set(OrderPointsRedemption.objects.filter(order_id__in=ids).values_list('order_id', flat=True))
     refund_points = list(OrderPointsRefund.objects.filter(refund_id__in=[row.pk for row in refunds]))
@@ -648,7 +651,8 @@ def _precise_service_payment_cost(order_id, start, end):
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None
-            shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
+            shares = verify_plan(order, plan, list(order.providers.order_by('pk')),
+                                 mixed_refund_cutoff=end - timedelta(microseconds=1))
             returned = sum(share.settlement_base - share.current_settlement_base for share in shares.values())
             gift_compensation = 0
             if uses_precise_funding(order):

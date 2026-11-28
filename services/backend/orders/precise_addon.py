@@ -10,7 +10,7 @@ from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
-from .models import OrderAddonPayment, OrderAddonSettlement, OrderOriginalShareTransfer, OrderPointsFundingAllocation
+from .models import OrderAddonPayment, OrderAddonRefund, OrderAddonSettlement, OrderOriginalShareTransfer, OrderPointsFundingAllocation
 from .precise_settlement_models import OrderPreciseSettlement
 from .settlement import SettlementError
 
@@ -238,7 +238,32 @@ def verify_multi_refund_links(order, *, cutoff=None):
         credits = credits.filter(created_at__lte=cutoff)
         refunds = refunds.filter(Q(created_at__lte=cutoff) | Q(buyer_transaction__created_at__lte=cutoff))
     if set(credits.values_list('pk', flat=True)) != set(refunds.values_list('buyer_transaction_id', flat=True)):
-        raise ValidationError('多笔加购的实际返款与原退款凭证待核对')
+        raise ValidationError('加购实际返款与原退款凭证待核对')
+
+
+def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
+    """Find actual credits even in periods with no linked payment or refund."""
+    prefix, suffix = '订单 ', ' 加购退款'
+    credits = Transaction.objects.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
+        order__isnull=True, amount__gt=0, created_at__gte=start, created_at__lt=end,
+        remark__startswith=prefix, remark__endswith=suffix).exclude(
+            pk__in=OrderAddonRefund.objects.values('buyer_transaction_id'))
+    if cutoff is not None:
+        credits = credits.filter(created_at__lte=cutoff)
+    sources = {(wallet_id, remark.removeprefix(prefix).removesuffix(suffix))
+               for wallet_id, remark in credits.values_list('wallet_id', 'remark')}
+    if not sources:
+        return set()
+    payments = OrderAddonPayment.objects.filter(
+        (Q(intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS)
+         & (Q(intent__gift__gt=0) | Q(intent__compensation__gt=0)))
+        | Q(benefit_terms__has_key='mixed_precise_sources'),
+        intent__order__order_no__in={number for _, number in sources},
+        buyer_transaction__wallet_id__in={wallet_id for wallet_id, _ in sources},
+        intent__order__direct_payment__isnull=True)
+    return {order_id for order_id, wallet_id, number in payments.values_list(
+        'intent__order_id', 'buyer_transaction__wallet_id', 'intent__order__order_no')
+            if (wallet_id, number) in sources}
 
 
 def verify_purchase(order, intent, wallet, *, lock):
@@ -477,7 +502,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
         raise ValidationError('百分位加购须核对原结案以及再次开案的顺序')
 
 
-def amounts_for_order(order, plan):
+def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
     """Verify each independent payment and keep the original main share."""
     from .addon_payment import verify_order_debit_links
 
@@ -500,15 +525,16 @@ def amounts_for_order(order, plan):
             verify_multi_refund_links(order)
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
-    return AddonTotals(tuple(_payment_amounts(order, plan, payment) for payment in payments))
+    return AddonTotals(tuple(_payment_amounts(order, plan, payment, mixed_refund_cutoff=mixed_refund_cutoff)
+                             for payment in payments))
 
 
-def _payment_amounts(order, plan, payment):
+def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
     share = _original_provider(order, payment.intent, plan)
     from .addon_payment import _verify_intent, verify_receipt
     try:
         _verify_intent(payment.intent, order)
-        verify_receipt(payment)
+        verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
         split = original_principal_split(payment)
     except ValidationError as exc:
         raise SettlementError(str(exc)) from exc

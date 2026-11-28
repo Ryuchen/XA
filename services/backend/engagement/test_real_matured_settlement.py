@@ -2203,14 +2203,18 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(events, [400, -50])
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
-                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_mixed_addon_refunds_all_original_sources_across_case_rounds(self):
+        from rest_framework.exceptions import ValidationError
         from console.payroll_refund_performance import monthly_payment_refund_events
-        from console.roi_period import _verified_addon_costs, period_revenue
+        from console.roi_period import _verified_addon_costs, period_revenue, service_payment_cost
         from orders.addon_payment import verify_receipt
         from orders.models import OrderAddonConsumption
+        from orders.platform_service_fee_period import fee_period
         from stores.db import transaction
 
+        self.authorize_platform_service_fee_store()
         order, payment, buyer, recipient, shop, payment_path, paid = self._buy_precise_addon(mixed=True)
         path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
         episodes = [
@@ -2296,8 +2300,36 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(_verified_addon_costs([payment], payment.paid_at, cutoff),
                          {'provider': -28, 'gift_compensation': 0})
         self.assertEqual(period_revenue(payment.paid_at, cutoff)['net_units'], 0)
-        events = monthly_payment_refund_events(timezone.localdate().replace(day=1))
+        original_month = timezone.localdate().replace(day=1)
+        events = monthly_payment_refund_events(original_month)
         self.assertEqual([event['amount_fen'] for event in events if event['origin'] == 'ADDON'], [400, -50, -340, -10])
+        main_paid_at = order.transactions.get(tx_type='PAY').created_at
+        known_cost = {'provider': 1115, 'coin_units_per_coin': 100, 'referral': 0, 'gift_compensation': 0}
+        self.assertEqual(service_payment_cost(order, main_paid_at, cutoff), known_cost)
+        original_fees = fee_period(original_month)
+        self.assertEqual((original_fees['status'], original_fees['net_coin_hundredths']), ('VERIFIED', 15))
+        with transaction.atomic():
+            orphan = Transaction.objects.create(wallet=buyer, amount=100, coin_units_per_coin=100,
+                balance_before=buyer.balance, balance_after=buyer.balance + 100, tx_type='REFUND',
+                remark=f'订单 {order.order_no} 加购退款')
+            next_month = (timezone.localdate().replace(day=1) + timedelta(days=32)).replace(day=1)
+            posted_at = orphan.created_at + (next_month + timedelta(days=1) - timezone.localdate())
+            Transaction.objects.filter(pk=orphan.pk).update(created_at=posted_at)
+            by_period = period_revenue(posted_at, posted_at + timedelta(seconds=1))
+            self.assertEqual(by_period['invalid_order_ids'], [order.pk])
+            self.assertEqual(period_revenue(payment.paid_at, cutoff)['invalid_order_ids'], [])
+            self.assertEqual(service_payment_cost(order, main_paid_at, cutoff), known_cost)
+            self.assertIsNone(service_payment_cost(order, posted_at, posted_at + timedelta(seconds=1)))
+            self.assertEqual(fee_period(original_month), original_fees)
+            later_fees = fee_period(next_month)
+            self.assertEqual((later_fees['status'], later_fees['pending_refund_order_ids']), ('REVIEW', [order.pk]))
+            self.assertEqual(monthly_payment_refund_events(original_month, cutoff=cutoff), events)
+            self.assertEqual(monthly_payment_refund_events(next_month, cutoff=posted_at - timedelta(seconds=1)), [])
+            with self.assertRaises(ValidationError):
+                monthly_payment_refund_events(next_month, cutoff=posted_at)
+            self.login(self.admin)
+            self.assertNotEqual(self.client.post(receipts[0][0], {}, format='json').data['code'], 0)
+            transaction.set_rollback(True)
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,

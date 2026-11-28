@@ -188,7 +188,7 @@ def shop_amount(plan, shares):
     return current.current_settlement_base - current.current_income if current else plan.shop_income
 
 
-def verify_plan(order, plan, assignments, *, clock=None):
+def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=None):
     """Verify ownership, original terms and every issued credit before paying another seat."""
     units = plan.coin_units_per_coin
     count = order.required_provider_count
@@ -235,7 +235,7 @@ def verify_plan(order, plan, assignments, *, clock=None):
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
     from .precise_addon import amounts_for_order, verified_credits
-    addon = amounts_for_order(order, plan)
+    addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff)
     main_deduction = addon.main_deduction if addon else 0
     posted = [share for share in shares.values() if share.posted_at]
     if clock or posted:

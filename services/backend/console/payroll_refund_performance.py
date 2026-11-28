@@ -1,5 +1,6 @@
 """Payment and refund events for period-correct payroll accounting."""
 from collections import defaultdict
+from datetime import timedelta
 from django.db.models import F
 from django.db.models.functions import Coalesce
 
@@ -146,7 +147,7 @@ def verify_refund_wallet_event(refund):
     return tx
 
 
-def verify_addon_refund_wallet_event(refund):
+def verify_addon_refund_wallet_event(refund, *, mixed_refund_cutoff=None):
     """Prove the add-on customer credit and its event period."""
     from orders.addon_payment import requires_mixed_precise_receipt
     from orders.addon_refund import _execution_receipt
@@ -162,14 +163,22 @@ def verify_addon_refund_wallet_event(refund):
             or tx.reversal_of_id or tx.reversals.exists() or tx.balance_after != tx.balance_before + tx.amount):
         raise ValidationError('加购退款钱包流水或发生月份待核对，不能核算工资')
     if ((requires_mixed_precise_receipt(refund.payment) or requires_refund_history_scope(refund.order))
-            and not _execution_receipt(refund.proposal, refund)):
+            and not _execution_receipt(refund.proposal, refund, mixed_refund_cutoff=mixed_refund_cutoff)):
         raise ValidationError('百分位加购退款与原凭证不一致，不能核算工资')
     return tx
 
 
 def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
     """Return actual service payments and returned store coins in their event month."""
+    from orders.precise_addon import unlinked_mixed_refund_orders
+
     start, end = month_bounds(month)
+    journal_end = min(end, period_end) if period_end is not None else end
+    journal_cutoff = journal_end - timedelta(microseconds=1)
+    if cutoff is not None:
+        journal_cutoff = min(journal_cutoff, cutoff)
+    if unlinked_mixed_refund_orders(start, journal_end, cutoff=journal_cutoff):
+        raise ValidationError('混合加购退款流水缺少原凭证，不能计算月度业绩')
     payments = Transaction.objects.filter(tx_type='PAY', status='SUCCESS', amount__lt=0,
         order__isnull=False, order__direct_payment__isnull=True, order__is_gift_snapshot=False,
         created_at__gte=start, created_at__lt=end).select_related('order', 'wallet')
@@ -236,7 +245,7 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
                        'account_id': owners.get(item.intent.order_id), 'occurred_at': paid_at,
                        'amount_fen': raw_to_fen(item.intent.amount)})
     for item in addon_refunds:
-        tx = verify_addon_refund_wallet_event(item)
+        tx = verify_addon_refund_wallet_event(item, mixed_refund_cutoff=journal_cutoff)
         if ((cutoff is not None and tx.created_at > cutoff)
                 or (period_end is not None and tx.created_at >= period_end)):
             raise ValidationError('加购退款实际入账跨越工资核算截止时间，请先核对')

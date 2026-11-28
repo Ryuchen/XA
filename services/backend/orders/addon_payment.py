@@ -289,12 +289,15 @@ def verify_original_payment(payment):
     return rows
 
 
-def verify_receipt(payment, *, through_refund=None):
+def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
     """Reconcile a posted debit and refund history from their original terms."""
-    from .precise_addon import uses_raw_deductions
+    from .precise_addon import uses_raw_deductions, verify_multi_refund_links
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
+    mixed = requires_mixed_precise_receipt(payment)
+    if mixed:
+        verify_multi_refund_links(intent.order, cutoff=mixed_refund_cutoff)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
     later_refunds = False
@@ -346,10 +349,11 @@ def verify_receipt(payment, *, through_refund=None):
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
                 raise ValidationError('百分位加购退款金额或原待结承担待核对')
             main_pending = precise['main_pending_deduction'] if precise else refund.main_pending_deduction
-            if intent.gift or intent.compensation:
+            if mixed:
                 parts = list(refund.proposal.participants.filter(main_segment_deductions__isnull=False).values_list(
                     'account_id', 'main_segment_deductions__segment_id', 'main_segment_deductions__amount'))
-                if parts != ([(intent.provider_id, intent.segment_id, main_pending)] if main_pending else []):
+                if (parts != ([(intent.provider_id, intent.segment_id, main_pending)] if main_pending else [])
+                        or refund.provider_transaction_id or refund.rounding_transaction_id):
                     raise ValidationError('混合加购退款的主单待结承担待核对')
             if main_pending:
                 main_usage.append(refund)

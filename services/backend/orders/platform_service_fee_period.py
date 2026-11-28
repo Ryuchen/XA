@@ -30,7 +30,8 @@ def _charge_for_order(order, fees, start, end):
     expected = payments | {addon.buyer_transaction_id for addon in addons}
     if (len(payments) != 1 or expected != {fee.payment_id for fee in fees}
             or any(not start <= fee.settled_at < end for fee in fees)
-            or (addons and not _addon_fee_scope(order, addons, fees))):
+            or (addons and not _addon_fee_scope(order, addons, fees,
+                                                mixed_refund_cutoff=end - timedelta(microseconds=1)))):
         return None
     amounts = [accrued_amount(fee) for fee in fees]
     return sum(amounts) if all(amount is not None for amount in amounts) else None
@@ -70,6 +71,8 @@ def _late_return_events(service, start, end):
 
 
 def _period_candidates(complete_months, start, end):
+    from .precise_addon import unlinked_mixed_refund_orders
+
     snapshot = (read_wallet_book() if connection.vendor == 'mysql' and not connection.in_atomic_block
                 and connection.get_autocommit() else nullcontext())
     with snapshot:
@@ -84,14 +87,16 @@ def _period_candidates(complete_months, start, end):
         ).order_by('pk').values_list('order_id', 'pk', 'customer_transaction_id', 'customer_transaction__created_at',
                                     'customer_transaction__amount', 'customer_transaction__coin_units_per_coin', 'amount'))
         late = _late_return_events(settled, start, end)
+        unlinked = list(settled.filter(pk__in=unlinked_mixed_refund_orders(start, end)).order_by('pk')
+                        .values_list('pk', flat=True))
         adjustments = list(PlatformServiceFeeReversal.objects.filter(
             Q(refund_month__in=complete_months) | Q(refunded_at__gte=start, refunded_at__lt=end)
         ).order_by('pk').values_list('accrual__order_id', 'pk', 'refund_month', 'refunded_at',
                                     'reversed_fee_coin_hundredths'))
     charge_orders = {row[0] for group in (charges, recorded, cancellations) for row in group}
-    returned_orders = {row[0] for events in (*late, adjustments) for row in events}
-    refund_review_orders = {row[0] for events in (late[1], late[3]) for row in events}
-    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, late, adjustments)
+    returned_orders = {row[0] for events in (*late, adjustments) for row in events} | set(unlinked)
+    refund_review_orders = {row[0] for events in (late[1], late[3]) for row in events} | set(unlinked)
+    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, late, adjustments, unlinked)
 
 
 def _reversed_in_period(order, fees, start, end):
