@@ -203,9 +203,9 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None):
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
     if has_other_paid_addons(payment):
-        if refunded_before or not _principal_intent(payment.intent):
+        if not _principal_intent(payment.intent):
             return None
-        plan = precise_pending_plan(payment, amount, refunded_before=0)
+        plan = precise_pending_plan(payment, amount, refunded_before=refunded_before)
         return (amount, 0) if not plan['main_pending_deduction'] else None
     if payment.intent.gift or payment.intent.compensation:
         if (refunded_before or amount >= payment.intent.amount or amount > payment.principal
@@ -246,8 +246,8 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
             | Q(buyer_transaction__created_at__lte=refund.created_at))
         if (not precise_plan or not _principal_intent(payment.intent)
                 or not order.addon_refunds.filter(pk=refund.pk, payment=payment).exists()
-                or previous.filter(Q(payment=payment) | Q(created_at__gte=opened)
-                                   | Q(buyer_transaction__created_at__gte=opened) | Q(proposal__case_opened_at__gte=opened)
+                or previous.filter(Q(created_at__gte=opened) | Q(buyer_transaction__created_at__gte=opened)
+                                   | Q(proposal__case_opened_at__gte=opened)
                                    | ~Q(proposal__case_id=case.pk)).exists()
                 or payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened)).exists()
                 or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
@@ -389,7 +389,7 @@ def refundable(order, payment, *, case=None):
         return False
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
-        if (payment.refund_records.exists() or order.addon_refunds.filter(
+        if (order.addon_refunds.filter(
                 Q(created_at__gte=cutoff) | Q(buyer_transaction__created_at__gte=cutoff)).exists()
                 or OrderAddonPayment.objects.filter(intent__order=order).filter(
                 Q(paid_at__gt=cutoff) | Q(buyer_transaction__created_at__gt=cutoff)).exists()):
