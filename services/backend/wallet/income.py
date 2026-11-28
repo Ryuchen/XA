@@ -189,11 +189,21 @@ def hold_provider_income(income_tx, *, profile, hold_hours, deposit_percent=None
                     priority_wait = True
                 else:
                     clock = require_clock(now)
-                    pending = _due_income_candidates(clock, 1, wallet_id=wallet.pk)
-                    priority_wait = bool(pending)
-                    if priority_wait and allow_precise_refund_deposit:
-                        from .refund_priority import gift_waiting_behind_service
-                        priority_wait = not gift_waiting_behind_service(income_tx.order, income_tx, pending[0][0], clock)
+                    if allow_precise_refund_deposit:
+                        from rest_framework.exceptions import ValidationError
+                        from .refund_priority import earliest_safe_hold, gift_waiting_behind_service
+
+                        try:
+                            with clock_scope(clock):
+                                first, reason = earliest_safe_hold(clock.at, wallet.pk, recover=True)
+                            if reason:
+                                raise ClockConflict(reason)
+                            priority_wait = bool(first and not gift_waiting_behind_service(
+                                income_tx.order, income_tx, first[0], clock))
+                        except ValidationError as exc:
+                            raise ClockConflict(str(exc.detail[0])) from exc
+                    else:
+                        priority_wait = bool(_due_income_candidates(clock, 1, wallet_id=wallet.pk))
             if not priority_wait and income_tx.order.status == income_tx.order.Status.COMPLETED:
                 deficit_repayment = apply_released_income(
                     source=income_tx, profile=profile, wallet=wallet, now=clock or now,
@@ -452,22 +462,23 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
                     if not _repayment_evidence_ready(candidate_wallet_id, now):
                         checked_wallets[candidate_wallet_id] = None
                         continue
-                    from .refund_priority import earliest_safe_hold
+                    from .refund_priority import PendingHoldObservation, earliest_safe_hold
                     from rest_framework.exceptions import ValidationError
+                    retry_observation = False
                     try:
                         first, reason = earliest_safe_hold(now, candidate_wallet_id)
-                    except ValidationError:
+                    except PendingHoldObservation as exc:
+                        first, reason = None, str(exc.detail[0])
+                        retry_observation = True
+                    except (ValidationError, ClockConflict, ClockUnavailable):
                         first, reason = None, '多笔待释放收益凭证异常，请先核对'
-                    checked_wallets[candidate_wallet_id] = (first, reason)
+                    checked_wallets[candidate_wallet_id] = (first, retry_observation)
                     if reason:
                         logging.getLogger(__name__).warning('%s wallet_id=%s', reason, candidate_wallet_id)
                 if checked_wallets[candidate_wallet_id] is None:
                     continue
-                first, reason = checked_wallets[candidate_wallet_id]
-                # An unresolved preview is only a scheduling hint. Let the
-                # locked release path retry same-connection evidence recovery;
-                # it still refuses to post unless the final order is proved.
-                if not reason and (not first or first[0] != hold_id):
+                first, retry_observation = checked_wallets[candidate_wallet_id]
+                if not retry_observation and (not first or first[0] != hold_id):
                     continue
             if (wallet_id is None and units == COIN_HUNDREDTHS and is_gift
                     and not _can_schedule_exact_gift_hold(hold_id, clock)):
@@ -628,7 +639,7 @@ def release_due_income(*, now=None, limit=500):
                 from .refund_priority import gift_hold_has_priority_evidence
                 try:
                     gift_hold_has_priority_evidence(hold, release_clock)
-                except ValidationError as exc:
+                except (ValidationError, ClockConflict, ClockUnavailable) as exc:
                     logging.getLogger(__name__).warning('礼物收益凭证待核对 hold_id=%s reason=%s', hold.pk, exc)
                     continue
             remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
@@ -681,7 +692,7 @@ def release_due_income(*, now=None, limit=500):
                             require_current_priority_read()
                             with clock_scope(release_clock):
                                 first, reason = earliest_safe_hold(now, wallet.pk, recover=True)
-                        except ValidationError:
+                        except (ValidationError, ClockConflict, ClockUnavailable):
                             first, reason = None, '多笔待释放收益的当前顺序无法核对'
                         if reason or not first or first[0] != hold.pk:
                             if reason:

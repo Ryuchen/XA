@@ -300,6 +300,32 @@ def verify_income_repayment(row, platform, *, lock=False):
     return income_repayment_hundredths(row)
 
 
+def verify_gift_release_repayment(hold):
+    """Return the deposit movements proved by this gift's release application."""
+    source = hold.release_transaction
+    application = RefundDepositIncomeApplication.objects.filter(source_transaction=source).select_related('profile').first()
+    if not application:
+        return set()
+    if (application.account_id != source.wallet.account_id or application.profile.user_id != source.wallet.user_id
+            or application.available_amount != source.amount):
+        raise ValueError('礼物解冻补差归属或原金额待核对')
+    repayments = list(application.repayments.select_related(
+        'deficit__source_store_transaction', 'provider_transaction', 'store_transaction__wallet__user'))
+    if application.applied_amount != sum(row.amount for row in repayments):
+        raise ValueError('礼物解冻补差与押金流水合计不符')
+    movements = set()
+    for row in repayments:
+        deficit = row.deficit
+        if (deficit.account_business_cycle != hold.account_business_cycle
+                or deficit.source_store_transaction_id >= source.pk or row.amount > deficit.amount_hundredths):
+            raise ValueError('礼物解冻补差的原缺口或账号周期待核对')
+        platform = row.store_transaction.wallet
+        direct_deficit_debit(deficit, platform)
+        verify_income_repayment(row, platform)
+        movements.update((row.provider_transaction_id, row.store_transaction_id))
+    return movements
+
+
 def _verify_deposit_sources(profile, wallet, rows, platform):
     """Match each provider-side deposit to an identifiable store-side fact."""
     for tx in rows:

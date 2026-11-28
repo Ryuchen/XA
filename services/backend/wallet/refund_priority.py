@@ -7,6 +7,10 @@ from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
 
+class PendingHoldObservation(ValidationError):
+    """The locked worker may be able to complete the commit evidence."""
+
+
 def case_snapshot(case):
     import hashlib
     import json
@@ -62,7 +66,7 @@ def cash_gap_service_is_first(order, share, gaps, permit_order_id, clock):
     return first is None or first[2] == order.pk
 
 
-def cash_gap_service_precedes(profile, available_at, clock, *, recover=False):
+def cash_gap_service_precedes(profile, available_at, clock, *, latest_available_at=None, recover=False):
     """Compare a gift's actual availability to the earliest waiting service."""
     from django.db.models import Q
     from .models import RefundDepositDeficit, RefundDepositRecoveryPermit
@@ -79,7 +83,8 @@ def cash_gap_service_precedes(profile, available_at, clock, *, recover=False):
         raise ValidationError('退款押金缺口账号和补差许可待核对')
     first = _first_ready_cash_gap_service(profile.account_id, profile.user_id, profile.deposit_business_cycle,
                                           gaps, permits[0].order_id if permits else None, clock, recover=recover)
-    return bool(first and _service_precedes_gift(first[0], first[1], available_at))
+    return bool(first and _service_precedes_gift(first[0], first[1], available_at,
+                                               latest_available_at or available_at))
 
 
 def _first_ready_cash_gap_service(account_id, user_id, cycle, gaps, permit_order_id, clock, *, current_order=None,
@@ -205,10 +210,12 @@ def _service_maturity_bounds(order, account_id, cases, eligible_at, clock, *, re
     return lower, upper
 
 
-def _service_precedes_gift(lower, upper, gift_at):
-    if lower <= gift_at < upper:
-        raise ValidationError('主单与礼物收益的成熟先后待核对')
-    return upper <= gift_at
+def _service_precedes_gift(lower, upper, gift_lower, gift_upper):
+    if upper <= gift_lower:
+        return True
+    if gift_upper < lower:
+        return False
+    raise ValidationError('主单与礼物收益的成熟先后待核对')
 
 
 def gift_waiting_behind_service(order, source, first_hold_id, clock):
@@ -216,7 +223,8 @@ def gift_waiting_behind_service(order, source, first_hold_id, clock):
     from .models import IncomeHold, ProviderReport
 
     hold = IncomeHold.objects.select_related('income_transaction__order', 'wallet').get(pk=first_hold_id)
-    if not gift_hold_has_priority_evidence(hold, clock):
+    gift_bounds = _gift_priority_bounds(hold, clock, recover=True)
+    if not gift_bounds:
         return False
     report = ProviderReport.objects.filter(order=order, provider_account_id=source.wallet.account_id,
         provider_id=source.wallet.user_id, status=ProviderReport.Status.APPROVED).first()
@@ -225,18 +233,54 @@ def gift_waiting_behind_service(order, source, first_hold_id, clock):
     cases = [case for case in order.aftersales.all() if applies_to(case, source.wallet.account_id)]
     lower, upper = _service_maturity_bounds(order, source.wallet.account_id, cases,
                                             _service_eligible_at(order, report), clock, recover=True)
-    return _service_precedes_gift(lower, upper, hold.release_at)
+    return _service_precedes_gift(lower, upper, *gift_bounds)
 
 
 def cash_gap_service_precedes_gift_hold(hold, profile, clock, *, recover=False):
-    return bool(gift_hold_has_priority_evidence(hold, clock)
-                and cash_gap_service_precedes(profile, hold.release_at, clock, recover=recover))
+    from django.db.models import Q
+    from .models import RefundDepositDeficit
+
+    owner = Q(profile=profile) | Q(account_id=profile.account_id)
+    if not RefundDepositDeficit.objects.filter(owner, remaining__gt=0).exists():
+        gift_hold_has_priority_evidence(hold, clock)
+        return False
+    try:
+        bounds = _gift_priority_bounds(hold, clock, recover=recover)
+    except PendingHoldObservation:
+        if recover:
+            raise
+        return False  # Let the locked path recover the commit observation.
+    return bool(bounds and cash_gap_service_precedes(profile, bounds[0], clock,
+                latest_available_at=bounds[1], recover=recover))
+
+
+def _gift_priority_bounds(hold, clock, *, recover):
+    order = hold.income_transaction.order
+    if not order or not order.is_gift_snapshot:
+        return None
+    if not gift_hold_has_priority_evidence(hold, clock) and not _uncontested_gift_hold(
+            hold, now=clock.at, allow_resolved=True):
+        raise ValidationError('待补差礼物原付款或冻结凭证待核对')
+    if order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED and not order.aftersales.exists():
+        return hold.release_at, hold.release_at
+
+    from .income_priority_evidence import recover_pending
+    from .settlement_clocks import sample
+
+    identity = clock.evidence['database_identity']
+    try:
+        lower, upper, _ = _hold_maturity_bounds(hold, hold.release_at, clock.at, identity)
+    except PendingHoldObservation:
+        if not recover:
+            raise
+        recover_pending([hold.pk], [order.pk])
+        lower, upper, _ = _hold_maturity_bounds(hold, hold.release_at, sample(fresh=True).at, identity)
+    return lower, upper
 
 
 def gift_hold_has_priority_evidence(hold, clock):
     from orders.gift_wallet_evidence import gift_uses_precise_wallet, precise_gift_history
-    from .income import PRIORITY_GIFT_FREEZE_REMARK
-    from .models import RefundDepositDeficit
+    from .income import PRIORITY_GIFT_FREEZE_REMARK, _require_freeze_clock
     from .money import COIN_HUNDREDTHS
 
     source, freeze = hold.income_transaction, hold.freeze_transaction
@@ -247,10 +291,12 @@ def gift_hold_has_priority_evidence(hold, clock):
         raise ValidationError('待补差礼物收益与订单原记账单位不符')
     if precise and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
         proof = precise_gift_history(order)
-        if (not proof or proof.income.pk != source.pk or proof.provider_net != hold.amount - hold.recovered_amount
-                or hold.released_at or hold.cancelled_at or proof.provider_net <= 0
-                or RefundDepositDeficit.objects.filter(account_id=hold.wallet.account_id, remaining__gt=0).exists()):
-            raise ValidationError('部分退款礼物的剩余冻结或押金补差顺序待核对')
+        if (not proof or proof.income.pk != source.pk or hold.wallet_id != source.wallet_id
+                or proof.provider_net != hold.amount - hold.recovered_amount or proof.provider_net <= 0
+                or hold.released_at or hold.cancelled_at or hold.deposit_amount
+                or hold.initial_deposit_debit_id or hold.initial_deposit_credit_id or hold.created_at > clock.at):
+            raise ValidationError('部分退款礼物的剩余冻结凭证待核对')
+        _require_freeze_clock(hold, clock)
         return True
     valid = _uncontested_gift_hold(hold, now=clock.at)
     if (not valid and precise
@@ -323,6 +369,73 @@ def _uncontested_gift_hold(hold, *, now, allow_resolved=False):
         and (max(clocks) != 0 or freeze.remark == PRIORITY_GIFT_FREEZE_REMARK))
 
 
+def _hold_maturity_bounds(hold, ready_at, now, identity):
+    from django.utils.dateparse import parse_datetime
+    from .income_priority_evidence import valid_priority_bounds
+    from .models import IncomeAfterSaleClosureEvidence
+    from .settlement_clocks import valid_evidence
+
+    def can_observe(evidence):
+        raw = evidence.clock_evidence
+        lower = raw.get('lower') if isinstance(raw, dict) else None
+        return (evidence.upper_at is None and valid_evidence(lower, evidence.lower_at)
+                and lower['database_identity'] == identity and evidence.lower_at <= now)
+
+    opening = IncomeAfterSaleClosureEvidence.objects.filter(hold=hold).first()
+    if opening and can_observe(opening):
+        raise PendingHoldObservation('收益入账提交时间待核对')
+    if (not opening or not opening.upper_at or opening.upper_at > now or not identity
+            or not valid_priority_bounds(opening, identity=identity)):
+        raise ValidationError('收益入账提交时间待核对')
+
+    events = [opening]
+    order = hold.income_transaction.order
+    for case in order.aftersales.all():
+        history = case.history
+        if (not isinstance(history, list) or not history or any(not isinstance(entry, dict) for entry in history)
+                or history[-1].get('status') != case.status
+                or history[-1].get('created_at') != case.created_at.isoformat()
+                or history[-1].get('resolved_at') != (case.resolved_at.isoformat() if case.resolved_at else None)
+                or history[-1].get('operator_id') != case.operator_id
+                or history[-1].get('client_request_id') != case.client_request_id
+                or history[-1].get('affected_provider_account_ids') != case.affected_provider_account_ids
+                or history[-1].get('affected_segment_ids') != case.affected_segment_ids
+                or history[-1].get('addon_payment_id') != case.addon_payment_id):
+            raise ValidationError('多笔可释放收益的售后历史待核对')
+        for entry in history:
+            if (entry.get('status') not in ('RESOLVED', 'REFUNDED', 'PARTIALLY_REFUNDED')
+                    or not order.is_gift_snapshot and not _episode_applies(entry, hold.wallet.account_id)):
+                continue
+            try:
+                opened = parse_datetime(entry.get('created_at', ''))
+                resolved = parse_datetime(entry.get('resolved_at', ''))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError('售后结案时间待核对') from exc
+            if (not opened or not resolved or timezone.is_naive(opened) or timezone.is_naive(resolved)
+                    or resolved < opened or not entry.get('operator_id')):
+                raise ValidationError('售后结案时间待核对')
+            evidence_id = entry.get('income_priority_closure_id')
+            evidence = (IncomeAfterSaleClosureEvidence.objects.filter(
+                pk=evidence_id, case=case, case_opened_at=opened).first() if type(evidence_id) is int else None)
+            if not evidence or not evidence.upper_at or evidence.upper_at > now or not valid_priority_bounds(
+                    evidence, identity=identity):
+                observed = opening.observed_cases
+                if (isinstance(observed, list) and (episode_snapshot(case, entry) in observed
+                        or (entry is history[-1] and case.status != 'OPEN' and case_snapshot(case) in observed))):
+                    evidence = opening
+                elif evidence and can_observe(evidence):
+                    raise PendingHoldObservation('售后结案提交时间待核对')
+                else:
+                    raise ValidationError('售后结案提交时间待核对')
+            events.append(evidence)
+    latest_lower = max(event.lower_at for event in events)
+    latest_upper = max(event.upper_at for event in events)
+    # Evidence writers hold the store money mutex, so event IDs provide
+    # their commit order when the configured deadline has already passed.
+    serial = max(event.pk for event in events) if ready_at <= latest_lower else None
+    return max(ready_at, latest_lower), max(ready_at, latest_upper), serial
+
+
 def earliest_safe_hold(now, wallet_id, *, recover=False):
     """Return a provable earliest due hold, or a reason to leave this wallet pending."""
     from .income import _due_income_candidates
@@ -338,19 +451,21 @@ def earliest_safe_hold(now, wallet_id, *, recover=False):
         .select_related('wallet', 'income_transaction__order')}
     if len(holds) != len(candidates):
         return None, '多笔可释放收益的先后依据待核对'
+    # Their payment times are serialized by the store money mutex through commit.
+    simple_gifts = {hold.pk for hold in holds.values() if _uncontested_gift_hold(hold, now=now)}
+    if len(simple_gifts) == len(candidates):
+        return min(candidates, key=lambda item: (holds[item[0]].release_at, item[0])), ''
+    from .settlement_clocks import require_clock, sample
+
+    observed_at = now
     if recover:
         from .income_priority_evidence import recover_pending
         recover_pending(list(holds), [hold.income_transaction.order_id for hold in holds.values()
                                       if hold.income_transaction.order_id])
-    # Preserve the existing proof for zero-clock gifts: their payment clocks
-    # are serialized by the same store money mutex through commit.
-    if all(_uncontested_gift_hold(holds[item[0]], now=now) for item in candidates):
-        return min(candidates, key=lambda item: (holds[item[0]].release_at, item[0])), ''
+        observed_at = sample(fresh=True).at
     from orders.grab_clock_contract import database_id
-    from django.utils.dateparse import parse_datetime
-    from .income_priority_evidence import valid_priority_bounds
     from .income_priority_evidence import initial_deposit_verified
-    from .models import IncomeAfterSaleClosureEvidence, Transaction
+    from .models import Transaction
     try:
         identity = database_id() if transaction.get_connection().vendor == 'mysql' else None
     except (DatabaseError, ValueError) as exc:
@@ -358,15 +473,25 @@ def earliest_safe_hold(now, wallet_id, *, recover=False):
     candidates_with_bounds = []
     for item in candidates:
         hold = holds[item[0]]
+        if hold.pk in simple_gifts:
+            candidates_with_bounds.append((hold.release_at, hold.release_at, None, item))
+            continue
         source, order = hold.income_transaction, hold.income_transaction.order
         if (not order or not hold.wallet.account_id or source.wallet_id != wallet_id
                 or source.status != Transaction.Status.SUCCESS or source.amount <= 0
                 or source.tx_type not in (Transaction.TxType.GIFT, Transaction.TxType.INCOME)
-                or source.reversal_of_id or source.reversals.exists()
+                or source.reversal_of_id
                 or not initial_deposit_verified(hold) or hold.recovered_amount > hold.amount
                 or source.order_id != order.pk
                 or timezone.is_naive(hold.release_at) or timezone.is_naive(hold.created_at)):
             return None, '多笔可释放收益的先后依据待核对'
+        if order.is_gift_snapshot and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+            if not gift_hold_has_priority_evidence(hold, require_clock(now, scoped_datetime=True)):
+                return None, '部分退款礼物的剩余冻结凭证待核对'
+        elif source.reversals.exists():
+            return None, '多笔可释放收益的先后依据待核对'
+        elif order.is_gift_snapshot and not _uncontested_gift_hold(hold, now=now, allow_resolved=True):
+            return None, '待补差礼物原付款或冻结凭证待核对'
         ready_at = hold.release_at
         if not order.is_gift_snapshot and order.service_clock_version is None:
             from engagement.confirmation import aftersale_deadline
@@ -374,53 +499,12 @@ def earliest_safe_hold(now, wallet_id, *, recover=False):
             if deadline is None or timezone.is_naive(deadline):
                 return None, '服务售后截止时间待核对'
             ready_at = max(ready_at, deadline)
-        lower = upper = ready_at
-        serial = None
-        opening = IncomeAfterSaleClosureEvidence.objects.filter(hold=hold).first()
-        if (not opening or not opening.upper_at or opening.upper_at > now or not identity
-                or not valid_priority_bounds(opening, identity=identity)):
-            return None, '收益入账提交时间待核对'
-        evidence_events = [opening]
-        for case in order.aftersales.all():
-            history = case.history
-            if (not isinstance(history, list) or not history or not isinstance(history[-1], dict)
-                    or history[-1].get('status') != case.status
-                    or history[-1].get('created_at') != case.created_at.isoformat()
-                    or history[-1].get('resolved_at') != (case.resolved_at.isoformat() if case.resolved_at else None)):
-                return None, '多笔可释放收益的售后历史待核对'
-            for entry in history:
-                if not isinstance(entry, dict):
-                    return None, '多笔可释放收益的售后历史待核对'
-                if entry.get('status') not in ('RESOLVED', 'REFUNDED', 'PARTIALLY_REFUNDED'):
-                    continue
-                if not _episode_applies(entry, hold.wallet.account_id):
-                    continue
-                try:
-                    opened = parse_datetime(entry.get('created_at', ''))
-                    resolved = parse_datetime(entry.get('resolved_at', ''))
-                except (TypeError, ValueError):
-                    return None, '售后结案时间待核对'
-                if (not opened or not resolved or timezone.is_naive(opened) or timezone.is_naive(resolved)
-                        or resolved < opened or resolved > now or not entry.get('operator_id')):
-                    return None, '售后结案时间待核对'
-                evidence = IncomeAfterSaleClosureEvidence.objects.filter(
-                    pk=entry.get('income_priority_closure_id'), case=case, case_opened_at=opened).first()
-                if (not evidence or not evidence.upper_at or evidence.upper_at > now
-                        or not valid_priority_bounds(evidence, identity=identity)):
-                    observed = opening.observed_cases
-                    current_snapshot = (entry is history[-1] and case.status != 'OPEN'
-                                        and case_snapshot(case) in observed) if isinstance(observed, list) else False
-                    if (not isinstance(observed, list)
-                            or (episode_snapshot(case, entry) not in observed and not current_snapshot)):
-                        return None, '售后结案提交时间待核对'
-                    evidence = opening
-                evidence_events.append(evidence)
-        lower = max([ready_at, *(event.lower_at for event in evidence_events)])
-        upper = max([ready_at, *(event.upper_at for event in evidence_events)])
-        # Evidence writers hold the store money mutex, so event IDs provide
-        # their commit order when the configured deadline has already passed.
-        serial = max(event.pk for event in evidence_events) if ready_at <= max(
-            event.lower_at for event in evidence_events) else None
+        try:
+            lower, upper, serial = _hold_maturity_bounds(hold, ready_at, observed_at, identity)
+        except PendingHoldObservation:
+            raise
+        except ValidationError as exc:
+            return None, str(exc.detail[0])
         candidates_with_bounds.append((lower, upper, serial, item))
     possible = []
     for current in candidates_with_bounds:

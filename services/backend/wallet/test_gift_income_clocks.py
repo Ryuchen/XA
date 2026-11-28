@@ -307,6 +307,7 @@ class GiftIncomeClocksTest(APITestCase):
         from engagement.models import PointLedger
 
         shop, first, second, bonus = self._precise_gift_wallets()
+        shop_before = shop.balance
         self.gift.price, self.gift.commission_rate = 2007, 7
         self.gift.save(update_fields=['price', 'commission_rate'])
         sent = self.clients[0].post('/api/orders/gifts/send/', {
@@ -425,7 +426,7 @@ class GiftIncomeClocksTest(APITestCase):
         for wallet in (self.boss_wallet, self.provider_wallet, shop):
             wallet.refresh_from_db()
         self.assertEqual((self.boss_wallet.balance, self.provider_wallet.balance,
-                          self.provider_wallet.frozen_amount, shop.balance), expected)
+                          self.provider_wallet.frozen_amount, shop.balance - shop_before), expected)
         first.refresh_from_db()
         second.refresh_from_db()
         bonus.refresh_from_db()

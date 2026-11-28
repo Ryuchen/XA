@@ -111,7 +111,6 @@ def precise_gift_posting(order, *, draft_refund_id=None, posted_refunds=()):
     receipt_ids = {row.customer_transaction_id for row in posted_refunds}
     if any(row.status == Transaction.Status.SUCCESS and (
             (row.reversal_of_id and row.pk not in recovered) or row.tx_type == Transaction.TxType.INCOME
-            or (posted_refunds and row.tx_type in (Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
             or (row.tx_type == Transaction.TxType.REFUND and row.pk not in receipt_ids)) for row in flows):
         return None
     sources = getattr(order, '_gift_wallet_sources', None)

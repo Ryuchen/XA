@@ -437,6 +437,30 @@ class RoiPaymentEventsTest(APITransactionTestCase):
     def test_earlier_timed_gift_repays_first_only_with_its_original_debit_intact(self):
         self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(minutes=-90))
 
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_partially_refunded_gift_repays_before_later_service(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(minutes=-90),
+                                        service_worker_first=True, partial_gift_case='early')
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_late_gift_case_closure_yields_to_already_mature_service(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(minutes=-90),
+                                        service_worker_first=False, partial_gift_case='late')
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_overlapping_gift_and_service_maturity_does_not_reorder_by_worker_time(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(minutes=-90),
+                                        partial_gift_case='overlap')
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_ENFORCE_ENABLED=True,
+                       REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_reopened_partially_refunded_gift_yields_to_the_first_ready_gift(self):
+        self.exercise_native_cash_debit(available=0, gift_after_maturity=timedelta(minutes=-90),
+                                        partial_gift_case='reopened')
+
     def approve_fixture_report(self, order_id, *, complete=False):
         from wallet.models import ProviderReport
 
@@ -454,7 +478,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
 
     def exercise_native_cash_debit(self, *, available, finish=False, preexisting_service=False, admit_recovery=False,
                                    competing_services=False, gift_after_maturity=None, close_priority_case=False,
-                                   service_worker_first=False):
+                                   service_worker_first=False, partial_gift_case=None):
         from club_accounts.services import get_or_create_account_for_legacy_user
         from common.mysql_test_support import mysql_settlement_time
         from engagement.tasks import confirm_due_consumption
@@ -662,7 +686,8 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             maturity = report.submitted_at + timedelta(hours=freeze_hours)
             if earlier_timed_gift:
                 self.exercise_earlier_timed_gift(profile, recipient, gap, existing_id, maturity,
-                                                maturity + gift_after_maturity, service_worker_first)
+                                                maturity + gift_after_maturity, service_worker_first,
+                                                partial_gift_case=partial_gift_case)
                 return
             other = make_provider(deposit_mode='CASH')
             other_account = get_or_create_account_for_legacy_user(other)
@@ -712,19 +737,24 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 hold.refresh_from_db(); recipient.refresh_from_db()
                 self.assertEqual((hold.release_transaction.amount, recipient.balance), (2000, 3290))
 
-    def exercise_earlier_timed_gift(self, profile, recipient, gap, service_id, maturity, paid_at, service_worker_first):
-        from django.db.models import F
+    def exercise_earlier_timed_gift(self, profile, recipient, gap, service_id, maturity, paid_at, service_worker_first, *,
+                                    partial_gift_case=None):
+        from contextlib import nullcontext
+        from django.db.models import F, Q
         from unittest.mock import patch
         from common.mysql_test_support import mysql_settlement_time
         from engagement.tasks import confirm_due_consumption
         from orders.tests.factories import make_service, make_service_category
         from stores.db import transaction
         from wallet.income import release_due_income
-        from wallet.models import IncomeHold, RefundDepositIncomeApplication, SystemConfig
+        from wallet.models import IncomeAfterSaleClosureEvidence, IncomeHold, RefundDepositIncomeApplication, SystemConfig
         from wallet.settlement_clocks import CONFIG_KEY
 
-        SystemConfig.objects.filter(key=CONFIG_KEY).update(
-            value='{"aftersale_hours": 0, "income_freeze_hours": 1, "version": 2}')
+        from json import dumps
+
+        SystemConfig.objects.filter(key=CONFIG_KEY).update(value=dumps({
+            'aftersale_hours': int(bool(partial_gift_case)), 'income_freeze_hours': 1, 'version': 2,
+        }))
         gift = make_service(price=200, service_category=make_service_category(is_gift=True))
         unrelated_hold = None
         with mysql_settlement_time(paid_at):
@@ -733,7 +763,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 'gift_service_id': gift.pk, 'provider_id': profile.account_id, 'expected_amount': 2000,
                 'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': 'roi-earlier-timed-gift',
             }, format='json'))['id']
-            if not service_worker_first:
+            if not service_worker_first and not partial_gift_case:
                 SystemConfig.objects.filter(key=CONFIG_KEY).update(
                     value='{"aftersale_hours": 0, "income_freeze_hours": 3, "version": 3}')
                 additional = make_service(price=2000, commission_rate=0, service_category=gift.service_category)
@@ -743,18 +773,131 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 }, format='json'))['id']
                 unrelated_hold = IncomeHold.objects.get(income_transaction__order_id=additional_order)
         hold = IncomeHold.objects.get(income_transaction__order_id=order_id)
+        remaining = 1500 if partial_gift_case else 2000
+        second_hold = None
+        other_wallet_hold = None
+        case_status = 'PARTIALLY_REFUNDED'
+        if partial_gift_case:
+            with mysql_settlement_time(paid_at + timedelta(minutes=1)):
+                self.login(self.boss)
+                case = self.ok(self.client.post(f'/api/orders/orders/{order_id}/aftersale/', {
+                    'reason': '核对原赠礼实付', 'client_request_id': 'roi-priority-gift-case',
+                }, format='json'))
+            closure_at = paid_at + timedelta(minutes=2)
+            if partial_gift_case == 'late':
+                closure_at = maturity + timedelta(seconds=30)
+            elif partial_gift_case == 'overlap':
+                closure_at = maturity - timedelta(seconds=30)
+            from orders.models import OrderRefund
+
+            closure_at = closure_at.replace(microsecond=0)
+            observer = (patch('wallet.income_priority_evidence._observe') if partial_gift_case == 'overlap'
+                        else nullcontext())
+            with (mysql_settlement_time(closure_at),
+                  patch.object(OrderRefund._meta.get_field('created_at'), '_get_default', return_value=closure_at), observer):
+                self.login(self.staff)
+                quote = self.ok(self.client.get(f'/api/admin/orders/{order_id}/refund-preview/', {
+                    'refund_amount': 500, 'coin_units_per_coin': 100,
+                }))
+                self.assertTrue(quote['eligible'], quote)
+                case_path = f"/api/admin/aftersales/{case['id']}/refund/"
+                refund = {'refund_amount': 500, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                          'resolution': '退回五店币赠礼本金', 'client_request_id': 'roi-priority-gift-refund'}
+                self.assertEqual(self.ok(self.client.post(case_path, refund, format='json'))['status'], 'PARTIALLY_REFUNDED')
+            from orders.financial_lock import lock_order_money
+            from wallet.income_priority_evidence import recover_pending
+
+            # A test clock held at one instant may invalidate the post-commit
+            # elapsed-time proof. Observe the commit before either worker runs.
+            observe_at = maturity + timedelta(seconds=30) if partial_gift_case == 'overlap' else closure_at + timedelta(seconds=1)
+            with mysql_settlement_time(observe_at), transaction.atomic():
+                lock_order_money()
+                recover_pending([hold.pk], [order_id])
+            hold.refresh_from_db()
+            self.assertEqual((hold.amount, hold.recovered_amount), (2000, 500))
+            if partial_gift_case == 'reopened':
+                from club_accounts.services import get_or_create_account_for_legacy_user
+                from orders.tests.factories import make_provider
+                from wallet.models import Wallet
+                from wallet.services import get_wallet
+
+                other = make_provider(deposit_mode='CASH')
+                other_account = get_or_create_account_for_legacy_user(other)
+                other.escort_profile.account = other_account
+                other.escort_profile.save(update_fields=['account'])
+                other_wallet = get_wallet(user=other, account=other_account)
+                Wallet.objects.filter(pk=other_wallet.pk).update(coin_units_per_coin=100)
+                with mysql_settlement_time(paid_at + timedelta(minutes=15)):
+                    self.login(self.boss)
+                    reopened = self.ok(self.client.post(f'/api/orders/orders/{order_id}/aftersale/', {
+                        'reason': '再次核对赠礼金额', 'client_request_id': 'roi-priority-gift-reopened',
+                    }, format='json'))
+                    self.assertEqual(reopened['id'], case['id'])
+                    second_id = self.ok(self.client.post('/api/orders/gifts/send/', {
+                        'gift_service_id': gift.pk, 'provider_id': profile.account_id, 'expected_amount': 2000,
+                        'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': 'roi-second-priority-gift',
+                    }, format='json'))['id']
+                    other_id = self.ok(self.client.post('/api/orders/gifts/send/', {
+                        'gift_service_id': gift.pk, 'provider_id': other_account.pk, 'expected_amount': 2000,
+                        'quantity': 1, 'coin_units_per_coin': 100, 'client_request_id': 'roi-other-wallet-gift',
+                    }, format='json'))['id']
+                second_hold = IncomeHold.objects.get(income_transaction__order_id=second_id)
+                other_wallet_hold = IncomeHold.objects.get(income_transaction__order_id=other_id)
+                closure_at = maturity + timedelta(seconds=30)
+                with mysql_settlement_time(closure_at):
+                    self.login(self.staff)
+                    self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/resolve/", {
+                        'resolution': '核对原回执后结案',
+                    }, format='json'))
+                with mysql_settlement_time(closure_at + timedelta(seconds=1)), transaction.atomic():
+                    lock_order_money()
+                    recover_pending([hold.pk, second_hold.pk], [order_id])
+                case_status = 'RESOLVED'
         self.assertLess(hold.release_at, maturity)
         if unrelated_hold:
             self.assertEqual(unrelated_hold.amount, 20000)
             self.assertGreater(unrelated_hold.release_at, maturity + timedelta(minutes=1))
         with mysql_settlement_time(maturity + timedelta(minutes=1)):
+            if partial_gift_case == 'overlap':
+                confirm_due_consumption()
+                self.assertEqual(release_due_income(), 0)
+                hold.refresh_from_db(); gap.refresh_from_db(); recipient.refresh_from_db()
+                self.assertEqual((hold.released_at, gap.remaining, recipient.balance, recipient.frozen_amount),
+                                 (None, 105, 0, 1500))
+                self.assertFalse(Transaction.objects.filter(order_id=service_id, tx_type='INCOME').exists())
+                return
             if service_worker_first:
                 confirm_due_consumption()
                 gap.refresh_from_db(); recipient.refresh_from_db()
-                self.assertEqual((gap.remaining, recipient.balance, recipient.frozen_amount), (105, 0, 3395))
+                self.assertEqual((gap.remaining, recipient.balance, recipient.frozen_amount), (105, 0, remaining + 1395))
                 service_hold = IncomeHold.objects.get(income_transaction__order_id=service_id)
                 self.assertIsNone(service_hold.released_at)
                 self.assertFalse(RefundDepositIncomeApplication.objects.filter(source_transaction__order_id=service_id).exists())
+            elif partial_gift_case == 'late':
+                self.assertEqual(release_due_income(), 0)
+                gap.refresh_from_db()
+                self.assertEqual(gap.remaining, 105)
+                confirm_due_consumption()
+            elif second_hold:
+                self.assertLess(hold.release_at, second_hold.release_at)
+                self.assertLess(second_hold.release_at, maturity)
+                from orders.models import AfterSale
+
+                with transaction.atomic():
+                    row = AfterSale.objects.get(pk=case['id'])
+                    row.history[-1]['income_priority_closure_id'] = 0
+                    row.save(update_fields=['history'])
+                    self.assertEqual(release_due_income(limit=1), 1)
+                    hold.refresh_from_db(); second_hold.refresh_from_db(); other_wallet_hold.refresh_from_db(); gap.refresh_from_db()
+                    self.assertIsNotNone(other_wallet_hold.released_at)
+                    self.assertEqual((hold.released_at, second_hold.released_at, gap.remaining), (None, None, 105))
+                    transaction.set_rollback(True)
+                self.assertEqual(release_due_income(limit=1), 1)
+                hold.refresh_from_db(); second_hold.refresh_from_db(); gap.refresh_from_db()
+                self.assertIsNone(hold.released_at)
+                self.assertEqual(gap.remaining, 0)
+                application = RefundDepositIncomeApplication.objects.get(source_transaction=second_hold.release_transaction)
+                self.assertEqual((application.applied_amount, application.repayments.get().deficit_id), (105, gap.pk))
             else:
                 with transaction.atomic():
                     Transaction.objects.filter(order_id=order_id, tx_type='GIFT', amount__lt=0).update(
@@ -771,11 +914,32 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                     gap.refresh_from_db(); hold.refresh_from_db(); recipient.refresh_from_db()
                     self.assertEqual((gap.remaining, hold.released_at, recipient.frozen_amount), (105, None, 22000))
                     transaction.set_rollback(True)
-            self.assertGreaterEqual(release_due_income(), 1)
+            released = release_due_income()
+            if not released:
+                self.fail(list(IncomeAfterSaleClosureEvidence.objects.filter(
+                    Q(hold__wallet=recipient) | Q(case__order_id=order_id)
+                ).values('pk', 'hold_id', 'case_id', 'lower_at', 'upper_at', 'clock_evidence')))
             hold.refresh_from_db(); gap.refresh_from_db()
-            self.assertEqual((hold.release_transaction.amount, gap.remaining), (2000, 0))
+            self.assertEqual((hold.release_transaction.amount, gap.remaining), (remaining, 0))
             gift_application = RefundDepositIncomeApplication.objects.get(source_transaction=hold.release_transaction)
-            self.assertEqual((gift_application.applied_amount, gift_application.repayments.get().deficit_id), (105, gap.pk))
+            if partial_gift_case == 'late' or second_hold:
+                self.assertEqual(gift_application.applied_amount, 0)
+            else:
+                self.assertEqual((gift_application.applied_amount, gift_application.repayments.get().deficit_id), (105, gap.pk))
+            if partial_gift_case:
+                self.login(self.staff)
+                self.assertEqual(self.ok(self.client.post(case_path, refund, format='json'))['status'], case_status)
+                if gift_application.applied_amount:
+                    from orders.precise_gift_refunds import posted_gift_refund
+
+                    gift_order = Order.objects.get(pk=order_id)
+                    original = gift_order.refund_records.get(client_request_id=refund['client_request_id'])
+                    self.assertIsNotNone(posted_gift_refund(gift_order, original))
+                    with transaction.atomic():
+                        bad_id = gift_application.repayments.get().provider_transaction_id
+                        Transaction.objects.filter(pk=bad_id).update(amount=-104, balance_after=F('balance_before') - 104)
+                        self.assertIsNone(posted_gift_refund(gift_order, original))
+                        transaction.set_rollback(True)
             confirm_due_consumption()
             release_due_income()
             self.assertEqual((confirm_due_consumption(), release_due_income()), (0, 0))
@@ -785,7 +949,9 @@ class RoiPaymentEventsTest(APITransactionTestCase):
             unrelated_hold.refresh_from_db()
             self.assertIsNone(unrelated_hold.released_at)
         self.assertEqual((service_application.applied_amount, recipient.balance, recipient.frozen_amount,
-                          profile.deposit_paid_hundredths), (0, 3290, 20000 if unrelated_hold else 0, 400000))
+                          profile.deposit_paid_hundredths),
+                         (105 if partial_gift_case == 'late' else 0, remaining + 1290 + (2000 if second_hold else 0),
+                          20000 if unrelated_hold else 0, 400000))
 
     def test_payment_and_negotiated_refund_are_reported_in_their_own_months(self):
         from club_accounts.services import get_or_create_account_for_legacy_user

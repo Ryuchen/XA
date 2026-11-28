@@ -234,6 +234,8 @@ def verify_refunds(order, refunds):
         return None
     releases = list(order.transactions.filter(tx_type=Transaction.TxType.EARNINGS_RELEASE,
                                                status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
+    deposits = set(order.transactions.filter(status=Transaction.Status.SUCCESS, tx_type__in=(
+        Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME)).values_list('pk', flat=True))
     release_receipt = receipt(order, 'HOLD', hold.pk, 'RELEASE')
     if hold.released_at:
         if (exhausted or releases != [hold.release_transaction_id] or not valid_release_transaction(hold)
@@ -244,7 +246,14 @@ def verify_refunds(order, refunds):
                 or hold.released_at < hold.release_at or hold.release_transaction.created_at != hold.released_at
                 or hold.release_transaction.created_at < previous):
             return None
-    elif hold.release_transaction_id or releases or release_receipt:
+        from wallet.refund_deposit import verify_gift_release_repayment
+
+        try:
+            if deposits != verify_gift_release_repayment(hold):
+                return None
+        except ValueError:
+            return None
+    elif hold.release_transaction_id or releases or release_receipt or deposits:
         return None
     return replace(proof, recoveries=tuple(reports))
 
