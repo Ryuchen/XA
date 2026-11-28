@@ -2340,6 +2340,109 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(award_continuations(), 0)
         self.assertEqual(PlatformServiceFeeAccrual.objects.filter(order_id__in=(claim.original_order_id, order.pk)).count(), 2)
 
+    def test_vip_continuation_uses_original_split_and_earns_reward_above_threshold(self):
+        self.exercise_vip_continuation_fee(price=21000, reward_expected=True)
+
+    def test_vip_continuation_uses_deal_for_reward_below_threshold(self):
+        self.exercise_vip_continuation_fee(price=20000, reward_expected=False)
+
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def exercise_vip_continuation_fee(self, *, price, reward_expected):
+        from orders.models import OrderContinuation, OrderContinuationReward
+        from orders.tasks import award_continuations
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True, vip_price=price)
+        original = price * 10
+        deal = original * 9 // 10
+        provider = original * 8 // 10
+        self.assertEqual((order.original_amount, order.amount, order.boss_discount),
+                         (price, deal // 10, (original - deal) // 10))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -deal, 100), ('INCOME', provider, 100), ('SHOP_INCOME', deal - provider, 100)])
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.fee_coin_hundredths), (original, original // 100))
+        detail = self._platform_service_fee_detail(order)
+        self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', original // 100))
+        plan = order.precise_settlement
+        with transaction.atomic():
+            altered = {**plan.vip_discount_terms, 'boss_type_id': plan.vip_discount_terms['boss_type_id'] + 1}
+            type(plan).objects.filter(pk=plan.pk).update(vip_discount_terms=altered)
+            self.assertIsNone(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/platform-service-fee/'))
+                              ['fee_coin_hundredths'])
+            month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+            self.assertIsNone(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+                              ['net_coin_hundredths'])
+            transaction.set_rollback(True)
+        self.assertEqual(award_continuations(), int(reward_expected))
+        self.assertEqual(award_continuations(), 0)
+        claim = OrderContinuation.objects.get(pk=claim_id)
+        if reward_expected:
+            reward = OrderContinuationReward.objects.get(continuation=claim)
+            self.assertEqual((reward.transaction.amount, reward.transaction.coin_units_per_coin), (5000, 100))
+        else:
+            self.assertEqual(claim.reward_state, 'INELIGIBLE')
+            self.assertFalse(OrderContinuationReward.objects.filter(continuation=claim).exists())
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_vip_wallet_checkout_rolls_back_insufficient_principal_and_refunds_prestart(self):
+        from engagement.models import DefaultPaymentSource
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+
+        self.authorize_platform_service_fee_store()
+        self.ok(self.recharge())
+        buyer = get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
+        recipient = get_wallet(account=self.accounts[self.provider.pk], user=self.provider)
+        shop = get_platform_wallet()
+        for wallet in (buyer, recipient, shop):
+            funds = ('balance', 'frozen_amount', 'total_recharge', 'total_gift')
+            for field in funds:
+                setattr(wallet, field, getattr(wallet, field) * 10)
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['coin_units_per_coin', *funds])
+        self._set_vip_price(20000, commission_rate=7)
+        initial = buyer.balance
+        self.login(self.boss)
+        payload = {'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
+                   'support_contact_id': self.card.pk, 'client_request_id': 'vip-precise-cancelled',
+                   'expected_amount': 180000, 'coin_units_per_coin': 100}
+        self.assertNotEqual(self.client.post('/api/orders/create/', payload, format='json').data['code'], 0)
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, initial)
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+
+        self.service.commission_rate = 20
+        self.service.save(update_fields=['commission_rate'])
+        Wallet.objects.filter(pk=recipient.pk).update(coin_units_per_coin=10)
+        self.assertNotEqual(self.client.post('/api/orders/create/', payload, format='json').data['code'], 0)
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, initial)
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+        Wallet.objects.filter(pk=recipient.pk).update(coin_units_per_coin=100)
+        created = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
+        order = Order.objects.get(pk=created['id'])
+        self.assertEqual(order.precise_settlement.paid_amount, 180000)
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}'
+        quote = self.ok(self.client.get(f'{path}/refund-preview/'))
+        payload = {'reason': '折扣订单未开工全退', 'plan_token': quote['plan_token'],
+                   'client_request_id': 'vip-precise-prestart-refund'}
+        actual = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        replay = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        self.assertEqual(actual['refund_summary']['records'], replay['refund_summary']['records'])
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -180000, 100), ('REFUND', 180000, 100)])
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        self.assertEqual((source.amount, source.refunded_amount), (180000, 180000))
+        buyer.refresh_from_db()
+        self.assertEqual(buyer.balance, initial)
+        self.assertFalse(order.platform_service_fees.exists())
+
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_single_addon_settles_actual_principal_and_original_commission(self):
@@ -2772,7 +2875,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
         return order, payment
 
-    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False):
+    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False, vip_price=None):
         from wallet.models import get_platform_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -2795,14 +2898,20 @@ class MaturedSettlementRealTest(APITestCase):
                 for field in fields:
                     setattr(wallet, field, getattr(wallet, field) * 10)
                 wallet.save(update_fields=['coin_units_per_coin', *fields])
-        self.service.price = 18900
-        self.service.save(update_fields=['price'])
+        if vip_price is not None:
+            tier = self._set_vip_price(vip_price, commission_rate=20)
+        else:
+            self.service.price = 18900
+            self.service.save(update_fields=['price'])
         self.login(self.boss)
         data = self.ok(self.client.post('/api/orders/create/', {
             'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
             'support_contact_id': self.card.pk, 'client_request_id': 'precise-continuation-order',
         }, format='json'))
         order = Order.objects.get(pk=data['id'])
+        if vip_price is not None:
+            type(tier).objects.filter(pk=tier.pk).update(discount_rate=100)
+            type(self.service).objects.filter(pk=self.service.pk).update(commission_rate=40)
         path = f'/api/orders/orders/{order.pk}/continuation/'
         claim = self.ok(self.client.post(path, {'original_order_id': original.pk,
             'client_request_id': 'precise-continuation-submit'}, format='json'))
@@ -2820,6 +2929,21 @@ class MaturedSettlementRealTest(APITestCase):
             'decision': 'VERIFIED', 'note': '核对已完成的原服务与续单', 'client_request_id': 'precise-continue-review',
         }, format='json'))
         return order, path, claim['id']
+
+    def _set_vip_price(self, price, *, commission_rate):
+        from engagement.services import config
+        from orders.tests.factories import make_boss_type
+
+        operation = config()
+        operation.vip_enabled = True
+        operation.save(update_fields=['vip_enabled'])
+        tier = make_boss_type(name='隔离会员九折', discount_rate=90)
+        buyer = self.accounts[self.boss.pk]
+        buyer.boss_type = tier
+        buyer.save(update_fields=['boss_type'])
+        self.service.price, self.service.commission_rate = price, commission_rate
+        self.service.save(update_fields=['price', 'commission_rate'])
+        return tier
 
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True)
     def test_precise_default_principal_continuation_pays_one_exact_reward(self):

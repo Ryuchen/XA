@@ -67,7 +67,7 @@ def _ordinary_shape(order):
 def check_new_handoff(order, plan, assignments, profile):
     from .precise_settlement import verify_plan
 
-    if (not _ordinary_shape(order) or profile.deposit_mode != 'CASH'
+    if (not _ordinary_shape(order) or plan.vip_discount_terms is not None or profile.deposit_mode != 'CASH'
             or profile.deposit_paid < profile.effective_deposit_required
             or not Wallet.objects.filter(account_id=profile.account_id, user_id=profile.user_id,
                                           coin_units_per_coin=COIN_HUNDREDTHS, is_active=True).exists()):

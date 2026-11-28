@@ -86,7 +86,7 @@ def verify_pending_plan(proposal, *, refunded_before=None):
 
 def _original_provider(order, intent, plan):
     shares = list(plan.shares.all()[:2])
-    if (order.required_provider_count != 1 or order.service_clock_version is None
+    if (order.required_provider_count != 1 or order.service_clock_version is None or plan.vip_discount_terms is not None
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.refund_records.exists()
             or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()

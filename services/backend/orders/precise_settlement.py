@@ -15,10 +15,10 @@ from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettl
 from .settlement import SettlementError, compute_provider_income
 
 
-def _ordinary_service(order):
+def _ordinary_service(order, *, vip_discount=False):
     expected_mode = {1: order.EscortMode.SINGLE, 2: order.EscortMode.DOUBLE}.get(order.required_provider_count)
     return bool(expected_mode and order.escort_mode == expected_mode and order.amount > 0
-        and order.amount == order.original_amount and not order.experience_kind and not order.is_gift_snapshot
+        and (order.amount == order.original_amount or vip_discount) and not order.experience_kind and not order.is_gift_snapshot
         and not order.inviter_id and not order.inviter_account_id and not order.inviter_commission
         and not order.source_order_id and (order.funding_terms is None or uses_precise_funding(order)))
 
@@ -45,10 +45,10 @@ def legacy_wallet_conversion_supported(order, assignments):
         or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists())
 
 
-def capture_selected_service(order, payment, *, fixed_rule=None):
+def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=False):
     """The order, owner payment and selected assignments share one transaction."""
     count = order.required_provider_count
-    if payment.coin_units_per_coin != COIN_HUNDREDTHS or not _ordinary_service(order):
+    if payment.coin_units_per_coin != COIN_HUNDREDTHS or not _ordinary_service(order, vip_discount=vip_discount):
         return
     assignments = list(order.providers.select_related('provider_account').order_by('pk'))
     mode = 'FIXED' if fixed_rule else 'PERCENT'
@@ -57,11 +57,19 @@ def capture_selected_service(order, payment, *, fixed_rule=None):
             or row.provider_business_cycle != row.provider_account.business_cycle for row in assignments)):
         return
     units = payment.coin_units_per_coin
+    vip_terms = None
+    if vip_discount:
+        from .precise_vip_discount import capture_terms
+
+        if count != 1 or fixed_rule:
+            raise SettlementError('会员折扣百分位分账须使用原单陪比例抽成')
+        vip_terms = capture_terms(order, payment, assignments[0])
     shares = []
     for row in assignments:
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
         fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if fixed_rule else 0
-        income = compute_provider_income(base, mode, row.commission_rate, fixed)
+        income = (vip_terms['provider_coin_hundredths'] if vip_terms else
+                  compute_provider_income(base, mode, row.commission_rate, fixed))
         share = OrderPreciseSettlementShare(assignment=row, provider_id=row.provider_id,
             provider_account_id=row.provider_account_id, provider_business_cycle=row.provider_business_cycle,
             settlement_base=base, commission_type=mode, commission_rate=row.commission_rate,
@@ -81,7 +89,7 @@ def capture_selected_service(order, payment, *, fixed_rule=None):
     if shop_income < 0:
         raise SettlementError('百分位原本金不足以覆盖陪玩收益')
     plan = OrderPreciseSettlement.objects.create(order=order, payment=payment, paid_amount=paid,
-        shop_income=shop_income, coin_units_per_coin=units)
+        shop_income=shop_income, coin_units_per_coin=units, vip_discount_terms=vip_terms)
     for share in shares:
         share.settlement = plan
     OrderPreciseSettlementShare.objects.bulk_create(shares)
@@ -190,7 +198,9 @@ def verify_plan(order, plan, assignments, *, clock=None):
     hourly = posted_return(order) if order.refund_records.exists() else None
     returned = hourly[1]['refund_amount'] if hourly else 0
     commissioned_hourly = bool(hourly and hourly[0].assignment.commission_rate)
-    if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS or not _ordinary_service(order)
+    vip_discount = plan.vip_discount_terms is not None
+    if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS
+            or not _ordinary_service(order, vip_discount=vip_discount)
             or (not hourly and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
@@ -199,6 +209,11 @@ def verify_plan(order, plan, assignments, *, clock=None):
     if not hourly and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
             Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
+    vip_terms = None
+    if vip_discount:
+        from .precise_vip_discount import verify_terms
+
+        vip_terms = verify_terms(order, plan, assignments)
     from .precise_prestart_handoff import verified_versions
     all_shares = list(plan.shares.select_related('income_transaction__wallet', 'provider_account', 'handoff',
                                                 'transfer_event').order_by('assignment_id', 'version'))
@@ -238,12 +253,14 @@ def verify_plan(order, plan, assignments, *, clock=None):
         share = shares[row.pk]
         base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
         fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if row.commission_type == 'FIXED' else 0
+        provider_income = (vip_terms['provider_coin_hundredths'] if vip_terms else
+                           compute_provider_income(base, share.commission_type, share.commission_rate, fixed))
         if (row.released_at or row.commission_type != share.commission_type or row.settlement_base * count != order.amount
                 or (row.provider_id, row.provider_account_id, row.provider_business_cycle, row.commission_rate, base)
                 != (share.provider_id, share.provider_account_id, share.provider_business_cycle, share.commission_rate,
                     share.settlement_base)
                 or share.commission_fixed != fixed
-                or share.provider_income != compute_provider_income(base, share.commission_type, share.commission_rate, fixed)
+                or share.provider_income != provider_income
                 or row.settled_at != share.posted_at):
             raise SettlementError('百分位分账与原陪玩席位或抽成不一致')
         if share.commission_type == 'FIXED':

@@ -1299,11 +1299,14 @@ class CreateOrderView(APIView):
                     raise rest_serializers.ValidationError(str(exc)) from exc
             elif units != LEGACY_COIN_UNITS and not points_quote:
                 from .precise_settlement import capture_selected_service
+                vip_discount = bool(not funding_allocated and len(provider_accounts) == 1 and not fixed_precise
+                    and order.boss_discount and not (order.promo_discount or order.coupon_discount or locked_coupon
+                                                      or order.promotion_id))
                 try:
-                    plan = capture_selected_service(order, payment, fixed_rule=fixed_rule)
+                    plan = capture_selected_service(order, payment, fixed_rule=fixed_rule, vip_discount=vip_discount)
                 except SettlementError as exc:
                     raise rest_serializers.ValidationError(str(exc)) from exc
-                if (precise_provider is not None or fixed_precise) and plan is None:
+                if (precise_provider is not None or fixed_precise or vip_discount) and plan is None:
                     raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
             if units != LEGACY_COIN_UNITS:

@@ -11,6 +11,7 @@ class OrderPreciseSettlement(models.Model):
     coin_units_per_coin = models.PositiveSmallIntegerField(default=COIN_HUNDREDTHS, editable=False)
     paid_amount = models.PositiveBigIntegerField()
     shop_income = models.PositiveBigIntegerField()
+    vip_discount_terms = models.JSONField(null=True, editable=False)
     shop_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                             null=True, blank=True, related_name='+')
     finalized_handoff = models.OneToOneField('orders.OrderPrestartHandoff', on_delete=models.PROTECT,
