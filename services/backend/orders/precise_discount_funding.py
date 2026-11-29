@@ -103,17 +103,24 @@ def _funded_partial_execution(order):
 
 def _funded_team_execution(order):
     from .models import NegotiationExecution
-    from .precise_team_negotiation import linked_rounds, required_team_funding, team_rebalances_funding
+    from .precise_team_negotiation import covers_both_seats, linked_rounds, required_team_funding, team_rebalances_funding
     from .staff_grab_funding import marked
 
     if (not marked(order) or order.required_provider_count != 2
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
+            or order.payment_status not in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED)):
         return None
     last = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
         proposal__status='ACCEPTED', termination_processed_at__isnull=False).select_related(
         'refund', 'proposal').order_by('-refund__created_at', '-refund_id').first()
-    if last and (required_team_funding(last.proposal.precise_basis) or team_rebalances_funding(last.proposal.precise_basis)):
+    if not last:
+        return None
+    basis = last.proposal.precise_basis
+    required, rebalanced = required_team_funding(basis), team_rebalances_funding(basis)
+    if order.payment_status == order.PaymentStatus.REFUNDED and (order.status != order.Status.COMPLETED
+            or last.refund.amount != order.amount or not covers_both_seats(basis) or required or not rebalanced):
+        return None
+    if required or rebalanced:
         linked_rounds(last)
         return last
     return None
@@ -227,7 +234,9 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
         team = staff_team_basis(basis)
         staff_basis = basis['team']['staff_grab'] if team else basis['staff_grab']
         required = required_team_funding(basis) if team else basis['partial_refund'].get('required_after_refund', staff_basis['shortfall'])
-        if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
+        full_team_refund = team and staff_agreement.refund.amount == order.amount and required == 0
+        expected_status = order.PaymentStatus.REFUNDED if full_team_refund else order.PaymentStatus.PARTIALLY_REFUNDED
+        if (order.payment_status != expected_status
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
                 or SNAPSHOT_KEY in staff_agreement.refund.benefit_effects
                 or not team and OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()
@@ -342,9 +351,11 @@ def funding_status_locked(order, *, allow_finalized):
             return verify_complete_release(order, order.refund_records.get())
         except (SettlementError, ValidationError) as exc:
             raise PointsFundingPlanError('客服抢单的原补资释放待核对') from exc
-    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+    if order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED):
         if negotiated_release(order):
             raise PointsFundingPlanError('退款后保留的补资已分配，不能继续新增')
+        if order.payment_status == order.PaymentStatus.REFUNDED and not allow_finalized:
+            raise PointsFundingPlanError('订单已全额退款，不能继续分配补资')
         from .negotiation_execution import verify_execution
         from .negotiation_termination import verify_termination_evidence
 

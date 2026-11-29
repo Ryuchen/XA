@@ -65,11 +65,12 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     from .staff_grab_funding import marked, team_agreement_basis, verified_shortfall
 
     staff = marked(order)
+    full = staff and len(scope) == 2 and requested == order.amount and previous is None
     if (not _ordinary_service(order) or (order.funding_terms is not None and not staff) or not order.requires_boss_selection
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
             or not order.in_service_at or not order.business_cycle or len(scope) not in (1, 2) or len(assignments) != 2
-            or not 0 < requested < order.amount or not plan or plan.coin_units_per_coin != COIN_HUNDREDTHS
+            or not (0 < requested < order.amount or full) or not plan or plan.coin_units_per_coin != COIN_HUNDREDTHS
             or plan.discount_terms or plan.vip_discount_terms or plan.finalized_handoff_id
             or plan.finalized_at or plan.shop_transaction_id
             or hasattr(order, 'reservation') or order.room_required_snapshot
@@ -197,7 +198,10 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     before_round = convert_coin_units(previous.refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if previous else 0
     old_principal = max(principal - before_round, 0)
     promo_return = max(returned - old_principal, 0) if staff else 0
-    revision = {'required_after_refund': shortfall - max(0, before_round - principal) - promo_return} if promo_return else {}
+    if full:
+        revision = {'required_after_refund': 0}
+    else:
+        revision = {'required_after_refund': shortfall - max(0, before_round - principal) - promo_return} if promo_return else {}
     if revision and revision['required_after_refund'] < 0:
         raise ValidationError('客服双陪退回赠送或赔付后的净补资待核对')
     if len(scope) == 2:
@@ -215,10 +219,12 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             provider_terms.append({'account_id': seat['account_id'], 'original_income_units': seat['income'],
                 'retained_units': max(0, seat['income'] - charge),
                 'additional_units': max(0, charge - seat['income']), 'burden_units': charge})
+        provider_income = sum(seat['income'] for seat in seats)
+        shop_income = returned - provider_income if full else plan.shop_income
         return {**common, 'scope': list(scope),
             'team': {'version': 3, 'seats': seats, 'customer_business_cycle': order.business_cycle,
                 'provider_terms': provider_terms, 'rounding_to_store_units': burden.rounding_to_store_units, **staff_terms},
-            'partial_refund': {'provider_income': sum(seat['income'] for seat in seats), 'shop_income': plan.shop_income,
+            'partial_refund': {'provider_income': provider_income, 'shop_income': shop_income,
                 'retained_income': sum(row['retained_units'] for row in provider_terms),
                 'refund_hundredths': returned, **revision}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
@@ -545,11 +551,12 @@ def verify_both_seats_money(order, execution, basis):
     terms = team['provider_terms']
     seats = {seat['account_id']: seat for seat in team['seats']}
     shares = list(execution.shares.select_related('assignment').order_by('account_id'))
+    expected_status = order.PaymentStatus.REFUNDED if refund.amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     if (len(shares) != 2 or execution.proposal.provider_terms != terms
             or execution.rounding_to_store_units != team['rounding_to_store_units']
             or not staff_team_basis(basis) and (refund.recovered_amount or refund.deposit_deficits.exists())
             or refund.recovered_coin_units_per_coin != COIN_HUNDREDTHS or execution.inviter_transaction_id
-            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
+            or order.payment_status != expected_status or not order.refunded_at
             or execution.finalized_at != order.settled_at or (order.consumption_confirmed_at and not execution.finalized_at)
             or not execution.accepted_at <= refund.created_at <= tx.created_at <= execution.created_at
             or not _exact_credit(tx, order, Transaction.TxType.REFUND, basis['partial_refund']['refund_hundredths'], refund.created_at)
