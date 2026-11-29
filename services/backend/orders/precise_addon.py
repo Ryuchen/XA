@@ -359,7 +359,7 @@ def verify_purchase(order, intent, wallet, *, lock):
         share = _original_provider(order, intent, plan)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
         if uses_precise_funding(order):
-            if not _principal_intent(intent) or plan.payment.wallet_id != wallet.pk or verify_selected_sources(
+            if plan.payment.wallet_id != wallet.pk or verify_selected_sources(
                     order, plan.payment, lock=lock)['PREPAID'] != -plan.payment.amount:
                 raise ValidationError('主单原本金来源待核对')
         else:

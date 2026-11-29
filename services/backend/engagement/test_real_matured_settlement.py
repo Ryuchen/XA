@@ -3405,6 +3405,15 @@ class MaturedSettlementRealTest(APITestCase):
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_mixed_addon_refunds_all_original_sources_across_case_rounds(self):
+        self._verify_mixed_addon_across_case_rounds()
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_selected_principal_main_and_mixed_addon_keep_separate_refund_basis(self):
+        self._verify_mixed_addon_across_case_rounds(selected_main=True)
+
+    def _verify_mixed_addon_across_case_rounds(self, *, selected_main=False):
         from rest_framework.exceptions import ValidationError
         from console.payroll_refund_performance import monthly_payment_refund_events
         from console.roi_period import _verified_addon_costs, period_revenue, service_payment_cost
@@ -3414,7 +3423,8 @@ class MaturedSettlementRealTest(APITestCase):
         from stores.db import transaction
 
         self.authorize_platform_service_fee_store()
-        order, payment, buyer, recipient, shop, payment_path, paid = self._buy_precise_addon(mixed=True)
+        order, payment, buyer, recipient, shop, payment_path, paid = self._buy_precise_addon(
+            mixed=True, selected_main=selected_main)
         path = f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
         episodes = [
             (500, [('PREPAID', 1), ('PREPAID', 499)], 50, 0),
