@@ -413,11 +413,22 @@ def verify_execution(execution):
         raise ValidationError('协商退款分摊记录不完整')
     by_assignment = {row.assignment_id: row for row in rows}
     matched = set()
+    team = (proposal.precise_basis or {}).get('team')
+    if team and [item.get('share_id') for item in allocations if isinstance(item, dict)] != [
+            seat['assignment_id'] for seat in team['seats']]:
+        raise ValidationError('双陪原退款分摊的席位待核对')
     for item in allocations:
         if not isinstance(item, dict):
             raise ValidationError('协商退款分摊记录已变化')
         share = by_assignment.get(item.get('share_id'))
         if not share:
+            if team:
+                seat = next((seat for seat in team['seats'] if seat['assignment_id'] == item.get('share_id')), None)
+                if not seat or item != {'key': f'provider:{seat["assignment_id"]}', 'role': 'PROVIDER',
+                        'account_id': seat['account_id'], 'user_id': seat['user_id'], 'share_id': seat['assignment_id'],
+                        'entitlement': seat['income'], 'amount': 0, 'retained': seat['income'], 'settled': False,
+                        'coin_units_per_coin': COIN_HUNDREDTHS}:
+                    raise ValidationError('双陪未受影响席位的原分摊待核对')
             continue  # An unaffected participant may subsequently transfer.
         assignment = share.assignment
         term = terms[share.account_id]
@@ -560,12 +571,13 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
 
     affected = {item['account_id']: item for item in proposal.provider_terms}
     from .addon_main_deduction import deductions_at
+    from .precise_team_negotiation import original_income
     prior_addon_deductions = deductions_at(order)
     allocations = []
     for assignment in order.providers.select_for_update().order_by('pk'):
         term = affected.get(assignment.provider_account_id)
         amount = term['burden_units'] if term else 0
-        income = assignment.provider_income - prior_addon_deductions.get(assignment.provider_account_id, 0)
+        income = original_income(proposal.precise_basis, assignment) - prior_addon_deductions.get(assignment.provider_account_id, 0)
         allocations.append({'key':f'provider:{assignment.pk}', 'role':'PROVIDER',
             'account_id':assignment.provider_account_id, 'user_id':assignment.provider_id,
             'share_id':assignment.pk, 'entitlement':term['original_income_units'] if term else income, 'amount':amount,

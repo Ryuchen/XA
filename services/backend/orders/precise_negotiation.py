@@ -72,7 +72,7 @@ def cash_deposit_recovery_allowed(order, basis):
 
 def agreement_cycles(basis):
     return (basis.get('selected_principal') or basis.get('fixed_commission')
-            or basis.get('vip_renewal') or basis.get('ordinary_discount')) if isinstance(basis, dict) else None
+            or basis.get('vip_renewal') or basis.get('ordinary_discount') or basis.get('team')) if isinstance(basis, dict) else None
 
 
 def discounted_full_wallet_key(basis):
@@ -132,7 +132,7 @@ def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_fiel
     return result
 
 
-def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None):
+def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None, scope=()):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
@@ -142,6 +142,11 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
 
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     assignments = list(order.providers.order_by('pk'))
+    if order.required_provider_count == 2:
+        from .precise_team_negotiation import basis_for as team_basis
+
+        return team_basis(order, plan, assignments, scope, refund=refund,
+                          requested=refund.amount if refund else refund_amount or 0, lock=lock)
     if (not plan or len(assignments) != 1 or order.required_provider_count != 1
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -311,7 +316,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
 def preview(order, scope, amount, *, lock):
     if not 0 < amount <= order.amount or amount % LEGACY_COIN_UNITS:
         raise ValidationError('百分位协商退款须为不超过原实付的整数店币')
-    basis = basis_for(order, lock=lock, refund_amount=amount)
+    basis = basis_for(order, lock=lock, refund_amount=amount, scope=scope)
     if scope != [basis['scope']]:
         raise ValidationError('受影响的陪玩与原分账不一致')
     term_units = terms_unit(basis)
@@ -371,6 +376,9 @@ def verify_refund(execution, *, lock_sources=True):
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
     exact = exact_terms(proposal.precise_basis)
+    team = proposal.precise_basis.get('team') if isinstance(proposal.precise_basis, dict) else None
+    if team:
+        from .precise_team_negotiation import verified_posted_ids
     if recorded(order):
         if not lock_sources and not (is_mixed_full_refund(proposal.precise_basis)
                                      or releases_funding_after_partial_refund(proposal.precise_basis)):
@@ -392,7 +400,7 @@ def verify_refund(execution, *, lock_sources=True):
         share = shares[0]
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
     basis = basis_for(order, lock=lock_sources, refund=refund, settlement_transactions=settlement_transactions,
-                      proposal_at=proposal.created_at)
+                      proposal_at=proposal.created_at, scope=proposal.affected_accounts)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
     selected = basis.get('selected_principal')
@@ -407,6 +415,8 @@ def verify_refund(execution, *, lock_sources=True):
             or (effects.get(ORDINARY_DISCOUNT_REFUND_VERSION) != discount['version'] if discount
                 else ORDINARY_DISCOUNT_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
+    if team:
+        settlement_transactions += tuple(verified_posted_ids(order, execution, share))
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     wallet_key = discounted_full_wallet_key(basis)
     wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE} & effects.keys()
@@ -501,7 +511,7 @@ def verify_refund(execution, *, lock_sources=True):
                 verify(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE', execution.finalized_at, clock)
             except SettlementError as exc:
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
-        elif shop or share.income_transaction_id or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
+        elif shop or (not team and share.income_transaction_id) or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
             raise ValidationError('百分位协商未成熟时出现门店流水')
         if (basis.get('partial_refund') or fixed or selected or deposit or vip or discount) and order.transactions.exclude(
                 pk__in={basis['payment_id'], *expected_refund_ids, *deposit_ids, *settlement_transactions}).exists():
@@ -613,7 +623,7 @@ def _verified_share_under_money_lock(order):
     share = shares[0]
     if receipt.finalized_at:
         _verify_settled_assignment(order, receipt, share.assignment, share, share.settled_report)
-    elif share.settled_at or share.assignment.settled_at:
+    elif not receipt.proposal.precise_basis.get('team') and (share.settled_at or share.assignment.settled_at):
         raise ValidationError('陪玩和整单结算凭证待核对')
     return share
 

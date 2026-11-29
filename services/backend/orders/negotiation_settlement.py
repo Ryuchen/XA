@@ -330,8 +330,11 @@ def negotiated_aftersale_start(order, execution, assignment, share):
 def _verify_settled_assignment(order, execution, assignment, share, report):
     """Verify one already-paid share without releasing another participant."""
     from .services import missing_report_evidence
+    from .precise_team_negotiation import original_income, verify_person_credit
     account_id, user_id = assignment.provider_account_id, assignment.provider_id
-    amount = share.retained_income if share else assignment.provider_income
+    basis = execution.proposal.precise_basis
+    team = (basis or {}).get('team')
+    amount = share.retained_income if share else original_income(basis, assignment)
     if not assignment.settled_at or not report or not report.submitted_at:
         raise SettlementError('陪玩结算凭证不完整')
     if (report.status != ProviderReport.Status.APPROVED or report.provider_id != user_id
@@ -356,9 +359,12 @@ def _verify_settled_assignment(order, execution, assignment, share, report):
         from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
         wallet_units = (COIN_HUNDREDTHS if execution.refund_id and requires_cutover_proof(
             execution.refund, execution=execution) else share.coin_units_per_coin)
-        _check_credit(share.income_transaction, order=order,
-                      amount=convert_coin_units(amount, share.coin_units_per_coin, wallet_units),
-                      account_id=account_id, user_id=user_id, units=wallet_units)
+        if team:
+            verify_person_credit(order, assignment, report, share.income_transaction, amount, team)
+        else:
+            _check_credit(share.income_transaction, order=order,
+                          amount=convert_coin_units(amount, share.coin_units_per_coin, wallet_units),
+                          account_id=account_id, user_id=user_id, units=wallet_units)
         from wallet.refund_recovery_order import tracking_enabled
         if tracking_enabled():
             from wallet.models import RefundDepositRecoveryPermit
@@ -391,7 +397,11 @@ def _verify_settled_assignment(order, execution, assignment, share, report):
         if (len(credits) != (1 if amount else 0)
                 or evidence.get('income_transaction_id') != (credits[0].pk if credits else None)):
             raise SettlementError('未受影响陪玩的结算流水待核对')
-        _check_credit(credits[0] if credits else None, order=order, amount=amount, account_id=account_id, user_id=user_id)
+        credit = credits[0] if credits else None
+        if team:
+            verify_person_credit(order, assignment, report, credit, amount, team)
+        else:
+            _check_credit(credit, order=order, amount=amount, account_id=account_id, user_id=user_id)
 
 
 def report_settlement_snapshot(report):
@@ -577,7 +587,12 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     unaffected_keys = {str(row.pk) for row in rows if row.provider_account_id not in by_account}
     if set(execution.unaffected_report_evidence) - unaffected_keys:
         raise SettlementError('未受影响陪玩的报单凭证异常')
-    unaffected_income = sum(row.provider_income for row in rows if row.provider_account_id not in by_account)
+    from .precise_team_negotiation import original_income
+    basis = execution.proposal.precise_basis
+    team = (basis or {}).get('team')
+    unaffected_income = sum(original_income(basis, row) for row in rows if row.provider_account_id not in by_account)
+    if not team:
+        unaffected_income = convert_coin_units(unaffected_income, LEGACY_COIN_UNITS, burden_units)
     net_funding = convert_coin_units(order.amount - refund_amount, LEGACY_COIN_UNITS, burden_units)
     selected_principal = (execution.proposal.precise_basis or {}).get('selected_principal')
     if selected_principal and selected_principal['version'] in (2, 4):
@@ -603,15 +618,15 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         if not funding.fully_funded:
             return []
         net_funding += funding.allocated
-    if (sum(row.retained_income for row in affected) + net_store_income + convert_coin_units(
-            unaffected_income + net_inviter_commission + execution.rounding_to_store_units,
+    if (sum(row.retained_income for row in affected) + net_store_income + unaffected_income + convert_coin_units(
+            net_inviter_commission + execution.rounding_to_store_units,
             LEGACY_COIN_UNITS, burden_units) != net_funding + recovered_amount):
         raise SettlementError('协商退款后的收益不守恒')
     from .aftersale_scope import applies_to
     open_cases = list(order.aftersales.filter(status='OPEN'))
     reports = {row.provider_account_id: row for row in order.provider_reports.select_for_update().filter(
         provider_account_id__in=[row.provider_account_id for row in rows])}
-    discount_clock = clock if (execution.proposal.precise_basis or {}).get('ordinary_discount') else None
+    posting_clock = clock if team or (basis or {}).get('ordinary_discount') else None
     now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:
         return []
@@ -623,7 +638,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         if LegacyAccountMap.objects.filter(account_id=account_id, legacy_user_id=user_id).count() != 1:
             raise SettlementError('陪玩结算身份待核对')
         share = by_account.get(account_id)
-        amount = share.retained_income if share else assignment.provider_income
+        amount = share.retained_income if share else original_income(basis, assignment)
         if assignment.settled_at:
             _verify_settled_assignment(order, execution, assignment, share, reports.get(account_id))
             continue
@@ -661,7 +676,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                 raise SettlementError('陪玩百分位收益、押金或钱包归属待核对')
         income = _credit(order, amount=convert_coin_units(amount, burden_units, wallet_units), kind='INCOME',
             remark=f'订单收入：{order.order_no}', event='order.settle.negotiated', trace_id=trace_id,
-            account_id=account_id, user_id=user_id, units=wallet_units, posting_clock=discount_clock)
+            account_id=account_id, user_id=user_id, units=wallet_units, posting_clock=posting_clock)
         if wallet_units == COIN_HUNDREDTHS:
             if income:
                 from wallet.notifier import notify_wallet_update
@@ -670,6 +685,10 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             hold_provider_income(income, profile=profile, hold_hours=0,
                                  deposit_percent=order.service_deposit_percent, apply_without_hold=True)
         assignment.settled_at = now; assignment.save(update_fields=['settled_at'])
+        if team:
+            from wallet.settlement_clocks import record
+            seat = next(seat for seat in team['seats'] if seat['assignment_id'] == assignment.pk)
+            record(order, 'PRECISE_SHARE', seat['share_id'], 'PERSON', clock)
         if share:
             share.settled_at = now; share.income_transaction = income
             share.settled_report = report; share.report_submitted_at = report.submitted_at
@@ -719,7 +738,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                         remaining=net_inviter_commission)
             execution.shop_transaction = _credit(order, amount=wallet_store_income,
                 kind='SHOP_INCOME', remark=f'平台收入：{order.order_no}', event='order.settle.platform',
-                trace_id=trace_id, platform=True, units=wallet_units, posting_clock=discount_clock)
+                trace_id=trace_id, platform=True, units=wallet_units, posting_clock=posting_clock)
             execution.rounding_transaction = _credit(order, amount=execution.rounding_to_store_units,
                 kind='SHOP_INCOME', remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding',
                 trace_id=trace_id, platform=True)

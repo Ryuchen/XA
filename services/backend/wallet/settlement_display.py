@@ -327,9 +327,13 @@ def precise_order_income(order):
     refunded = _precise_refunded_share(order)
     if refunded:
         from orders.precise_negotiation import exact_terms
-        terms = exact_terms(refunded.execution.proposal.precise_basis)
+        basis = refunded.execution.proposal.precise_basis
+        terms = exact_terms(basis)
+        provider_total = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
+        if team := basis.get('team'):
+            provider_total += sum(seat['income'] for seat in team['seats'] if seat['account_id'] != refunded.account_id)
         data = {'coin_units_per_coin': COIN_HUNDREDTHS,
-                'provider_income': convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS),
+                'provider_income': provider_total,
                 'shop_income': terms['shop_income'] if terms else 0}
         if terms and 'required_after_refund' in terms:
             data['settlement_store_funding'] = terms['required_after_refund'] if refunded.settled_at else None
@@ -403,6 +407,18 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount if known else None,
                 'posted_income': amount if known and refunded.settled_at else None,
                 'posted_at': refunded.settled_at if known else None}
+    if refunded and (team := refunded.execution.proposal.precise_basis.get('team')):
+        from .reporting import report_has_valid_order_share
+
+        seat = next((seat for seat in team['seats'] if (seat['account_id'], seat['user_id']) == (account_id, user_id)), None)
+        evidence = refunded.execution.unaffected_report_evidence
+        posted = evidence.get(str(seat['assignment_id'])) if seat else None
+        known = seat and (report is None or report_has_valid_order_share(report)
+                          and (not posted or posted['report_id'] == report.pk))
+        from django.utils.dateparse import parse_datetime
+        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': seat['income'] if known else None,
+                'posted_income': seat['income'] if known and posted else None,
+                'posted_at': parse_datetime(posted['settled_at']) if known and posted else None}
     cutover = _cutover_refund_evidence(order)
     if cutover is not None and (order.provider_account_id, order.provider_id) == (account_id, user_id):
         from .reporting import report_has_valid_order_share
@@ -446,7 +462,7 @@ def _order_settlement_status(order):
         return SETTLED
     refunded = _precise_refunded_share(order)
     if refunded:
-        return SETTLED if refunded.settled_at else WAITING
+        return SETTLED if refunded.execution.finalized_at else WAITING
     cutover = _cutover_refund_evidence(order)
     if cutover is not None:
         execution, _ = cutover

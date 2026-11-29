@@ -87,7 +87,11 @@ def verify_termination_evidence(receipt):
     if ((order.funding_terms is None and receipt.proposal.precise_basis is None)
             or needs_integrated_processing(order)):
         raise ValidationError('协商退款的付款来源待核对')
-    if receipt.proposal.precise_basis is not None:
+    if (receipt.proposal.precise_basis or {}).get('team'):
+        from .precise_team_negotiation import verify_termination
+
+        verify_termination(type(order).objects.get(pk=order.pk), receipt, receipt.proposal.precise_basis)
+    elif receipt.proposal.precise_basis is not None:
         from .models import Order, OrderWorkStint
         order = Order.objects.get(pk=order.pk)
         released = list(OrderWorkStint.objects.filter(order=order).values_list('account_id', 'started_at', 'released_at'))
@@ -384,8 +388,13 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
                 work[0].save(update_fields=['released_at'])
             if not segments and receipt.proposal.precise_basis is not None:
                 from .models import OrderWorkStint
-                work = list(OrderWorkStint.objects.select_for_update().filter(order=order, released_at__isnull=True))
-                if (len(work) != 1 or work[0].started_at != order.in_service_at
+                team = receipt.proposal.precise_basis.get('team')
+                active_work = OrderWorkStint.objects.select_for_update().filter(order=order, released_at__isnull=True)
+                if team:
+                    active_work = active_work.filter(account_id=assignment.provider_account_id)
+                work = list(active_work)
+                if (len(work) != 1 or not work[0].started_at
+                        or (not team and work[0].started_at != order.in_service_at)
                         or work[0].account_id != assignment.provider_account_id):
                     raise ValidationError('百分位协商的原履约记录待核对')
                 work[0].released_at = accepted_at
