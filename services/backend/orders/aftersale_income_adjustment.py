@@ -25,6 +25,14 @@ class AdjustmentConflict(APIException):
     default_code = 'AFTERSALE_INCOME_ADJUSTMENT_CONFLICT'
 
 
+class ApprovalRefused(AdjustmentConflict):
+    default_code = 'AFTERSALE_ADJUSTMENT_APPROVAL_REFUSED'
+
+
+class AlreadyReviewed(AdjustmentConflict):
+    default_code = 'AFTERSALE_ADJUSTMENT_ALREADY_REVIEWED'
+
+
 def _scope(case, key, provider_id):
     history = case.history
     if not isinstance(history, list):
@@ -42,6 +50,9 @@ def _scope(case, key, provider_id):
     if (not opened_at or timezone.is_naive(opened_at) or not cutoff or not order.in_service_at
             or not order.in_service_at <= opened_at < cutoff or case.account_id != order.customer_account_id):
         raise AdjustmentConflict('原售后须有截止前的开案记录')
+    if (openings[0].get('addon_payment_id') is not None
+            or (case.client_request_id == key and case.addon_payment_id is not None)):
+        raise AdjustmentConflict('原售后轮次仅关联加购，不能调整主单收益')
     latest = [row for row in history if isinstance(row, dict) and row.get('client_request_id') == key
               and row.get('created_at') == openings[0]['created_at'] and 'affected_provider_account_ids' in row]
     if not latest:
@@ -128,6 +139,27 @@ def _confirmed_amount(credit):
     return total
 
 
+def original_service_sources(case, case_key):
+    order = case.order
+    names = dict(order.providers.exclude(provider_account_id=None).values_list(
+        'provider_account_id', 'provider_name_snapshot'))
+    candidates = order.transactions.filter(wallet__account_id__in=names, tx_type=Transaction.TxType.INCOME,
+        status=Transaction.Status.SUCCESS, amount__gt=0, remark=f'订单收入：{order.order_no}').order_by('pk')
+    sources = []
+    for income_id, provider_id in candidates.values_list('pk', 'wallet__account_id'):
+        try:
+            _scope(case, case_key, provider_id)
+            credit, _, original = _original_credit(order, provider_id, income_id)
+            remaining = original - _confirmed_amount(credit)
+        except (AdjustmentConflict, ValidationError):
+            continue
+        if remaining > 0:
+            sources.append({'provider_account_id': provider_id, 'provider_name': names[provider_id],
+                'income_transaction_id': income_id, 'amount': original, 'recoverable_amount': remaining,
+                'coin_units_per_coin': COIN_HUNDREDTHS, 'posted_at': credit.created_at})
+    return sources
+
+
 @transaction.atomic
 def submit(case, *, actor, provider_id, income_id, amount, reference, reason, key, case_key=None):
     order = Order.objects.select_for_update().get(pk=case.order_id)
@@ -171,10 +203,11 @@ def review(candidate, *, current_reviewer, decision, reason, key):
     actor = current_reviewer()
     target = AfterSaleIncomeAdjustment.Status.APPROVED if decision == 'APPROVE' else AfterSaleIncomeAdjustment.Status.REJECTED
     if row.status != AfterSaleIncomeAdjustment.Status.PENDING:
-        if (row.platform_reviewer_id, row.decision_request_id, row.status, row.decision_reason) != (
-                actor.pk, key, target, reason):
-            raise AdjustmentConflict('该调账已审核，请核对原操作编号')
         verify_adjustment_transaction(row)
+        if (row.platform_reviewer_id, row.decision_request_id) != (actor.pk, key):
+            raise AlreadyReviewed('该申请已由另一审核操作处理，请查看审核记录')
+        if (row.status, row.decision_reason) != (target, reason):
+            raise AdjustmentConflict('该调账已审核，请按原内容核对')
         return row
     if AfterSaleIncomeAdjustment.objects.filter(platform_reviewer_id=actor.pk, decision_request_id=key).exists():
         raise AdjustmentConflict('操作编号已用于其他调账审批')
@@ -201,7 +234,7 @@ def review(candidate, *, current_reviewer, decision, reason, key):
         except ValueError as exc:
             raise AdjustmentConflict('原陪玩钱包尚不能精确登记该笔调账') from exc
         if wallet.balance < amount:
-            raise AdjustmentConflict('陪玩可用余额不足，调账仍待审核')
+            raise ApprovalRefused('陪玩可用余额不足，调账仍待审核')
         actor = current_reviewer()
         before = wallet.balance
         wallet.balance -= amount

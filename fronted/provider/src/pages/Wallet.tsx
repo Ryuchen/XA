@@ -94,6 +94,8 @@ type Overview = {
   min_amount: number
   balance_threshold?: number | null
   can_withdraw?: boolean
+  withdrawal_restricted?: boolean
+  withdrawal_restriction_reason?: string
   tax_rate: number
   config_version?: string
   payout_eligible?: boolean
@@ -237,7 +239,7 @@ export function WalletPage() {
       await data.reload()
       if (open) await quote.reload()
     }
-  }, ["wallet_update", "withdraw_account_update", "withdraw_status_update"])
+  }, ["wallet_update", "withdraw_account_update", "withdraw_status_update", "order_status_update"])
   useRealtime("provider", (event) => {
     if (document.hidden || busy || !open) return
     if (event.type === "withdraw_config_update") {
@@ -258,6 +260,9 @@ export function WalletPage() {
     accounts = data.data?.accounts || [],
     account = accounts.find((row) => String(row.id) === accountId),
     q = quote.data
+  const restriction = q?.withdrawal_restricted === true ? q : overview
+  const restrictionMessage = restriction?.withdrawal_restricted === true
+    ? restriction.withdrawal_restriction_reason || "售后核对期间暂缓提现" : ""
   useEffect(() => {
     const chosen = chosenVersion.current
     if (
@@ -297,6 +302,7 @@ export function WalletPage() {
   const validation =
     data.loading || !!data.error
       ? "请先重新读取钱包信息"
+      : restrictionMessage ? restrictionMessage
       : !rawAmount
         ? `请输入有效金额，最多${units === HUNDREDTH_COIN_UNIT ? "两" : "一"}位小数`
         : quote.loading || !validQuote
@@ -344,6 +350,10 @@ export function WalletPage() {
       const failure = cause as Failure
       if (failure.errorCode === "WITHDRAW_QUOTE_CHANGED") {
         setIssue("提现规则已更新，请重新试算并核对。")
+        await data.reload().catch(() => {})
+        await quote.reload().catch(() => {})
+      } else if (failure.errorCode === "WITHDRAWAL_AFTERSALE_HOLD") {
+        setIssue("售后核对期间暂缓提现。")
         await data.reload().catch(() => {})
         await quote.reload().catch(() => {})
       } else if (failure.errorCode === "PAYEE_CHANGED") {
@@ -423,7 +433,7 @@ export function WalletPage() {
       <PageHeader title="我的钱包">
         <Button
           disabled={
-            data.loading || !!data.error || !overview || overview.balance <= 0
+            data.loading || !!data.error || !overview || overview.balance <= 0 || !!restrictionMessage
           }
           onClick={() => {
             setIssue("")
@@ -436,6 +446,7 @@ export function WalletPage() {
           提现
         </Button>
       </PageHeader>
+      {restrictionMessage && <Notice tone="info">{restrictionMessage}</Notice>}
       <Notice tone={["提现申请已提交", "收款账户已保存", "收款账户已保存，已重新核对。", "已解绑", "采购成功"].includes(notice) ? "success" : "info"}>{notice}</Notice>
       {pending.length > 0 && (
         <section aria-labelledby={recoveryTitle} className="space-y-3 rounded-[12px] border bg-card p-4">

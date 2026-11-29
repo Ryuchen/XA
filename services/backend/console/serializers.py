@@ -1508,6 +1508,7 @@ class AdminWithdrawSerializer(EntityNumberModelSerializer):
     auditor_name = serializers.SerializerMethodField()
     claimed_by_name = serializers.SerializerMethodField()
     claim_is_mine = serializers.SerializerMethodField()
+    withdrawal_restricted = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = WithdrawRequest
@@ -1519,7 +1520,7 @@ class AdminWithdrawSerializer(EntityNumberModelSerializer):
             'payee_account', 'payee_name', 'status', 'status_display', 'remark',
             'audit_remark', 'payout_reference', 'paid_at',
             'auditor', 'auditor_name', 'claimed_by_account', 'claimed_by_name', 'claimed_at', 'claim_is_mine',
-            'transaction', 'created_at', 'audited_at', 'workflow_version',
+            'transaction', 'created_at', 'audited_at', 'workflow_version', 'withdrawal_restricted',
         ]
 
     def get_user_name(self, obj):

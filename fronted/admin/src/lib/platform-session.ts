@@ -253,6 +253,7 @@ export type PlatformRequestPath =
   | `pass-refund-repayments/${string}`
   | "withdrawals"
   | `withdrawals/${string}`
+  | `aftersale-adjustments/${string}`
   | `saas/modules/${string}`
   | `orders?${string}`
   | `orders/${string}`

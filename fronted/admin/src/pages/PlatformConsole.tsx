@@ -34,6 +34,7 @@ import { PlatformOtpSetup } from "@/components/PlatformOtpSetup"
 import { PlatformAccounts } from "@/components/PlatformAccounts"
 import { PlatformPassRefundShortfalls } from "@/components/PlatformPassRefundShortfalls"
 import { PlatformWithdrawals } from "@/components/PlatformWithdrawals"
+import { PlatformAftersaleAdjustments } from "@/components/PlatformAftersaleAdjustments"
 import { PlatformStoreManagement } from "@/components/PlatformStoreManagement"
 import { PlatformGuaranteeClosureDirectory } from "@/components/PlatformGuaranteeClosure"
 import { PlatformCompliance } from "@/components/PlatformCompliance"
@@ -91,6 +92,7 @@ export default function PlatformConsole() {
   const finance =
     superAdmin ||
     profile?.grants.some((grant) => grant.role === "FINANCE") === true
+  const financeScopes = profile?.grants.filter(grant => grant.role === "FINANCE").map(grant => grant.scope_slug) ?? []
   const storeAccess = finance || profile?.grants.some(grant => grant.role === "SUPER_ADMIN") === true
   const orderRole = profile ? hasPlatformOrderRole(profile) : false
   const orders = profile ? hasPlatformOrderReadAccess(profile) : false
@@ -311,10 +313,10 @@ export default function PlatformConsole() {
                       <PlatformPassRefundShortfalls revision={revision} />
                       <PlatformWithdrawals
                         revision={revision}
-                        financeScopes={profile.grants
-                          .filter((grant) => grant.role === "FINANCE")
-                          .map((grant) => grant.scope_slug)}
+                        financeScopes={financeScopes}
                       />
+                      {!!financeScopes.length && <PlatformAftersaleAdjustments revision={revision}
+                        stores={stores.filter(store => financeScopes.includes("*") || financeScopes.includes(store.slug))} />}
                     </div>
                   ) : (
                     forbidden

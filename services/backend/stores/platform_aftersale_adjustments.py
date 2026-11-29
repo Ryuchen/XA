@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 
-from orders.aftersale_income_adjustment import PLATFORM_PERMISSION, review, serialize
+from orders.aftersale_income_adjustment import AlreadyReviewed, ApprovalRefused, PLATFORM_PERMISSION, review, serialize
 from orders.models import AfterSaleIncomeAdjustment
 
 from .context import store_context
@@ -77,6 +77,8 @@ class PlatformAfterSaleAdjustmentView(APIView):
                 row = review(candidate, current_reviewer=lambda: self._reviewer(request, store), decision=decision,
                              reason=reason, key=key)
                 return Response({'code': 0, 'data': serialize(row)}, headers={'Cache-Control': 'no-store'})
+        except (AlreadyReviewed, ApprovalRefused) as exc:
+            return fail(str(exc.detail), exc.status_code, exc.default_code)
         except IntegrityError:
             return fail('操作编号已用于其他调账审核', 409, 'REQUEST_ID_CONFLICT')
         except DatabaseError:

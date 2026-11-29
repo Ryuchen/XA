@@ -366,7 +366,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                       'negotiation_proposal':'support:edit', 'negotiation_preview':'support:edit',
                       'negotiation_funding':'order:refund', 'negotiation_execution':'order:refund',
                       'subsidy_negotiation_execution':'order:refund', 'withdrawal_holds':'aftersale:withdraw_hold',
-                      'income_adjustments':'aftersale:income_adjustment'}
+                      'income_adjustments':'aftersale:income_adjustment', 'income_adjustment_sources':'aftersale:income_adjustment'}
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -1780,8 +1780,22 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         provider_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('provider_account_id'))
         reason = serializers.CharField(min_length=2, max_length=255).run_validation(request.data.get('reason'))
         key = serializers.CharField(min_length=1, max_length=64).run_validation(request.data.get('client_request_id'))
-        hold = place(case, actor=request.account, provider_id=provider_id, reason=reason, request_id=key)
+        case_key = serializers.CharField(max_length=64, allow_blank=True).run_validation(request.data['case_request_id']) \
+            if 'case_request_id' in request.data else None
+        opened_at = serializers.DateTimeField().run_validation(request.data['case_opened_at']) \
+            if 'case_opened_at' in request.data else None
+        hold = place(case, actor=request.account, provider_id=provider_id, reason=reason, request_id=key,
+                     case_key=case_key, opened_at=opened_at)
         return Response({'code': 0, 'data': serialize(hold)})
+
+    @action(detail=True, methods=['get'], url_path='income-adjustment-sources')
+    def income_adjustment_sources(self, request, pk=None):
+        from .aftersale_income_adjustment import original_service_sources
+
+        case = self.get_object()
+        case_key = serializers.CharField(allow_blank=True, max_length=64).run_validation(
+            request.query_params.get('case_request_id', case.client_request_id))
+        return Response({'code': 0, 'data': original_service_sources(case, case_key)})
 
     @action(detail=True, methods=['get', 'post'], url_path='income-adjustments')
     def income_adjustments(self, request, pk=None):

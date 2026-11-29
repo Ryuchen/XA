@@ -51,18 +51,24 @@ def _current_operator(actor):
 
 
 @transaction.atomic
-def place(case, *, actor, provider_id, reason, request_id):
+def place(case, *, actor, provider_id, reason, request_id, case_key=None, opened_at=None):
     order = Order.objects.select_for_update().get(pk=case.order_id)
     case = AfterSale.objects.select_for_update().get(pk=case.pk, order=order)
     actor = _current_operator(actor)
     prior = case.withdrawal_holds.filter(client_request_id=request_id).first()
     if prior:
-        if (prior.provider_account_id, prior.operator_id, prior.operator_business_cycle, prior.reason) != (
-                provider_id, actor.pk, actor.business_cycle, reason):
+        if ((prior.provider_account_id, prior.operator_id, prior.operator_business_cycle, prior.reason) != (
+                provider_id, actor.pk, actor.business_cycle, reason)
+                or (case_key is not None and case_key != prior.case_request_id)
+                or (opened_at is not None and opened_at != prior.case_opened_at)):
             raise HoldConflict('操作编号已用于其他提现限制')
         return prior
     if case.status != 'OPEN' or case.account_id != order.customer_account_id:
         raise HoldConflict('该售后当前不能新增提现限制')
+    if ((case_key is not None and case_key != case.client_request_id)
+            or (opened_at is not None and opened_at != case.created_at)
+            or (not case.client_request_id and opened_at is None)):
+        raise HoldConflict('售后轮次已变化，请刷新后重新核对')
     scope = case.affected_provider_account_ids
     if scope is not None and (not isinstance(scope, list) or provider_id not in scope):
         raise ValidationError('仅能限制原工单涉及的陪玩')
@@ -83,6 +89,9 @@ def place(case, *, actor, provider_id, reason, request_id):
     actor = _current_operator(actor)
     if case.withdrawal_holds.filter(case_opened_at=case.created_at, provider_account=account).exists():
         raise HoldConflict('原工单已限制该陪玩提现，请使用原操作编号核对')
-    return AfterSaleWithdrawalHold.objects.create(case=case, case_opened_at=case.created_at,
+    hold = AfterSaleWithdrawalHold.objects.create(case=case, case_opened_at=case.created_at,
         case_request_id=case.client_request_id, provider_account=account, provider_business_cycle=cycle,
         operator=actor, operator_business_cycle=actor.business_cycle, reason=reason, client_request_id=request_id)
+    from wallet.notifier import notify_wallet_update
+    transaction.on_commit(lambda: notify_wallet_update(wallet))
+    return hold

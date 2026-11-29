@@ -68,6 +68,7 @@ import RefundDialog from "@/pages/OrderRefund"
 import { pendingMixedRefund } from "@/lib/mixed-refund-review"
 import { NegotiationProposalEditor, NegotiationProposalEntry } from "@/pages/NegotiationProposal"
 import { NegotiationExecutionDialog, NegotiationExecutionEntry } from "@/pages/NegotiationExecution"
+import { AfterSaleWalletActions } from "@/pages/AfterSaleWalletActions"
 import { ORDER_STATUS, PAYMENT_STATUS } from "@/lib/dict"
 import { enumLabel } from "@/lib/labels"
 
@@ -1047,6 +1048,9 @@ function OrderDetail({
                             )}
                           </div>
                           <div className="mt-4 flex flex-wrap gap-2">
+                            <AfterSaleWalletActions key={`${auth.revision}:${ticket.id}`} order={row} ticket={ticket}
+                              canHold={auth.hasPerm("aftersale:withdraw_hold")}
+                              canAdjust={auth.hasPerm("aftersale:income_adjustment")} />
                             {ticket.status === "OPEN" ? (
                               <>
                                 {ticket.addon_payment == null && auth.hasPerm("support:edit") && (row.status === "IN_SERVICE" ||

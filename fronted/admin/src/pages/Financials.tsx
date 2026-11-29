@@ -751,6 +751,7 @@ export function WithdrawalsPage() {
                       ))}
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      {detail.withdrawal_restricted === true && <p className="text-sm text-muted-foreground">售后核对期间暂缓提现</p>}
                       {detail.status === "PENDING" && detail.workflow_version === 1 && <p className="text-sm text-muted-foreground">历史申请需先人工核实是否已打款，不能在此直接审核。</p>}
                       {detail.status === "PENDING" && detail.workflow_version === 2 &&
                         auth.hasPerm("withdraw:audit") &&
@@ -763,7 +764,7 @@ export function WithdrawalsPage() {
                         auth.hasPerm("withdraw:audit") &&
                         mine && (
                           <>
-                            <Button actionTone="approve" onClick={() => openAction("approve")}>
+                            <Button actionTone="approve" disabled={detail.withdrawal_restricted === true} onClick={() => openAction("approve")}>
                               初审通过
                             </Button>
                             <Button

@@ -5094,7 +5094,12 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return response
 
     def get_queryset(self):
-        qs = WithdrawRequest.objects.select_related('user', 'account', 'auditor', 'auditor_account', 'claimed_by_account').order_by('-created_at')
+        from orders.aftersale_withdrawal_hold import active_holds
+
+        restricted = active_holds().filter(provider_account_id=OuterRef('account_id'),
+                                           provider_business_cycle=OuterRef('account_business_cycle'))
+        qs = WithdrawRequest.objects.select_related('user', 'account', 'auditor', 'auditor_account', 'claimed_by_account').annotate(
+            withdrawal_restricted=Exists(restricted)).order_by('-created_at')
         # Queue filters only apply to listing; a stale list URL must never
         # hide the record during a claim or review action.
         if self.action == 'list':

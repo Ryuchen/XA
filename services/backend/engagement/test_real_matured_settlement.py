@@ -408,11 +408,19 @@ class MaturedSettlementRealTest(APITestCase):
         self.login(self.admin)
         self.assertNotEqual(self.client.post(holds, {**body, 'provider_account_id': second_account},
                                              format='json').data['code'], 0)
-        hold = self.ok(self.client.post(holds, body, format='json'))
+        stale = self.client.post(holds, {**body, 'case_request_id': 'different-case-episode'}, format='json')
+        self.assertEqual(stale.status_code, 409, stale.data)
+        opened_at = case['created_at']
+        stale_date = self.client.post(holds, {**body, 'case_request_id': 'withdraw-hold-case',
+            'case_opened_at': '2026-01-01T00:00:00+08:00'}, format='json')
+        self.assertEqual(stale_date.status_code, 409, stale_date.data)
+        hold = self.ok(self.client.post(holds, {**body, 'case_request_id': 'withdraw-hold-case',
+            'case_opened_at': opened_at}, format='json'))
         self.assertEqual(self.ok(self.client.post(holds, body, format='json')), hold)
         self.assertEqual(self.client.post(holds, {**body, 'reason': '另一个操作理由'}, format='json').status_code, 409)
         self.assertTrue(hold['active'])
         self.assertEqual(hold['provider_account_id'], first_account)
+        self.assertTrue(self.ok(self.client.get(f'/api/admin/withdrawals/{previous}/'))['withdrawal_restricted'])
         initial_block = self.client.post(initial_review.format(previous), {'expected_claimed_at': claims[previous]}, format='json')
         self.assertEqual((initial_block.status_code, initial_block.data['errorCode']), (409, 'WITHDRAWAL_AFTERSALE_HOLD'))
         platform_path = f'/api/admin/platform/withdrawals/{slug}'
@@ -448,7 +456,7 @@ class MaturedSettlementRealTest(APITestCase):
         order, second, _ = self._selected_two_person_order(complete=False)
         first_account = self.accounts[self.provider.pk].pk
         role = self.admin.admin_membership.roles.first()
-        role.permissions = [*role.permissions, 'support:edit', 'aftersale:income_adjustment']
+        role.permissions = [*role.permissions, 'support:edit', 'aftersale:income_adjustment', 'wallet:adjust']
         role.save(update_fields=['permissions'])
         self.login(self.admin)
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
@@ -469,6 +477,9 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((wallet.balance, original.amount), (1395, 1395))
         before_count = order.transactions.count()
         submit = case_path + '/income-adjustments/'
+        choices = self.ok(self.client.get(case_path + '/income-adjustment-sources/'))
+        self.assertEqual([(row['provider_account_id'], row['income_transaction_id'], row['recoverable_amount'])
+                          for row in choices], [(first_account, original.pk, 1395)])
         body = {'provider_account_id': first_account, 'income_transaction_id': original.pk,
                 'amount': 205, 'coin_units_per_coin': 100, 'offline_reference': 'OFFLINE-CASE-20261129-A',
                 'reason': '线下核对完成，按实际差额追回', 'client_request_id': 'offline-adjustment-application'}
@@ -487,14 +498,28 @@ class MaturedSettlementRealTest(APITestCase):
         grant.scope_slug = slug
         grant.save(update_fields=['scope_slug'])
         self.assertEqual(self.ok(finance_client.get(queue))['results'], [pending])
+        wallet_path = f'/api/admin/wallets/{wallet.pk}/adjust/'
+        correction = {'coin_units_per_coin': 100, 'reason': '核对独立调整', 'remark': '隔离验证余额不足'}
+        self.ok(self.client.post(wallet_path, {**correction, 'amount': -1300,
+            'client_request_id': 'before-adjustment-approval-balance'}, format='json'))
+        refused = finance_client.post(review, decision, format='json')
+        self.assertEqual((refused.status_code, refused.data.get('errorCode')), (409, 'AFTERSALE_ADJUSTMENT_APPROVAL_REFUSED'))
+        self.assertEqual(self.ok(finance_client.get(queue))['results'], [pending])
+        self.ok(self.client.post(wallet_path, {**correction, 'amount': 1300,
+            'client_request_id': 'after-adjustment-approval-refusal'}, format='json'))
         posted = self.ok(finance_client.post(review, decision, format='json'))
         self.assertEqual(posted['status'], 'APPROVED')
         self.assertEqual(self.ok(finance_client.post(review, decision, format='json')), posted)
+        another = finance_client.post(review, {**decision, 'client_request_id': 'offline-adjustment-other-review'}, format='json')
+        self.assertEqual((another.status_code, another.data.get('errorCode')), (409, 'AFTERSALE_ADJUSTMENT_ALREADY_REVIEWED'))
         self.assertEqual(finance_client.post(review, {**decision, 'decision': 'REJECT'}, format='json').status_code, 409)
         wallet.refresh_from_db()
-        adjustment = wallet.transactions.get(tx_type='ADJUST')
+        adjustment = wallet.transactions.get(pk=posted['adjustment_transaction_id'], tx_type='ADJUST')
         self.assertEqual((wallet.balance, wallet.frozen_amount, adjustment.amount, adjustment.coin_units_per_coin),
                          (1190, 0, -205, 100))
+        choices = self.ok(self.client.get(case_path + '/income-adjustment-sources/'))
+        self.assertEqual([(row['income_transaction_id'], row['recoverable_amount']) for row in choices],
+                         [(original.pk, 1190)])
         self.assertIsNone(adjustment.order_id)
         self.assertEqual((order.transactions.count(), order.refund_records.count()), (before_count, 0))
         self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['settlement_status'], 'SETTLED')
@@ -508,7 +533,8 @@ class MaturedSettlementRealTest(APITestCase):
         }, format='json'))
         self.assertEqual((rejected['status'], rejected['adjustment_transaction_id']), ('REJECTED', None))
         wallet.refresh_from_db()
-        self.assertEqual((wallet.balance, wallet.transactions.filter(tx_type='ADJUST').count()), (1190, 1))
+        self.assertEqual((wallet.balance, wallet.transactions.filter(tx_type='ADJUST', remark__startswith='售后收益调账').count()),
+                         (1190, 1))
 
     def test_aftersale_adjustment_distinguishes_equal_referral_and_service_credits(self):
         from wallet.settlement_clocks import CONFIG_KEY
@@ -550,6 +576,7 @@ class MaturedSettlementRealTest(APITestCase):
         pending = self.ok(self.client.post(path, {**body, 'income_transaction_id': service.pk}, format='json'))
         self.assertEqual((pending['status'], pending['income_transaction_id']), ('PENDING', service.pk))
 
+    @skipUnlessDBFeature('has_select_for_update')
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_aftersale_adjustment_distinguishes_equal_addon_and_service_credits(self):
@@ -559,6 +586,14 @@ class MaturedSettlementRealTest(APITestCase):
         role.permissions = [*role.permissions, 'aftersale:income_adjustment']
         role.save(update_fields=['permissions'])
         self.login(self.admin)
+        addon_case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'addon_payment_id': payment.pk,
+            'affected_provider_account_ids': [provider.pk], 'affected_segment_ids': [payment.intent.segment_id],
+            'reason': '加购原工单线下核对', 'client_request_id': 'same-addon-only-case',
+        }, format='json'))
+        self.ok(self.client.post(f'/api/admin/aftersales/{addon_case["id"]}/resolve/', {
+            'resolution': '记录原案，加购继续服务',
+        }, format='json'))
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
             'order_id': order.pk, 'affected_provider_account_ids': [provider.pk], 'reason': '原服务线下核对',
             'client_request_id': 'same-addon-original-case',
@@ -579,6 +614,10 @@ class MaturedSettlementRealTest(APITestCase):
         body = {'provider_account_id': provider.pk, 'amount': 100, 'coin_units_per_coin': 100,
                 'offline_reference': 'OFFLINE-SAME-ADDON', 'reason': '线下核对原服务收益',
                 'client_request_id': 'same-addon-adjustment'}
+        old_scope = {'case_request_id': 'same-addon-only-case'}
+        self.assertEqual(self.ok(self.client.get(case_path + '/income-adjustment-sources/', old_scope)), [])
+        wrong_round = self.client.post(path, {**body, **old_scope, 'income_transaction_id': service.pk}, format='json')
+        self.assertEqual(wrong_round.status_code, 409, wrong_round.data)
         wrong = self.client.post(path, {**body, 'income_transaction_id': addon.pk}, format='json')
         self.assertEqual(wrong.status_code, 409, wrong.data)
         pending = self.ok(self.client.post(path, {**body, 'income_transaction_id': service.pk}, format='json'))
