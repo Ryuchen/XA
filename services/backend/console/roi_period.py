@@ -64,19 +64,21 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     from orders.addon_payment import verify_receipt
     from orders.precise_addon import original_principal_split
+    from orders.precise_addon_store_funding import verify as verify_own_funding
 
     result = {'provider': 0, 'gift_compensation': 0}
     try:
         for addon in addons:
             verify_receipt(addon, mixed_refund_cutoff=end - timedelta(microseconds=1))
             precise = original_principal_split(addon)
+            funding = verify_own_funding(addon)
             allocations = list(addon.allocations.order_by('pk'))
             returned = {row.pk: 0 for row in allocations}
             paid_at = addon.buyer_transaction.created_at
             if addon.paid_at > paid_at:
                 return None
             if start <= paid_at < end:
-                result['provider'] += (precise['provider_income'] if precise else
+                result['provider'] += (funding['income'] if funding else precise['provider_income'] if precise else
                                        convert_coin_units(addon.provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                 result['gift_compensation'] += addon.intent.gift + addon.intent.compensation
             for refund in addon.refund_records.select_related('proposal', 'buyer_transaction').order_by('created_at', 'pk'):

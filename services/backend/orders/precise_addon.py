@@ -122,11 +122,49 @@ def prior_cross_contribution(payment, *, before=None):
 
 
 def uses_raw_deductions(plan):
-    return isinstance(plan, dict) and plan.get('version') in (2, 3)
+    return isinstance(plan, dict) and plan.get('version') in (2, 3, 6)
+
+
+def uses_cash_deposit(plan):
+    return isinstance(plan, dict) and plan.get('version') in (5, 6) and 'wallet_or_deposit_deduction' in plan
+
+
+def _funded_pending_used(payment, deductions):
+    used = 0
+    for row in deductions.select_related('refund__proposal'):
+        terms = row.refund.proposal.precise_pending_plan
+        if terms is None:
+            terms = {}
+        if (not isinstance(terms, dict) or row.segment_id != payment.intent.segment_id
+                or row.refund.order_id != payment.intent.order_id
+                or row.participant_id is None):
+            raise ValidationError('混合加购原待结承担待核对')
+        if row.coin_units_per_coin == COIN_HUNDREDTHS:
+            lines = terms.get('addon_deductions')
+            if terms.get('version') != 6 or not isinstance(lines, list) or [payment.pk, row.segment_id, row.amount] not in lines:
+                raise ValidationError('混合加购逐笔待结承担待核对')
+            used += row.amount
+        elif row.coin_units_per_coin == LEGACY_COIN_UNITS:
+            if row.refund.payment_id != payment.pk or uses_raw_deductions(terms):
+                raise ValidationError('混合加购原待结承担单位待核对')
+            amount = terms.get('addon_pending_deduction', _hundredths(row.amount))
+            if type(amount) is not int or amount < 0:
+                raise ValidationError('混合加购原待结承担金额待核对')
+            used += amount
+        else:
+            raise ValidationError('混合加购原待结承担单位待核对')
+    return used
 
 
 def refund_share_income_projection(payment, deductions):
     """Project the exact balance for the refund form's legacy share fields."""
+    from .precise_addon_store_funding import verify as verify_own_funding
+
+    if funding := verify_own_funding(payment):
+        retained = funding['income'] - _funded_pending_used(payment, deductions)
+        if retained < 0:
+            raise ValidationError('混合加购原待结收益不足')
+        return retained // COIN_HUNDREDTHS_PER_LEGACY_UNIT
     if not _principal_intent(payment.intent):
         raise ValidationError('百分位跨加购须沿原本金和履约段核对')
     split = original_principal_split(payment)
@@ -201,13 +239,25 @@ def _mixed_pending_plan(payment, amount, refunded_before, *, before, allow_cash_
     pending = _mixed_pending(payment, amount, refunded_before, before=before)
     if not pending:
         return None
-    addon, addon_before, main, main_before = pending
+    addon, addon_before, main, main_before, lines = pending
     raw = _hundredths(amount)
+    intent = payment.intent
+    if lines is not None:
+        total_addons = sum(line[2] for line in lines)
+        wallet = raw - total_addons - main
+        remainder = {}
+        if wallet:
+            remainder['wallet_or_deposit_deduction' if allow_cash_deposit else 'wallet_deduction'] = wallet
+        return {'version': 6, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
+                'provider_account_id': intent.provider_id, 'segment_id': intent.segment_id,
+                'amount': raw, 'refunded_before': _hundredths(refunded_before),
+                'provider_income_before': addon_before, 'addon_pending_deduction': total_addons,
+                'main_pending_deduction': main, 'main_income_before': main_before, 'addon_deductions': lines,
+                **remainder}
     wallet = raw - addon - main
     if not wallet and not (main > 0 and (main == main_before or recorded(payment.intent.order)
                                         or TERMS in payment.benefit_terms)):
         return None  # Previously confirmed mixed refunds have no precise plan.
-    intent = payment.intent
     cash = allow_cash_deposit and wallet > 0
     return {'version': 5 if cash else 4, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
             'provider_account_id': intent.provider_id, 'segment_id': intent.segment_id,
@@ -221,7 +271,7 @@ def verify_pending_plan(proposal, *, refunded_before=None):
     recorded = proposal.precise_pending_plan
     expected = precise_pending_plan(proposal.payment, proposal.amount, refunded_before=refunded_before,
                                     before=proposal.created_at,
-                                    allow_cash_deposit=isinstance(recorded, dict) and recorded.get('version') == 5)
+                                    allow_cash_deposit=uses_cash_deposit(recorded))
     if recorded != expected or (expected and (
             any(type(value) is not int for key, value in recorded.items() if key != 'addon_deductions')
             or any(type(value) is not int for line in recorded.get('addon_deductions', []) for value in line))):
@@ -464,11 +514,22 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
         return None
     provider_income = own['income'] if own else _hundredths(payment.provider_income)
     prior, raw = _hundredths(refunded_before), _hundredths(amount)
-    addon_before = max(provider_income - prior, 0)
-    addon = min(raw, addon_before)
-    if addon == raw:
-        return addon, addon_before, 0, 0
+
+    def pending_rows(candidate):
+        deductions = candidate.refund_earning_deductions.all()
+        if before is not None:
+            deductions = deductions.filter(refund__buyer_transaction__created_at__lt=before)
+        return deductions
+
+    own_rows = pending_rows(payment)
+    used = _funded_pending_used(payment, own_rows) if own else prior
+    replay_raw = own and own_rows.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists()
     intent = payment.intent
+    addon_before = max(provider_income - used, 0)
+    addon = min(raw, addon_before)
+    lines = [[payment.pk, intent.segment_id, addon]] if addon else []
+    if addon == raw:
+        return addon, addon_before, 0, 0, lines if replay_raw else None
     plan = OrderPreciseSettlement.objects.filter(
         order_id=intent.order_id, coin_units_per_coin=COIN_HUNDREDTHS).first()
     if not plan:
@@ -482,20 +543,32 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
         refunds = intent.order.addon_refunds.all()
         if before is not None:
             refunds = refunds.filter(buyer_transaction__created_at__lt=before)
-        main_used = sum((terms or {}).get('main_pending_deduction', _hundredths(legacy))
-                        for terms, legacy in refunds.values_list('proposal__precise_pending_plan', 'main_pending_deduction'))
+        main_used = 0
+        for terms, legacy in refunds.values_list('proposal__precise_pending_plan', 'main_pending_deduction'):
+            if terms is not None and not isinstance(terms, dict):
+                raise ValidationError('混合加购原主单待结承担待核对')
+            amount_used = (terms or {}).get('main_pending_deduction', _hundredths(legacy))
+            if type(amount_used) is not int or amount_used < 0:
+                raise ValidationError('混合加购原主单待结承担金额待核对')
+            main_used += amount_used
     main_before = max(share.current_income - main_used, 0)
     main = min(raw - addon, main_before)
-    if own and raw > addon + main:
+    remaining = raw - addon - main
+    if own and remaining:
+        supporting = []
         for sibling in funding_group(intent.order):
             if sibling.pk == payment.pk:
                 continue
             terms = verify_own_funding(sibling)
-            used = sum((plan or {}).get('addon_pending_deduction', _hundredths(legacy)) for plan, legacy in
-                refunds.filter(payment=sibling).values_list('proposal__precise_pending_plan', 'addon_pending_deduction'))
-            if used < terms['income']:
-                raise ValidationError('本单其他加购仍有本人待结收益，须先核对承担金额')
-    return addon, addon_before, main, main_before
+            take = min(remaining, max(terms['income'] - _funded_pending_used(sibling, pending_rows(sibling)), 0))
+            if take:
+                supporting.append([sibling.pk, sibling.intent.segment_id, take])
+                remaining -= take
+            if not remaining:
+                return addon, addon_before, main, main_before, lines + supporting
+        if supporting:
+            return addon, addon_before, main, main_before, lines + supporting
+    return addon, addon_before, main, main_before, lines if replay_raw else None
 
 
 def pending_refund_deductions(payment, amount, *, refunded_before=None, before=None):
@@ -523,7 +596,12 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         pending = _mixed_pending(payment, amount, refunded_before, before=before)
         if pending is None:
             return None
-        addon, _, main, _ = pending
+        addon, _, main, _, lines = pending
+        if lines is not None:
+            total_addons = sum(line[2] for line in lines)
+            projected_addon = total_addons // COIN_HUNDREDTHS_PER_LEGACY_UNIT
+            return projected_addon, (amount - projected_addon if total_addons + main == _hundredths(amount)
+                                     else main // COIN_HUNDREDTHS_PER_LEGACY_UNIT)
         projected_addon = addon // COIN_HUNDREDTHS_PER_LEGACY_UNIT
         if TERMS in payment.benefit_terms and addon + main == _hundredths(amount):
             return projected_addon, amount - projected_addon
@@ -537,8 +615,8 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
     return addon_pending, amount - addon_pending
 
 
-def cash_refund_terms_digest(proposal, plan):
-    if not isinstance(plan, dict) or plan.get('version') != 5:
+def refund_terms_digest(proposal, plan):
+    if not uses_cash_deposit(plan) and (not isinstance(plan, dict) or plan.get('version') != 6):
         return ''
     from stores.context import current_store
     from .points_addon_receipt_usage import digest
@@ -548,11 +626,11 @@ def cash_refund_terms_digest(proposal, plan):
                    'plan': plan, 'sources': proposal.source_plan, 'explanation': proposal.explanation})
 
 
-def verify_cash_refund_decisions(proposal, plan):
-    expected = cash_refund_terms_digest(proposal, plan)
+def verify_refund_terms_decisions(proposal, plan):
+    expected = refund_terms_digest(proposal, plan)
     if any(recorded != (expected if accepted is not None else '')
            for accepted, recorded in proposal.decisions.values_list('accepted', 'cash_terms_digest')):
-        raise ValidationError('百分位加购原押金承担确认凭证待核对')
+        raise ValidationError('百分位加购原退款承担确认凭证待核对')
 
 
 def verify_precise_refund_decisions(proposal, decisions, *, before):
@@ -564,7 +642,7 @@ def verify_precise_refund_decisions(proposal, decisions, *, before):
             or not proposal.created_at <= at <= before for at in decision_times)
             or max(decision_times) != proposal.accepted_at):
         raise ValidationError('百分位加购原双方确认及时间待核对')
-    verify_cash_refund_decisions(proposal, proposal.precise_pending_plan)
+    verify_refund_terms_decisions(proposal, proposal.precise_pending_plan)
 
 
 def timely_case_opening(order, opened_at):
@@ -631,7 +709,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
         if (len(audit) != 1 or audit[0][:2] != (refund.operator_id, expected)
                 or not _wallet_execution_receipt(proposal, refund, verify_payment=False)):
             raise ValidationError('百分位加购原退款流水及操作凭证待核对')
-        if mixed and precise_plan and precise_plan['version'] == 5:
+        if mixed and uses_cash_deposit(precise_plan):
             posted_at = audit[0][2]
             if (posted_at < refund.created_at or refund.deposit_deficits.filter(
                     Q(created_at__gt=posted_at) | Q(source_store_transaction__created_at__gt=posted_at)).exists()):
@@ -763,7 +841,7 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
     refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
     exact = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
                  .select_related('refund__proposal', 'refund__payment'))
-    if exact:
+    if exact and not funding:
         deduction = sum(row.amount for row in exact)
         if (deduction > original_provider or payment.refund_earning_deductions.exclude(
                      coin_units_per_coin=COIN_HUNDREDTHS).exists()
@@ -777,9 +855,7 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
         return AddonAmounts(payment, original_provider - deduction, original_shop, 0)
-    if not refunds:
-        if funding:
-            return AddonAmounts(payment, funding['income'], 0, 0, cash_deficit=funding['income'] - funding['principal'])
+    if not refunds and not funding:
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
@@ -802,9 +878,14 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
             verify_share_allocations(refund)
         except DjangoValidationError as exc:
             raise SettlementError('百分位加购退款的原份额待核对') from exc
-    addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if
-                          (split or (funding and refund.proposal.precise_pending_plan))
-                          else _hundredths(refund.addon_pending_deduction) for refund in refunds)
+    if funding:
+        try:
+            addon_deduction = _funded_pending_used(payment, payment.refund_earning_deductions.all())
+        except ValidationError as exc:
+            raise SettlementError(str(exc)) from exc
+    else:
+        addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if split
+                              else _hundredths(refund.addon_pending_deduction) for refund in refunds)
     provider = original_provider - addon_deduction
     shop = original_shop - main_deduction
     if mixed:
@@ -891,8 +972,9 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
             or row.report.provider_account_id != share.provider_account_id):
         raise SettlementError('百分位加购收益与原履约不一致')
     intent = addon.payment.intent
-    precise_mixed_refund = bool((intent.gift or intent.compensation) and addon.payment.refund_records.filter(
-        proposal__precise_pending_plan__version__in=(4, 5)).exists())
+    precise_mixed_refund = bool((intent.gift or intent.compensation) and (
+        addon.payment.refund_records.filter(proposal__precise_pending_plan__version__in=(4, 5, 6)).exists()
+        or addon.payment.refund_earning_deductions.filter(refund__proposal__precise_pending_plan__version=6).exists()))
     credits = set()
     for amount, tx, kind in (
         (addon.provider, row.income_transaction, Transaction.TxType.INCOME),

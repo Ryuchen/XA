@@ -12,6 +12,7 @@ import { captureAddonExecution, checkExactAddonExecution, executeAddonExecution,
 import { positiveId } from "@/lib/addon-first-proposal"
 
 type ExactReceiptState = "idle" | "loading" | "empty" | "not-executed" | "unknown" | "verified"
+const pendingAmount = (raw: number) => raw < 100 ? `不足 1 ${coinUnit()}` : `${amountToXaCoin(raw, 100)} ${coinUnit()}`
 
 const exactReceiptText: Record<ExactReceiptState, string> = {
   idle: "",
@@ -85,6 +86,9 @@ export default function AddonExecutionPanel({ target, history, proposals, loadin
   const current = pending || selected
   const canRefund = auth.hasPerm("order:refund")
   const candidates = (proposals || []).filter(row => row.payment_id === target.paymentId && row.case_id === target.caseId && row.case_request_id === target.caseRequestId && row.status === "ACCEPTED" && row.refund_executed !== true)
+  const currentProposal = current && candidates.find(row => row.id === current.proposalId && row.coin_units_per_coin === 100)
+  const pendingBreakdown: Row[] = Array.isArray(currentProposal?.participants) ? currentProposal.participants.filter((row: Row) =>
+    Array.isArray(row.addon_deductions) && row.addon_deductions.some((line: Row) => positiveId(line.payment_id) && line.payment_id !== target.paymentId)) : []
   function clear() { sessionStorage.removeItem(key); setPending(null) }
   function select(proposal: Row) {
     if (busy || blocked || loading || readError || pending || restored.error || !canRefund) return
@@ -148,6 +152,13 @@ export default function AddonExecutionPanel({ target, history, proposals, loadin
     {current && <form aria-labelledby={`${formId}-title`} className="space-y-3" onSubmit={event => { event.preventDefault(); void run() }}>
       <h4 id={`${formId}-title`} className="font-medium">原方案 #{current.proposalId} · 原付款 #{current.target.paymentId}</h4>
       <p>售后 #{current.target.caseId} · 已签退款金额 {amountToXaCoin(current.amountRaw, current.target.coinUnitsPerCoin)} {coinUnit()} · {current.target.accounts.map(id => `陪玩账号 #${id}`).join("、")}</p>
+      {pendingBreakdown.map(person => <ul key={person.account_id} className="space-y-1" aria-label="已确认待结承担">
+        {person.addon_deductions.filter((line: Row) => positiveId(line.payment_id) && positiveId(line.segment_id) && positiveId(line.amount_raw))
+          .map((line: Row) => <li key={`${line.payment_id}:${line.segment_id}`}>{line.addon_name} · 付款 #{line.payment_id}待结承担 · {pendingAmount(line.amount_raw)}</li>)}
+        {positiveId(person.main_pending_deduction_raw) && <li>原主单待结承担 · {pendingAmount(person.main_pending_deduction_raw)}</li>}
+        {positiveId(person.wallet_or_deposit_deduction_raw) && <li>钱包及押金拟补足 · {pendingAmount(person.wallet_or_deposit_deduction_raw)}</li>}
+        {person.wallet_or_deposit_deduction_raw == null && positiveId(person.wallet_deduction_raw) && <li>拟从钱包扣款 · {pendingAmount(person.wallet_deduction_raw)}</li>}
+      </ul>)}
       <p className="whitespace-pre-wrap break-words">已签说明：{current.explanation}</p>
       {pending && <p role="status">原方案执行结果尚待核对，已保留原付款、方案和已签金额。若上次未实际退款，本次重试可能首次执行；若已执行，则核对同一笔退款。只重试原方案，不另选目标。</p>}
       <div className="flex min-h-10 items-start gap-2"><input id={`${formId}-confirm`} name="confirm_execution" type="checkbox" required checked={confirmed} disabled={busy || !canRefund} className="mt-1 size-4" onChange={event => setConfirmed(event.target.checked)} /><Label htmlFor={`${formId}-confirm`}>我已核对原付款、方案和已签金额，确认执行该笔加购退款。{pending ? "原结果未明时，重试仍只使用同一已签方案。" : "提交前系统会再次读取并校验。"}</Label></div>

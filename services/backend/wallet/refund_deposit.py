@@ -441,13 +441,14 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         from orders.ordinary_refunded_team_handover import is_posting_refund
         production_addon = production_addon or is_posting_refund(refund)
         from orders.addon_payment import requires_mixed_precise_receipt
+        from orders.precise_addon import uses_cash_deposit
         from orders.points_business_access import permits
         from orders.points_service_payment import uses_native_payment
         points_addon = permits(order, phase='refund', kind='addon')
         refund = OrderAddonRefund.objects.select_for_update().select_related('payment__intent', 'proposal').get(pk=refund.pk, order=order)
         plan = refund.proposal.precise_pending_plan
         precise_addon = units == COIN_HUNDREDTHS and (uses_native_payment(order) or (
-            production_addon and requires_mixed_precise_receipt(refund.payment) and isinstance(plan, dict) and plan.get('version') == 5))
+            production_addon and requires_mixed_precise_receipt(refund.payment) and uses_cash_deposit(plan)))
         if not (getattr(settings, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING', False)
                 or production_addon or points_addon or precise_addon):
             raise ValueError('加购退款押金扣款尚未开放')
@@ -616,7 +617,7 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     from orders.addon_refund import _wallet_execution_receipt
     from orders.points_native_addon import refund_scope_matches
     from orders.points_native_addon_refund import cash_deposit_wallet_evidence, legacy_supplement
-    from orders.precise_addon import verify_pending_plan, verify_precise_refund_decisions
+    from orders.precise_addon import uses_cash_deposit, verify_pending_plan, verify_precise_refund_decisions
     from orders.precise_addon_store_funding import verify as verify_own_funding
     from orders.precise_discount_addon_funding import funded_payment
     from orders.refunds import current_refund_staff
@@ -643,7 +644,7 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     earlier = payment.refund_records.filter(buyer_transaction_id__lt=refund.buyer_transaction_id)
     try:
         plan = verify_pending_plan(proposal, refunded_before=sum(earlier.values_list('amount', flat=True)))
-        if not plan or plan['version'] != 5:
+        if not uses_cash_deposit(plan):
             raise ValidationError('原确认未包含押金承担')
         decisions = list(proposal.decisions.values_list('account_id', 'role', 'accepted', 'decided_at'))
         verify_precise_refund_decisions(proposal, decisions, before=refund.buyer_transaction.created_at)

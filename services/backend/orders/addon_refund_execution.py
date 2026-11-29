@@ -609,11 +609,12 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
     if payment.coin_units_per_coin == COIN_HUNDREDTHS and proposal.created_at < case.created_at:
         raise ValidationError('原加购退款方案登记早于工单，待核对')
-    from .precise_addon import pending_refund_deductions, uses_raw_deductions, verify_pending_plan
+    from .precise_addon import pending_refund_deductions, uses_cash_deposit, uses_raw_deductions, verify_pending_plan
     precise_pending = verify_pending_plan(proposal)
     precise_cross = uses_raw_deductions(precise_pending)
+    mixed_cross = precise_cross and precise_pending['version'] == 6
     mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
-    precise_cash = (native_points or mixed_precise) and precise_pending and precise_pending['version'] == 5
+    precise_cash = (native_points or mixed_precise) and uses_cash_deposit(precise_pending)
     precise_shortfall = (precise_pending.get('wallet_or_deposit_deduction', precise_pending.get('wallet_deduction', 0))
                          if (native_points or mixed_precise) and precise_pending else 0)
     precise_wallet_due = precise_deposit_due = 0
@@ -707,8 +708,12 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         pending_handover_invalidations[own_pending.pk] = own_pending
     zero_wallet_states = {}
     main_segment_parts = {}
+    if precise_cross:
+        by_payment = {row.pk: row for row in addons}
+        raw_deductions = [(by_payment[payment_id], segment_id, amount)
+                          for payment_id, segment_id, amount in precise_pending['addon_deductions']]
     for person in participants:
-        if precise_shortfall or (funded_addon and precise_pending):
+        if precise_shortfall or (funded_addon and precise_pending and not mixed_cross):
             from club_accounts.models import ClubAccount
             from .addon_main_segment_deduction import allocate_locked
             from .points_native_addon_refund import legacy_supplement
@@ -736,7 +741,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                     zero_wallet_states[person.pk] = (seller.pk, person.account_id, intent.segment.provider_business_cycle,
                         seller.balance, seller.frozen_amount, seller.is_active)
             addon, main = pending_refund_deductions(payment, proposal.amount)
-            deductions = [(payment, intent.segment_id, addon)] if addon else []
+            deductions = raw_deductions if mixed_cross else [(payment, intent.segment_id, addon)] if addon else []
             if main:
                 main_segment_parts[person.account_id] = ([(intent.segment_id, main)] if funded_addon
                                                          else allocate_locked(order, person.account_id, main))
@@ -750,10 +755,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             profile = profiles.get(person.account_id)
             if not profile or person.account_id != payment.intent.provider_id or person.burden != proposal.amount:
                 raise ValidationError('百分位跨加购原履约人待核对')
-            by_payment = {row.pk: row for row in addons}
-            deductions = [(by_payment[payment_id], segment_id, amount)
-                          for payment_id, segment_id, amount in precise_pending['addon_deductions']]
-            plans.append((person, profile, None, deductions, 0, 0, 0))
+            main = pending_refund_deductions(payment, proposal.amount)[1] if mixed_cross else 0
+            if main:
+                main_segment_parts[person.account_id] = [(payment.intent.segment_id, main)]
+            plans.append((person, profile, None, raw_deductions, main, 0, 0))
             continue
         outstanding, deductions = person.burden, []
         for addon in addons:
@@ -1043,8 +1048,11 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                 coin_units_per_coin=COIN_HUNDREDTHS if precise_wallet_due else LEGACY_COIN_UNITS,
                 balance_before=before, balance_after=provider_wallet.balance, operator=legacy_operator,
                 operator_account=operator, remark=f'订单 {order.order_no} 加购退款承担')
-        person.addon_pending_deduction = convert_coin_units(sum(row[2] for row in deductions),
-                                                          deduction_units, LEGACY_COIN_UNITS)
+        if mixed_cross:
+            person.addon_pending_deduction = proposal.amount - main_pending - wallet_deduction - deposit_deduction
+        else:
+            person.addon_pending_deduction = convert_coin_units(sum(row[2] for row in deductions),
+                                                              deduction_units, LEGACY_COIN_UNITS)
         person.main_pending_deduction = main_pending
         person.wallet_deduction = wallet_deduction
         person.deposit_deduction = deposit_deduction

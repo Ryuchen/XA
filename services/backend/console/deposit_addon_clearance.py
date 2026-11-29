@@ -219,21 +219,22 @@ def addon_clearance(profile, wallet, *, now=None):
         buyer = refund.buyer_transaction
         debit = person.provider_transaction
         plan = refund.proposal.precise_pending_plan
+        from orders.precise_addon import uses_cash_deposit
         native = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') in (4, 5))
         precise_wallet = native or (requires_mixed_precise_receipt(refund.payment) and isinstance(plan, dict)
-                                    and plan.get('version') in (4, 5))
+                                    and plan.get('version') in (4, 5, 6))
         if precise_wallet:
             from orders.addon_refund import _execution_receipt
 
             if not _execution_receipt(refund.proposal, refund):
                 needs_review = True
                 continue
-        precise_deposit = precise_wallet and plan['version'] == 5
+        precise_deposit = precise_wallet and uses_cash_deposit(plan)
         if precise_deposit:
             wallet_due = -debit.amount if debit else 0
             deposit_due = plan['wallet_or_deposit_deduction'] - wallet_due
         else:
-            wallet_due = plan['wallet_deduction'] if precise_wallet else person.wallet_deduction
+            wallet_due = plan.get('wallet_deduction', 0) if precise_wallet else person.wallet_deduction
             deposit_due = person.deposit_deduction
         deficits = list(RefundDepositDeficit.objects.filter(addon_refund=refund, profile=profile,
             account_id=account_id).select_related('source_store_transaction__wallet__user'))

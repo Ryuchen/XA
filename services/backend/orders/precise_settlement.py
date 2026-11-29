@@ -420,10 +420,11 @@ def _verified_zero_addon_deposit(addon, share, profile, wallet, gaps, *, clock):
         return False
     mixed_payments = {line.payment.pk for line in addon.lines
                       if line.payment.intent.gift or line.payment.intent.compensation}
+    from .precise_addon import uses_cash_deposit
     if any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
            != (profile.pk, share.provider_account_id, share.provider_business_cycle, 'DIRECT')
            or not gap.addon_refund_id or gap.addon_refund.payment_id not in mixed_payments
-           or (gap.addon_refund.proposal.precise_pending_plan or {}).get('version') != 5 for gap in gaps):
+           or not uses_cash_deposit(gap.addon_refund.proposal.precise_pending_plan) for gap in gaps):
         return False
     shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,
                                    COIN_HUNDREDTHS) - profile.deposit_paid_hundredths

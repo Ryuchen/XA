@@ -36,6 +36,9 @@ export type AddonRefundProposal = {
   participants?: {
     account_id: number
     burden_raw?: number
+    addon_pending_deduction_raw?: number | null
+    main_pending_deduction_raw?: number | null
+    addon_deductions?: { payment_id: number; addon_name: string; segment_id: number; amount_raw: number }[] | null
     wallet_deduction_raw?: number | null
     deposit_deduction_raw?: number | null
     wallet_or_deposit_deduction_raw?: number | null
@@ -123,6 +126,20 @@ export function proposalScope(
     accounts.add(participant.account_id)
     if (!Array.isArray(participant.share_plan) || !participant.share_plan.length)
       throw new Error("方案受影响履约段暂无法核对，请联系客服。")
+    const pending = participant.addon_deductions
+    if (role === "provider" && proposal.coin_units_per_coin === 100 && Array.isArray(pending) &&
+        pending.some(row => row?.payment_id !== proposal.payment_id)) {
+      const main = participant.main_pending_deduction_raw
+      const addon = participant.addon_pending_deduction_raw
+      if (pending.some(row => !row || !positiveId(row.payment_id) || !positiveId(row.amount_raw) ||
+          !positiveId(row.segment_id) || typeof row.addon_name !== "string" ||
+          !participant.share_plan?.some(share => share.segment_id === row.segment_id)) ||
+          new Set(pending.map(row => `${row.payment_id}:${row.segment_id}`)).size !== pending.length ||
+          !nonnegativeInteger(main) || !nonnegativeInteger(addon) ||
+          pending.reduce((sum, row) => sum + row.amount_raw, 0) !== addon ||
+          addon + main + (combined ?? participant.wallet_deduction_raw ?? 0) !== participant.burden_raw)
+        throw new Error("跨付款待结承担暂无法核对，请联系客服。")
+    }
     for (const share of participant.share_plan) {
       if (!positiveId(share.segment_id) || !nonnegativeInteger(share.basis) ||
           !nonnegativeInteger(share.refund_basis) || !nonnegativeInteger(share.burden))
@@ -149,11 +166,15 @@ export function scopeRowKey(row: ProposalScopeRow) {
 export function ownAddonRefundDeductions(proposal: AddonRefundProposal, role: AddonRefundRole, accountId: number) {
   const person = role === "provider" && proposal.coin_units_per_coin === 100
     ? proposal.participants?.find(row => row.account_id === accountId) : undefined
+  const lines = person?.addon_deductions
+  const pending = Array.isArray(lines) && lines.some(row => row?.payment_id !== proposal.payment_id) ? lines : []
   return {
     walletDebit: person?.wallet_deduction_raw ?? 0,
     depositDebit: person?.wallet_or_deposit_deduction_raw ? person.deposit_deduction_raw ?? 0 : 0,
     combined: person?.wallet_or_deposit_deduction_raw ?? 0,
     cashConsent: person ? proposal.cash_deposit_consent_token : undefined,
+    pending,
+    mainPending: person?.main_pending_deduction_raw ?? 0,
   }
 }
 
@@ -163,8 +184,12 @@ export function proposalScopeKey(rows: ProposalScopeRow[], deductions?: ReturnTy
     .map(row => `${row.accountId}:${row.segmentId}:${row.basisRaw}:${row.refundBasisRaw}:${row.burdenRaw}`)
     .sort()
     .join("|")
-  if (deductions?.combined) return `${segments}|wallet-or-deposit=${deductions.combined}:${deductions.cashConsent ?? ""}`
-  return deductions?.walletDebit ? `${segments}|wallet=${deductions.walletDebit}` : segments
+  const wallet = deductions?.combined ? `|wallet-or-deposit=${deductions.combined}:${deductions.cashConsent ?? ""}`
+    : deductions?.walletDebit ? `|wallet=${deductions.walletDebit}` : ""
+  const pending = deductions?.pending.length
+    ? `|pending=${deductions.mainPending}:${deductions.pending.map(row => `${row.payment_id}:${row.segment_id}:${row.amount_raw}`).sort().join(",")}`
+    : ""
+  return `${segments}${wallet}${pending}`
 }
 
 export function scopeSelectionComplete(rows: ProposalScopeRow[], selected: ReadonlySet<string>) {
@@ -286,10 +311,11 @@ export async function recordAddonRefundDecision({ client, storage, key, orderId,
     throw new Error("方案金额暂无法核对，请联系客服。")
   const rows = proposalScope(proposal, role, accountId)
   const deductions = ownAddonRefundDeductions(proposal, role, accountId)
-  if (!scopeKey || proposalScopeKey(rows) !== scopeKey.split("|wallet", 1)[0])
+  if (!scopeKey || proposalScopeKey(rows) !== scopeKey.split(/\|(?:wallet|pending)/, 1)[0])
     throw new Error("原方案受影响履约段已变化，请保留原决定并联系客服核对。")
   if (proposalScopeKey(rows, deductions) !== scopeKey)
-    throw new Error(scopeKey.includes("|wallet-or-deposit=")
+    throw new Error(scopeKey.includes("|pending=") || deductions.pending.length
+      ? "原方案待结承担已变化，请保留原决定并联系客服核对。" : scopeKey.includes("|wallet-or-deposit=")
       ? "原方案押金补足已变化，请保留原决定并联系客服核对。"
       : "原方案钱包扣款已变化，请保留原决定并联系客服核对。")
 

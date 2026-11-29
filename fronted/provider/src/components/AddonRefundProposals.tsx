@@ -202,6 +202,12 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
           <p>本人承担 · {amount(proposal.provider_burden_raw, proposal.coin_units_per_coin)}</p>
           <p>{proposal.refund_executed ? "本人加购收益" : "本人拟保留加购收益"} · {amount(proposal.provider_income_retained_raw, proposal.coin_units_per_coin)}</p>
           {amountsKnown && !scopeError && deductions && (proposal.refund_executed || ["PENDING", "ACCEPTED"].includes(proposal.status)) && <>
+            {deductions.pending.map(row => <p key={`${row.payment_id}:${row.segment_id}`}>
+              {row.addon_name} · 付款 {row.payment_id}待结承担 · {deductionAmount(row.amount_raw)}
+            </p>)}
+            {deductions.pending.length > 0 && deductions.mainPending > 0 && <p>
+              原主单待结承担 · {deductionAmount(deductions.mainPending)}
+            </p>}
             {deductions.combined > 0 && !proposal.refund_executed && <p>
               拟补足 · {deductionAmount(deductions.combined)}。先扣可用钱包，余额不足时从已缴押金补足。
             </p>}
@@ -216,7 +222,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
       <section className="space-y-2 rounded-md bg-muted p-3" aria-label="本方案受影响履约段">
         <div>
           <h5 className="font-medium">本方案受影响履约段</h5>
-          <p className="text-muted-foreground">只能核对当前付款方案列出的履约段，不能混用其他付款或转出、转回段。</p>
+          <p className="text-muted-foreground">请核对本方案列出的履约段和各笔待结承担。</p>
         </div>
         {scopeError ? <p role="alert" className="text-destructive">{scopeError}</p> : scopeRows.map(row => {
           const rowKey = scopeRowKey(row)

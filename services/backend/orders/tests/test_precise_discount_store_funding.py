@@ -161,27 +161,56 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_two_mixed_addon_full_refunds_use_only_remaining_main_pending(self):
         self._exercise_two_mixed_addons(full=True)
 
-    def test_group_refund_does_not_skip_another_addons_pending_earnings(self):
-        self._exercise_two_mixed_addons(full=True, cash_fallback=True)
+    def test_mixed_addon_uses_sibling_pending_before_wallet_and_preserves_later_refund(self):
+        self._exercise_two_mixed_addons(full=True, cross_pending='pending')
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True)
+    def test_mixed_addon_exhausts_sibling_pending_before_using_wallet_and_cash_deposit(self):
+        self._exercise_two_mixed_addons(full=True, cross_pending='cash')
+
+    def test_mixed_addon_funding_rejects_early_credit_for_the_payment_that_only_contributed_earnings(self):
+        self._exercise_two_mixed_addons(full=True, cross_pending='inbound')
+
+    def test_mixed_addon_after_contributing_earnings_can_complete_its_own_refund_from_wallet(self):
+        self._exercise_two_mixed_addons(full=True, cross_pending='wallet')
 
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False)
-    def _exercise_two_mixed_addons(self, *, full, cash_fallback=False):
-        from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
+    def _exercise_two_mixed_addons(self, *, full, cross_pending=None):
+        from console.roi_period import service_payment_cost
+        from orders.models import (GameCategory, OrderAddonPayment, OrderAddonRefundEarningDeduction,
+                                   OrderAddonRefundProposal, ServiceAddonConfiguration, ServiceAddonPriceOption)
         from orders.platform_service_fee_period import fee_period
         from orders.tests.factories import make_service
         from users.receipt_usage_sources import verify_allocations_for_read
 
+        cash_tail = cross_pending == 'cash'
+        inbound_only = cross_pending == 'inbound'
+        follow_wallet = cross_pending == 'wallet'
         self.store = self.second
         self.authorize_store()
-        claim = self.ok(self.post('xinan', {**self.data, 'amount': 50}))['claim_id']
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 60 if cross_pending else 50}))['claim_id']
         self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
         auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
         allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
         with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second):
-            self.prepare_wallets()
+            provider_wallet, _ = self.prepare_wallets()
             role = self.staff.admin_membership.roles.get()
             role.permissions += ['report:view', 'report:audit', 'support:edit', 'order:settle', 'wallet:adjust', 'service:edit']
+            if cash_tail:
+                role.permissions += ['escort:view', 'escort:deposit_topup']
             role.save(update_fields=['permissions'])
+            if cash_tail:
+                profile = self.provider.escort_profile
+                profile.deposit_paid = 0
+                profile.save(update_fields=['deposit_paid'])
+                self.ok(self.admin.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                    'amount': profile.effective_deposit_required, 'reason': '隔离实缴押金',
+                    'reference': 'ADDON-CROSS-FUNDING-TAIL', 'client_request_id': str(uuid4()),
+                }, format='json'))
+                self.ok(self.admin.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
+                    'amount': 11, 'coin_units_per_coin': 100, 'remark': '隔离本人可用余额',
+                    'client_request_id': str(uuid4()),
+                }, format='json'))
             self.ok(self.admin.post(f'/api/admin/wallets/{self.wallet.pk}/adjust/', {
                 'amount': 100 if full else 200, 'coin_units_per_coin': 100, 'balance_kind': 'GIFT',
                 'remark': '隔离加购赠送余额', 'client_request_id': str(uuid4()),
@@ -190,8 +219,9 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 'value': '{"aftersale_hours":0,"income_freeze_hours":0,"version":1}',
             })
             game = GameCategory.objects.create(name='隔离多笔加购')
-            main_price = 10 if cash_fallback else 150 if full else 200
-            self.service.game_category, self.service.price, self.service.commission_rate = game, main_price, 7
+            main_price = 10 if cross_pending else 150 if full else 200
+            self.service.game_category, self.service.price = game, main_price
+            self.service.commission_rate = 12 if cash_tail else 7
             self.service.commission_override = True
             self.service.save(update_fields=['game_category', 'price', 'commission_rate', 'commission_override'])
             self.provider.escort_profile.service_items.add(self.service)
@@ -230,7 +260,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 paid = self.ok(self.boss.post(url, {}, format='json'))
                 self.assertEqual(self.ok(self.boss.post(url, {}, format='json')), paid)
                 payments.append(OrderAddonPayment.objects.get(pk=paid['payment_id']))
-                if full and not cash_fallback and len(payments) == 1:
+                if full and not cross_pending and len(payments) == 1:
                     self.ok(self.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
                         'amount': 225, 'coin_units_per_coin': 100}, format='json', **auth))
 
@@ -238,12 +268,19 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             replays = []
             rounds = ((first, 1000, 420, 20), (second, 1500, 20, 0)) if full else (
                 (first, 700, 450, 350), (second, 1700, 350, 250), (first, 200, 250, 50))
-            if cash_fallback:
-                rounds = ((second, 1500, 0, 0),)
-            else:
-                self.ok(self.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
-                    'amount': 195 if full else 450, 'coin_units_per_coin': 100}, format='json', **auth))
+            if cross_pending:
+                rounds = (((first, 800, 388, 188), (second, 1500, 188, 0)) if cash_tail else
+                          ((second, 1500, 518, 218), (first, 1000 if follow_wallet else 900, 218, 0)))
+            if inbound_only:
+                rounds = rounds[:1]
+            self.ok(self.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
+                'amount': rounds[0][2] if cross_pending else 195 if full else 450, 'coin_units_per_coin': 100}, format='json', **auth))
             for payment, amount, before, retained in rounds:
+                if follow_wallet and payment == first:
+                    self.ok(self.admin.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
+                        'amount': 82, 'coin_units_per_coin': 100, 'remark': '隔离下一轮本人钱包余额',
+                        'client_request_id': str(uuid4()),
+                    }, format='json'))
                 key = str(uuid4())
                 case = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
                     'order_id': order_id, 'addon_payment_id': payment.pk, 'reason': '隔离加购退款', 'client_request_id': key,
@@ -253,15 +290,19 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 response = self.admin.post(proposals, {'case_id': case['id'], 'case_request_id': key,
                     'request_id': str(uuid4()), 'create_only': True, 'amount_raw': amount,
                     'coin_units_per_coin': 100, 'explanation': '按本笔原批次退款'}, format='json')
-                if cash_fallback:
-                    self.assertEqual(response.status_code, 400, response.data)
-                    self.assertFalse(order.addon_refunds.exists())
-                    self.assertFalse(payment.refund_proposals.exists())
-                    return
                 proposal = self.ok(response)
                 decision = f'{addon_url}payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
-                for party in (self.boss, player):
-                    self.ok(party.post(decision, {'accepted': True}, format='json'))
+                if cross_pending and not cash_tail and payment == first:
+                    for snapshot in (proposal, self.ok(self.boss.get(decision)), self.ok(player.get(decision))):
+                        self.assertEqual((snapshot['coin_units_per_coin'], snapshot['provider_income_raw'],
+                                          snapshot['provider_income_retained_raw']), (100, 918, 0 if follow_wallet else 18))
+                self.ok(self.boss.post(decision, {'accepted': True}, format='json'))
+                consent = {'accepted': True}
+                if cash_tail and payment == second:
+                    consent['cash_deposit_consent_token'] = self.ok(player.get(decision))['cash_deposit_consent_token']
+                    denied = player.post(decision, {'accepted': True, 'cash_deposit_consent_token': 'invalid'}, format='json')
+                    self.assertNotEqual(denied.data['code'], 0)
+                self.ok(player.post(decision, consent, format='json'))
                 execute = f'{proposals}{proposal["id"]}/execute/'
                 result = self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt']
                 refund = payment.refund_records.get(pk=result['refund_id'])
@@ -269,9 +310,30 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertEqual(refund.buyer_transaction.amount, amount)
                 self.assertEqual((release.allocated_before, release.required_amount, release.released_amount),
                                  (before, retained, before - retained))
-                if full:
+                if cash_tail and payment == second:
+                    terms = refund.proposal.precise_pending_plan
+                    self.assertEqual((terms['provider_income_before'], terms['main_pending_deduction'],
+                                      [[pid, value] for pid, _, value in terms['addon_deductions']],
+                                      terms['wallet_or_deposit_deduction']), (1320, 88, [[second.pk, 1320], [first.pk, 80]], 12))
+                    self.assertEqual(refund.provider_transaction.amount, -11)
+                    self.assertEqual(refund.deposit_deficits.get().amount_hundredths, 1)
+                elif cross_pending and not cash_tail:
+                    terms = refund.proposal.precise_pending_plan
+                    expected = (1395, 93, [[second.pk, 1395], [first.pk, 12]]) if payment == second else (
+                        918, 0, [[first.pk, 918 if follow_wallet else 900]])
+                    self.assertEqual((terms['provider_income_before'], terms['main_pending_deduction'],
+                                      [[pid, value] for pid, _, value in terms['addon_deductions']]), expected)
+                    if follow_wallet and payment == first:
+                        self.assertEqual(refund.provider_transaction.amount, -82)
+                    else:
+                        self.assertIsNone(refund.provider_transaction_id)
+                    self.assertFalse(refund.deposit_deficits.exists())
+                    if payment == second:
+                        cross_refund_id = refund.pk
+                elif full and not cash_tail:
                     terms = refund.proposal.precise_pending_plan
                     expected = (1395, 70) if payment == first else (1325, 105)
+                    self.assertEqual(terms['version'], 4)
                     self.assertEqual((terms['main_income_before'], terms['main_pending_deduction']), expected)
                     self.assertIsNone(refund.provider_transaction_id)
                     released = list(release.releases.order_by('-allocation_id').values_list('amount', flat=True))
@@ -293,14 +355,45 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertTrue(process_order(order_id))
             order.refresh_from_db()
             self.assertEqual(list(order.transactions.filter(tx_type='INCOME').order_by('pk').values_list('amount', flat=True)),
-                             [1220] if full else [1860, 30, 160])
+                             [] if cash_tail or follow_wallet else [918] if inbound_only else [18] if cross_pending
+                             else [1220] if full else [1860, 30, 160])
             self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').values_list('amount', flat=True)),
-                             [280] if full else [])
+                             [100, 12] if cash_tail else [100, 82] if follow_wallet else [] if inbound_only else [82] if cross_pending
+                             else [280] if full else [])
             self.assertEqual(dict(order.platform_service_fees.values_list('payment_id', 'fee_coin_hundredths')),
-                             {order.precise_settlement.payment_id: 15 if full else 20, first.buyer_transaction_id: 0 if full else 1,
+                             {order.precise_settlement.payment_id: 1 if cross_pending else 15 if full else 20,
+                              first.buyer_transaction_id: 2 if cash_tail else 10 if inbound_only else 0 if follow_wallet
+                              else 1 if cross_pending or not full else 0,
                               second.buyer_transaction_id: 0 if full else 3})
             month = timezone.localdate(order.settled_at).replace(day=1)
             self.assertEqual(fee_period(month)['status'], 'VERIFIED')
+            if cross_pending:
+                costs = service_payment_cost(order, order.created_at - timedelta(seconds=1), order.settled_at + timedelta(seconds=1))
+                self.assertEqual((costs['provider'], costs['coin_units_per_coin']),
+                                 (-12 if cash_tail else -82 if follow_wallet else 918 if inbound_only else 18, 100))
+            if inbound_only:
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=first.settlements.get().income_transaction_id).update(
+                        created_at=first.paid_at + timedelta(microseconds=1))
+                    self.assertEqual(fee_period(month)['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+            if cross_pending and not cash_tail:
+                with transaction.atomic():
+                    OrderAddonRefundEarningDeduction.objects.filter(refund_id=cross_refund_id, payment=first).update(amount=13)
+                    self.assertNotEqual(self.admin.post(replays[0][0], {}, format='json').data['code'], 0)
+                    with self.assertRaises(ValidationError):
+                        verify_allocations_for_read(receipt)
+                    self.assertEqual(fee_period(month)['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+            if follow_wallet:
+                original = OrderAddonRefundProposal.objects.filter(refund__pk=cross_refund_id)
+                original_terms = original.get().precise_pending_plan
+                for bad_terms in ([1], {**original_terms, 'main_pending_deduction': [1]}):
+                    with self.subTest(bad_terms=bad_terms), transaction.atomic():
+                        original.update(precise_pending_plan=bad_terms)
+                        self.assertNotEqual(self.admin.post(replays[1][0], {}, format='json').data['code'], 0)
+                        self.assertEqual(fee_period(month)['status'], 'REVIEW')
+                        transaction.set_rollback(True)
             if not full:
                 from orders.precise_addon_store_funding import TERMS
 

@@ -202,7 +202,7 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
       <section className="space-y-2 rounded-md bg-muted p-3" aria-label="本方案受影响履约段">
         <div>
           <h5 className="font-medium">本方案受影响履约段</h5>
-          <p className="text-muted-foreground">只能核对当前付款方案列出的履约段，不能混用其他付款或转出、转回段。</p>
+          <p className="text-muted-foreground">退款按所选付款的原批次退回。请核对本方案列出的履约段。</p>
         </div>
         {scopeError ? <p role="alert" className="text-destructive">{scopeError}</p> : scopeRows.map(row => {
           const rowKey = scopeRowKey(row)

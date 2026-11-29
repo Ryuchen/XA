@@ -116,6 +116,24 @@ test("陪玩确认分辨只扣钱包和由押金补足的方案", async () => {
   assert.throws(() => providerScope.proposalScope(executed, "provider", 7), /押金补足暂无法核对/)
 })
 
+test("跨付款待结按精确金额核对，改绑付款后保留原决定待核", async () => {
+  const share = { account_id: 7, burden_raw: 1500, addon_pending_deduction_raw: 1407, main_pending_deduction_raw: 93,
+    share_plan: [{ segment_id: 101, basis: 1500, refund_basis: 1500, burden: 1500 }],
+    addon_deductions: [{ payment_id: 11, addon_name: "本笔", segment_id: 101, amount_raw: 1395 },
+      { payment_id: 12, addon_name: "同段加购", segment_id: 101, amount_raw: 12 }] }
+  const reviewed = proposal({ coin_units_per_coin: 100, amount_raw: 1500, provider_burden_raw: 1500, participants: [share] })
+  const rows = providerScope.proposalScope(reviewed, "provider", 7)
+  const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundDeductions(reviewed, "provider", 7))
+  const changed = clientWith(() => ({ ...reviewed, participants: [{ ...share, addon_deductions: [share.addon_deductions[0],
+    { ...share.addon_deductions[1], payment_id: 13 }] }] }))
+  await assert.rejects(providerScope.recordAddonRefundDecision({ client: changed.client, storage: memoryStorage(),
+    key: "decision", orderId: 5, accountId: 7, role: "provider", scopeKey,
+    decision: { paymentId: 11, proposalId: 21, accepted: true } }), /待结承担已变化/)
+  assert.equal(changed.posts.length, 0)
+  assert.throws(() => providerScope.proposalScope({ ...reviewed, participants: [{ ...share, main_pending_deduction_raw: 92 }] },
+    "provider", 7), /跨付款待结承担暂无法核对/)
+})
+
 for (const [name, scope] of implementations) {
   test(`${name}: 老板看到全部责任段，陪玩只看到本人责任段`, () => {
     const row = proposal()
