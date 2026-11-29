@@ -25,6 +25,10 @@ def preview_first_main_refund(order):
         raise SettlementError('主单退款后再次转单，请按原协商及履约记录核对')
     plan, _ = build_refunded_plan(order)
     posting = PointsNegotiationPosting.objects.select_related('proposal').get(points_refund__redemption__order=order)
+    return with_net_segment_income(plan, posting)
+
+
+def with_net_segment_income(plan, posting):
     selected = set(posting.proposal.affected_segment_ids or [])
     started = {segment['id'] for segment in posting.participants['facts']['segments'] if segment['started_at']}
     eligible = started & selected if selected else started

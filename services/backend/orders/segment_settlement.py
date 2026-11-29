@@ -1,6 +1,7 @@
 """Tenant-local, independently retryable settlement of transferred service shares."""
 import hashlib
 import json
+from contextlib import contextmanager
 from dataclasses import asdict
 
 from django.conf import settings
@@ -236,6 +237,10 @@ def _points_transfer_terms_verified(order):
             return plan, None
         from .models import OrderAddonPayment
         posting, addon_history, addon_boundary = basis.posting, basis.addon_history, basis.addon_boundary
+        from .points_transfer_wallet_refund import MARKER as TRANSFER_WALLET_REFUND
+        if TRANSFER_WALLET_REFUND in (posting.points_refund.refund.benefit_effects or {}):
+            from .points_transfer_refunded_plan import with_net_segment_income
+            plan = with_net_segment_income(plan, posting)
         addon_parts = []
         addon_totals = {}
         addon_refunds = []
@@ -562,7 +567,30 @@ def _verify_person_credit(order, row, prior):
     return units
 
 
+@contextmanager
+def _wallet_cutover_read_scope(order, manifest):
+    proof = manifest.legacy_wallet_cutover
+    if not isinstance(proof, dict) or proof.get('version') != 2:
+        yield
+        return
+    from .points_transfer_refund_access import after_transfer, permits, verification_scope
+    try:
+        if any(permits(order, phase=phase) for phase in ('refund', 'settlement', 'report')):
+            with verification_scope(order):
+                yield
+        else:
+            with transaction.atomic(), after_transfer(order.pk, phase='report', read_only=True), verification_scope(order):
+                yield
+    except ValidationError as exc:
+        raise SettlementError('积分转单的百分位结算凭证待核对') from exc
+
+
 def verify_person_posting(order, row):
+    with _wallet_cutover_read_scope(order, row.manifest):
+        _verify_person_posting(order, row)
+
+
+def _verify_person_posting(order, row):
     from .segment_wallet_cutover import verify_cutover
     from wallet.models import Transaction
 
@@ -575,6 +603,10 @@ def verify_person_posting(order, row):
         rebuilt = build_segment_settlement_plan(order, allow_recorded=True)
         if (manifest.plan != _terms(order, rebuilt) or manifest.plan_hash != _hash(manifest.plan)):
             raise SettlementError('百分位转单人员的原始凭证待核对')
+    elif prior is not None and 'points_funding' in manifest.plan:
+        rebuilt, funding = _points_transfer_terms(order)
+        if not funding or manifest.plan != _terms(order, rebuilt, points_funding=funding) or manifest.plan_hash != _hash(manifest.plan):
+            raise SettlementError('积分转单人员的原始凭证待核对')
     _verify_person_credit(order, row, prior)
     if prior is not None or native:
         verify_clock(order, 'PERSON', row.pk, 'PERSON', row.settled_at, require_clock())
@@ -908,7 +940,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
 
 def verify_finalized(order, manifest):
     """Reconcile finalized credits with one current store-DB observation."""
-    with clock_scope(require_clock()):
+    with _wallet_cutover_read_scope(order, manifest), clock_scope(require_clock()):
         return _verify_finalized(order, manifest)
 
 
@@ -931,6 +963,7 @@ def _verify_finalized(order, manifest):
                 or manifest.voluntary_payment_revisions.exists() or manifest.paid_handover_revisions.exists()
                 or manifest.paid_completion_revisions.exists() or manifest.ordinary_followup_revisions.exists()):
             raise SettlementError('逐段钱包切换的原清单存在未核对版本')
+    if precise_manifest and not needs_integrated_processing(order):
         plan = build_segment_settlement_plan(order, allow_recorded=True)
         terms = _terms(order, plan)
     elif needs_integrated_processing(order):

@@ -315,7 +315,7 @@ def serialize(proposal, *, actor, staff=False):
     rounding = (0 if subsidy else convert_coin_units(sum(item['burden_units'] for item in proposal.provider_terms),
                 terms_unit(proposal.precise_basis), LEGACY_COIN_UNITS) - burden_base)
     from .points_negotiation_termination import available_for_order as points_termination_available
-    points_execution_available = points_termination_available(proposal.case.order)
+    points_execution_available = points_termination_available(proposal.case.order, refund_units=proposal.refund_units)
     if points_values is not None and points_values.get('prior_refund_id'):
         from .models import OrderOriginalShareTransfer
         if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=proposal.case.order).exists():

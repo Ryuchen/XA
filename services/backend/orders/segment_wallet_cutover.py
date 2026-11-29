@@ -73,16 +73,50 @@ def supports_cutover(order):
     return _original_principal(order) is not None
 
 
+def _points_refund(order, manifest):
+    from .models import OrderPointsRefund
+    from .points_service_refund import verify_refund_history_locked
+    from .points_transfer_wallet_refund import MARKER
+
+    terms = manifest.plan.get('points_funding', {})
+    if not isinstance(terms, dict):
+        raise SettlementError('积分转单的结算资金清单待核对')
+    posting_id = terms.get('refund_posting_id')
+    if not posting_id or terms.get('addons'):
+        return None
+    proof = OrderPointsRefund.objects.filter(redemption__order=order, negotiation_posting__pk=posting_id).select_related(
+        'refund', 'redemption__payment', 'negotiation_posting__funding_release_evidence').first()
+    if not proof or not isinstance(proof.refund.benefit_effects, dict) or MARKER not in proof.refund.benefit_effects:
+        return None
+    try:
+        if verify_refund_history_locked(proof.refund_id).pk != proof.pk:
+            raise SettlementError('积分转单的原退款流水待核对')
+    except ValidationError as exc:
+        raise SettlementError('积分转单的原退款流水待核对') from exc
+    release = getattr(proof.negotiation_posting, 'funding_release_evidence', None)
+    if not release or not proof.negotiation_posting.termination_processed_at:
+        raise SettlementError('积分转单的结案或补资释放待核对')
+    return {'posting_id': posting_id, 'refund_id': proof.refund_id, 'credit_id': proof.coin_transaction_id,
+            'payment_at': proof.redemption.payment.created_at.isoformat(), 'release_id': release.pk,
+            'release_hash': release.evidence_hash,
+            'terminated_at': proof.negotiation_posting.termination_processed_at.isoformat()}
+
+
 def verify_cutover(order, manifest):
     """Return the IDs of already paid legacy recipients, or None for an old plan."""
     proof = manifest.legacy_wallet_cutover
     if proof is None:
         return None
-    funding = _original_principal(order)
-    if (not isinstance(proof, dict) or proof.get('version') != 1 or proof.get('funding') != funding
+    version = proof.get('version') if isinstance(proof, dict) else None
+    if not isinstance(manifest.plan, dict):
+        raise SettlementError('逐段结算的原付款与钱包切换凭证待核对')
+    points = 'points_funding' in manifest.plan
+    if version not in (1, 2) or (version == 2) != points:
+        raise SettlementError('逐段结算的钱包切换版本待核对')
+    funding = _points_refund(order, manifest) if points else _original_principal(order)
+    if (proof.get('funding') != funding
             or not funding or manifest.order_id != order.pk or proof.get('plan_hash') != manifest.plan_hash
-            or not isinstance(manifest.plan, dict)
-            or 'points_funding' in manifest.plan or 'ordinary_transfer_funding' in manifest.plan):
+            or 'ordinary_transfer_funding' in manifest.plan):
         raise SettlementError('逐段结算的原付款与钱包切换凭证待核对')
     at = proof.get('recorded_at')
     prior = proof.get('legacy_people')
@@ -92,6 +126,7 @@ def verify_cutover(order, manifest):
         observed = None
     if (not observed or observed.utcoffset() is None or observed < parse_datetime(funding['payment_at'])
             or not isinstance(prior, list)
+            or (points and (prior or observed < parse_datetime(funding['terminated_at'])))
             or any(type(pk) is not int or pk <= 0 for pk in prior) or len(set(prior)) != len(prior)):
         raise SettlementError('逐段结算的钱包切换时点或原到账记录待核对')
     rows = manifest.people.order_by('pk').values_list('pk', 'settled_at')
@@ -108,13 +143,17 @@ def capture_cutover(order, manifest, clock):
         return verify_cutover(order, manifest) is not None
     if new_wallet_coin_units() != COIN_HUNDREDTHS:
         return False
-    if 'points_funding' in manifest.plan or 'ordinary_transfer_funding' in manifest.plan:
+    if 'ordinary_transfer_funding' in manifest.plan:
         return False
-    funding = _original_principal(order)
+    points = 'points_funding' in manifest.plan
+    funding = _points_refund(order, manifest) if points else _original_principal(order)
     if not funding:
         return False
-    manifest.legacy_wallet_cutover = {'version': 1, 'funding': funding, 'plan_hash': manifest.plan_hash,
-        'recorded_at': clock.at.isoformat(), 'legacy_people': list(manifest.people.order_by('pk').values_list('pk', flat=True))}
+    prior = list(manifest.people.order_by('pk').values_list('pk', flat=True))
+    if points and prior:
+        raise SettlementError('积分转单已有未归属的原到账')
+    manifest.legacy_wallet_cutover = {'version': 2 if points else 1, 'funding': funding, 'plan_hash': manifest.plan_hash,
+        'recorded_at': clock.at.isoformat(), 'legacy_people': prior}
     manifest.save(update_fields=['legacy_wallet_cutover'])
     record(order, 'MANIFEST', manifest.pk, 'CUTOVER', clock)
     return True

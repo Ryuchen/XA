@@ -105,6 +105,45 @@ def _verify_legacy_principal(order, receipt, refund):
     return True
 
 
+def _recover_points_transfer(case_id, proposal_id, request_id, request):
+    from wallet.money import COIN_HUNDREDTHS
+    from .models import PointsNegotiationPosting
+    from .negotiation_proposals import _lock_case
+    from .points_negotiation_termination import execution_response, verify_termination_locked
+    from .points_transfer_refund_access import after_transfer, verification_scope
+    from .points_transfer_wallet_refund import MARKER
+    from .settlement import SettlementError
+
+    receipts = PointsNegotiationPosting.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
+        termination_processed_at__isnull=False).filter(Q(points_refund__refund__benefit_effects__has_key=MARKER)
+            | Q(points_refund__coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS))
+    try:
+        order_id = receipts.values_list('proposal__case__order_id', flat=True).first()
+        if order_id is None:
+            return None
+        with (transaction.atomic(),
+              after_transfer(order_id, phase='report', read_only=True) as order,
+              verification_scope(order)):
+            locked, _ = _lock_case(case_id)
+            if locked.pk != order.pk:
+                raise ValidationError('退款操作所属订单待核对')
+            posting = receipts.select_for_update().first()
+            if not posting:
+                return None
+            refund = posting.points_refund.refund
+            if (posting.operator_id != request.account.pk or refund.client_request_id != request_id
+                    or refund.operator_id != getattr(request.legacy_user, 'pk', None)):
+                raise ValidationError('退款操作凭证不匹配，请联系原经办人核对')
+            response = execution_response(verify_termination_locked(posting, allow_verified_later_final=True))
+    except (SettlementError, ValueError) as exc:
+        raise ValidationError('积分转单退款凭证待核对') from exc
+    except DatabaseError as exc:
+        raise WalletBookGateUnavailable() from exc
+    current_refund_staff(request.account)
+    request._request._business_audit_recorded = True
+    return response
+
+
 def _completed(case_id, proposal_id, request_id, operator_id):
     from .models import NegotiationExecution, PointsNegotiationPosting, PointsZeroFollowupTermination
     if NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
@@ -132,13 +171,17 @@ def protect_execution(method):
         current_refund_staff(request.account)
         proposal_id, request_id = parse_execution_request(request.data, post=True)
         case = self.get_object()
-        response = _recover_signed_principal(case.pk, proposal_id, request_id, request)
+        def recover():
+            return (_recover_signed_principal(case.pk, proposal_id, request_id, request)
+                    or _recover_points_transfer(case.pk, proposal_id, request_id, request))
+
+        response = recover()
         if response is not None:
             return response
         try:
             return protected(self, request, *args, book_enabled=True, **kwargs)
         except WalletBookWritePaused:
-            response = _recover_signed_principal(case.pk, proposal_id, request_id, request)
+            response = recover()
             if response is not None:
                 return response
             raise

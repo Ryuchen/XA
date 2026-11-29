@@ -113,7 +113,8 @@ def prepare_order_settlement_display(orders, *, points_prepared=False, order_lis
                 legacy_accounts = dict(LegacyAccountMap.objects.filter(legacy_user_id__in=expected_account_users)
                                        .values_list('legacy_user_id', 'account_id'))
         from orders.models import OrderSegmentSettlementManifest
-        matured_ids = [order.pk for order in chunk if order.settled_at and order.pk in eligible_ids]
+        matured_ids = [order.pk for order in chunk if order.settled_at and
+                       (order.pk in eligible_ids or order.pk in refunded_ids)]
         precise_manifests = {row.order_id: row for row in OrderSegmentSettlementManifest.objects.filter(
             Q(legacy_wallet_cutover__isnull=False) | Q(plan__has_key='native_wallet_transfer'),
             order_id__in=matured_ids)}
@@ -267,20 +268,26 @@ def _precise_direct_subsidy(order):
 
 
 def precise_order_income(order):
+    from orders.models import OrderSegmentSettlementManifest
     from orders.segment_native_wallet import has_transfer
-    if has_transfer(order):
-        from orders.models import OrderSegmentSettlementManifest
+    points_cutover = (OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False,
+                      legacy_wallet_cutover__version=2).first() if order.settled_at
+                      and order.payment_status == 'PARTIALLY_REFUNDED' else None)
+    if points_cutover or has_transfer(order):
         from orders.segment_settlement import verify_finalized
         from orders.settlement import SettlementError
         data = {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': None, 'shop_income': None}
-        manifest = OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False).first()
+        manifest = points_cutover or OrderSegmentSettlementManifest.objects.filter(
+            order=order, finalized_at__isnull=False).first()
         if manifest:
             try:
                 plan = verify_finalized(order, manifest)
             except SettlementError:
                 return data
-            return {**data, 'provider_income': sum(person.income for person in plan.persons),
-                    'shop_income': plan.store_income}
+            return {**data,
+                    'provider_income': convert_coin_units(sum(person.income for person in plan.persons),
+                                                          plan.coin_units_per_coin, COIN_HUNDREDTHS),
+                    'shop_income': convert_coin_units(plan.store_income, plan.coin_units_per_coin, COIN_HUNDREDTHS)}
         return data
     from orders.points_service_payment import uses_native_payment
     if uses_native_payment(order):

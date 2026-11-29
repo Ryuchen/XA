@@ -576,7 +576,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from .points_negotiation_termination import available_for_order
                 from .refunds import authorized_refund
                 calculated = preview_locked(case.pk, refund_equivalent_units=requested)
-                can_execute = authorized_refund(request.account) and available_for_order(order)
+                can_execute = authorized_refund(request.account) and available_for_order(order, refund_units=requested)
                 can_agree = agreement_available_for_order(order)
                 return Response({'code': 0, 'data': {'refund_units': requested,
                     'refund_coin_units': calculated['coin_units'], 'refund_points_hundredths': calculated['points_hundredths'],
@@ -784,7 +784,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 providers = [{'account_id': item['account_id'], 'pending_income_units': item['pending_units'] // factor,
                               'wallet_units': item['wallet_units'] // factor, 'deposit_units': item['deposit_units'] // factor,
                               'shortfall_units': item['shortfall_units'] // factor} for item in recovery]
-                check_required, path_enabled = main_refund_preview_capability(order, case)
+                check_required, path_enabled = main_refund_preview_capability(order, case, refund_units=equivalent)
                 available = path_enabled and authorized_refund(request.account)
                 sufficient = calculated['estimated_sufficient']
                 needs_deposit = any(row['deposit_units'] for row in recovery)
@@ -986,7 +986,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             followup = (case.order.payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED,
                                                        Order.PaymentStatus.REFUNDED)
                         or marked_execution_id(case.order) is not None)
-            points_execute = points_termination_available(case.order)
+            points_execute = points_termination_available(case.order, refund_units=latest.refund_units if latest else None)
             if points_pending and latest and getattr(getattr(latest, 'points_terms', None), 'prior_refund_id', None):
                 if transferred:
                     if case.order.refund_records.count() >= 3:
@@ -1143,7 +1143,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     proposal__case=initial).exists()
         if points_order and (points_termination_enabled() or points_readback):
             from .models import PointsNegotiationPosting, PointsNegotiationTerms
-            from .points_negotiation_termination import execute_and_terminate as execute_points, verify_termination_locked
+            from .points_negotiation_termination import (execute_and_terminate as execute_points,
+                execution_response as points_execution_response, verify_termination_locked)
             is_points_followup = PointsNegotiationTerms.objects.filter(proposal_id=proposal_id,
                 proposal__case=initial, prior_refund__isnull=False).exists()
             if request.method == 'POST':
@@ -1249,12 +1250,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             receipt = verify_followup_termination_locked(receipt)
                     else:
                         receipt = verify_termination_locked(receipt, allow_verified_later_final=True)
-            proof, refund = receipt.points_refund, receipt.points_refund.refund
-            return Response({'code':0, 'data':{'status':'COMPLETED', 'execution_id':receipt.pk,
-                'order_id':refund.order_id, 'refund_id':refund.pk, 'refund_units':refund.amount,
-                'refund_equivalent_units':proof.equivalent_units, 'refund_coin_units':proof.coin_units,
-                'refund_points_hundredths':proof.points_hundredths, 'processed_at':receipt.termination_processed_at,
-                'client_request_id':refund.client_request_id}, 'msg':'积分协商退款已完成'})
+            return points_execution_response(receipt)
         if request.method == 'POST':
             from .negotiation_termination import execute_and_terminate
             from .settlement import SettlementError

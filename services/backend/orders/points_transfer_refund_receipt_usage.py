@@ -3,8 +3,10 @@ from copy import copy
 
 from django.core.exceptions import ValidationError
 from rest_framework.exceptions import ValidationError as RestValidationError
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .models import OrderPointsFundingAllocation, OrderPointsFundingRelease
+from .points_transfer_wallet_refund import MARKER
 
 
 def facts(row):
@@ -224,6 +226,7 @@ def facts(row):
         raise ValidationError('转单退款资产构成异常')
     original, spent = proof.redemption.payment, proof.redemption.ledger
     if (original.order_id != order.pk or original.wallet.account_id != order.customer_account_id
+            or original.coin_units_per_coin != LEGACY_COIN_UNITS
             or original.tx_type != 'PAY' or original.status != 'SUCCESS' or original.amount != -proof.redemption.paid_units
             or original.balance_after != original.balance_before + original.amount or original.reversal_of_id
             or original.reversals.exists() or spent.order_id != order.pk or spent.account_id != order.customer_account_id
@@ -231,8 +234,17 @@ def facts(row):
             or spent.event_key != f'order:{order.pk}:points-redemption'):
         raise ValidationError('转单退款原付款或积分流水异常')
     coin, points = proof.coin_transaction, proof.points_ledger
+    effects = refund.benefit_effects
+    cutover = effects.get(MARKER) if isinstance(effects, dict) else None
+    if cutover is not None and (not isinstance(cutover, dict) or not coin or refund.customer_transaction_id != coin.pk
+            or cutover.get('proposal_id') != proposal.pk or cutover.get('terms_hash') != proposal.terms_hash
+            or cutover.get('refund_id') != refund.pk or cutover.get('wallet_id') != original.wallet_id
+            or cutover.get('payment_id') != original.pk or cutover.get('points_ledger_id') != spent.pk):
+        raise ValidationError('转单退款的百分位流水凭证异常')
+    units = COIN_HUNDREDTHS if cutover is not None else LEGACY_COIN_UNITS
     if proof.coin_units and (not coin or coin.order_id != order.pk or coin.wallet_id != original.wallet_id
-            or coin.tx_type != 'REFUND' or coin.status != 'SUCCESS' or coin.amount != proof.coin_units
+            or coin.tx_type != 'REFUND' or coin.status != 'SUCCESS' or coin.coin_units_per_coin != units
+            or coin.amount != convert_coin_units(proof.coin_units, LEGACY_COIN_UNITS, units)
             or coin.balance_after != coin.balance_before + coin.amount or coin.reversal_of_id or coin.reversals.exists()
             or coin.operator_account_id != posting.operator_id or coin.operator_id != refund.operator_id):
         raise ValidationError('转单退款店币流水异常')
@@ -407,6 +419,7 @@ def facts(row):
             [points.pk, points.account_id, points.order_id, points.kind, points.amount,
              points.event_key, points.operator_id] if points else None]
              + ([addon_payload, evidence.prior_addon_release_snapshot] if addons else [])
+             + ([units, cutover] if cutover is not None else [])
              + ([paid_source] if paid_source is not None else [])
              + ([[wallet_tx.pk, wallet_tx.wallet_id, wallet_tx.amount, wallet_tx.balance_before, wallet_tx.balance_after]
                  if wallet_tx else None,

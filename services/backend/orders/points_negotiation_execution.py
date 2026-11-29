@@ -181,11 +181,15 @@ def prepare_locked(case_id, proposal_id, *, operator):
     if proposal.status != 'ACCEPTED':
         raise ValidationError('协商方案尚未获得全部当事人同意')
     from .models import OrderOriginalShareTransfer
+    cutover = False
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         from .points_transfer_refund_preview import preview_locked as transfer_preview
         calculated = transfer_preview(case.pk, refund_equivalent_units=proposal.refund_units)
-        if calculated['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS:
-            raise ValidationError('积分转单退款暂不支持本店钱包记账单位')
+        cutover = calculated['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS
+        if cutover:
+            from .points_transfer_wallet_refund import executable
+            if not executable(order, case, calculated):
+                raise ValidationError('积分转单的百分位退款须由原段待结收益全额承担')
     else:
         calculated = preview_locked(case.pk, refund_equivalent_units=proposal.refund_units)
     if (calculated['provider_terms'] != proposal.provider_terms
@@ -224,7 +228,8 @@ def prepare_locked(case_id, proposal_id, *, operator):
                       'shortfall_units': remaining - deposit})
     if any(item['shortfall_units'] for item in plans):
         raise ValidationError('陪玩待结算收益、可用余额及押金不足，本次不能退款')
-    return {'order': order, 'case': case, 'proposal': proposal, 'calculation': calculated, 'providers': plans}
+    return {'order': order, 'case': case, 'proposal': proposal, 'calculation': calculated,
+            'providers': plans, 'wallet_cutover': cutover}
 
 
 def _verify_posting_core_locked(posting):
@@ -468,7 +473,8 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(calc['coin_units'], proposal.explanation,
             {'proposal_id': proposal.pk, 'terms_hash': proposal.terms_hash, 'equivalent_units': proposal.refund_units}))
-    proof = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, equivalent_units=proposal.refund_units)
+    proof = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, equivalent_units=proposal.refund_units,
+                                 transfer_proposal=proposal if plan['wallet_cutover'] else None)
     posting = PointsNegotiationPosting.objects.create(proposal=proposal, points_refund=proof, operator=operator,
         terms_hash=proposal.terms_hash, accepted_at=proposal.accepted_at,
         rounding_to_store_units=calc['rounding_to_store_units'], participants=participants,
@@ -476,8 +482,9 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
     terms = {row['account_id']: row for row in proposal.provider_terms}
     for item in plan['providers']:
         wallet_tx = deficit = None
-        wallet_before = item['wallet'].balance if item['wallet'] else 0
-        deposit_before = item['profile'].deposit_paid
+        # Legacy share rows record external sources considered for this refund.
+        wallet_before = item['wallet'].balance if item['wallet'] and not plan['wallet_cutover'] else 0
+        deposit_before = item['profile'].deposit_paid if not plan['wallet_cutover'] else 0
         if item['wallet_units']:
             from wallet.services import get_wallet, WalletAddressingError
             try:

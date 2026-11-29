@@ -4,7 +4,8 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.models import new_wallet_coin_units
+from wallet.money import COIN_HUNDREDTHS
 
 from .financial_lock import lock_order_money
 from .models import (AfterSale, Order, OrderParticipationSegment, OrderPointsFundingAllocation,
@@ -103,7 +104,7 @@ def transfer_endpoint_enabled():
             PlatformPassRepaymentOperation, PlatformPointsFundingOperation, PlatformRoleGrant)}.issubset(directory_tables)
 
 
-def available_for_order(order):
+def available_for_order(order, *, refund_units=None):
     if not enabled() or order.refund_records.exists():
         return False
     from .addon_settlement import has_paid_addons
@@ -143,25 +144,27 @@ def available_for_order(order):
                 if not case or not case.client_request_id:
                     return False
                 from .points_transfer_refund_preview import preview_locked
-                preview = preview_locked(case.pk, refund_equivalent_units=10)
-            if preview['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS:
-                return False
+                cutover = new_wallet_coin_units(using=locked._state.db) == COIN_HUNDREDTHS
+                preview = preview_locked(case.pk, refund_equivalent_units=refund_units or (20 if cutover else 10))
+                if cutover:
+                    from .points_transfer_wallet_refund import executable
+                    return executable(locked, case, preview)
             return not formal_transfer or 1 <= len(preview['provider_terms']) <= 2
-        except (ValidationError, Order.DoesNotExist):
+        except (ValidationError, Order.DoesNotExist, ValueError):
             return False
     return (formal_addon or service_permits(order, phase='refund', kind='service')
             or not OrderPointsFundingAllocation.objects.filter(redemption__order=order).exists()
             or bool(getattr(settings, 'SERVICE_POINTS_FUNDING_RELEASE_TESTING', False)))
 
 
-def main_refund_preview_capability(order, case):
+def main_refund_preview_capability(order, case, *, refund_units=None):
     """Return whether the formal funding check applies and the path is enabled."""
     from .points_business_access import permits
     check_required = (permits(order, phase='refund', kind='service')
                       or (case.addon_payment_id is None
                           and any(permits(order, phase='refund', kind=kind) for kind in ('addon', 'transfer'))
                           and not order.refund_records.exists()))
-    available = bool(check_required and case.client_request_id and available_for_order(order))
+    available = bool(check_required and case.client_request_id and available_for_order(order, refund_units=refund_units))
     return check_required, available
 
 
@@ -204,6 +207,21 @@ def verify_termination_locked(posting, *, allow_verified_later_final=False, incl
     posting = verify_posting_locked(posting)
     return _verify_termination_from_verified_posting(posting,
         allow_verified_later_final=allow_verified_later_final, include_release=include_release)
+
+
+def execution_response(posting):
+    from rest_framework.response import Response
+    from .points_transfer_wallet_refund import MARKER
+
+    proof, refund = posting.points_refund, posting.points_refund.refund
+    data = {'status': 'COMPLETED', 'execution_id': posting.pk, 'order_id': refund.order_id,
+            'refund_id': refund.pk, 'refund_units': refund.amount, 'refund_equivalent_units': proof.equivalent_units,
+            'refund_coin_units': proof.coin_units, 'refund_points_hundredths': proof.points_hundredths,
+            'processed_at': posting.termination_processed_at, 'client_request_id': refund.client_request_id}
+    if MARKER in (refund.benefit_effects or {}):
+        data.update(customer_transaction_id=proof.coin_transaction_id, wallet_refund_amount=proof.coin_transaction.amount,
+                    wallet_coin_units_per_coin=proof.coin_transaction.coin_units_per_coin)
+    return Response({'code': 0, 'data': data, 'msg': '积分协商退款已完成'})
 
 
 def _verify_termination_from_verified_posting(posting, *, allow_verified_later_final=False, facts_only=False,
@@ -473,7 +491,7 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     order.refunded_at = timezone.now()
     order.save(update_fields=['payment_status', 'refunded_at', 'updated_at'])
     refund = proof.refund
-    refund.benefit_effects = {'points_negotiation_termination_version': 1}
+    refund.benefit_effects = {**(refund.benefit_effects or {}), 'points_negotiation_termination_version': 1}
     if proof.is_final:
         from coupons.benefits import restore_order_coupons
         from coupons.models import UserCoupon

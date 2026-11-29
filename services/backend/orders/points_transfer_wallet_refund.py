@@ -1,0 +1,90 @@
+"""Bridge an accepted legacy points transfer refund to its converted wallet."""
+from copy import copy
+
+from rest_framework.exceptions import ValidationError
+
+from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
+from wallet.models import Transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+
+from .models import OrderOriginalShareTransfer, OrderSegmentSettlementManifest, PointsNegotiationPosting
+
+
+MARKER = 'points_transfer_wallet_refund_v1'
+
+
+def supports(order, case):
+    from .points_service_payment import uses_native_payment
+
+    if (order.required_provider_count != 1 or uses_native_payment(order) or order.source_order_id
+            or order.is_gift_snapshot or order.inviter_id or order.inviter_account_id or order.inviter_commission
+            or case.addon_payment_id or order.addon_intents.filter(payment__isnull=False).exists()):
+        return False
+    segments = list(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order)
+                    .values_list('next_segment_id', flat=True)[:2])
+    return (len(segments) == 1 and case.affected_segment_ids == segments
+            and order.funding_allocations.exists()
+            and not order.funding_allocations.exclude(kind='PREPAID', lot__coin_units_per_coin=COIN_HUNDREDTHS).exists())
+
+
+def executable(order, case, calculation):
+    terms = calculation['provider_terms']
+    return (len(terms) == 1 and not terms[0]['additional_units'] and not calculation['is_final']
+            and calculation['coin_units'] > 0 and not calculation['rounding_to_store_units']
+            and supports(order, case) and not OrderSegmentSettlementManifest.objects.filter(order=order).exists())
+
+
+def basis(order, receipt, wallet, proposal, refund, *, posted):
+    from .negotiation_proposals import _decisions, _verified
+    from .points_negotiation_preview import verified_asset_terms
+    from .refunds import request_fingerprint
+
+    case = copy(proposal.case)
+    case.created_at, case.client_request_id = proposal.case_opened_at, proposal.case_request_id
+    case.affected_segment_ids = proposal.affected_segment_ids
+    _verified(case, proposal)
+    _decisions(case, proposal, lock=True)
+    assets = verified_asset_terms(proposal)
+    terms = proposal.provider_terms
+    if (case.order_id != order.pk or proposal.status != 'ACCEPTED' or not proposal.case_request_id
+            or not supports(order, case) or len(terms) != 1 or terms[0]['additional_units']
+            or not 0 < refund.amount < receipt.paid_units or assets['is_final']
+            or assets['redemption_id'] != receipt.pk or assets['coin_units'] != refund.amount
+            or assets['prepaid_units'] != refund.amount or assets.get('prior_refund_id')
+            or terms[0]['burden_units'] != proposal.refund_units
+            or receipt.payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or receipt.payment.wallet_id != wallet.pk or wallet.coin_units_per_coin != COIN_HUNDREDTHS
+            or (wallet.account_id, wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or not refund.client_request_id or refund.order_id != order.pk or refund.reason != proposal.explanation
+            or refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason,
+                {'proposal_id': proposal.pk, 'terms_hash': proposal.terms_hash, 'equivalent_units': proposal.refund_units})
+            or not receipt.payment.created_at <= proposal.accepted_at <= refund.created_at):
+        raise ValidationError('积分转单的原签名、付款或钱包待核对')
+    rows = list(order.funding_allocations.select_for_update().select_related('lot').order_by('pk'))
+    try:
+        expected = plan_refund([RefundablePart(row.pk, row.kind, row.amount, 0) for row in rows],
+                               refund.amount, units=LEGACY_COIN_UNITS)
+    except FundingPlanError as exc:
+        raise ValidationError('积分转单的原本金批次待核对') from exc
+    if any(row.refunded_amount != (expected[row.pk] if posted else 0) for row in rows):
+        raise ValidationError('积分转单退款与原本金批次不一致')
+    return {'proposal_id': proposal.pk, 'terms_hash': proposal.terms_hash, 'wallet_id': wallet.pk,
+            'payment_id': receipt.payment_id, 'points_ledger_id': receipt.ledger_id, 'refund_id': refund.pk,
+            'sources': [[row.pk, row.lot_id, row.amount, expected[row.pk]] for row in rows]}
+
+
+def verify_credit(order, receipt, proof, saved):
+    refund, credit = proof.refund, proof.coin_transaction
+    posting = PointsNegotiationPosting.objects.select_for_update().select_related('proposal__case').filter(
+        points_refund=proof).first()
+    if (not credit or not credit.created_at or not posting or proof.is_final or refund.recovered_amount
+            or refund.customer_transaction_id != credit.pk or posting.rounding_to_store_units
+            or posting.operator_id != refund.operator_account_id or posting.terms_hash != posting.proposal.terms_hash
+            or posting.proposal.refund_units != proof.equivalent_units
+            or not refund.created_at <= credit.created_at <= posting.created_at
+            or saved != basis(order, receipt, credit.wallet, posting.proposal, refund, posted=True)):
+        raise ValidationError('积分转单的百分位退款凭证待核对')
+    credits = set(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
+                                            amount__gt=0).values_list('pk', flat=True))
+    if credits != {credit.pk}:
+        raise ValidationError('积分转单存在无法归属的退款入账')

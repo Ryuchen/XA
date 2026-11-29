@@ -330,6 +330,9 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
     def test_first_transfer_refund_preview_uses_current_wallet_and_exact_deposit(self):
         self.run_in_stores(self.exercise_first_transfer_refund_preview_after_cutover)
 
+    def test_first_transfer_refund_posts_and_settles_after_wallet_cutover(self):
+        self.run_in_stores(self.exercise_first_transfer_refund_after_cutover)
+
     def test_other_order_allocation_waits_for_a_new_request_after_refund(self):
         self.opening_points_hundredths = 20000
         self.run_in_stores(lambda: self.exercise_shared_refund_and_allocation(refund_first=False))
@@ -942,31 +945,43 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
               f'receipt={self.funding_receipt.pk} allocation={allocation["allocation_id"]} '
               f'addon={payment.pk} case={case.pk} money_waits={waits}', flush=True)
 
-    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
-                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
-    def exercise_first_transfer_refund_preview_after_cutover(self):
-        from wallet.precision_upgrade import convert_live_wallets
-
+    def sign_first_transfer_refund(self, amount, retained, *, report=False):
         self.transfer_and_join()
         transfer = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order_id=self.order_id)
+        original = self.api(self.original)
         replacement = self.api(self.replacement)
         order_path = f'/api/orders/orders/{self.order_id}/'
+        if report:
+            self.ok(original.post(order_path + 'participation-evidence/', {'segment_id': transfer.previous_segment_id,
+                'completion_image': release_fixture.screenshot(), 'client_request_id': 'cutover-original-evidence'},
+                format='multipart'))
         self.ok(replacement.post(order_path + 'complete/', {'completion_image': release_fixture.screenshot(),
             'client_request_id': 'cutover-transfer-refund-completed'}, format='multipart'))
+        reports = [self.approve_report(person, segment) for person, segment in (
+            (self.original, transfer.previous_segment_id), (self.replacement, transfer.next_segment_id))] if report else []
         staff, _, message = self.order_consultation(extra_permissions=['order:refund'])
         self.ok(staff.post(f'/api/admin/chat-sessions/{message.session_id}/claim/', {'expected_version': 0}, format='json'))
         case = self.ok(staff.post('/api/admin/aftersales/open-negotiation/', {
             **self.consultation_payload(message), 'reason': '双方确认退部分主服务',
             'affected_segment_ids': [transfer.next_segment_id]}, format='json'))
         admin = f'/api/admin/aftersales/{case["id"]}/'
-        params = {'refund_units': 5000}
+        params = {'refund_units': amount}
         proposal = self.ok(staff.post(admin + 'negotiation-proposal/', {
             **params, 'request_id': 'cutover-transfer-refund-proposal', 'expected_version': 0,
-            'provider_terms': [{'account_id': self.replacement.pk, 'retained_units': 0}],
+            'provider_terms': [{'account_id': self.replacement.pk, 'retained_units': retained}],
             'explanation': '按接替段退回部分服务款'}, format='json'))
         for actor in (self.api(self.buyer), replacement):
             self.ok(actor.post(order_path + 'negotiation-proposal/',
                 {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        return staff, admin, proposal, reports
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def exercise_first_transfer_refund_preview_after_cutover(self):
+        from wallet.precision_upgrade import convert_live_wallets
+
+        staff, admin, proposal, _ = self.sign_first_transfer_refund(5000, 0)
+        params = {'refund_units': 5000}
         signed = self.ok(staff.get(admin + 'negotiation-preview/', params))
         self.assertEqual(signed['provider_terms'][0]['burden_units'], 5000)
         self.assertEqual(signed['provider_terms'][0]['original_income_units'], 4200)
@@ -1003,7 +1018,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         pending_only = self.ok(staff.get(funding_path, {'refund_units': 10000, 'coin_units_per_coin': 100}))
         self.assertTrue(pending_only['book_amounts_sufficient'])
         self.assertTrue(pending_only['execution_check_required'])
-        self.assertFalse(pending_only['executable'])
+        self.assertTrue(pending_only['executable'])
         after = self.ok(staff.get(admin + 'negotiation-preview/', params))
         self.assertEqual(after['provider_terms'], signed['provider_terms'])
         self.assertFalse(after['execution_available'])
@@ -1018,6 +1033,89 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual(MemberProfile.objects.get(account=self.buyer).points_balance, buyer_points)
         self.assertEqual(Wallet.objects.get(account=self.replacement).balance, 3005)
         self.assertEqual(EscortProfile.objects.get(account=self.replacement).deposit_paid_hundredths, 3007)
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+    def exercise_first_transfer_refund_after_cutover(self):
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        staff, admin, proposal, reports = self.sign_first_transfer_refund(4000, 200, report=True)
+        self.assertTrue(pause_wallet_writes('cutover-signed-points'))
+        self.assertTrue(convert_live_wallets(pause_request_id='cutover-signed-points')['changed'])
+        self.assertTrue(resume_wallet_writes('cutover-signed-points', expected_coin_units=100))
+        order = Order.objects.get(pk=self.order_id)
+        allocation = order.funding_allocations.get()
+        opening_lot = allocation.lot.remaining
+        buyer_balance = Wallet.objects.get(account=self.buyer).balance
+        buyer_points = MemberProfile.objects.get(account=self.buyer).points_balance
+        payload = {'proposal_id': proposal['id'], 'client_request_id': 'cutover-signed-points-refund'}
+        execution = admin + 'negotiation-execution/'
+        receipt = self.ok(staff.post(execution, payload, format='json'))
+        proof = order.points_redemption.refunds.get()
+        self.assertEqual((proof.equivalent_units, proof.coin_units, proof.points_hundredths), (4000, 2400, 4000))
+        self.assertEqual((proof.coin_transaction.amount, proof.coin_transaction.coin_units_per_coin), (24000, 100))
+        self.assertEqual((receipt['customer_transaction_id'], receipt['wallet_refund_amount'],
+                          receipt['wallet_coin_units_per_coin']), (proof.coin_transaction_id, 24000, 100))
+        self.assertEqual(proof.refund.customer_transaction_id, proof.coin_transaction_id)
+        self.assertEqual(self.ok(staff.get(execution, payload)), receipt)
+        self.assertEqual(self.ok(staff.post(execution, payload, format='json')), receipt)
+        self.assertTrue(pause_wallet_writes('cutover-signed-points-replay'))
+        self.assertEqual(self.ok(staff.post(execution, payload, format='json')), receipt)
+        wrong_request = staff.post(execution, {**payload, 'client_request_id': 'wrong-refund-request'}, format='json')
+        self.assertEqual(wrong_request.status_code, 400, wrong_request.data)
+        alias = self.store.database_alias
+        with transaction.atomic(using=alias):
+            Transaction.objects.filter(pk=proof.coin_transaction_id).update(coin_units_per_coin=10)
+            invalid = staff.post(execution, payload, format='json')
+            self.assertEqual(invalid.status_code, 400, invalid.data)
+            transaction.set_rollback(True, using=alias)
+        with transaction.atomic(using=alias):
+            OrderFinancialLock.objects.filter(pk=1).update(id=2)
+            invalid = staff.post(execution, payload, format='json')
+            self.assertEqual(invalid.status_code, 400, invalid.data)
+            self.assertFalse(OrderFinancialLock.objects.filter(pk=1).exists())
+            transaction.set_rollback(True, using=alias)
+        with transaction.atomic(using=alias):
+            wallet = Wallet.objects.get(account=self.original)
+            Transaction.objects.create(order=order, wallet=wallet, tx_type=Transaction.TxType.REFUND,
+                amount=100, coin_units_per_coin=100, balance_before=wallet.balance, balance_after=wallet.balance + 100)
+            invalid = staff.post(execution, payload, format='json')
+            self.assertEqual(invalid.status_code, 400, invalid.data)
+            transaction.set_rollback(True, using=alias)
+        self.assertTrue(resume_wallet_writes('cutover-signed-points-replay', expected_coin_units=100))
+        allocation.refresh_from_db()
+        self.assertEqual((allocation.refunded_amount, allocation.lot.remaining), (2400, opening_lot + 24000))
+        self.assertEqual(Wallet.objects.get(account=self.buyer).balance, buyer_balance + 24000)
+        self.assertEqual(MemberProfile.objects.get(account=self.buyer).points_balance, buyer_points + 4000)
+        self.assertEqual(list(PassReceiptUsageEvent.objects.filter(state__receipt=self.funding_receipt)
+                              .order_by('version').values_list('kind', 'amount')),
+                         [('ORDER', 2000), ('RELEASE', 600), ('RELEASE', 1400)])
+        due = max(report.submitted_at for report in reports) + timedelta(hours=order.service_freeze_hours)
+        self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+        with mysql_settlement_time(due):
+            confirm_due_consumption.run()
+            confirm_due_consumption.run()
+            self.assertEqual(self.ok(staff.get(execution, payload)), receipt)
+            read_url = f'/api/orders/orders/{order.pk}/settlement-breakdown/'
+            for provider, amount in ((self.original, 32000), (self.replacement, 2000)):
+                breakdown = self.ok(self.api(provider).get(read_url))
+                self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw']),
+                                 (100, amount), breakdown)
+            detail = self.ok(staff.get(f'/api/admin/orders/{order.pk}/'))
+            self.assertEqual(detail['precise_income'], {'coin_units_per_coin': 100, 'provider_income': 34000,
+                                                       'shop_income': 2000}, detail)
+            buyer = self.ok(self.api(self.buyer).get(f'/api/orders/orders/{order.pk}/'))
+            self.assertEqual(buyer['settlement_status'], 'SETTLED')
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(list(order.transactions.filter(tx_type='INCOME').order_by('amount')
+                              .values_list('amount', 'coin_units_per_coin')), [(2000, 100), (32000, 100)])
+        self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').values_list('amount', 'coin_units_per_coin')),
+                         [(2000, 100)])
+        self.assertEqual(order.refund_records.count(), 1)
 
     def exercise_shared_refund_and_allocation(self, *, refund_first):
         from stores.models import PlatformPointsFundingOperation

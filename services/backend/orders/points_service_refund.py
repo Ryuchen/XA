@@ -33,8 +33,9 @@ GRAB_TIMEOUT_REASON = '超时未接单自动取消'
 
 
 def points_cutover_refund_ids(refunds):
+    from .points_transfer_wallet_refund import MARKER as TRANSFER_MARKER
     marked = {row.pk for row in refunds if isinstance(row.benefit_effects, dict)
-              and {ASSIGNED_CUTOVER_KEY, points_grab_review_refund.MARKER, *GRAB_CANCEL_KEYS.values(),
+              and {TRANSFER_MARKER, ASSIGNED_CUTOVER_KEY, points_grab_review_refund.MARKER, *GRAB_CANCEL_KEYS.values(),
                    *GRAB_TIMEOUT_KEYS.values()}.intersection(row.benefit_effects)}
     owner_pool_return = Q(refund__client_request_id__isnull=False, refund__operator_account_id=F('refund__order__customer_account_id'),
         refund__order__dispatch_route=Order.DispatchRoute.PUBLIC, refund__order__commission_allocation_pending=True,
@@ -267,13 +268,18 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
     if other_refunds != {row.refund_id for row in previous}:
         raise ValidationError('历史退款缺少原支付构成记录，请先核对')
     cutover_ids = points_cutover_refund_ids([row.refund for row in previous])
+    from . import points_transfer_wallet_refund
     for row in previous:
         if row.refund.order_id != order.pk or row.refund.amount != row.coin_units:
             raise ValidationError('历史退款记录不一致，请先核对')
         effects = row.refund.benefit_effects
         credit_units = LEGACY_COIN_UNITS
         if row.refund_id in cutover_ids:
-            _verify_cutover_refund(order, receipt, row, effects if isinstance(effects, dict) else {}, only_refund=len(previous) == 1)
+            effects = effects if isinstance(effects, dict) else {}
+            if points_transfer_wallet_refund.MARKER in effects:
+                points_transfer_wallet_refund.verify_credit(order, receipt, row, effects[points_transfer_wallet_refund.MARKER])
+            else:
+                _verify_cutover_refund(order, receipt, row, effects, only_refund=len(previous) == 1)
             credit_units = COIN_HUNDREDTHS
         if row.coin_units and (not row.coin_transaction_id or row.coin_transaction.order_id != order.pk
                 or row.coin_transaction.wallet_id != receipt.payment.wallet_id
@@ -380,7 +386,7 @@ def verify_refund_history_locked(refund_id):
 
 
 def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutover_basis=None, grab_cancel_probe=None,
-                         grab_timeout_at=None, grab_staff_review=False, before_post=None):
+                         grab_timeout_at=None, grab_staff_review=False, before_post=None, transfer_proposal=None):
     if not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分订单退款必须在门店事务内执行')
     order = Order.objects.select_for_update().get(pk=order_id)
@@ -403,7 +409,16 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         raise ValidationError('退款店币与原支付构成不一致，请重新核对')
     if receipt.payment.wallet_id != wallet.pk:
         raise ValidationError('原付款钱包与退款账号不一致，请先核对')
-    if wallet_cutover_basis is not None:
+    cutover_transfer = transfer_proposal is not None
+    if cutover_transfer:
+        from . import points_transfer_wallet_refund
+        if not wallet.is_active or equivalent_units != transfer_proposal.refund_units or plan.is_final:
+            raise ValidationError('积分转单百分位退款方案待核对')
+        basis = points_transfer_wallet_refund.basis(order, receipt, wallet, transfer_proposal, refund, posted=False)
+        refund.benefit_effects = {points_transfer_wallet_refund.MARKER: basis}
+        refund.save(update_fields=['benefit_effects'])
+        credit_units = COIN_HUNDREDTHS
+    elif wallet_cutover_basis is not None:
         if grab_timeout_at is not None:
             expected = grab_timeout_cutover_basis(order, receipt, wallet, observed_at=grab_timeout_at)
         elif grab_cancel_probe is not None:
@@ -428,13 +443,17 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
     if plan.coin_units:
         if before_post is not None:
             before_post()
-        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None)
+        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None,
+                                    legacy_signed_principal=cutover_transfer)
         before = wallet.balance
         wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])
         coin_tx = Transaction.objects.create(wallet=wallet, order=order, amount=credit_amount, coin_units_per_coin=credit_units,
             tx_type=Transaction.TxType.REFUND, balance_before=before, balance_after=wallet.balance,
             operator=refund.operator, operator_account=refund.operator_account, remark=refund.reason[:255])
+        if cutover_transfer:
+            refund.customer_transaction = coin_tx
+            refund.save(update_fields=['customer_transaction'])
     ledger = None
     if plan.point_hundredths:
         key = f'order:{order.pk}:points-return:{refund.pk}'
