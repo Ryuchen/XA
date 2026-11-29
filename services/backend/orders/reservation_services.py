@@ -41,7 +41,7 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from common.logging_utils import log_money_event, new_trace_id
 from users.models import EscortProfile
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet, peek_fund_write
 
 from .models import Order, OrderStatusLog, Reservation, ReservationStatusLog
@@ -602,21 +602,34 @@ class ReservationQuoteChanged(ReservationError):
         self.code = code
 
 
-def supports_precise_reservation(reservation, data, *, gift=0, compensation=0, points=False):
-    """Select the default principal-only ledger for a regular hourly reservation."""
+def reservation_buyer_is_current(reservation, buyer):
+    return bool(buyer and buyer.account_type == ClubAccount.AccountType.BOSS and buyer.is_active
+                and buyer.can_login and buyer.license_membership_active and buyer.pk == reservation.customer_account_id
+                and buyer.business_cycle == reservation.customer_business_cycle)
+
+
+def precise_reservation_entitlement(reservation, data, *, points=False):
+    """Check the hourly reservation shape before using either precise ledger."""
+    from engagement.selected_funding_precision import provider_entitlement
     from engagement.service_funding_route import use_order_funding_allocation
     from .purchase_benefits import is_experience
     from .reservation_pricing import hourly_minutes
 
     amount = data['amount']
-    return bool(reservation.required_provider_count == 1 and hourly_minutes(reservation) and not is_experience(data['service'])
+    supported = bool(reservation.required_provider_count == 1 and hourly_minutes(reservation) and not is_experience(data['service'])
         and amount > 0 and amount == data['original_amount']
         and not any((data['boss_discount'], data['promo_discount'], data['coupon_discount'],
                     data.get('user_coupon'), data.get('promotion'), data.get('inviter_account'),
-                    data.get('inviter'), gift, compensation, points))
-        and data['commission_spec'].get('commission_type', 'PERCENT') == 'PERCENT'
-        and not use_order_funding_allocation(amount=amount,
-            funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)))
+                    data.get('inviter'), points))
+        and data['commission_spec'].get('commission_type', 'PERCENT') == 'PERCENT')
+    if supported:
+        if not use_order_funding_allocation(amount=amount,
+                funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)):
+            return None
+        entitlement = provider_entitlement(data, payer=reservation.customer_account)
+        if entitlement is not None:
+            return entitlement
+    raise ReservationQuoteChanged('WALLET_PAYMENT_UNAVAILABLE', '该预约计价或资金来源的百分位结算待核对')
 
 
 def convert_reservation_to_order(
@@ -772,18 +785,22 @@ def convert_reservation_to_order(
             return 404, '预约不存在', None
         if reservation.service_id != booking_info['service_id']:
             return 409, '预约服务已变化，请刷新后重试', None
-        if request.account.account_type == ClubAccount.AccountType.BOSS:
-            buyer = ClubAccount.objects.select_for_update().filter(pk=request.account.pk).first()
-            if (not buyer or not buyer.is_active or not buyer.can_login or not buyer.license_membership_active
-                    or buyer.business_cycle != request.account.business_cycle
-                    or reservation.customer_account_id != buyer.pk
-                    or reservation.customer_business_cycle != buyer.business_cycle):
+        buyer_locked = None
+        buyer_is_actor = request.account.account_type == ClubAccount.AccountType.BOSS
+        if buyer_is_actor or submitted_units == COIN_HUNDREDTHS:
+            buyer_id = request.account.pk if buyer_is_actor else reservation.customer_account_id
+            buyer_locked = ClubAccount.objects.select_for_update().filter(pk=buyer_id).first()
+            if (not reservation_buyer_is_current(reservation, buyer_locked)
+                    or buyer_is_actor and buyer_locked.business_cycle != request.account.business_cycle):
+                if submitted_units == COIN_HUNDREDTHS:
+                    raise ReservationQuoteChanged('RESERVATION_BUYER_CYCLE_CHANGED', '预约老板已不在原入店周期，请重新预约')
                 return 409, '预约属于此前入店周期，请重新预约', None
         if referral_lifecycle is not None:
             if reservation.customer_account_id != booking_buyer_id:
                 return 409, '预约老板已变化，请刷新后重试', None
             from .referral_cycle import validate
-            buyer_locked = ClubAccount.objects.select_for_update().get(pk=booking_buyer_id)
+            if buyer_locked is None:
+                buyer_locked = ClubAccount.objects.select_for_update().get(pk=booking_buyer_id)
             providers = [account for account in lifecycle_accounts if account.pk in provider_account_ids]
             try:
                 validate(referral_lifecycle, buyer_locked, reservation.customer, providers)
@@ -813,7 +830,7 @@ def convert_reservation_to_order(
             if any(cycle != locked_providers[account_id].business_cycle for account_id, cycle in confirmed_seats):
                 return 409, '预约确认属于此前入店周期，请重新预约', None
 
-        buyer_account = reservation.customer_account
+        buyer_account = buyer_locked or reservation.customer_account
         buyer_user = reservation.customer
         if buyer_account is None:
             return 403, '该预约未绑定业务账户', None
@@ -916,9 +933,7 @@ def convert_reservation_to_order(
         if ((submitted_units if submitted_units is not None else LEGACY_COIN_UNITS) != units
                 or precise and expected_amount is None):
             raise ReservationQuoteChanged('WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新预约报价后重新确认')
-        if precise and not supports_precise_reservation(reservation, data, gift=gift_balance_amount,
-                compensation=compensation_balance_amount, points=points_quote):
-            return 409, '该预约计价或资金来源的百分位结算待核对', None
+        precise_provider = precise_reservation_entitlement(reservation, data, points=points_quote) if precise else None
         debit_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
         if expected_amount is not None and expected_amount != debit_amount:
             raise ReservationQuoteChanged('PRICE_CHANGED', '价格或优惠已变化，请刷新报价后重新确认')
@@ -928,7 +943,7 @@ def convert_reservation_to_order(
             return 400, f'{current_currency_name()}不足，请联系企业微信客服充值', None
         from engagement.funding_wallet import funding_quote
         funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount,
-                                default_wallet_units=precise)
+                                default_wallet_units=precise, precise_provider=precise_provider)
         if not funding['balance_sufficient']:
             return 400, '所选资金来源余额不足，请重新核对', None
 
@@ -1040,6 +1055,14 @@ def convert_reservation_to_order(
             )
             return 409, '预约已过期，请重新预约', None
         clock_now = final_observed.instant
+        if request.account.account_type == ClubAccount.AccountType.STAFF:
+            from .reservation_permissions import staff_can
+            current = ClubAccount.objects.filter(pk=request.account.pk, business_cycle=request.account.business_cycle).first()
+            if current and getattr(settings, 'LEGACY_FORCE_AUTH_COMPAT', False):
+                current._legacy_is_superuser = getattr(request.account, '_legacy_is_superuser', False)
+            if not staff_can(current, 'order:dispatch'):
+                transaction.set_rollback(True)
+                return 403, '代派单权限已变化，请重新登录核对', None
         transaction.savepoint_commit(claim_savepoint)
         balance_before = wallet.balance
 
@@ -1107,7 +1130,7 @@ def convert_reservation_to_order(
         if funding_allocated:
             from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
             allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
-                                          points_checkout=bool(points_quote))
+                                          points_checkout=bool(points_quote), precise_provider=precise_provider)
         else:
             from engagement.services import allocate_order_points
             allocate_order_points(order, wallet, balance_before, units=units, principal_only=precise)
@@ -1127,7 +1150,8 @@ def convert_reservation_to_order(
             **({'operator': request.legacy_user, 'operator_account': request.account} if precise else {}),
         )
         if funding_allocated:
-            snapshot_service_funding_terms(order, paid_at=payment.created_at)
+            snapshot_service_funding_terms(order, paid_at=payment.created_at,
+                                           precise_payment=payment if precise_provider is not None else None)
         if points_quote:
             from .points_service_payment import record_locked
             record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)

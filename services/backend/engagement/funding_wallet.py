@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import RechargeRecord, Wallet
 from .funding_plan import (AvailablePart, FundingPlanError, RefundablePart,
                            plan_payment, plan_refund)
@@ -17,15 +17,16 @@ from .models import ClubOperationConfig, OrderFundingAllocation, PointFundingLot
 from .services import _funding_lot_parts, config, locked_profile, wallet_funding_parts
 
 
-def parse_funding_selection(data):
+def parse_funding_selection(data, *, units=LEGACY_COIN_UNITS):
+    limit = coin_amount_limit(units)
     values = []
     for key in ('gift_balance_amount', 'compensation_balance_amount'):
         value = data.get(key, 0)
-        if isinstance(value, str) and len(value) <= 10 and value.isascii() and value.isdigit():
+        if isinstance(value, str) and len(value) <= len(str(limit)) and value.isascii() and value.isdigit():
             value = int(value)
-        if type(value) is not int or value < 0 or value > 2147483647 or value % 10:
+        if type(value) is not int or value < 0 or value > limit or value % units:
             raise ValidationError('赠送和赔付金额须为非负整数店币')
-        values.append(value)
+        values.append(convert_coin_units(value, units, LEGACY_COIN_UNITS))
     if any(values) and not getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False):
         raise ValidationError('赠送和赔付余额选择暂未开放')
     return tuple(values)

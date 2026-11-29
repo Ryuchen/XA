@@ -16,7 +16,7 @@ from contextlib import nullcontext
 
 from stores.db import transaction
 from django.conf import settings
-from django.db import DatabaseError
+from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
@@ -46,9 +46,10 @@ from .reservation_services import (
     ReservationQuoteChanged,
     convert_reservation_to_order,
     create_reservation,
+    precise_reservation_entitlement,
+    reservation_buyer_is_current,
     reservation_order_pricing,
     reservation_service_terms,
-    supports_precise_reservation,
 )
 from .reservation_state_machine import (
     IllegalReservationTransitionError,
@@ -783,8 +784,13 @@ class ReservationQuoteView(APIView):
         from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         from wallet.services import get_wallet, WalletAddressingError
         from engagement.funding_wallet import funding_quote, parse_funding_selection
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
-        gift, compensation = parse_funding_selection(request.query_params)
+        try:
+            selection_units = submitted_coin_units(request.query_params.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
+        gift, compensation = parse_funding_selection(request.query_params, units=selection_units)
         token = request.query_params.get('discount_selection_token')
         try:
             raw_coupon = request.query_params.get('user_coupon_id')
@@ -872,7 +878,6 @@ class ReservationQuoteView(APIView):
                 return Response({'code': 400, 'msg': _first_error(getattr(exc, 'detail', str(exc)))}, status=400)
         funding_amount = (points_preview['estimated_payable_units'] if points_preview and points_preview.get('applicable')
                           else data['amount'])
-        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         try:
             with read_wallet_book() if book_enabled else nullcontext():
                 if book_enabled:
@@ -880,11 +885,19 @@ class ReservationQuoteView(APIView):
                 units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
                 balance = wallet.balance if wallet else 0
                 precise = units != LEGACY_COIN_UNITS
-                if precise and not supports_precise_reservation(reservation, data, gift=gift, compensation=compensation,
-                                                                points=points_preview is not None):
-                    return Response({'code': 409, 'msg': '该预约计价或资金来源的百分位结算待核对'}, status=409)
+                if (gift or compensation or 'coin_units_per_coin' in request.query_params) and selection_units != units:
+                    raise ReservationQuoteChanged('WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新预约报价后重新确认')
+                precise_provider = None
+                if precise:
+                    buyer = ClubAccount.objects.filter(pk=reservation.customer_account_id).first()
+                    if not reservation_buyer_is_current(reservation, buyer):
+                        raise ReservationQuoteChanged('RESERVATION_BUYER_CYCLE_CHANGED', '预约老板已不在原入店周期，请重新预约')
+                    precise_provider = precise_reservation_entitlement(reservation, data, points=points_preview is not None)
                 funding = funding_quote(wallet, funding_amount, gift, compensation, default_wallet_units=precise,
+                                        precise_provider=precise_provider,
                                         account_id=reservation.customer_account_id if book_enabled else None)
+        except ReservationQuoteChanged as exc:
+            return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise
@@ -965,8 +978,59 @@ class ReservationConvertView(APIView):
             if (not account or (account.account_type == ClubAccount.AccountType.BOSS and not account.license_membership_active)
                     or (_is_staff(account) and not staff_can(account, 'order:dispatch'))):
                 return Response({'code': 403, 'msg': '无权查看预约付款回执'}, status=403)
-            if not _visible_reservation(account, reservation_id, for_action=True):
+            from wallet.money import COIN_HUNDREDTHS
+            saved_result = result.data['fundResult']
+            receipt = saved_result.get('data') if isinstance(saved_result, Mapping) else None
+            if (request.data.get('coin_units_per_coin') in (COIN_HUNDREDTHS, str(COIN_HUNDREDTHS))
+                    or isinstance(receipt, Mapping) and 'payment' in receipt):
+                return self._verify_payment_replay(account, reservation_id, receipt, result)
+            if not _visible_reservation(account, reservation_id, for_action=True, check_deadline=False):
                 return Response({'code': 404, 'msg': '预约不存在'})
+        return result
+
+    def _verify_payment_replay(self, account, reservation_id, receipt, result):
+        from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+        from engagement.selected_funding_precision import needs_precise_source_proof, original_paid_rows
+        from wallet.book_snapshot import read_wallet_book
+        from wallet.models import Transaction
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+        try:
+            with read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext():
+                booking = _visible_reservation(account, reservation_id, for_action=True, check_deadline=False)
+                if not booking:
+                    return Response({'code': 404, 'msg': '预约不存在'})
+                if not isinstance(receipt, Mapping):
+                    raise serializers.ValidationError('预约原付款凭证待核对')
+                saved_order = receipt.get('order')
+                saved_payment = receipt.get('payment')
+                order = booking.order
+                if (booking.status != Reservation.Status.CONVERTED or not order
+                        or not isinstance(saved_order, Mapping) or saved_order.get('id') != order.pk
+                        or not isinstance(saved_payment, Mapping) or order.customer_account_id != booking.customer_account_id
+                        or order.customer_id != booking.customer_id):
+                    raise serializers.ValidationError('预约原成单记录待核对')
+                payment = order.transactions.select_related('wallet').get(tx_type=Transaction.TxType.PAY)
+                if (payment.status != Transaction.Status.SUCCESS or payment.operator_account_id != account.pk
+                        or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
+                        or payment.coin_units_per_coin != COIN_HUNDREDTHS or payment.reversal_of_id
+                        or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                        or payment.balance_after != payment.balance_before + payment.amount
+                        or saved_payment != {'transaction_id': payment.pk, 'amount': -payment.amount,
+                                             'coin_units_per_coin': payment.coin_units_per_coin}):
+                    raise serializers.ValidationError('预约原扣款流水待核对')
+                if needs_precise_source_proof(order, payment):
+                    original_paid_rows(order, payment)
+                else:
+                    snapshot = verify_default_principal_posting(order, payment.wallet)
+                    if any(row.kind != 'PREPAID' for row in verified_sources(order, snapshot, lock=False)):
+                        raise serializers.ValidationError('预约原本金来源待核对')
+        except (serializers.ValidationError, Transaction.DoesNotExist, Transaction.MultipleObjectsReturned):
+            return Response({'code': 409, 'errorCode': 'RESERVATION_PAYMENT_RECEIPT_REVIEW',
+                             'msg': '预约原付款凭证待核对，请保留原请求编号'}, status=409)
+        except (DatabaseError, InterfaceError, ValueError):
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
         return result
 
     @recover_fund_result(RESERVATION_CONVERT_SCOPE)
@@ -977,8 +1041,6 @@ class ReservationConvertView(APIView):
         if 'points_checkout_test_token' in request.data and not request.data.get('points_checkout_test_token'):
             return Response({'code': 400, 'msg': '积分报价凭据无效，请重新报价'})
 
-        from engagement.funding_wallet import parse_funding_selection
-        gift, compensation = parse_funding_selection(request.data)
         try:
             raw_coupon = request.data.get('user_coupon_id')
             coupon_id = serializers.IntegerField(min_value=1).run_validation(raw_coupon) if raw_coupon not in (None, '') else None
@@ -1012,6 +1074,8 @@ class ReservationConvertView(APIView):
                                if 'expected_amount' in request.data else None)
         except (serializers.ValidationError, ValueError):
             return Response({'code': 400, 'msg': '确认金额无效，请刷新报价'})
+        from engagement.funding_wallet import parse_funding_selection
+        gift, compensation = parse_funding_selection(request.data, units=submitted_units or LEGACY_COIN_UNITS)
         expected_service = None
         if 'expected_service' in request.data:
             from .serializers import ExpectedServiceSerializer

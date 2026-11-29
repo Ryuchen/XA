@@ -1551,6 +1551,224 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
+    def test_hourly_reservation_uses_each_book_unit_for_selected_funding(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from rest_framework.test import APIClient
+
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from console.reservation_deadlines import save_deadlines
+        from engagement.confirmation import process_order
+        from engagement.selected_funding_precision import verify_sources
+        from engagement.services import config
+        from orders.models import Order
+        from orders.tests.factories import make_console_user, make_provider, make_service, make_user
+        from orders.tests.test_release_flow import screenshot
+        from stores.models import StoreDomain
+        from wallet.models import IdempotencyKey, ProviderReport, SystemConfig, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.services import get_wallet
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            MEDIA_ROOT=self.enterContext(TemporaryDirectory()),
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+            PRESTART_SCOPE_SNAPSHOT_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+            ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+            PLATFORM_PASS_REPAYMENT_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+
+        def ok(response):
+            self.assertEqual(response.data.get('code'), 0, response.data)
+            return response.data['data']
+
+        path = '/api/orders/reservations/'
+        start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        cases = []
+        for store, host, count in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), (3, 1), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                config()
+                save_deadlines(30, 60, 0, lambda *_: None)
+                SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                    'value': '{"aftersale_hours":0,"income_freeze_hours":0,"version":1}',
+                })
+                buyer = make_user()
+                boss = get_or_create_account_for_legacy_user(buyer)
+                wallet = get_wallet(user=buyer, account=boss)
+                provider = make_provider(deposit_mode='CASH', deposit_paid=0)
+                seller = get_or_create_account_for_legacy_user(provider)
+                profile = provider.escort_profile
+                profile.account = seller
+                profile.save(update_fields=['account'])
+                get_wallet(user=provider, account=seller)
+                staff_user = make_console_user(['order:view', 'order:dispatch', 'order:refund', 'wallet:adjust',
+                                                'escort:deposit_topup', 'report:view', 'report:audit'])
+                staff = get_or_create_account_for_legacy_user(staff_user)
+                staff_user.admin_membership.account = staff
+                staff_user.admin_membership.save(update_fields=['account'])
+                owner, companion, operator = [APIClient(HTTP_HOST=host,
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0]) for account in (boss, seller, staff)]
+                for balance_kind, amount in (('PREPAID', 1000), ('GIFT', 100), ('COMPENSATION', 100)):
+                    ok(operator.post(f'/api/admin/wallets/{wallet.pk}/adjust/', {'amount': amount,
+                        'balance_kind': balance_kind, 'client_request_id': f'booking-funds-{balance_kind}',
+                        'remark': '隔离预约原资金来源'}, format='json'))
+                ok(operator.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                    'amount': profile.effective_deposit_required, 'reason': '隔离线下押金',
+                    'reference': 'BOOKING-FUNDING-DEPOSIT', 'client_request_id': 'booking-funding-deposit'}, format='multipart'))
+                item = make_service(price=150, price_unit='小时', commission_rate=40)
+            bookings = []
+            for index in range(count):
+                begins = start + timedelta(hours=2 * index)
+                booking = ok(owner.post(path, {'service_id': item.pk, 'provider_account_id': seller.pk,
+                    'start_time': begins.isoformat(), 'end_time': (begins + timedelta(hours=1)).isoformat()}, format='json'))
+                booking_path = f"{path}{booking['id']}/"
+                ok(companion.post(booking_path + 'confirm/', {}, format='json'))
+                bookings.append(booking_path)
+            cases.append((store, boss, owner, operator, companion, bookings))
+
+        old_choices = {'gift_balance_amount': 20, 'compensation_balance_amount': 10}
+
+        def payload(data, key, choices):
+            return {**choices, 'client_request_id': key, 'expected_amount': data['amount'], 'expected_service': data['service'],
+                    'coin_units_per_coin': data.get('coin_units_per_coin', 10), 'boss_confirmation': '老板已确认三种余额'}
+
+        left, boss, owner, operator, companion, (old_path, new_path, service_path) = cases[0]
+        legacy_quote = ok(owner.get(old_path + 'quote/', old_choices))
+        old_payload = payload(legacy_quote, 'reservation-funding-original', old_choices)
+        old_paid = owner.post(old_path + 'convert/', old_payload, format='json')
+        ok(old_paid)
+        right, other_boss, _, other_operator, _, (other_path,) = cases[1]
+        other_quote = ok(other_operator.get(other_path + 'quote/', old_choices))
+        ok(other_operator.post(other_path + 'convert/', payload(other_quote, 'reservation-funding-next', old_choices), format='json'))
+        stale = payload(ok(operator.get(new_path + 'quote/', old_choices)), 'reservation-funding-next', old_choices)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('reservation-funding-cutover'))
+            blocked = operator.post(new_path + 'convert/', stale, format='json')
+            self.assertEqual(blocked.data.get('errorCode'), 'WALLET_BOOK_WRITE_PAUSED')
+            self.assertEqual(owner.post(old_path + 'convert/', old_payload, format='json').data['fundResult'], old_paid.data)
+            self.assertTrue(convert_live_wallets(pause_request_id='reservation-funding-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('reservation-funding-cutover', expected_coin_units=100))
+            self.assertEqual(owner.post(old_path + 'convert/', old_payload, format='json').data['fundResult'], old_paid.data)
+
+        exact_choices = {'gift_balance_amount': 200, 'compensation_balance_amount': 100, 'coin_units_per_coin': 100}
+        buyer_quote = ok(owner.get(new_path + 'quote/', exact_choices))
+        quote = ok(operator.get(new_path + 'quote/', exact_choices))
+        for data in (buyer_quote, quote):
+            self.assertEqual((data['amount'], data['wallet_balance'], data['prepaid_balance'], data['gift_balance'],
+                data['compensation_balance'], data['coin_units_per_coin'], data['balance_sufficient']),
+                (1500, 10500, 8800, 800, 900, 100, True))
+        self.assertFalse(ok(owner.get(new_path + 'quote/', {**exact_choices, 'gift_balance_amount': 700}))['balance_sufficient'])
+        self.assertEqual(operator.get(new_path + 'quote/', old_choices).data['errorCode'], 'WALLET_UNIT_CHANGED')
+        self.assertEqual(operator.post(new_path + 'convert/', stale, format='json').data['errorCode'], 'WALLET_UNIT_CHANGED')
+        request = payload(quote, stale['client_request_id'], exact_choices)
+        refused = operator.post(new_path + 'convert/', {**request, 'gift_balance_amount': 700}, format='json')
+        self.assertNotEqual(refused.data['code'], 0, refused.data)
+        with store_context(left):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=request['client_request_id']).exists())
+        result = operator.post(new_path + 'convert/', request, format='json')
+        paid = ok(result)
+        with store_context(left):
+            order = Order.objects.get(pk=paid['order']['id'])
+            payment = order.transactions.get(tx_type='PAY')
+            self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.balance_after), (-1500, 100, 9000))
+            self.assertEqual(verify_sources(order, payment), {'PREPAID': 1200, 'GIFT': 200, 'COMPENSATION': 100})
+            plan = order.precise_settlement
+            self.assertEqual((plan.shares.get().provider_income, plan.shop_income), (900, 300))
+            self.assertTrue(pause_wallet_writes('reservation-funding-replay'))
+        self.assertEqual(operator.post(new_path + 'convert/', request, format='json').data['fundResult'], result.data)
+        with store_context(left):
+            Transaction.objects.filter(pk=payment.pk).update(status='FAILED')
+        try:
+            damaged = operator.post(new_path + 'convert/', request, format='json')
+            self.assertEqual((damaged.status_code, damaged.data.get('errorCode')),
+                             (409, 'RESERVATION_PAYMENT_RECEIPT_REVIEW'))
+            self.assertNotIn('fundResult', damaged.data)
+        finally:
+            with store_context(left):
+                Transaction.objects.filter(pk=payment.pk).update(status='SUCCESS')
+        original_sources = order.funding_terms
+        with store_context(left):
+            Order.objects.filter(pk=order.pk).update(funding_terms={**original_sources, 'sources': []})
+        try:
+            damaged = operator.post(new_path + 'convert/', request, format='json')
+            self.assertEqual(damaged.data.get('errorCode'), 'RESERVATION_PAYMENT_RECEIPT_REVIEW')
+            self.assertNotIn('fundResult', damaged.data)
+        finally:
+            with store_context(left):
+                Order.objects.filter(pk=order.pk).update(funding_terms=original_sources)
+        self.assertEqual(operator.post(new_path + 'convert/', {**request, 'gift_balance_amount': 100}, format='json')
+                         .data['errorCode'], 'REQUEST_ID_CONFLICT')
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('reservation-funding-replay', expected_coin_units=100))
+        order_path = f'/api/admin/orders/{order.pk}/'
+        returned = ok(operator.get(order_path + 'refund-preview/'))
+        refund_body = {'reason': '隔离预约按原来源退还', 'plan_token': returned['plan_token'],
+                       'client_request_id': 'reservation-funding-return'}
+        refund_result = ok(operator.post(order_path + 'refund/', refund_body, format='json'))
+        self.assertEqual(ok(operator.post(order_path + 'refund/', refund_body, format='json')), refund_result)
+        self.assertEqual(operator.post(new_path + 'convert/', request, format='json').data['fundResult'], result.data)
+        with store_context(left):
+            refund = order.refund_records.get()
+            self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin,
+                refund.customer_transaction.balance_after), (1500, 100, 10500))
+            self.assertEqual(verify_sources(order, payment, fully_refunded=True), {'PREPAID': 1200, 'GIFT': 200, 'COMPENSATION': 100})
+            self.assertEqual(dict(PointFundingLot.objects.filter(account=boss).values_list('kind', 'remaining')),
+                             {'PREPAID': 8800, 'GIFT': 800, 'COMPENSATION': 900})
+
+        quote = ok(owner.get(service_path + 'quote/', exact_choices))
+        staff_body = payload(quote, 'reservation-funding-old-cycle', exact_choices)
+        with store_context(left):
+            type(boss).objects.filter(pk=boss.pk).update(business_cycle=boss.business_cycle + 1)
+        try:
+            stale_quote = operator.get(service_path + 'quote/', exact_choices)
+            self.assertEqual((stale_quote.status_code, stale_quote.data.get('errorCode')),
+                             (409, 'RESERVATION_BUYER_CYCLE_CHANGED'))
+            refused = operator.post(service_path + 'convert/', staff_body, format='json')
+            self.assertEqual((refused.status_code, refused.data.get('errorCode')), (409, 'RESERVATION_BUYER_CYCLE_CHANGED'))
+            with store_context(left):
+                self.assertFalse(IdempotencyKey.objects.filter(request_id=staff_body['client_request_id']).exists())
+                self.assertEqual(Transaction.objects.filter(wallet__account=boss, tx_type='PAY').count(), 2)
+                self.assertEqual(Wallet.objects.get(account=boss).balance, 10500)
+        finally:
+            with store_context(left):
+                type(boss).objects.filter(pk=boss.pk).update(business_cycle=boss.business_cycle)
+        performed_body = payload(quote, 'reservation-funding-performed', exact_choices)
+        performed = ok(owner.post(service_path + 'convert/', performed_body, format='json'))
+        served_id = performed['order']['id']
+        provider_path = f'/api/orders/orders/{served_id}/'
+        ok(companion.post(provider_path + 'start/', {'entry_image': screenshot()}, format='multipart'))
+        ok(companion.post(provider_path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+        with store_context(left):
+            report = ProviderReport.objects.get(order_id=served_id)
+        ok(companion.post(f'/api/wallet/reports/{report.pk}/images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+        ok(companion.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        ok(operator.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        with store_context(left):
+            report.refresh_from_db()
+            with mysql_settlement_time(report.submitted_at + timedelta(seconds=2)):
+                process_order(served_id)
+                process_order(served_id)
+            self.assertEqual(list(Transaction.objects.filter(order_id=served_id).order_by('pk').values_list(
+                'tx_type', 'amount', 'coin_units_per_coin')), [('PAY', -1500, 100), ('INCOME', 900, 100), ('SHOP_INCOME', 300, 100)])
+        self.assertEqual(ok(companion.get(provider_path))['settlement_status'], 'SETTLED')
+        with store_context(left):
+            served_order = Order.objects.get(pk=served_id)
+            served_order.funding_allocations.all().delete()
+            Order.objects.filter(pk=served_id).update(funding_terms=None)
+        missing_sources = owner.post(service_path + 'convert/', performed_body, format='json')
+        self.assertEqual(missing_sources.data.get('errorCode'), 'RESERVATION_PAYMENT_RECEIPT_REVIEW')
+        self.assertNotIn('fundResult', missing_sources.data)
+        with store_context(right):
+            payment = Transaction.objects.get(wallet__account=other_boss, tx_type='PAY')
+            self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.balance_after), (-150, 10, 1050))
+
     def test_addon_payments_wait_for_the_wallet_book_and_recover_the_original_posting(self):
         from tempfile import TemporaryDirectory
 
