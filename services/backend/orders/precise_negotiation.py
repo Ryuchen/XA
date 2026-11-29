@@ -124,6 +124,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
+    from .precise_discount_funding import SHORTFALL_KEY
     from .precise_settlement import verify_plan
     from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 
@@ -201,11 +202,14 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     provider_amount = (price_terms['provider_coin_hundredths'] if price_terms
                        else compute_provider_income(paid, mode, rate, fixed_deduction))
     retained = provider_amount - requested_hundredths
+    shortfall = discount_terms.get(SHORTFALL_KEY, 0) if discount_terms else 0
+    if shortfall and (not selected or not partial or retained != principal - requested_hundredths + shortfall):
+        raise ValidationError('当前协商须按原本金退款，并沿用已签名的补资缺口')
     if partial and retained < 0:
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
     share = plan.shares.filter(assignment=assignment).first()
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
-            or plan.shop_income != principal - provider_amount or plan.shop_transaction_id or plan.finalized_at
+            or plan.shop_income != principal + shortfall - provider_amount or plan.shop_transaction_id or plan.finalized_at
             or plan.paid_amount != paid
             or share.posted_at or share.income_transaction_id or share.settlement_base != original_share_base
             or share.commission_type != mode or share.commission_fixed != fixed_deduction
@@ -236,6 +240,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         result['ordinary_discount'] = {'version': 1, 'discount_signature': plan.discount_terms['signature'],
             'paid_at': payment.created_at.isoformat(), 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': share.provider_business_cycle}
+        if shortfall:
+            result['ordinary_discount'][SHORTFALL_KEY] = shortfall
     if fixed or selected:
         if not order.business_cycle:
             raise ValidationError('原付款缺少老板业务周期')
@@ -333,6 +339,15 @@ def _verify_full_wallet(execution, share, recovery, evidence):
 def verify_refund(execution):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
+    from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
+    if recorded(order):
+        from .financial_lock import lock_existing_order_money
+        from .models import Order
+
+        order = Order.objects.select_for_update().get(pk=order.pk)
+        lock_existing_order_money()
+        prelock_receipts(order)
+        refund.order = order
     exact = exact_terms(proposal.precise_basis)
     settlement_transactions = ()
     if exact:
@@ -458,6 +473,10 @@ def verify_refund(execution):
             or set(order.transactions.filter(tx_type='REFUND', status='SUCCESS').values_list('pk', flat=True))
                 != expected_refund_ids):
         raise ValidationError('百分位协商退款凭证待核对')
+    if discount and SHORTFALL_KEY in discount:
+        verify_refund_funding(execution, cutoff=share.settled_at if execution.finalized_at else None)
+    elif REFUND_FUNDING_KEY in effects:
+        raise ValidationError('协商退款存在未核对的补资凭证')
     return tx
 
 

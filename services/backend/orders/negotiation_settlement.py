@@ -508,6 +508,8 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         from .ordinary_refunded_addon_settlement import settle_due_locked
         return settle_due_locked(order, trace_id=trace_id)
     lock_order_money()
+    from .precise_discount_funding import SHORTFALL_KEY, prelock_receipts, recorded, verified_capacity_locked
+    prelock_receipts(order)
     execution = NegotiationExecution.objects.select_for_update().get(pk=execution.pk)
     is_zero = execution.zero_order_id is not None
     try:
@@ -581,6 +583,22 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     if selected_principal and selected_principal['version'] == 2:
         net_funding = selected_principal['principal_hundredths'] - convert_coin_units(
             refund_amount, LEGACY_COIN_UNITS, burden_units)
+    clock = None
+    if burden_units == COIN_HUNDREDTHS:
+        from wallet.settlement_clocks import require_clock
+        clock = require_clock()
+    if recorded(order):
+        from .points_funding_plan import PointsFundingPlanError
+        discount = (execution.proposal.precise_basis or {}).get('ordinary_discount') or {}
+        if not clock or discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]:
+            raise SettlementError('协商退款缺少原百分位补资凭证')
+        try:
+            funding = verified_capacity_locked(order, cutoff=clock.at)
+        except (PointsFundingPlanError, ValidationError) as exc:
+            raise SettlementError('协商退款后的门店补资待核对') from exc
+        if not funding.fully_funded:
+            return []
+        net_funding += funding.allocated
     if (sum(row.retained_income for row in affected) + net_store_income + convert_coin_units(
             unaffected_income + net_inviter_commission + execution.rounding_to_store_units,
             LEGACY_COIN_UNITS, burden_units) != net_funding + recovered_amount):
@@ -589,10 +607,6 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     open_cases = list(order.aftersales.filter(status='OPEN'))
     reports = {row.provider_account_id: row for row in order.provider_reports.select_for_update().filter(
         provider_account_id__in=[row.provider_account_id for row in rows])}
-    clock = None
-    if burden_units == COIN_HUNDREDTHS:
-        from wallet.settlement_clocks import require_clock
-        clock = require_clock()
     discount_clock = clock if (execution.proposal.precise_basis or {}).get('ordinary_discount') else None
     now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:

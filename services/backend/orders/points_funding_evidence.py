@@ -73,7 +73,7 @@ class VerifiedTransferredRefundFunding(VerifiedOrderFundingWithAllocations):
 
 def verified_order_allocations_locked(order, *, pending_followup_posting_id=None, allocation_ids=None,
                                       _reservation_usage=False, _main_refund_usage=False, _addon_refund_usage=False,
-                                      _transfer_refund_usage=False):
+                                      _transfer_refund_usage=False, allow_unconfirmed_precise=False):
     """Verify each tenant allocation and its platform receipt authorization."""
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
@@ -86,12 +86,14 @@ def verified_order_allocations_locked(order, *, pending_followup_posting_id=None
                                                   allocation_ids=allocation_ids, _reservation_usage=_reservation_usage,
                                                   _main_refund_usage=_main_refund_usage,
                                                   _addon_refund_usage=_addon_refund_usage,
-                                                  _transfer_refund_usage=_transfer_refund_usage)
+                                                  _transfer_refund_usage=_transfer_refund_usage,
+                                                  allow_unconfirmed_precise=allow_unconfirmed_precise)
 
 
 def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id=None, allocation_ids=None,
                                            _reservation_usage=False, _main_refund_usage=False, _addon_refund_usage=False,
-                                           _transfer_refund_usage=False, ordinary_pending_handover_id=None):
+                                           _transfer_refund_usage=False, ordinary_pending_handover_id=None,
+                                           allow_unconfirmed_precise=False):
     # Caller holds and authorizes the tenant order before locking receipts.
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
@@ -245,8 +247,10 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         operation = (PlatformPointsFundingOperation.objects.using('default').select_related('claim')
                      .filter(pk=operation_id, claim__store__slug=current_store().slug).first())
         receipt = receipts[allocation.receipt_id]
-        if (allocation.coin_units_per_coin != unit or not operation or not operation.completed_at
-                or operation.tenant_action_id is None
+        pending = bool(allow_unconfirmed_precise and unit == COIN_HUNDREDTHS and operation
+                       and operation.completed_at is None and operation.tenant_action_id is None)
+        if (allocation.coin_units_per_coin != unit or not operation
+                or (not pending and (not operation.completed_at or operation.tenant_action_id is None))
                 or operation.rejected_at or operation.voided_at
                 or operation.claim.tenant_receipt_id != receipt.pk
                 or not receipt.verified_at or not receipt.verified_by):
@@ -261,7 +265,7 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         except RepaymentError as exc:
             raise PointsFundingPlanError('补资凭证不一致，请先核对') from exc
         digest = allocation_digest(operation.claim_id, order.pk, allocation.amount, unit)
-        if (not action or action.pk != operation.tenant_action_id or action.allocation_id != allocation.pk
+        if (not action or (not pending and action.pk != operation.tenant_action_id) or action.allocation_id != allocation.pk
                 or not OrderPointsFundingAction.objects.filter(pk=action.pk, allocation=allocation).exists()
                 or operation.payload_digest != digest):
             raise PointsFundingPlanError('补资操作结果不一致，请先核对')

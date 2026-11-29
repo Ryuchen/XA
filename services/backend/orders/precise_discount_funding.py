@@ -2,6 +2,7 @@
 from uuid import UUID
 
 from django.conf import settings
+from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 
@@ -15,6 +16,8 @@ from .settlement import SettlementError
 
 SHORTFALL_KEY = 'discount_funding_coin_hundredths'
 PRESTART_RELEASE_KEY = 'discount_funding_prestart_release_version'
+REFUND_FUNDING_KEY = 'precise_discount_retained_funding'
+REFUND_FUNDING_SALT = 'orders.precise-discount-retained-funding.v1'
 
 
 class PreciseDiscountFunding(VerifiedOrderFunding):
@@ -55,6 +58,103 @@ def required_amount(order, calculated):
     if (type(declared) is not int or declared != calculated or declared < 0 or (recorded(order) and not declared)):
         raise SettlementError('百分位优惠订单的原补资金额待核对')
     return declared
+
+
+def prelock_receipts(order, *, extra_receipt_id=None):
+    """Use after the order and store money locks, before any wallet or source locks."""
+    if not recorded(order):
+        return
+    from users.models import PassRefundRepaymentReceipt
+
+    ids = set(order.service_funding_allocations.values_list('receipt_id', flat=True))
+    if extra_receipt_id is not None:
+        ids.add(extra_receipt_id)
+    list(PassRefundRepaymentReceipt.objects.select_for_update().filter(pk__in=ids).order_by('pk'))
+
+
+def _funded_partial_execution(order):
+    from .models import NegotiationExecution
+    from .points_checkout_test import matches_simple_ordinary_funding_order
+
+    if (not recorded(order) or order.status != order.Status.COMPLETED
+            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
+        return None
+    execution = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
+        proposal__status='ACCEPTED', termination_processed_at__isnull=False,
+        proposal__precise_basis__partial_refund__isnull=False, **{
+            f'proposal__precise_basis__ordinary_discount__{SHORTFALL_KEY}': order.funding_terms[SHORTFALL_KEY],
+        }).select_related('refund', 'proposal').first()
+    if execution and matches_simple_ordinary_funding_order(order, allow_open_case=True, negotiation=execution):
+        return execution
+    return None
+
+
+def permits_order_funding(order):
+    from .points_checkout_test import matches_simple_ordinary_funding_order
+
+    # Existing receipt recovery is valid during an open case. Readiness for
+    # new allocations and actual payout is checked separately.
+    if not recorded(order):
+        return False
+    if order.payment_status == order.PaymentStatus.PAID:
+        return (order.status in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
+                and matches_simple_ordinary_funding_order(order, allow_open_case=True))
+    return _funded_partial_execution(order) is not None
+
+
+def _refund_funding_facts(refund, credit, terms_hash, *, through_id=None):
+    from stores.context import current_store
+
+    order = refund.order
+    allocations = order.service_funding_allocations.order_by('pk')
+    if through_id is not None:
+        allocations = allocations.filter(pk__lte=through_id)
+    rows = list(allocations.values_list('pk', 'receipt_id', 'amount', 'coin_units_per_coin', 'created_at'))
+    if (not transaction.get_connection().in_atomic_block or not recorded(order)
+            or credit.order_id != order.pk or any(
+                units != COIN_HUNDREDTHS or created > refund.created_at for _, _, _, units, created in rows)):
+        raise ValidationError('协商退款的原补资分配清单待核对')
+    return {'version': 1, 'store': current_store().slug, 'order_id': order.pk,
+            'refund_id': refund.pk, 'credit_id': credit.pk, 'terms_hash': terms_hash,
+            'required_coin_hundredths': order.funding_terms[SHORTFALL_KEY],
+            'allocation_through_id': rows[-1][0] if rows else 0,
+            'allocations': [[pk, receipt, amount] for pk, receipt, amount, _, _ in rows]}
+
+
+def capture_refund_funding(refund, credit, terms_hash):
+    return signing.dumps(_refund_funding_facts(refund, credit, terms_hash), salt=REFUND_FUNDING_SALT)
+
+
+def verify_refund_source_allocations(order, *, allocation_ids=None):
+    from .points_funding_evidence import verified_order_allocations_locked
+
+    # These are reservations carried through a refund, so a verifiable
+    # in-flight directory action can remain pending. It cannot fund payout.
+    try:
+        verified_order_allocations_locked(order, allocation_ids=allocation_ids, allow_unconfirmed_precise=True)
+    except (PointsFundingPlanError, ValidationError) as exc:
+        raise ValidationError('协商退款的原补资凭据待核对') from exc
+
+
+def verify_refund_funding(execution, *, cutoff=None):
+    refund = execution.refund
+    saved = refund.benefit_effects.get(REFUND_FUNDING_KEY)
+    try:
+        signed = signing.loads(saved, salt=REFUND_FUNDING_SALT) if isinstance(saved, str) else None
+    except signing.BadSignature as exc:
+        raise ValidationError('协商退款原补资签名待核对') from exc
+    through_id = signed.get('allocation_through_id') if isinstance(signed, dict) else None
+    if (type(through_id) is not int or through_id < 0
+            or signed != _refund_funding_facts(refund, execution.customer_transaction,
+                                               execution.terms_hash, through_id=through_id)):
+        raise ValidationError('协商退款原补资分配清单待核对')
+    if cutoff is not None:
+        try:
+            require_verified_posting(refund.order, cutoff=cutoff)
+        except SettlementError as exc:
+            raise ValidationError('协商退款后已入账收益的补资待核对') from exc
+    elif execution.termination_processed_at and signed['allocations']:
+        verify_refund_source_allocations(refund.order, allocation_ids=[row[0] for row in signed['allocations']])
 
 
 def verified_capacity_locked(order, *, cutoff=None):
@@ -103,9 +203,25 @@ def funding_status_locked(order, *, allow_finalized):
     from .precise_settlement_models import OrderPreciseSettlement
     from .points_checkout_test import matches_simple_ordinary_funding_order
 
-    if (not recorded(order) or not matches_simple_ordinary_funding_order(order)
+    if order.settled_at and not allow_finalized:
+        raise PointsFundingPlanError('订单已结算，不能继续分配补资')
+    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        from .negotiation_execution import verify_execution
+        from .negotiation_termination import verify_termination_evidence
+
+        execution = _funded_partial_execution(order)
+        if execution is None:
+            raise PointsFundingPlanError('原补资型协商退款待核对')
+        try:
+            prelock_receipts(order)
+            verify_execution(execution)
+            verify_termination_evidence(execution)
+            return verified_capacity_locked(order)
+        except (SettlementError, ValidationError, ValueError) as exc:
+            raise PointsFundingPlanError('原补资型协商退款及到账待核对') from exc
+    if (not recorded(order) or not matches_simple_ordinary_funding_order(order, allow_open_case=True)
             or order.status not in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or order.payment_status != order.PaymentStatus.PAID or (order.settled_at and not allow_finalized)):
+            or order.payment_status != order.PaymentStatus.PAID):
         raise PointsFundingPlanError('百分位优惠订单补资状态待核对')
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     if not plan:

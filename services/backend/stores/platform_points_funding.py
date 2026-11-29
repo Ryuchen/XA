@@ -68,18 +68,14 @@ def allocation_result(allocation):
 @contextmanager
 def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
     from orders.models import Order, OrderOriginalShareTransfer
-    from orders.precise_discount_funding import recorded
+    from orders.precise_discount_funding import prelock_receipts, recorded
 
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if order and recorded(order):
         from orders.financial_lock import lock_existing_order_money
-        from users.models import PassRefundRepaymentReceipt
 
         lock_existing_order_money()
-        receipt_ids = set(order.service_funding_allocations.values_list('receipt_id', flat=True))
-        if receipt_id is not None:
-            receipt_ids.add(receipt_id)
-        list(PassRefundRepaymentReceipt.objects.select_for_update().filter(pk__in=receipt_ids).order_by('pk'))
+        prelock_receipts(order, extra_receipt_id=receipt_id)
         yield
         return
     if getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is not True:

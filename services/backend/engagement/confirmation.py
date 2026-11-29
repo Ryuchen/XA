@@ -246,6 +246,8 @@ def _process_order(order_id, *, lifecycle=None):
     account = order.customer_account
     from orders.financial_lock import lock_order_money
     lock_order_money()
+    from orders.precise_discount_funding import prelock_receipts
+    prelock_receipts(order)
     get_wallet(account_id=account.pk, for_update=True)
     account.refresh_from_db(fields=['business_cycle', 'boss_type'])
     if order.business_cycle != account.business_cycle:

@@ -153,21 +153,32 @@ def require_ordinary_funding_order(order):
             if pending_locked(order):
                 return
     from .precise_discount_funding_release import permits_history
-    if not ordinary_production_enabled() or not (matches_simple_ordinary_funding_order(order) or permits_history(order)):
+    from .precise_discount_funding import permits_order_funding
+    if not ordinary_production_enabled() or not (matches_simple_ordinary_funding_order(order)
+            or permits_history(order) or permits_order_funding(order)):
         raise ValidationError('当前订单不在普通订单补资开放范围，请联系门店核对')
 
 
-def matches_simple_ordinary_funding_order(order):
+def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negotiation=None):
     """Check the order facts shared by the ordinary funding and historical read paths."""
     from .models import (NegotiationExecution, OrderOriginalShareTransfer,
                          OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog)
     from .points_service_payment import needs_integrated_processing
-    return not (not order or order.is_gift_snapshot
+    if not order:
+        return False
+    cases = order.aftersales.all()
+    refunds = order.refund_records.all()
+    executions = NegotiationExecution.objects.filter(proposal__case__order=order)
+    if negotiation is not None:
+        cases = cases.exclude(pk=negotiation.proposal.case_id, status__in=('RESOLVED', 'PARTIALLY_REFUNDED'))
+        refunds = refunds.exclude(pk=negotiation.refund_id)
+        executions = executions.exclude(pk=negotiation.pk)
+    allowed_cases = ('RESOLVED', 'OPEN') if allow_open_case else ('RESOLVED',)
+    return not (order.is_gift_snapshot
                 or order.source_order_id or not order.customer_account_id
                 or order.funding_terms is None or not order.funding_allocations.exists()
-                or needs_integrated_processing(order) or order.refund_records.exists()
-                or order.aftersales.exclude(status='RESOLVED').exists()
-                or NegotiationExecution.objects.filter(proposal__case__order=order).exists()
+                or needs_integrated_processing(order) or refunds.exists()
+                or cases.exclude(status__in=allowed_cases).exists() or executions.exists()
                 or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
                 or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
                 or OrderPrestartHandoff.objects.filter(order=order).exists()

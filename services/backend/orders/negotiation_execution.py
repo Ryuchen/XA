@@ -61,6 +61,8 @@ def prepare_locked(case_id, proposal_id, *, operator):
     # The shared money mutex must be acquired before any account/profile or
     # wallet locks, matching the other cross-wallet order-money operations.
     lock_order_money()
+    from .precise_discount_funding import prelock_receipts
+    prelock_receipts(order)
     _lock_reverse_addon_people(order)
     scope = _scope(order, case)
     proposal = NegotiationProposal.objects.select_for_update().filter(case=case, pk=proposal_id).first()
@@ -446,6 +448,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             raise ValidationError('退款经办人的业务账号与历史身份不一致')
     order, case = _lock_case(case_id)
     lock_order_money()
+    from .precise_discount_funding import prelock_receipts
+    prelock_receipts(order)
     _lock_reverse_addon_people(order)
     if book_enabled:
         operator = current_refund_staff(operator)
@@ -553,6 +557,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
     if book_enabled or full_wallet_key or discount:
         operator = current_refund_staff(operator)
+    from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, capture_refund_funding, verify_refund_source_allocations
+    if discount and SHORTFALL_KEY in discount:
+        verify_refund_source_allocations(order)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,
@@ -612,6 +619,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
                 order, user_coupon_id=discount_coupon['user_coupon_id']) != 1:
             raise ValidationError('百分位优惠订单的原券返还待核对')
         refund.benefit_effects['order_coupon_results'] = coupon_outcome(discount_coupon, full=full)
+        if SHORTFALL_KEY in discount:
+            refund.benefit_effects[REFUND_FUNDING_KEY] = capture_refund_funding(refund, customer_tx, proposal.terms_hash)
     elif proposal.refund_units == order.amount:
         from coupons.benefits import restore_order_coupons
         from coupons.models import UserCoupon
