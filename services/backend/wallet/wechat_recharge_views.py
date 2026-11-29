@@ -104,6 +104,22 @@ def _pending_for_boss(account):
     return None
 
 
+def staff_recharge_snapshot(intent):
+    data = {'id': intent.pk, 'amount_fen': intent.amount_fen, 'buyer_account_no': intent.buyer.account_no,
+            'wechat_transaction_id': None, 'paid_fen': None, 'status': 'PENDING'}
+    try:
+        if reply := _receipt_reply(intent):
+            return {**data, 'status': reply.data['data']['status'], 'paid_fen': intent.amount_fen,
+                    'wechat_transaction_id': intent.channel_receipt.transaction_id}
+    except RechargeIntentConflict:
+        return {**data, 'status': 'REVIEW'}
+    if intent.channel_closed_at:
+        data['status'] = 'CLOSED'
+    elif not intent.last_submit_at and not _missing_send_lease(intent):
+        data['status'] = 'UNSUBMITTED'
+    return data
+
+
 def _require_current_payer(intent):
     buyer = ClubAccount.objects.select_for_update().filter(
         pk=intent.buyer_id, account_type='BOSS', business_cycle=intent.buyer_cycle,
@@ -242,6 +258,8 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
                 if _missing_send_lease(intent):
                     return _reply(intent, 'PENDING')
                 if not intent.last_submit_at and not intent.channel_closed_at:
+                    if authorize_close is not None:
+                        authorize_close()
                     intent.channel_closed_at = now
                     intent.save(update_fields=['channel_closed_at'])
                 if intent.channel_closed_at:

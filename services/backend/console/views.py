@@ -3941,13 +3941,17 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                       'reconcile_wechat_recharge_order': 'wallet:recharge',
                       'platform_topup': 'wallet:adjust'}
 
-    @action(detail=False, methods=['post'], url_path=r'wechat-recharge-orders/(?P<intent_id>\d+)/reconcile')
+    @action(detail=False, methods=['get', 'post'], url_path=r'wechat-recharge-orders/(?P<intent_id>[0-9]{1,19})/reconcile')
     def reconcile_wechat_recharge_order(self, request, intent_id):
         from wallet.wechat_recharge_models import WeChatRechargeIntent
         from wallet.wechat_recharge_posting import _require_recharge_actor
-        from wallet.wechat_recharge_views import reconcile_wechat_recharge
+        from wallet.wechat_recharge_views import reconcile_wechat_recharge, staff_recharge_snapshot
 
-        intent = get_object_or_404(WeChatRechargeIntent, pk=intent_id, last_submit_at__isnull=False)
+        if request.method in ('GET', 'HEAD'):
+            intent = get_object_or_404(WeChatRechargeIntent.objects.select_related(
+                'buyer', 'channel_receipt__recharge', 'channel_receipt__closure_refund'), pk=intent_id)
+            return Response({'code': 0, 'data': staff_recharge_snapshot(intent)}, headers={'Cache-Control': 'no-store'})
+        intent = get_object_or_404(WeChatRechargeIntent, pk=intent_id)
         return reconcile_wechat_recharge(intent, request.store,
                                          authorize_close=lambda: _require_recharge_actor(request.account))
 
@@ -3966,11 +3970,13 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             try:
                 _verify_receipt(receipt)
                 status, paid_fen = 'AWAITING_STAFF', intent.amount_fen
+                transaction_id, paid_at = receipt.transaction_id, receipt.paid_at
             except RechargeIntentConflict:
                 status, paid_fen = 'REVIEW', None
+                transaction_id, paid_at = None, None
             results.append({'intent_id': intent.pk, 'buyer_account_id': intent.buyer_id,
                 'buyer_account_no': intent.buyer.account_no, 'paid_fen': paid_fen,
-                'wechat_transaction_id': receipt.transaction_id, 'paid_at': receipt.paid_at, 'status': status})
+                'wechat_transaction_id': transaction_id, 'paid_at': paid_at, 'status': status})
         return Response({'code': 0, 'data': {'page': page, 'total': receipts.count(), 'results': results}},
                         headers={'Cache-Control': 'no-store'})
 
@@ -4578,7 +4584,7 @@ class RechargeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def get_queryset(self):
         from wallet.recharge_receipts import recharges_with_posted_principal
         qs = RechargeRecord.objects.select_related('user', 'user__boss_type', 'operator', 'operator_account',
-            'account', 'account__boss_type', 'gift_approval', 'recharge_tx').annotate(
+            'account', 'account__boss_type', 'gift_approval', 'recharge_tx', 'wechat_receipt__intent').annotate(
             verified_principal=Exists(recharges_with_posted_principal().filter(pk=OuterRef('pk')))).order_by('-created_at')
         approval_status = self.request.query_params.get('gift_approval_status')
         if approval_status:

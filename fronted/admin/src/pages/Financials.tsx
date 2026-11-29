@@ -1,4 +1,5 @@
 import { AdminFilters } from "@/components/AdminFilters"
+import { WeChatRechargeReview } from "@/components/WeChatRechargeReview"
 import { PendingResult } from "@/components/PayrollFields"
 import { DataValue, PageDataContext } from "@/components/page-data-state"
 import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, formatRmbFen, parseCoinAmount, parseRmbFen, withdrawalPayoutFen, type CoinUnitsPerCoin } from "@xa/shared"
@@ -1603,7 +1604,7 @@ export function RecordsPage({
   ] : kind === "recharge-records" ? [
     { key: "identity", label: "收款账户", render: row => <div className="fin-identity"><span className="fin-avatar">{(row.nickname || row.username || "账户").slice(0, 1)}</span><div><p className="font-medium">{row.nickname || row.username}</p><small>{row.user_role === "PROVIDER" ? "陪玩" : "老板"} · {row.boss_no || "未记录编号"}</small><small>{row.username}{row.phone ? ` · ${row.phone}` : ""}</small></div></div> },
     { key: "amount", label: "到账明细", align: "right", render: row => <div><p className="font-semibold">实收 {financialRmb(row.paid_fen)}</p><p className="mt-1 text-xs text-muted-foreground">实充 {displayCoin(row.amount, row.coin_units_per_coin)} {coinUnit()}</p><p className="mt-1 text-xs text-muted-foreground">赠送 {displayCoin(row.gift_amount, row.coin_units_per_coin)} {coinUnit()}</p><p className="mt-2 font-semibold text-success">合计 +{displayCoin(row.total_amount, row.coin_units_per_coin)} {coinUnit()}</p>{row.gift_approval && <p className="mt-2 text-xs">赠送审批 <Status value={row.gift_approval.status} label={({ PENDING: "待审批", APPROVED: "已通过", REJECTED: "已驳回并发放标准赠送" } as Record<string, string>)[row.gift_approval.status]} /></p>}{row.gift_approval?.status === "PENDING" && auth.hasPerm("recharge:gift_approve") && <div className="mt-2 flex flex-wrap gap-2"><Button actionTone="approve" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "APPROVED" }) }}>通过</Button><Button actionTone="reject" size="sm" variant="outline" onClick={() => { setGiftDecisionUnknown(false); setGiftDecision({ row, decision: "REJECTED" }) }}>驳回</Button></div>}</div> },
-    { key: "proof", label: "流水与凭证", className: "max-w-80 whitespace-normal", render: row => <div><p>{row.trade_no || "未记录收款流水号"}</p><PrivateImage label="收款凭证" urls={[row.proof_image_url]} previewSkeleton={<AdminPageSkeleton page="recharge-proof" />} /></div> },
+    { key: "proof", label: "流水与凭证", className: "max-w-80 whitespace-normal", render: row => <div><p>{row.trade_no || "未记录收款流水号"}</p>{row.wechat_intent_id && <p className="mt-1 text-xs text-muted-foreground">微信支付 · 原充值 #{row.wechat_intent_id}</p>}{(!row.wechat_intent_id || row.proof_image_url) && <PrivateImage label="收款凭证" urls={[row.proof_image_url]} previewSkeleton={<AdminPageSkeleton page="recharge-proof" />} />}</div> },
     { key: "operator", label: "经办记录", className: "max-w-72 whitespace-normal", render: row => <div><p>{row.operator_name || "—"}</p><p className="mt-1 text-xs text-muted-foreground">{formatDateTime(row.created_at)}</p>{row.remark && <p className="mt-2 text-xs leading-5 text-muted-foreground">{row.remark}</p>}{auth.hasPerm("salary:edit") && <Button variant="ghost" size="sm" asChild><Link to={`/salary-activities?kind=RECHARGE&source_id=${row.id}`}>核实充值业绩</Link></Button>}</div> },
   ] : [
     { key: "identity", label: "陪玩 / 账号", render: row => <div><p className="font-medium">{row.nickname || "陪玩待核对"}</p><p className="mt-1 text-xs text-muted-foreground">{row.username || "未记录"}</p></div> },
@@ -1671,6 +1672,7 @@ export function RecordsPage({
 
           >
             {kind === "recharge-records" ? auth.hasPerm("transaction:view") && <Button variant="outline" asChild><Link to={"/transactions" + (query.wallet_id ? "?wallet_id=" + encodeURIComponent(String(query.wallet_id)) : "")}><ArrowLeftRight size={16} />核对资金流水</Link></Button> : <div className="fin-header-readonly"><span><ShieldCheck size={20} /></span><div><p>账务留痕</p><small>{kind === "transactions" ? "只读记录 · 不在此页修改资金" : "金额方向明确 · 操作人可追溯"}</small></div></div>}
+            {kind === "recharge-records" && auth.hasPerm("wallet:recharge") && <WeChatRechargeReview onPosted={result.reload} />}
             <RefreshButton loading={result.loading} reload={result.reload} />
           </PageHeader>
           <FinancialStats items={statistics} />

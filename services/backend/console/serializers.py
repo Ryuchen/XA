@@ -1117,13 +1117,14 @@ class AdminRechargeRecordSerializer(EntityNumberModelSerializer):
     total_amount = serializers.IntegerField(read_only=True)
     coin_units_per_coin = serializers.IntegerField(read_only=True)
     paid_fen = serializers.SerializerMethodField()
+    wechat_intent_id = serializers.IntegerField(source='wechat_receipt.intent_id', read_only=True, default=None)
     gift_approval = serializers.SerializerMethodField()
 
     class Meta:
         model = RechargeRecord
         fields = ['id', 'user', 'user_role', 'username', 'nickname', 'phone', 'boss_no', 'avatar_url',
                   'boss_type_name', 'amount', 'gift_amount', 'bonus_snapshot', 'gift_approval',
-                  'total_amount', 'coin_units_per_coin', 'paid_fen', 'trade_no', 'proof_image_url', 'remark',
+                  'total_amount', 'coin_units_per_coin', 'paid_fen', 'wechat_intent_id', 'trade_no', 'proof_image_url', 'remark',
                   'operator', 'operator_name', 'created_at']
 
     def _owner(self, obj):
@@ -1131,6 +1132,15 @@ class AdminRechargeRecordSerializer(EntityNumberModelSerializer):
 
     def get_paid_fen(self, obj):
         from wallet.recharge_receipts import receipt_key, recharges_with_posted_principal
+        if receipt := getattr(obj, 'wechat_receipt', None):
+            from wallet.wechat_recharge import RechargeIntentConflict
+            from wallet.wechat_recharge_posting import _verify_posted, _verify_receipt
+
+            try:
+                _verify_receipt(receipt)
+                return _verify_posted(obj, receipt).paid_fen
+            except RechargeIntentConflict:
+                return None
         if not obj.receipt_key or not obj.proof_image or obj.receipt_key != receipt_key(obj.trade_no):
             return None
         verified = (obj.verified_principal if hasattr(obj, 'verified_principal')

@@ -72,7 +72,7 @@ class WeChatRechargeTest(APITestCase):
         from .wechat_recharge import RechargeIntentConflict, prepare_recharge
         from .wechat_recharge_posting import post_verified_recharge, register_verified_receipt
 
-        staff_user = make_console_user(['wallet:recharge'])
+        staff_user = make_console_user(['wallet:recharge', 'recharge:view'])
         staff = get_or_create_account_for_legacy_user(staff_user)
         staff_user.admin_membership.account = staff
         staff_user.admin_membership.save(update_fields=['account'])
@@ -129,9 +129,20 @@ class WeChatRechargeTest(APITestCase):
         queue = self.client.get(queue_url)
         self.assertEqual(queue.status_code, 200, queue.data)
         self.assertEqual([(row['intent_id'], row['paid_fen']) for row in queue.data['data']['results']], [(intent.pk, 123)])
+        type(receipt).objects.filter(pk=receipt.pk).update(evidence_signature='unproven')
+        unknown = self.client.get(queue_url).data['data']['results'][0]
+        self.assertEqual([unknown[key] for key in ('status', 'paid_fen', 'wechat_transaction_id', 'paid_at')],
+                         ['REVIEW', None, None, None])
+        type(receipt).objects.filter(pk=receipt.pk).update(evidence_signature=receipt.evidence_signature)
         posted_response = self.client.post(f'{queue_url}{intent.pk}/post/', {}, format='json')
         self.assertEqual(posted_response.status_code, 200, posted_response.data)
+        self.assertEqual(posted_response.data['data']['record']['paid_fen'], 123)
+        self.assertEqual(posted_response.data['data']['record']['wechat_intent_id'], intent.pk)
         posted = RechargeRecord.objects.get(pk=posted_response.data['data']['record']['id'])
+        ledger_url = f'/api/admin/recharge-records/{posted.pk}/'
+        original_url = f'/api/admin/wallets/wechat-recharge-orders/{intent.pk}/reconcile/'
+        self.assertEqual(self.client.get(ledger_url).data['data']['paid_fen'], 123)
+        self.assertEqual(self.client.get(original_url).data['data']['status'], 'POSTED')
         self.assertEqual(self.client.get(queue_url).data['data']['total'], 0)
         self.assertEqual(post_verified_recharge(intent.pk, actor=staff).pk, posted.pk)
         self.assertEqual((posted.amount, posted.gift_amount, posted.paid_fen, posted.operator_account_id),
@@ -161,6 +172,9 @@ class WeChatRechargeTest(APITestCase):
         linked = post_verified_recharge(second.pk, actor=staff)
         self.assertEqual(linked.pk, manual_result.data['data']['record']['id'])
         self.assertEqual((RechargeRecord.objects.count(), Transaction.objects.filter(wallet=wallet).count()), (2, 4))
+        type(receipt).objects.filter(pk=receipt.pk).update(evidence_signature='unproven')
+        self.assertIsNone(self.client.get(ledger_url).data['data']['paid_fen'])
+        self.assertEqual(self.client.get(original_url).data['data']['status'], 'REVIEW')
 
     def test_closure_late_cash_is_cleared_only_by_original_full_wechat_refund(self):
         import json
