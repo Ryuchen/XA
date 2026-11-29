@@ -132,7 +132,8 @@ def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_fiel
     return result
 
 
-def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None, scope=()):
+def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None, scope=(),
+              previous=None, returned_total=None):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
@@ -143,10 +144,13 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     assignments = list(order.providers.order_by('pk'))
     if order.required_provider_count == 2:
-        from .precise_team_negotiation import basis_for as team_basis
+        from .precise_team_negotiation import basis_for as team_basis, is_followup_order, previous_for_case
 
+        if not refund and is_followup_order(order):
+            previous = previous_for_case(order, order.aftersales.filter(status='OPEN').first())
         return team_basis(order, plan, assignments, scope, refund=refund,
-                          requested=refund.amount if refund else refund_amount or 0, lock=lock)
+                          requested=refund.amount if refund else refund_amount or 0, lock=lock, previous=previous,
+                          returned_total=returned_total if returned_total is not None else refund.amount if refund else None)
     if (not plan or len(assignments) != 1 or order.required_provider_count != 1
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -377,8 +381,10 @@ def verify_refund(execution, *, lock_sources=True):
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
     exact = exact_terms(proposal.precise_basis)
     team = proposal.precise_basis.get('team') if isinstance(proposal.precise_basis, dict) else None
+    link = None
     if team:
-        from .precise_team_negotiation import verified_posted_ids
+        from .precise_team_negotiation import linked_rounds, verified_posted_ids, verify_linked_money
+        link = linked_rounds(execution)
     if recorded(order):
         if not lock_sources and not (is_mixed_full_refund(proposal.precise_basis)
                                      or releases_funding_after_partial_refund(proposal.precise_basis)):
@@ -400,7 +406,9 @@ def verify_refund(execution, *, lock_sources=True):
         share = shares[0]
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
     basis = basis_for(order, lock=lock_sources, refund=refund, settlement_transactions=settlement_transactions,
-                      proposal_at=proposal.created_at, scope=proposal.affected_accounts)
+                      proposal_at=proposal.created_at, scope=proposal.affected_accounts,
+                      previous=link.previous if link and execution.pk == link.execution_id else None,
+                      returned_total=link.prior_refund_units + link.execution.refund.amount if link else None)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
     selected = basis.get('selected_principal')
@@ -415,6 +423,13 @@ def verify_refund(execution, *, lock_sources=True):
             or (effects.get(ORDINARY_DISCOUNT_REFUND_VERSION) != discount['version'] if discount
                 else ORDINARY_DISCOUNT_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
+    if link:
+        if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
+                or any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
+                                                   VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE))):
+            raise ValidationError('双陪第二次退款的资金状态待核对')
+        verify_linked_money(order, link)
+        return tx
     if team:
         settlement_transactions += tuple(verified_posted_ids(order, execution, share))
     recovery = max(0, paid - exact['provider_income']) if exact else 0
@@ -612,7 +627,18 @@ def _verified_share_under_money_lock(order):
     from .negotiation_termination import verify_termination_evidence
     from .negotiation_settlement import _verify_settled_assignment
     receipts = list(NegotiationExecution.objects.select_for_update().filter(
-        refund__order=order, proposal__precise_basis__isnull=False)[:2])
+        refund__order=order, proposal__precise_basis__isnull=False)[:3])
+    if len(receipts) == 2:
+        from .negotiation_followup_accounting import verify_followup_accounting, verify_followup_termination
+        from .precise_team_negotiation import linked_rounds
+
+        if all(isinstance(row.proposal.precise_basis, dict) and row.proposal.precise_basis.get('team') for row in receipts):
+            link = linked_rounds(receipts[0])
+            if link:
+                first, current = verify_followup_accounting(link)
+                verify_followup_termination(link)
+                current._verified_previous_share = first
+                return current
     if len(receipts) != 1:
         raise ValidationError('百分位协商退款缺少唯一执行凭证')
     receipt = receipts[0]

@@ -97,6 +97,12 @@ def _scope(order, case, *, zero=False):
     from .negotiation_zero import marked_execution_id
     zero_followup = marked_execution_id(order) is not None
     if zero_followup or order.payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED):
+        from .precise_team_negotiation import is_followup_order, previous_for_case
+        if not zero_followup and is_followup_order(order):
+            if zero:
+                raise ValidationError('百分位双陪零额追加结案尚未开放')
+            previous_for_case(order, case)
+            return case.affected_provider_account_ids
         from .ordinary_addon_followup_preview import (applies as addon_followup,
             agreement_testing_available, preview_case_locked)
         if addon_followup(order):

@@ -703,6 +703,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     order.payment_status = order.PaymentStatus.REFUNDED if proposal.refund_units == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = timezone.now()
     order.save(update_fields=['payment_status', 'refunded_at', 'updated_at'])
+    if (proposal.precise_basis or {}).get('team', {}).get('version') == 2:
+        from .precise_team_negotiation import record_followup
+        record_followup(order, execution)
     if not transfer_snapshot:
         from .original_attribution import mark_review
         mark_review(order, '协商退款后原价份额待核对')

@@ -248,6 +248,11 @@ def _report_income(report, *, display_only=False):
                         return True, prior['main_income']
                 shares = list(NegotiationExecutionShare.objects.filter(
                     execution_id__in=[link.previous_id, link.execution_id], account_id=report.provider_account_id))
+                if len(shares) == 1 and shares[0].coin_units_per_coin == COIN_HUNDREDTHS:
+                    try:
+                        return True, convert_coin_units(shares[0].retained_income, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+                    except ValueError:
+                        return True, None
                 return (True, shares[0].retained_income) if len(shares) == 1 else (True, None)
             affected = execution.shares.filter(account_id=report.provider_account_id).first()
             assignment = order.providers.filter(provider_id=report.provider_id,

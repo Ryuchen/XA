@@ -330,7 +330,10 @@ def precise_order_income(order):
         basis = refunded.execution.proposal.precise_basis
         terms = exact_terms(basis)
         provider_total = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
-        if team := basis.get('team'):
+        previous = getattr(refunded, '_verified_previous_share', None)
+        if previous:
+            provider_total += previous.retained_income
+        elif team := basis.get('team'):
             provider_total += sum(seat['income'] for seat in team['seats'] if seat['account_id'] != refunded.account_id)
         data = {'coin_units_per_coin': COIN_HUNDREDTHS,
                 'provider_income': provider_total,
@@ -397,6 +400,9 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
             return {**data, 'expected_income': None, 'posted_income': None, 'posted_at': None}
         return data
     refunded = _precise_refunded_share(order)
+    previous = getattr(refunded, '_verified_previous_share', None)
+    if previous and (previous.account_id, previous.assignment.provider_id) == (account_id, user_id):
+        refunded = previous
     if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
         from .reporting import report_has_valid_order_share
         amount = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
@@ -407,7 +413,7 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount if known else None,
                 'posted_income': amount if known and refunded.settled_at else None,
                 'posted_at': refunded.settled_at if known else None}
-    if refunded and (team := refunded.execution.proposal.precise_basis.get('team')):
+    if refunded and not previous and (team := refunded.execution.proposal.precise_basis.get('team')):
         from .reporting import report_has_valid_order_share
 
         seat = next((seat for seat in team['seats'] if (seat['account_id'], seat['user_id']) == (account_id, user_id)), None)

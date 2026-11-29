@@ -249,6 +249,13 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         if not link:
             raise ValidationError('追加协商凭证缺失')
         if proposal_id == link.execution.proposal_id:
+            current = link.execution
+            if (current.proposal.precise_basis or {}).get('team', {}).get('version') == 2:
+                if current.operator_id != operator.pk or current.refund.client_request_id != request_id:
+                    raise ValidationError('操作凭证不匹配，请联系原经办人核对')
+                verify_followup_accounting(link)
+                verify_followup_termination(link)
+                return current
             return terminate_followup_internal(case_id, proposal_id, operator=operator,
                                                legacy_operator=legacy_operator, request_id=request_id).execution
         if proposal_id == link.previous.proposal_id:
@@ -271,13 +278,17 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
                    or marked_execution_id(order) is not None)
     already_executed = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id).exists()
     if is_followup and not already_executed:
+        from .precise_team_negotiation import is_followup_order
+        team_second = is_followup_order(order) and NegotiationProposal.objects.filter(pk=proposal_id, case_id=case_id,
+            precise_basis__team__version=2).exists()
         from .points_checkout_test import ordinary_production_enabled
         if ordinary_production_enabled() and order.funding_allocations.exists():
             raise ValidationError('普通订单的追加协商资金尚未接通')
         if not followup_enabled():
             raise ValidationError('追加协商处理暂未开放')
-        return terminate_followup_internal(case_id, proposal_id, operator=operator,
-                                           legacy_operator=legacy_operator, request_id=request_id).execution
+        if not team_second:
+            return terminate_followup_internal(case_id, proposal_id, operator=operator,
+                                               legacy_operator=legacy_operator, request_id=request_id).execution
     if NegotiationProposal.objects.filter(pk=proposal_id, case_id=case_id, refund_units=0).exists():
         from .points_checkout_test import ordinary_production_enabled
         from .ordinary_zero_followup_capability import eligible as zero_followup_eligible
@@ -454,7 +465,11 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         path=f'/api/admin/aftersales/{case.pk}/negotiation-execution/', resource='aftersales',
         object_id=str(case.pk), request_body={'proposal_id':proposal_id, 'refund_id':receipt.refund_id,
             'refund_units':receipt.refund.amount, 'client_request_id':request_id}, status_code=200)
-    verify_termination_evidence(receipt)
+    if (receipt.proposal.precise_basis or {}).get('team', {}).get('version') == 2:
+        from .precise_team_negotiation import linked_rounds
+        verify_followup_termination(linked_rounds(receipt))
+    else:
+        verify_termination_evidence(receipt)
     from .precise_discount_funding_release import negotiated_release, post_locked as release_precise_funding
     if negotiated_release(order):
         from .settlement import SettlementError

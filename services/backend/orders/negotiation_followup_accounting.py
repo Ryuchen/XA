@@ -26,6 +26,9 @@ def marked_followup_id(order):
     from .models import Order
     terms = Order.objects.filter(pk=order.pk).values_list('funding_terms', flat=True).first()
     if not isinstance(terms, dict) or FOLLOWUP_MARKER not in terms:
+        if terms is None and order.required_provider_count == 2 and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
+            return NegotiationFollowupLink.objects.filter(order=order,
+                execution__proposal__precise_basis__team__version=2).values_list('pk', flat=True).first()
         return None
     marker = terms[FOLLOWUP_MARKER]
     if (not isinstance(marker, dict) or set(marker) != {'link_id'}
@@ -42,6 +45,13 @@ def verify_followup_accounting(link):
         'order', 'previous__proposal__case', 'previous__refund', 'execution__proposal__case',
         'execution__refund').get(pk=link.pk)
     previous, current, order = link.previous, link.execution, link.order
+    if (current.proposal.precise_basis or {}).get('team', {}).get('version') == 2:
+        from .precise_team_negotiation import linked_rounds
+        actual = linked_rounds(current)
+        if not actual or actual.pk != link.pk:
+            raise ValidationError('双陪两次退款的链接待核对')
+        before, after = verify_execution(previous), verify_execution(current)
+        return before[0], after[0]
     def receipt_order(receipt):
         return receipt.zero_order_id if receipt.zero_order_id else receipt.refund.order_id
     if (previous.pk == current.pk or receipt_order(previous) != order.pk or receipt_order(current) != order.pk
@@ -260,6 +270,11 @@ def _apply_followup(case_id, proposal_id, *, operator, legacy_operator, request_
 
 def verify_followup_termination(link):
     """Check the scoped completion and transactional audit of the second episode."""
+    if (link.execution.proposal.precise_basis or {}).get('team', {}).get('version') == 2:
+        from .negotiation_termination import verify_termination_evidence
+        verify_termination_evidence(link.previous)
+        verify_termination_evidence(link.execution)
+        return
     from django.utils import timezone
     from django.utils.dateparse import parse_datetime
     from console.models import AdminAuditLog

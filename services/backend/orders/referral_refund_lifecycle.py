@@ -18,6 +18,7 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
     from .legacy_negotiation_wallet import supports_original_order
     from .models import NegotiationExecution, NegotiationFollowupLink
     from .negotiation_execution import execution_response, verify_execution
+    from .negotiation_followup_accounting import verify_followup_accounting, verify_followup_termination
     from .negotiation_proposals import _lock_case
     from .negotiation_termination import verify_termination_evidence
     from .settlement import SettlementError
@@ -25,19 +26,24 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
     receipts = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
         refund_id__isnull=False, termination_processed_at__isnull=False).filter(
             Q(proposal__precise_basis__isnull=True) | Q(proposal__precise_basis__vip_renewal__version=1)
-            | Q(proposal__precise_basis__ordinary_discount__version=1))
+            | Q(proposal__precise_basis__ordinary_discount__version=1)
+            | Q(proposal__precise_basis__team__version__in=(1, 2)))
     try:
         if not receipts.exists():
             return None
         with transaction.atomic():
             order, case = _lock_case(case_id)
-            if case.addon_payment_id or NegotiationFollowupLink.objects.filter(order=order).exists():
+            if case.addon_payment_id:
                 return None
             lock_existing_order_money()
             receipt = receipts.select_for_update().first()
             if not receipt:
                 return None
             basis = receipt.proposal.precise_basis
+            team = (basis or {}).get('team')
+            link = NegotiationFollowupLink.objects.select_for_update().filter(order=order).first()
+            if link and not team:
+                return None
             if order.funding_allocations.exclude(kind='PREPAID').exists():
                 if not isinstance(basis, dict) or not basis.get('ordinary_discount'):
                     return None
@@ -55,8 +61,14 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
                 raise ValidationError('退款操作凭证不匹配，请联系原经办人核对')
             if legacy and not _verify_legacy_principal(order, receipt, refund):
                 return None
-            verify_execution(receipt)
-            verify_termination_evidence(receipt)
+            if link:
+                if receipt.pk not in (link.previous_id, link.execution_id):
+                    raise ValidationError('追加协商原执行凭证待核对')
+                verify_followup_accounting(link)
+                verify_followup_termination(link)
+            else:
+                verify_execution(receipt)
+                verify_termination_evidence(receipt)
             response = execution_response(receipt)
     except (SettlementError, ValueError) as exc:
         raise ValidationError('协商退款凭证待核对') from exc
