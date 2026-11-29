@@ -29,8 +29,10 @@ def funded_payment(order):
 
 
 def applies_to_run(run):
+    from .precise_addon_funding_release import applies_to_run as own_release
+
     snapshot = run.ordinary_refund_snapshot
-    return bool((run.refund_id and recorded(run.refund.order))
+    return bool(own_release(run) or (run.refund_id and recorded(run.refund.order))
                 or (isinstance(snapshot, dict) and snapshot.get('kind') == KIND))
 
 
@@ -145,6 +147,10 @@ def funding_reduction(order, payment, *, cutoff=None):
 
 
 def verify_run(run, *, cutoff=None):
+    from .precise_addon_funding_release import applies_to_run as own_release, verify_run as verify_own
+
+    if own_release(run):
+        return verify_own(run, cutoff=cutoff)
     if not run.refund_id:
         raise ValidationError('补资释放缺少原加购退款')
     refund = run.refund
@@ -164,6 +170,10 @@ def verify_refund_funding(refund, *, cutoff=None):
 
 def release_facts(row):
     from users.receipt_usage_sources import _digest
+    from .precise_addon_funding_release import applies_to_run as own_release, release_facts as own_facts
+
+    if own_release(row.run):
+        return own_facts(row)
 
     try:
         run = verify_run(row.run, cutoff=row.run.created_at)

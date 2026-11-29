@@ -123,6 +123,7 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         raise PointsFundingPlanError('到账记录缺失，请先核对')
     from django.core.exceptions import ValidationError as DjangoValidationError
     from users.receipt_usage_guard import capture_allocation_usage_locked, reject_unintegrated_locked_receipt
+    from .precise_discount_funding import uses_precise_allocations
     verified_usage = {}
     try:
         for receipt in receipts.values():
@@ -131,7 +132,7 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
                 raise DjangoValidationError('到账用途账本尚未建立')
             formal_allowed = False
             if receipt.usage_version is not None and getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True:
-                formal_allowed = finalized_read_active(order)
+                formal_allowed = uses_precise_allocations(order) or finalized_read_active(order)
                 from .points_transfer_refund_access import permits
                 if any(permits(order, phase=phase) for phase in ('transfer', 'report', 'refund', 'settlement')):
                     formal_allowed = True
@@ -234,8 +235,7 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         raise PointsFundingPlanError('补资记录已变化，请重新核对')
     if allocation_ids is not None and {row.pk for row in allocations} != set(allocation_ids):
         raise PointsFundingPlanError('补资快照记录缺失')
-    from .precise_discount_funding import recorded
-    unit = COIN_HUNDREDTHS if recorded(order) else LEGACY_COIN_UNITS
+    unit = COIN_HUNDREDTHS if uses_precise_allocations(order) else LEGACY_COIN_UNITS
     for allocation in allocations:
         key = allocation.request_key
         try:
@@ -354,10 +354,10 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             raise PointsFundingPlanError('订单不存在')
         if not (allow_finalized and finalized_read_active(order)):
             require_order_funding_access(order)
-        from .precise_discount_funding import funding_status_locked, recorded
-        if recorded(order):
+        from .precise_discount_funding import funding_status_locked, recorded, uses_precise_allocations
+        if uses_precise_allocations(order):
             from .precise_discount_funding_release import cancelled, negotiated_release, verify_complete_release
-            if include_prestart_cancelled and (cancelled(order) or negotiated_release(order)):
+            if recorded(order) and include_prestart_cancelled and (cancelled(order) or negotiated_release(order)):
                 from .settlement import SettlementError
                 try:
                     return verify_complete_release(order, order.refund_records.get())

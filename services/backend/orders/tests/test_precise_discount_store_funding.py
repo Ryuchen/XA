@@ -84,22 +84,26 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self.assertEqual((response.status_code, response.data.get('code')), (200, 0), response.data)
         return response.data['data']
 
-    def prepare_discount(self):
+    def prepare_wallets(self):
         test_service_funding_api.ServiceFundingApiTest.setUp(self)
-        self.service.price, self.service.commission_rate = 550, 17
-        self.service.commission_override = True
-        self.service.save(update_fields=['price', 'commission_rate', 'commission_override'])
         provider_wallet = get_wallet(account=self.provider, user=self.provider_user)
         shop = get_platform_wallet()
         Wallet.objects.filter(pk__in=[self.wallet.pk, provider_wallet.pk, shop.pk]).update(
             coin_units_per_coin=100, balance=F('balance') * 10)
-        template = Coupon.objects.create(name='隔离满53减1', discount_type='THRESHOLD', threshold=530, amount=10)
-        self.coupon = UserCoupon.objects.create(account=self.account, coupon=template)
-        self.promo = make_promotion(discount_rate=95)
         self.boss = APIClient(HTTP_HOST='xa.esports.club',
                               HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
         self.admin = APIClient(HTTP_HOST='admin.esports.club',
                                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.staff)[0])
+        return provider_wallet, shop
+
+    def prepare_discount(self):
+        provider_wallet, shop = self.prepare_wallets()
+        self.service.price, self.service.commission_rate = 550, 17
+        self.service.commission_override = True
+        self.service.save(update_fields=['price', 'commission_rate', 'commission_override'])
+        template = Coupon.objects.create(name='隔离满53减1', discount_type='THRESHOLD', threshold=530, amount=10)
+        self.coupon = UserCoupon.objects.create(account=self.account, coupon=template)
+        self.promo = make_promotion(discount_rate=95)
         return provider_wallet, shop
 
     def create_discount_order(self, *, provider=None, funding_required=65, gift=400):
@@ -134,6 +138,204 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
 
     def test_mixed_addon_two_refund_rounds_release_main_funding_once_each(self):
         self._exercise_funded_mixed_addon_refund(partial=True, two_rounds=True)
+
+    def test_mixed_addon_uses_main_cash_margin_before_exact_order_funding(self):
+        self._exercise_mixed_addon_order_funding()
+
+    def test_mixed_addon_partial_refund_releases_its_own_excess_funding(self):
+        self._exercise_mixed_addon_order_funding(refund='partial')
+
+    def test_mixed_addon_refund_before_allocation_only_accepts_retained_gap(self):
+        self._exercise_mixed_addon_order_funding(refund='partial', allocate_before_refund=False)
+
+    def test_mixed_addon_full_refund_preserves_hundredths_in_both_pending_earnings(self):
+        self._exercise_mixed_addon_order_funding(refund='full')
+
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True)
+    def test_mixed_addon_full_refund_can_use_wallet_and_verified_cash_deposit(self):
+        self._exercise_mixed_addon_order_funding(refund='full', cash_tail=True)
+
+    @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False)
+    def _exercise_mixed_addon_order_funding(self, *, refund=None, allocate_before_refund=True, cash_tail=False):
+        from console.serializers import AdminOrderSerializer
+        from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
+        from orders.platform_service_fee_period import fee_period
+        from orders.tests.factories import make_service
+        from users.receipt_usage_sources import verify_allocations_for_read
+
+        self.store = self.second
+        self.authorize_store()
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 30 if refund else 10}))['claim_id']
+        self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second):
+            provider_wallet, _ = self.prepare_wallets()
+            role = self.staff.admin_membership.roles.get()
+            role.permissions += ['report:view', 'report:audit', 'support:edit', 'order:settle']
+            if cash_tail:
+                role.permissions += ['wallet:adjust', 'escort:view', 'escort:deposit_topup']
+            role.save(update_fields=['permissions'])
+            if cash_tail:
+                profile = self.provider.escort_profile
+                profile.deposit_paid = 0
+                profile.save(update_fields=['deposit_paid'])
+                self.ok(self.admin.post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                    'amount': profile.effective_deposit_required, 'reason': '隔离实缴押金',
+                    'reference': 'ADDON-OWN-FUNDING-CASH-TAIL', 'client_request_id': str(uuid4()),
+                }, format='json'))
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours":0,"income_freeze_hours":0,"version":1}',
+            })
+            game = GameCategory.objects.create(name='隔离加购本金缺口')
+            self.service.game_category = game
+            self.service.price = 10 if cash_tail else 150
+            self.service.commission_rate = 7
+            self.service.commission_override = True
+            self.service.save(update_fields=['game_category', 'price', 'commission_rate', 'commission_override'])
+            self.provider.escort_profile.service_items.add(self.service)
+            addon = make_service(name='隔离加购补资项目', game_category=game, is_addon=True)
+            configuration = ServiceAddonConfiguration.objects.create(service=self.service, addon=addon,
+                enabled=True, condition_mode='NONE', version=1)
+            addon_price = 1500 if refund == 'full' else 1000
+            ServiceAddonPriceOption.objects.create(configuration=configuration, unit='HOUR', price=addon_price // 10)
+            main = test_service_funding_api.ServiceFundingApiTest.payload(self, client_request_id=str(uuid4()),
+                expected_amount=self.service.price * 10, coin_units_per_coin=100, gift_balance_amount=0,
+                compensation_balance_amount=0)
+            order_id = self.ok(self.boss.post('/api/orders/create/', main, format='json'))['id']
+            order = Order.objects.get(pk=order_id)
+            self.assertEqual(order.precise_settlement.shares.get().provider_income, 93 if cash_tail else 1395)
+            player = APIClient(HTTP_HOST='xa.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            order_url = f'/api/orders/orders/{order_id}/'
+            self.ok(player.post(order_url + 'start/', {'entry_image': screenshot()}, format='multipart'))
+            addon_url = order_url + 'addons/'
+            intent = self.ok(self.boss.post(addon_url + 'intents/', {
+                'addon_id': addon.pk, 'provider_account_id': self.provider.pk,
+                'unit': 'HOUR', 'quantity': 1, 'configuration_version': 1, 'request_id': str(uuid4()),
+                'expected_amount': addon_price, 'coin_units_per_coin': 100,
+                'gift_balance_amount': {None: 100, 'partial': 300, 'full': 200}[refund],
+                'compensation_balance_amount': 100,
+            }, format='json'))
+            self.assertTrue(intent['payment_available'], intent)
+            payment_url = f'{addon_url}intents/{intent["id"]}/pay/'
+            paid = self.ok(self.boss.post(payment_url, {}, format='json'))
+            payment = OrderAddonPayment.objects.get(pk=paid['payment_id'])
+            self.assertEqual((payment.buyer_transaction.amount, payment.buyer_transaction.coin_units_per_coin), (-addon_price, 100))
+            self.assertEqual(self.ok(self.boss.post(payment_url, {}, format='json')), paid)
+
+            original_gap = 188 if cash_tail else {None: 25, 'partial': 225, 'full': 90}[refund]
+            funding_url = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
+            if not refund:
+                before = self.ok(self.client.get(funding_url, **auth))
+                self.assertEqual((before['required_units'], before['allocated_units'], before['coin_units_per_coin']), (25, 0, 100))
+                queue = self.ok(self.client.get(f'/api/admin/platform/points-funding/xinan/orders?after_id={order_id - 1}&limit=1', **auth))
+                self.assertEqual([(row['order_id'], row['remaining_units'], row['coin_units_per_coin'])
+                                  for row in queue['list']], [(order_id, 25, 100)])
+            allocation = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': original_gap if refund else 24,
+                          'coin_units_per_coin': 100}
+            retained = {None: 25, 'partial': 125, 'full': 0}[refund]
+            if refund:
+                allocated_before = original_gap if allocate_before_refund else 0
+                if allocated_before:
+                    funded = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+                key = str(uuid4())
+                case = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
+                    'order_id': order_id, 'addon_payment_id': payment.pk, 'reason': '部分加购尚未履行', 'client_request_id': key,
+                    'affected_provider_account_ids': [self.provider.pk], 'affected_segment_ids': [payment.intent.segment_id],
+                }, format='json'))
+                proposals = f'/api/admin/orders/{order_id}/addons/payments/{payment.pk}/refund-proposals/'
+                returned = addon_price if refund == 'full' else 700
+                proposal = self.ok(self.admin.post(proposals, {'case_id': case['id'], 'case_request_id': key,
+                    'request_id': str(uuid4()), 'create_only': True, 'amount_raw': returned, 'coin_units_per_coin': 100,
+                    'explanation': '按原加购资金退回',
+                }, format='json'))
+                decision_url = f'{addon_url}payments/{payment.pk}/refund-proposals/{proposal["id"]}/'
+                self.ok(self.boss.post(decision_url, {'accepted': True}, format='json'))
+                consent = {'accepted': True}
+                if cash_tail:
+                    consent['cash_deposit_consent_token'] = self.ok(player.get(decision_url))['cash_deposit_consent_token']
+                    self.ok(self.admin.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
+                        'amount': 11, 'coin_units_per_coin': 100, 'remark': '隔离本人可用余额',
+                        'client_request_id': str(uuid4()),
+                    }, format='json'))
+                self.ok(player.post(decision_url, consent, format='json'))
+                execute = f'{proposals}{proposal["id"]}/execute/'
+                if refund == 'partial' and allocate_before_refund:
+                    buyer_balance = Wallet.objects.get(pk=self.wallet.pk).balance
+                    with patch('users.receipt_usage_ledger.append_locked', side_effect=ValidationError('隔离到账释放失败')):
+                        self.assertNotEqual(self.admin.post(execute, {}, format='json').data['code'], 0)
+                    self.assertFalse(payment.refund_records.exists())
+                    self.assertEqual(Wallet.objects.get(pk=self.wallet.pk).balance, buyer_balance)
+                executed = self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt']
+                record = payment.refund_records.get(pk=executed['refund_id'])
+                release = record.funding_release_run
+                self.assertEqual(record.buyer_transaction.amount, returned)
+                self.assertEqual((release.allocated_before, release.required_amount, release.released_amount),
+                                 (allocated_before, retained, max(allocated_before - retained, 0)))
+                self.assertEqual(list(payment.allocations.order_by('kind').values_list('kind', 'refunded_amount')),
+                                 [('COMPENSATION', 100), ('GIFT', 200), ('PREPAID', 1200)] if refund == 'full'
+                                 else [('COMPENSATION', 0), ('GIFT', 100), ('PREPAID', 600)])
+                if refund == 'full':
+                    terms = record.proposal.precise_pending_plan
+                    self.assertEqual((terms['addon_pending_deduction'], terms['main_pending_deduction']),
+                                     (1395, 93 if cash_tail else 105))
+                if cash_tail:
+                    self.assertEqual(record.provider_transaction.amount, -11)
+                    self.assertEqual(record.deposit_deficits.get().amount_hundredths, 1)
+                self.ok(self.admin.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原支付退款'}, format='json'))
+                self.assertEqual(self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt'], executed)
+
+            self.ok(player.post(order_url + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+            report = ProviderReport.objects.get(order_id=order_id)
+            report_url = f'/api/wallet/reports/{report.pk}/'
+            self.ok(player.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+            self.ok(player.post(report_url + 'submit/', {}, format='json'))
+            self.ok(self.admin.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+
+            expected_allocations = [(original_gap, 100)]
+            if not refund:
+                self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                self.assertFalse(order.platform_service_fees.exists())
+                allocation = {**allocation, 'request_id': str(uuid4()), 'amount': 1}
+                funded = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+                expected_allocations = [(24, 100), (1, 100)]
+            elif not allocate_before_refund:
+                self.assertNotEqual(self.client.post(allocation_url, allocation, format='json', **auth).data['code'], 0)
+                allocation = {**allocation, 'request_id': str(uuid4()), 'amount': retained}
+                funded = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+                expected_allocations = [(retained, 100)]
+            self.assertTrue(process_order(order_id))
+            self.assertEqual(self.ok(self.client.post(allocation_url, allocation, format='json', **auth)), funded)
+            self.assertFalse(process_order(order_id))
+            self.assertEqual(list(order.service_funding_allocations.order_by('pk').values_list('amount', 'coin_units_per_coin')),
+                             expected_allocations)
+            self.assertEqual(list(order.transactions.filter(tx_type='INCOME').order_by('pk').values_list('amount', flat=True)),
+                             [] if cash_tail else {None: [1395, 930], 'partial': [1395, 230], 'full': [1290]}[refund])
+            self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').values_list('amount', flat=True)),
+                             [100, 12] if cash_tail else [210] if refund == 'full' else [])
+            self.assertEqual(dict(order.platform_service_fees.values_list('payment_id', 'fee_coin_hundredths')),
+                             {order.precise_settlement.payment_id: 1 if cash_tail else 15,
+                              payment.buyer_transaction_id: {None: 10, 'partial': 3, 'full': 0}[refund]})
+            order.refresh_from_db()
+            month = timezone.localdate(order.settled_at).replace(day=1)
+            self.assertEqual(fee_period(month)['status'], 'VERIFIED')
+            self.assertEqual(AdminOrderSerializer(order).data['precise_income']['settlement_store_funding'], retained)
+            balance = self.ok(self.client.get(funding_url, **auth))
+            self.assertEqual((balance['required_units'], balance['allocated_units'], balance['remaining_units']), (retained, retained, 0))
+            receipt = order.service_funding_allocations.first().receipt
+            state = verify_allocations_for_read(receipt)
+            self.assertEqual(receipt_usage_ledger.available_coin_hundredths(receipt, state), receipt.amount * 10 - retained)
+            if refund and allocate_before_refund:
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=order.precise_settlement.payment_id).update(status='FAILED')
+                    self.assertNotEqual(self.client.post(allocation_url, allocation, format='json', **auth).data['code'], 0)
+                    self.assertNotEqual(self.admin.post(execute, {}, format='json').data['code'], 0)
+                    with self.assertRaises(ValidationError):
+                        verify_allocations_for_read(receipt)
+                    self.assertEqual(fee_period(month)['status'], 'REVIEW')
+                    transaction.set_rollback(True)
 
     @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=False, ADDON_SETTLEMENT_INTERNAL_TESTING=False,
                        ADDON_REFUND_EXECUTION_INTERNAL_TESTING=False, REFUND_DEPOSIT_DEFICIT_ENABLED=True,

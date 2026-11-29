@@ -74,7 +74,7 @@ def _paid_rows(order, payment, *, lock):
     from orders.models import OrderPlatformSubsidy, OrderPointsFundingAllocation
     from wallet.models import Transaction
 
-    from orders.precise_discount_funding import recorded
+    from orders.precise_discount_funding import uses_precise_allocations
 
     terms = order.funding_terms
     if (not uses_precise_funding(order) or terms.get('payment_id') != payment.pk
@@ -85,7 +85,7 @@ def _paid_rows(order, payment, *, lock):
             or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             or payment.balance_after != payment.balance_before + payment.amount or payment.reversal_of_id
             or payment.reversals.exists()
-            or (not recorded(order) and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
+            or (OrderPointsFundingAllocation.objects.filter(service_order=order).exists() and not uses_precise_allocations(order))
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()):
         raise ValidationError('百分位订单原付款或资金单位待核对')

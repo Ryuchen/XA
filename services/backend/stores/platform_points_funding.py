@@ -7,7 +7,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError as RestValidationError
 from rest_framework.response import Response
@@ -69,10 +69,10 @@ def allocation_result(allocation):
 @contextmanager
 def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
     from orders.models import Order, OrderOriginalShareTransfer
-    from orders.precise_discount_funding import prelock_receipts, recorded
+    from orders.precise_discount_funding import prelock_receipts, uses_precise_allocations
 
     order = Order.objects.select_for_update().filter(pk=order_id).first()
-    if order and recorded(order):
+    if order and uses_precise_allocations(order):
         from orders.financial_lock import lock_existing_order_money
 
         lock_existing_order_money()
@@ -498,15 +498,18 @@ class PlatformOrderFundingQueueView(APIView):
                         _require_funding_environment()
                     except RestValidationError:
                         raise RepaymentError('订单补资查询暂未开放', 503, 'POINTS_FUNDING_UNAVAILABLE') from None
-            from orders.models import Order
+            from orders.models import Order, OrderAddonPayment
             from orders.points_funding_evidence import verify_order_funding
             from orders.points_funding_plan import PointsFundingPlanError
+            from orders.precise_addon_store_funding import PAYMENT_SCOPE
             from orders.settlement import SettlementError
             scan_limit = min(200, max(20, limit * 10))
             with store_context(store):
-                candidates = list(Order.objects.filter(pk__gt=after, settled_at__isnull=True,
+                addons = OrderAddonPayment.objects.filter(PAYMENT_SCOPE, intent__order_id=OuterRef('pk'))
+                candidates = list(Order.objects.filter(Q(funding_terms__isnull=False) | Exists(addons),
+                    pk__gt=after, settled_at__isnull=True,
                     is_gift_snapshot=False, source_order__isnull=True, customer_account__isnull=False,
-                    funding_terms__isnull=False, status__in=('GRABBED', 'IN_SERVICE', 'COMPLETED', 'CANCELLED'),
+                    status__in=('GRABBED', 'IN_SERVICE', 'COMPLETED', 'CANCELLED'),
                     payment_status__in=('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'))
                     .order_by('pk').values('pk', 'order_no', 'status', 'payment_status')[:scan_limit + 1])
                 rows, scanned, cursor = [], 0, after

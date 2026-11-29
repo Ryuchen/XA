@@ -366,7 +366,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         raise SettlementError('退清后的门店零收益结算缺少原退款凭证')
     if plan.finalized_hourly_shop_income != (retained_shop if commissioned_hourly and plan.finalized_at else None):
         raise SettlementError('预约小时单门店保留额与成熟凭证不一致')
-    if plan.finalized_addon_shop_income != (shop_income if shortfall and addon and plan.finalized_at else None):
+    funded_addon = addon and (shortfall or addon.store_funding_required is not None)
+    if plan.finalized_addon_shop_income != (shop_income if funded_addon and plan.finalized_at else None):
         raise SettlementError('补资主单的加购退款与门店最终收益不一致')
     if plan.finalized_handoff_id != (revisions[-1].handoff_id if revisions and plan.finalized_at else None):
         raise SettlementError('百分位最终分账的改派版本待核对')
@@ -374,7 +375,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         if plan.finalized_at < max(row.posted_at for row in posted):
             raise SettlementError('百分位整单分账时间早于逐席入账')
         verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
-    if shortfall and posted:
+    if (shortfall or funded_addon) and posted:
         require_verified_posting(order, cutoff=min(share.posted_at for share in posted))
     if plan.finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)

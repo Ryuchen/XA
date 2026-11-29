@@ -351,6 +351,11 @@ def record_addon_funding_release(order, refund):
     previous_run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
     if previous_run:
         return verify_run(previous_run)
+    from .precise_addon_store_funding import TERMS
+    if TERMS in (refund.payment.benefit_terms or {}):
+        from .precise_addon_funding_release import record
+
+        return record(refund)
     from .precise_discount_funding import recorded
     if recorded(order):
         from .precise_discount_addon_funding import record

@@ -1,0 +1,94 @@
+"""Original cash gap for one mixed add-on on a fully prepaid ordinary service."""
+from django.core import signing
+from django.db.models import Q
+from rest_framework.exceptions import ValidationError
+
+from stores.context import current_store
+from wallet.models import Transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+from .models import OrderAddonPayment
+from .settlement import SettlementError, compute_provider_income
+
+
+TERMS = 'precise_mixed_addon_store_funding'
+SALT = 'orders.precise-mixed-addon-store-funding.v1'
+PAYMENT_SCOPE = Q(benefit_terms__has_key=TERMS) | (
+    Q(funding_required__gt=0)
+    & (Q(intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS)
+       | Q(buyer_transaction__coin_units_per_coin=COIN_HUNDREDTHS))
+    & (Q(intent__gift__gt=0) | Q(intent__compensation__gt=0)))
+
+
+def recorded_payment(order):
+    return OrderAddonPayment.objects.filter(PAYMENT_SCOPE, intent__order=order).first()
+
+
+def quote(order, intent, plan):
+    from .precise_addon import _original_provider
+
+    snapshot = intent.commission_snapshot
+    rate = snapshot.get('rate') if isinstance(snapshot, dict) and snapshot.get('type') == 'PERCENT' else None
+    if type(rate) is not int or not 0 <= rate <= 100 or not (intent.gift or intent.compensation):
+        return None
+    price, principal = (convert_coin_units(value, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                        for value in (intent.amount, intent.principal))
+    income = compute_provider_income(price, commission_rate=rate)
+    if principal >= income:
+        return None
+    if (order.source_order_id or order.inviter_id or order.inviter_account_id or plan.discount_terms is not None
+            or plan.vip_discount_terms is not None or plan.coin_units_per_coin != COIN_HUNDREDTHS
+            or order.payment_status != order.PaymentStatus.PAID):
+        raise SettlementError('混合加购补资须核对原价全本金主单')
+    share = _original_provider(order, intent, plan, own_funding=True)
+    if (share.version or share.handoff_id or share.transfer_event_id or plan.paid_amount != share.provider_income + plan.shop_income):
+        raise SettlementError('混合加购补资须核对原主单实际分账')
+    return {'store': current_store().slug, 'order': order.pk, 'main_payment': plan.payment_id,
+            'main_share': share.pk, 'main_income': share.provider_income, 'main_shop': plan.shop_income,
+            'intent': intent.pk, 'segment': intent.segment_id, 'provider': intent.provider_id,
+            'cycle': share.provider_business_cycle, 'price': price, 'principal': principal, 'income': income}
+
+
+def _facts(payment, terms):
+    return {**terms, 'payment': payment.pk, 'debit': payment.buyer_transaction_id,
+            'actor': payment.operator_id, 'paid_at': payment.paid_at.isoformat(),
+            'sources': payment.benefit_terms['mixed_precise_sources']}
+
+
+def sign(payment, terms):
+    return signing.dumps(_facts(payment, terms), salt=SALT)
+
+
+def verify(payment):
+    if not isinstance(payment.benefit_terms, dict):
+        raise ValidationError('加购原付款凭证待核对')
+    if TERMS not in payment.benefit_terms:
+        return None
+    from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
+    from .precise_settlement import _valid_credit
+    from .precise_settlement_models import OrderPreciseSettlement
+
+    order = payment.intent.order
+    plan = OrderPreciseSettlement.objects.filter(order=order).first()
+    try:
+        terms = quote(order, payment.intent, plan) if plan else None
+        signed = signing.loads(payment.benefit_terms[TERMS], salt=SALT)
+        tx = payment.buyer_transaction
+        if (not terms or signed != _facts(payment, terms) or tx.created_at != payment.paid_at
+                or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at
+                or not _valid_credit(plan.payment, order_id=order.pk, amount=-plan.paid_amount,
+                                     kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
+                or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=plan.payment_id).exists()
+                or order.addon_intents.filter(payment__isnull=False).exclude(payment=payment).exists()):
+            raise SettlementError('混合加购的原付款或分账与补资凭证不一致')
+        if uses_precise_funding(order):
+            if verify_selected_sources(order, plan.payment)['PREPAID'] != plan.paid_amount:
+                raise SettlementError('混合加购的原主单本金来源待核对')
+        else:
+            snapshot = verify_default_principal_posting(order, plan.payment.wallet)
+            if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
+                raise SettlementError('混合加购的原主单本金来源待核对')
+    except (SettlementError, ValidationError, signing.BadSignature, KeyError, TypeError, ValueError) as exc:
+        raise ValidationError('混合加购的原补资凭证待核对') from exc
+    return terms

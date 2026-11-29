@@ -28,6 +28,12 @@ def recorded(order):
     return isinstance(order.funding_terms, dict) and SHORTFALL_KEY in order.funding_terms
 
 
+def uses_precise_allocations(order):
+    from .precise_addon_store_funding import recorded_payment
+
+    return recorded(order) or recorded_payment(order) is not None
+
+
 def prestart_release_version(order):
     if not recorded(order) or PRESTART_RELEASE_KEY not in order.funding_terms:
         return None
@@ -62,7 +68,7 @@ def required_amount(order, calculated):
 
 def prelock_receipts(order, *, extra_receipt_id=None):
     """Use after the order and store money locks, before any wallet or source locks."""
-    if not recorded(order):
+    if not uses_precise_allocations(order):
         return
     from users.models import PassRefundRepaymentReceipt
 
@@ -179,16 +185,31 @@ def verified_capacity_locked(order, *, cutoff=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
 
-    if not transaction.get_connection().in_atomic_block or not recorded(order):
+    if not transaction.get_connection().in_atomic_block or not uses_precise_allocations(order):
         raise PointsFundingPlanError('百分位优惠补资凭证须在本店事务内核对')
-    required = order.funding_terms[SHORTFALL_KEY]
-    if type(required) is not int or required <= 0:
-        raise PointsFundingPlanError('原百分位补资金额待核对')
+    original_discount = recorded(order)
+    if original_discount:
+        required = order.funding_terms[SHORTFALL_KEY]
+        if type(required) is not int or required <= 0:
+            raise PointsFundingPlanError('原百分位补资金额待核对')
+    else:
+        from .precise_addon import amounts_for_order
+        from .precise_settlement_models import OrderPreciseSettlement
+
+        plan = OrderPreciseSettlement.objects.filter(order=order).first()
+        addons = amounts_for_order(order, plan, mixed_refund_cutoff=cutoff) if plan else None
+        if addons is None or addons.store_funding_required is None:
+            raise PointsFundingPlanError('混合加购缺少原补资分账凭证')
+        required = addons.store_funding_required
     allocations = verified_order_allocations_locked(order)
     if any(row.service_order_id != order.pk or row.redemption_id
             or row.coin_units_per_coin != COIN_HUNDREDTHS for row in allocations):
         raise PointsFundingPlanError('原补资对象待核对')
     total = sum(row.amount for row in allocations)
+    if not original_discount:
+        from .precise_addon_funding_release import released_amount
+
+        total -= released_amount(addons.lines[0].payment, cutoff=cutoff)
     if total > required:
         raise PointsFundingPlanError('补资超出原百分位缺口')
     if cutoff is not None:
@@ -198,7 +219,7 @@ def verified_capacity_locked(order, *, cutoff=None):
         if eligible != len(allocations) or any(row.created_at > cutoff for row in allocations):
             raise PointsFundingPlanError('补资到账分配完成晚于原结算')
     from .precise_discount_addon_funding import funded_payment, funding_reduction
-    if addon := funded_payment(order):
+    if original_discount and (addon := funded_payment(order)):
         if total != required:
             raise PointsFundingPlanError('原加购付款缺少已足额分配的主单补资')
         released = funding_reduction(order, addon, cutoff=cutoff)
@@ -229,6 +250,15 @@ def funding_status_locked(order, *, allow_finalized):
 
     if order.settled_at and not allow_finalized:
         raise PointsFundingPlanError('订单已结算，不能继续分配补资')
+    if not recorded(order) and uses_precise_allocations(order):
+        plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
+        if not plan or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED):
+            raise PointsFundingPlanError('混合加购的补资状态待核对')
+        try:
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
+            return verified_capacity_locked(order, cutoff=order.settled_at)
+        except (SettlementError, ValidationError) as exc:
+            raise PointsFundingPlanError('混合加购的原付款及到账待核对') from exc
     from .precise_discount_addon_funding import funded_payment
     if funded_payment(order):
         if not allow_finalized:
@@ -292,6 +322,11 @@ def check_allocation_ready(order):
     from wallet.settlement_clocks import require_clock
     from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
 
+    if (not recorded(order) and order.status == order.Status.IN_SERVICE and order.in_service_at
+            and not order.settled_at and not order.aftersales.filter(status='OPEN').exists()
+            and uses_precise_allocations(order)):
+        # Reserving verified funds during service does not mature either payment.
+        return
     if (prestart_release_version(order) and order.status == order.Status.GRABBED
             and not order.in_service_at and not order.settled_at
             and not order.status_logs.filter(action='START').exists()

@@ -1,0 +1,131 @@
+"""Certify the change to an add-on's own order-level funding after each refund."""
+from django.core import signing
+from django.core.exceptions import ObjectDoesNotExist, ValidationError as DjangoValidationError
+from rest_framework.exceptions import ValidationError
+
+from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun
+from .points_funding_allocation import plan_rebalance
+from .precise_addon_store_funding import TERMS, verify
+from .settlement import SettlementError
+
+
+KIND = 'precise_mixed_addon_release_v1'
+SALT = 'orders.precise-mixed-addon-release.v1'
+
+
+def applies_to_run(run):
+    return ((run.refund_id and TERMS in (run.refund.payment.benefit_terms or {}))
+            or (isinstance(run.ordinary_refund_snapshot, dict) and run.ordinary_refund_snapshot.get('kind') == KIND))
+
+
+def _history(payment, *, through=None, cutoff=None, write=False):
+    from stores.platform_pass_repayment import RepaymentError
+    from .addon_payment import verify_receipt
+    from .precise_addon import _hundredths
+    from .precise_discount_funding_release import verified_original_allocation
+
+    order = payment.intent.order
+    terms = verify(payment)
+    if not terms:
+        raise ValidationError('缺少原混合加购补资凭证')
+    verify_receipt(payment, mixed_refund_cutoff=cutoff)
+    refunds = payment.refund_records.select_related('proposal', 'buyer_transaction').order_by('buyer_transaction_id')
+    if through is not None:
+        refunds = refunds.filter(buyer_transaction_id__lte=through.buyer_transaction_id)
+    if cutoff is not None:
+        refunds = refunds.filter(buyer_transaction__created_at__lte=cutoff)
+    refunds = list(refunds)
+    if not refunds and through is None:
+        return 0, None
+    allocations = list(order.service_funding_allocations.order_by('pk').select_related('receipt'))
+    prior = {row.pk: 0 for row in allocations}
+    checked = None
+    margin = terms['main_shop'] + terms['principal'] - terms['income']
+    for refund in refunds:
+        pending = refund.proposal.precise_pending_plan or {}
+        margin += (pending.get('addon_pending_deduction', _hundredths(refund.addon_pending_deduction))
+                   + pending.get('main_pending_deduction', _hundredths(refund.main_pending_deduction))
+                   + pending.get('wallet_or_deposit_deduction', pending.get('wallet_deduction', 0))
+                   - sum(row['amount_raw'] for row in refund.proposal.source_plan if row['kind'] == 'PREPAID'))
+        before = [row for row in allocations if row.created_at <= refund.buyer_transaction.created_at]
+        snapshot = [[row.pk, row.receipt_id, row.amount, prior[row.pk]] for row in before]
+        try:
+            for allocation in before:
+                verified_original_allocation(allocation, order, cutoff=refund.buyer_transaction.created_at)
+            plan = plan_rebalance(allocations=[(pk, amount, used) for pk, _, amount, used in snapshot],
+                                  required=max(-margin, 0))
+        except (DjangoValidationError, ObjectDoesNotExist, RepaymentError, ValueError) as exc:
+            raise ValidationError('混合加购退款的原到账分配待核对') from exc
+        parts = [[part.allocation_id, part.amount] for part in plan.release_parts]
+        facts = {'payment_terms': payment.benefit_terms[TERMS], 'refund': refund.pk,
+                 'credit': refund.buyer_transaction_id, 'proposal': refund.proposal_id,
+                 'allocated_before': plan.allocated_before, 'required': plan.required,
+                 'allocations': snapshot, 'releases': parts}
+        run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
+        released = sum(amount for _, amount in parts)
+        if run is None and write and through is not None and refund.pk == through.pk:
+            run = OrderAddonFundingReleaseRun.objects.create(refund=refund, required_amount=plan.required,
+                allocated_before=plan.allocated_before, released_amount=released, allocation_snapshot=snapshot,
+                ordinary_refund_snapshot={'kind': KIND, 'signature': signing.dumps(facts, salt=SALT)})
+            OrderAddonFundingRelease.objects.bulk_create([OrderAddonFundingRelease(run=run, allocation_id=pk, amount=amount)
+                                                        for pk, amount in parts])
+        try:
+            saved = run.ordinary_refund_snapshot if run else None
+            signed = signing.loads(saved['signature'], salt=SALT) if isinstance(saved, dict) and saved.get('kind') == KIND else None
+        except (KeyError, signing.BadSignature, TypeError, ValueError) as exc:
+            raise ValidationError('混合加购退款的补资释放签名待核对') from exc
+        if (signed != facts or run.allocation_snapshot != snapshot or run.created_at < refund.created_at
+                or (cutoff is not None and run.created_at > cutoff)
+                or (order.settled_at and run.created_at > order.settled_at)
+                or (run.required_amount, run.allocated_before, run.released_amount) !=
+                   (plan.required, plan.allocated_before, released)
+                or list(run.releases.order_by('-allocation_id').values_list('allocation_id', 'amount')) !=
+                   [tuple(part) for part in parts]):
+            raise ValidationError('混合加购退款的补资释放凭证待核对')
+        for pk, amount in parts:
+            prior[pk] += amount
+        checked = run
+    if through is not None and (checked is None or checked.refund_id != through.pk):
+        raise ValidationError('缺少该笔加购退款的补资释放凭证')
+    return sum(prior.values()), checked
+
+
+def released_amount(payment, *, cutoff=None):
+    return _history(payment, cutoff=cutoff)[0]
+
+
+def verify_run(run, *, cutoff=None):
+    if not run.refund_id:
+        raise ValidationError('加购补资释放缺少原退款')
+    _, checked = _history(run.refund.payment, through=run.refund, cutoff=cutoff)
+    if checked.pk != run.pk:
+        raise ValidationError('加购补资释放与原退款不一致')
+    return checked
+
+
+def release_facts(row):
+    from users.receipt_usage_sources import _digest
+
+    try:
+        run = verify_run(row.run, cutoff=row.run.created_at)
+    except (ValidationError, SettlementError) as exc:
+        raise DjangoValidationError('混合加购补资释放待核对') from exc
+    if not run.releases.filter(pk=row.pk, allocation=row.allocation, amount=row.amount).exists():
+        raise DjangoValidationError('原加购补资释放行待核对')
+    return ('RELEASE_100', f'order:{row.allocation_id}', f'precise-mixed-addon-release:{row.pk}', row.amount,
+            _digest([KIND, row.pk, row.allocation_id, row.allocation.receipt_id, run.pk, run.refund_id,
+                     row.amount, run.ordinary_refund_snapshot['signature']]))
+
+
+def record(refund):
+    from users.receipt_usage_ledger import append_locked
+
+    _, run = _history(refund.payment, through=refund, write=True)
+    try:
+        for row in run.releases.select_related('allocation').order_by('allocation__receipt_id', 'pk'):
+            kind, key, request, amount, digest = release_facts(row)
+            append_locked(row.allocation.receipt_id, request_key=request, kind=kind,
+                          allocation_key=key, amount=amount, source_digest=digest)
+    except DjangoValidationError as exc:
+        raise ValidationError('混合加购的原补资释放未能登记') from exc
+    return run

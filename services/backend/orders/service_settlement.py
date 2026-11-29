@@ -191,15 +191,15 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     if not order.customer_account_id:
         raise SettlementError('订单缺少老板业务账号，请先核对')
     lock_order_money()
-    from .precise_discount_funding import recorded, verified_capacity_locked
+    from .precise_discount_funding import uses_precise_allocations, verified_capacity_locked
     from .points_funding_plan import PointsFundingPlanError
     from rest_framework.exceptions import ValidationError
     store_funding = None
-    if recorded(order):
+    if uses_precise_allocations(order):
         try:
             store_funding = verified_capacity_locked(order, cutoff=clock.at)
         except (PointsFundingPlanError, ValidationError) as exc:
-            raise SettlementError('百分位优惠订单的补资手续待核对') from exc
+            raise SettlementError('百分位订单的补资手续待核对') from exc
     customer_wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
                                                reversal_of__isnull=True).order_by('pk'))
@@ -329,7 +329,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                     and profile.deposit_paid < profile.effective_deposit_required)):
                 raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
-    discount_clock = clock if precision and precision.discount_terms is not None else None
+    funded_addon = addon and addon.store_funding_required is not None
+    posting_clock = clock if precision and (precision.discount_terms is not None or funded_addon) else None
     completion_refund = order.refund_records.get() if completion_return else None
     zero_completion = completion_refund and order.payment_status == order.PaymentStatus.REFUNDED
     for row, user_id, account_id, amount in eligible:
@@ -341,13 +342,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         income = _credit_wallet(order=order, amount=posted_amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id=trace_id,
             user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision),
-            allow_legacy_wallet_conversion=allow_conversion, posting_clock=discount_clock)
+            allow_legacy_wallet_conversion=allow_conversion, posting_clock=posting_clock)
         if share and share.commission_type == 'FIXED':
             if income:
                 transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet), robust=True)
         else:
             hold_provider_income(income, profile=profile, hold_hours=0,
-                deposit_percent=order.service_deposit_percent, apply_without_hold=True, now=discount_clock,
+                deposit_percent=order.service_deposit_percent, apply_without_hold=True, now=posting_clock,
                 allow_precise_earnings_deposit=share is not None and not completion_return,
                 allow_precise_refund_deposit=account_id in recovery_accounts)
         if share:
@@ -396,7 +397,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion,
-            posting_clock=discount_clock)
+            posting_clock=posting_clock)
         if precision:
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop
@@ -416,10 +417,10 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             from .precise_addon import post_addon
             for line in addon.lines:
                 addon_settlements.append(post_addon(order, precision, line, reports[order.provider_id], trace_id,
-                                                    multiple=len(addon.lines) > 1))
+                                                    multiple=len(addon.lines) > 1, posting_clock=clock if funded_addon else None))
         order.settled_at = now
         order.save(update_fields=['settled_at'])
-        if precision and (discount_clock or any(share.commission_type == 'FIXED' for share in precise_shares.values())):
+        if precision and (posting_clock or any(share.commission_type == 'FIXED' for share in precise_shares.values())):
             verify_plan(order, precision, rows, clock=clock)
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,

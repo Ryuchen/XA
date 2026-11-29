@@ -191,8 +191,8 @@ def _allocate(*, actor, request_key, receipt_id, order_id, amount, unit):
                 require_order_funding_access(order)
             except RestValidationError as exc:
                 raise ValidationError('订单不在已开放的补资范围，请先核对') from exc
-            from .precise_discount_funding import allocate_precise_locked, recorded
-            expected_unit = COIN_HUNDREDTHS if recorded(order) else LEGACY_COIN_UNITS
+            from .precise_discount_funding import allocate_precise_locked, uses_precise_allocations
+            expected_unit = COIN_HUNDREDTHS if uses_precise_allocations(order) else LEGACY_COIN_UNITS
             if type(unit) is not int or unit != expected_unit:
                 raise ValidationError('补资金额单位与原订单不符')
             # A committed allocation is a fact even if the order has since

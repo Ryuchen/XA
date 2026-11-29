@@ -564,14 +564,17 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
                     data[field] = None
         from orders.amount_contract import project_order_amounts
         data = project_order_amounts(data, self.context)
+        from orders.precise_addon_store_funding import recorded_payment
         from orders.points_service_payment import uses_native_payment
         from orders.precise_discount_funding_release import negotiated_release
         from orders.segment_native_wallet import has_transfer
         precise = data.get('precise_income')
+        funded_addon = bool(obj.settled_at and recorded_payment(obj))
         if (precise and data.get('coin_units_per_coin') == precise['coin_units_per_coin']
-                and (uses_native_payment(obj) or has_transfer(obj))):
+                and (uses_native_payment(obj) or has_transfer(obj) or funded_addon)):
             data.update(provider_income=precise['provider_income'], shop_income=precise['shop_income'])
-        if obj.settled_at and obj.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED and negotiated_release(obj):
+        if funded_addon or (obj.settled_at and obj.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
+                            and negotiated_release(obj)):
             retained = (precise or {}).get('settlement_store_funding')
             data['settlement_store_funding'] = None
             if retained is not None:

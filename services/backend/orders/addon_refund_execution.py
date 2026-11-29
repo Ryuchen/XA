@@ -325,11 +325,11 @@ def verify_precise_execution(refund):
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
     from .models import OrderPointsFundingAllocation
-    from .precise_discount_funding import recorded
+    from .precise_discount_funding import uses_precise_allocations
 
     if not _execution_receipt(refund.proposal, refund):
         raise ValidationError('原加购退款钱包凭证待核对')
-    if not recorded(refund.order) and OrderPointsFundingAllocation.objects.filter(service_order_id=refund.order_id,
+    if not uses_precise_allocations(refund.order) and OrderPointsFundingAllocation.objects.filter(service_order_id=refund.order_id,
             created_at__lte=refund.created_at).exists():
         raise ValidationError('原加购退款的补资凭证待核对')
     try:
@@ -353,16 +353,19 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     native_points = uses_native_payment(order)
     from .precise_discount_funding import prelock_receipts, verified_capacity_locked
     from .precise_discount_addon_funding import funded_payment
+    from .precise_addon_store_funding import recorded_payment
     discount_addon = funded_payment(order)
-    if discount_addon:
-        if discount_addon.pk != payment_id:
+    own_addon = recorded_payment(order)
+    if funded_addon := discount_addon or own_addon:
+        if funded_addon.pk != payment_id:
             raise ValidationError('加购付款与原补资主单不一致')
         prelock_receipts(order)
         from .points_funding_plan import PointsFundingPlanError
+        from .settlement import SettlementError
         try:
-            if not verified_capacity_locked(order).fully_funded:
+            if not verified_capacity_locked(order, cutoff=order.settled_at).fully_funded and discount_addon:
                 raise ValidationError('主单原补资未足额')
-        except PointsFundingPlanError as exc:
+        except (PointsFundingPlanError, SettlementError) as exc:
             raise ValidationError('主单原补资待核对') from exc
     receipts = OrderAddonRefund.objects.filter(order=order, payment_id=payment_id, proposal_id=proposal_id)
     precise_receipt = receipts.exclude(buyer_coin_units_per_coin=LEGACY_COIN_UNITS,
@@ -374,7 +377,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             verify_receipt(precise_receipt.payment)
         return verify_precise_execution(precise_receipt)
     from .points_addon_receipt_usage import prelock as prelock_addon_receipts
-    usage_receipts = prelock_addon_receipts(order, payment_id=payment_id)
+    usage_receipts = not funded_addon and prelock_addon_receipts(order, payment_id=payment_id)
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
     production_addon = ordinary_addon_eligible(order, allow_open=True)
     native = OrderAddonPayment.objects.select_related('intent').filter(pk=payment_id, intent__order=order,
@@ -705,7 +708,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     zero_wallet_states = {}
     main_segment_parts = {}
     for person in participants:
-        if precise_shortfall or (discount_addon and precise_pending):
+        if precise_shortfall or (funded_addon and precise_pending):
             from club_accounts.models import ClubAccount
             from .addon_main_segment_deduction import allocate_locked
             from .points_native_addon_refund import legacy_supplement
@@ -735,7 +738,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             addon, main = pending_refund_deductions(payment, proposal.amount)
             deductions = [(payment, intent.segment_id, addon)] if addon else []
             if main:
-                main_segment_parts[person.account_id] = ([(intent.segment_id, main)] if discount_addon
+                main_segment_parts[person.account_id] = ([(intent.segment_id, main)] if funded_addon
                                                          else allocate_locked(order, person.account_id, main))
                 if main_segment_parts[person.account_id] != [(intent.segment_id, main)]:
                     raise ValidationError('加购退款的主单待结归属异常')
@@ -993,7 +996,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
             or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
             or payment.handovers.exists()
-            or usage_receipts or (not discount_addon and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
+            or usage_receipts or (not funded_addon and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or any((deposit_deduction and not precise_deposit_due) or (wallet_deduction and not precise_wallet_due)
                    for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or (source_units == LEGACY_COIN_UNITS and payment.allocations.exclude(kind='PREPAID').exists())

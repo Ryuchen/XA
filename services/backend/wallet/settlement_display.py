@@ -362,8 +362,11 @@ def precise_order_income(order):
     if addon:
         provider_total += addon.provider - addon.main_deduction
         shop_total += addon.shop + addon.main_shop_credit
-    return {'coin_units_per_coin': plan.coin_units_per_coin,
+    data = {'coin_units_per_coin': plan.coin_units_per_coin,
             'provider_income': provider_total, 'shop_income': shop_total}
+    if addon and addon.store_funding_required is not None:
+        data['settlement_store_funding'] = addon.store_funding_required if plan.finalized_at else None
+    return data
 
 
 def precise_report_income(report, *, include_addons=True):

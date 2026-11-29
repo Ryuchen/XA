@@ -140,11 +140,11 @@ def visible_refund_payments(order, actor):
     return payments.none()
 
 
-def refund_scope_matches(order, payment, case, *, funded_discount_addon=False):
+def refund_scope_matches(order, payment, case, *, funded_addon=False):
     return not (payment.intent.order_id != order.pk or order.settled_at or payment.handovers.exists()
             or payment.settlements.exists()
             or order.providers.filter(settled_at__isnull=False).exists()
-            or (not funded_discount_addon and has_additional_funding(order))
+            or (not funded_addon and has_additional_funding(order))
             or (case and (case.affected_provider_account_ids != [payment.intent.provider_id]
                           or case.affected_segment_ids != [payment.intent.segment_id])))
 

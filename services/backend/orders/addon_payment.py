@@ -270,8 +270,11 @@ def verify_original_payment(payment):
         raise ValidationError('加购支付来源合计不一致')
     source_receipt = payment.benefit_terms.get('mixed_precise_sources')
     if units == COIN_HUNDREDTHS and (intent.gift or intent.compensation):
+        from .precise_addon_store_funding import verify as verify_own_funding
+
         _verify_intent(intent, intent.order)
-        if (payment.funding_required or tx.wallet.user_id != intent.order.customer_id
+        funding = verify_own_funding(payment)
+        if (bool(payment.funding_required) != bool(funding) or tx.wallet.user_id != intent.order.customer_id
                 or any(row.lot.coin_units_per_coin != units for row in rows)
                 or source_receipt != _precise_source_receipt(payment, rows)):
             raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
@@ -924,6 +927,7 @@ def _pay(intent_id, *, actor, lifecycle=None):
             raise AddonWalletUnitChanged()
         from .points_service_payment import uses_native_payment
         split = None
+        precise_funding = None
         if precise:
             if uses_native_payment(order):
                 if not formal:
@@ -932,7 +936,7 @@ def _pay(intent_id, *, actor, lifecycle=None):
                 split = verify_purchase(order, intent, wallet)
             else:
                 from .precise_addon import verify_purchase
-                verify_purchase(order, intent, wallet, lock=True)
+                precise_funding = verify_purchase(order, intent, wallet, lock=True)
         fee, plan, lots, allocations = _validate_unpaid(order, intent, wallet, lock=True, allow_precise=precise)
         inviter_rate = 0
         units = wallet.coin_units_per_coin
@@ -961,6 +965,10 @@ def _pay(intent_id, *, actor, lifecycle=None):
         if split or (precise and (intent.gift or intent.compensation)):
             key = 'precise_principal_sources' if split else 'mixed_precise_sources'
             payment.benefit_terms[key] = _precise_source_receipt(payment, payment.allocations.order_by('pk'))
+            if precise_funding:
+                from .precise_addon_store_funding import TERMS, sign
+
+                payment.benefit_terms[TERMS] = sign(payment, precise_funding)
             payment.save(update_fields=['benefit_terms'])
         verify_receipt(payment)
         from .addon_funding_release import record_payment_funding_release

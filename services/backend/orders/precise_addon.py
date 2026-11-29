@@ -24,7 +24,7 @@ PRECISE_PRINCIPAL_SPLIT = 'precise_principal_split'
 
 def precise_principal_split(intent):
     rate = intent.commission_snapshot.get('rate') if isinstance(intent.commission_snapshot, dict) else None
-    if (intent.confirmation_coin_units_per_coin != COIN_HUNDREDTHS
+    if (not _principal_intent(intent)
             or not isinstance(intent.commission_snapshot, dict) or intent.commission_snapshot.get('type') != 'PERCENT'
             or type(rate) is not int or not 0 < rate < 100 or not intent.amount * rate % 100):
         return None
@@ -194,6 +194,7 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
 
 def _mixed_pending_plan(payment, amount, refunded_before, *, allow_cash_deposit):
     from .precise_discount_funding import recorded
+    from .precise_addon_store_funding import TERMS
 
     pending = _mixed_pending(payment, amount, refunded_before)
     if not pending:
@@ -201,7 +202,8 @@ def _mixed_pending_plan(payment, amount, refunded_before, *, allow_cash_deposit)
     addon, addon_before, main, main_before = pending
     raw = _hundredths(amount)
     wallet = raw - addon - main
-    if not wallet and not (main > 0 and (main == main_before or recorded(payment.intent.order))):
+    if not wallet and not (main > 0 and (main == main_before or recorded(payment.intent.order)
+                                        or TERMS in payment.benefit_terms)):
         return None  # Previously confirmed mixed refunds have no precise plan.
     intent = payment.intent
     cash = allow_cash_deposit and wallet > 0
@@ -225,7 +227,7 @@ def verify_pending_plan(proposal, *, refunded_before=None):
     return expected
 
 
-def _original_provider(order, intent, plan):
+def _original_provider(order, intent, plan, *, own_funding=False):
     from .precise_discount_funding import recorded
 
     funded = recorded(order)
@@ -235,7 +237,7 @@ def _original_provider(order, intent, plan):
             or (not funded and plan.discount_terms is not None)
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.refund_records.exists()
-            or (not funded and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
+            or (not funded and not own_funding and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or len(shares) != 1 or shares[0].provider_account_id != intent.provider_id
             or shares[0].commission_type != 'PERCENT'
@@ -247,7 +249,7 @@ def _original_provider(order, intent, plan):
             or not isinstance(intent.commission_snapshot, dict)
             or intent.commission_snapshot.get('type') != 'PERCENT'
             or intent.commission_snapshot.get('rate') != shares[0].commission_rate
-            or ((intent.gift or intent.compensation) and intent.amount * shares[0].commission_rate % 100)):
+            or (not own_funding and (intent.gift or intent.compensation) and intent.amount * shares[0].commission_rate % 100)):
         raise SettlementError('加购原付款、陪玩或比例抽成待核对')
     return shares[0]
 
@@ -348,7 +350,8 @@ def verify_purchase(order, intent, wallet, *, lock):
     from .addon_payment import _commission_plan
     from .precise_settlement import verify_plan
     from .precise_discount_addon_funding import verify_purchase_funding
-    from .precise_discount_funding import recorded, verified_capacity_locked
+    from .precise_discount_funding import recorded, supported_at_checkout, verified_capacity_locked
+    from .precise_addon_store_funding import quote as funding_quote
     from .points_funding_plan import PointsFundingPlanError
 
     if (not getattr(settings, 'ORDINARY_SERVICE_FUNDING_ENABLED', False)
@@ -364,8 +367,12 @@ def verify_purchase(order, intent, wallet, *, lock):
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
     if not plan:
         raise ValidationError('加购缺少原百分位主单分账')
+    fee, funding = _commission_plan(intent, 0)
+    terms = None
     try:
-        share = _original_provider(order, intent, plan)
+        if funding.additional_store_funding_units and not existing and supported_at_checkout(funding.additional_store_funding_units):
+            terms = funding_quote(order, intent, plan)
+        share = _original_provider(order, intent, plan, own_funding=bool(terms))
         verify_plan(order, plan, list(order.providers.order_by('pk')))
         if uses_precise_funding(order):
             if plan.payment.wallet_id != wallet.pk:
@@ -386,8 +393,7 @@ def verify_purchase(order, intent, wallet, *, lock):
                 raise ValidationError('主单原本金来源待核对')
     except (SettlementError, PointsFundingPlanError) as exc:
         raise ValidationError(str(exc)) from exc
-    fee, funding = _commission_plan(intent, 0)
-    if funding.additional_store_funding_units:
+    if funding.additional_store_funding_units and terms is None:
         raise ValidationError('加购原本金不足以覆盖陪玩收益，须先核对补资')
     split = precise_principal_split(intent)
     shop = split['shop_income'] if split else _hundredths(fee)
@@ -400,6 +406,7 @@ def verify_purchase(order, intent, wallet, *, lock):
             or not Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME,
                                          is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).exists()):
         raise ValidationError('加购陪玩押金或收款钱包待核对')
+    return terms
 
 
 @dataclass(frozen=True)
@@ -409,12 +416,15 @@ class AddonAmounts:
     shop: int
     main_deduction: int
     zero_main_refund_id: int | None = None
+    cash_deficit: int = 0
 
 
 @dataclass(frozen=True)
 class AddonTotals:
     lines: tuple[AddonAmounts, ...]
     funding_released: int = 0
+    store_funding_required: int | None = None
+    main_shop_used: int = 0
 
     @property
     def provider(self):
@@ -430,7 +440,7 @@ class AddonTotals:
 
     @property
     def main_shop_credit(self):
-        return self.main_deduction - self.funding_released
+        return self.main_deduction - self.funding_released - self.main_shop_used
 
     @property
     def zero_main_refund_id(self):
@@ -438,9 +448,13 @@ class AddonTotals:
 
 
 def _mixed_pending(payment, amount, refunded_before):
-    if (refunded_before < 0 or payment.funding_required or not 0 < amount <= payment.intent.amount - refunded_before):
+    from .precise_addon_store_funding import verify as verify_own_funding
+
+    own = verify_own_funding(payment)
+    if (refunded_before < 0 or (payment.funding_required and not own)
+            or not 0 < amount <= payment.intent.amount - refunded_before):
         return None
-    provider_income = _hundredths(payment.provider_income)
+    provider_income = own['income'] if own else _hundredths(payment.provider_income)
     prior, raw = _hundredths(refunded_before), _hundredths(amount)
     addon_before = max(provider_income - prior, 0)
     addon = min(raw, addon_before)
@@ -452,7 +466,7 @@ def _mixed_pending(payment, amount, refunded_before):
     if not plan:
         return None
     try:
-        share = _original_provider(intent.order, intent, plan)
+        share = _original_provider(intent.order, intent, plan, own_funding=bool(own))
     except SettlementError:
         return None
     main_before = max(share.current_income - max(prior - provider_income, 0), 0)
@@ -482,11 +496,16 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         plan = precise_pending_plan(payment, amount, refunded_before=refunded_before, before=before)
         return (amount, 0) if not plan['main_pending_deduction'] else None
     if payment.intent.gift or payment.intent.compensation:
+        from .precise_addon_store_funding import TERMS
+
         pending = _mixed_pending(payment, amount, refunded_before)
         if pending is None:
             return None
         addon, _, main, _ = pending
-        return addon // COIN_HUNDREDTHS_PER_LEGACY_UNIT, main // COIN_HUNDREDTHS_PER_LEGACY_UNIT
+        projected_addon = addon // COIN_HUNDREDTHS_PER_LEGACY_UNIT
+        if TERMS in payment.benefit_terms and addon + main == _hundredths(amount):
+            return projected_addon, amount - projected_addon
+        return projected_addon, main // COIN_HUNDREDTHS_PER_LEGACY_UNIT
     addon_pending = min(amount, max(payment.provider_income - refunded_before, 0))
     return addon_pending, amount - addon_pending
 
@@ -665,6 +684,10 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
             raise SettlementError(str(exc)) from exc
     parts = tuple(_payment_amounts(order, plan, payment, mixed_refund_cutoff=mixed_refund_cutoff)
                   for payment in payments)
+    from .precise_addon_store_funding import TERMS
+    if len(parts) == 1 and TERMS in parts[0].payment.benefit_terms:
+        main_used = min(plan.shop_income + parts[0].main_deduction, parts[0].cash_deficit)
+        return AddonTotals(parts, store_funding_required=parts[0].cash_deficit - main_used, main_shop_used=main_used)
     from .precise_discount_funding import recorded
     if not recorded(order):
         return AddonTotals(parts)
@@ -682,19 +705,21 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
 
 
 def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
-    share = _original_provider(order, payment.intent, plan)
     from .addon_payment import _verify_intent, verify_receipt
+    from .precise_addon_store_funding import verify as verify_own_funding
     try:
         _verify_intent(payment.intent, order)
         verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
+        funding = verify_own_funding(payment)
         split = original_principal_split(payment)
     except ValidationError as exc:
         raise SettlementError(str(exc)) from exc
+    share = _original_provider(order, payment.intent, plan, own_funding=bool(funding))
     if (payment.buyer_transaction.wallet_id != plan.payment.wallet_id
             or payment.buyer_transaction.created_at < plan.payment.created_at
-            or payment.inviter_id or payment.funding_required or payment.handovers.exists()):
+            or payment.inviter_id or payment.funding_required and not funding or payment.handovers.exists()):
         raise SettlementError('百分位加购原资金或履约归属待核对')
-    original_provider = split['provider_income'] if split else _hundredths(payment.provider_income)
+    original_provider = funding['income'] if funding else split['provider_income'] if split else _hundredths(payment.provider_income)
     original_shop = split['shop_income'] if split else _hundredths(payment.store_income)
     refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
     exact = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
@@ -714,6 +739,8 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
             raise SettlementError(str(exc)) from exc
         return AddonAmounts(payment, original_provider - deduction, original_shop, 0)
     if not refunds:
+        if funding:
+            return AddonAmounts(payment, funding['income'], 0, 0, cash_deficit=funding['income'] - funding['principal'])
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
@@ -736,7 +763,8 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
             verify_share_allocations(refund)
         except DjangoValidationError as exc:
             raise SettlementError('百分位加购退款的原份额待核对') from exc
-    addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if split
+    addon_deduction = sum(refund.proposal.precise_pending_plan['addon_pending_deduction'] if
+                          (split or (funding and refund.proposal.precise_pending_plan))
                           else _hundredths(refund.addon_pending_deduction) for refund in refunds)
     provider = original_provider - addon_deduction
     shop = original_shop - main_deduction
@@ -746,9 +774,9 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
         backing = sum(terms.get('wallet_or_deposit_deduction', terms.get('wallet_deduction', 0))
                       for refund in refunds if (terms := refund.proposal.precise_pending_plan))
         shop = sum(paid - returned for paid, returned in sources) + backing - provider
-    if min(provider, shop) < 0:
+    if provider < 0 or (shop < 0 and not funding):
         raise SettlementError('百分位加购退款后的本金分账待核对')
-    return AddonAmounts(payment, provider, shop, main_deduction, zero_main)
+    return AddonAmounts(payment, provider, max(shop, 0), main_deduction, zero_main, max(-shop, 0))
 
 
 def refundable(order, payment, *, case=None):
@@ -848,7 +876,7 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
     return credits
 
 
-def post_addon(order, plan, addon, report, trace_id, *, multiple):
+def post_addon(order, plan, addon, report, trace_id, *, multiple, posting_clock=None):
     from stores.db import transaction
     from wallet.notifier import notify_wallet_update
     from .services import _credit_wallet
@@ -858,11 +886,11 @@ def post_addon(order, plan, addon, report, trace_id, *, multiple):
         remark=_income_remark(order, addon.payment, Transaction.TxType.INCOME, multiple=multiple),
         event='order.settle.addon.provider', trace_id=trace_id,
         user_id=share.provider_id, account_id=share.provider_account_id, coin_units_per_coin=COIN_HUNDREDTHS,
-        log_after_commit=True)
+        log_after_commit=True, posting_clock=posting_clock)
     shop = _credit_wallet(order=order, amount=addon.shop, tx_type=Transaction.TxType.SHOP_INCOME,
         remark=_income_remark(order, addon.payment, Transaction.TxType.SHOP_INCOME, multiple=multiple),
         event='order.settle.addon.shop', trace_id=trace_id,
-        platform=True, coin_units_per_coin=COIN_HUNDREDTHS, log_after_commit=True)
+        platform=True, coin_units_per_coin=COIN_HUNDREDTHS, log_after_commit=True, posting_clock=posting_clock)
     row = OrderAddonSettlement.objects.create(payment=addon.payment, segment_id=addon.payment.intent.segment_id,
         precise_settlement=plan, report=report, amount=addon.provider, income_transaction=income,
         shop_income_transaction=shop, settled_at=plan.finalized_at)
