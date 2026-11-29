@@ -1,0 +1,277 @@
+"""A signed percentage-price service waits for an independently verified store receipt."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest import skipUnless
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.conf import settings
+from django.db import DatabaseError, close_old_connections, connections
+from django.db.models import F
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from club_accounts.services import get_or_create_account_for_legacy_user
+from club_accounts.tokens import issue_account_tokens
+from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+from console.grab_config import save_grab_window
+from coupons.models import Coupon, UserCoupon
+from engagement.confirmation import process_order
+from engagement.models import ConsumptionConfirmation, PointLedger
+from orders.financial_lock import lock_existing_order_money
+from orders.models import Order, OrderPointsFundingAllocation
+from orders.settlement import SettlementError
+from orders.tests.factories import make_console_user, make_promotion
+from orders.tests import test_platform_service_fee, test_service_funding_api
+from orders.tests.test_release_flow import screenshot
+from stores.context import store_context
+from stores.db import transaction
+from stores.models import PlatformAccount, PlatformAuditEvent, PlatformPointsFundingOperation, PlatformRoleGrant, StoreDomain
+from stores.platform_auth import issue_tokens
+from stores import platform_points_funding, test_platform_pass_refunds, test_platform_pass_repayment
+from users.models import PassRefundRepaymentReceipt
+from wallet.models import ProviderReport, SystemConfig, Transaction, Wallet, get_platform_wallet
+from wallet.services import get_wallet
+from wallet.settlement_clocks import CONFIG_KEY
+from wallet import test_wallet_precision_audit
+
+
+@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                   RECEIPT_USAGE_LEDGER_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
+                   ORDINARY_SERVICE_FUNDING_ENABLED=True, PRECISE_DISCOUNT_STORE_FUNDING_ENABLED=True,
+                   ORIGINAL_ATTRIBUTION_ENABLED=True,
+                   SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, DISCOUNT_OPTIONS_PREVIEW_ENABLED=True,
+                   DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+                   ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+                   ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, CELERY_TASK_ALWAYS_EAGER=False,
+                   KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
+@skipUnless('store_b' in settings.DATABASES and connections['store_b'].vendor == 'mysql',
+            'Requires two disposable MySQL stores')
+class PreciseDiscountStoreFundingTests(TransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+    post = test_platform_pass_repayment.PlatformPassRepaymentTests.post
+    action = test_platform_pass_repayment.PlatformPassRepaymentTests.action
+    authorize_store = test_platform_service_fee.PlatformServiceFeeTests.authorize_store
+
+    def setUp(self):
+        for alias in self.databases:
+            if connections[alias].vendor == 'mysql':
+                require_disposable_mysql(connections[alias])
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+        self.first, self.second = test_wallet_precision_audit.WalletPrecisionAuditTests.make_stores(self)
+        for store, host in ((self.first, 'sl.esports.club'), (self.second, 'xa.esports.club')):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                save_grab_window(30, 0, lambda *args: None)
+        finance = PlatformAccount.objects.create(username='precise-funding-finance', phone='13800001111',
+                                                 is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug='*')
+        self.client = APIClient(HTTP_HOST='admin.esports.club')
+        self.token = issue_tokens(finance, 'SMS', finance.phone)[0]
+        self.data = {'request_id': str(uuid4()), 'external_reference': 'PRECISE-FUNDING-1',
+                     'received_at': timezone.now().isoformat(), 'evidence': '隔离测试到账凭据'}
+
+    def ok(self, response):
+        self.assertEqual((response.status_code, response.data.get('code')), (200, 0), response.data)
+        return response.data['data']
+
+    def allocate_while_processing(self, url, payload, auth, receipt_id):
+        ready, compete = Event(), Event()
+        writer_tenant = []
+        locked_finance = platform_points_funding._locked_finance
+        calls = 0
+
+        def pause_before_business_commit(*args):
+            nonlocal calls
+            result = locked_finance(*args)
+            calls += 1
+            if calls == 2:
+                ready.set()
+                if not compete.wait(10):
+                    raise AssertionError('settlement did not take the order lock')
+            return result
+
+        def finance_allocation():
+            close_old_connections()
+            try:
+                conn = connections[self.second.database_alias]
+                with conn.cursor() as cursor:
+                    cursor.execute('SET SESSION innodb_lock_wait_timeout = 8')
+                    cursor.execute('SELECT CONNECTION_ID()')
+                    writer_tenant.append(cursor.fetchone()[0])
+                return APIClient(HTTP_HOST='admin.esports.club').post(url, payload, format='json', **auth)
+            finally:
+                conn.close()
+                connections['default'].close()
+
+        order_id = payload['order_id']
+        with patch.object(platform_points_funding, '_locked_finance', side_effect=pause_before_business_commit):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                writer = pool.submit(finance_allocation)
+                try:
+                    self.assertTrue(ready.wait(10), 'finance did not reach the tenant commit phase')
+                    with store_context(self.second), transaction.atomic():
+                        Order.objects.select_for_update().get(pk=order_id)
+                        lock_existing_order_money()
+                        compete.set()
+                        conn = connections[self.second.database_alias]
+                        deadline = monotonic() + 4
+                        while monotonic() < deadline and not writer.done():
+                            if mysql_locking_sessions(conn, Order._meta.db_table, session_id=writer_tenant[0], row_id=order_id):
+                                break
+                            sleep(0.02)
+                        else:
+                            self.fail('finance did not wait for the actual order row')
+                        PassRefundRepaymentReceipt.objects.select_for_update().get(pk=receipt_id)
+                        self.assertFalse(process_order(order_id))
+                finally:
+                    compete.set()
+                return writer.result(timeout=15)
+
+    def test_funding_requires_verified_shared_receipt_before_exact_settlement(self):
+        self.store = self.second
+        grant = self.authorize_store()
+        registered = self.ok(self.post('xinan', {**self.data, 'amount': 8}))
+        claim = registered['claim_id']
+        url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            with store_context(self.second):
+                test_service_funding_api.ServiceFundingApiTest.setUp(self)
+                self.service.price, self.service.commission_rate = 550, 17
+                self.service.commission_override = True
+                self.service.save(update_fields=['price', 'commission_rate', 'commission_override'])
+                provider_wallet = get_wallet(account=self.provider, user=self.provider_user)
+                shop = get_platform_wallet()
+                Wallet.objects.filter(pk__in=[self.wallet.pk, provider_wallet.pk, shop.pk]).update(
+                    coin_units_per_coin=100, balance=F('balance') * 10)
+                SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                    'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+                })
+                template = Coupon.objects.create(name='隔离满53减1', discount_type='THRESHOLD', threshold=530, amount=10)
+                coupon = UserCoupon.objects.create(account=self.account, coupon=template)
+                promo = make_promotion(discount_rate=95)
+                boss = APIClient(HTTP_HOST='xa.esports.club',
+                                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+                options = self.ok(boss.post('/api/orders/discount-options-preview/', {'service_id': self.service.pk},
+                                            format='json'))['options']
+                choice = next(item for item in options if (item['promotion_id'], item['coupon_id']) == (promo.pk, coupon.pk))
+                payload = test_service_funding_api.ServiceFundingApiTest.payload(self, discount_selection_token=choice['selection_token'],
+                    expected_amount=5200, coin_units_per_coin=100, gift_balance_amount=400, compensation_balance_amount=300)
+                quote = self.ok(boss.post('/api/orders/quote/', payload, format='json'))
+                self.assertEqual((quote['balance_sufficient'], quote['store_funding_required']), (True, 65))
+                order_id = self.ok(boss.post('/api/orders/create/', payload, format='json'))['id']
+                order = Order.objects.get(pk=order_id)
+                share = order.precise_settlement.shares.get()
+                self.assertEqual((order.precise_settlement.payment.amount, share.provider_income,
+                                  order.precise_settlement.shop_income), (-5200, 4565, 0))
+                self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount')),
+                                 [('PREPAID', 4500), ('GIFT', 400), ('COMPENSATION', 300)])
+                player = APIClient(HTTP_HOST='xa.esports.club',
+                                   HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+                admin = make_console_user(['report:view', 'report:audit'])
+                staff = get_or_create_account_for_legacy_user(admin)
+                admin.admin_membership.account = staff
+                admin.admin_membership.save(update_fields=['account'])
+                reviewer = APIClient(HTTP_HOST='admin.esports.club',
+                                     HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
+                pass_refund = test_platform_pass_refunds.PlatformPassRefundTests.create_shortfall(self, 2)
+            allocation = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 24, 'coin_units_per_coin': 100}
+            self.assertNotEqual(self.client.post(url, allocation, format='json').status_code, 200)
+            self.assertEqual(self.client.post(url, allocation, format='json', **auth).data['errorCode'],
+                             'POINTS_FUNDING_REVIEW')
+            self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
+            pass_allocation = {'request_id': str(uuid4()), 'refund_id': pass_refund.pk, 'amount': 1}
+            pass_before = self.ok(self.action(claim, 'allocate', pass_allocation))
+            early = self.client.post(url, {**allocation, 'request_id': str(uuid4())}, format='json', **auth)
+            self.assertEqual(early.data['errorCode'], 'POINTS_FUNDING_REJECTED')
+            with store_context(self.second):
+                for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+                    self.ok(player.post(f'/api/orders/orders/{order_id}/{action}/', {field: screenshot()}, format='multipart'))
+                report = ProviderReport.objects.get(order_id=order_id)
+                self.ok(player.post(f'/api/wallet/reports/{report.pk}/images/',
+                                    {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+                self.ok(player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+                self.ok(reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+                self.assertFalse(process_order(order_id))
+                self.assertTrue(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+            verified = self.ok(self.client.get('/api/admin/platform/pass-refund-repayments/xinan/reconciliation', **auth))
+            receipt_id = verified['claims'][0]['receipt']['id']
+            self.ok(self.allocate_while_processing(url, allocation, auth, receipt_id))
+            status_url = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
+            info = self.ok(self.client.get(status_url, **auth))
+            self.assertEqual((info['required_units'], info['allocated_units'], info['remaining_units'],
+                              info['coin_units_per_coin']), (65, 24, 41, 100))
+            with store_context(self.second):
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            final = {**allocation, 'request_id': str(uuid4()), 'amount': 41}
+            create_audit = PlatformAuditEvent.objects.create
+
+            def lose_directory_confirmation(**fields):
+                if fields['action'] == 'points_funding.allocate_completed':
+                    raise DatabaseError('isolated test directory completion failure')
+                return create_audit(**fields)
+
+            with patch('stores.platform_points_funding.PlatformAuditEvent.objects.create', side_effect=lose_directory_confirmation):
+                uncertain = self.client.post(url, final, format='json', **auth)
+            self.assertEqual(uncertain.data['errorCode'], 'POINTS_FUNDING_UNCERTAIN')
+            with store_context(self.second):
+                self.assertEqual(OrderPointsFundingAllocation.objects.filter(service_order_id=order_id).count(), 2)
+                with self.assertRaises(SettlementError):
+                    process_order(order_id)
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+            with self.settings(PRECISE_DISCOUNT_STORE_FUNDING_ENABLED=False):
+                result = self.ok(self.client.post(url, final, format='json', **auth))
+                self.assertEqual(result['coin_units_per_coin'], 100)
+                self.assertEqual(self.ok(self.client.post(url, final, format='json', **auth)), result)
+                conflict = self.client.post(url, {**final, 'coin_units_per_coin': 10}, format='json', **auth)
+                self.assertEqual(conflict.data['errorCode'], 'REQUEST_CONFLICT')
+            self.assertEqual(self.ok(self.action(claim, 'allocate', pass_allocation)), pass_before)
+            extra = self.action(claim, 'allocate', {**pass_allocation, 'request_id': str(uuid4())})
+            self.assertEqual(extra.data['errorCode'], 'REPAYMENT_REJECTED')
+            reconciliation = self.ok(self.client.get('/api/admin/platform/pass-refund-repayments/xinan/reconciliation',
+                                                     **auth))
+            self.assertEqual(reconciliation['status'], 'OK')
+            receipt = reconciliation['claims'][0]['receipt']
+            self.assertEqual((receipt['amount'], receipt['allocated_coin_hundredths'],
+                              receipt['unallocated_coin_hundredths'], receipt['unallocated_amount']), (8, 75, 5, 0))
+            self.assertEqual(receipt['allocated_amount'], 7)
+            with store_context(self.second):
+                self.assertTrue(process_order(order_id))
+                self.assertFalse(process_order(order_id))
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                                 [('PAY', -5200, 100), ('INCOME', 4565, 100)])
+                provider_wallet.refresh_from_db()
+                shop.refresh_from_db()
+                self.assertEqual((provider_wallet.balance, shop.balance), (4565, 0))
+                self.assertEqual(PointLedger.objects.get(order=order, kind='CONSUMPTION').amount, 675)
+                fee = order.platform_service_fees.get()
+                self.assertEqual((fee.status, fee.fee_coin_hundredths, fee.license_reference), ('ACCRUED', 55, str(grant.pk)))
+                self.assertFalse(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+            posted = self.ok(self.client.get(status_url, **auth))
+            self.assertTrue(posted['fully_funded'])
+            op = PlatformPointsFundingOperation.objects.get(pk=result['operation_id'])
+            operation_query = PlatformPointsFundingOperation.objects.filter(pk=op.pk)
+            operation_query.update(completed_at=op.created_at - timedelta(seconds=1))
+            recovery_url = f'/api/admin/platform/points-funding/xinan/{op.pk}/recover'
+            self.assertEqual(self.client.post(url, final, format='json', **auth).data['errorCode'], 'POINTS_FUNDING_REVIEW')
+            recovered = self.client.post(recovery_url, {}, format='json', **auth)
+            self.assertEqual(recovered.data['errorCode'], 'POINTS_FUNDING_REVIEW')
+            review = self.ok(self.client.get('/api/admin/platform/pass-refund-repayments/xinan/reconciliation', **auth))
+            self.assertEqual(review['status'], 'REVIEW')
+            self.assertIsNone(review['claims'][0]['receipt']['unallocated_coin_hundredths'])
+            review_operation = next(row for row in review['points_operations'] if row['operation_id'] == str(op.pk))
+            self.assertEqual((review_operation['status'], review_operation['result']), ('REVIEW', None))
+            operation_query.update(completed_at=op.completed_at, payload_digest='0' * 64)
+            broken = self.client.get(status_url, **auth)
+            self.assertEqual(broken.data['errorCode'], 'POINTS_FUNDING_REVIEW')
+            with store_context(self.second):
+                self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
+            with store_context(self.first):
+                self.assertFalse(OrderPointsFundingAllocation.objects.exists())

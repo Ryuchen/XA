@@ -191,6 +191,15 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     if not order.customer_account_id:
         raise SettlementError('订单缺少老板业务账号，请先核对')
     lock_order_money()
+    from .precise_discount_funding import recorded, verified_capacity_locked
+    from .points_funding_plan import PointsFundingPlanError
+    from rest_framework.exceptions import ValidationError
+    store_funding = None
+    if recorded(order):
+        try:
+            store_funding = verified_capacity_locked(order, cutoff=clock.at)
+        except (PointsFundingPlanError, ValidationError) as exc:
+            raise SettlementError('百分位优惠订单的补资手续待核对') from exc
     customer_wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
                                                reversal_of__isnull=True).order_by('pk'))
@@ -223,7 +232,6 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if not precision or precision.payment_id != payments[0].pk or precision.coin_units_per_coin != units:
             raise SettlementError('订单缺少原百分位分账凭证，请先核对')
         from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
-        from rest_framework.exceptions import ValidationError
         from .precise_settlement import shop_amount, verify_plan
         from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
         try:
@@ -237,6 +245,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         except ValidationError as exc:
             raise SettlementError('百分位分账的原付款资金来源待核对') from exc
         precise_shares = verify_plan(order, precision, rows, clock=clock)
+        if store_funding and not store_funding.fully_funded:
+            return []
         from .precise_addon import amounts_for_order
         addon = amounts_for_order(order, precision)
     else:

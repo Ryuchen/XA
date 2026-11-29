@@ -24,9 +24,17 @@ def pass_facts(row):
 
 
 def order_facts(row):
-    return ('ORDER', f'order:{row.pk}', f'order:{row.request_key}', row.amount,
-            _digest(['order', row.pk, row.receipt_id, row.redemption_id, row.service_order_id,
-                     row.amount, row.request_key, row.allocated_by]))
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+    parts = ['order', row.pk, row.receipt_id, row.redemption_id, row.service_order_id,
+             row.amount, row.request_key, row.allocated_by]
+    if row.coin_units_per_coin == LEGACY_COIN_UNITS:
+        kind = 'ORDER'
+    elif row.coin_units_per_coin == COIN_HUNDREDTHS and row.service_order_id and not row.redemption_id:
+        kind = 'ORDER_100'
+        parts.append(row.coin_units_per_coin)
+    else:
+        raise ValidationError('到账订单分配金额单位待核对')
+    return kind, f'order:{row.pk}', f'order:{row.request_key}', row.amount, _digest(parts)
 
 
 def referral_facts(row):

@@ -1,5 +1,4 @@
 """Verification of whole-order funding and its underlying evidence."""
-import json
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ from rest_framework.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
 from users.models import PassRefundRepaymentReceipt
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .ordinary_funding_continuation import finalized_read_active
 from .models import Order, OrderPointsFundingAction, OrderPointsFundingAllocation
@@ -96,8 +96,8 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
     from stores.models import PlatformPointsFundingOperation
-    from stores.platform_pass_repayment import RepaymentError, _claimed_receipt, _sha
-    from stores.platform_points_funding import _checked_points_action_for_locked_order, _verified_receipt
+    from stores.platform_pass_repayment import RepaymentError, _claimed_receipt
+    from stores.platform_points_funding import _checked_points_action_for_locked_order, _verified_receipt, allocation_digest
     owner = Q(redemption__order_id=order.pk) | Q(service_order_id=order.pk)
     if allocation_ids is not None:
         if (not isinstance(allocation_ids, (list, tuple, set))
@@ -232,6 +232,8 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         raise PointsFundingPlanError('补资记录已变化，请重新核对')
     if allocation_ids is not None and {row.pk for row in allocations} != set(allocation_ids):
         raise PointsFundingPlanError('补资快照记录缺失')
+    from .precise_discount_funding import recorded
+    unit = COIN_HUNDREDTHS if recorded(order) else LEGACY_COIN_UNITS
     for allocation in allocations:
         key = allocation.request_key
         try:
@@ -243,7 +245,8 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         operation = (PlatformPointsFundingOperation.objects.using('default').select_related('claim')
                      .filter(pk=operation_id, claim__store__slug=current_store().slug).first())
         receipt = receipts[allocation.receipt_id]
-        if (not operation or not operation.completed_at or operation.tenant_action_id is None
+        if (allocation.coin_units_per_coin != unit or not operation or not operation.completed_at
+                or operation.tenant_action_id is None
                 or operation.rejected_at or operation.voided_at
                 or operation.claim.tenant_receipt_id != receipt.pk
                 or not receipt.verified_at or not receipt.verified_by):
@@ -251,12 +254,13 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         try:
             _claimed_receipt(operation.claim, current_store().slug, receipt)
             usage = verified_usage.get(receipt.pk)
-            _verified_receipt(operation.claim, receipt, verified_usage=usage)
-            action = _checked_points_action_for_locked_order(operation, receipt, order.pk, allocation.amount,
+            if unit == LEGACY_COIN_UNITS:
+                _verified_receipt(operation.claim, receipt, verified_usage=usage)
+            action = _checked_points_action_for_locked_order(operation, receipt, order.pk, allocation.amount, unit=unit,
                                             pending_followup_posting_id=pending_followup_posting_id, verified_usage=usage)
         except RepaymentError as exc:
             raise PointsFundingPlanError('补资凭证不一致，请先核对') from exc
-        digest = _sha(json.dumps([str(operation.claim_id), order.pk, allocation.amount], separators=(',', ':')))
+        digest = allocation_digest(operation.claim_id, order.pk, allocation.amount, unit)
         if (not action or action.pk != operation.tenant_action_id or action.allocation_id != allocation.pk
                 or not OrderPointsFundingAction.objects.filter(pk=action.pk, allocation=allocation).exists()
                 or operation.payload_digest != digest):
@@ -346,6 +350,11 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             raise PointsFundingPlanError('订单不存在')
         if not (allow_finalized and finalized_read_active(order)):
             require_order_funding_access(order)
+        from .precise_discount_funding import funding_status_locked, recorded
+        if recorded(order):
+            from .financial_lock import lock_existing_order_money
+            lock_existing_order_money()
+            return funding_status_locked(order, allow_finalized=allow_finalized)
         if include_prestart_cancelled:
             closed_funding = _verified_prestart_cancel_funding(order)
             if closed_funding is not None:

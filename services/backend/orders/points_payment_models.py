@@ -88,12 +88,16 @@ class OrderPointsFundingAllocation(models.Model):
     service_order = models.ForeignKey('orders.Order', on_delete=models.PROTECT, null=True, blank=True,
                                       related_name='service_funding_allocations')
     amount = models.PositiveIntegerField()
+    coin_units_per_coin = models.PositiveSmallIntegerField(default=10)
     allocated_by = models.CharField(max_length=64)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         constraints = [models.CheckConstraint(condition=models.Q(amount__gt=0),
                                                name='order_points_funding_positive'),
+                       models.CheckConstraint(condition=(models.Q(coin_units_per_coin=10)
+                           | models.Q(coin_units_per_coin=100, service_order__isnull=False)),
+                                              name='order_funding_known_coin_unit'),
                        models.CheckConstraint(condition=(models.Q(redemption__isnull=False, service_order__isnull=True)
                            | models.Q(redemption__isnull=True, service_order__isnull=False)), name='service_funding_one_order')]
 

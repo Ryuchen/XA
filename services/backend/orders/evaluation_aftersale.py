@@ -21,7 +21,9 @@ def register_low_rating(evaluation, order):
     case = order.aftersales.select_for_update().first()
     target = evaluation.provider_account_id
     closed_accounts, closed_segments, target_segments = set(), set(), None
-    if deadline and timezone.now() < deadline and case:
+    from .precise_discount_funding import allocation_started
+    before_deadline = bool(deadline and timezone.now() < deadline and not allocation_started(order))
+    if before_deadline and case:
         # A returned provider has a new segment; a prior confirmed segment is
         # closed without excluding the later independently performed work.
         from .models import OrderTransferNegotiationEvidence, OrderParticipationSegment, OrderOriginalShareTransfer
@@ -60,7 +62,7 @@ def register_low_rating(evaluation, order):
     closed_target = bool(closed_accounts and target in closed_accounts)
     if not deadline:
         state = 'INELIGIBLE'
-    elif timezone.now() >= deadline:
+    elif not before_deadline:
         state = 'EXPIRED'
     elif closed_target:
         # Record the rating, but never associate it with another player's

@@ -20,6 +20,9 @@ def plan_verified_ordinary_order(order_id, *, allow_finalized=False, _allow_ordi
     if not transaction.get_connection().in_atomic_block:
         raise PointsFundingPlanError('服务订单补资测算必须在门店事务内执行')
     order = Order.objects.select_for_update().filter(pk=order_id).first()
+    from .precise_discount_funding import recorded
+    if order and recorded(order):
+        raise PointsFundingPlanError('百分位优惠订单须按原百分位补资凭证核对')
     if (not order or order.is_gift_snapshot or order.source_order_id
             or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE, Order.Status.COMPLETED)
             or order.payment_status != Order.PaymentStatus.PAID or not order.customer_account_id

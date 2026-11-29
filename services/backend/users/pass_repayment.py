@@ -105,8 +105,8 @@ def allocate(*, actor, request_key, receipt_id, refund_id, amount):
             return existing
         if not receipt.verified_at:
             raise ValidationError('到账尚未核实')
-        used = (ledger.pass_units + ledger.order_units + ledger.referral_units
-                - ledger.referral_released_units - ledger.released_units) if ledger else (
+        from .receipt_usage_guard import used_legacy_units
+        used = sum(used_legacy_units(ledger)) if ledger else (
             receipt.allocations.aggregate(value=Sum('amount'))['value'] or 0)
         if ledger is None and points_funding_table_exists():
             from orders.points_funding_release import receipt_points_used_locked

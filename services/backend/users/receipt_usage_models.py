@@ -8,6 +8,7 @@ class PassReceiptUsageState(models.Model):
     version = models.PositiveBigIntegerField(default=0)
     pass_units = models.PositiveBigIntegerField(default=0)
     order_units = models.PositiveBigIntegerField(default=0)
+    order_coin_hundredths = models.PositiveBigIntegerField(default=0)
     referral_units = models.PositiveBigIntegerField(default=0)
     referral_released_units = models.PositiveBigIntegerField(default=0)
     released_units = models.PositiveBigIntegerField(default=0)
@@ -35,5 +36,7 @@ class PassReceiptUsageEvent(models.Model):
             models.UniqueConstraint(fields=['state', 'version'], name='receipt_usage_event_version_uniq'),
             models.UniqueConstraint(fields=['state', 'request_key'], name='receipt_usage_event_request_uniq'),
             models.CheckConstraint(condition=models.Q(version__gt=0, amount__gt=0), name='receipt_usage_event_positive'),
-            models.CheckConstraint(condition=models.Q(kind__in=['PASS', 'ORDER', 'RELEASE', 'REFERRAL', 'REFERRAL_RELEASE']), name='receipt_usage_event_kind'),
+            models.CheckConstraint(condition=models.Q(kind__in=['PASS', 'ORDER', 'ORDER_100', 'RELEASE',
+                                                               'REFERRAL', 'REFERRAL_RELEASE']),
+                                   name='receipt_usage_event_kind'),
         ]

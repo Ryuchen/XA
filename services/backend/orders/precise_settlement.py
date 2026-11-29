@@ -97,10 +97,13 @@ def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=Fa
         from .fixed_wallet_commission import verify_default_sources
         verify_default_sources(order, payment)
     shop_income = principal - sum(row.provider_income for row in shares)
-    if shop_income < 0:
+    from .precise_discount_funding import SHORTFALL_KEY, recorded
+    if shop_income < 0 and (not discount_terms or discount_terms.get(SHORTFALL_KEY) != -shop_income):
         raise SettlementError('百分位原本金不足以覆盖陪玩收益')
+    if recorded(order) and not discount_terms:
+        raise SettlementError('百分位补资缺少原优惠分账')
     plan = OrderPreciseSettlement.objects.create(order=order, payment=payment, paid_amount=paid,
-        shop_income=shop_income, coin_units_per_coin=units, vip_discount_terms=vip_terms, discount_terms=discount_terms)
+        shop_income=max(shop_income, 0), coin_units_per_coin=units, vip_discount_terms=vip_terms, discount_terms=discount_terms)
     for share in shares:
         share.settlement = plan
     OrderPreciseSettlementShare.objects.bulk_create(shares)
@@ -215,9 +218,11 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
     vip_discount = plan.vip_discount_terms is not None
     discounted = plan.discount_terms is not None
+    from .precise_discount_funding import SHORTFALL_KEY, require_verified_posting, recorded
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS
             or not _ordinary_service(order, original_price_discount=vip_discount or discounted)
             or (discounted and (vip_discount or completion or plan.finalized_handoff_id))
+            or (recorded(order) and not discounted)
             or (not completion and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
@@ -346,8 +351,9 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
     retained_shop = shop_amount(plan, shares)
+    shortfall = price_terms.get(SHORTFALL_KEY, 0) if price_terms else 0
     if (sum(share.current_income for share in shares.values()) + retained_shop + returned
-            != _principal_available(order, payment, paid)):
+            != _principal_available(order, payment, paid) + shortfall):
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
     shop_income = retained_shop + main_deduction
     credits = set(income_cycles)
@@ -364,6 +370,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         if plan.finalized_at < max(row.posted_at for row in posted):
             raise SettlementError('百分位整单分账时间早于逐席入账')
         verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
+    if shortfall and posted:
+        require_verified_posting(order, cutoff=min(share.posted_at for share in posted))
     if plan.finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME

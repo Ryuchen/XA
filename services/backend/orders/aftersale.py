@@ -1309,6 +1309,9 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if case and case.status == 'OPEN':
             return Response({'code': 409, 'errorCode': 'AFTERSALE_ALREADY_OPEN',
                              'msg': '已有售后处理中，请查看原记录'}, status=409)
+        from .precise_discount_funding import allocation_started
+        if allocation_started(order):
+            raise serializers.ValidationError('订单已结束售后期，请查看原售后记录')
         from .aftersale_segment_scope import resolve_locked as resolve_segments
         segments = resolve_segments(order, scope, requested_segments) if addon_payment_id is None else None
         if addon_payment_id is None:

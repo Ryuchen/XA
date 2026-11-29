@@ -11,6 +11,7 @@ from django.db.models import Q, Sum
 from stores.db import transaction
 from users.models import PassRefundRepaymentReceipt
 from users.pass_repayment import _amount, _context, points_funding_table_exists
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .models import Order, OrderPointsFundingAllocation, OrderPointsRedemption
 from .points_checkout_test import require_order_funding_access, ordinary_refund_production_order
@@ -18,17 +19,16 @@ from .points_funding_allocation import PointsFundingAllocationError, plan_shared
 from .points_funding_plan import PointsFundingPlanError, plan_verified_order
 
 
-def _verify_replay(existing, receipt, *, order_id, amount, actor):
+def _verify_replay(existing, receipt, *, order_id, amount, actor, unit):
     if not receipt.verified_at or not receipt.verified_by:
         raise ValidationError('到账尚未核实')
-    if (existing.receipt_id, existing.funding_order_id, existing.amount, existing.allocated_by) != (
-            receipt.pk, order_id, amount, actor):
+    if (existing.receipt_id, existing.funding_order_id, existing.amount, existing.allocated_by,
+            existing.coin_units_per_coin) != (receipt.pk, order_id, amount, actor, unit):
         raise ValidationError('请求编号已用于其他积分补资')
-    from users.receipt_usage_guard import isolated_allocation_state_locked
+    from users.receipt_usage_guard import isolated_allocation_state_locked, used_legacy_units
     ledger = isolated_allocation_state_locked(receipt)
     if ledger:
-        points_used, pass_used = (ledger.order_units + ledger.referral_units - ledger.referral_released_units
-                                  - ledger.released_units), ledger.pass_units
+        pass_used, points_used = used_legacy_units(ledger)
     else:
         from .points_funding_release import receipt_points_used_locked
         from rest_framework.exceptions import ValidationError as RestValidationError
@@ -58,7 +58,8 @@ def _verify_replay_order_locked(order, existing):
                 .filter(pk__in={item.receipt_id for item in rows}).order_by('pk')}
     if existing.pk not in {row.pk for row in rows} or len(receipts) != len({row.receipt_id for row in rows}):
         raise ValidationError('订单补资凭证缺失，请先核对')
-    from users.receipt_usage_guard import isolated_allocation_state_locked
+    from users.receipt_usage_guard import isolated_allocation_state_locked, used_legacy_units
+    from users.receipt_usage_ledger import HUNDREDTHS_PER_RECEIPT_UNIT
     from .points_funding_release import receipt_points_used_locked
     try:
         for receipt in receipts.values():
@@ -68,15 +69,16 @@ def _verify_replay_order_locked(order, existing):
                 raise ValidationError('此前到账用途账本尚未建立，请先核对')
             ledger = isolated_allocation_state_locked(receipt)
             if ledger:
-                used, pass_used = (ledger.order_units + ledger.referral_units - ledger.referral_released_units
-                                   - ledger.released_units), ledger.pass_units
+                pass_used, used = used_legacy_units(ledger)
             else:
                 used = receipt_points_used_locked(receipt)
                 pass_used = receipt.allocations.aggregate(value=Sum('amount'))['value'] or 0
             if used + pass_used > receipt.amount:
                 raise ValidationError('此前到账补资超额，请先核对')
-        if any(not row.allocated_by.strip() or not row.request_key.strip()
-               or row.amount > receipts[row.receipt_id].amount for row in rows):
+        if any(not row.allocated_by.strip() or not row.request_key.strip() or not (
+                row.coin_units_per_coin == LEGACY_COIN_UNITS and row.amount <= receipts[row.receipt_id].amount
+                or row.coin_units_per_coin == COIN_HUNDREDTHS and receipts[row.receipt_id].usage_version is not None
+                and row.amount <= receipts[row.receipt_id].amount * HUNDREDTHS_PER_RECEIPT_UNIT) for row in rows):
             raise ValidationError('此前补资凭证不一致，请先核对')
         # Platform-backed records carry independent, durable action and claim
         # evidence. Synthetic internal-test allocations have no such evidence.
@@ -129,7 +131,7 @@ def pending_handover_for_allocation_replay(order, receipt_id, request_key):
     return pending[0] if len(pending) == 1 else None
 
 
-def allocate(*, actor, request_key, receipt_id, order_id, amount):
+def allocate(*, actor, request_key, receipt_id, order_id, amount, unit=LEGACY_COIN_UNITS):
     from .points_service_payment import needs_integrated_processing
     if getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True:
         candidate = Order.objects.filter(pk=order_id).first()
@@ -148,11 +150,11 @@ def allocate(*, actor, request_key, receipt_id, order_id, amount):
                                           addon=order.addon_intents.filter(payment__isnull=False).exists())
                 with scope:
                     return _allocate(actor=actor, request_key=request_key, receipt_id=receipt_id,
-                                     order_id=order_id, amount=amount)
-    return _allocate(actor=actor, request_key=request_key, receipt_id=receipt_id, order_id=order_id, amount=amount)
+                                     order_id=order_id, amount=amount, unit=unit)
+    return _allocate(actor=actor, request_key=request_key, receipt_id=receipt_id, order_id=order_id, amount=amount, unit=unit)
 
 
-def _allocate(*, actor, request_key, receipt_id, order_id, amount):
+def _allocate(*, actor, request_key, receipt_id, order_id, amount, unit):
     _context(actor, request_key)
     _amount(amount)
     with transaction.atomic():
@@ -182,6 +184,10 @@ def _allocate(*, actor, request_key, receipt_id, order_id, amount):
                 require_order_funding_access(order)
             except RestValidationError as exc:
                 raise ValidationError('订单不在已开放的补资范围，请先核对') from exc
+            from .precise_discount_funding import allocate_precise_locked, recorded
+            expected_unit = COIN_HUNDREDTHS if recorded(order) else LEGACY_COIN_UNITS
+            if type(unit) is not int or unit != expected_unit:
+                raise ValidationError('补资金额单位与原订单不符')
             # A committed allocation is a fact even if the order has since
             # settled or a refund has changed its current funding requirement.
             # Keep the normal order-then-receipt lock order for retries too.
@@ -190,7 +196,10 @@ def _allocate(*, actor, request_key, receipt_id, order_id, amount):
                 if existing.receipt_id != receipt_id:
                     raise ValidationError('请求编号已用于其他积分补资')
                 receipt = _verify_replay_order_locked(order, existing)
-                return _verify_replay(existing, receipt, order_id=order_id, amount=amount, actor=actor)
+                return _verify_replay(existing, receipt, order_id=order_id, amount=amount, actor=actor, unit=unit)
+            if unit == COIN_HUNDREDTHS:
+                return allocate_precise_locked(order, actor=actor, request_key=request_key,
+                                               receipt_id=receipt_id, amount=amount)
             from .points_service_payment import needs_integrated_processing
             points_order = needs_integrated_processing(order)
             prior_verified = None
@@ -281,16 +290,15 @@ def _allocate(*, actor, request_key, receipt_id, order_id, amount):
         receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(pk=receipt_id)
         if getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True and receipt.usage_version is None:
             raise ValidationError('到账用途账本尚未建立，请先核对到账')
-        from users.receipt_usage_guard import isolated_allocation_state_locked
+        from users.receipt_usage_guard import isolated_allocation_state_locked, used_legacy_units
         ledger = isolated_allocation_state_locked(receipt)
         if not receipt.verified_at or not receipt.verified_by:
             raise ValidationError('到账尚未核实')
         existing = OrderPointsFundingAllocation.objects.filter(request_key=request_key).first()
         if existing:
-            return _verify_replay(existing, receipt, order_id=order_id, amount=amount, actor=actor)
+            return _verify_replay(existing, receipt, order_id=order_id, amount=amount, actor=actor, unit=unit)
         if ledger:
-            pass_used, points_used = ledger.pass_units, (ledger.order_units + ledger.referral_units
-                - ledger.referral_released_units - ledger.released_units)
+            pass_used, points_used = used_legacy_units(ledger)
         else:
             pass_used = receipt.allocations.aggregate(value=Sum('amount'))['value'] or 0
             from .points_funding_release import receipt_points_used_locked
@@ -313,7 +321,8 @@ def _allocate(*, actor, request_key, receipt_id, order_id, amount):
                     raise ValidationError('此前到账用途账本尚未建立，请先核对到账')
                 isolated_allocation_state_locked(previous_receipt)
         if any(not row.receipt.verified_at or not row.receipt.verified_by or not row.allocated_by.strip()
-               or not row.request_key.strip() or row.amount > row.receipt.amount for row in prior):
+               or not row.request_key.strip() or row.coin_units_per_coin != LEGACY_COIN_UNITS
+               or row.amount > row.receipt.amount for row in prior):
             raise ValidationError('此前积分补资凭证不一致，请先核对')
         if prior_verified is not None:
             order_used = prior_verified.allocated

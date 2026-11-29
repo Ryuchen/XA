@@ -13,6 +13,7 @@ from stores.db import transaction as tenant_transaction
 from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from users.pass_repayment import points_funding_table_exists
+from wallet.money import COIN_HUNDREDTHS
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation, PlatformPointsFundingOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -153,6 +154,7 @@ def read(token, slug):
                 status = 'REVIEW'
             point_actions_by_key = {action.request_key: action for action in point_actions.values()}
             point_allocations_by_key = {allocation.request_key: allocation for allocation in point_allocations.values()}
+            from .platform_points_funding import allocation_digest, allocation_result, verify_precise_allocation_chronology
             seen_point_actions, seen_point_allocations = set(), set()
             pending_point_keys = set()
             for op in points_operations:
@@ -170,16 +172,21 @@ def read(token, slug):
                 receipt = receipts_by_id.get(op.claim.tenant_receipt_id)
                 if not action or not allocation or not receipt or action.pk != op.tenant_action_id:
                     status = 'REVIEW'; continue
-                expected = {'receipt_id': receipt.pk, 'allocation_id': allocation.pk,
-                            'order_id': allocation.funding_order_id, 'amount': allocation.amount}
-                digest = _sha(json.dumps([str(op.claim_id), allocation.funding_order_id, allocation.amount],
-                                         separators=(',', ':')))
+                expected = allocation_result(allocation)
+                digest = allocation_digest(op.claim_id, allocation.funding_order_id, allocation.amount,
+                                           allocation.coin_units_per_coin)
                 if (action.pk in seen_point_actions or allocation.pk in seen_point_allocations
                         or action.actor != str(op.actor_id) or allocation.allocated_by != str(op.actor_id)
                         or allocation.request_key != key or allocation.receipt_id != receipt.pk
                         or action.result != expected or op.payload_digest != digest
                         or not receipt.verified_at or not receipt.verified_by):
                     status = 'REVIEW'; continue
+                if allocation.coin_units_per_coin == COIN_HUNDREDTHS:
+                    try:
+                        verify_precise_allocation_chronology(op, receipt, action)
+                    except RepaymentError:
+                        status = 'REVIEW'
+                        continue
                 seen_point_actions.add(action.pk)
                 seen_point_allocations.add(allocation.pk)
                 verified_results[op.pk] = expected
@@ -218,7 +225,9 @@ def read(token, slug):
                     receipt_totals[receipt_id] = receipt_totals.get(receipt_id, 0) + used
                 except (RestValidationError, DatabaseError, KeyError):
                     status = 'REVIEW'
-            from users.receipt_usage_guard import isolated_allocation_state_locked
+            from users.receipt_usage_guard import isolated_allocation_state_locked, used_legacy_units
+            from users.receipt_usage_ledger import available_coin_hundredths, HUNDREDTHS_PER_RECEIPT_UNIT
+            precise_remaining = {}
             for receipt in tenant_receipts.values():
                 if receipt.usage_version is None:
                     continue
@@ -227,8 +236,9 @@ def read(token, slug):
                     if not state or state.pass_units != receipt_totals.get(receipt.pk, 0):
                         status = 'REVIEW'
                         continue
-                    receipt_totals[receipt.pk] = (state.pass_units + state.order_units + state.referral_units
-                                                  - state.released_units - state.referral_released_units)
+                    receipt_totals[receipt.pk] = sum(used_legacy_units(state))
+                    if state.order_coin_hundredths:
+                        precise_remaining[receipt.pk] = available_coin_hundredths(receipt, state)
                 except (ValidationError, RestValidationError, DatabaseError):
                     status = 'REVIEW'
             refund_ids = set()
@@ -246,12 +256,20 @@ def read(token, slug):
                     if used > receipt['amount']: status = 'REVIEW'
                     receipt['allocated_amount'] = used
                     receipt['unallocated_amount'] = receipt['amount'] - used if receipt['verified_at'] else None
+                    if receipt['id'] in precise_remaining:
+                        available = precise_remaining[receipt['id']]
+                        allocated = receipt['amount'] * HUNDREDTHS_PER_RECEIPT_UNIT - available
+                        receipt['unallocated_coin_hundredths'] = available
+                        receipt['allocated_coin_hundredths'] = allocated
+                        receipt['allocated_amount'] = allocated // HUNDREDTHS_PER_RECEIPT_UNIT
             # Any unresolved operation can affect a refund without revealing
             # its target in the directory, so no remaining balance is asserted.
             if status != 'OK':
                 for row in rows:
                     if row['receipt']:
                         row['receipt']['allocated_amount'] = row['receipt']['unallocated_amount'] = None
+                        if 'unallocated_coin_hundredths' in row['receipt']:
+                            row['receipt']['allocated_coin_hundredths'] = row['receipt']['unallocated_coin_hundredths'] = None
                 for row in refunds:
                     row['allocated_amount'] = row['remaining_amount'] = None
         # Do not upgrade a long-running read transaction to a write. SQLite
@@ -265,7 +283,8 @@ def read(token, slug):
                 'points_operations': [{'operation_id': str(op.pk), 'request_id': str(op.request_id),
                     'claim_id': str(op.claim_id), 'actor_id': str(op.actor_id), 'created_at': op.created_at.isoformat(),
                     'status': 'VOIDED' if op.voided_at else 'REJECTED' if op.rejected_at else
-                              'COMPLETED' if op.completed_at else 'PENDING',
+                              'COMPLETED' if op.pk in verified_results else
+                              'REVIEW' if op.completed_at else 'PENDING',
                     'result': verified_results.get(op.pk),
                     'rejection_message': op.void_reason or op.rejection_message or None} for op in points_operations],
                 'operations': [{'operation_id': str(op.pk), 'request_id': str(op.request_id), 'claim_id': str(op.claim_id),

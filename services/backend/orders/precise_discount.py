@@ -139,14 +139,15 @@ def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=
         raise SettlementError('百分位优惠订单的原本金待核对') from exc
     base = convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     income = compute_provider_income(base, commission_rate=assignment.commission_rate)
-    if income > _original_principal(original_sources):
-        raise SettlementError('折扣超过原门店抽成，原本金不足以覆盖陪玩收益')
+    from .precise_discount_funding import SHORTFALL_KEY, required_amount
+    shortfall = required_amount(order, max(income - _original_principal(original_sources), 0))
     return {'version': 1, 'store': store.slug, 'payment_id': payment.pk, 'buyer_account_id': order.customer_account_id,
             'buyer_cycle': order.business_cycle, 'quote': token, 'coupon': coupon_facts, 'assignment_id': assignment.pk,
             'sources': original_sources,
             'provider_account_id': assignment.provider_account_id, 'provider_cycle': assignment.provider_business_cycle,
             'commission_source': order.commission_source, 'commission_rate': assignment.commission_rate,
-            'original_coin_hundredths': base, 'provider_coin_hundredths': income, 'paid_coin_hundredths': -payment.amount}
+            'original_coin_hundredths': base, 'provider_coin_hundredths': income, 'paid_coin_hundredths': -payment.amount,
+            **({SHORTFALL_KEY: shortfall} if shortfall else {})}
 
 
 def capture_terms(order, payment, assignment, token, coupon):
@@ -164,7 +165,7 @@ def capture_terms(order, payment, assignment, token, coupon):
     income = facts['provider_coin_hundredths']
     if any(not wallet or not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS
            or wallet.balance + credit > coin_amount_limit(COIN_HUNDREDTHS)
-           for wallet, credit in ((recipient, income), (shop, _original_principal(facts['sources']) - income))):
+           for wallet, credit in ((recipient, income), (shop, max(_original_principal(facts['sources']) - income, 0)))):
         raise SettlementError('百分位优惠订单的收款钱包金额或单位待核对')
     return {**facts, 'signature': signing.dumps(facts, salt=SALT, compress=True)}
 
@@ -190,7 +191,7 @@ def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False):
     facts = _facts(order, plan.payment, assignments[0], saved.get('quote'), coupon,
                    returned=returned, full=full, released_at=released_at)
     if (signed != facts or saved != {**facts, 'signature': saved['signature']}
-            or plan.shop_income != _original_principal(facts['sources']) - facts['provider_coin_hundredths']):
+            or plan.shop_income != max(_original_principal(facts['sources']) - facts['provider_coin_hundredths'], 0)):
         raise SettlementError('百分位优惠订单的原分账或核销待核对')
     return facts
 

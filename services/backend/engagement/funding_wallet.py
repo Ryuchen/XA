@@ -31,7 +31,8 @@ def parse_funding_selection(data):
     return tuple(values)
 
 
-def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None, account_id=None):
+def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None,
+                  store_funding_required=0, account_id=None):
     """Quote against the wallet and its verified owner, including an unbound legacy wallet."""
     if gift + compensation > amount:
         raise ValidationError('赠送和赔付不能超过应付金额')
@@ -61,10 +62,11 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
     compensation = convert_coin_units(compensation, LEGACY_COIN_UNITS, units)
     sufficient = bool(wallet and wallet.is_active and balances['gift_balance'] >= gift
                       and balances['compensation_balance'] >= compensation and balances['prepaid_balance'] >= principal
-                      and (precise_provider is None or principal >= precise_provider))
+                      and (precise_provider is None or principal + store_funding_required >= precise_provider))
     return {'funding_selection_enabled': enabled, 'balance_sufficient': sufficient, **balances,
+            **({'store_funding_required': store_funding_required} if store_funding_required else {}),
             **({'funding_error': '本单本金不足以覆盖陪玩收益，请调低赠送或赔付使用量'}
-               if precise_provider is not None and principal < precise_provider else {})}
+               if precise_provider is not None and principal + store_funding_required < precise_provider else {})}
 
 
 def _in_transaction():
@@ -129,7 +131,7 @@ def snapshot_payment_funding_terms(account_id, paid_at):
         'points_rate': rate, 'birthday_multiplier': birthday_multiplier}
 
 
-def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None):
+def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, store_funding_required=0):
     """Freeze membership terms using the actual payment event's time."""
     _in_transaction()
     if not order.funding_allocations.exists():
@@ -139,11 +141,14 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None):
         from .selected_funding_precision import fingerprint_rows, source_facts
         order.funding_terms.update(coin_units_per_coin=COIN_HUNDREDTHS, payment_id=precise_payment.pk, deposit_mode='CASH',
                                     sources=fingerprint_rows(source_facts(order)))
+        if store_funding_required:
+            from orders.precise_discount_funding import SHORTFALL_KEY
+            order.funding_terms[SHORTFALL_KEY] = store_funding_required
     order.save(update_fields=['funding_terms'])
 
 
 def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False,
-                                  precise_provider=None, precise_points_provider=None):
+                                  precise_provider=None, precise_points_provider=None, store_funding_required=0):
     """Record and deduct sources while the caller holds the enclosing txn.
 
     Wallet remains unchanged: the caller must debit it before committing.
@@ -173,7 +178,13 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
         amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
         gift = convert_coin_units(gift, LEGACY_COIN_UNITS, units)
         compensation = convert_coin_units(compensation, LEGACY_COIN_UNITS, units)
-        if required_principal is not None and amount - gift - compensation < required_principal:
+        if store_funding_required:
+            from orders.precise_discount_funding import supported_at_checkout
+            if (points_checkout or units != COIN_HUNDREDTHS or precise_provider is None
+                    or not supported_at_checkout(store_funding_required)
+                    or amount - gift - compensation + store_funding_required != precise_provider):
+                raise ValidationError('本单门店补资金额待核对')
+        if required_principal is not None and amount - gift - compensation + store_funding_required < required_principal:
             raise ValidationError('本单本金不足以覆盖陪玩收益')
         if not wallet.is_active or amount <= 0 or wallet.balance < amount:
             raise ValidationError('钱包不可用或余额不足')

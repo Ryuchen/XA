@@ -19,6 +19,7 @@ from orders.points_checkout_test import (ordinary_production_enabled, require_is
 from orders.points_funding_write import allocate, pending_handover_for_allocation_replay
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation)
@@ -49,16 +50,44 @@ def _require_funding_environment():
             raise
 
 
+def allocation_digest(claim_id, order_id, amount, unit):
+    parts = [str(claim_id), order_id, amount]
+    if unit != LEGACY_COIN_UNITS:
+        parts.append(unit)
+    return _sha(json.dumps(parts, separators=(',', ':')))
+
+
+def allocation_result(allocation):
+    result = {'receipt_id': allocation.receipt_id, 'allocation_id': allocation.pk,
+              'order_id': allocation.funding_order_id, 'amount': allocation.amount}
+    if allocation.coin_units_per_coin != LEGACY_COIN_UNITS:
+        result['coin_units_per_coin'] = allocation.coin_units_per_coin
+    return result
+
+
 @contextmanager
 def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
+    from orders.models import Order, OrderOriginalShareTransfer
+    from orders.precise_discount_funding import recorded
+
+    order = Order.objects.select_for_update().filter(pk=order_id).first()
+    if order and recorded(order):
+        from orders.financial_lock import lock_existing_order_money
+        from users.models import PassRefundRepaymentReceipt
+
+        lock_existing_order_money()
+        receipt_ids = set(order.service_funding_allocations.values_list('receipt_id', flat=True))
+        if receipt_id is not None:
+            receipt_ids.add(receipt_id)
+        list(PassRefundRepaymentReceipt.objects.select_for_update().filter(pk__in=receipt_ids).order_by('pk'))
+        yield
+        return
     if getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is not True:
         yield
         return
-    from orders.models import Order, OrderOriginalShareTransfer
     from orders.points_service_payment import needs_integrated_processing
     # Transfers use the same row lock. Classify the order only after any
     # concurrent transfer has finished in this tenant.
-    order = Order.objects.select_for_update().filter(pk=order_id).first()
     if not order or not needs_integrated_processing(order):
         yield
         return
@@ -89,25 +118,27 @@ def _require_order(order_id):
     return order
 
 
-def _checked_points_action(operation, receipt, order_id, amount, *, pending_followup_posting_id=None):
+def _checked_points_action(operation, receipt, order_id, amount, *, unit=LEGACY_COIN_UNITS,
+                           pending_followup_posting_id=None):
     key = f'points:{operation.pk.hex}'
     action = OrderPointsFundingAction.objects.select_related('allocation__redemption').filter(request_key=key).first()
     if not action:
         return None
     _require_order(order_id)
-    return _checked_points_action_for_locked_order(operation, receipt, order_id, amount,
+    return _checked_points_action_for_locked_order(operation, receipt, order_id, amount, unit=unit,
         pending_followup_posting_id=pending_followup_posting_id, action=action)
 
 
 def _checked_points_action_for_locked_order(operation, receipt, order_id, amount, *,
-                                            pending_followup_posting_id=None, action=None, verified_usage=None):
+                                            unit=LEGACY_COIN_UNITS, pending_followup_posting_id=None,
+                                            action=None, verified_usage=None):
     # Caller must have locked and authorized the order in this tenant.
     key = f'points:{operation.pk.hex}'
     action = action or OrderPointsFundingAction.objects.select_related('allocation__redemption').filter(request_key=key).first()
     if not action:
         return None
     allocation = action.allocation
-    expected = {'receipt_id': receipt.pk, 'allocation_id': allocation.pk, 'order_id': order_id, 'amount': amount}
+    expected = allocation_result(allocation)
     if receipt.usage_version is not None:
         # A pending refund can verify the receipt only with the current
         # locked usage proof prepared by the follow-up revision verifier.
@@ -127,10 +158,22 @@ def _checked_points_action_for_locked_order(operation, receipt, order_id, amount
             raise RepaymentError('到账补资释放凭证待核对', 409, 'POINTS_FUNDING_REVIEW') from exc
     if (action.actor != str(operation.actor_id) or allocation.request_key != key
             or allocation.allocated_by != str(operation.actor_id) or allocation.receipt_id != receipt.pk
-            or allocation.funding_order_id != order_id or allocation.amount != amount or action.result != expected
+            or allocation.funding_order_id != order_id or allocation.amount != amount
+            or allocation.coin_units_per_coin != unit or action.result != expected
             or pass_used + points_used > receipt.amount):
         raise RepaymentError('订单补资操作记录不一致，请先核对', 409, 'POINTS_FUNDING_REVIEW')
+    if unit == COIN_HUNDREDTHS:
+        verify_precise_allocation_chronology(operation, receipt, action, verified_usage=verified_usage)
     return action
+
+
+def verify_precise_allocation_chronology(operation, receipt, action, *, verified_usage=None):
+    allocated_at = action.allocation.created_at
+    if ((operation.tenant_action_id is None) != (operation.completed_at is None)
+            or not operation.created_at <= allocated_at <= action.created_at
+            or (operation.completed_at is not None and action.created_at > operation.completed_at)):
+        raise RepaymentError('百分位补资操作时序待核对', 409, 'POINTS_FUNDING_REVIEW')
+    _verified_receipt(operation.claim, receipt, verified_usage=verified_usage, verified_before=allocated_at)
 
 
 def _verified_receipt(claim, receipt, *, verified_usage=None, verified_before=None):
@@ -164,17 +207,19 @@ def _enqueue_settlement_after_commit(store_slug, order_id):
 
 
 def act(token, slug, claim_id, data):
-    if not isinstance(data, Mapping) or set(data) != {'request_id', 'order_id', 'amount'}:
+    if not isinstance(data, Mapping) or set(data) - {'coin_units_per_coin'} != {'request_id', 'order_id', 'amount'}:
         raise RepaymentError('订单补资信息格式不正确')
     try:
         request_id, claim_id = UUID(str(data['request_id'])), UUID(str(claim_id))
     except (ValueError, TypeError, AttributeError):
         raise RepaymentError('请求编号无效') from None
     order_id, amount = data['order_id'], data['amount']
+    unit = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     if (type(order_id) is not int or not 0 < order_id <= 9223372036854775807
-            or type(amount) is not int or not 0 < amount <= 2147483647):
+            or type(amount) is not int or not 0 < amount <= 2147483647
+            or type(unit) is not int or unit not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
         raise RepaymentError('订单编号或金额无效')
-    digest = _sha(json.dumps([str(claim_id), order_id, amount], separators=(',', ':')))
+    digest = allocation_digest(claim_id, order_id, amount, unit)
     operation_id = None
     try:
         with transaction.atomic(using='default'):
@@ -223,16 +268,14 @@ def act(token, slug, claim_id, data):
                     order_id, operation.claim.tenant_receipt_id, request_key=request_key):
                 receipt = _claimed_receipt(operation.claim, slug)
                 _verified_receipt(operation.claim, receipt)
-                action = _checked_points_action(operation, receipt, order_id, amount)
+                action = _checked_points_action(operation, receipt, order_id, amount, unit=unit)
                 if operation.tenant_action_id is not None and (not action or action.pk != operation.tenant_action_id):
                     raise RepaymentError('订单补资结果缺失，请先核对', 409, 'POINTS_FUNDING_REVIEW')
                 allocation = allocate(actor=str(actor.pk), request_key=request_key,
-                                      receipt_id=receipt.pk, order_id=order_id, amount=amount)
+                                      receipt_id=receipt.pk, order_id=order_id, amount=amount, unit=unit)
                 if not action:
-                    result = {'receipt_id': receipt.pk, 'allocation_id': allocation.pk,
-                              'order_id': order_id, 'amount': amount}
                     action = OrderPointsFundingAction.objects.create(request_key=request_key,
-                        allocation=allocation, actor=str(actor.pk), result=result)
+                        allocation=allocation, actor=str(actor.pk), result=allocation_result(allocation))
             if operation.tenant_action_id is None:
                 operation.tenant_action_id, operation.completed_at = action.pk, timezone.now()
                 operation.save(update_fields=['tenant_action_id', 'completed_at'])
@@ -297,26 +340,28 @@ def recover_or_void(token, slug, operation_id, *, reason=None):
                 except RestValidationError:
                     raise RepaymentError('订单补资暂未开放', 503, 'POINTS_FUNDING_UNAVAILABLE') from None
                 receipt = _claimed_receipt(operation.claim, slug)
-                _verified_receipt(operation.claim, receipt)
                 action = (OrderPointsFundingAction.objects.select_related('allocation__redemption')
                           .filter(request_key=key).first())
                 allocation = OrderPointsFundingAllocation.objects.filter(request_key=key).first()
                 if voiding:
+                    _verified_receipt(operation.claim, receipt)
                     if action or allocation:
                         raise RepaymentError('已找到门店补资记录，请先核对恢复', 409, 'RECOVERY_EVIDENCE_EXISTS')
                 else:
                     if not action or not allocation:
                         raise RepaymentError('门店补资记录不完整，请先核对', 409, 'RECOVERY_EVIDENCE_MISSING')
                     order_id, amount = allocation.funding_order_id, allocation.amount
-                    digest = _sha(json.dumps([str(operation.claim_id), order_id, amount], separators=(',', ':')))
+                    unit = allocation.coin_units_per_coin
+                    digest = allocation_digest(operation.claim_id, order_id, amount, unit)
                     with _addon_funding_scope(order_id, receipt.pk, request_key=key):
-                        checked = _checked_points_action(operation, receipt, order_id, amount)
+                        _verified_receipt(operation.claim, receipt)
+                        checked = _checked_points_action(operation, receipt, order_id, amount, unit=unit)
                         if (not checked or checked.pk != action.pk or digest != operation.payload_digest
                                 or (operation.tenant_action_id is not None and operation.tenant_action_id != action.pk)):
                             raise RepaymentError('补资记录不一致，请人工核对', 409, 'POINTS_FUNDING_REVIEW')
                         try:
                             allocate(actor=str(operation.actor_id), request_key=key, receipt_id=receipt.pk,
-                                     order_id=order_id, amount=amount)
+                                     order_id=order_id, amount=amount, unit=unit)
                         except ValidationError as exc:
                             raise RepaymentError('订单补资凭证待核对', 409, 'POINTS_FUNDING_REVIEW') from exc
             if voiding:
@@ -399,9 +444,12 @@ class PlatformOrderFundingStatusView(APIView):
         except DatabaseError:
             return Response({'code': 503, 'errorCode': 'POINTS_FUNDING_UNCERTAIN',
                              'msg': '订单补资状态暂不可用，请稍后重试'}, status=503)
-        response = Response({'code': 0, 'data': {'order_id': order_id, 'store_slug': slug,
+        data = {'order_id': order_id, 'store_slug': slug,
             'required_units': funding.required, 'allocated_units': funding.allocated,
-            'remaining_units': funding.remaining, 'fully_funded': funding.fully_funded}})
+            'remaining_units': funding.remaining, 'fully_funded': funding.fully_funded}
+        if getattr(funding, 'coin_units_per_coin', None):
+            data['coin_units_per_coin'] = funding.coin_units_per_coin
+        response = Response({'code': 0, 'data': data})
         response['Cache-Control'] = 'no-store'
         return response
 
@@ -460,10 +508,13 @@ class PlatformOrderFundingQueueView(APIView):
                             'remaining_units': None})
                     else:
                         if funding.remaining:
-                            rows.append({'order_id': cursor, 'order_no': candidate['order_no'],
+                            item = {'order_id': cursor, 'order_no': candidate['order_no'],
                                 'order_status': candidate['status'], 'payment_status': candidate['payment_status'],
                                 'funding_status': 'NEEDS_FUNDING', 'required_units': funding.required,
-                                'allocated_units': funding.allocated, 'remaining_units': funding.remaining})
+                                'allocated_units': funding.allocated, 'remaining_units': funding.remaining}
+                            if getattr(funding, 'coin_units_per_coin', None):
+                                item['coin_units_per_coin'] = funding.coin_units_per_coin
+                            rows.append(item)
                     if len(rows) >= limit:
                         break
                 has_more = scanned < len(candidates)

@@ -253,8 +253,9 @@ def can_request_aftersale(order):
     if rows and rows[0].status in ('OPEN','REFUNDED'):
         return False
     from engagement.confirmation import aftersale_deadline
+    from .precise_discount_funding import allocation_started
     cutoff = aftersale_deadline(order)
-    return bool(cutoff and timezone.now() < cutoff)
+    return bool(cutoff and timezone.now() < cutoff and not allocation_started(order))
 
 def _customer_wallet(order):
     rows = list(Wallet.objects.filter(user_id=order.customer_id)) if order.customer_id else []

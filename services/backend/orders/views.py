@@ -992,6 +992,7 @@ class CreateOrderView(APIView):
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                      'msg': '安全箱补贴的收款钱包待核对'}, status=409)
             precise_provider = None
+            store_funding_required = 0
             fixed_rule = None
             precise_discount = (units == COIN_HUNDREDTHS and 0 < amount < original_amount
                 and not points_quote and not native_subsidy and (
@@ -1020,7 +1021,11 @@ class CreateOrderView(APIView):
                     principal = convert_coin_units(amount - gift_balance_amount - compensation_balance_amount,
                                                    LEGACY_COIN_UNITS, units)
                     if principal < entitlement:
-                        raise SettlementError('本单须有足以覆盖原陪玩收益的本金')
+                        from .precise_discount_funding import supported_at_checkout
+                        missing = entitlement - principal
+                        if not funding_allocated or not supported_at_checkout(missing):
+                            raise SettlementError('本单须有足以覆盖原陪玩收益的本金')
+                        store_funding_required = missing
                 except SettlementError as exc:
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE', 'msg': str(exc)}, status=409)
                 if funding_allocated:
@@ -1201,7 +1206,8 @@ class CreateOrderView(APIView):
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
                                               points_checkout=bool(points_quote), precise_provider=precise_provider,
-                                              precise_points_provider=native_points_provider)
+                                              precise_points_provider=native_points_provider,
+                                              store_funding_required=store_funding_required)
             else:
                 from engagement.services import allocate_order_points
                 allocate_order_points(order, wallet, balance_before, units=units)
@@ -1219,7 +1225,8 @@ class CreateOrderView(APIView):
             )
             if funding_allocated:
                 snapshot_service_funding_terms(order, paid_at=payment.created_at,
-                    precise_payment=payment if precise_provider is not None else None)
+                    precise_payment=payment if precise_provider is not None else None,
+                    store_funding_required=store_funding_required)
             if points_quote:
                 from .points_service_payment import record_locked
                 record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
@@ -1550,6 +1557,7 @@ class OrderQuoteView(APIView):
                         return Response({'code': 409, 'msg': _format_serializer_errors(exc.detail)}, status=409)
                     points_preview['payment_available'] = points_funding['balance_sufficient']
                 precise_provider = None
+                store_funding_required = 0
                 fixed_precise = units == COIN_HUNDREDTHS and data['commission_spec'].get('commission_type') == 'FIXED'
                 if units != LEGACY_COIN_UNITS and not preview_requested and (not default_wallet_units or fixed_precise):
                     from engagement.selected_funding_precision import provider_entitlement
@@ -1564,9 +1572,15 @@ class OrderQuoteView(APIView):
                     if fixed_precise and precise_provider is None:
                         return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                             'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
+                    if (not default_wallet_units and data.get('discount_selection_token')
+                            and 0 < amount < data['original_amount'] and precise_provider is not None):
+                        from .precise_discount_funding import supported_at_checkout
+                        missing = precise_provider - convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
+                        if supported_at_checkout(missing):
+                            store_funding_required = missing
                 funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
                     precise_provider=native_points_provider if formal_payable is not None else precise_provider,
-                    account_id=account_id)
+                    store_funding_required=store_funding_required, account_id=account_id)
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise
