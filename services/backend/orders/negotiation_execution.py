@@ -575,7 +575,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
 
     affected = {item['account_id']: item for item in proposal.provider_terms}
     from .addon_main_deduction import deductions_at
-    from .precise_team_negotiation import original_income
+    from .precise_team_negotiation import original_income, team_rebalances_funding
     prior_addon_deductions = deductions_at(order)
     allocations = []
     for assignment in order.providers.select_for_update().order_by('pk'):
@@ -621,7 +621,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
                 prior_selected_refund = OrderRefund.objects.get(pk=team['previous'][2], order=order)
             refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment,
                                         allow_mixed_principal_refund=selected_principal['version'] in (2, 4),
-                                        allow_nonprincipal_return=selected_principal['version'] == 4,
+                                        allow_nonprincipal_return=(selected_principal['version'] == 4
+                                            or team_rebalances_funding(proposal.precise_basis)),
                                         prior_selected_refund=prior_selected_refund)
         refund.customer_transaction = customer_tx
     elif precise:

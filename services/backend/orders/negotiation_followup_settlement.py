@@ -26,7 +26,7 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
         raise RuntimeError('追加协商结算必须在门店事务内执行')
     lock_existing_order_money()
     from .precise_discount_funding import prelock_receipts, verified_capacity_locked
-    from .precise_team_negotiation import required_team_funding
+    from .precise_team_negotiation import required_team_funding, team_rebalances_funding
 
     prelock_receipts(order)
     link = NegotiationFollowupLink.objects.select_for_update().select_related(
@@ -45,7 +45,8 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
     if precise:
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
-        if required_team_funding(current.proposal.precise_basis):
+        basis = current.proposal.precise_basis
+        if required_team_funding(basis) or team_rebalances_funding(basis):
             from .points_funding_plan import PointsFundingPlanError
 
             try:

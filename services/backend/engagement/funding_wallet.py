@@ -286,7 +286,8 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
             raise ValidationError('原付款单位高于当前钱包，请先核对')
         rows = (verify_principal_for_negotiation(order, selected_principal_payment, lock=True,
                                                 returned=convert_coin_units(returned_before, LEGACY_COIN_UNITS, source_units),
-                                                allow_mixed=allow_mixed_principal_refund)
+                                                allow_mixed=allow_mixed_principal_refund,
+                                                allow_nonprincipal_return=allow_nonprincipal_return)
                 if principal_negotiation else list(order.funding_allocations.select_for_update().order_by('id')))
         if native_points:
             full_return = verified_precise_wallet and amount == order.amount

@@ -13,6 +13,7 @@ from uuid import uuid4
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, close_old_connections, connections
+from django.db import transaction as control_transaction
 from django.db.models import F
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
@@ -2362,6 +2363,28 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_mixed_team_retains_confirmed_reservation_through_two_rounds(self):
         self._exercise_staff_grab_funding(seats=2, team_refund='rounds', team_prefund=True)
 
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_mixed_team_releases_reservation_when_two_refunds_return_promo_sources(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='rounds', team_prefund=True, team_promo=True)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_mixed_team_can_fund_remaining_gap_after_two_promo_refunds(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='rounds', team_prefund=True,
+                                          team_promo=True, reserved_amount=150)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_mixed_team_promo_release_verifies_prior_principal_only_refund(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='rounds', team_prefund=True,
+                                          team_promo='principal-first')
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_staff_mixed_team_joint_promo_refund_keeps_rounding_and_release_separate(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='both', team_prefund=True, team_promo=True)
+
     @override_settings(GRAB_TEAM_WINDOW_ENABLED=True)
     def test_staff_mixed_team_reservation_pays_only_the_mature_seat(self):
         self._exercise_staff_grab_funding(seats=2, team_prefund=True)
@@ -2383,7 +2406,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False,
                                      damaged_pending=False, refund_before_work=False, first_seat_started=False,
                                      refund_after_start=False, full_refund=False, reserve_funding=False, reserved_amount=None,
-                                     completed_case=False, team_refund=None, team_prefund=False):
+                                     completed_case=False, team_refund=None, team_prefund=False, team_promo=False):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2393,6 +2416,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self.store = self.second
         license_ = self.authorize_store()
         paid_amount, expected_income, shortfall, gift = (5500, 5115, 15, 300) if seats == 1 else (2900, 1349, 98, 200)
+        compensation = 100
         incomes = [expected_income] * seats
         if (personal or graded) and seats == 2:
             incomes, shortfall, gift = [1349, 1407], 56, 100
@@ -2400,15 +2424,23 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             shortfall, gift = 0, 100
         if reserve_funding and not full_refund:
             shortfall, gift = 215, 500
+        if team_promo:
+            shortfall, gift, compensation = 1498, 800, 900
         reserve_target = reserved_amount if reserved_amount is not None else shortfall
-        partial_allocation = reserve_target // 2
-        claim = self.ok(self.post('xinan', {**self.data, 'amount': 30 if reserve_funding else 12}))['claim_id']
+        partial_allocation = reserve_target if team_promo else reserve_target // 2
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 200 if team_promo else 30 if reserve_funding else 12}))['claim_id']
         self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
         allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
         auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
         self.enterContext(override_settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())))
         with store_context(self.second):
             provider_wallet, shop = self.prepare_wallets()
+            if team_promo:
+                from engagement.models import PointFundingLot
+
+                for kind, extra in (('GIFT', 400), ('COMPENSATION', 600)):
+                    PointFundingLot.objects.filter(account=self.account, kind=kind).update(remaining=F('remaining') + extra)
+                Wallet.objects.filter(pk=self.wallet.pk).update(balance=F('balance') + 10000)
             self.service.price, self.service.commission_rate = paid_amount // 10, 7
             self.service.commission_override = True
             self.service.fulfillment_provider_count = seats
@@ -2487,7 +2519,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                                  HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(reviewer_account)[0])
 
             selection = {'customer_id': self.account.pk, 'service_id': self.service.pk, 'coin_units_per_coin': 100,
-                         'gift_balance_amount': gift, 'compensation_balance_amount': 100}
+                         'gift_balance_amount': gift, 'compensation_balance_amount': compensation}
             if seats == 2:
                 selection['escort_mode'] = 'DOUBLE'
             if graded:
@@ -2502,7 +2534,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertTrue(quote['commission_allocation_pending'])
                 self.assertIsNone(quote['commission_rate'])
             body = {**selection, 'expected_amount': paid_amount, 'client_request_id': 'staff-grab-with-funding',
-                    'boss_confirmation_method': '站内咨询', 'boss_confirmation': f'老板确认赠送 {gift // 100} 店币、赔付一店币'}
+                    'boss_confirmation_method': '站内咨询',
+                    'boss_confirmation': f'老板确认赠送 {gift // 100} 店币、赔付 {compensation // 100} 店币'}
             if (personal or graded) and seats == 2:
                 from engagement.models import PointFundingLot
 
@@ -2616,7 +2649,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             if team_refund:
                 self._refund_staff_team(order_id, path, players, [account.pk for _, account in providers], reviewer,
                     both=team_refund == 'both', rounds=team_refund == 'rounds',
-                    funding=(allocation_url, allocation, auth) if shortfall else None, prefund=team_prefund)
+                    funding=(allocation_url, allocation, auth) if shortfall else None, prefund=team_prefund, promo=team_promo)
                 return
             if refund_after_start or completed_case:
                 self.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
@@ -2838,7 +2871,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         return execute, body
 
     def _refund_staff_team(self, order_id, order_path, players, accounts, reviewer, *, both, rounds, funding=None,
-                           prefund=False):
+                           prefund=False, promo=False):
         from console.deposit_clearance import _verified_ordinary_negotiated_person
         from console.serializers import AdminOrderSerializer
         from orders.grab_original_facts import original_amount_facts
@@ -2860,6 +2893,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self.ok(players[1].post(order_path + 'start/', {'entry_image': screenshot()}, format='multipart'))
         order.refresh_from_db()
         self.assertEqual(order.status, order.Status.IN_SERVICE)
+        prefund_total = 0
+        reservation_count = 0
         if prefund:
             first_allocation = {**allocation, 'request_id': str(uuid4())}
             for records, fields in (
@@ -2874,8 +2909,18 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     self.assertNotEqual(rejected.data['code'], 0, rejected.data)
                     self.assertFalse(order.service_funding_allocations.exists())
                     transaction.set_rollback(True)
+            if promo == 'principal-first':
+                earlier_claim = self.ok(self.post('xinan', {**self.data, 'request_id': str(uuid4()),
+                    'external_reference': 'STAFF-TEAM-EARLIER-RECEIPT', 'amount': 20}))['claim_id']
+                self.ok(self.action(earlier_claim, 'verify', {'request_id': str(uuid4())}))
+                earlier_url = f'/api/admin/platform/pass-refund-repayments/xinan/{earlier_claim}/service-allocation'
+                self.ok(self.client.post(earlier_url, {**allocation, 'amount': 200,
+                    'request_id': str(uuid4())}, format='json', **auth))
+                first_allocation['amount'] -= 200
             receipt = self.ok(self.client.post(allocation_url, first_allocation, format='json', **auth))
-            self.assertEqual(receipt['amount'], 49)
+            self.assertEqual(receipt['amount'], first_allocation['amount'])
+            prefund_total = allocation['amount']
+            reservation_count = 2 if promo == 'principal-first' else 1
             self.assertFalse(process_order(order_id))
             self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
         affected = accounts if both else accounts[:1]
@@ -2886,12 +2931,13 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         if prefund:
             blocked = self.client.post(allocation_url, {**allocation, 'request_id': str(uuid4())}, format='json', **auth)
             self.assertNotEqual(blocked.data['code'], 0, blocked.data)
-            self.assertEqual(order.service_funding_allocations.count(), 1)
+            self.assertEqual(order.service_funding_allocations.count(), reservation_count)
         path = f'/api/admin/aftersales/{case["id"]}/'
-        first_refund = 200 if funding and not both else 500
+        first_refund = 1200 if promo == 'principal-first' else 1300 if promo else 200 if funding and not both else 500
         terms = {'refund_units': first_refund, 'coin_units_per_coin': 100}
         preview = self.ok(self.admin.get(path + 'negotiation-preview/', terms))
-        burden = 300 if both else first_refund
+        burden = ((first_refund + 199) // 200) * 100 if both else first_refund
+        rounding = 2 * burden - first_refund if both else 0
         self.assertEqual({row['account_id']: (row['original_income_units'], row['burden_units'], row['additional_units'])
                           for row in preview['provider_terms']}, {account: (1349, burden, 0) for account in affected})
         proposal = self.ok(self.admin.post(path + 'negotiation-proposal/', {
@@ -2928,7 +2974,15 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         if prefund:
             self.assertEqual(self.ok(self.client.post(allocation_url, first_allocation, format='json', **auth)), receipt)
             status = self.ok(self.client.get(status_url, **auth))
-            self.assertEqual((status['required_units'], status['allocated_units']), (98, 49))
+            first_release = first_refund - 1200 if promo else 0
+            self.assertEqual((status['required_units'], status['allocated_units']),
+                             (1498 - first_release, min(1498 - first_release, prefund_total)) if promo else (98, 49))
+            if promo:
+                self.assertEqual(dict(order.funding_allocations.values_list('kind', 'refunded_amount')),
+                                 {'PREPAID': 1200, 'GIFT': first_release, 'COMPENSATION': 0})
+                self.assertEqual(list(OrderPreciseFundingRelease.objects.filter(refund__order=order)
+                    .values_list('allocation_id', 'amount')),
+                    [(receipt['allocation_id'], first_release)] if first_release and prefund_total == 1498 else [])
         if not both:
             self.assertEqual(order.provider_account_id, accounts[1])
             if not rounds:
@@ -2936,7 +2990,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         gross_refund = first_refund
         burdens = {account: burden if account in affected else 0 for account in accounts}
         if rounds:
-            second_refund = 300 if funding else 400
+            second_refund = 1200 if promo else 300 if funding else 400
             second = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
                 'order_id': order_id, 'affected_provider_account_ids': accounts[1:],
                 'reason': '第二席按原付款追加退款', 'client_request_id': str(uuid4()),
@@ -2951,6 +3005,21 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.ok(participant.post(order_path + 'negotiation-proposal/',
                     {'proposal_id': amendment['id'], 'accepted': True}, format='json'))
             second_body = {'proposal_id': amendment['id'], 'client_request_id': str(uuid4())}
+            if promo and prefund_total == 1498:
+                append = receipt_usage_ledger.append_locked
+                before = Wallet.objects.get(pk=self.wallet.pk).balance
+
+                def fail_release(*args, **kwargs):
+                    if kwargs.get('kind') == 'RELEASE_100':
+                        raise ValidationError('隔离用例第二轮释放失败')
+                    return append(*args, **kwargs)
+
+                with patch.object(receipt_usage_ledger, 'append_locked', side_effect=fail_release):
+                    rejected = self.admin.post(execute, second_body, format='json')
+                self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+                self.assertEqual(order.refund_records.count(), 1)
+                self.assertEqual(Wallet.objects.get(pk=self.wallet.pk).balance, before)
+                self.assertEqual(self.ok(self.admin.get(execute, body)), result)
             second_result = self.ok(self.admin.post(execute, second_body, format='json'))
             self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
             self.assertEqual(self.ok(self.admin.post(execute, second_body, format='json')), second_result)
@@ -2963,10 +3032,12 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             burdens[accounts[1]] = second_refund
         if funding:
             status = self.ok(self.client.get(status_url, **auth))
-            self.assertEqual((status['required_units'], status['allocated_units']), (98, 49 if prefund else 0))
+            promo_required = 1498 - (gross_refund - 1200) if promo else 0
+            self.assertEqual((status['required_units'], status['allocated_units']),
+                             (promo_required, min(promo_required, prefund_total)) if promo else (98, prefund_total))
             early = self.client.post(allocation_url, allocation, format='json', **auth)
             self.assertNotEqual(early.data['code'], 0, early.data)
-            self.assertEqual(order.service_funding_allocations.count(), int(prefund))
+            self.assertEqual(order.service_funding_allocations.count(), reservation_count)
         with ExitStack() as settlement:
             if rounds and not funding:
                 from engagement.license_refund_vip_review import record_locked
@@ -2985,7 +3056,14 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     self.ok(player.post(report_url + 'images/', {'kind': kind, 'image': screenshot()}, format='multipart'))
                 self.ok(player.post(report_url + 'submit/', {}, format='json'))
                 self.ok(reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
-            if funding:
+            if promo and prefund_total < promo_required:
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                self.ok(self.client.post(allocation_url, {**first_allocation, 'request_id': str(uuid4()),
+                    'amount': promo_required - prefund_total}, format='json', **auth))
+                self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+                self.assertTrue(self.ok(self.client.get(status_url, **auth))['fully_funded'])
+            if funding and not promo:
                 self.assertFalse(process_order(order_id))
                 self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
                 self.assertTrue(self.ok(players[0].get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
@@ -3023,15 +3101,27 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertEqual(order.service_funding_allocations.count(), 2)
             process_order(order_id)
         self.assertEqual(dict(order.funding_allocations.values_list('kind', 'refunded_amount')),
-                         {'PREPAID': gross_refund, 'GIFT': 0, 'COMPENSATION': 0})
+                         {'PREPAID': 1200, 'GIFT': min(gross_refund - 1200, 800),
+                          'COMPENSATION': max(0, gross_refund - 2000)} if promo
+                         else {'PREPAID': gross_refund, 'GIFT': 0, 'COMPENSATION': 0})
+        if promo:
+            release_amounts = [amount for amount in (first_release, 1200 if rounds else 0)
+                               if amount and prefund_total == 1498]
+            self.assertEqual(list(OrderPreciseFundingRelease.objects.filter(refund__order=order).order_by('pk')
+                .values_list('allocation_id', 'amount')),
+                [(receipt['allocation_id'], amount) for amount in release_amounts])
+            order.refresh_from_db()
+            self.assertEqual(order.funding_award_refunded_principal, 1200)
+            self.assertFalse(PointLedger.objects.filter(order=order, event_key=f'order:{order.pk}:points').exists())
         self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
                          {account: 1349 - burdens[account] for account in accounts})
         self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').order_by('pk').values_list('amount', flat=True)),
-                         ([] if funding else [2]) + ([100] if both else []))
+                         ([] if funding else [2]) + ([rounding] if rounding else []))
         if funding:
             order.refresh_from_db()
             precise_income = AdminOrderSerializer(order).data['precise_income']
-            self.assertEqual((precise_income['coin_units_per_coin'], precise_income['settlement_store_funding']), (100, 98))
+            self.assertEqual((precise_income['coin_units_per_coin'], precise_income['settlement_store_funding']),
+                             (100, promo_required if promo else 98))
             self.assertFalse(self.ok(players[0].get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
         fee = order.platform_service_fees.get()
         net = 2900 - gross_refund
@@ -3049,8 +3139,11 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                              1349 - burdens[assignment.provider_account_id])
         if rounds:
             self.assertEqual(self.ok(self.admin.post(execute, second_body, format='json')), second_result)
+            if promo:
+                self._assert_staff_team_promo_history(order, execute, [(body, result), (second_body, second_result)],
+                                                    fee, first_refund, second_refund, promo_required)
             with transaction.atomic():
-                order.funding_allocations.filter(kind='PREPAID').update(refunded_amount=gross_refund - 1)
+                order.funding_allocations.filter(kind='PREPAID').update(refunded_amount=(1200 if promo else gross_refund) - 1)
                 for request in (body, second_body):
                     rejected = self.admin.get(execute, request)
                     self.assertNotEqual(rejected.data['code'], 0, rejected.data)
@@ -3061,14 +3154,81 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 transaction.set_rollback(True)
             if not funding:
                 self._review_staff_team_benefits(order)
-            else:
-                with transaction.atomic(using='default'):
+            elif not promo:
+                with control_transaction.atomic(using='default'):
                     self.assertEqual(operation.update(completed_at=timezone.now() + timedelta(days=1)), 1)
                     for request in (body, second_body):
                         rejected = self.admin.get(execute, request)
                         self.assertNotEqual(rejected.data['code'], 0, rejected.data)
                     self.assertEqual(fee_period(timezone.localdate(fee.settled_at).replace(day=1))['status'], 'REVIEW')
-                    transaction.set_rollback(True, using='default')
+                    control_transaction.set_rollback(True, using='default')
+
+    def _assert_staff_team_promo_history(self, order, execute, requests, fee, first_refund, second_refund, retained):
+        from console.ordinary_followup_roi import costs
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from orders.platform_service_fee_period import fee_period
+        from orders.precise_team_funding_release import SNAPSHOT_KEY
+        from users.receipt_usage_sources import verify_allocations_for_read
+
+        payable = order.precise_settlement.payment.created_at
+        refunds = list(order.refund_records.order_by('pk'))
+        first, second = [verify_refund_wallet_event(row) for row in refunds]
+        self.assertEqual((first.amount, second.amount), (first_refund, second_refund))
+        end = timezone.now() + timedelta(seconds=1)
+        first_promo = (first_refund - 1200) // 10
+        for start, stop, provider, promo in ((payable, first.created_at, 2698, 170),
+                                             (first.created_at, second.created_at, -first_refund, -first_promo),
+                                             (second.created_at, end, -second_refund, -second_refund // 10),
+                                             (payable, end, retained, 170 - first_promo - second_refund // 10)):
+            self.assertEqual(costs(order.pk, start, stop),
+                {'provider': provider, 'referral': 0, 'coin_units_per_coin': 100, 'gift_compensation': promo})
+        allocations = list(order.service_funding_allocations.select_related('receipt').order_by('pk'))
+        receipts = {allocation.receipt_id: allocation.receipt for allocation in allocations}
+        used = sum(row.amount * 10 - receipt_usage_ledger.available_coin_hundredths(
+            row, verify_allocations_for_read(row)) for row in receipts.values())
+        self.assertEqual(used, retained)
+        receipt = allocations[-1].receipt
+        if len(receipts) == 2:
+            from uuid import UUID
+
+            op_id = UUID(allocations[0].request_key.removeprefix('points:'))
+            with control_transaction.atomic(using='default'):
+                self.assertEqual(PlatformPointsFundingOperation.objects.filter(pk=op_id)
+                                 .update(tenant_action_id=None, completed_at=None), 1)
+                with self.assertRaises(ValidationError):
+                    verify_allocations_for_read(receipt)
+                control_transaction.set_rollback(True, using='default')
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertTrue(pause_wallet_writes('staff-team-release-replay'))
+            for request, result in requests:
+                self.assertEqual(self.ok(self.admin.post(execute, request, format='json')), result)
+            self.assertTrue(resume_wallet_writes('staff-team-release-replay', expected_coin_units=10))
+        if OrderPreciseFundingRelease.objects.filter(refund__order=order).exists():
+            from console.models import AdminAuditLog
+
+            first_proposal = refunds[0].negotiation_execution.proposal
+            for records, fields in (
+                (first_proposal.decisions.filter(role='PROVIDER'), {'accepted': False}),
+                (AdminAuditLog.objects.filter(request_body__refund_id=refunds[0].pk), {'status_code': 400}),
+                (order.funding_allocations.filter(kind='PREPAID'), {'refunded_amount': 1199}),
+            ):
+                with transaction.atomic():
+                    self.assertEqual(records.update(**fields), 1)
+                    with self.assertRaises(ValidationError):
+                        verify_allocations_for_read(receipt)
+                    self.assertIsNone(costs(order.pk, payable, end))
+                    transaction.set_rollback(True)
+        with transaction.atomic():
+            changed = next(refund for refund in refunds if SNAPSHOT_KEY in refund.benefit_effects)
+            damaged = {key: value for key, value in changed.benefit_effects.items() if key != SNAPSHOT_KEY}
+            order.refund_records.filter(pk=changed.pk).update(benefit_effects=damaged)
+            if OrderPreciseFundingRelease.objects.filter(refund=changed).exists():
+                with self.assertRaises(ValidationError):
+                    verify_allocations_for_read(receipt)
+            self.assertIsNone(costs(order.pk, payable, end))
+            self.assertEqual(fee_period(timezone.localdate(fee.settled_at).replace(day=1))['status'], 'REVIEW')
+            transaction.set_rollback(True)
 
     def _review_staff_team_benefits(self, order):
         from console.payroll_refund_performance import verify_refund_wallet_event

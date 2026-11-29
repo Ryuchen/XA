@@ -21,7 +21,9 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
     from .negotiation_followup_accounting import verify_followup_accounting, verify_followup_termination
     from .negotiation_proposals import _lock_case
     from .negotiation_termination import verify_termination_evidence
+    from .precise_team_negotiation import staff_team_basis
     from .settlement import SettlementError
+    from .staff_grab_funding import marked
 
     receipts = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
         refund_id__isnull=False, termination_processed_at__isnull=False).filter(
@@ -45,11 +47,14 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
             if link and not team:
                 return None
             if order.funding_allocations.exclude(kind='PREPAID').exists():
-                if not isinstance(basis, dict) or not basis.get('ordinary_discount'):
+                staff_team = staff_team_basis(basis) and marked(order)
+                if not staff_team and not (isinstance(basis, dict) and basis.get('ordinary_discount')):
                     return None
                 selected = basis.get('selected_principal')
                 version = selected.get('version') if isinstance(selected, dict) else None
-                if not ((version in (2, 4) and basis.get('partial_refund'))
+                if staff_team and (version != 2 or not basis.get('partial_refund')):
+                    raise ValidationError('原客服双陪混合退款凭证待核对')
+                if not staff_team and not ((version in (2, 4) and basis.get('partial_refund'))
                         or (version == 3 and basis.get('commissioned_full_refund'))):
                     raise ValidationError('原混合资金优惠协商退款凭证待核对')
             legacy = receipt.proposal.precise_basis is None

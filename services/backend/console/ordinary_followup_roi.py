@@ -147,9 +147,10 @@ def costs(order_id, start, end):
     from orders.models import (NegotiationFollowupLink, Order, OrderAddonPayment, OrderOriginalShareTransfer,
                                OrderPlatformSubsidy, OrderPointsRedemption, OrderPrestartHandoff)
     from orders.negotiation_followup_accounting import verify_followup_accounting, verify_followup_termination
+    from orders.precise_team_negotiation import staff_team_basis
     from orders.referral_evidence import ReferralEvidenceError, paid_referral_credits
     from orders.settlement import SettlementError
-    from .roi_period import _valid_assignments, _verified_addon_costs
+    from .roi_period import _valid_assignments, _verified_addon_costs, precise_staff_team_refund_cost
 
     try:
         with transaction.atomic():
@@ -264,6 +265,11 @@ def costs(order_id, start, end):
                 before, after = verify_followup_accounting(link)
                 verify_followup_termination(link)
             receipts = [(link.previous, before), (link.execution, after)]
+            if staff_team_basis(link.execution.proposal.precise_basis):
+                if addons:
+                    return None
+                return precise_staff_team_refund_cost(order.precise_settlement.payment,
+                    [(receipt, share.burden) for receipt, share in receipts], start, end)
             events = [(receipt.refund, share) for receipt, share in receipts if receipt.refund_id]
             if not events:
                 return None

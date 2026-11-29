@@ -465,6 +465,25 @@ def period_revenue(start, end):
             'invalid_points_order_ids': sorted(invalid_points)}
 
 
+def precise_staff_team_refund_cost(payment, receipts, start, end):
+    """Project verified mixed-payment liabilities in the period they changed."""
+    basis = receipts[0][0].proposal.precise_basis
+    selected = basis['selected_principal']
+    paid_in_period = start <= payment.created_at < end
+    provider = sum(seat['income'] for seat in basis['team']['seats']) if paid_in_period else 0
+    promo = selected['gift_hundredths'] + selected['compensation_hundredths'] if paid_in_period else 0
+    principal_remaining = selected['principal_hundredths']
+    for execution, burden in receipts:
+        refund = execution.customer_transaction
+        returned_promo = max(0, refund.amount - principal_remaining)
+        principal_remaining = max(0, principal_remaining - refund.amount)
+        if start <= refund.created_at < end:
+            provider -= burden
+            promo -= returned_promo
+    return {'provider': provider, 'referral': 0, 'coin_units_per_coin': COIN_HUNDREDTHS,
+            'gift_compensation': convert_coin_units(promo, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)}
+
+
 def ordinary_negotiation_cost(order, start, end):
     """Return period costs for a provable single ordinary negotiated refund.
 
@@ -505,6 +524,7 @@ def ordinary_negotiation_cost(order, start, end):
         from orders.financial_lock import lock_order_money
         from orders.negotiation_termination import verify_termination_evidence
         from orders.precise_negotiation import terms_unit
+        from orders.precise_team_negotiation import staff_team_basis
         try:
             with transaction.atomic():
                 from django.conf import settings
@@ -517,8 +537,11 @@ def ordinary_negotiation_cost(order, start, end):
                 shares = verify_execution(execution)
                 verify_termination_evidence(execution)
                 payment = order.precise_settlement.payment
-                refund_at = ordinary_refund_event_time(execution.refund)
                 basis = execution.proposal.precise_basis
+                if staff_team_basis(basis):
+                    return precise_staff_team_refund_cost(payment,
+                        [(execution, sum(share.burden for share in shares))], start, end)
+                refund_at = ordinary_refund_event_time(execution.refund)
                 units = terms_unit(basis)
                 if team := basis.get('team'):
                     original_income = sum(seat['income'] for seat in team['seats'])

@@ -116,7 +116,14 @@ def verify_termination_evidence(receipt):
                 or released != [(account_id, order.in_service_at, expected_release)]
                 or list(order.providers.values_list('provider_account_id', 'released_at')) != [(account_id, expected_release)]):
             raise ValidationError('百分位协商的履约终止凭证待核对')
+    verify_refund_episode_closed(receipt, case)
+
+
+def verify_refund_episode_closed(receipt, case):
+    """Check this episode's closure independently of any later termination."""
     from django.utils.dateparse import parse_datetime
+
+    order = receipt.refund.order
     if not isinstance(case.history, list):
         raise ValidationError('协商退款售后记录待核对')
     # The final refund can be reached over several agreements. Evaluate the
@@ -471,6 +478,11 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         verify_followup_termination(linked_rounds(receipt))
     else:
         verify_termination_evidence(receipt)
+    from .precise_team_negotiation import team_rebalances_funding
+    if team_rebalances_funding(receipt.proposal.precise_basis):
+        from .precise_team_funding_release import post_locked as release_team_funding
+
+        release_team_funding(receipt)
     from .precise_discount_funding_release import negotiated_release, post_locked as release_precise_funding
     if negotiated_release(order):
         from .settlement import SettlementError

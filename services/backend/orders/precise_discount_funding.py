@@ -103,7 +103,7 @@ def _funded_partial_execution(order):
 
 def _funded_team_execution(order):
     from .models import NegotiationExecution
-    from .precise_team_negotiation import linked_rounds, required_team_funding
+    from .precise_team_negotiation import linked_rounds, required_team_funding, team_rebalances_funding
     from .staff_grab_funding import marked
 
     if (not marked(order) or order.required_provider_count != 2
@@ -113,7 +113,7 @@ def _funded_team_execution(order):
     last = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
         proposal__status='ACCEPTED', termination_processed_at__isnull=False).select_related(
         'refund', 'proposal').order_by('-refund__created_at', '-refund_id').first()
-    if last and required_team_funding(last.proposal.precise_basis):
+    if last and (required_team_funding(last.proposal.precise_basis) or team_rebalances_funding(last.proposal.precise_basis)):
         linked_rounds(last)
         return last
     return None
@@ -210,29 +210,34 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
-    from .precise_team_negotiation import required_team_funding
+    from .precise_team_negotiation import required_team_funding, staff_team_basis
     from .staff_grab_funding import deferred_commission, needs_shortfall_evidence, verified_shortfall
 
     if not transaction.get_connection().in_atomic_block or not (staff_agreement or uses_precise_allocations(order)):
         raise PointsFundingPlanError('百分位优惠补资凭证须在本店事务内核对')
     original_discount = recorded(order)
     own_addon = recorded_payment(order)
+    released = 0
     if staff_agreement:
         from django.db.models import Q
         from .models import OrderPointsFundingAllocation, OrderPreciseFundingRelease
         from .precise_discount_funding_release import SNAPSHOT_KEY
 
         basis = staff_agreement.proposal.precise_basis
-        team_gap = required_team_funding(basis)
-        staff_basis = basis['team']['staff_grab'] if team_gap else basis['staff_grab']
-        required = team_gap or basis['partial_refund'].get('required_after_refund', staff_basis['shortfall'])
+        team = staff_team_basis(basis)
+        staff_basis = basis['team']['staff_grab'] if team else basis['staff_grab']
+        required = required_team_funding(basis) if team else basis['partial_refund'].get('required_after_refund', staff_basis['shortfall'])
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
                 or SNAPSHOT_KEY in staff_agreement.refund.benefit_effects
-                or OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()
+                or not team and OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()
                 or own_addon or original_discount or type(required) is not int or required < 0):
             raise PointsFundingPlanError('客服抢单的退款后补资凭证待核对')
-        if not required:
+        if team:
+            from .precise_team_funding_release import verified_released
+
+            released = sum(verified_released(staff_agreement).values())
+        elif not required:
             if OrderPointsFundingAllocation.objects.filter(Q(service_order=order) | Q(redemption__order=order)).exists():
                 raise PointsFundingPlanError('客服抢单的零缺口与原补资分配不一致')
             return PreciseDiscountFunding(0, 0, 0, True)
@@ -269,12 +274,12 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
         reserved = {pk for pk, _ in staff_basis.get('reserved', ())}
         if any(row.pk not in reserved and row.created_at < staff_agreement.termination_processed_at for row in allocations):
             raise PointsFundingPlanError('客服抢单的补资分配缺少原保留凭证或早于协商结案')
-    total = sum(row.amount for row in allocations)
+    total = sum(row.amount for row in allocations) - released
     if own_addon:
         from .precise_addon_funding_release import released_amount
 
         total -= released_amount(own_addon, cutoff=cutoff)
-    if total > required:
+    if not 0 <= total <= required:
         raise PointsFundingPlanError('补资超出原百分位缺口')
     if cutoff is not None:
         operation_ids = [UUID(hex=row.request_key[7:]) for row in allocations]
