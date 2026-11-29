@@ -253,12 +253,16 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
             except SettlementError as exc:
                 raise ValidationError('百分位转单的原分账凭证待核对') from exc
         elif refunds:
+            from django.db.models import Sum
             from orders.precise_negotiation import verified_precise_refund_credit
-            if (len(refunds) != 1 or decision.refunded_units != refunds[0].amount
-                    or order.funding_award_refunded_principal != convert_coin_units(
-                        refunds[0].amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
-                raise ValidationError('原选择式本金退款及会员净额待核对')
+
+            if len(refunds) != 1 or decision.refunded_units != refunds[0].amount:
+                raise ValidationError('原选择式退款及会员净额待核对')
             verified_precise_refund_credit(refunds[0], basis_key='selected_principal', money_locked=True)
+            returned_principal = order.funding_allocations.filter(kind='PREPAID').aggregate(
+                value=Sum('refunded_amount'))['value']
+            if order.funding_award_refunded_principal != (returned_principal or 0):
+                raise ValidationError('原选择式退款本金及会员净额待核对')
         else:
             plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at=order.settled_at).first()
             if not plan or decision.refunded_units:

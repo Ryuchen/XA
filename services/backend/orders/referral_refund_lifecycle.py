@@ -42,7 +42,9 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
                 if not isinstance(basis, dict) or not basis.get('ordinary_discount'):
                     return None
                 selected = basis.get('selected_principal')
-                if not basis.get('partial_refund') or not isinstance(selected, dict) or selected.get('version') != 2:
+                version = selected.get('version') if isinstance(selected, dict) else None
+                if not ((version == 2 and basis.get('partial_refund'))
+                        or (version == 3 and basis.get('commissioned_full_refund'))):
                     raise ValidationError('原混合资金优惠协商退款凭证待核对')
             legacy = receipt.proposal.precise_basis is None
             if legacy and not supports_original_order(order):

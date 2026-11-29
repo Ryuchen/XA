@@ -1642,6 +1642,15 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_precise_signed_discount_full_mixed_refund_restores_all_original_sources(self):
+        self.exercise_precise_discount_refund(selected=True, full=True, mixed=True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        REFUND_DEPOSIT_DEFICIT_ENABLED=True)
     def test_precise_signed_discount_full_default_refund_uses_verified_cash_deposit(self):
         self.exercise_precise_discount_refund(full=True, cash=True)
@@ -1689,13 +1698,8 @@ class MaturedSettlementRealTest(APITestCase):
         case_path = f'/api/admin/aftersales/{case["id"]}/'
         refund_amount = 5200 if full else 500
         original_provider_income = 4565 if mixed else 5115
-        shop_income = 135 if mixed else 85
+        shop_income = 635 if mixed and full else 135 if mixed else 85
         retained = 0 if full else original_provider_income - refund_amount
-        if mixed:
-            unavailable = self.client.get(case_path + 'negotiation-preview/',
-                                          {'refund_units': 5200, 'coin_units_per_coin': 100})
-            self.assertEqual(unavailable.status_code, 400, unavailable.data)
-            self.assertFalse(order.refund_records.exists())
         query = {'refund_units': refund_amount, 'coin_units_per_coin': 100}
         preview = self.ok(self.client.get(case_path + 'negotiation-preview/', query))
         self.assertEqual((preview['provider_terms'][0]['original_income_units'],
@@ -1711,7 +1715,8 @@ class MaturedSettlementRealTest(APITestCase):
         self.login(self.admin)
         execution_path = case_path + 'negotiation-execution/'
         body = {'proposal_id': proposal['id'], 'client_request_id': 'execute-signed-discount'}
-        available = 34 if cash else 85
+        burden_after_pending = refund_amount - original_provider_income
+        available = 34 if cash else burden_after_pending
         if full:
             if not cash:
                 self.assertNotEqual(self.client.post(execution_path, body, format='json').data['code'], 0)
@@ -1722,7 +1727,8 @@ class MaturedSettlementRealTest(APITestCase):
             }, format='json'))
             funding = self.ok(self.client.get(case_path + 'negotiation-funding/', query))['providers'][0]
             self.assertEqual((funding['pending_income_units'], funding['wallet_units'], funding['deposit_units'],
-                              funding['shortfall_units']), (5115, available, 85 - available, 0))
+                              funding['shortfall_units']), (original_provider_income, available,
+                                                            burden_after_pending - available, 0))
         with transaction.atomic():
             UserCoupon.objects.filter(pk=coupon.pk).update(order=None)
             self.assertNotEqual(self.client.post(execution_path, body, format='json').data['code'], 0)
@@ -1737,8 +1743,12 @@ class MaturedSettlementRealTest(APITestCase):
         buyer.refresh_from_db()
         self.assertEqual(buyer.balance, 1000 + refund_amount)
         sources = order.funding_allocations.order_by('pk') if selected else order.default_points_snapshot.sources.order_by('pk')
-        expected_sources = ([(1, 1), (4699, refund_amount - 1), (300, 0), (200, 0)]
-                            if mixed else [(1, 1), (5199, refund_amount - 1)])
+        if mixed and full:
+            expected_sources = [(1, 1), (4699, 4699), (300, 300), (200, 200)]
+        elif mixed:
+            expected_sources = [(1, 1), (4699, refund_amount - 1), (300, 0), (200, 0)]
+        else:
+            expected_sources = [(1, 1), (5199, refund_amount - 1)]
         self.assertEqual(list(sources.values_list('amount', 'refunded_amount')), expected_sources)
         coupon.refresh_from_db()
         self.assertEqual((coupon.status, coupon.order_id), (UserCoupon.Status.UNUSED, None) if full
@@ -1748,7 +1758,19 @@ class MaturedSettlementRealTest(APITestCase):
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
             {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
         self._approve_precise_report(order, self.provider)
-        confirm_due_consumption()
+        if mixed and full:
+            from django.db import DatabaseError
+            from engagement.license_refund_vip_review import record_locked
+
+            def record_during_outage(*args, **kwargs):
+                with patch('stores.license_snapshot.business_status', side_effect=DatabaseError('isolated VIP outage')):
+                    return record_locked(*args, **kwargs)
+
+            with (override_settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True),
+                  patch('engagement.license_refund_vip_review.record_locked', side_effect=record_during_outage)):
+                confirm_due_consumption()
+        else:
+            confirm_due_consumption()
         order.refresh_from_db()
         self.assertIsNotNone(order.funding_benefits_resolved_at)
         expected_provider = [('REFUND', -available, 100)] if full else [('INCOME', retained, 100)]
@@ -1765,11 +1787,19 @@ class MaturedSettlementRealTest(APITestCase):
             from console.roi_period import ordinary_negotiation_cost
             from engagement.models import PointLedger
 
-            self.assertEqual(PointLedger.objects.get(event_key=f'order:{order.pk}:points').amount, 420)
+            points = PointLedger.objects.filter(event_key=f'order:{order.pk}:points')
+            if full:
+                self.assertFalse(points.exists())
+            else:
+                self.assertEqual(points.get().amount, 420)
             paid_at = order.precise_settlement.payment.created_at
             credit_at = refund.customer_transaction.created_at
             payment_cost = ordinary_negotiation_cost(order, paid_at, credit_at)
             self.assertEqual((payment_cost['provider'], payment_cost['gift_compensation']), (4565, 50))
+            if full:
+                refund_cost = ordinary_negotiation_cost(order, credit_at, credit_at + timedelta(seconds=1))
+                self.assertEqual((refund_cost['provider'], refund_cost['gift_compensation']), (-5200, -50))
+                self.verify_precise_mixed_refund_vip_review(order)
         fee = order.platform_service_fees.get()
         fee_amount = 0 if full else 50
         self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths, fee.status),
@@ -1820,6 +1850,35 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertIsNone(customer_result['coupon_results'])
             self.assertIsNone(customer_result['wallet_credit'])
             transaction.set_rollback(True)
+
+    def verify_precise_mixed_refund_vip_review(self, order):
+        from uuid import uuid4
+        from rest_framework.exceptions import ValidationError
+        from engagement.license_refund_vip_review import resolve_locked
+        from engagement.models import LicenseRefundVipDecision, LicenseRefundVipReview
+        from stores.context import store_context
+        from stores.db import transaction
+        from stores.models import PlatformAccount
+
+        decision = LicenseRefundVipDecision.objects.get(order=order)
+        self.assertEqual((decision.outcome, decision.paid_units, decision.refunded_units,
+                          order.funding_award_refunded_principal), ('UNKNOWN', 520, 520, 4700))
+        self.assertEqual(decision.license_evidence['status'], 'CONTROL_UNAVAILABLE')
+        actor = PlatformAccount.objects.get(username=f'service-fee-owner-{self.store.slug}')
+        check = {'request_id': uuid4(), 'actor_id': actor.pk, 'outcome': 'ALLOW', 'reason': '核对原逐批返款'}
+        before = list(order.transactions.order_by('pk').values())
+        with store_context(self.store), transaction.atomic():
+            with transaction.atomic():
+                order.funding_allocations.filter(kind='GIFT').update(refunded_amount=299)
+                with self.assertRaises(ValidationError):
+                    resolve_locked(decision.pk, **check)
+                self.assertFalse(LicenseRefundVipReview.objects.filter(decision=decision).exists())
+                transaction.set_rollback(True)
+            reviewed = resolve_locked(decision.pk, **check)
+            self.assertEqual(resolve_locked(decision.pk, **check).pk, reviewed.pk)
+        self.assertEqual((reviewed.vip_applied, reviewed.vip_recalculation_pending), (False, False))
+        self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+        self.assertEqual(list(order.transactions.order_by('pk').values()), before)
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,

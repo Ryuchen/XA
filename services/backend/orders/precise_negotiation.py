@@ -124,9 +124,9 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
-    from .precise_discount_funding import SHORTFALL_KEY
+    from .precise_discount_funding import SHORTFALL_KEY, recorded
     from .precise_settlement import verify_plan
-    from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
+    from engagement.selected_funding_precision import fingerprint_rows, verified_source_rows, verify_principal_for_negotiation
 
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     assignments = list(order.providers.order_by('pk'))
@@ -171,15 +171,22 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     principal = paid
     sources = None
+    full_mixed = False
     if selected:
         from engagement.models import PointLedger
         if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
-        sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
-                                                   allow_mixed=partial and not fixed)
+        if discounted and requested == order.amount and not recorded(order):
+            sources = verified_source_rows(order, plan.payment, lock=lock, fully_refunded=refund is not None)
+            if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in sources):
+                raise ValidationError('已实扣的原资金批次记账单位待核对')
+            full_mixed = any(row.kind != 'PREPAID' for row in sources)
+        else:
+            sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
+                                                       allow_mixed=partial and not fixed)
         principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
-        if requested_hundredths > principal:
+        if requested_hundredths > principal and not full_mixed:
             raise ValidationError('百分位协商实退金额超过原本金')
     if not refund:
         try:
@@ -251,7 +258,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     if selected:
         result['selected_principal'] = {'version': 1, **cycles}
         if principal < paid:
-            result['selected_principal'].update(version=2, principal_hundredths=principal,
+            result['selected_principal'].update(version=3 if full_mixed else 2, principal_hundredths=principal,
                 gift_hundredths=sum(row.amount for row in sources if row.kind == 'GIFT'),
                 compensation_hundredths=sum(row.amount for row in sources if row.kind == 'COMPENSATION'))
         result['sources'] = fingerprint_rows(sources)
@@ -274,13 +281,13 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             'shop_income': plan.shop_income, 'retained_income': retained, 'refund_hundredths': requested_hundredths}
     elif rate or fixed or selected or discounted:
         result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
-                                               'shop_income': plan.shop_income}
+            'shop_income': requested_hundredths - provider_amount if full_mixed else plan.shop_income}
     return result
 
 
 def preview(order, scope, amount, *, lock):
     if not 0 < amount <= order.amount or amount % LEGACY_COIN_UNITS:
-        raise ValidationError('百分位协商退款须为不超过原本金的整数店币')
+        raise ValidationError('百分位协商退款须为不超过原实付的整数店币')
     basis = basis_for(order, lock=lock, refund_amount=amount)
     if scope != [basis['scope']]:
         raise ValidationError('受影响的陪玩与原分账不一致')
