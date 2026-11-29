@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from club_accounts.models import ClubAccount
@@ -185,3 +188,91 @@ class CouponWalletCutoverTests(TransactionTestCase):
             self.assertEqual(denied.status_code, 403, denied.data)
             owned.coupon.refresh_from_db()
             self.assertEqual(owned.coupon.threshold, 57)
+
+    def test_public_claims_replay_only_the_original_scope_while_wallet_writes_are_paused(self):
+        owner, _, left = self.owner(self.left)
+        other, _, right = self.owner(self.right)
+
+        def post(client, coupon):
+            return client.post(f'/api/coupons/{coupon.pk}/claim/', {}, format='json')
+
+        def public_coupon():
+            return Coupon.objects.create(name='隔离公共券', discount_type='DIRECT', amount=20, total_qty=3)
+
+        with store_context(self.left):
+            original = public_coupon()
+            pending = public_coupon()
+            service = make_service(experience_kind='DAILY_VALUE', platform='PC')
+            daily_terms = {'discount_type': 'QUALIFICATION', 'amount': 0, 'experience_kind': 'DAILY_VALUE',
+                           'platform': 'PC', 'service_ids': [service.pk]}
+            daily = Coupon.objects.create(name='隔离日券', **daily_terms)
+            sibling = Coupon.objects.create(name='同平台另一张日券', **daily_terms)
+            new_owner = ClubAccount.objects.create_account(username='cutover-coupon-new-owner', account_type='BOSS')
+            new_token, _ = issue_account_tokens(new_owner)
+            new_client = APIClient(HTTP_HOST=self.hosts[self.left.slug], HTTP_AUTHORIZATION=f'Bearer {new_token}')
+            first = post(left, original).data['data']
+            now = timezone.now()
+            with patch('coupons.claims.timezone', wraps=timezone) as clock:
+                clock.now.return_value = now
+                first_daily = post(left, daily).data['data']
+                original.is_active = False
+                original.save(update_fields=['is_active'])
+                self.assertTrue(pause_wallet_writes('public-coupon-cutover'))
+                replay = post(left, original)
+                self.assertEqual((replay.status_code, replay.data['data']),
+                    (200, {'id': first['id'], 'status': 'DISABLED', 'replayed': True}))
+                self.assertEqual(post(left, daily).data['data']['id'], first_daily['id'])
+                for response in (post(left, sibling), post(new_client, pending)):
+                    self.assertEqual((response.status_code, response.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_WRITE_PAUSED'), response.data)
+                self.assertFalse(Wallet.objects.filter(account=new_owner).exists())
+                self.assertFalse(UserCoupon.objects.filter(coupon__in=[sibling, pending]).exists())
+                self.assertTrue(convert_live_wallets(pause_request_id='public-coupon-cutover')['changed'])
+                clock.now.return_value = now + timedelta(days=1)
+                next_day = post(left, daily)
+                self.assertEqual((next_day.status_code, next_day.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'))
+                self.assertTrue(resume_wallet_writes('public-coupon-cutover', expected_coin_units=100))
+                again = post(left, daily).data['data']
+                self.assertFalse(again['replayed'])
+                self.assertNotEqual(again['id'], first_daily['id'])
+                self.assertEqual(UserCoupon.objects.filter(account=owner, coupon=daily).count(), 2)
+            self.assertFalse(post(new_client, pending).data['data']['replayed'])
+            self.assertEqual(Wallet.objects.get(account=new_owner).coin_units_per_coin, 100)
+            original.refresh_from_db()
+            self.assertEqual(original.claimed_qty, 1)
+
+        with store_context(self.right):
+            self.assertEqual(post(right, public_coupon()).data['code'], 0)
+            self.assertEqual(Wallet.objects.get(account=other).coin_units_per_coin, 10)
+
+    def test_claim_waiting_for_account_does_not_write_after_login_is_disabled(self):
+        owner, _, client = self.owner(self.left)
+        with store_context(self.left):
+            Wallet.objects.create(account=owner)
+            coupon = Coupon.objects.create(name='封禁前领券竞争', amount=10)
+
+            def request_claim():
+                close_old_connections()
+                try:
+                    return client.post(f'/api/coupons/{coupon.pk}/claim/', {}, format='json')
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with transaction.atomic():
+                    account = ClubAccount.objects.select_for_update().get(pk=owner.pk)
+                    pending = worker.submit(request_claim)
+                    deadline = monotonic() + 10
+                    while not mysql_locking_statements(connections[self.left.database_alias],
+                            ClubAccount._meta.db_table, include_shared=True):
+                        if pending.done() or monotonic() >= deadline:
+                            self.fail('领券未锁定并重验账号')
+                        sleep(0.02)
+                    account.is_active = account.can_login = False
+                    account.save(update_fields=['is_active', 'can_login'])
+                denied = pending.result(timeout=10)
+            self.assertEqual(denied.status_code, 400, denied.data)
+            coupon.refresh_from_db()
+            self.assertEqual(coupon.claimed_qty, 0)
+            self.assertFalse(UserCoupon.objects.filter(account=owner, coupon=coupon).exists())
