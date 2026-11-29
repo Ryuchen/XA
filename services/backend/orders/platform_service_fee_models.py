@@ -22,6 +22,7 @@ class PlatformServiceFeeAccrual(models.Model):
     settled_at = models.DateTimeField()
     recorded_at = models.DateTimeField(null=True)
     license_reference = models.CharField(max_length=36, blank=True)
+    settlement_license_reference = models.CharField(max_length=36, blank=True)
     license_terms = models.JSONField(default=dict)
     status = models.CharField(max_length=8, choices=Status.choices)
     review_reason = models.CharField(max_length=32, blank=True)

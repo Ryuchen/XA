@@ -3995,17 +3995,23 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_aligned_addon_refund_freezes_its_original_pending_plan(self):
         self.exercise_first_precise_multi_addon_refund(price=100)
 
+    def test_precise_addon_refund_accrues_each_payment_under_its_own_license(self):
+        self.exercise_first_precise_multi_addon_refund(price=100, renewed_license=True)
+
     def test_precise_multi_addon_full_refund_is_zero_fee_when_own_pending_covers_it(self):
         self.exercise_first_precise_multi_addon_refund(price=100, commission_rate=0, returned=1000)
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
-    def exercise_first_precise_multi_addon_refund(self, *, price, commission_rate=7, returned=400):
+    def exercise_first_precise_multi_addon_refund(self, *, price, commission_rate=7, returned=400, renewed_license=False):
         from stores.db import transaction
 
-        self.authorize_platform_service_fee_store()
+        grants = self.authorize_platform_service_fee_store(renewal_offset=timedelta() if renewed_license else None)
         order, first, buyer, recipient, shop, _, _ = self._buy_precise_addon(commission_rate, addon_price=price)
+        if renewed_license:
+            initial, renewal = grants
+            self.enterContext(self._fee_test_clock(renewal.starts_at + timedelta(minutes=1)))
         second, _, _ = self._buy_second_precise_addon(order, first, buyer)
         original, second_original = price * 10, price * 20
         first_income = original * (100 - commission_rate) // 100
@@ -4052,6 +4058,8 @@ class MaturedSettlementRealTest(APITestCase):
         self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '本次协商结案'}, format='json'))
         self.assertEqual(self.ok(self.client.post(case_path, opening, format='json'))['id'], case['id'])
 
+        if renewed_license:
+            self.enterContext(self._fee_test_clock(renewal.starts_at + timedelta(minutes=2)))
         self.login(self.provider)
         self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
             'completion_image': flow.screenshot(),
@@ -4073,6 +4081,23 @@ class MaturedSettlementRealTest(APITestCase):
                                    second.buyer_transaction_id: second_original // 100})
         self.assertEqual(order.platform_service_fees.get(payment=first.buyer_transaction).status,
                          'NOT_DUE' if returned == original else 'ACCRUED')
+        if renewed_license:
+            main, earlier, later = [order.platform_service_fees.get(payment_id=payment_id) for payment_id in (
+                order.transactions.get(tx_type='PAY').pk, first.buyer_transaction_id, second.buyer_transaction_id)]
+            for fee in (main, earlier):
+                self.assertLess(fee.payment.created_at, renewal.starts_at)
+                self.assertEqual(fee.license_reference, str(initial.pk))
+                self.assertEqual(fee.license_terms['settlement_license']['id'], str(renewal.pk))
+            self.assertLessEqual(renewal.starts_at, later.payment.created_at)
+            self.assertEqual(later.license_reference, str(renewal.pk))
+            self.assertEqual(detail['fee_coin_hundredths'], 41)
+            month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+            self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('VERIFIED', 41))
+            with transaction.atomic():
+                order.platform_service_fees.filter(pk=earlier.pk).update(license_terms=main.license_terms)
+                self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+                transaction.set_rollback(True)
         self.assertFalse(order.platform_service_fees.filter(reversals__isnull=False).exists())
         month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
         period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
@@ -4086,7 +4111,8 @@ class MaturedSettlementRealTest(APITestCase):
                               ['net_coin_hundredths'])
             transaction.set_rollback(True)
         with transaction.atomic():
-            Transaction.objects.filter(pk=second.buyer_transaction_id).update(created_at=refund.created_at)
+            Transaction.objects.filter(pk=second.buyer_transaction_id).update(
+                created_at=refund.created_at + timedelta(microseconds=1))
             self.assertIsNone(self.ok(self.client.get(execute.removesuffix('execute/') + 'execution-receipt/'))
                               ['execution_receipt'])
             transaction.set_rollback(True)
@@ -4387,12 +4413,20 @@ class MaturedSettlementRealTest(APITestCase):
                               ['net_coin_hundredths'])
             transaction.set_rollback(True)
 
-    def authorize_platform_service_fee_store(self):
+    def authorize_platform_service_fee_store(self, **kwargs):
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
         from stores.context import resolve_store
 
         self.store = resolve_store()
-        return PlatformServiceFeeTests.authorize_store(self)
+        return PlatformServiceFeeTests.authorize_store(self, **kwargs)
+
+    def _fee_test_clock(self, instant):
+        from common.mysql_test_support import mysql_settlement_time
+        from stores.db import transaction
+
+        if transaction.get_connection().vendor == 'mysql':
+            return mysql_settlement_time(instant)
+        return patch('django.utils.timezone.now', return_value=instant)
 
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
@@ -4527,13 +4561,19 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))['status'], 'REVIEW')
             transaction.set_rollback(True)
 
+    def test_selected_principal_continuation_accounts_for_actual_partial_refund(self):
+        self.exercise_selected_principal_continuation_fee()
+
+    def test_selected_principal_continuation_keeps_payment_license_after_partial_refund(self):
+        self.exercise_selected_principal_continuation_fee(renewed_license=True)
+
     @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
                        ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
                        NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
-    def test_selected_principal_continuation_accounts_for_actual_partial_refund(self):
+    def exercise_selected_principal_continuation_fee(self, *, renewed_license=False):
         from orders.models import OrderContinuation
 
-        self.authorize_platform_service_fee_store()
+        grants = self.authorize_platform_service_fee_store(renewal_offset=timedelta() if renewed_license else None)
         order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True, before_start=True,
                                                                   selected_principal=True)
         parent = OrderContinuation.objects.get(pk=claim_id).original_order
@@ -4565,6 +4605,9 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertFalse(order.platform_service_fees.exists())
         refund = order.refund_records.get()
         self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin), (2500, 100))
+        if renewed_license:
+            initial, renewal = grants
+            self.enterContext(self._fee_test_clock(renewal.starts_at + timedelta(minutes=1)))
         self.login(self.provider)
         report = ProviderReport.objects.get(order=order, provider=self.provider)
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
@@ -4575,8 +4618,15 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
                          (189000, 186500, 1865))
         self.assertFalse(fee.reversals.exists())
-        self.assertEqual(parent.platform_service_fees.get().fee_coin_hundredths, 100)
+        parent_fee = parent.platform_service_fees.get()
+        self.assertEqual(parent_fee.fee_coin_hundredths, 100)
         self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 1865)
+        if renewed_license:
+            self.assertLess(parent_fee.settled_at, renewal.starts_at)
+            self.assertLess(fee.payment.created_at, renewal.starts_at)
+            self.assertLessEqual(renewal.starts_at, fee.settled_at)
+            self.assertEqual((parent_fee.license_reference, fee.license_reference), (str(initial.pk), str(initial.pk)))
+            self.assertEqual(fee.license_terms['settlement_license']['id'], str(renewal.pk))
 
     def test_vip_continuation_uses_original_split_and_earns_reward_above_threshold(self):
         self.exercise_vip_continuation_fee(price=21000, reward_expected=True)

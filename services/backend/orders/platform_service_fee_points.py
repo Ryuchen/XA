@@ -12,7 +12,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .financial_lock import lock_existing_order_money
 from .models import Order, OrderAddonPayment, OrderPointsRefundSettlement, OrderPointsSettlement, PlatformServiceFeeAccrual
 from .platform_service_fee import (
-    POLICY_VERSION, RATE_BPS, _accrue, _addon_basis, _original_order_basis, _supported_solo_payment, fee_hundredths,
+    RATE_BPS, SUPPORTED_POLICY_VERSIONS, _accrue, _addon_basis, _original_order_basis, _supported_solo_payment, fee_hundredths,
 )
 from .points_service_payment import MARKER, uses_native_payment
 from .points_service_refund import _plan
@@ -115,7 +115,7 @@ def fee_for_settled_points(fee):
                 if verified_order_settlement_display(order) != 'SETTLED':
                     raise ValueError('积分原结算到账待核对')
             if fee.status != PlatformServiceFeeAccrual.Status.REVIEW:
-                if (fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
+                if (fee.policy_version not in SUPPORTED_POLICY_VERSIONS or fee.rate_bps != RATE_BPS
                         or fee_hundredths(net, fee.rate_bps) != fee.fee_coin_hundredths or not accrued_license_matches(fee)):
                     raise ValueError('积分原计提费用待核对')
     except (SettlementError, ValidationError, ValueError):

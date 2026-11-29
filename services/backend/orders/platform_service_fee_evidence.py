@@ -1,16 +1,32 @@
 """Rebuild the original accrual from the payment and service settlement."""
+from datetime import UTC
 from uuid import UUID
 
 from django.conf import settings
+from django.core import signing
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from stores.context import current_store, default_store_slug
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import PlatformServiceFeeAccrual
-from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
+from .platform_service_fee import POLICY_VERSION, RATE_BPS, SUPPORTED_POLICY_VERSIONS, _original_order_basis, fee_hundredths
 from .platform_service_fee_refunds import primary_cash_basis
+
+
+LICENSE_TERMS_SALT = 'orders.platform-service-fee.license-terms.v2'
+
+
+def _license_facts(store_slug, order_id, payment, settled_at, terms):
+    return [store_slug, order_id, payment.pk, payment.created_at.astimezone(UTC).isoformat(),
+            settled_at.astimezone(UTC).isoformat(), terms]
+
+
+def signed_license_terms(store_slug, order_id, payment, settled_at, terms):
+    facts = _license_facts(store_slug, order_id, payment, settled_at, terms)
+    return {**terms, 'signature': signing.Signer(salt=LICENSE_TERMS_SALT).sign_object(facts, compress=True)}
 
 
 def _grant_interval(terms):
@@ -26,6 +42,16 @@ def accrued_license_matches(fee):
         return True
     try:
         terms = fee.license_terms
+        if fee.policy_version == POLICY_VERSION:
+            unsigned = {key: value for key, value in terms.items() if key != 'signature'}
+            store = current_store()
+            slug = store.slug if store else default_store_slug()
+            facts = _license_facts(slug, fee.order_id, fee.payment, fee.settled_at, unsigned)
+            if (terms.get('settlement_license', terms)['id'] != fee.settlement_license_reference
+                    or signing.Signer(salt=LICENSE_TERMS_SALT).unsign_object(terms['signature']) != facts):
+                return False
+        elif fee.policy_version not in SUPPORTED_POLICY_VERSIONS or fee.settlement_license_reference or 'signature' in terms:
+            return False
         if terms['id'] != fee.license_reference:
             return False
         effective, ends = _grant_interval(terms)
@@ -46,7 +72,7 @@ def accrued_license_matches(fee):
             grants.add(grant)
             effective, ends = next_effective, next_end
         return effective <= fee.settled_at < ends
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, signing.BadSignature):
         return False
 
 
@@ -108,9 +134,11 @@ def accrued_amount(fee):
     if fee.cancellation_refund_id:
         from .platform_service_fee_cancellation import accrued_cancellation_amount
 
-        return accrued_cancellation_amount(fee) if fee.policy_version == POLICY_VERSION and fee.rate_bps == RATE_BPS else None
+        return (accrued_cancellation_amount(fee)
+                if fee.policy_version in SUPPORTED_POLICY_VERSIONS and fee.rate_bps == RATE_BPS else None)
     if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
-            or fee.settled_at != order.settled_at or fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
+            or fee.settled_at != order.settled_at or fee.policy_version not in SUPPORTED_POLICY_VERSIONS
+            or fee.rate_bps != RATE_BPS
             or not accrued_license_matches(fee)):
         return None
     recorded = fee.net_original_coin_hundredths

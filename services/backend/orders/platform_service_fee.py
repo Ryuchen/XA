@@ -20,7 +20,9 @@ from .settlement import SettlementError
 
 
 RATE_BPS = 100
-POLICY_VERSION = 'SA01_ORIGINAL_PRICE_V1'
+LEGACY_POLICY_VERSION = 'SA01_ORIGINAL_PRICE_V1'
+POLICY_VERSION = 'SA01_ORIGINAL_PRICE_V2'
+SUPPORTED_POLICY_VERSIONS = (LEGACY_POLICY_VERSION, POLICY_VERSION)
 
 
 def fee_hundredths(original_hundredths, rate_bps=RATE_BPS):
@@ -46,10 +48,13 @@ def _authorization(store, payment, settled_at):
                 return {}, 'LICENSE_UNCONFIRMED'
             if payment.created_at > settled_at:
                 return terms, 'PAYMENT_OUTSIDE_LICENSE'
-            if payment.created_at >= effective_at:
+            same_grant = payment.created_at >= effective_at
+            if same_grant and terms['kind'] != 'RENEW':
                 return terms, ''
             history = continuous_renewal_terms(store, paid_at=payment.created_at, settled_at=settled_at,
                                                settlement_terms=terms)
+            if same_grant:
+                return (terms, '') if history == [terms] else (terms, 'LICENSE_UNCONFIRMED')
             if not history or len(history) < 2:
                 return terms, 'PAYMENT_OUTSIDE_LICENSE'
             evidence = {**history[0], 'settlement_license': history[-1]}
@@ -73,6 +78,7 @@ def _accrue(store, order, payment, settled_at, *, original, net_original, addon_
 
     amount = None
     terms = {}
+    settlement_license_reference = ''
     status = PlatformServiceFeeAccrual.Status.REVIEW
     reason = ''
     if original is None:
@@ -84,18 +90,23 @@ def _accrue(store, order, payment, settled_at, *, original, net_original, addon_
     else:
         terms, reason = _authorization(store, payment, settled_at)
         if not reason:
+            from .platform_service_fee_evidence import signed_license_terms
+
             try:
                 amount = fee_hundredths(net_original)
-                status = PlatformServiceFeeAccrual.Status.ACCRUED
             except ValueError:
                 reason = 'FEE_PRECISION_UNVERIFIED'
+            else:
+                settlement_license_reference = terms.get('settlement_license', terms)['id']
+                terms = signed_license_terms(store.slug, order.pk, payment, settled_at, terms)
+                status = PlatformServiceFeeAccrual.Status.ACCRUED
 
     PlatformServiceFeeAccrual.objects.create(order=order, payment=payment, addon_settlement=addon_settlement,
         cancellation_refund=cancellation_refund,
         original_coin_hundredths=original, net_original_coin_hundredths=net_original,
         fee_coin_hundredths=amount, rate_bps=RATE_BPS,
         policy_version=POLICY_VERSION, settled_at=settled_at, recorded_at=timezone.now(), license_reference=terms.get('id', ''),
-        license_terms=terms, status=status, review_reason=reason)
+        settlement_license_reference=settlement_license_reference, license_terms=terms, status=status, review_reason=reason)
 
 
 def _addon_basis(payment, settled_at):
@@ -427,7 +438,7 @@ def _addon_fee_scope(order, addons, fees, *, mixed_refund_cutoff=None):
         basis = fee.net_original_coin_hundredths
         if basis is None:
             basis = fee.original_coin_hundredths
-        if (fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS or basis is None
+        if (fee.policy_version not in SUPPORTED_POLICY_VERSIONS or fee.rate_bps != RATE_BPS or basis is None
                 or fee.fee_coin_hundredths is None or fee.fee_coin_hundredths * 10_000 != basis * fee.rate_bps):
             return False
     return True

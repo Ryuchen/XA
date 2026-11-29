@@ -34,11 +34,11 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         with store_context(self.store):
             fixture.ProviderAfterSaleStatusTest.setUp(self)
 
-    def settle(self, order_id, *, host_lag=None):
+    def settle(self, order_id, *, host_lag=None, mature_at=None):
         from common.mysql_test_support import mysql_settlement_time
         from stores.db import transaction
 
-        mature_at = timezone.now() + timedelta(hours=73)
+        mature_at = mature_at or timezone.now() + timedelta(hours=73)
         with store_context(self.store):
             mysql = transaction.get_connection().vendor == 'mysql'
             clock = (mysql_settlement_time(mature_at) if mysql
@@ -48,7 +48,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             with clock, host:
                 self.assertTrue(process_order(order_id))
 
-    def authorize_store(self, *, renewal_offset=None, renewal_duration=None):
+    def authorize_store(self, *, renewal_offset=None, renewal_duration=None, initial_duration=None):
         store = self.store
         actor = PlatformAccount.objects.create(username=f'service-fee-owner-{store.slug}',
                                                phone='13800001115', is_phone_verified=True)
@@ -57,7 +57,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         with store_context(store):
             owner = admin('service-fee-store-owner', super_admin=True)
         now = timezone.now()
-        initial_end = now + (timedelta(days=30) if renewal_offset is None else timedelta(days=2))
+        initial_end = now + (initial_duration or timedelta(days=30 if renewal_offset is None else 2))
         license_, code = issue(AccessToken(token), store_slug=store.slug, tier='PRO', kind='INITIAL',
             starts_at=now - timedelta(days=1), ends_at=initial_end, backdate_reason='隔离测试')
         _activate_after_verified_store_auth(store=store, actor_id=owner.pk, code=code)
@@ -266,7 +266,9 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual((original['id'], at_settlement['id']), (str(initial.pk), str(renewal.pk)))
         self.assertEqual((fee.status, fee.fee_coin_hundredths), ('ACCRUED', order.original_amount // 10))
         self.assertEqual(fee.license_reference, str(initial.pk))
-        self.assertEqual(fee.license_terms, {**original, 'settlement_license': at_settlement})
+        self.assertEqual({key: value for key, value in fee.license_terms.items() if key != 'signature'},
+                         {**original, 'settlement_license': at_settlement})
+        self.assertTrue(fee.license_terms['signature'])
         self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, order.shop_income)
         with store_context(self.store), patch('django.utils.timezone.now', return_value=order.settled_at):
             self.assertFalse(process_order(order_id))
@@ -280,6 +282,23 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         fee = Order.objects.get(pk=order_id).platform_service_fees.get()
         self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
                          ('REVIEW', 'PAYMENT_OUTSIDE_LICENSE', None))
+
+    def test_payment_and_settlement_in_renewal_require_its_activation_receipt(self):
+        from common.mysql_test_support import mysql_settlement_time
+        from stores.db import transaction
+
+        _, renewal = self.authorize_store(renewal_offset=timedelta())
+        purchased_at = renewal.starts_at + timedelta(minutes=1)
+        clock = (mysql_settlement_time(purchased_at) if transaction.get_connection().vendor == 'mysql'
+                 else patch('django.utils.timezone.now', return_value=purchased_at))
+        with clock:
+            order_id, _ = self.prepare()
+        renewal.activation_events.update(store_slug='unverified-store')
+        self.settle(order_id, mature_at=purchased_at + timedelta(hours=73))
+        fee = Order.objects.get(pk=order_id).platform_service_fees.get()
+        self.assertLessEqual(renewal.starts_at, fee.payment.created_at)
+        self.assertEqual((fee.status, fee.review_reason, fee.fee_coin_hundredths),
+                         ('REVIEW', 'LICENSE_UNCONFIRMED', None))
 
     def test_renewal_with_conflicting_activation_receipts_keeps_fee_unknown(self):
         _, renewal = self.authorize_store(renewal_offset=timedelta())
@@ -341,13 +360,27 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, order.shop_income)
 
     def test_stored_renewal_evidence_is_required_for_detail_and_period(self):
+        self.assert_stored_renewal_evidence_required(overlaps=False)
+
+    def test_missing_settlement_grant_is_unknown_even_while_payment_grant_has_not_ended(self):
+        self.assert_stored_renewal_evidence_required(overlaps=True)
+
+    def assert_stored_renewal_evidence_required(self, *, overlaps):
+        from orders.platform_service_fee import LEGACY_POLICY_VERSION
         from stores.db import transaction
 
-        self.authorize_store(renewal_offset=timedelta())
+        initial, renewal = self.authorize_store(renewal_offset=-timedelta(days=1) if overlaps else timedelta(),
+                                                initial_duration=timedelta(days=4) if overlaps else None)
         order_id, _ = self.prepare()
         self.settle(order_id)
         order = Order.objects.get(pk=order_id)
         fee = order.platform_service_fees.get()
+        self.assertLess(fee.payment.created_at, renewal.starts_at)
+        self.assertLessEqual(renewal.starts_at, fee.settled_at)
+        if overlaps:
+            self.assertLess(fee.settled_at, initial.ends_at)
+        self.assertEqual(fee.license_reference, str(initial.pk))
+        self.assertEqual(fee.settlement_license_reference, str(renewal.pk))
         role = self.staff.admin_membership.roles.get()
         role.permissions = [*role.permissions, 'order:platform_fee_view']
         role.save(update_fields=['permissions'])
@@ -357,7 +390,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         period = {'month': timezone.localdate(order.settled_at).strftime('%Y-%m')}
         self.assertEqual(self.ok(self.client.get(detail_path))['fee_coin_hundredths'], fee.fee_coin_hundredths)
         self.assertEqual(self.ok(self.client.get(period_path, period))['net_coin_hundredths'], fee.fee_coin_hundredths)
-        for malformed in ({key: value for key, value in fee.license_terms.items() if key != 'settlement_license'},
+        unsigned = {key: value for key, value in fee.license_terms.items() if key != 'signature'}
+        for malformed in (unsigned, {key: value for key, value in fee.license_terms.items() if key != 'settlement_license'},
                           {**fee.license_terms, 'settlement_license': {**fee.license_terms['settlement_license'],
                                                                      'tier': 'BASIC'}}):
             with transaction.atomic():
@@ -365,6 +399,18 @@ class PlatformServiceFeeTests(APITransactionTestCase):
                 self.assertIsNone(self.ok(self.client.get(detail_path))['fee_coin_hundredths'])
                 self.assertIsNone(self.ok(self.client.get(period_path, period))['net_coin_hundredths'])
                 transaction.set_rollback(True)
+        with transaction.atomic():
+            truncated = {key: value for key, value in unsigned.items() if key != 'settlement_license'}
+            order.platform_service_fees.update(policy_version=LEGACY_POLICY_VERSION, license_terms=truncated)
+            self.assertIsNone(self.ok(self.client.get(detail_path))['fee_coin_hundredths'])
+            self.assertIsNone(self.ok(self.client.get(period_path, period))['net_coin_hundredths'])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            order.platform_service_fees.update(policy_version=LEGACY_POLICY_VERSION, license_terms=unsigned,
+                                               settlement_license_reference='')
+            self.assertEqual(self.ok(self.client.get(detail_path))['fee_coin_hundredths'], fee.fee_coin_hundredths)
+            self.assertEqual(self.ok(self.client.get(period_path, period))['net_coin_hundredths'], fee.fee_coin_hundredths)
+            transaction.set_rollback(True)
 
     def test_directory_interface_failure_does_not_roll_back_core_settlement(self):
         self.authorize_store()
@@ -437,7 +483,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         from engagement.confirmation import aftersale_deadline
         from stores.db import transaction
 
-        grants = self.authorize_store(renewal_offset=timedelta() if renewed_license else None)
+        grants = self.authorize_store(renewal_offset=-timedelta(days=1) if renewed_license else None,
+                                      initial_duration=timedelta(days=4) if renewed_license else None)
         self.service.price = 10100
         self.service.save(update_fields=['price'])
         buyer = self.accounts[self.boss.pk]
@@ -517,6 +564,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
                          (101000, 1010, 2))
         if renewed_license:
             original, renewal = grants
+            self.assertLessEqual(renewal.starts_at, fee.settled_at)
+            self.assertLess(fee.settled_at, original.ends_at)
             self.assertEqual(fee.license_reference, str(original.pk))
             self.assertEqual(fee.license_terms['settlement_license']['id'], str(renewal.pk))
         return fee, fee_month.date(), first_of_refund_month.date()
@@ -525,7 +574,24 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.exercise_late_legacy_refund()
 
     def test_late_refund_reuses_the_payment_grant_after_continuous_renewal(self):
-        self.exercise_late_legacy_refund(renewed_license=True)
+        from orders.platform_service_fee_refunds import _adjustment_facts
+        from stores.db import transaction
+
+        fee, _, month = self.exercise_late_legacy_refund(renewed_license=True)
+        url = '/api/admin/orders/platform-service-fees/'
+        query = {'month': month.strftime('%Y-%m')}
+        self.assertEqual(self.ok(self.client.get(url, query))['reversed_coin_hundredths'], 1010)
+        with transaction.atomic():
+            terms = {key: value for key, value in fee.license_terms.items() if key != 'settlement_license'}
+            fee.order.platform_service_fees.update(license_terms=terms)
+            period = self.ok(self.client.get(url, query))
+            self.assertEqual((period['status'], period['reversed_coin_hundredths'], period['pending_refund_order_ids']),
+                             ('REVIEW', None, [fee.order_id]))
+            transaction.set_rollback(True)
+        fee.rate_bps *= 2
+        fee.fee_coin_hundredths *= 2
+        with self.assertRaisesRegex(ValueError, '原计提或付款凭证待核对'):
+            _adjustment_facts(fee, list(fee.order.refund_records.all()))
 
     def test_period_fee_keeps_original_charge_and_separate_actual_refund_month(self):
         from stores.db import transaction

@@ -136,14 +136,14 @@ def _refund_source(fee):
 def _adjustment_facts(fee, refunds):
     from .platform_service_fee_evidence import accrued_license_matches
     from console.payroll_refund_performance import verify_addon_refund_wallet_event
-    from .platform_service_fee import _addon_basis, _original_order_basis, fee_hundredths
+    from .platform_service_fee import RATE_BPS, _addon_basis, _original_order_basis, fee_hundredths
 
     gross = fee.original_coin_hundredths
     basis = fee.net_original_coin_hundredths if fee.net_original_coin_hundredths is not None else gross
     retained = fee.fee_coin_hundredths
     payment = fee.payment
     if (fee.status != PlatformServiceFeeAccrual.Status.ACCRUED or gross is None or basis is None
-            or retained is None or not 0 < fee.rate_bps <= 10_000 or fee.settled_at != fee.order.settled_at
+            or retained is None or fee.rate_bps != RATE_BPS or fee.settled_at != fee.order.settled_at
             or not accrued_license_matches(fee)
             or fee_hundredths(basis, fee.rate_bps) != retained or payment.amount >= 0
             or payment.tx_type != Transaction.TxType.PAY or payment.status != Transaction.Status.SUCCESS
@@ -221,7 +221,7 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
         plan = getattr(fee.order, 'precise_settlement', None)
         if (team or before or discount_proof_required(fee.order, plan) or vip_fee_proof_required(fee.order, fee.payment)
                 or fee.net_original_coin_hundredths != fee.original_coin_hundredths):
-            from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
+            from .platform_service_fee import RATE_BPS, SUPPORTED_POLICY_VERSIONS, _original_order_basis, fee_hundredths
 
             original = _original_order_basis(fee.order)
             basis = fee.net_original_coin_hundredths
@@ -231,7 +231,7 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
                     or primary_cash_basis(fee.payment, fee.settled_at, original, before) != basis):
                 raise ValueError('结算前实退与计提基数不符')
             if fee.status != PlatformServiceFeeAccrual.Status.REVIEW and (
-                    fee.policy_version != POLICY_VERSION or fee.rate_bps != RATE_BPS
+                    fee.policy_version not in SUPPORTED_POLICY_VERSIONS or fee.rate_bps != RATE_BPS
                     or fee_hundredths(basis, fee.rate_bps) != fee.fee_coin_hundredths):
                 raise ValueError('结算前实退款的计提值不符')
         before_ids = {refund.pk for refund in before}
