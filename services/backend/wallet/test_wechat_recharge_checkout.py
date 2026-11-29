@@ -307,7 +307,9 @@ class WeChatRechargeCheckoutTest(APITestCase):
         self.assertFalse(RechargeRecord.objects.exists())
         self.assertFalse(Transaction.objects.exists())
 
-    def test_signed_not_found_allows_same_key_retry_only_before_deadline_after_lease(self):
+    def test_signed_absence_closes_an_expired_original_that_never_exposed_prepay(self):
+        from stores.context import current_store
+
         self.responses.side_effect = TimeoutError
         with self.credentials():
             self.assertEqual(self.checkout().status_code, 202)
@@ -319,9 +321,91 @@ class WeChatRechargeCheckoutTest(APITestCase):
             WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=stale)
             self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'RETRYABLE')
             WeChatRechargeIntent.objects.filter(pk=intent.pk).update(payment_expires_at=stale)
-            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+            self.responses.reset_mock()
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'CLOSED')
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'CLOSED')
+            self.assertEqual(self.checkout().json()['data']['status'], 'CLOSED')
+            self.responses.assert_called_once()
+            self.assertEqual(self.responses.call_args.args[0], 'GET')
             intent.refresh_from_db()
         self.assertIsNone(intent.channel_closed_at)
+        self.assertTrue(intent.channel_close_evidence)
+        self.assertIsNone(self.capabilities().json()['data']['pending'])
+        self.assertNotIn('WECHAT_RECHARGE_ORDER_UNRESOLVED',
+                         {row['code'] for row in closure_obligation_readiness(current_store())['blockers']})
+        self.assertFalse(WeChatRechargeReceipt.objects.exists())
+        self.assertFalse(RechargeRecord.objects.exists())
+        WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=None, payment_expires_at=None,
+                                                                notify_url='')
+        self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+        self.assertIn('WECHAT_RECHARGE_ORDER_UNRESOLVED',
+                      {row['code'] for row in closure_obligation_readiness(current_store())['blockers']})
+        WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=intent.last_submit_at,
+            payment_expires_at=intent.payment_expires_at, notify_url=intent.notify_url)
+        with self.credentials():
+            self.assertEqual(self.notify(self.paid_payload(intent)).status_code, 204)
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'AWAITING_STAFF')
+        self.assertIn('WECHAT_RECHARGE_PENDING',
+                      {row['code'] for row in closure_obligation_readiness(current_store())['blockers']})
+        self.assertFalse(RechargeRecord.objects.exists())
+
+    def test_expired_absence_is_rechecked_when_prepay_arrives_during_query(self):
+        self.responses.side_effect = TimeoutError
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 202)
+            intent = WeChatRechargeIntent.objects.get()
+            stale = timezone.now() - timedelta(minutes=2)
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=stale, payment_expires_at=stale)
+            self.accept({'code': 'ORDER_NOT_EXIST'}, status=404)
+
+            def receive_prepay_then_absence(*args, **kwargs):
+                WeChatRechargeIntent.objects.filter(pk=intent.pk).update(prepay_id='wx-response-after-timeout')
+                return self.responses.return_value
+
+            self.responses.side_effect = receive_prepay_then_absence
+            response = self.client.post(f'{self.path}{intent.pk}/status/', HTTP_HOST='sl.esports.club')
+            self.assertEqual(response.json()['data']['status'], 'PENDING')
+        intent.refresh_from_db()
+        self.assertEqual(intent.prepay_id, 'wx-response-after-timeout')
+        self.assertEqual(intent.channel_close_evidence, '')
+
+    def test_signed_absence_cannot_close_changed_original_merchant_terms(self):
+        self.responses.side_effect = TimeoutError
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 202)
+            intent = WeChatRechargeIntent.objects.get()
+            stale = timezone.now() - timedelta(minutes=2)
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=stale, payment_expires_at=stale)
+            self.accept({'code': 'ORDER_NOT_EXIST'}, status=404)
+
+            def change_original_terms(*args, **kwargs):
+                WeChatRechargeIntent.objects.filter(pk=intent.pk).update(mchid='1234567891')
+                return self.responses.return_value
+
+            self.responses.side_effect = change_original_terms
+            result = self.client.post(f'{self.path}{intent.pk}/status/', HTTP_HOST='sl.esports.club')
+        self.assertEqual(result.json()['data']['status'], 'PENDING')
+        self.assertEqual(WeChatRechargeIntent.objects.get(pk=intent.pk).channel_close_evidence, '')
+
+    def test_expired_original_with_exposed_prepay_stays_pending_after_signed_absence(self):
+        from stores.context import current_store
+
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().json()['data']['status'], 'PAYABLE')
+            intent = WeChatRechargeIntent.objects.get()
+            stale = timezone.now() - timedelta(minutes=2)
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=stale, payment_expires_at=stale)
+            self.accept({'code': 'ORDER_NOT_EXIST'}, status=404)
+            self.responses.reset_mock()
+            result = self.client.post(f'{self.path}{intent.pk}/status/', HTTP_HOST='sl.esports.club')
+            self.assertEqual(result.json()['data']['status'], 'PENDING')
+            self.responses.assert_called_once()
+            self.assertEqual(self.responses.call_args.args[0], 'GET')
+        intent.refresh_from_db()
+        self.assertIsNone(intent.channel_closed_at)
+        self.assertIn('WECHAT_RECHARGE_ORDER_UNRESOLVED',
+                      {row['code'] for row in closure_obligation_readiness(current_store())['blockers']})
 
     def test_original_never_submitted_expires_without_contacting_wechat(self):
         from .wechat_recharge import prepare_recharge

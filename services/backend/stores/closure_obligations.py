@@ -184,6 +184,7 @@ def _read_other_rights(store):
     from wallet.wechat_recharge import RechargeIntentConflict
     from wallet.wechat_recharge_closure import verified_closure_refund
     from wallet.wechat_recharge_external_refunds import external_refund_completed
+    from wallet.wechat_recharge_termination import verified_channel_closure
     from .models import StoreClosureNotice
 
     # MemberBenefitGrant has a claim time but no fulfillment/consumption state.
@@ -197,9 +198,14 @@ def _read_other_rights(store):
         {'id': pk, 'type': 'member_benefit_grant', 'kind': kind, 'quantity': quantity}
         for pk, kind, quantity in rows
     ]
+    exposed = (Q(last_submit_at__isnull=False) | Q(payment_expires_at__isnull=False) | ~Q(prepay_id='')
+               | ~Q(notify_url='') | ~Q(channel_close_evidence='') | ~Q(refund_observation='')
+               | Q(refund_transaction_id__isnull=False))
+    needs_verification = (Q(channel_closed_at__isnull=True) | ~Q(channel_close_evidence='')
+                          | ~Q(refund_observation='') | Q(refund_transaction_id__isnull=False))
     orders = WeChatRechargeIntent.objects.using(store.database_alias).filter(
         Q(channel_receipt__isnull=False, channel_receipt__recharge__isnull=True)
-        | Q(last_submit_at__isnull=False, channel_closed_at__isnull=True, channel_receipt__isnull=True)
+        | (Q(channel_receipt__isnull=True) & exposed & needs_verification)
     ).select_related('channel_receipt__closure_refund').order_by('pk')
     notice = StoreClosureNotice.objects.filter(store_id=store.pk).first()
     blockers = [_store_blocker(store, 'OTHER_RIGHTS_UNVERIFIABLE', 'other_rights')]
@@ -216,6 +222,8 @@ def _read_other_rights(store):
                 pass
             code, resource, pk = 'WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', receipt.pk
         else:
+            if verified_channel_closure(order):
+                continue
             code, resource, pk = 'WECHAT_RECHARGE_ORDER_UNRESOLVED', 'wechat_recharge_intent', order.pk
         facts.append({'id': pk, 'type': resource, 'amount_fen': order.amount_fen})
         blockers.append(_record_blocker(code, resource, pk))

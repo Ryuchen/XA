@@ -28,9 +28,9 @@ from .wechat_recharge_models import WeChatRechargeIntent
 from .wechat_recharge_posting import (
     _verify_posted, _verify_receipt, record_authenticated_refund, register_verified_receipt, verified_refund_observation,
 )
+from .wechat_recharge_termination import LEASE, expired_submission, record_channel_closure, verified_channel_closure
 
 
-LEASE = timedelta(seconds=30)
 PAYMENT_WINDOW = timedelta(minutes=15)
 MIN_SUBMIT_WINDOW = timedelta(seconds=70)
 DESCRIPTION = '门店余额充值'
@@ -104,16 +104,22 @@ def _missing_send_lease(intent):
     return not intent.last_submit_at and bool(intent.prepay_id or intent.notify_url or intent.payment_expires_at)
 
 
+def _closed_reply(intent):
+    if intent.channel_closed_at or intent.channel_close_evidence:
+        return _reply(intent, 'CLOSED' if verified_channel_closure(intent) else 'PENDING')
+
+
 def _pending_for_boss(account):
     rows = WeChatRechargeIntent.objects.filter(buyer=account, buyer_cycle=account.business_cycle).exclude(
-        channel_closed_at__isnull=False, channel_receipt__isnull=True).select_related(
+        channel_closed_at__isnull=False, channel_receipt__isnull=True, channel_close_evidence='',
+        refund_observation='', refund_transaction_id__isnull=True).select_related(
             'channel_receipt__recharge', 'channel_receipt__closure_refund').order_by('-pk')
     for intent in rows.iterator(chunk_size=32):
         try:
-            reply = _receipt_reply(intent)
+            reply = _receipt_reply(intent) or _closed_reply(intent)
         except RechargeIntentConflict:
             reply = None
-        if not reply or reply.data['data']['status'] not in ('POSTED', 'REFUNDED'):
+        if not reply or reply.data['data']['status'] not in ('POSTED', 'REFUNDED', 'CLOSED'):
             return {'id': intent.pk, 'amount_fen': intent.amount_fen, 'client_request_id': intent.client_request_id}
     return None
 
@@ -130,9 +136,9 @@ def staff_recharge_snapshot(intent):
                     'wechat_transaction_id': receipt.transaction_id if receipt else intent.refund_transaction_id}
     except RechargeIntentConflict:
         return {**data, 'status': 'REVIEW'}
-    if intent.channel_closed_at:
+    if verified_channel_closure(intent):
         data['status'] = 'CLOSED'
-    elif not intent.last_submit_at and not _missing_send_lease(intent):
+    elif not intent.last_submit_at and not _missing_send_lease(intent) and not intent.channel_close_evidence:
         data['status'] = 'UNSUBMITTED'
     return data
 
@@ -148,19 +154,15 @@ def _require_current_payer(intent):
 
 def _admit_checkout(request, pk, notify_url, enabled):
     intent = _owned_intent(request.account, pk)
-    if receipt := _receipt_reply(intent):
+    if receipt := _receipt_reply(intent) or _closed_reply(intent):
         return intent, receipt, False
-    if intent.channel_closed_at:
-        return intent, _reply(intent, 'CLOSED'), False
     if not enabled:
         raise MerchantUnavailable('本店暂不受理新的微信支付')
     with transaction.atomic():
         admit_wallet_write()
         intent = _owned_intent(request.account, pk, lock=True)
-        if receipt := _receipt_reply(intent):
+        if receipt := _receipt_reply(intent) or _closed_reply(intent):
             return intent, receipt, False
-        if intent.channel_closed_at:
-            return intent, _reply(intent, 'CLOSED'), False
         if _missing_send_lease(intent):
             return intent, _reply(intent, 'PENDING'), False
         _require_current_payer(intent)
@@ -183,19 +185,15 @@ def _admit_checkout(request, pk, notify_url, enabled):
 
 def _present_checkout(request, intent, protocol):
     intent = _owned_intent(request.account, intent.pk)
-    if receipt := _receipt_reply(intent):
+    if receipt := _receipt_reply(intent) or _closed_reply(intent):
         return receipt
-    if intent.channel_closed_at:
-        return _reply(intent, 'CLOSED')
     if not intent.prepay_id:
         return _reply(intent, 'PENDING')
     with transaction.atomic():
         admit_wallet_write()
         intent = _owned_intent(request.account, intent.pk, lock=True)
-        if receipt := _receipt_reply(intent):
+        if receipt := _receipt_reply(intent) or _closed_reply(intent):
             return receipt
-        if intent.channel_closed_at:
-            return _reply(intent, 'CLOSED')
         _require_current_payer(intent)
         assert_new_activity_allowed(request.store)
         if intent.payment_expires_at <= timezone.now():
@@ -243,7 +241,7 @@ class WeChatRechargeCheckoutView(APIView):
             prepay_id = gateway.create_jsapi(intent.merchant_order_no, DESCRIPTION, intent.amount_fen,
                 intent.openid, intent.notify_url, time_expire=intent.payment_expires_at)['prepay_id']
             WeChatRechargeIntent.objects.filter(pk=intent.pk, last_submit_at=intent.last_submit_at,
-                channel_closed_at__isnull=True, prepay_id='').update(prepay_id=prepay_id)
+                channel_closed_at__isnull=True, channel_close_evidence='', prepay_id='').update(prepay_id=prepay_id)
             return _present_checkout(request, intent, protocol)
         except (WeChatPayOutcomeUnknown, WeChatPayResponseError, WeChatPayInputError):
             return _reply(intent, 'PENDING')
@@ -260,8 +258,10 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
         prior = _receipt_reply(intent)
         if prior and (not refresh_unposted or prior.data['data']['status'] not in ('AWAITING_STAFF', 'PENDING')):
             return prior
-        if not prior and intent.channel_closed_at:
-            return _reply(intent, 'CLOSED')
+        if not prior and (closed := _closed_reply(intent)):
+            if not refresh_unposted or verified_channel_closure(intent):
+                return closed
+            prior = closed
         if not prior and not intent.last_submit_at:
             if _missing_send_lease(intent):
                 return _reply(intent, 'PENDING')
@@ -271,7 +271,7 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
             # A local expiry is conclusive only when this original never reserved a send.
             with transaction.atomic():
                 intent = WeChatRechargeIntent.objects.select_for_update().get(pk=intent.pk)
-                if receipt := _receipt_reply(intent):
+                if receipt := _receipt_reply(intent) or _closed_reply(intent):
                     return receipt
                 if _missing_send_lease(intent):
                     return _reply(intent, 'PENDING')
@@ -285,6 +285,7 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
         protocol, _, _ = load_merchant(store)
         _require_original_merchant(intent, protocol)
         gateway = WeChatPayGateway(protocol)
+        checked_at = timezone.now()
         state = _query_original(intent, gateway)
         if state in ('SUCCESS', 'REFUND'):
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
@@ -292,24 +293,21 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
         if prior:
             return _reply(intent, 'PENDING')
         now = timezone.now()
-        if (state == 'NOTPAY' and intent.payment_expires_at <= now
-                and intent.last_submit_at + LEASE <= now):
+        if state == 'NOTPAY' and expired_submission(intent, checked_at):
             if authorize_close is not None:
                 authorize_close()
             gateway.close_order(intent.merchant_order_no)
             state = 'CLOSED'
-        if state in ('CLOSED', 'REVOKED'):
-            WeChatRechargeIntent.objects.filter(pk=intent.pk, channel_closed_at__isnull=True,
-                last_submit_at=intent.last_submit_at).update(channel_closed_at=now)
-            updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
-            return _receipt_reply(updated) or _reply(updated, 'CLOSED' if updated.channel_closed_at else 'PENDING')
+        if (state in ('CLOSED', 'REVOKED')
+                or (state == 'ABSENT' and not intent.prepay_id and expired_submission(intent, checked_at))):
+            updated = record_channel_closure(intent, state=state, checked_at=checked_at, authorize_close=authorize_close)
+            return _receipt_reply(updated) or _closed_reply(updated) or _reply(updated, 'PENDING')
         if state in ('NOTPAY', 'ABSENT'):
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
-            if receipt := _receipt_reply(updated):
+            if receipt := _receipt_reply(updated) or _closed_reply(updated):
                 return receipt
-            if updated.channel_closed_at:
-                return _reply(updated, 'CLOSED')
-            if updated.last_submit_at == intent.last_submit_at and updated.payment_expires_at > now:
+            if (updated.last_submit_at and updated.last_submit_at == intent.last_submit_at
+                    and updated.payment_expires_at and updated.payment_expires_at > now):
                 if state == 'NOTPAY' and updated.prepay_id:
                     return _reply(updated, 'UNPAID')
                 if (not updated.prepay_id and updated.last_submit_at + LEASE <= now
