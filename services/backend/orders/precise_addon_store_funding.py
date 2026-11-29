@@ -1,4 +1,4 @@
-"""Original cash gap for mixed add-on payments on a fully prepaid ordinary service."""
+"""Original cash gap for mixed add-on payments on an ordinary service."""
 from django.core import signing
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
@@ -111,14 +111,24 @@ def quote(order, intent, plan):
     return terms
 
 
-def _facts(payment, terms):
-    return {**terms, 'payment': payment.pk, 'debit': payment.buyer_transaction_id,
+def _prior_funding_anchor(payment, terms):
+    if 'main_shortfall' in terms:
+        return (recorded_payments(payment.intent.order).filter(buyer_transaction_id__lt=payment.buyer_transaction_id)
+                .select_related('intent__order', 'buyer_transaction__wallet').order_by('buyer_transaction_id').first())
+    return None
+
+
+def _facts(payment, terms, anchor):
+    facts = {**terms, 'payment': payment.pk, 'debit': payment.buyer_transaction_id,
             'actor': payment.operator_id, 'paid_at': payment.paid_at.isoformat(),
             'sources': payment.benefit_terms['mixed_precise_sources']}
+    if anchor:
+        facts['main_funding_anchor'] = [anchor.pk, anchor.buyer_transaction_id, anchor.paid_at.isoformat()]
+    return facts
 
 
 def sign(payment, terms):
-    return signing.dumps(_facts(payment, terms), salt=SALT)
+    return signing.dumps(_facts(payment, terms, _prior_funding_anchor(payment, terms)), salt=SALT)
 
 
 def verify_main_payment(order, plan):
@@ -155,6 +165,7 @@ def verify(payment):
         raise ValidationError('加购原付款凭证待核对')
     if TERMS not in payment.benefit_terms:
         return None
+    from .addon_payment import verify_original_payment
     from .precise_settlement_models import OrderPreciseSettlement
     from .precise_discount_addon_funding import verify_purchase_funding
 
@@ -164,11 +175,16 @@ def verify(payment):
         terms = quote(order, payment.intent, plan) if plan else None
         signed = signing.loads(payment.benefit_terms[TERMS], salt=SALT)
         tx = payment.buyer_transaction
-        if (not terms or signed != _facts(payment, terms) or tx.created_at != payment.paid_at
+        anchor = _prior_funding_anchor(payment, terms) if terms else None
+        if (not terms or signed != _facts(payment, terms, anchor) or tx.created_at != payment.paid_at
                 or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at):
             raise SettlementError('混合加购的原付款或分账与补资凭证不一致')
         verify_main_payment(order, plan)
-        if 'main_shortfall' in terms:
+        if anchor:
+            if anchor.paid_at > payment.paid_at:
+                raise SettlementError('优惠主单的首笔加购付款时点待核对')
+            verify_original_payment(anchor)
+        elif 'main_shortfall' in terms:
             verify_purchase_funding(order, paid_at=payment.paid_at)
     except (SettlementError, ValidationError, signing.BadSignature, KeyError, TypeError, ValueError) as exc:
         raise ValidationError('混合加购的原补资凭证待核对') from exc

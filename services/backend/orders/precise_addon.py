@@ -493,6 +493,7 @@ def verify_purchase(order, intent, wallet, *, lock):
     if not plan:
         raise ValidationError('加购缺少原百分位主单分账')
     fee, funding = _commission_plan(intent, 0)
+    discount_funded = recorded(order)
     already_funded = any(has_funding_terms(row) for row in existing)
     terms = None
     try:
@@ -502,13 +503,15 @@ def verify_purchase(order, intent, wallet, *, lock):
         if existing:
             same_segment = all((row.intent.segment_id, row.intent.provider_id) == (intent.segment_id, intent.provider_id)
                                for row in existing)
-            if group_funding:
+            if discount_funded:
+                matching = bool(terms) and all(has_funding_terms(row) for row in existing)
+            elif group_funding:
                 matching = (bool(terms or _principal_intent(intent))
                             and all(has_funding_terms(row) or principal_group_payment(row) for row in existing))
             else:
                 matching = _principal_intent(intent) and all(_principal_intent(row.intent) for row in existing)
             if ((not same_segment and not team_addons_supported(order, plan))
-                    or not matching or recorded(order) or order.addon_refunds.exists()):
+                    or not matching or order.addon_refunds.exists()):
                 raise ValidationError('继续加购须核对同一履约段的原付款')
         share = _original_provider(order, intent, plan, own_funding=group_funding)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
@@ -516,10 +519,15 @@ def verify_purchase(order, intent, wallet, *, lock):
             if plan.payment.wallet_id != wallet.pk:
                 raise ValidationError('主单原本金来源待核对')
             sources = verify_selected_sources(order, plan.payment, lock=lock)
-            if recorded(order):
+            if discount_funded:
                 if lock:
-                    if not verified_capacity_locked(order).fully_funded:
+                    capacity = verified_capacity_locked(order)
+                    if not already_funded and not capacity.fully_funded:
                         raise ValidationError('请先核对主单足额到账补资')
+                elif already_funded:
+                    from .precise_addon_funding_release import verify_reporting_history
+
+                    verify_reporting_history(order, before=timezone.now(), plan=plan)
                 else:
                     verify_purchase_funding(order)
             elif sources['PREPAID'] != -plan.payment.amount:
