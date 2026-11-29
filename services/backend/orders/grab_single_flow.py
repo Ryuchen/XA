@@ -195,7 +195,7 @@ def _assign(order, state, admission):
     def assign(locked):
         locked.provider, locked.provider_account = profile.user, profile.account
         locked.provider_name_snapshot = profile.display_name or profile.account.nickname or profile.user.nickname or profile.user.username
-        assign_single_grab(locked, state.round)
+        assign_single_grab(locked, state.round, locked_profile=profile)
         from .precise_settlement import capture_grab_winner
         capture_grab_winner(locked, state.round)
         from wallet.refund_recovery_order import enabled as recovery_enabled, reserve, RecoveryIneligible

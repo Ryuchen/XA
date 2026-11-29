@@ -24,6 +24,10 @@ def required_principal(service, plan, amount):
     if (not production_enabled() or not ordinary_settlement_enabled() or seats not in (1, 2) or amount % seats
             or plan['commission_type'] != 'PERCENT'):
         return None
+    if 'staff_level_rules' in plan:
+        from .staff_grab_level_commission import maximum_income
+
+        return maximum_income(plan['staff_level_rules'], amount, seats)
     if plan.get('commission_allocation_pending'):
         return maximum_personal_income(plan.get('game_commission_snapshot'), amount, seats)
     if (not service.commission_override or not plan['commission_override'] or plan['commission_source'] != 'service'
@@ -79,17 +83,31 @@ def personal_commission(order):
     return isinstance(order.funding_terms, dict) and PERSONAL_COMMISSION_KEY in order.funding_terms
 
 
-def needs_shortfall_evidence(order):
+def _deferred_terms(order):
+    from .staff_grab_level_commission import payment_rules
+
     if personal_commission(order):
-        return not order.commission_allocation_pending
+        return order.funding_terms[PERSONAL_COMMISSION_KEY]
+    return payment_rules(order)
+
+
+def deferred_commission(order):
+    from .staff_grab_level_commission import applies
+
+    return personal_commission(order) or applies(order)
+
+
+def needs_shortfall_evidence(order):
+    if deferred_commission(order):
+        return not order.commission_allocation_pending or bool(order.provider_account_id)
     return recorded_shortfall(order) or (
         marked(order) and isinstance(order.funding_confirmation, dict)
         and 'expected_store_funding' in order.funding_confirmation)
 
 
 def _matches_checkout_gap(order, gap):
-    if personal_commission(order):
-        terms = order.funding_terms[PERSONAL_COMMISSION_KEY]
+    if deferred_commission(order):
+        terms = _deferred_terms(order)
         limit = terms.get('maximum_shortfall') if isinstance(terms, dict) else None
         return type(limit) is int and 0 <= gap <= limit
     return order.funding_confirmation.get('expected_store_funding', 0) == gap
@@ -115,7 +133,7 @@ def verified_shortfall(order, plan, *, shares=None, principal=None):
         principal = verify_sources(order, plan.payment)['PREPAID']
     shares = shares if shares is not None else plan.shares.filter(version=0)
     gap = max(0, sum(row.provider_income for row in shares) - principal)
-    dynamic = personal_commission(order)
+    dynamic = deferred_commission(order)
     if not dynamic and not gap and not recorded_shortfall(order) and _matches_checkout_gap(order, 0):
         return 0
     state = latest_round_state(order.pk, seats=order.required_provider_count)
@@ -156,26 +174,39 @@ def verify_personal_shares(order, assignments, *, verify_segments=False):
             raise SettlementError('客服抢单陪玩的原履约档位凭证待核对')
 
 
-def _valid_personal_payment(order, confirmation):
-    terms = order.funding_terms[PERSONAL_COMMISSION_KEY]
+def _valid_deferred_payment(order, confirmation):
+    from .staff_grab_level_commission import SOURCE, applies as uses_levels, maximum_income
+
+    if personal_commission(order) and uses_levels(order):
+        return False
+    terms = _deferred_terms(order)
     if not isinstance(terms, dict) or set(terms) != {'payment_snapshot', 'maximum_shortfall'}:
         return False
     snapshot = terms['payment_snapshot']
     limit = terms['maximum_shortfall']
-    maximum = maximum_personal_income(snapshot, order.amount, order.required_provider_count)
+    if uses_levels(order):
+        maximum = maximum_income(snapshot, order.amount, order.required_provider_count)
+        service_id = snapshot.get('service_id') if isinstance(snapshot, dict) else None
+        source = SOURCE
+    else:
+        maximum = maximum_personal_income(snapshot, order.amount, order.required_provider_count)
+        service_id = snapshot['personal_rules']['service_scope'].get('service_id') if maximum is not None else None
+        source = 'game_commission'
     if (maximum is None or type(limit) is not int or not 0 <= limit <= maximum
-            or order.commission_source != 'game_commission' or order.commission_override
+            or order.commission_source != source or order.commission_override
             or not isinstance(confirmation, dict) or 'expected_store_funding' in confirmation):
         return False
-    scope = snapshot['personal_rules']['service_scope']
     gift, compensation = (confirmation.get(key) for key in ('gift_balance_amount', 'compensation_balance_amount'))
-    if scope.get('service_id') != order.service_id or any(type(value) is not int or value < 0 for value in (gift, compensation)):
+    if service_id != order.service_id or any(type(value) is not int or value < 0 for value in (gift, compensation)):
         return False
     principal = convert_coin_units(order.amount - gift - compensation, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     return principal >= 0 and limit == max(0, maximum - principal)
 
 
 def verify_pending_commission(order):
+    from .staff_grab_level_commission import verify_pending
+
+    verify_pending(order)
     if personal_commission(order) and (
             not order.commission_allocation_pending
             or order.game_commission_snapshot != order.funding_terms[PERSONAL_COMMISSION_KEY]['payment_snapshot']):
@@ -214,8 +245,8 @@ def verify_payment_route(order, payment):
             or confirmation.get('required_provider_count', 1) != seats
             or confirmation.get('service_id') != order.service_id or confirmation.get('payable_amount') != order.amount):
         raise ValidationError('客服抢单的原确认及付款规则待核对')
-    if personal_commission(order):
-        valid = _valid_personal_payment(order, confirmation)
+    if deferred_commission(order):
+        valid = _valid_deferred_payment(order, confirmation)
     else:
         valid = order.commission_source == 'service' and order.commission_override and not order.commission_allocation_pending
     if not valid:

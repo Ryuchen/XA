@@ -297,6 +297,7 @@ def _assign(order, state, team):
     from .state_machine import transition
     from .pricing import club_provider_specs
     from .settlement import build_provider_shares, aggregate_order_split
+    from .staff_grab_level_commission import applies as uses_levels, assign as assign_levels
     from users.models import EscortProfile
     from .models import OrderProvider
     from .points_service_payment import needs_integrated_processing
@@ -317,7 +318,10 @@ def _assign(order, state, team):
                         locked_profile=profiles[account_id])
     people = [profiles[pk] for pk in ids]
     personal_evidence = None
-    if (order.commission_allocation_pending or
+    level_order = uses_levels(order)
+    if level_order:
+        shares = split = None
+    elif (order.commission_allocation_pending or
             (not order.in_service_at and (order.game_commission_snapshot or {}).get('personal_rules'))):
         from .delta_personal_commission import pending_assignment_terms
         shares, split, personal_evidence = pending_assignment_terms(order, people, allow_reassignment=True)
@@ -330,15 +334,16 @@ def _assign(order, state, team):
             order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0)
 
     def assign(current):
+        seat_shares, order_split = assign_levels(current, people) if level_order else (shares, split)
         current.provider, current.provider_account = people[0].user, people[0].account
         current.provider_name_snapshot = people[0].display_name or people[0].account.nickname
         current.escort_mode = Order.EscortMode.DOUBLE
-        current.commission_rate, current.provider_income = split.commission_rate, split.provider_income
-        current.inviter_commission, current.shop_income = split.inviter_commission, split.shop_income
+        current.commission_rate, current.provider_income = order_split.commission_rate, order_split.provider_income
+        current.inviter_commission, current.shop_income = order_split.inviter_commission, order_split.shop_income
         if personal_evidence is not None:
             current.commission_allocation_pending = False
             current.game_commission_snapshot = personal_evidence[0]
-        for index, (profile, share) in enumerate(zip(people, shares)):
+        for index, (profile, share) in enumerate(zip(people, seat_shares, strict=True)):
             OrderProvider.objects.create(order=current, provider=profile.user, provider_account=profile.account,
                 provider_business_cycle=profile.account.business_cycle,
                 provider_name_snapshot=profile.display_name, settlement_base=share.settlement_base,

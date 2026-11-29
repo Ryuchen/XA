@@ -75,7 +75,7 @@ LABELS = {'club_experience':'体验单自动规则','order_grade':'订单档位�
           'club_companion':'陪玩单自动20%','gift':'礼物独立抽成规则',
           'promotion':'活动配置','service':'服务配置','global':'全局订单配置',
           'level':'陪玩等级','manual':'手工派单','order_snapshot':'订单快照',
-          'game_commission':'门店游戏抽成'}
+          'game_commission':'门店游戏抽成','staff_level_default':'陪玩档位或门店默认'}
 
 
 _GAME_PROFILE_UNSET = object()

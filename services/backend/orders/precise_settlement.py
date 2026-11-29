@@ -100,10 +100,13 @@ def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=Fa
         verify_default_sources(order, payment)
     shop_income = principal - sum(row.provider_income for row in shares)
     from .precise_discount_funding import SHORTFALL_KEY, recorded
-    from .staff_grab_funding import capture_shortfall, marked, personal_commission, verify_personal_shares
+    from .staff_grab_funding import capture_shortfall, deferred_commission, marked, personal_commission, verify_personal_shares
+    from .staff_grab_level_commission import applies as uses_levels, verify_shares as verify_levels
     if personal_commission(order):
         verify_personal_shares(order, assignments)
-    if marked(order) and (shop_income < 0 or personal_commission(order)):
+    if uses_levels(order):
+        verify_levels(order, assignments)
+    if marked(order) and (shop_income < 0 or deferred_commission(order)):
         capture_shortfall(order, payment, grab_round, max(0, -shop_income))
     elif shop_income < 0 and (not discount_terms or discount_terms.get(SHORTFALL_KEY) != -shop_income):
         raise SettlementError('百分位原本金不足以覆盖陪玩收益')
@@ -283,6 +286,9 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     from .staff_grab_funding import marked, personal_commission, verified_shortfall, verify_personal_shares, verify_winning_team
     if personal_commission(order):
         verify_personal_shares(order, assignments, verify_segments=True)
+    from .staff_grab_level_commission import applies as uses_levels, verify_shares as verify_levels
+    if uses_levels(order):
+        verify_levels(order, assignments, verify_segments=True)
     team_addons = team_addons_supported(order, plan)
     staff_team = count == 2 and marked(order)
     if staff_team:

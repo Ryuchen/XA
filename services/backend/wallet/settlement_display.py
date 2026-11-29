@@ -224,6 +224,12 @@ def _precise_projection(order):
     return result
 
 
+def _expects_level_settlement(order):
+    from orders.staff_grab_level_commission import applies
+
+    return bool(order.provider_account_id and applies(order))
+
+
 def _precise_refunded_share(order):
     if not hasattr(order, '_display_precise_refunded_share'):
         from orders.precise_negotiation import settled_refund_evidence
@@ -361,6 +367,9 @@ def precise_order_income(order):
                 'shop_income': convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if share else None}
     projection = _precise_projection(order)
     if projection is None:
+        if _expects_level_settlement(order):
+            return {'coin_units_per_coin': COIN_HUNDREDTHS, 'provider_income': None, 'shop_income': None,
+                    'settlement_store_funding': None}
         return None
     plan, shares, addon = projection
     from orders.precise_settlement import shop_amount
@@ -460,6 +469,8 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
                 'posted_at': share.settled_at if known else None}
     projection = _precise_projection(order)
     if projection is None:
+        if _expects_level_settlement(order):
+            return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': None, 'posted_income': None, 'posted_at': None}
         return None
     plan, shares, addon = projection
     share = (next((row for row in shares.values() if row.provider_id == user_id
@@ -532,10 +543,13 @@ def _order_settlement_status(order):
         if data['expected_income'] is None or bool(order.settled_at) != bool(data['posted_at']):
             return REVIEW
         return SETTLED if data['posted_at'] else WAITING
-    precise = _precise_projection(order) if not getattr(order, '_display_order_only', False) else None
+    expects_precision = _expects_level_settlement(order)
+    precise = _precise_projection(order) if expects_precision or not getattr(order, '_display_order_only', False) else None
     if precise is not None:
         plan, shares, _ = precise
         return (SETTLED if plan.finalized_at else WAITING) if shares else REVIEW
+    if expects_precision:
+        return REVIEW
     if not order.settled_at:
         if legacy_customer_settlement_reason(order):
             return REVIEW

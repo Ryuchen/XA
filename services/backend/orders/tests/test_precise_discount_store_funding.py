@@ -2283,11 +2283,19 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_grab_with_mismatched_pending_rules_requires_review(self):
         self._exercise_staff_grab_funding(seats=1, personal=True, damaged_pending=True)
 
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_ordinary_staff_team_uses_level_before_the_store_default(self):
+        self._exercise_staff_grab_funding(seats=2, graded=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_ordinary_staff_single_grab_uses_the_level_at_assignment(self):
+        self._exercise_staff_grab_funding(seats=1, graded=True)
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
-    def _exercise_staff_grab_funding(self, *, seats, personal=False, sufficient=False, damaged_pending=False):
+    def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False, damaged_pending=False):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2298,7 +2306,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         license_ = self.authorize_store()
         paid_amount, expected_income, shortfall, gift = (5500, 5115, 15, 300) if seats == 1 else (2900, 1349, 98, 200)
         incomes = [expected_income] * seats
-        if personal and seats == 2:
+        if (personal or graded) and seats == 2:
             incomes, shortfall, gift = [1349, 1407], 56, 100
         if sufficient:
             shortfall, gift = 0, 100
@@ -2316,6 +2324,18 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.service.billing_provider_count = 1
             self.service.save(update_fields=['price', 'commission_rate', 'commission_override',
                                              'fulfillment_provider_count', 'billing_provider_count'])
+            if graded:
+                from orders.commission import TYPE_KEY
+                from users.models import EscortLevel
+                from wallet.models import COMMISSION_RATE_KEY
+
+                self.service.commission_override = False
+                self.service.commission_policy = 'REGULAR'
+                self.service.save(update_fields=['commission_override', 'commission_policy'])
+                SystemConfig.objects.update_or_create(key=TYPE_KEY, defaults={'value': 'PERCENT'})
+                store_rate, _ = SystemConfig.objects.update_or_create(key=COMMISSION_RATE_KEY, defaults={'value': '3'})
+                level = EscortLevel.objects.create(name='隔离百分之七档位', commission_rate=7)
+                inactive_level = EscortLevel.objects.create(name='隔离即将停用档位', commission_rate=2)
             if personal:
                 from orders.models import GameCategory, GameCommissionProfile
 
@@ -2359,6 +2379,9 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 if personal:
                     profile.qualifications.create(game_category=category, **scope,
                                                   grade=('MASTER', 'LEGEND')[index])
+                if graded and index == 1:
+                    profile.level = inactive_level
+                    profile.save(update_fields=['level'])
                 account.is_openid_bound = True
                 account.openid = f'staff-grab-funding-{account.pk}'
                 account.save(update_fields=['is_openid_bound', 'openid'])
@@ -2375,15 +2398,20 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                          'gift_balance_amount': gift, 'compensation_balance_amount': 100}
             if seats == 2:
                 selection['escort_mode'] = 'DOUBLE'
+            if graded:
+                initial = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', {
+                    'customer_id': self.account.pk, 'service_id': self.service.pk}))
+                self.assertEqual((initial['coin_units_per_coin'], initial['commission_rate'],
+                                  initial['commission_allocation_pending']), (100, None, True))
             quote = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', selection))
             self.assertTrue(quote['balance_sufficient'], quote)
-            self.assertEqual(quote.get('store_funding_required'), None if personal else shortfall)
-            if personal:
+            self.assertEqual(quote.get('store_funding_required'), None if personal or graded else shortfall)
+            if personal or graded:
                 self.assertTrue(quote['commission_allocation_pending'])
                 self.assertIsNone(quote['commission_rate'])
             body = {**selection, 'expected_amount': paid_amount, 'client_request_id': 'staff-grab-with-funding',
                     'boss_confirmation_method': '站内咨询', 'boss_confirmation': f'老板确认赠送 {gift // 100} 店币、赔付一店币'}
-            if personal and seats == 2:
+            if (personal or graded) and seats == 2:
                 from engagement.models import PointFundingLot
 
                 with self.settings(PRECISE_DISCOUNT_STORE_FUNDING_ENABLED=False):
@@ -2414,6 +2442,17 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             with patch.object(open_committed_grab_order, 'delay'):
                 order_id = self.ok(self.admin.post('/api/admin/orders/dispatch/', body, format='json'))['id']
             order = Order.objects.get(pk=order_id)
+            if graded:
+                self.assertTrue(order.commission_allocation_pending)
+                self.assertIsNone(order.provider_income)
+                self.assertNotIn(SHORTFALL_KEY, order.funding_terms)
+                store_rate.value = '52'
+                store_rate.save(update_fields=['value', 'updated_at'])
+                inactive_level.is_active = False
+                inactive_level.save(update_fields=['is_active', 'updated_at'])
+                profile = self.provider_user.escort_profile
+                profile.level = level
+                profile.save(update_fields=['level'])
             if personal:
                 self.assertTrue(order.commission_allocation_pending)
                 self.assertIsNone(order.provider_income)
@@ -2460,6 +2499,18 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertEqual(resolve(order_id), 'ASSIGNED')
             self.assertEqual(dict(order.precise_settlement.shares.values_list('provider_account_id', 'provider_income')),
                              {account.pk: income for (_, account), income in zip(providers, incomes, strict=True)})
+            if graded:
+                level.commission_rate = 66
+                level.save(update_fields=['commission_rate', 'updated_at'])
+                found = self.ok(self.admin.get(f'/api/admin/orders/{order_id}/'))['original_attribution']['financial_capture']
+                self.assertEqual(found['commission_rule_status'], 'VERIFIED')
+                expected_rules = {providers[0][1].pk: ('level', level.pk, 7)}
+                if seats == 2:
+                    expected_rules[providers[1][1].pk] = ('global', store_rate.pk, 3)
+                self.assertEqual({segment['provider']: tuple(segment['commission_rule'][key] for key in ('source', 'id', 'rate'))
+                                  for segment in found['segments']}, expected_rules)
+                recovered = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                self.assertEqual(recovered.data['fundResult']['data']['id'], order_id)
             if personal:
                 self.assertEqual(set(order.providers.values_list('game_commission_snapshot__version', flat=True)), {1})
                 order.refresh_from_db()
@@ -2493,6 +2544,22 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     process_order(order_id)
                 self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
             Order.objects.filter(pk=order_id).update(funding_terms=funding_terms)
+            if graded:
+                from orders.staff_grab_level_commission import PAYMENT_KEY, SEATS_KEY
+
+                damaged_seats = {**funding_terms, SEATS_KEY: funding_terms[SEATS_KEY] + '-不一致'}
+                without_payment = {key: value for key, value in funding_terms.items() if key != PAYMENT_KEY}
+                for damaged in (damaged_seats, without_payment):
+                    Order.objects.filter(pk=order_id).update(funding_terms=damaged)
+                    evidence = self.ok(self.admin.get(f'/api/admin/orders/{order_id}/'))['original_attribution']['financial_capture']
+                    self.assertEqual(evidence['commission_rule_status'], 'REVIEW')
+                    self.assertTrue(all(segment['commission_rule'] is None for segment in evidence['segments']))
+                    self.assertEqual(self.client.get(status_url, **auth).data.get('errorCode'), 'POINTS_FUNDING_REVIEW')
+                Order.objects.filter(pk=order_id).update(funding_terms=damaged_seats)
+                with self.assertRaisesMessage(SettlementError, '原档位或门店默认分账待核对'):
+                    process_order(order_id)
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                Order.objects.filter(pk=order_id).update(funding_terms=funding_terms)
             if personal and shortfall:
                 assignment = order.providers.get(provider_account=providers[-1][1])
                 snapshot = assignment.game_commission_snapshot

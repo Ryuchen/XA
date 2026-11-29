@@ -133,7 +133,7 @@ def snapshot_payment_funding_terms(account_id, paid_at):
 
 
 def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, store_funding_required=0,
-                                   staff_grab=False, staff_personal_limit=None):
+                                   staff_grab=False, staff_personal_limit=None, staff_level_rules=None):
     """Freeze membership terms using the actual payment event's time."""
     _in_transaction()
     if not order.funding_allocations.exists():
@@ -146,7 +146,11 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, stor
         if staff_grab:
             from orders.staff_grab_funding import PERSONAL_COMMISSION_KEY, VERSION_KEY
             order.funding_terms[VERSION_KEY] = 1
-            if staff_personal_limit is not None:
+            if staff_level_rules is not None:
+                from orders.staff_grab_level_commission import PAYMENT_KEY, sign_evidence
+
+                order.funding_terms[PAYMENT_KEY] = sign_evidence(order, PAYMENT_KEY, staff_level_rules)
+            elif staff_personal_limit is not None:
                 order.funding_terms[PERSONAL_COMMISSION_KEY] = {
                     'payment_snapshot': order.game_commission_snapshot, 'maximum_shortfall': staff_personal_limit}
         else:

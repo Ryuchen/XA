@@ -187,7 +187,7 @@ def verified_capacity_locked(order, *, cutoff=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
-    from .staff_grab_funding import needs_shortfall_evidence, personal_commission, verified_shortfall
+    from .staff_grab_funding import deferred_commission, needs_shortfall_evidence, verified_shortfall
 
     if not transaction.get_connection().in_atomic_block or not uses_precise_allocations(order):
         raise PointsFundingPlanError('百分位优惠补资凭证须在本店事务内核对')
@@ -201,7 +201,7 @@ def verified_capacity_locked(order, *, cutoff=None):
             raise PointsFundingPlanError('客服抢单缺少原分账或有效支付')
         try:
             required = verified_shortfall(order, plan)
-            if not required and not personal_commission(order):
+            if not required and not deferred_commission(order):
                 raise SettlementError('客服抢单缺少已经确认的补资缺口')
         except (SettlementError, ValidationError) as exc:
             raise PointsFundingPlanError('客服抢单的原扣款及补资缺口待核对') from exc

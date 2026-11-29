@@ -1555,7 +1555,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from django.db import DatabaseError
 
         from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
-        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
         try:
             rounds = int(request.query_params.get('game_rounds', 1))
             if not 1 <= rounds <= 999:
@@ -1656,16 +1656,19 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         data['commission_policy'] = 'EXPERIENCE' if service.experience_kind else service.commission_policy
         from orders.commission import quote, override_from
         from orders.pricing import PricingError
-        try:
-            data.update(quote(service, pricing.amount, promotion=promotion, override=override_from(request.query_params)))
-        except PricingError as exc:
-            return Response({'code':400,'msg':str(exc)},status=400)
+        from orders.staff_grab_level_commission import quote as staff_level_quote
         snapshot = read_wallet_book() if book_enabled else nullcontext()
         try:
             with snapshot:
                 wallet = (read_addressed_wallet(account=boss, user=None) if book_enabled
                           else get_wallet(account=boss, create=False, bind_missing=False))
                 units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+                try:
+                    override = override_from(request.query_params)
+                    level_plan = staff_level_quote(service) if units == COIN_HUNDREDTHS and not points_quote else None
+                    data.update(level_plan or quote(service, pricing.amount, promotion=promotion, override=override))
+                except PricingError as exc:
+                    return Response({'code': 400, 'msg': str(exc)}, status=400)
                 if (gift or compensation or 'coin_units_per_coin' in request.query_params) and selection_units != units:
                     return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                      'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
@@ -1705,6 +1708,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         data.pop('store_funding_required', None)
                 else:
                     data['funding_selection_enabled'] = False
+                data.pop('staff_level_rules', None)
         except (DatabaseError, ValueError, WalletAddressingError) as exc:
             if book_enabled:
                 return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
@@ -2950,10 +2954,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
         from orders.pricing import club_provider_specs, PricingError
         from orders.commission import resolve, override_from, fixed_specs, snapshot
+        from orders.staff_grab_level_commission import quote as staff_level_quote
         profiles = [account.escort_profile for account, _pu, _item in provider_objs]
         try:
             requested = override_from(request.data)
-            commission_plan = resolve(service,amount,profile=profiles[0] if profiles else None,promotion=promotion,override=requested)
+            level_plan = (staff_level_quote(service) if submitted_units == COIN_HUNDREDTHS and not profiles
+                          and not points_quote and audition_payment is None else None)
+            commission_plan = level_plan or resolve(
+                service, amount, profile=profiles[0] if profiles else None, promotion=promotion, override=requested)
             if commission_plan.get('commission_allocation_pending'):
                 selected_specs = []
             elif commission_plan['commission_type'] == 'FIXED':
@@ -2975,7 +2983,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             and quote_data.get('commission_snapshot') == snapshot(commission_plan))
         points_unavailable = bool(points_quote and not (points_funding_available() or formal_pending_points))
         safe_box_subsidy_basis = 0
-        if (commission_pending and not profiles and service.fulfillment_provider_count == 1
+        if (commission_pending and not level_plan and not profiles and service.fulfillment_provider_count == 1
                 and getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False) and not points_quote):
             from orders.purchase_benefits import vip_safe_box_subsidy_basis
             safe_box_subsidy_basis = vip_safe_box_subsidy_basis(
@@ -2999,7 +3007,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             boss_confirmation_method, boss_confirmation = boss_confirmation_method.strip(), boss_confirmation.strip()
         if commission_pending and (profiles or (amount <= 0 and not zero_pending) or points_unavailable
                 or mixed_unavailable):
-            return Response({'code': 400, 'msg': '三角洲待分配抽成暂仅支持未指定陪玩的普通店币付款'})
+            return Response({'code': 400, 'msg': '待分配抽成暂仅支持未指定陪玩的普通店币付款'})
         personal_game_snapshots = None
         if not commission_pending and commission_plan.get('game_commission_snapshot', {}).get('personal_rules'):
             if not profiles or amount <= 0 or points_unavailable or mixed_unavailable:
@@ -3046,12 +3054,22 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                 from console.payroll_event_barrier import lock_payment_refund_events
                 lock_payment_refund_events()
+            if level_plan:
+                from console.catalog_write_lock import lock_catalog
+
+                lock_catalog()
             referral_lifecycle = getattr(request, '_dispatch_referral_lifecycle', None)
             locked_service = ServiceItem.objects.select_for_update().get(pk=service.pk)
             if (locked_service.game_category_id != service.game_category_id
                     or locked_service.fulfillment_provider_count != service.fulfillment_provider_count
                     or locked_service.billing_provider_count != service.billing_provider_count):
                 return Response({'code': 409, 'msg': '服务资料规则已变化，请重新核对'}, status=409)
+            if level_plan:
+                try:
+                    if staff_level_quote(locked_service) != level_plan:
+                        raise PricingError('档位或门店默认抽成已变化，请刷新后重试')
+                except PricingError as exc:
+                    return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
             from orders.account_fields import lock_and_validate
             try:
                 lock_and_validate(locked_service, game_fields)
@@ -3086,7 +3104,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if reject:
                     return Response({'code': 400, 'msg': reject})
 
-            if getattr(settings, 'GAME_COMMISSION_PAYMENT_ENABLED', False):
+            if getattr(settings, 'GAME_COMMISSION_PAYMENT_ENABLED', False) and not level_plan:
                 from orders.game_commission import lock_and_verify_payment_snapshot
                 try:
                     if commission_pending:
@@ -3362,7 +3380,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if funding_allocated:
                 snapshot_service_funding_terms(order, paid_at=payment.created_at,
                     precise_payment=payment if principal_required is not None else None, staff_grab=principal_required is not None,
-                    staff_personal_limit=staff_shortfall if principal_required is not None and commission_pending else None)
+                    staff_personal_limit=staff_shortfall if principal_required is not None and commission_pending else None,
+                    staff_level_rules={'payment_snapshot': level_plan['staff_level_rules'],
+                                       'maximum_shortfall': staff_shortfall} if level_plan else None)
             if points_quote:
                 from orders.points_service_payment import record_locked
                 record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
@@ -5160,6 +5180,9 @@ class CommissionConfigView(APIView):
         except PricingError as exc:
             return Response({'code':400,'msg':str(exc)})
         with transaction.atomic():
+            from console.catalog_write_lock import lock_catalog
+
+            lock_catalog()
             SystemConfig.objects.update_or_create(key=TYPE_KEY,defaults={'value':mode,'remark':'订单抽成方式；自动策略除外'})
             SystemConfig.objects.update_or_create(key=FIXED_KEY,defaults={'value':str(fixed),'remark':'整单固定抽成；内部账务单位'})
             # Standalone historical/manual reports still use this percentage.

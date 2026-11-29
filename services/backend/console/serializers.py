@@ -679,6 +679,21 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
                         'remainder_denominator': allocation.transfer.original_share_before}
                         for allocation in OrderSegmentTransferBasis.objects.filter(transfer__previous_segment__attribution=row)
                         .select_related('transfer__previous_segment', 'transfer__next_segment').order_by('pk')]}
+                from orders.staff_grab_level_commission import applies as uses_levels, payment_rules, verify_shares
+                if uses_levels(obj) and getattr(self.context.get('view'), 'action', None) == 'retrieve':
+                    from orders.settlement import SettlementError
+
+                    financial = result['financial_capture']
+                    try:
+                        rules = verify_shares(obj, list(obj.providers.order_by('pk')), verify_segments=True)
+                    except SettlementError:
+                        rules = {}
+                    pending = (obj.status == Order.Status.PENDING and obj.commission_allocation_pending
+                               and not obj.provider_account_id and payment_rules(obj))
+                    financial['commission_rule_status'] = 'VERIFIED' if rules else (
+                        'PENDING' if pending else 'REVIEW')
+                    for segment in financial['segments']:
+                        segment['commission_rule'] = rules.get(segment['provider'], {}).get('rule')
         return result
 
     def get_prestart_handoffs(self, obj):

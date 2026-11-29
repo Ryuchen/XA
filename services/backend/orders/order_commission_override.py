@@ -52,11 +52,11 @@ def _verified_payment(order):
             and not payment.reversal_of_id and not payment.reversals.exists())
 
 
-def assign_single_grab(order, round_):
+def assign_single_grab(order, round_, *, locked_profile):
     from .services import sync_single_provider_share
     rule = order.commission_rules.order_by('-version').first()
     if rule is None:
-        sync_single_provider_share(order)
+        sync_single_provider_share(order, locked_profile=locked_profile)
         return
     if not _eligible(order) or not _verified_payment(order) or not order.grabbed_at:
         raise ValueError('订单抽成配置或原付款待核对')
@@ -70,7 +70,7 @@ def assign_single_grab(order, round_):
     order.commission_source = OVERRIDE_SOURCE
     order.save(update_fields=['commission_type', 'commission_fixed', 'commission_rate',
                               'commission_override', 'commission_source'])
-    sync_single_provider_share(order)
+    sync_single_provider_share(order, locked_profile=locked_profile)
     assignment = order.providers.get(provider_account_id=order.provider_account_id, released_at__isnull=True)
     from .settlement import compute_provider_income
     expected = compute_provider_income(order.original_amount, order.commission_type,

@@ -71,7 +71,8 @@ def check_candidate(pool_id, account_id, *, round_id=None, locked_profile=None):
     if marked(order) and not eligible_winner(profile):
         raise GrabAdmissionError('该陪玩当前押金或收款钱包不符合客服选资订单条件')
     snapshot = order.game_commission_snapshot
-    if order.commission_allocation_pending or (
+    from .staff_grab_level_commission import applies as uses_levels
+    if (order.commission_allocation_pending and not uses_levels(order)) or (
             isinstance(snapshot, dict) and snapshot.get('personal_rules')):
         from .delta_personal_commission import resolve_order_candidate
         try:

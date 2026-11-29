@@ -87,24 +87,36 @@ def lock_provider_dispatch(account_ids):
         lock_capacity_rule_for_admission()
 
 
-def sync_single_provider_share(order):
+def sync_single_provider_share(order, *, locked_profile=None):
     """持有订单锁时，绑定本轮单陪的完整份额；拒单后重接也复用冻结价格。"""
     if order.escort_mode != Order.EscortMode.SINGLE or not order.provider_id:
         return
     previous = order.providers.first()
     club_share = None
     personal_evidence = None
+    from .staff_grab_level_commission import applies as uses_levels, assign as assign_level
+
+    level_order = uses_levels(order)
+    if level_order and not order.commission_allocation_pending:
+        if previous and previous.provider_account_id == order.provider_account_id:
+            return
+        raise ValueError('客服抢单的原档位分账尚未接入重新分配')
     if (order.commission_allocation_pending or
             (not order.in_service_at and (order.game_commission_snapshot or {}).get('personal_rules'))):
-        from .delta_personal_commission import pending_assignment_terms
-        profile = EscortProfile.objects.select_for_update().get(account_id=order.provider_account_id)
-        shares, split, evidence = pending_assignment_terms(order, [profile], allow_reassignment=True)
-        club_share, personal_evidence = shares[0], evidence[0]
+        profile = locked_profile or EscortProfile.objects.select_for_update().get(account_id=order.provider_account_id)
+        if level_order:
+            shares, split = assign_level(order, [profile])
+        else:
+            from .delta_personal_commission import pending_assignment_terms
+
+            shares, split, evidence = pending_assignment_terms(order, [profile], allow_reassignment=True)
+            personal_evidence = evidence[0]
+            order.game_commission_snapshot = personal_evidence
+        club_share = shares[0]
         order.commission_rate = split.commission_rate
         order.provider_income = split.provider_income
         order.inviter_commission = split.inviter_commission
         order.shop_income = split.shop_income
-        order.game_commission_snapshot = personal_evidence
         order.commission_allocation_pending = False
         order.save(update_fields=['commission_rate', 'provider_income', 'inviter_commission',
                                   'shop_income', 'game_commission_snapshot', 'commission_allocation_pending'])
