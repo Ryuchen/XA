@@ -238,7 +238,7 @@ type Stats = {
   today_orders: number
   serving: number
   completion_rate: number
-  total_income: number
+  total_income: number | null
   coin_units_per_coin?: CoinUnitsPerCoin
   active_orders: number
   max_concurrent_orders: number

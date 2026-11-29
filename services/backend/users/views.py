@@ -43,7 +43,7 @@ from wallet.models import (
     get_platform_wallet,
 )
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
-from wallet.services import get_wallet, claim_fund_write, peek_fund_write
+from wallet.services import WalletAddressingError, get_wallet, claim_fund_write, peek_fund_write
 from wallet.receipts import fund_success, recover_fund_result
 from common.logging_utils import log_money_event
 from common.media import build_media_url
@@ -665,9 +665,8 @@ class ProviderStatsView(APIView):
 
     INCOME_TREND_DAYS = 7
 
-    def _income_trend(self, incomes, amount):
+    def _income_trend(self, incomes, amount, today):
         """近 N 日陪玩收益趋势（INCOME+SUCCESS 按自然日聚合，缺失日补零）。"""
-        today = timezone.localdate()
         start_date = today - timedelta(days=self.INCOME_TREND_DAYS - 1)
         buckets = {
             (start_date + timedelta(days=i)).isoformat(): 0
@@ -679,10 +678,40 @@ class ProviderStatsView(APIView):
             buckets[row['day'].isoformat()] = row['total'] or 0
         return [{'date': day, 'income': amount} for day, amount in buckets.items()]
 
+    def _income_stats(self, request, today):
+        from django.conf import settings
+
+        unknown = {'total_income': None, 'income_trend': None}
+        try:
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
+            else:
+                wallet = get_wallet(account=request.account, user=request.legacy_user, create=False, bind_missing=False)
+        except WalletAddressingError:
+            return unknown
+        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
+        incomes = Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.INCOME,
+            status=Transaction.Status.SUCCESS) if wallet else Transaction.objects.none()
+        amount = F('amount')
+        if units != LEGACY_COIN_UNITS:
+            amount = Case(When(coin_units_per_coin=LEGACY_COIN_UNITS,
+                               then=F('amount') * (units // LEGACY_COIN_UNITS)),
+                          default=F('amount'), output_field=BigIntegerField())
+        elif incomes.exclude(coin_units_per_coin=LEGACY_COIN_UNITS).exists():
+            return unknown
+        return {
+            'total_income': incomes.aggregate(total=Sum(amount))['total'] or 0,
+            'income_trend': self._income_trend(incomes, amount, today),
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
+        }
+
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
             return Response({'code': 403, 'msg': '仅陪玩可查看'})
+        return self._stats(request)
 
+    @wallet_book_read
+    def _stats(self, request):
         from orders.models import OrderParticipationSegment, OrderProvider
         from orders.services import active_orders_for
         account = request.account
@@ -713,21 +742,6 @@ class ProviderStatsView(APIView):
 
         profile = EscortProfile.objects.filter(account=account).first()
 
-        # 走统一寻址：account 维度查不到时回落 user 维度，
-        # 避免历史上 account 未回填的钱包被当成「没有收入」。
-        wallet = get_wallet(
-            account=request.account, user=request.legacy_user, create=False,
-        )
-        units = wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS
-        incomes = Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.INCOME,
-            status=Transaction.Status.SUCCESS) if wallet else Transaction.objects.none()
-        amount = F('amount')
-        if units != LEGACY_COIN_UNITS:
-            amount = Case(When(coin_units_per_coin=LEGACY_COIN_UNITS,
-                               then=F('amount') * (units // LEGACY_COIN_UNITS)),
-                          default=F('amount'), output_field=BigIntegerField())
-        total_income = incomes.aggregate(total=Sum(amount))['total'] or 0
-
         total_completed = orders.filter(status=Order.Status.COMPLETED).count()
         total_cancelled = orders.filter(status=Order.Status.CANCELLED).count()
         finished = total_completed + total_cancelled
@@ -749,10 +763,8 @@ class ProviderStatsView(APIView):
                 'pending': orders.filter(status=Order.Status.PENDING).count(),
                 'rating_avg': float(profile.rating_avg) if profile else 0,
                 'rating_count': profile.rating_count if profile else 0,
-                'total_income': total_income,
-                **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
+                **self._income_stats(request, today_date),
                 'completion_rate': completion_rate,
-                'income_trend': self._income_trend(incomes, amount),
                 'escort_status': profile.status if profile else EscortProfile.Status.OFFLINE,
             }
         })
