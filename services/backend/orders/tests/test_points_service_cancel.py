@@ -38,6 +38,7 @@ class PointsServiceOwnerCancelTests(TestCase):
         self.assertFalse(OrderPointsRefund.objects.filter(refund__order=self.order).exists())
 
     def test_owner_full_cancel_returns_original_assets_and_coupon_once(self):
+        self.assertEqual(self.client.get('/api/users/checkin/').data['data']['today_spend'], 970)
         coupon = Coupon.objects.create(name='测试金额券', amount=10)
         claim = UserCoupon.objects.create(user=self.user, account=self.account, coupon=coupon,
             order=self.order, status=UserCoupon.Status.USED, restore_on_refund=True)
@@ -57,6 +58,11 @@ class PointsServiceOwnerCancelTests(TestCase):
                          (self.user.pk, self.account.pk, 970))
         receipt = OrderPointsRefund.objects.get(refund=refund)
         self.assertEqual((receipt.coin_units, receipt.points_hundredths, receipt.is_final), (970, 10000, True))
+        self.assertEqual(self.client.get('/api/users/checkin/').data['data']['today_spend'], 0)
+        Transaction.objects.filter(pk=receipt.coin_transaction_id).update(coin_units_per_coin=100)
+        checkin = self.client.get('/api/users/checkin/')
+        self.assertEqual((checkin.status_code, checkin.data.get('errorCode')), (503, 'CHECKIN_SPEND_REVIEW'))
+        Transaction.objects.filter(pk=receipt.coin_transaction_id).update(coin_units_per_coin=10)
         self.assertEqual((claim.status, claim.order_id), ('UNUSED', None))
         self.assertNotEqual(self.client.post(self.url, {'reason':'不再需要'}, format='json').data.get('code'), 0)
         self.assertEqual(Transaction.objects.filter(order=self.order, tx_type='REFUND').count(), 1)

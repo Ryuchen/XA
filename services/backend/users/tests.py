@@ -765,12 +765,15 @@ class CheckinTest(APITestCase):
         self.assertEqual(self.client.post(self.URL).data['msg'], '今日已签到')
         self.assertEqual(CheckinRecord.objects.filter(account=account).count(), 1)
         returned = Transaction.objects.create(wallet=self.wallet, order=order, tx_type='REFUND',
-            coin_units_per_coin=100, amount=10, balance_before=credit.balance_after, balance_after=credit.balance_after + 10)
-        OrderRefund.objects.create(order=order, amount=1, reason='隔离退款净额', customer_transaction=returned)
+            coin_units_per_coin=100, amount=1, balance_before=credit.balance_after, balance_after=credit.balance_after + 1)
+        OrderRefund.objects.create(order=order, amount=0, reason='隔离退款净额', customer_transaction=returned)
         current = self.client.get(self.URL).data['data']
-        self.assertEqual((current['today_spend'], current['today_eligible'], current['today_checked']), (187990, False, True))
+        self.assertEqual((current['today_spend'], current['today_eligible'], current['today_checked']), (187999, False, True))
         self.assertEqual(self.client.post(self.URL).data['code'], 400)
         self.assertEqual(Transaction.objects.filter(wallet=self.wallet, tx_type='REWARD').count(), 1)
+        Transaction.objects.filter(pk=returned.pk).update(balance_after=credit.balance_after + 2)
+        unclear = self.client.get(self.URL)
+        self.assertEqual((unclear.status_code, unclear.data.get('errorCode')), (503, 'CHECKIN_SPEND_REVIEW'))
 
     def test_duplicate_checkin_today_rejected(self):
         make_wallet(self.user, balance=0)

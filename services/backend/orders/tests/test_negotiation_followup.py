@@ -55,6 +55,11 @@ class FollowupPreviewTests(APITestCase):
         self.assertEqual(preview_followup(case.pk, actor=self.staff, refund_units=5000), result)
         boss.refresh_from_db(); player.refresh_from_db()
         self.assertEqual((boss.balance, player.balance, Transaction.objects.count(), self.order.refund_records.count()), before)
+        buyer = self.client_for(self.boss_account)
+        self.assertEqual(buyer.get('/api/users/checkin/').data['data']['today_spend'], 9000)
+        Transaction.objects.filter(pk=receipt.customer_transaction_id).update(status='FAILED')
+        calendar = buyer.get('/api/users/checkin/')
+        self.assertEqual((calendar.status_code, calendar.data.get('errorCode')), (503, 'CHECKIN_SPEND_REVIEW'))
 
     def test_confirmed_terminated_provider_cannot_be_reopened_while_teammate_serves(self):
         from stores.db import transaction

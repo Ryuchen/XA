@@ -21,6 +21,7 @@ from django.db.models.functions import Coalesce, TruncDate
 from django.utils import timezone
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -34,7 +35,7 @@ from orders.models import GameCategory, Order, ServiceItem
 from orders.catalog import skill_service_q, visible_service_q
 from site_messages.utils import create_message
 from wallet.book_snapshot import read_addressed_wallet, wallet_book_read
-from wallet.book_write_gate import admit_wallet_write
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import (
     Transaction,
     get_pass_daily_price,
@@ -1507,7 +1508,56 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
     return gift, amount
 
 
-def _daily_paid_amount(account, target_date, *, units):
+class CheckinSpendReview(APIException):
+    status_code = 503
+    default_code = 'CHECKIN_SPEND_REVIEW'
+    default_detail = '当日实付或退款流水待核对，请稍后刷新签到日历'
+
+
+def _checkin_refund_credit(credit, wallet, order_id, seen, *, addon=False):
+    order_ids = (None, order_id) if addon else (order_id,)
+    if (credit.pk in seen or credit.wallet_id != wallet.pk or credit.order_id not in order_ids
+            or credit.tx_type != Transaction.TxType.REFUND or credit.status != Transaction.Status.SUCCESS
+            or credit.amount <= 0 or credit.balance_after != credit.balance_before + credit.amount
+            or credit.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or credit.reversals.filter(status=Transaction.Status.SUCCESS).exists()):
+        raise CheckinSpendReview()
+    seen.add(credit.pk)
+    return convert_coin_units(credit.amount, credit.coin_units_per_coin, COIN_HUNDREDTHS)
+
+
+def _checkin_main_refunds(refunds, wallet, seen):
+    total = 0
+    for refund in refunds.select_related('customer_transaction', 'points_refund__coin_transaction', 'points_refund__redemption',
+                                         'negotiation_execution__customer_transaction', 'negotiation_execution__proposal__case'):
+        credit = refund.customer_transaction
+        negotiated = getattr(refund, 'negotiation_execution', None)
+        if negotiated is not None:
+            if (negotiated.proposal.case.order_id != refund.order_id or not negotiated.customer_transaction_id
+                    or (credit is not None and credit.pk != negotiated.customer_transaction_id)):
+                raise CheckinSpendReview()
+            credit = negotiated.customer_transaction
+        points_return = getattr(refund, 'points_refund', None)
+        if points_return is not None:
+            if (points_return.redemption.order_id != refund.order_id
+                    or bool(points_return.coin_units) != bool(points_return.coin_transaction_id)
+                    or (credit is not None and credit.pk != points_return.coin_transaction_id)):
+                raise CheckinSpendReview()
+            credit = points_return.coin_transaction
+            if credit is None:
+                continue
+        if credit is None:
+            total += convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+        else:
+            returned = _checkin_refund_credit(credit, wallet, refund.order_id, seen)
+            if points_return is not None and returned != convert_coin_units(
+                    points_return.coin_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+                raise CheckinSpendReview()
+            total += returned
+    return total
+
+
+def _daily_paid_amount(account, target_date, *, wallet):
     """按实际付款日统计服务、礼物和加购的店币实付净额。"""
     tz = timezone.get_current_timezone()
     start = timezone.make_aware(datetime.combine(target_date, time.min), tz)
@@ -1515,7 +1565,7 @@ def _daily_paid_amount(account, target_date, *, units):
     from orders.models import OrderAddonPayment, OrderAddonRefund, OrderRefund
 
     payments = Transaction.objects.filter(
-        wallet__account=account,
+        wallet_id=wallet.pk,
         order__customer_account=account,
         order__business_cycle=account.business_cycle,
         status=Transaction.Status.SUCCESS,
@@ -1532,14 +1582,14 @@ def _daily_paid_amount(account, target_date, *, units):
     )
     order_paid = -sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
                       for row in payments.order_by().values('coin_units_per_coin').annotate(total=Sum('amount')))
-    order_refunded = OrderRefund.objects.filter(
-        order_id__in=Subquery(payments.values('order_id')),
-    ).aggregate(total=Sum('amount'))['total'] or 0
+    seen_refunds = set()
+    order_refunded = _checkin_main_refunds(OrderRefund.objects.filter(
+        order_id__in=Subquery(payments.values('order_id'))), wallet, seen_refunds)
 
     addons = OrderAddonPayment.objects.filter(
         intent__buyer=account,
         intent__order__business_cycle=account.business_cycle,
-        buyer_transaction__wallet__account=account,
+        buyer_transaction__wallet_id=wallet.pk,
         buyer_transaction__status=Transaction.Status.SUCCESS,
         buyer_transaction__tx_type=Transaction.TxType.PAY,
         buyer_transaction__amount__lt=0,
@@ -1551,11 +1601,18 @@ def _daily_paid_amount(account, target_date, *, units):
     addon_paid = -sum(convert_coin_units(row['total'], row['buyer_transaction__coin_units_per_coin'], COIN_HUNDREDTHS)
                       for row in addons.order_by().values('buyer_transaction__coin_units_per_coin')
                       .annotate(total=Sum('buyer_transaction__amount')))
-    addon_refunded = OrderAddonRefund.objects.filter(
+    addon_refunds = OrderAddonRefund.objects.filter(
         payment_id__in=Subquery(addons.values('pk')),
-    ).aggregate(total=Sum('amount'))['total'] or 0
-    refunded = convert_coin_units(order_refunded + addon_refunded, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    return (order_paid + addon_paid - refunded) * units // COIN_HUNDREDTHS
+    ).select_related('buyer_transaction', 'payment__intent')
+    addon_refunded = 0
+    for refund in addon_refunds:
+        if refund.order_id != refund.payment.intent.order_id or not refund.matches_buyer_credit_amount():
+            raise CheckinSpendReview()
+        addon_refunded += _checkin_refund_credit(refund.buyer_transaction, wallet, refund.order_id, seen_refunds, addon=True)
+    spend = order_paid + addon_paid - order_refunded - addon_refunded
+    if spend < 0:
+        raise CheckinSpendReview()
+    return spend * wallet.coin_units_per_coin // COIN_HUNDREDTHS
 
 
 def _sync_makeup_card(progress, rule, today_spend, today, *, units, license_allows_grant):
@@ -1603,39 +1660,64 @@ class CheckinView(APIView):
             checkin_date__month=today.month,
         )
 
-    @transaction.atomic
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅老板可签到'})
+        try:
+            return self._update_calendar(request)
+        except WalletBookWritePaused:
+            from stores.license_benefits import check_new_benefits
+            checkin_license, _ = check_new_benefits('CHECKIN')
+            return self._read_calendar(request, checkin_license)
 
-        rule = _checkin_rule()
-        wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
-        current = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
+    @transaction.atomic
+    def _update_calendar(self, request):
+        admit_wallet_write()
+        return self._calendar(request, allow_writes=True)
+
+    @wallet_book_read
+    def _read_calendar(self, request, checkin_license):
+        return self._calendar(request, allow_writes=False, checkin_license=checkin_license)
+
+    def _calendar(self, request, *, allow_writes, checkin_license=None):
+        if allow_writes:
+            rule = _checkin_rule()
+            wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+            accounts = ClubAccount.objects.select_for_update()
+        else:
+            rule = CheckinRuleConfig.objects.filter(pk=1).first() or CheckinRuleConfig()
+            wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
+            accounts = ClubAccount.objects.all()
+        current = accounts.get(pk=request.account.pk)
         if (current.business_cycle != request.account.business_cycle or not current.license_membership_active):
+            if allow_writes:
+                transaction.set_rollback(True)
             return Response({'code': 409, 'msg': '账号状态已变化，请重新登录后查看签到'}, status=409)
         today = timezone.localdate()
-        progress, created = CheckinMonthProgress.objects.select_for_update().get_or_create(
-            account=request.account,
-            year=today.year,
-            month=today.month,
-            defaults={'user': request.legacy_user},
-        )
+        progress_key = {'account': request.account, 'year': today.year, 'month': today.month}
+        if allow_writes:
+            progress, created = CheckinMonthProgress.objects.select_for_update().get_or_create(
+                **progress_key, defaults={'user': request.legacy_user},
+            )
+        else:
+            progress = CheckinMonthProgress.objects.filter(**progress_key).first() or CheckinMonthProgress()
         records = self._month_records(request.account, today)
         checked_days = sorted(r.checkin_date.day for r in records)
         checked_set = set(checked_days)
         checked_count = len(checked_days)
         today_checked = today.day in checked_set
         units = wallet.coin_units_per_coin
-        today_spend = _daily_paid_amount(request.account, today, units=units)
+        today_spend = _daily_paid_amount(request.account, today, wallet=wallet)
         daily_required = convert_coin_units(rule.daily_spend_required, LEGACY_COIN_UNITS, units)
-        from stores.license_benefits import check_new_benefits
-        checkin_license, _ = check_new_benefits('CHECKIN')
+        if allow_writes:
+            from stores.license_benefits import check_new_benefits
+            checkin_license, _ = check_new_benefits('CHECKIN')
         checkin_allowed = checkin_license == 'ALLOW'
-        card_earned_today = _sync_makeup_card(progress, rule, today_spend, today, units=units,
-                                             license_allows_grant=checkin_allowed)
-        if created and not card_earned_today:
-            from users.notifier import notify_checkin_progress_after_commit
-            notify_checkin_progress_after_commit(progress.year, progress.month)
+        if allow_writes:
+            granted = _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
+            if created and not granted:
+                from users.notifier import notify_checkin_progress_after_commit
+                notify_checkin_progress_after_commit(progress.year, progress.month)
 
         gifts = {gift.checkin_day: gift for gift in CheckinGift.objects.filter(is_active=True)}
         days_in_month = calendar.monthrange(today.year, today.month)[1]
@@ -1675,7 +1757,7 @@ class CheckinView(APIView):
                 'license_status': checkin_license,
                 'makeup_cards': progress.makeup_cards,
                 'max_makeup_cards': rule.max_makeup_cards,
-                'card_earned_today': card_earned_today or today.isoformat() in (progress.card_grant_days or []),
+                'card_earned_today': today.isoformat() in (progress.card_grant_days or []),
                 'makeup_available_days': [
                     day for day in range(1, today.day)
                     if day not in checked_set
@@ -1704,7 +1786,6 @@ class CheckinView(APIView):
                              'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
         if not is_makeup and not checkin_allowed:
             return Response({'code': 403, 'msg': '门店授权暂不允许发放新的签到权益，请联系平台'}, status=403)
-        rule = _checkin_rule()
         full_attendance_just_awarded = False
         notice_cycle = request.account.business_cycle
         recover_notice = (getattr(settings, 'CHECKIN_NOTICE_RECOVERY_ENABLED', False)
@@ -1712,10 +1793,13 @@ class CheckinView(APIView):
 
         try:
             with transaction.atomic():
+                admit_wallet_write()
+                rule = _checkin_rule()
                 wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
                 units = wallet.coin_units_per_coin
                 current = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
                 if (current.business_cycle != request.account.business_cycle or not current.license_membership_active):
+                    transaction.set_rollback(True)
                     return Response({'code': 409, 'msg': '账号状态已变化，请重新登录后签到'}, status=409)
                 today = timezone.localdate()
                 progress, _ = CheckinMonthProgress.objects.select_for_update().get_or_create(
@@ -1736,7 +1820,7 @@ class CheckinView(APIView):
                         return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
                                          'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
                     return Response({'code': 403, 'msg': '门店授权暂不允许发放新的签到权益，请联系平台'}, status=403)
-                today_spend = _daily_paid_amount(request.account, today, units=units)
+                today_spend = _daily_paid_amount(request.account, today, wallet=wallet)
                 _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
 
                 if is_makeup:
@@ -1800,6 +1884,9 @@ class CheckinView(APIView):
                     full_attendance_just_awarded = True
                 from users.notifier import notify_checkin_progress_after_commit
                 notify_checkin_progress_after_commit(progress.year, progress.month)
+        except WalletBookWritePaused:
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_WRITE_PAUSED',
+                             'msg': '门店钱包正在切换记账单位，请稍后刷新签到日历'}, status=503)
         except IntegrityError:
             return Response({'code': 400, 'msg': '该日期已签到'})
 

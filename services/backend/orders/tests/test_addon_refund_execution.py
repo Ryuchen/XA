@@ -34,14 +34,22 @@ class AddonRefundExecutionTests(TestCase):
         return self.fixture.staff_url + f'{proposal_id}/execute/'
 
     def test_confirmed_refunds_restore_original_sources_and_deduct_pending_earnings_once(self):
+        buyer = self.fixture.fixture.client
+        checkin_before = buyer.get('/api/users/checkin/').data['data']['today_spend']
         first_url = self.approve('refund-one', 500)
         before = self.fixture.staff.get(self.fixture.staff_url)
         self.assertEqual(before.status_code, 200, before.data)
         self.assertIsNone(before.data['data'][0]['execution_receipt'])
         first = self.fixture.staff.post(first_url, {}, format='json')
         self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(buyer.get('/api/users/checkin/').data['data']['today_spend'], checkin_before - 500)
         self.assertTrue(first.data['data']['refund_executed'])
         refund = OrderAddonRefund.objects.get()
+        self.assertEqual(refund.buyer_coin_units_per_coin, 10)
+        Transaction.objects.filter(pk=refund.buyer_transaction_id).update(coin_units_per_coin=100)
+        checkin = buyer.get('/api/users/checkin/')
+        self.assertEqual((checkin.status_code, checkin.data.get('errorCode')), (503, 'CHECKIN_SPEND_REVIEW'))
+        Transaction.objects.filter(pk=refund.buyer_transaction_id).update(coin_units_per_coin=10)
         receipt = {'refund_id': refund.pk, 'buyer_transaction_id': refund.buyer_transaction_id,
                    'amount_raw': 500, 'executed_at': refund.created_at}
         self.assertEqual(first.data['data']['execution_receipt'], receipt)
