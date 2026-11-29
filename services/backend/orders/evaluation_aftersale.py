@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from django.db.models import Q
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from engagement.confirmation import aftersale_deadline
 from stores.db import transaction
@@ -10,6 +11,16 @@ from users.models import EscortProfile
 from .aftersale import append_history, notify_aftersale_reports, schedule_aftersale_notices
 from .aftersale_scope import applies_to
 from .models import AfterSale, Order
+from .refunds import sample_service_aftersale_opening, uses_service_aftersale_clock
+
+
+def _sample_service_opening(order):
+    from wallet.settlement_clocks import ClockUnavailable
+
+    try:
+        return sample_service_aftersale_opening(order)
+    except ClockUnavailable as exc:
+        raise ValidationError('门店时钟暂不可用，请按原请求编号重试') from exc
 
 
 def register_low_rating(evaluation, order):
@@ -24,8 +35,13 @@ def register_low_rating(evaluation, order):
     from . import precise_discount_aftersale
     from .precise_discount_funding import allocation_started
     funded_opening = case is None and precise_discount_aftersale.applies(order)
-    before_deadline = (precise_discount_aftersale.accepts_new_case(order) if funded_opening
-                       else bool(deadline and timezone.now() < deadline and not allocation_started(order)))
+    service_clock = not funded_opening and uses_service_aftersale_clock(order)
+    if funded_opening:
+        before_deadline = precise_discount_aftersale.accepts_new_case(order)
+    elif service_clock:
+        before_deadline = _sample_service_opening(order) is not None and not allocation_started(order)
+    else:
+        before_deadline = bool(deadline and timezone.now() < deadline and not allocation_started(order))
     if before_deadline and case:
         # A returned provider has a new segment; a prior confirmed segment is
         # closed without excluding the later independently performed work.
@@ -96,6 +112,12 @@ def register_low_rating(evaluation, order):
         accounts = {account_id for _, account_id in participants if account_id}
         list(EscortProfile.objects.select_for_update().filter(
             Q(user_id__in=users) | Q(account_id__in=accounts)).order_by('pk'))
+        opened_at = _sample_service_opening(order) if service_clock else None
+        if service_clock and opened_at is None:
+            evaluation.low_rating_aftersale_state = 'EXPIRED'
+            evaluation.low_rating_aftersale = None
+            evaluation.save(update_fields=['low_rating_aftersale_state', 'low_rating_aftersale'])
+            return
         scope = [target] if target and order.service_clock_version is not None else None
         already_affected = bool(case and case.status == 'OPEN' and applies_to(case, target))
         if (closed_accounts or closed_segments) and not scope:
@@ -122,6 +144,9 @@ def register_low_rating(evaluation, order):
                              affected_provider_account_ids=scope,
                              affected_segment_ids=target_segments)
             case.save()
+            if opened_at is not None and case.created_at != opened_at:
+                AfterSale.objects.filter(pk=case.pk).update(created_at=opened_at)
+                case.created_at = opened_at
             append_history(case)
             if opening_clock:
                 precise_discount_aftersale.append_opening_evidence(case, opening_clock)
@@ -132,7 +157,7 @@ def register_low_rating(evaluation, order):
             if not case.history:
                 append_history(case)
             case.status, case.reason, case.resolution = 'OPEN', '老板提交低星评价，请客服核实', ''
-            case.operator, case.resolved_at, case.created_at = None, None, timezone.now()
+            case.operator, case.resolved_at, case.created_at = None, None, opened_at or timezone.now()
             case.account_id = evaluation.customer_account_id
             case.client_request_id = f'low-rating:{evaluation.pk}'
             case.affected_provider_account_ids = scope
@@ -155,7 +180,7 @@ def register_low_rating(evaluation, order):
                 case.affected_segment_ids = sorted(set(case.affected_segment_ids + target_segments))
         case.history = [*case.history, {'event': 'LOW_RATING', 'evaluation_id': evaluation.pk,
             'provider_account_id': target, 'status': case.status, 'reason': '新增低星评价',
-            'created_at': timezone.now().isoformat(), 'client_request_id': ''}]
+            'created_at': (opened_at or timezone.now()).isoformat(), 'client_request_id': ''}]
         if reopened_for_other:
             case.save()
         else:

@@ -276,7 +276,8 @@ class AfterSaleView(APIView):
                                  'msg':'已有售后处理中。本次说明未提交，请查看已有申请，或联系客服补充说明。'}, status=409)
         from . import precise_discount_aftersale
         funded_case = precise_discount_aftersale.applies(order)
-        eligible = (precise_discount_aftersale.accepts_new_case(order) if funded_case else can_request_aftersale(order))
+        eligible = (precise_discount_aftersale.accepts_new_case(order) if funded_case
+                    else can_request_aftersale(order, defer_store_clock=True))
         if not eligible:
             raise serializers.ValidationError('订单已结束售后期或不符合售后条件')
         validate_scope(order, scope)
@@ -305,6 +306,7 @@ class AfterSaleView(APIView):
         list(EscortProfile.objects.select_for_update().filter(
             Q(user_id__in=users) | Q(account_id__in=accounts)).order_by('pk'))
         opening_clock = None
+        opened_at = None
         if funded_case:
             from wallet.settlement_clocks import ClockUnavailable
 
@@ -314,6 +316,17 @@ class AfterSaleView(APIView):
                 return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
             if opening_clock is None:
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
+        else:
+            from .refunds import sample_service_aftersale_opening, uses_service_aftersale_clock
+            if uses_service_aftersale_clock(order):
+                from wallet.settlement_clocks import ClockUnavailable
+
+                try:
+                    opened_at = sample_service_aftersale_opening(order)
+                except ClockUnavailable:
+                    return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                if opened_at is None:
+                    raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         if existing:
             row = existing
             if not row.history:
@@ -328,6 +341,9 @@ class AfterSaleView(APIView):
         row.affected_segment_ids = segments
         row.addon_payment_id = None
         row.save()
+        if opened_at is not None and row.created_at != opened_at:
+            AfterSale.objects.filter(pk=row.pk).update(created_at=opened_at)
+            row.created_at = opened_at
         append_history(row)
         if opening_clock:
             precise_discount_aftersale.append_opening_evidence(row, opening_clock)

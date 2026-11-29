@@ -583,6 +583,61 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(shop.balance, 210)
 
     @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_aftersale_uses_store_clock_after_one_or_both_seats_are_paid(self):
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, second, _ = self._selected_two_person_order()
+        order.refresh_from_db()
+        for index, provider in enumerate((self.provider, second), start=1):
+            self._approve_precise_report(order, provider)
+            confirm_due_consumption()
+            self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), index)
+            order.refresh_from_db()
+            self.assertEqual(bool(order.settled_at), index == 2)
+            self.login(self.boss)
+            with patch('orders.refunds.timezone.now', return_value=order.completed_at - timedelta(seconds=1)):
+                path = f'/api/orders/orders/{order.pk}/'
+                response = self.client.post(path + 'aftersale/', {
+                    'reason': '申请核对已入账服务', 'client_request_id': f'lagging-clock-{index}',
+                }, format='json')
+                self.assertNotEqual(response.data['code'], 0, response.data)
+            self.assertFalse(order.aftersales.exists())
+        from orders.models import Evaluation
+        with patch('orders.refunds.timezone.now', return_value=order.completed_at - timedelta(seconds=1)):
+            self.ok(self.client.post('/api/orders/evaluate/', {
+                'order_id': order.pk, 'provider_account_id': self.accounts[self.provider.pk].pk,
+                'score': 1, 'skill_score': 5, 'attitude_score': 5, 'communication_score': 5,
+            }, format='json'))
+        evaluation = Evaluation.objects.get(order=order)
+        self.assertEqual((evaluation.low_rating_aftersale_state, evaluation.low_rating_aftersale_id), ('EXPIRED', None))
+        self.assertFalse(order.aftersales.exists())
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_aftersale_records_store_opening_despite_application_clock_skew(self):
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 1, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, _, _ = self._selected_two_person_order()
+        order.refresh_from_db()
+        self.login(self.boss)
+        path = f'/api/orders/orders/{order.pk}/aftersale/'
+        body = {'reason': '期内确认本次服务', 'client_request_id': 'database-clock-opening'}
+        with patch('orders.refunds.timezone.now', return_value=order.completed_at - timedelta(seconds=1)):
+            opened = self.ok(self.client.post(path, body, format='json'))
+            self.assertEqual(self.ok(self.client.post(path, body, format='json')), opened)
+        case = order.aftersales.get()
+        self.assertGreaterEqual(case.created_at, order.completed_at)
+        self.assertLess(case.created_at, order.completed_at + timedelta(hours=1))
+        self.assertEqual(case.history[0]['created_at'], case.created_at.isoformat())
+
+    @skipUnlessDBFeature('has_select_for_update')
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_team_platform_fee_accrues_once_after_both_seats(self):
         from stores.db import transaction

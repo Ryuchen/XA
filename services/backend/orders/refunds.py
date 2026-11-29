@@ -238,7 +238,25 @@ def negotiated_aftersale_blocks_completion(order):
             and any(row.status == 'OPEN' for row in order.aftersales.all()))
 
 
-def can_request_aftersale(order):
+def uses_service_aftersale_clock(order):
+    if order.status != Order.Status.COMPLETED or order.is_gift_snapshot or order.service_clock_version is None:
+        return False
+    from .precise_negotiation import applies
+    return applies(order)
+
+
+def sample_service_aftersale_opening(order):
+    from engagement.confirmation import aftersale_deadline
+    from wallet.settlement_clocks import sample
+
+    cutoff = aftersale_deadline(order)
+    if not cutoff or order.settled_at:
+        return None
+    opened = sample(fresh=True).at
+    return opened if order.completed_at <= opened < cutoff else None
+
+
+def can_request_aftersale(order, *, defer_store_clock=False):
     if (getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False) and order.amount == 0 and order.status == 'IN_SERVICE'
             and order.payment_status == 'PAID'):
         from .models import OrderPlatformSubsidy
@@ -259,6 +277,15 @@ def can_request_aftersale(order):
         try:
             return (precise_discount_aftersale.accepts_new_case(order)
                     and precise_discount_aftersale.sample_opening(order) is not None)
+        except ClockUnavailable:
+            return False
+    if uses_service_aftersale_clock(order):
+        if defer_store_clock:
+            return not order.settled_at
+        from wallet.settlement_clocks import ClockUnavailable
+
+        try:
+            return sample_service_aftersale_opening(order) is not None
         except ClockUnavailable:
             return False
     from engagement.confirmation import aftersale_deadline
