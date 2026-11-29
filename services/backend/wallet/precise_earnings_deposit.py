@@ -2,8 +2,9 @@
 from django.conf import settings
 from django.db.models import Q
 
-from .models import PreciseEarningsDeposit, Transaction
-from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from .models import PreciseEarningsDeposit, Transaction, get_platform_wallet
+from .money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
+                    coin_amount_limit, convert_coin_units)
 
 
 _POSTING_RELATIONS = (
@@ -18,27 +19,104 @@ def _valid_transaction(tx, kind, units=COIN_HUNDREDTHS):
             and tx.balance_before + tx.amount == tx.balance_after and not tx.reversals.exists())
 
 
+def post_deferred_earnings_deposit(hold, source, profile, wallet, repaid):
+    """Post the ordinary deduction after this release's refund repayment."""
+    from .deposit_cycle import deposit_cycle
+
+    percent = hold.deferred_deposit_percent
+    target = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    paid_before = profile.deposit_paid_hundredths
+    amount = min((source.amount - repaid) * percent // 100, max(target - paid_before, 0))
+    if not amount:
+        return
+    platform = get_platform_wallet(for_update=True)
+    if (not platform.is_active or platform.coin_units_per_coin != COIN_HUNDREDTHS
+            or wallet.balance < amount or platform.balance + amount > coin_amount_limit(COIN_HUNDREDTHS)):
+        raise ValueError('延后收益抵扣的押金余额待核对')
+    cycle = deposit_cycle(profile, increase=True)
+    paid_after = paid_before + amount
+    same_facts = {'order_id': source.order_id, 'coin_units_per_coin': COIN_HUNDREDTHS,
+                  'deposit_owner_id': profile.account_id, 'deposit_business_cycle': cycle}
+    hold.deferred_deposit_debit = Transaction.objects.create(wallet=wallet, tx_type=Transaction.TxType.DEPOSIT,
+        amount=-amount, balance_before=wallet.balance, balance_after=wallet.balance - amount,
+        remark=f'订单净收益抵扣押金（{percent}%，延后处理）', **same_facts)
+    hold.deferred_deposit_credit = Transaction.objects.create(wallet=platform, tx_type=Transaction.TxType.DEPOSIT_INCOME,
+        deposit_pair=hold.deferred_deposit_debit, amount=amount,
+        balance_before=platform.balance, balance_after=platform.balance + amount,
+        remark='订单净收益抵扣押金', **same_facts)
+    if hold.deferred_deposit_debit.created_at < source.created_at:
+        Transaction.objects.filter(pk__in=(hold.deferred_deposit_debit_id, hold.deferred_deposit_credit_id)).update(
+            created_at=max(source.created_at, hold.deferred_deposit_credit.created_at))
+    wallet.balance -= amount
+    wallet.save(update_fields=['balance'])
+    platform.balance += amount
+    platform.save(update_fields=['balance'])
+    profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(paid_after, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+    profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths', 'deposit_business_cycle'])
+    PreciseEarningsDeposit.objects.create(income_transaction=hold.income_transaction,
+        provider_transaction=hold.deferred_deposit_debit, store_transaction=hold.deferred_deposit_credit,
+        profile=profile, account_business_cycle=cycle, income_percent=percent,
+        deposit_required=target, paid_before=paid_before, paid_after=paid_after)
+
+
 def verify_earnings_deposit(posting):
     income, debit, credit = posting.income_transaction, posting.provider_transaction, posting.store_transaction
     amount = posting.paid_after - posting.paid_before
     cycle = posting.account_business_cycle
     order = income.order
+    source, repaid = income, 0
+    if income.coin_units_per_coin == LEGACY_COIN_UNITS:
+        source, repaid = _deferred_income_source(posting)
     if (not order or not income.wallet.account_id or amount <= 0 or not cycle
             or income.wallet.account_id != posting.profile.account_id or income.wallet.user_id != posting.profile.user_id
             or order.service_deposit_percent != posting.income_percent
-            or amount != min(income.amount * posting.income_percent // 100, posting.deposit_required - posting.paid_before)
+            or amount != min((source.amount - repaid) * posting.income_percent // 100,
+                             posting.deposit_required - posting.paid_before)
             or any(row.order_id != order.pk or row.deposit_owner_id != income.wallet.account_id
                    or row.deposit_business_cycle != cycle for row in (debit, credit))
             or debit.wallet_id != income.wallet_id or debit.amount != -amount or credit.amount != amount
             or credit.wallet.account_id or not credit.wallet.user
             or credit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-            or not income.pk < debit.pk < credit.pk or credit.deposit_pair_id != debit.pk
-            or debit.balance_before != income.balance_after
-            or not _valid_transaction(income, Transaction.TxType.INCOME)
+            or not source.pk < debit.pk < credit.pk or credit.deposit_pair_id != debit.pk
+            or debit.balance_before != source.balance_after - repaid
+            or not _valid_transaction(income, Transaction.TxType.INCOME, income.coin_units_per_coin)
             or not _valid_transaction(debit, Transaction.TxType.DEPOSIT)
             or not _valid_transaction(credit, Transaction.TxType.DEPOSIT_INCOME)):
         raise ValueError('收益抵扣押金的原收益或配对流水待核对')
     return amount
+
+
+def _deferred_income_source(posting):
+    from .income import verify_converted_release
+    from .models import IncomeHold, RefundDepositIncomeApplication
+    from .refund_deposit import verify_income_repayment
+
+    hold = IncomeHold.objects.filter(income_transaction=posting.income_transaction).select_related(
+        'income_transaction', 'freeze_transaction', 'release_transaction').first()
+    debit, credit = posting.provider_transaction, posting.store_transaction
+    if (not hold or not hold.released_at or hold.cancelled_at
+            or hold.account_business_cycle != posting.account_business_cycle
+            or hold.deferred_deposit_percent != posting.income_percent
+            or (hold.deferred_deposit_debit_id, hold.deferred_deposit_credit_id) != (debit.pk, credit.pk)):
+        raise ValueError('单抵押金的原冻结、解冻与配对凭证待核对')
+    verify_converted_release(hold)
+    source = hold.release_transaction
+    if not source.created_at <= debit.created_at <= credit.created_at:
+        raise ValueError('单抵押金的解冻时钟待核对')
+    application = RefundDepositIncomeApplication.objects.filter(source_transaction=source).first()
+    if not application:
+        return source, 0
+    total = 0
+    for row in application.repayments.order_by('provider_transaction_id'):
+        if (row.deficit.account_business_cycle != hold.account_business_cycle
+                or not source.pk < row.provider_transaction_id < row.store_transaction_id < debit.pk
+                or row.provider_transaction.balance_before != source.balance_after - total):
+            raise ValueError('单抵押金的先行退款补差待核对')
+        total += verify_income_repayment(row, credit.wallet)
+    if (application.profile_id != posting.profile_id or application.account_id != source.wallet.account_id
+            or application.available_amount != source.amount or application.applied_amount != total):
+        raise ValueError('单抵押金的先行退款补差待核对')
+    return source, total
 
 
 def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), later_addon_debits=(), before=None):
@@ -50,7 +128,8 @@ def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), lat
     postings = (PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
                 .select_related(*_POSTING_RELATIONS))
     if before is not None:
-        postings = postings.filter(Q(income_transaction__created_at__lt=before)
+        postings = postings.filter(Q(income_transaction__coin_units_per_coin=COIN_HUNDREDTHS,
+                                      income_transaction__created_at__lt=before)
             | Q(provider_transaction__created_at__lt=before) | Q(store_transaction__created_at__lt=before))
     movements = set(verified_addon_debits)
     for posting in postings:
@@ -109,34 +188,61 @@ def verify_deposit_refund_pair(refund, credit, *, account_id, cycle, units=COIN_
     return refund.amount
 
 
-def verify_earnings_deposit_balance(profile, wallet, store_wallet):
+def verify_earnings_deposit_balance(profile, wallet, store_wallet, *, lock=True):
     """Reconcile the current cycle while the profile and both wallets are locked."""
-    from .refund_deposit import _verify_deposit_sources
+    from .models import RefundDepositDeficit, RefundDepositRepayment
+    from .refund_deposit import (_verify_deposit_sources, _verify_direct_deficit, verify_income_repayment,
+                                 verify_legacy_paired_gap)
 
     cycle = profile.deposit_business_cycle
     deposits = list(wallet.transactions.filter(tx_type=Transaction.TxType.DEPOSIT,
         status=Transaction.Status.SUCCESS, deposit_owner_id=profile.account_id,
         deposit_business_cycle=cycle).order_by('pk'))
     legacy = [row for row in deposits if row.coin_units_per_coin == LEGACY_COIN_UNITS]
-    _verify_deposit_sources(profile, wallet, legacy, store_wallet)
+    _verify_deposit_sources(profile, wallet, legacy, store_wallet, lock=lock)
     postings = {row.provider_transaction_id: row for row in PreciseEarningsDeposit.objects.filter(
         profile=profile, account_business_cycle=cycle).select_related(*_POSTING_RELATIONS)}
+    repayments = {row.provider_transaction_id: row for row in RefundDepositRepayment.objects.filter(
+        deficit__profile=profile, deficit__account_business_cycle=cycle,
+        provider_transaction__coin_units_per_coin=COIN_HUNDREDTHS).select_related(
+            'deficit', 'application__source_transaction', 'provider_transaction', 'store_transaction')}
+    direct = {}
+    for deficit in RefundDepositDeficit.objects.filter(profile=profile, account_business_cycle=cycle).select_related(
+            'source_store_transaction', 'source_provider_transaction'):
+        if deficit.source_kind == 'DIRECT':
+            direct[deficit.source_store_transaction_id] = deficit
+        else:
+            verify_legacy_paired_gap(deficit, wallet, store_wallet, lock=lock)
+    movements = {row.pk: row for row in deposits}
     remaining = 0
-    for row in deposits:
+    for pk in sorted(set(movements) | set(direct)):
+        if pk in direct:
+            deficit = direct[pk]
+            _verify_direct_deficit(deficit, store_wallet, lock=lock)
+            remaining -= deficit.amount_hundredths
+            if remaining < 0:
+                raise ValueError('陪玩押金原退款扣款超过历史已缴')
+            continue
+        row = movements[pk]
         next_balance = remaining - convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)
         if row.coin_units_per_coin == COIN_HUNDREDTHS:
             if row.amount < 0:
-                posting = postings.pop(row.pk, None)
-                if not posting or (posting.paid_before, posting.paid_after) != (remaining, next_balance):
-                    raise ValueError('陪玩已缴押金与原收益抵扣凭证不一致')
-                verify_earnings_deposit(posting)
+                repayment = repayments.pop(row.pk, None)
+                if repayment:
+                    if verify_income_repayment(repayment, store_wallet, lock=lock) != next_balance - remaining:
+                        raise ValueError('陪玩已缴押金与原收益补差凭证不一致')
+                else:
+                    posting = postings.pop(row.pk, None)
+                    if not posting or (posting.paid_before, posting.paid_after) != (remaining, next_balance):
+                        raise ValueError('陪玩已缴押金与原收益抵扣凭证不一致')
+                    verify_earnings_deposit(posting)
             else:
                 counterpart = store_wallet.transactions.filter(deposit_pair=row).first()
                 verify_deposit_refund_pair(row, counterpart, account_id=profile.account_id, cycle=cycle)
         if next_balance < 0:
             raise ValueError('陪玩已缴押金发生未核对的超额退还')
         remaining = next_balance
-    if postings or remaining != profile.deposit_paid_hundredths:
+    if postings or repayments or remaining != profile.deposit_paid_hundredths:
         raise ValueError('陪玩已缴押金与原资金凭证不一致')
     return remaining
 

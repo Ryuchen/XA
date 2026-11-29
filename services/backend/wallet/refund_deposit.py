@@ -304,7 +304,7 @@ def verify_income_repayment(row, platform, *, lock=False):
     allocation_total = sum(application.repayments.values_list('amount', flat=True))
     if (application.account_id != deficit.account_id or application.profile_id != deficit.profile_id
             or not deficit.account_business_cycle or units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-            or (units == COIN_HUNDREDTHS and deficit.source_kind != 'DIRECT')
+            or (units == COIN_HUNDREDTHS and not _verify_exact_repayment_source(source, deficit, platform, lock=lock))
             or provider.deposit_owner_id != deficit.account_id or store.deposit_owner_id != deficit.account_id
             or provider.deposit_business_cycle != deficit.account_business_cycle
             or store.deposit_business_cycle != deficit.account_business_cycle
@@ -326,6 +326,54 @@ def verify_income_repayment(row, platform, *, lock=False):
     return income_repayment_hundredths(row)
 
 
+def _verify_exact_repayment_source(source, deficit, platform, *, lock):
+    from .income import verify_converted_release
+    from .models import IncomeHold
+
+    direct = deficit.source_kind == 'DIRECT'
+    if source.tx_type != Transaction.TxType.EARNINGS_RELEASE:
+        return direct
+    hold = IncomeHold.objects.filter(release_transaction=source,
+        income_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
+    if not hold:
+        return direct
+    if not direct:
+        if deficit.source_store_transaction_id >= source.pk:
+            return False
+        _verify_legacy_paired_deficit(deficit, source.wallet, platform, lock=lock)
+    if not direct or hold.deferred_deposit_percent is not None or deficit.profile.deposit_mode == 'EARNINGS':
+        if hold.wallet_id != source.wallet_id or hold.account_business_cycle != deficit.account_business_cycle:
+            return False
+        verify_converted_release(hold)
+    return True
+
+
+def _verify_legacy_paired_deficit(deficit, wallet, platform, *, lock=True):
+    debit, credit = deficit.source_provider_transaction, deficit.source_store_transaction
+    if (deficit.source_kind != 'PAIRED' or deficit.coin_units_per_coin != LEGACY_COIN_UNITS
+            or not debit or not credit or (wallet.account_id, wallet.user_id) != (deficit.account_id, deficit.profile.user_id)
+            or not deficit.account_business_cycle or not deficit.refund_id or debit.amount != deficit.amount
+            or credit.amount != -deficit.amount or credit.deposit_pair_id != debit.pk
+            or debit.order_id != deficit.refund.order_id or credit.order_id != debit.order_id
+            or any(tx.deposit_business_cycle != deficit.account_business_cycle or tx.deposit_owner_id != deficit.account_id
+                   or tx.reversals.exists() for tx in (debit, credit))):
+        raise ValueError('旧退款押金的配对来源待核对')
+    _verify_deposit_sources(deficit.profile, wallet, [debit], platform, lock=lock)
+
+
+def verify_legacy_paired_gap(deficit, wallet, platform, *, lock=True):
+    _verify_legacy_paired_deficit(deficit, wallet, platform, lock=lock)
+    repayments = deficit.repayments.select_related('application__source_transaction', 'provider_transaction', 'store_transaction')
+    if lock:
+        repayments = repayments.select_for_update()
+    paid = sum(verify_income_repayment(row, platform, lock=lock) for row in repayments)
+    paid += _cash_repaid(deficit, platform, lock=lock)
+    if (paid + deficit.remaining_hundredths != deficit.amount_hundredths
+            or bool(deficit.closed_at) != (deficit.remaining == 0)):
+        raise ValueError('旧退款押金缺口余额与还款流水不一致')
+    return paid
+
+
 def verify_gift_release_repayment(hold):
     """Return the deposit movements proved by this gift's release application."""
     source = hold.release_transaction
@@ -343,21 +391,22 @@ def verify_gift_release_repayment(hold):
     for row in repayments:
         deficit = row.deficit
         if (deficit.account_business_cycle != hold.account_business_cycle
-                or deficit.source_store_transaction_id >= source.pk or row.amount > deficit.amount_hundredths):
+                or deficit.source_store_transaction_id >= source.pk or income_repayment_hundredths(row) > deficit.amount_hundredths):
             raise ValueError('礼物解冻补差的原缺口或账号周期待核对')
         platform = row.store_transaction.wallet
-        direct_deficit_debit(deficit, platform)
+        if deficit.source_kind == 'DIRECT':
+            direct_deficit_debit(deficit, platform)
         verify_income_repayment(row, platform)
         movements.update((row.provider_transaction_id, row.store_transaction_id))
     return movements
 
 
-def _verify_deposit_sources(profile, wallet, rows, platform):
+def _verify_deposit_sources(profile, wallet, rows, platform, *, lock=True):
     """Match each provider-side deposit to an identifiable store-side fact."""
     for tx in rows:
         if tx.amount < 0 and not tx.reversal_of_id:
-            repayment = RefundDepositRepayment.objects.select_for_update().filter(provider_transaction=tx).select_related(
-                'store_transaction', 'deficit').first()
+            repayments = RefundDepositRepayment.objects.filter(provider_transaction=tx).select_related('store_transaction', 'deficit')
+            repayment = (repayments.select_for_update() if lock else repayments).first()
             if repayment:
                 counterpart = repayment.store_transaction
                 valid = (repayment.deficit.profile_id == profile.pk and repayment.deficit.account_id == profile.account_id
@@ -366,19 +415,22 @@ def _verify_deposit_sources(profile, wallet, rows, platform):
                                wallet_id=platform.pk, order_id=tx.order_id)
                     and not counterpart.reversal_of_id)
             else:
-                counterpart = Transaction.objects.select_for_update().filter(deposit_pair=tx).first()
+                counterparts = Transaction.objects.filter(deposit_pair=tx)
+                counterpart = (counterparts.select_for_update() if lock else counterparts).first()
                 valid = bool(counterpart and _valid(counterpart, kind='DEPOSIT_INCOME', amount=-tx.amount,
                     wallet_id=platform.pk, order_id=tx.order_id) and not counterpart.reversal_of_id)
         elif tx.amount > 0 and tx.reversal_of_id:
-            deficit = RefundDepositDeficit.objects.select_for_update().filter(source_kind='PAIRED', profile=profile,
-                source_provider_transaction=tx).select_related('source_store_transaction', 'refund').first()
+            deficits = RefundDepositDeficit.objects.filter(source_kind='PAIRED', profile=profile,
+                source_provider_transaction=tx).select_related('source_store_transaction', 'refund')
+            deficit = (deficits.select_for_update() if lock else deficits).first()
             counterpart = deficit.source_store_transaction if deficit else None
             provider_line = deficit.refund.recovery_lines.filter(source='DEPOSIT', reversal_transaction=tx,
                 original_transaction_id=tx.reversal_of_id, wallet=wallet, amount=tx.amount).exists() if deficit else False
             store_line = deficit.refund.recovery_lines.filter(source='DEPOSIT', reversal_transaction=counterpart,
                 original_transaction_id=getattr(counterpart, 'reversal_of_id', None), wallet=platform, amount=-tx.amount).exists() if deficit else False
-            original_provider = Transaction.objects.select_for_update().filter(pk=tx.reversal_of_id).first()
-            original_store = Transaction.objects.select_for_update().filter(pk=getattr(counterpart, 'reversal_of_id', None)).first()
+            originals = Transaction.objects.select_for_update() if lock else Transaction.objects
+            original_provider = originals.filter(pk=tx.reversal_of_id).first()
+            original_store = originals.filter(pk=getattr(counterpart, 'reversal_of_id', None)).first()
             valid = bool(deficit and deficit.account_id == profile.account_id and deficit.amount == tx.amount
                 and provider_line and store_line and counterpart.reversal_of_id
                 and _valid(counterpart, kind='DEPOSIT_INCOME', amount=-tx.amount,
@@ -390,7 +442,8 @@ def _verify_deposit_sources(profile, wallet, rows, platform):
                            wallet_id=platform.pk, order_id=tx.order_id)
                 and original_provider.amount < 0 and tx.amount <= -original_provider.amount)
         elif tx.amount > 0 and not tx.order_id and not tx.reversal_of_id:
-            counterpart = Transaction.objects.select_for_update().filter(deposit_pair=tx).first()
+            counterparts = Transaction.objects.filter(deposit_pair=tx)
+            counterpart = (counterparts.select_for_update() if lock else counterparts).first()
             valid = bool(counterpart and _valid(counterpart, kind='DEPOSIT_INCOME', amount=-tx.amount,
                 wallet_id=platform.pk, order_id=None) and not counterpart.reversal_of_id
                 and tx.remark.startswith('退还押金：') and counterpart.remark.startswith('退还押金：'))
@@ -793,8 +846,14 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         Q(profile=profile) | Q(account_id=profile.account_id), remaining__gt=0).order_by('created_at', 'pk'))
     if any((row.profile_id, row.account_id) != (profile.pk, profile.account_id) for row in deficits):
         raise ValueError('退款押金缺口账号归属待核对')
+    legacy_earnings_release = (profile.deposit_mode == 'EARNINGS' and hold is not None
+        and source.tx_type == Transaction.TxType.EARNINGS_RELEASE
+        and hold.income_transaction.coin_units_per_coin == LEGACY_COIN_UNITS)
     if deficits:
-        if units == COIN_HUNDREDTHS and (profile.deposit_mode != 'CASH' or any(row.source_kind != 'DIRECT' for row in deficits)):
+        supported_cash = profile.deposit_mode == 'CASH' and all(row.source_kind == 'DIRECT' for row in deficits)
+        supported_earnings = legacy_earnings_release and all(row.coin_units_per_coin == LEGACY_COIN_UNITS
+            and row.source_kind in ('DIRECT', 'PAIRED') for row in deficits)
+        if units == COIN_HUNDREDTHS and not (supported_cash or supported_earnings):
             raise ValueError('释放收益补押金的记账单位待核对')
         from .deposit_cycle import deposit_cycle
         cycle = deposit_cycle(profile, increase=True)
@@ -804,8 +863,12 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
     if platform and (platform.coin_units_per_coin != units or not platform.is_active):
         raise ValueError('门店补押金的记账单位待核对')
     if platform and units == COIN_HUNDREDTHS:
-        from .cash_deposits import verify_cash_deposit_balance
-        verify_cash_deposit_balance(profile, wallet, platform)
+        if legacy_earnings_release:
+            from .precise_earnings_deposit import verify_earnings_deposit_balance
+            verify_earnings_deposit_balance(profile, wallet, platform)
+        else:
+            from .cash_deposits import verify_cash_deposit_balance
+            verify_cash_deposit_balance(profile, wallet, platform)
     application = RefundDepositIncomeApplication.objects.create(source_transaction=source, profile=profile,
         account_id=profile.account_id, available_amount=source.amount)
     posting_at = None
@@ -820,6 +883,8 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
             break
         if deficit.source_kind == 'DIRECT':
             paid = _verify_direct_deficit(deficit, platform)
+        elif units == COIN_HUNDREDTHS:
+            paid = verify_legacy_paired_gap(deficit, wallet, platform)
         else:
             paid = _repaid_hundredths(deficit, platform)
         remaining_hundredths = deficit.remaining_hundredths

@@ -59,6 +59,24 @@ def valid_release_transaction(hold):
                                                 source.coin_units_per_coin, release.coin_units_per_coin)
 
 
+def verify_converted_release(hold):
+    """Recheck both original clock receipts for a U10 hold released in U100."""
+    source = hold.income_transaction
+    if (source.coin_units_per_coin != LEGACY_COIN_UNITS or not hold.released_at or hold.cancelled_at
+            or not valid_freeze_transaction(hold) or not valid_release_transaction(hold)
+            or hold.release_transaction.coin_units_per_coin != COIN_HUNDREDTHS
+            or not hold.release_at <= hold.release_transaction.created_at == hold.released_at):
+        raise ValueError('旧收益的冻结与解冻流水待核对')
+    try:
+        clock = require_clock()
+        _require_freeze_clock(hold, clock)
+        from .settlement_clocks import verify
+
+        verify(source.order, 'HOLD', hold.pk, 'RELEASE', hold.released_at, clock, deadline_at=hold.release_at)
+    except (ClockConflict, ClockUnavailable) as exc:
+        raise ValueError('旧收益的冻结或解冻时钟待核对') from exc
+
+
 def _provider_business_cycle(wallet):
     if not wallet.account_id:
         return None
@@ -317,19 +335,23 @@ def _repayment_evidence_ready(wallet_id, now):
     """Skip an unverifiable exact repayment before counting the release limit."""
     from users.models import EscortProfile
     from .cash_deposits import verify_cash_deposit_balance
+    from .precise_earnings_deposit import verify_earnings_deposit_balance
 
     wallet = Wallet.objects.filter(pk=wallet_id).first()
     if wallet is None:
         return False
     if wallet.coin_units_per_coin == LEGACY_COIN_UNITS:
         return True
-    profile = EscortProfile.objects.filter(account_id=wallet.account_id, user_id=wallet.user_id, deposit_mode='CASH').first()
+    profile = EscortProfile.objects.filter(account_id=wallet.account_id, user_id=wallet.user_id).first()
     platform = Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME,
         coin_units_per_coin=COIN_HUNDREDTHS, is_active=True).select_related('user').first()
     if not profile or not platform:
         return False
     try:
-        verify_cash_deposit_balance(profile, wallet, platform, now=now)
+        if profile.deposit_mode == 'EARNINGS':
+            verify_earnings_deposit_balance(profile, wallet, platform, lock=False)
+        else:
+            verify_cash_deposit_balance(profile, wallet, platform, now=now)
     except ValueError as exc:
         logging.getLogger(__name__).warning('收益补押金候选待核对 wallet_id=%s reason=%s', wallet_id, exc)
         return False
@@ -345,7 +367,8 @@ def _can_schedule_exact_gift_hold(hold_id, clock):
         income_transaction__order__is_gift_snapshot=True).select_related('wallet', 'income_transaction__order').first()
     if not hold:
         return True
-    profile = EscortProfile.objects.filter(account_id=hold.wallet.account_id, user_id=hold.wallet.user_id).first()
+    profile = EscortProfile.objects.filter(account_id=hold.wallet.account_id, user_id=hold.wallet.user_id,
+                                           deposit_mode='CASH').first()
     try:
         if profile:
             return not cash_gap_service_precedes_gift_hold(hold, profile, clock)
@@ -395,11 +418,21 @@ def _due_income_candidates(now, limit, *, wallet_id=None):
             _refund_profile=Exists(EscortProfile.objects.filter(
                 account_id=OuterRef('wallet__account_id'), user_id=OuterRef('wallet__user_id'))))
         if enabled():
-            candidates = candidates.annotate(_unsupported_refund_gap=Exists(RefundDepositDeficit.objects.filter(
-                account_id=OuterRef('wallet__account_id'), remaining__gt=0).exclude(
-                source_kind='DIRECT', profile__deposit_mode='CASH', profile__account_id=OuterRef('wallet__account_id'),
-                profile__user_id=OuterRef('wallet__user_id')))).exclude(
-                _unsupported_refund_gap=True, wallet__coin_units_per_coin=COIN_HUNDREDTHS).exclude(
+            supported_cash = Q(source_kind='DIRECT', profile__deposit_mode='CASH')
+            supported_earnings = Q(source_kind__in=('DIRECT', 'PAIRED'), coin_units_per_coin=LEGACY_COIN_UNITS,
+                                   profile__deposit_mode='EARNINGS')
+            if wallet_id is None:
+                gaps = RefundDepositDeficit.objects.filter(account_id=OuterRef('wallet__account_id'), remaining__gt=0)
+                matches_wallet = Q(profile__account_id=OuterRef('wallet__account_id'), profile__user_id=OuterRef('wallet__user_id'))
+                # Per-wallet priority must see an earlier hold even when that
+                # hold cannot yet be released from a converted wallet.
+                candidates = candidates.annotate(
+                    _unsupported_cash_gap=Exists(gaps.exclude(matches_wallet & supported_cash)),
+                    _unsupported_legacy_gap=Exists(gaps.exclude(matches_wallet & (supported_cash | supported_earnings))),
+                ).exclude(Q(wallet__coin_units_per_coin=COIN_HUNDREDTHS) & (
+                    Q(income_transaction__coin_units_per_coin=LEGACY_COIN_UNITS, _unsupported_legacy_gap=True)
+                    | ~Q(income_transaction__coin_units_per_coin=LEGACY_COIN_UNITS) & Q(_unsupported_cash_gap=True)))
+            candidates = candidates.exclude(
                 _refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_debit__isnull=True).exclude(_refund_gap=True, deposit_amount__gt=0,
                 initial_deposit_credit__isnull=True).exclude(
@@ -499,8 +532,8 @@ def _direct_income_blocked(order_id):
     return DirectPaymentIntent.objects.select_for_update().filter(order_id=order_id).exists()
 
 
-def _converted_cash_hold(hold, order, profile, wallet):
-    """Old service holds deferred refund recovery even in CASH mode."""
+def _converted_deferred_hold(hold, order, profile, wallet):
+    """Prove that a deferred hold came from the old service ledger."""
     income = hold.income_transaction
     return (income.coin_units_per_coin == LEGACY_COIN_UNITS and order is not None
             and order.status == order.Status.COMPLETED and order.settled_at is not None
@@ -510,7 +543,8 @@ def _converted_cash_hold(hold, order, profile, wallet):
             and not (hold.initial_deposit_debit_id or hold.initial_deposit_credit_id
                      or hold.deferred_deposit_debit_id or hold.deferred_deposit_credit_id)
             and 0 <= hold.deferred_deposit_percent <= 100
-            and profile is not None and profile.deposit_mode == 'CASH' and wallet.account_id is not None
+            and profile is not None and profile.deposit_mode in ('CASH', 'EARNINGS') and wallet.account_id is not None
+            and (profile.deposit_mode == 'CASH' or hold.deferred_deposit_percent == order.service_deposit_percent)
             and hold.account_business_cycle is not None
             and hold.account_business_cycle == profile.deposit_business_cycle == wallet.account.business_cycle)
 
@@ -662,30 +696,38 @@ def release_due_income(*, now=None, limit=500):
             remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
             if wallet.frozen_amount < remaining:
                 raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
-            converted_cash_hold = (units == COIN_HUNDREDTHS and deferred_deposit
-                                   and _converted_cash_hold(hold, order, profile, wallet))
+            converted_deferred_hold = (units == COIN_HUNDREDTHS and deferred_deposit
+                                       and _converted_deferred_hold(hold, order, profile, wallet))
             if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
-                    or (deferred_deposit and not converted_cash_hold)):
+                    or (deferred_deposit and not converted_deferred_hold)):
                 logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
                 continue
             if deficit_protected() or deferred_deposit:
                 outstanding = RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exists() if wallet.account_id else False
-                if converted_cash_hold and not outstanding:
+                if converted_deferred_hold and not outstanding:
                     from .cash_deposits import verify_cash_deposit_balance
+                    from .precise_earnings_deposit import verify_earnings_deposit_balance
 
                     platform = Wallet.objects.select_for_update().filter(account__isnull=True,
                         user__username=settings.PLATFORM_SYSTEM_USERNAME, coin_units_per_coin=units, is_active=True).first()
                     try:
                         if not platform:
                             raise ValueError('门店押金钱包待核对')
-                        verify_cash_deposit_balance(profile, wallet, platform, now=now)
+                        if profile.deposit_mode == 'EARNINGS':
+                            verify_earnings_deposit_balance(profile, wallet, platform)
+                        else:
+                            verify_cash_deposit_balance(profile, wallet, platform, now=now)
                     except ValueError as exc:
                         logging.getLogger(__name__).warning('旧现金押金冻结收益待核对 hold_id=%s reason=%s', hold.pk, exc)
                         continue
-                if (outstanding and units == COIN_HUNDREDTHS and RefundDepositDeficit.objects.filter(
-                        account_id=wallet.account_id, remaining__gt=0).exclude(
-                        source_kind='DIRECT', profile=profile, profile__deposit_mode='CASH').exists()):
-                    continue
+                if outstanding and units == COIN_HUNDREDTHS:
+                    supported = Q(source_kind='DIRECT', profile__deposit_mode='CASH')
+                    if original_units == LEGACY_COIN_UNITS:
+                        supported |= Q(source_kind__in=('DIRECT', 'PAIRED'), coin_units_per_coin=LEGACY_COIN_UNITS,
+                                       profile__deposit_mode='EARNINGS')
+                    if RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exclude(
+                            supported, profile=profile).exists():
+                        continue
                 # The unlocked candidate list can race with order changes. A
                 # service hold deferred during partial settlement is eligible
                 # only after the whole order has completed; gifts use their
@@ -700,7 +742,7 @@ def release_due_income(*, now=None, limit=500):
                     # require reconciliation before applying the new priority.
                     continue
                 if outstanding and deficit_enabled():
-                    if units == COIN_HUNDREDTHS and order.is_gift_snapshot:
+                    if units == COIN_HUNDREDTHS and order.is_gift_snapshot and profile.deposit_mode == 'CASH':
                         from .refund_priority import cash_gap_service_precedes_gift_hold, require_current_priority_read
                         from rest_framework.exceptions import ValidationError
                         try:
@@ -737,7 +779,8 @@ def release_due_income(*, now=None, limit=500):
                                        amount=remaining, coin_units_per_coin=units, tx_type=Transaction.TxType.EARNINGS_RELEASE,
                                        balance_before=before, balance_after=wallet.balance,
                                        remark='订单收益冻结到期解冻')
-            if converted_cash_hold or (original_units == COIN_HUNDREDTHS and order_id
+            if converted_deferred_hold or (units == COIN_HUNDREDTHS and original_units == LEGACY_COIN_UNITS
+                    and profile and profile.deposit_mode == 'EARNINGS') or (original_units == COIN_HUNDREDTHS and order_id
                     and order.is_gift_snapshot and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED):
                 # Save the trusted store observation before committing this new ledger row.
                 Transaction.objects.filter(pk=released_tx.pk).update(created_at=now)
@@ -755,7 +798,16 @@ def release_due_income(*, now=None, limit=500):
                     logging.getLogger(__name__).warning('收益补押金释放待核对 hold_id=%s reason=%s', hold.pk, exc)
                     transaction.set_rollback(True)
                     continue
-            if hold.deferred_deposit_percent is not None:
+            if converted_deferred_hold and profile.deposit_mode == 'EARNINGS':
+                from .precise_earnings_deposit import post_deferred_earnings_deposit
+
+                try:
+                    post_deferred_earnings_deposit(hold, released_tx, profile, wallet, deficit_repayment)
+                except ValueError as exc:
+                    logging.getLogger(__name__).warning('延后单抵押金待核对 hold_id=%s reason=%s', hold.pk, exc)
+                    transaction.set_rollback(True)
+                    continue
+            elif hold.deferred_deposit_percent is not None:
                 percent = hold.deferred_deposit_percent
                 if not profile or type(percent) is not int or not 0 <= percent <= 100:
                     raise ValueError('待处理收益押金比例或陪玩资料异常')

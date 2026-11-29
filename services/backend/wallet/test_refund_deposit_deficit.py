@@ -29,7 +29,7 @@ class RefundDepositDeficitTest(APITransactionTestCase):
         self.order = make_completed_order(self.boss, self.provider, amount=10000,
             provider_account=self.account, payment_status='PAID')
 
-    def deficit(self, amount):
+    def deficit(self, amount, *, original_provider=None):
         """Isolated synthetic refund with matching real recovery ledger rows."""
         with transaction.atomic():
             profile = type(self.profile).objects.select_for_update().get(pk=self.profile.pk)
@@ -37,12 +37,15 @@ class RefundDepositDeficitTest(APITransactionTestCase):
             platform = get_platform_wallet(for_update=True)
             cycle = profile.account.business_cycle
             refund = OrderRefund.objects.create(order=self.order, amount=amount, reason='隔离测试退款')
-            original_provider = Transaction.objects.create(wallet=wallet, order=self.order, tx_type='DEPOSIT',
-                amount=-amount, balance_before=amount, balance_after=0,
-                deposit_owner=profile.account, deposit_business_cycle=cycle)
-            original_store = Transaction.objects.create(wallet=platform, order=self.order, tx_type='DEPOSIT_INCOME',
-                amount=amount, balance_before=platform.balance-amount, balance_after=platform.balance,
-                deposit_owner=profile.account, deposit_business_cycle=cycle, deposit_pair=original_provider)
+            if original_provider:
+                original_store = Transaction.objects.get(deposit_pair=original_provider)
+            else:
+                original_provider = Transaction.objects.create(wallet=wallet, order=self.order, tx_type='DEPOSIT',
+                    amount=-amount, balance_before=amount, balance_after=0,
+                    deposit_owner=profile.account, deposit_business_cycle=cycle)
+                original_store = Transaction.objects.create(wallet=platform, order=self.order, tx_type='DEPOSIT_INCOME',
+                    amount=amount, balance_before=platform.balance-amount, balance_after=platform.balance,
+                    deposit_owner=profile.account, deposit_business_cycle=cycle, deposit_pair=original_provider)
             before = wallet.balance; wallet.balance += amount; wallet.save(update_fields=['balance'])
             provider = Transaction.objects.create(wallet=wallet, order=self.order, tx_type='DEPOSIT', amount=amount,
                 balance_before=before, balance_after=wallet.balance, reversal_of=original_provider,
