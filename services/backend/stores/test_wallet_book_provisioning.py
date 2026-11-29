@@ -11,14 +11,16 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from club_accounts.models import ClubAccount
+from club_accounts.models import ClubAccount, LegacyAccountMap
 from common.mysql_test_support import require_disposable_mysql
 from orders.amount_contract import order_amount_units
 from stores.context import store_context
 from stores.models import Store, StoreDomain
 from stores.provision_claim import reserve_claim
 from stores.provisioning import _initialize_store_data
+from wallet.book_write_gate import WalletBookWritePaused
 from wallet.models import SystemConfig, Transaction, Wallet, WalletBookWriteGate, WALLET_COIN_UNITS_KEY
+from wallet.precision_upgrade import pause_wallet_writes
 from wallet.services import get_wallet
 
 
@@ -78,7 +80,9 @@ class WalletBookProvisioningTests(TransactionTestCase):
         self.assertEqual(self.store.status, Store.Status.CONFIGURING)
         with store_context(self.store):
             self.assertEqual(Wallet.objects.get(user__username=settings.PLATFORM_SYSTEM_USERNAME).pk, original.pk)
-            self.assertEqual(Wallet.objects.get(user__username='wallet-bootstrap-admin').coin_units_per_coin, 100)
+            admin = ClubAccount.objects.get(username='wallet-bootstrap-admin')
+            wallet = Wallet.objects.get(user__username=admin.username)
+            self.assertEqual((wallet.account_id, wallet.coin_units_per_coin), (admin.pk, 100))
             for role in ('BOSS', 'PROVIDER'):
                 owner = ClubAccount.objects.create_account(username=f'bootstrap-{role.lower()}', account_type=role)
                 self.assertEqual(get_wallet(account=owner).coin_units_per_coin, 100)
@@ -115,12 +119,31 @@ class WalletBookProvisioningTests(TransactionTestCase):
             wallets = list(Wallet.objects.order_by('pk').values_list('pk', 'coin_units_per_coin'))
             self.assertEqual(len(wallets), 2)
             self.assertEqual([units for _, units in wallets], [100, 100])
+            original_wallet = Wallet.objects.get(user__username=staff.username)
+            Wallet.objects.filter(pk=original_wallet.pk).update(account=None)
         self.initialize(resume_claim=claim)
         with store_context(self.store):
             self.assertEqual(ClubAccount.objects.get(username=claim.admin_username).pk, staff.pk)
             self.assertEqual(list(Wallet.objects.order_by('pk').values_list('pk', 'coin_units_per_coin')), wallets)
+            self.assertEqual(Wallet.objects.get(account=staff).pk, original_wallet.pk)
         self.store.refresh_from_db()
         self.assertEqual(self.store.status, Store.Status.CONFIGURING)
+
+    def test_first_admin_waits_if_the_wallet_book_pauses_after_initialization(self):
+        from stores.provisioning import _bootstrap_admin
+
+        def pause_before_opening(*args, **kwargs):
+            self.assertTrue(pause_wallet_writes('pause-before-first-admin'))
+            return _bootstrap_admin(*args, **kwargs)
+
+        with patch('stores.provisioning._bootstrap_admin', side_effect=pause_before_opening):
+            with self.assertRaises(WalletBookWritePaused):
+                self.initialize()
+        self.store.refresh_from_db()
+        self.assertIsNone(self.store.initialized_at)
+        with store_context(self.store):
+            self.assertFalse(ClubAccount.objects.exists())
+            self.assertEqual(Wallet.objects.count(), 1)
 
     def test_legacy_reservation_retains_its_unit_when_switches_are_enabled_before_retry(self):
         with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
@@ -133,6 +156,19 @@ class WalletBookProvisioningTests(TransactionTestCase):
         self.assertEqual(reserve_claim(self.store).wallet_coin_units_per_coin, 10)
         with store_context(self.store):
             original_admin = ClubAccount.objects.get(username=claim.admin_username).pk
+            Wallet.objects.filter(account_id=original_admin).update(account=None)
+            wrong_user = get_user_model().objects.create_user(username='wrong-wallet-owner', role='ADMIN')
+            mapping = LegacyAccountMap.objects.get(account_id=original_admin)
+            LegacyAccountMap.objects.filter(pk=mapping.pk).update(legacy_user_id=wrong_user.pk)
+        try:
+            with self.assertRaisesMessage(CommandError, '原钱包归属待核对'):
+                _initialize_store_data(self.store, stdout=StringIO(), admin_username=None, password_env=None,
+                                       admin_password=None, admin_phone=None, admin_nickname=None, resume_claim=claim)
+            with store_context(self.store):
+                self.assertIsNone(Wallet.objects.get(user=wrong_user).account_id)
+        finally:
+            with store_context(self.store):
+                LegacyAccountMap.objects.filter(pk=mapping.pk).update(legacy_user_id=mapping.legacy_user_id)
         self.initialize(resume_claim=claim)
         with store_context(self.store):
             self.assertEqual(ClubAccount.objects.get(username=claim.admin_username).pk, original_admin)

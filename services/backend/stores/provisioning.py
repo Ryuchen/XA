@@ -167,8 +167,10 @@ def _initialize_store_data(store, *, stdout, admin_username, password_env, admin
                              phone=admin_phone, nickname=admin_nickname,
                              resume_claim=resume_claim)
         elif resume_claim and resume_claim.admin_username:
-            if not _claimed_admin_is_usable(resume_claim.admin_username):
+            admin = _usable_claimed_admin(resume_claim.admin_username)
+            if admin is None:
                 raise CommandError('原管理员尚未完成创建，请使用原管理员资料继续初始化')
+            _bind_claimed_admin_wallet(admin)
         if store.initialized_at is None:
             if not has_usable_store_admin():
                 raise CommandError('新门店尚无可登录后台管理员；请配置手机号、验证器或已绑定微信')
@@ -214,15 +216,39 @@ def adapt_initial_branding(store):
                     model.objects.filter(pk=item.pk).update(**updates)
 
 
-def _claimed_admin_is_usable(username):
+def _usable_claimed_admin(username):
     from club_accounts.models import ClubAccount
     account = ClubAccount.objects.filter(username=username, account_type='STAFF',
                                          is_active=True, can_login=True).first()
     membership = getattr(account, 'admin_membership', None) if account else None
     if not membership or not membership.is_active or not membership.roles.filter(code='super_admin', is_active=True).exists():
-        return False
+        return None
     phone = account.phone or ''
-    return bool(account.has_usable_password() and phone.isascii() and phone.isdigit() and 5 <= len(phone) <= 20)
+    if account.has_usable_password() and phone.isascii() and phone.isdigit() and 5 <= len(phone) <= 20:
+        return account
+    return None
+
+
+def _bind_claimed_admin_wallet(account):
+    from club_accounts.models import LegacyAccountMap
+    from console.models import AdminMembership
+    from wallet.book_write_gate import admit_wallet_write
+    from wallet.services import WalletAddressingError, get_wallet
+
+    with transaction.atomic():
+        admit_wallet_write()
+        membership = AdminMembership.objects.select_for_update().filter(account=account, is_active=True).first()
+        user = (get_user_model().objects.select_for_update().filter(pk=membership.user_id,
+                username=account.username, role='ADMIN').first() if membership else None)
+        if user is None or not LegacyAccountMap.objects.select_for_update().filter(
+                account=account, legacy_user_id=user.pk, legacy_role='ADMIN').exists():
+            raise CommandError('首位管理员原钱包归属待核对')
+        try:
+            wallet = get_wallet(account=account, user=user, for_update=True, create=False)
+        except WalletAddressingError as exc:
+            raise CommandError('首位管理员原钱包归属待核对') from exc
+        if wallet is None:
+            raise CommandError('首位管理员原钱包归属待核对')
 
 
 def _bootstrap_admin(username, password_env, *, password=None, phone=None, nickname=None, resume_claim=None):
@@ -230,6 +256,8 @@ def _bootstrap_admin(username, password_env, *, password=None, phone=None, nickn
     from club_accounts.services import get_or_create_account_for_legacy_user
     from console.models import AdminMembership, AdminRole
     from console.permissions import ALL_PERMISSION_SET
+    from wallet.book_write_gate import admit_wallet_write
+    from wallet.services import get_wallet
 
     username = username.strip()
     if not username or len(username) > 150:
@@ -245,7 +273,8 @@ def _bootstrap_admin(username, password_env, *, password=None, phone=None, nickn
         mapping = getattr(existing, 'legacy_mapping', None) if existing else None
         if (resume_claim and resume_claim.admin_username == username and existing and legacy and mapping
                 and mapping.legacy_user_id == legacy.pk and existing.phone == phone
-                and existing.check_password(password) and _claimed_admin_is_usable(username)):
+                and existing.check_password(password) and _usable_claimed_admin(username)):
+            _bind_claimed_admin_wallet(existing)
             return
         raise CommandError('管理员账号已存在或与首次初始化资料不一致；不会覆盖账号、密码或权限')
     user = get_user_model()(username=username, role='ADMIN')
@@ -254,9 +283,12 @@ def _bootstrap_admin(username, password_env, *, password=None, phone=None, nickn
     except ValidationError as exc:
         raise CommandError('；'.join(exc.messages)) from exc
     with transaction.atomic():
+        admit_wallet_write()
         user.set_password(password)
         user.save()
         account = get_or_create_account_for_legacy_user(user)
+        if get_wallet(account=account, user=user, for_update=True, create=False) is None:
+            raise CommandError('首位管理员原钱包初始化待核对')
         if phone is not None:
             account.phone = phone
             # The first successful SMS challenge proves ownership of this number.

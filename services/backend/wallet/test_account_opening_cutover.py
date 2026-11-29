@@ -19,7 +19,7 @@ from orders.tests.factories import make_console_user
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import StoreDomain
-from users.models import BossRegistrationChallenge, CustomUser, WebLoginSession
+from users.models import BossRegistrationChallenge, CustomUser, PasswordLoginChallenge, WebLoginSession
 from wallet.book_write_gate import lock_wallet_book_gate
 from wallet.models import Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
@@ -65,11 +65,11 @@ class AccountOpeningCutoverTests(TransactionTestCase):
         return {'smsChallenge': response.data['data']['smsChallenge'], 'smsCode': codes[0], 'username': 'cutover-boss',
                 'password': 'isolated-test-password'}
 
-    def assert_opened(self, username, units, *, linked=True):
+    def assert_opened(self, username, units):
         account = ClubAccount.objects.get(username=username)
         mapping = LegacyAccountMap.objects.get(account=account)
         wallet = Wallet.objects.get(user_id=mapping.legacy_user_id)
-        self.assertEqual((wallet.account_id, wallet.coin_units_per_coin, wallet.balance), (account.pk if linked else None, units, 0))
+        self.assertEqual((wallet.account_id, wallet.coin_units_per_coin, wallet.balance), (account.pk, units, 0))
         return account
 
     def assert_paused(self, response):
@@ -104,7 +104,7 @@ class AccountOpeningCutoverTests(TransactionTestCase):
             result = right_staff.post(admins, {**staff, 'roles': [other_role.pk]}, format='json')
             self.assertEqual(result.status_code, 201, result.data)
             self.assert_opened(body['username'], 10)
-            account = self.assert_opened(staff['username'], 10, linked=False)
+            account = self.assert_opened(staff['username'], 10)
             self.assertTrue(AdminMembership.objects.filter(account=account).exists())
 
         with store_context(self.left):
@@ -114,12 +114,63 @@ class AccountOpeningCutoverTests(TransactionTestCase):
             result = left_staff.post(admins, staff, format='json')
             self.assertEqual(result.status_code, 201, result.data)
             self.assert_opened(body['username'], 100)
-            account = self.assert_opened(staff['username'], 100, linked=False)
+            account = self.assert_opened(staff['username'], 100)
             self.assertTrue(AdminMembership.objects.filter(account=account).exists())
             challenge.refresh_from_db()
             self.assertEqual((challenge.consumed, challenge.attempts), (True, 0))
             self.assertEqual(left.post(register, body, format='json').data['errorCode'], 'SMS_CODE_EXPIRED')
             self.assertEqual(Wallet.objects.count(), before + 2)
+
+    def test_password_login_binds_only_the_existing_wallet_and_waits_for_the_store_book(self):
+        left, _, _ = self.clients[self.left.slug]
+        right, _, _ = self.clients[self.right.slug]
+        path = '/api/users/password-login/'
+        body = {'audience': 'boss', 'username': 'legacy-opening', 'password': 'legacy-opening-password'}
+        originals = {}
+        for store in (self.left, self.right):
+            with store_context(store):
+                user = CustomUser.objects.create_user(username=body['username'], password=body['password'],
+                                                      phone='13800001112', role=CustomUser.Role.CUSTOMER)
+                originals[store.slug] = Wallet.objects.get(user=user)
+
+        with patch('users.password_login.send_verification_code') as sms:
+            with store_context(self.left):
+                wallet = originals[self.left.slug]
+                before = Wallet.objects.count()
+                wrong_audience = left.post(path, {**body, 'audience': 'provider'}, format='json')
+                self.assertEqual(wrong_audience.data['code'], 400, wrong_audience.data)
+                self.assertFalse(LegacyAccountMap.objects.filter(legacy_user_id=wallet.user_id).exists())
+                self.assertTrue(pause_wallet_writes('legacy-opening-pause'))
+                self.assert_paused(left.post(path, body, format='json'))
+                self.assertFalse(LegacyAccountMap.objects.filter(legacy_user_id=wallet.user_id).exists())
+                self.assertFalse(PasswordLoginChallenge.objects.exists())
+                self.assertEqual(Wallet.objects.count(), before)
+                sms.assert_not_called()
+                self.assertTrue(convert_live_wallets(pause_request_id='legacy-opening-pause')['changed'])
+
+            with store_context(self.right):
+                started = right.post(path, body, format='json')
+                self.assertTrue(started.data['data']['requiresSms'], started.data)
+                account = self.assert_opened(body['username'], 10)
+                self.assertEqual(Wallet.objects.get(account=account).pk, originals[self.right.slug].pk)
+
+            with store_context(self.left):
+                self.assertTrue(resume_wallet_writes('legacy-opening-pause', expected_coin_units=100))
+                started = left.post(path, body, format='json')
+                self.assertTrue(started.data['data']['requiresSms'], started.data)
+                account = self.assert_opened(body['username'], 100)
+                self.assertEqual(Wallet.objects.get(account=account).pk, wallet.pk)
+                self.assertEqual(Wallet.objects.count(), before)
+                self.assertTrue(pause_wallet_writes('existing-login-pause'))
+                confirmed = left.post(path, {**body, 'smsChallenge': started.data['data']['smsChallenge'],
+                    'smsCode': sms.call_args.args[1]}, format='json')
+                self.assertIn('token', confirmed.data['data'], confirmed.data)
+                self.assertTrue(resume_wallet_writes('existing-login-pause', expected_coin_units=100))
+                account.set_password('current-account-password')
+                account.save(update_fields=['password'])
+                denied = left.post(path, body, format='json')
+                self.assertEqual(denied.data['code'], 400, denied.data)
+                self.assertEqual(sms.call_count, 2)
 
     def h5_flow(self, client):
         result = client.post('/api/users/h5-login/start/', {'audience': 'boss',

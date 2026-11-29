@@ -52,7 +52,7 @@ def authenticate_account(username, password, account_type=None):
 
 
 @transaction.atomic
-def get_or_create_account_for_legacy_user(legacy_user):
+def get_or_create_account_for_legacy_user(legacy_user, *, create_only=False):
     """Return the business account paired with a historical Django user.
 
     The migration command remains the preferred bulk cut-over path.  This
@@ -66,6 +66,8 @@ def get_or_create_account_for_legacy_user(legacy_user):
         .first()
     )
     if mapping:
+        if create_only:
+            return None
         _sync_legacy_fixture_fields(legacy_user, mapping.account)
         return mapping.account
 
@@ -103,7 +105,7 @@ def get_or_create_account_for_legacy_user(legacy_user):
             last_active_at=legacy_user.last_active_at,
         )
         account.save()
-    elif account.account_type != account_type:
+    elif create_only or account.account_type != account_type:
         return None
 
     LegacyAccountMap.objects.create(

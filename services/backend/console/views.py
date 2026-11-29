@@ -6710,6 +6710,8 @@ class AdminMembershipViewSet(EnvelopeViewSetMixin, ModelViewSet):
                 account=account,
                 legacy_role=User.Role.ADMIN,
             )
+            if get_wallet(account=account, user=user, for_update=True, create=False) is None:
+                raise WalletAddressingError('原客服钱包初始化待核对')
             membership = AdminMembership.objects.create(
                 user=user,
                 account=account,

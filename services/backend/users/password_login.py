@@ -6,16 +6,19 @@ from collections.abc import Mapping
 from datetime import timedelta
 
 from django.contrib.auth import authenticate
+from django.db import IntegrityError
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from club_accounts.models import ClubAccount
-from club_accounts.services import authenticate_account, get_or_create_account_for_legacy_user
+from club_accounts.models import ClubAccount, LegacyAccountMap
+from club_accounts.services import LEGACY_ROLE_TO_ACCOUNT_TYPE, authenticate_account, get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from stores.db import transaction
+from wallet.book_write_gate import admit_wallet_write
+from wallet.services import WalletAddressingError, get_wallet
 
 from .models import PasswordLoginChallenge, ProviderRegistration
 from .sms_transport import SmsUnavailable, send_verification_code
@@ -178,6 +181,25 @@ def user_payload(account, audience):
     }
 
 
+def _open_legacy_account(legacy_user, account_type):
+    if (legacy_user is None or LEGACY_ROLE_TO_ACCOUNT_TYPE.get(legacy_user.role) != account_type
+            or not legacy_user.can_login
+            or LegacyAccountMap.objects.filter(legacy_user_id=legacy_user.pk).exists()
+            or ClubAccount.objects.filter(username=legacy_user.username).exists()):
+        return None
+    with transaction.atomic():
+        admit_wallet_write()
+        user = type(legacy_user).objects.select_for_update().filter(pk=legacy_user.pk,
+            username=legacy_user.username, role=legacy_user.role, password=legacy_user.password,
+            is_active=True, can_login=True).first()
+        if user is None:
+            return None
+        account = get_or_create_account_for_legacy_user(user, create_only=True)
+        if account is not None and get_wallet(account=account, user=user, for_update=True, create=False) is None:
+            raise WalletAddressingError('原账号钱包归属待核对')
+        return account
+
+
 class PasswordLoginView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -203,10 +225,11 @@ class PasswordLoginView(APIView):
         account = authenticate_account(username, password, account_type=account_type)
         if account is None:
             legacy_user = authenticate(request=request, username=username, password=password)
-            if legacy_user is not None:
-                candidate = get_or_create_account_for_legacy_user(legacy_user)
-                if candidate and candidate.account_type == account_type:
-                    account = candidate
+            try:
+                account = _open_legacy_account(legacy_user, account_type)
+            except (IntegrityError, WalletAddressingError):
+                return Response({'code': 409, 'errorCode': 'LEGACY_WALLET_REVIEW',
+                                 'msg': '原账号或钱包归属待核对'}, status=409)
         if account is None:
             return Response({'code': 400, 'msg': '账号或密码错误'})
         if not account.is_active or not account.can_login:
