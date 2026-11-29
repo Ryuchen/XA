@@ -73,7 +73,7 @@ class VerifiedTransferredRefundFunding(VerifiedOrderFundingWithAllocations):
 
 def verified_order_allocations_locked(order, *, pending_followup_posting_id=None, allocation_ids=None,
                                       _reservation_usage=False, _main_refund_usage=False, _addon_refund_usage=False,
-                                      _transfer_refund_usage=False, allow_unconfirmed_precise=False):
+                                      _transfer_refund_usage=False, allow_unconfirmed_precise=False, completed_by=None):
     """Verify each tenant allocation and its platform receipt authorization."""
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
@@ -87,19 +87,20 @@ def verified_order_allocations_locked(order, *, pending_followup_posting_id=None
                                                   _main_refund_usage=_main_refund_usage,
                                                   _addon_refund_usage=_addon_refund_usage,
                                                   _transfer_refund_usage=_transfer_refund_usage,
-                                                  allow_unconfirmed_precise=allow_unconfirmed_precise)
+                                                  allow_unconfirmed_precise=allow_unconfirmed_precise, completed_by=completed_by)
 
 
 def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id=None, allocation_ids=None,
                                            _reservation_usage=False, _main_refund_usage=False, _addon_refund_usage=False,
                                            _transfer_refund_usage=False, ordinary_pending_handover_id=None,
-                                           allow_unconfirmed_precise=False):
+                                            allow_unconfirmed_precise=False, completed_by=None):
     # Caller holds and authorizes the tenant order before locking receipts.
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
     from stores.models import PlatformPointsFundingOperation
     from stores.platform_pass_repayment import RepaymentError, _claimed_receipt
-    from stores.platform_points_funding import _checked_points_action_for_locked_order, _verified_receipt, allocation_digest
+    from stores.platform_points_funding import (_checked_points_action_for_locked_order, _verified_receipt,
+                                                allocation_digest, verify_precise_allocation_chronology)
     owner = Q(redemption__order_id=order.pk) | Q(service_order_id=order.pk)
     if allocation_ids is not None:
         if (not isinstance(allocation_ids, (list, tuple, set))
@@ -251,6 +252,7 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
                        and operation.completed_at is None and operation.tenant_action_id is None)
         if (allocation.coin_units_per_coin != unit or not operation
                 or (not pending and (not operation.completed_at or operation.tenant_action_id is None))
+                or (completed_by is not None and (not operation.completed_at or operation.completed_at > completed_by))
                 or operation.rejected_at or operation.voided_at
                 or operation.claim.tenant_receipt_id != receipt.pk
                 or not receipt.verified_at or not receipt.verified_by):
@@ -258,10 +260,12 @@ def _verified_allocations_for_locked_order(order, *, pending_followup_posting_id
         try:
             _claimed_receipt(operation.claim, current_store().slug, receipt)
             usage = verified_usage.get(receipt.pk)
-            if unit == LEGACY_COIN_UNITS:
+            if unit == LEGACY_COIN_UNITS and completed_by is None:
                 _verified_receipt(operation.claim, receipt, verified_usage=usage)
             action = _checked_points_action_for_locked_order(operation, receipt, order.pk, allocation.amount, unit=unit,
                                             pending_followup_posting_id=pending_followup_posting_id, verified_usage=usage)
+            if action and unit == LEGACY_COIN_UNITS and completed_by is not None:
+                verify_precise_allocation_chronology(operation, receipt, action, verified_usage=usage)
         except RepaymentError as exc:
             raise PointsFundingPlanError('补资凭证不一致，请先核对') from exc
         digest = allocation_digest(operation.claim_id, order.pk, allocation.amount, unit)

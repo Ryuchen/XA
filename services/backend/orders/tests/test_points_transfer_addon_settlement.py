@@ -106,7 +106,8 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
         order.refund_records.exists.return_value = False
         original = {'order_id': order.pk, 'payment_id': 7, 'proposal_id': 8, 'amount': 100}
         run = SimpleNamespace(points_addon_hash='digest')
-        refund = SimpleNamespace(pk=5, operator_id=2, amount=100, funding_release_run=run, payment=object())
+        refund = SimpleNamespace(pk=5, order_id=order.pk, payment_id=7, proposal_id=8, operator_id=2,
+                                 amount=100, funding_release_run=run, payment=object())
         audit = SimpleNamespace(operator_account_id=refund.operator_id, request_body=original)
         operator = object()
         with (patch('orders.addon_refund_execution._require_refund_operator') as require_operator,

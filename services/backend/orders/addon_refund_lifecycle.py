@@ -55,7 +55,8 @@ def _recover_precise_refund(request, order_id, payment_id, proposal_id):
 
 def _recover_refund(request, order_id, payment_id, proposal_id):
     from .addon_refund import _data, _execution_receipt
-    from .addon_refund_execution import _has_transfer_addon_refund_receipt, _replay_transfer_addon_refund
+    from .addon_refund_execution import (_has_transfer_addon_refund_receipt, _replay_original_points_addon_refund,
+                                         _replay_transfer_addon_refund)
     from .models import OrderAddonRefund
     from .points_service_payment import needs_integrated_processing, uses_native_payment
 
@@ -68,14 +69,18 @@ def _recover_refund(request, order_id, payment_id, proposal_id):
             refund = OrderAddonRefund.objects.select_related('order', 'payment__intent').filter(
                 order_id=order_id, payment_id=payment_id, proposal_id=proposal_id,
                 payment__buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
-            if (refund is None or not needs_integrated_processing(refund.order)
-                    or not _has_transfer_addon_refund_receipt(refund.order, payment_id, proposal_id,
-                                                              allow_unsettled_room=True)):
+            if refund is None or not needs_integrated_processing(refund.order):
                 return None
             if refund.payment.coin_units_per_coin != LEGACY_COIN_UNITS or uses_native_payment(refund.order):
                 raise ValidationError('原积分加购退款的付款单位待核对')
             current = current_refund_staff(request.account)
-            refund, income = _replay_transfer_addon_refund(*keys, current, allow_unsettled_room=True)
+            if _has_transfer_addon_refund_receipt(refund.order, payment_id, proposal_id, allow_unsettled_room=True):
+                result = _replay_transfer_addon_refund(*keys, current, allow_unsettled_room=True)
+            else:
+                result = _replay_original_points_addon_refund(*keys)
+            if result is None:
+                return None
+            refund, income = result
             if not _execution_receipt(refund.proposal, refund):
                 raise ValidationError('原加购退款钱包凭证待核对')
             data = _data(refund.proposal, account=current, execution_income=income, include_execution_receipt=True)

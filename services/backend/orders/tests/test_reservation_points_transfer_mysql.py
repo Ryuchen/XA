@@ -1246,7 +1246,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         return addon
 
     def pay_consultation_addon(self, provider, *, addon=None, request_id='consultation-addon-confirm', gift=0,
-                               staff_pays=False):
+                               staff_pays=False, amount=1000):
         if addon is None:
             addon = self.make_consultation_addon()
         actor = self.api(self.staff if staff_pays else self.buyer)
@@ -1254,7 +1254,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         path = f'{prefix}/orders/{self.order_id}/addons/intents/'
         payload = {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1,
             'configuration_version': 1, 'provider_account_id': provider.pk,
-            'request_id': request_id, 'expected_amount': 1000, 'gift_balance_amount': gift,
+            'request_id': request_id, 'expected_amount': amount, 'gift_balance_amount': gift,
             'compensation_balance_amount': 0}
         if staff_pays:
             payload.update(confirmation_method='电话', confirmation_content='老板确认加购一小时', review_note='核对来电记录')
@@ -2967,6 +2967,130 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                 wrong_host = next(host for other_slug, host, _ in self.routes if other_slug != slug)
                 self.assertEqual(boss.post(boss_path, {}, format='json', HTTP_HOST=wrong_host).status_code, 401)
                 self.assertEqual(staff.post(execute, {}, format='json', HTTP_HOST=wrong_host).status_code, 401)
+
+    def test_untransferred_points_addon_full_refund_replays_without_a_funding_run(self):
+        self.defer_funding = True
+        self.run_in_stores(self.exercise_untransferred_points_addon_replay)
+
+    def test_untransferred_points_addon_full_refund_replays_with_a_funding_release(self):
+        self.run_in_stores(self.exercise_untransferred_points_addon_replay)
+
+    def test_untransferred_points_addon_partial_refund_replays_with_a_funding_release(self):
+        self.run_in_stores(lambda: self.exercise_untransferred_points_addon_replay(partial=True))
+
+    def exercise_untransferred_points_addon_replay(self, *, partial=False):
+        from engagement.confirmation import process_order
+        from wallet.models import ProviderReport
+
+        addon = self.make_consultation_addon()
+        ServiceAddonPriceOption.objects.filter(configuration__addon=addon).update(price=10000)
+        gift = 0 if self.defer_funding else 1000
+        payment = self.pay_consultation_addon(self.original, addon=addon, amount=10000, gift=gift)
+        refund_amount = 9500 if partial else 10000
+        retained = 10000 - refund_amount
+        buyer, performer, staff = self.api(self.buyer), self.api(self.original), self.api(self.staff)
+        order_path = f'/api/orders/orders/{self.order_id}/'
+        self.ok(performer.post(order_path + 'complete/', {'completion_image': release_fixture.screenshot(),
+            'client_request_id': 'untransferred-addon-completion'}, format='multipart'))
+        case = self.ok(buyer.post(order_path + 'aftersale/', {'reason': '加购未履行',
+            'affected_provider_account_ids': [self.original.pk], 'client_request_id': 'untransferred-addon-case'},
+            format='json'))
+        path = f'/orders/{self.order_id}/addons/payments/{payment.pk}/refund-proposals/'
+        proposal = self.ok(staff.post('/api/admin' + path, {'request_id': 'untransferred-addon-refund',
+            'amount_raw': refund_amount, 'case_id': case['id'], 'explanation': '双方确认加购退款额'}, format='json'))
+        decision = f'/api/orders{path}{proposal["id"]}/'
+        for client in (buyer, performer):
+            self.ok(client.post(decision, {'accepted': True}, format='json'))
+        execute = f'/api/admin{path}{proposal["id"]}/execute/'
+        posted = self.ok(staff.post(execute, {}, format='json'))
+        refund = payment.refund_records.get()
+        self.assertEqual((refund.amount, refund.buyer_coin_units_per_coin, refund.addon_pending_deduction,
+                          refund.main_pending_deduction), (refund_amount, 10, 8000, refund_amount - 8000))
+        self.assertEqual(Wallet.objects.get(account=self.buyer).balance, self.balance_before - retained)
+        events = PassReceiptUsageEvent.objects.filter(state__receipt=self.funding_receipt).order_by('version')
+        expected_events = [] if self.defer_funding else [('ORDER', 2000), ('RELEASE', 1000), ('RELEASE', 1000 - retained)]
+        self.assertEqual(list(events.values_list('kind', 'amount')), expected_events)
+        run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
+        self.assertEqual(bool(run), not self.defer_funding)
+        if run:
+            self.assertEqual((run.required_amount, run.released_amount), (retained, 1000 - retained))
+        self.assert_untransferred_addon_replay(staff, execute, posted, refund, run, convert=False)
+        self.ok(staff.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '加购已全退'}, format='json'))
+        report = ProviderReport.objects.get(order_id=self.order_id)
+        self.ok(performer.post(f'/api/wallet/reports/{report.pk}/images/',
+            {'kind': 'RESULT', 'image': release_fixture.screenshot()}, format='multipart'))
+        self.ok(performer.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+        self.ok(staff.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        report.refresh_from_db()
+        with mysql_settlement_time(report.submitted_at + timedelta(hours=73)):
+            self.assertTrue(process_order(self.order_id))
+        self.assertEqual(Transaction.objects.get(order_id=self.order_id, tx_type='INCOME',
+            wallet__account=self.original).amount, 6000 + retained)
+        self.assert_untransferred_addon_replay(staff, execute, posted, refund, run)
+        self.assertEqual(list(events.values_list('kind', 'amount')), expected_events)
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+    def assert_untransferred_addon_replay(self, staff, execute, posted, refund, run, *, convert=True):
+        from stores.models import PlatformPointsFundingOperation
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        pause = f'untransferred-addon-{refund.pk}-{convert}'
+        self.assertTrue(pause_wallet_writes(pause))
+        for converted in ((False, True) if convert else (False,)):
+            if converted:
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                  connections['default'].execute_wrapper(self.reject_detail_writes)):
+                replay = self.ok(staff.post(execute, {}, format='json'))
+            self.assertEqual((replay['execution_receipt'], replay['provider_income_raw']),
+                             (posted['execution_receipt'], 0))
+        if convert:
+            credit = refund.buyer_transaction
+            Transaction.objects.filter(pk=credit.pk).update(balance_after=credit.balance_after + 1)
+            try:
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                Transaction.objects.filter(pk=credit.pk).update(balance_after=credit.balance_after)
+            refunds = Transaction.objects.filter(pk=credit.pk)
+            refunds.update(created_at=refund.proposal.created_at)
+            try:
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                refunds.update(created_at=credit.created_at)
+            proposals = type(refund.proposal).objects.filter(pk=refund.proposal_id)
+            proposals.update(explanation='未经原申请人确认的说明')
+            try:
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                proposals.update(explanation=refund.proposal.explanation)
+            decision = refund.proposal.decisions.order_by('decided_at', 'pk').first()
+            refund.proposal.decisions.filter(pk=decision.pk).update(
+                decided_at=refund.proposal.created_at - timedelta(seconds=1))
+            try:
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                refund.proposal.decisions.filter(pk=decision.pk).update(decided_at=decision.decided_at)
+            if run:
+                release = run.releases.get()
+                run.releases.filter(pk=release.pk).update(amount=release.amount - 1)
+                try:
+                    self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+                finally:
+                    run.releases.filter(pk=release.pk).update(amount=release.amount)
+                operations = PlatformPointsFundingOperation.objects.using('default').filter(
+                    pk=release.allocation.request_key.removeprefix('points:'))
+                operation = operations.get()
+                operations.update(completed_at=refund.created_at + timedelta(seconds=1))
+                try:
+                    self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+                finally:
+                    operations.update(completed_at=operation.completed_at)
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100 if convert else 10))
+        self.assertEqual(self.ok(staff.post(execute, {}, format='json'))['execution_receipt'], posted['execution_receipt'])
+        self.assertEqual(list(refund.payment.refund_records.values_list('pk', flat=True)), [refund.pk])
+        self.assertEqual(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).count(), 1)
 
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,

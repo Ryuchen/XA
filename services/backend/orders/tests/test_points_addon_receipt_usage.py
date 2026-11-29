@@ -38,7 +38,9 @@ from wallet.services import get_wallet
 @skipUnless('store_b' in settings.DATABASES, 'requires two isolated stores')
 class PointsAddonReceiptUsageTest(TestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    admin_host = base.PointsRealRechargeClosureTest.admin_host
     setUp = base.PointsRealRechargeClosureTest.setUp
+    create_paid_order = base.PointsRealRechargeClosureTest.create_paid_order
     payload = base.PointsRealRechargeClosureTest.payload
     quoted_payload = base.PointsRealRechargeClosureTest.quoted_payload
     fund = base.PointsRealRechargeClosureTest.fund
@@ -176,7 +178,7 @@ class PointsAddonReceiptUsageTest(TestCase):
                 recharge = staff_api.post('/api/admin/wallets/recharge/', {'account_id': account.pk, 'amount': 10000,
                     'gift_amount': 0, 'trade_no': 'addon-usage-booking', 'client_request_id': 'addon-usage-recharge'}, format='json')
                 self.assertEqual(recharge.data['code'], 0, recharge.data)
-                service = make_service(price=10000, commission_rate=10)
+                service = make_service(price=10000, commission_override=True, commission_rate=0)
                 start = (timezone.now() + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
                 def reservation(request_id):
                     created = buyer.post('/api/orders/reservations/', {'provider_account_id': provider.pk,
@@ -206,13 +208,13 @@ class PointsAddonReceiptUsageTest(TestCase):
                 started = worker.post(f'/api/orders/orders/{second_id}/start/', {'entry_image': screenshot()}, format='multipart')
                 self.assertEqual(started.data['code'], 0, started.data)
                 case = staff_api.post('/api/admin/aftersales/open-negotiation/', {'order_id': second_id,
-                    'reason': '主单部分退款', 'affected_provider_account_ids': [provider.pk],
+                    'reason': '主单退款后释放同一笔到账的剩余分配', 'affected_provider_account_ids': [provider.pk],
                     'client_request_id': 'addon-usage-main-case'}, format='json')
                 self.assertEqual(case.data['code'], 0, case.data)
                 case_id = case.data['data']['id']
                 proposal = staff_api.post(f'/api/admin/aftersales/{case_id}/negotiation-proposal/', {
-                    'request_id': 'addon-usage-main-proposal', 'expected_version': 0, 'refund_units': 1000,
-                    'provider_terms': [{'account_id': provider.pk, 'retained_units': 8000}],
+                    'request_id': 'addon-usage-main-proposal', 'expected_version': 0, 'refund_units': 10000,
+                    'provider_terms': [{'account_id': provider.pk, 'retained_units': 0}],
                     'explanation': '双方确认主单退款'}, format='json')
                 self.assertEqual(proposal.data['code'], 0, proposal.data)
                 main_proposal_id = proposal.data['data']['id']
@@ -226,4 +228,4 @@ class PointsAddonReceiptUsageTest(TestCase):
                 with transaction.atomic():
                     state = verify_allocations_locked(self.receipt_id)
                     self.assertEqual((state.pass_units, state.order_units), (100, 2700))
-                    self.assertGreater(state.released_units, run.released_amount + 100)
+                    self.assertEqual(state.released_units, run.released_amount + 1100)

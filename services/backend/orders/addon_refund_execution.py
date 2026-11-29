@@ -233,8 +233,20 @@ def _has_transfer_addon_refund_receipt(order, payment_id, proposal_id, *, allow_
                                payment__handovers__previous__isnull=False).exists())
 
 
-def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator, *, allow_unsettled_room=False):
+def _verify_refund_audit(refund):
     from console.models import AdminAuditLog
+
+    order_id, payment_id, proposal_id = refund.order_id, refund.payment_id, refund.proposal_id
+    audits = list(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk),
+        method='POST', path=f'/api/admin/orders/{order_id}/addons/payments/{payment_id}/refund-proposals/{proposal_id}/execute/',
+        status_code=200)[:2])
+    expected = {'order_id': order_id, 'payment_id': payment_id, 'proposal_id': proposal_id, 'amount': refund.amount}
+    if len(audits) != 1 or audits[0].operator_account_id != refund.operator_id or audits[0].request_body != expected:
+        raise ValidationError('原加购退款审计凭证待核对')
+    return audits[0]
+
+
+def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator, *, allow_unsettled_room=False):
     from .addon_funding_release import verify_run
     from .points_transfer_refund_access import after_transfer, verification_scope
     from .points_voluntary_paid_evidence import verify_standard_refund_current_read
@@ -252,12 +264,7 @@ def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator, *
             posting = _main_posting_after_room_addon_refund(order, payment_id, proposal_id)
             with verification_scope(order):
                 verify_termination_locked(posting)
-        audits = list(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk),
-            method='POST', path=f'/api/admin/orders/{order_id}/addons/payments/{payment_id}/refund-proposals/{proposal_id}/execute/',
-            status_code=200))
-        expected = {'order_id': order_id, 'payment_id': payment_id, 'proposal_id': proposal_id, 'amount': refund.amount}
-        if len(audits) != 1 or audits[0].operator_account_id != refund.operator_id or audits[0].request_body != expected:
-            raise ValidationError('原加购退款审计凭证待核对')
+        _verify_refund_audit(refund)
         run = getattr(refund, 'funding_release_run', None)
         if not run or not run.points_addon_hash or not run.points_addon_snapshot:
             raise ValidationError('原加购退款补资凭证待核对')
@@ -277,6 +284,113 @@ def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator, *
         if len(income) != 1 or type(income[0]) is not int or income[0] < 0:
             raise ValidationError('原加购退款收益凭证待核对')
         return refund, income[0]
+
+
+def _replay_original_points_addon_refund(order_id, payment_id, proposal_id):
+    from console.models import AdminAuditLog
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db.models import Q
+    from .addon_funding_release import verify_run
+    from .addon_payment import _verify_intent, _verify_legacy_points_payment, verify_order_debit_links
+    from .addon_refund_share_allocation import verify as verify_share_allocations
+    from .financial_lock import lock_existing_order_money
+    from .models import OrderAddonHandover, OrderPointsFundingAllocation
+    from .points_addon_receipt_usage import facts
+    from .points_business_access import _bind, configured
+    from .points_funding_evidence import verified_order_allocations_locked
+    from .points_funding_plan import PointsFundingPlanError
+    from .points_voluntary_paid_evidence import verify_standard_refund_current_read
+    from .settlement import SettlementError
+
+    if not configured() or not settings.RECEIPT_USAGE_LEDGER_ENABLED:
+        return None
+    order = Order.objects.select_for_update().filter(pk=order_id).first()
+    if (not order or order.prestart_handoffs.exists() or order.refund_records.exists()
+            or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
+            or OrderAddonHandover.objects.filter(payment__intent__order=order).exists()):
+        return None
+    try:
+        lock_existing_order_money()
+    except SettlementError as exc:
+        raise ValidationError(str(exc)) from exc
+    refund = order.addon_refunds.select_related('payment__intent', 'proposal__case', 'funding_release_run').filter(
+        payment_id=payment_id, proposal_id=proposal_id).first()
+    if not refund:
+        raise ValidationError('原加购退款状态已变化，请先核对')
+    payment, proposal, boundary = refund.payment, refund.proposal, refund.created_at
+    if (order.addon_refunds.filter(created_at__lte=boundary).count() != 1
+            or OrderAddonPayment.objects.filter(intent__order=order, buyer_transaction__created_at__lte=boundary).count() != 1
+            or refund.buyer_coin_units_per_coin != LEGACY_COIN_UNITS
+            or (order.settled_at and order.settled_at <= boundary)
+            or order.providers.filter(provider_account_id=payment.intent.provider_id, settled_at__lte=boundary).exists()
+            or payment.settlements.filter(settled_at__lte=boundary).exists()
+            or payment.segment_settlements.filter(settled_at__lte=boundary).exists()):
+        return None
+    if (proposal.case_request_id != proposal.case.client_request_id
+            or proposal.case_opened_at != proposal.case.created_at
+            or not proposal.accepted_at or not proposal.case_opened_at <= proposal.created_at <= proposal.accepted_at <= boundary
+            or proposal.decisions.filter(decided_at__lt=proposal.created_at).exists()
+            or refund.amount % LEGACY_COIN_UNITS or refund.rounding_surplus):
+        raise ValidationError('原加购退款方案或开案时间待核对')
+    _verify_intent(payment.intent, order)
+    _verify_legacy_points_payment(payment)
+    verify_order_debit_links(order, table_exists=True)
+    paths = f'/api/admin/orders/{order_id}/addons/payments/{payment_id}/refund-proposals/'
+    audits = list(AdminAuditLog.objects.filter(resource='addon-refund-proposal', object_id=str(proposal_id),
+        method='POST', path=paths, status_code=200)[:2])
+    expected = {'order_id': order_id, 'payment_id': payment_id, 'amount': refund.amount, 'explanation': proposal.explanation}
+    execution_audit = _verify_refund_audit(refund)
+    if (len(audits) != 1 or audits[0].operator_account_id != proposal.created_by_id or audits[0].request_body != expected
+            or not proposal.created_at <= audits[0].created_at <= proposal.accepted_at
+            or execution_audit.operator_id != refund.legacy_operator_id
+            or not proposal.accepted_at <= refund.buyer_transaction.created_at <= boundary <= execution_audit.created_at
+            or proposal.source_plan != _source_plan(payment, refund.amount, returned={})):
+        raise ValidationError('原加购退款确认、经办或原批次待核对')
+    debit = refund.provider_transaction
+    if (proposal.participants.exclude(provider_transaction_id=refund.provider_transaction_id).exists()
+            or (debit and (debit.coin_units_per_coin != LEGACY_COIN_UNITS
+                           or not refund.buyer_transaction.created_at <= debit.created_at <= boundary))):
+        raise ValidationError('原加购退款承担流水单位或时序待核对')
+    for deficit in refund.deposit_deficits.select_related('source_store_transaction'):
+        debit = deficit.source_store_transaction
+        if (deficit.coin_units_per_coin != LEGACY_COIN_UNITS or debit.coin_units_per_coin != LEGACY_COIN_UNITS
+                or not boundary <= debit.created_at <= deficit.created_at <= execution_audit.created_at
+                or not deficit.account_business_cycle
+                or deficit.account_business_cycle != payment.intent.segment.provider_business_cycle
+                or (debit.deposit_owner_id, debit.deposit_business_cycle)
+                    != (deficit.account_id, deficit.account_business_cycle)):
+            raise ValidationError('原加购退款押金单位或时序待核对')
+    try:
+        verify_share_allocations(refund)
+    except DjangoValidationError as exc:
+        raise ValidationError('原加购退款逐份额凭证待核对') from exc
+
+    allocations = OrderPointsFundingAllocation.objects.filter(Q(redemption__order=order) | Q(service_order=order))
+    if allocations.filter(created_at=boundary).exists():
+        raise ValidationError('原加购退款补资时序待核对')
+    original_ids = set(allocations.filter(created_at__lt=boundary).values_list('pk', flat=True))
+    run = getattr(refund, 'funding_release_run', None)
+    if not original_ids:
+        if run is not None:
+            raise ValidationError('原加购退款补资分配待核对')
+        return refund, facts(refund)['addon_income']
+    if (not run or not isinstance(run.points_addon_snapshot, dict) or not run.points_addon_hash
+            or run.refunded_main_snapshot is not None or run.points_followup_snapshot is not None
+            or run.created_at < boundary or not isinstance(run.allocation_snapshot, list)
+            or any(not isinstance(item, list) or not item or type(item[0]) is not int for item in run.allocation_snapshot)
+            or len(run.allocation_snapshot) != len(original_ids)
+            or {item[0] for item in run.allocation_snapshot} != original_ids):
+        raise ValidationError('原加购退款补资凭证待核对')
+    try:
+        with _bind(phase='report', kind='addon', order_id=order.pk, account_id=order.customer_account_id,
+                   service_id=order.service_id):
+            verified_order_allocations_locked(order, allocation_ids=original_ids,
+                                              completed_by=refund.buyer_transaction.created_at)
+    except PointsFundingPlanError as exc:
+        raise ValidationError('原加购退款到账用途待核对') from exc
+    verify_run(run)
+    verify_standard_refund_current_read(run)
+    return refund, run.points_addon_snapshot['addon_income']
 
 
 @transaction.atomic
