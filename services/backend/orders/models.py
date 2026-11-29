@@ -1703,6 +1703,67 @@ class AfterSale(models.Model):
         constraints = [models.UniqueConstraint(fields=['order'], name='one_aftersale_per_order')]
 
 
+class AfterSaleWithdrawalHold(models.Model):
+    case = models.ForeignKey(AfterSale, on_delete=models.PROTECT, related_name='withdrawal_holds')
+    case_opened_at = models.DateTimeField()
+    case_request_id = models.CharField(max_length=64, blank=True)
+    provider_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    provider_business_cycle = models.PositiveIntegerField()
+    operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    operator_business_cycle = models.PositiveIntegerField()
+    reason = models.CharField(max_length=255)
+    client_request_id = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['case', 'client_request_id'], name='aftersale_hold_request_once'),
+            models.UniqueConstraint(fields=['case', 'case_opened_at', 'provider_account'], name='aftersale_hold_provider_episode'),
+        ]
+
+
+class AfterSaleIncomeAdjustment(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', '待审核'
+        APPROVED = 'APPROVED', '已通过'
+        REJECTED = 'REJECTED', '已驳回'
+
+    case = models.ForeignKey(AfterSale, on_delete=models.PROTECT, related_name='income_adjustments')
+    case_opened_at = models.DateTimeField()
+    case_request_id = models.CharField(max_length=64, blank=True)
+    provider_account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    provider_business_cycle = models.PositiveIntegerField()
+    original_income = models.ForeignKey('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
+    amount_hundredths = models.PositiveBigIntegerField()
+    request_fingerprint = models.CharField(max_length=64)
+    offline_reference = models.CharField(max_length=160)
+    reason = models.CharField(max_length=255)
+    requested_by = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    requester_business_cycle = models.PositiveIntegerField()
+    client_request_id = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    platform_reviewer_id = models.UUIDField(null=True, editable=False)
+    decision_request_id = models.CharField(max_length=64, null=True, editable=False)
+    decision_reason = models.CharField(max_length=255, blank=True)
+    decided_at = models.DateTimeField(null=True, editable=False)
+    adjustment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, null=True, editable=False,
+                                      related_name='+')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['case', 'client_request_id'], name='aftersale_adjust_request_once'),
+            models.UniqueConstraint(fields=['platform_reviewer_id', 'decision_request_id'], name='aftersale_adjust_review_once'),
+            models.CheckConstraint(condition=models.Q(amount_hundredths__gt=0), name='aftersale_adjust_amount_positive'),
+            models.CheckConstraint(condition=(models.Q(status='PENDING', platform_reviewer_id__isnull=True,
+                decided_at__isnull=True, decision_request_id__isnull=True, adjustment__isnull=True)
+                | models.Q(status='REJECTED', platform_reviewer_id__isnull=False, decided_at__isnull=False,
+                           decision_request_id__isnull=False, adjustment__isnull=True)
+                | models.Q(status='APPROVED', platform_reviewer_id__isnull=False, decided_at__isnull=False,
+                           decision_request_id__isnull=False, adjustment__isnull=False)), name='aftersale_adjust_status_shape'),
+        ]
+
+
 class OrderRefund(models.Model):
     order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name='refund_records')
     customer_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,

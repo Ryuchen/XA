@@ -93,6 +93,9 @@ def store_approve(view, request, pk):
         from wallet.models import Wallet, compute_withdraw_tax
         from wallet.withdraw_release import frozen_withdrawal_locked
         wallet = Wallet.objects.select_for_update().filter(account_id=row.account_id).first()
+        from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
+        if withdrawal_held(row.account_id, row.account_business_cycle):
+            return Response({'code': 409, 'errorCode': ERROR_CODE, 'msg': MESSAGE}, status=409)
         try:
             frozen_withdrawal_locked(row, wallet)
         except ValueError:

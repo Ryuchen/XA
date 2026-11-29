@@ -454,6 +454,11 @@ class WithdrawView(APIView):
         if threshold is not None:
             data['balance_threshold'] = threshold
             data['can_withdraw'] = wallet.balance > threshold
+        from orders.aftersale_withdrawal_hold import MESSAGE, withdrawal_held
+        restricted = withdrawal_held(request.account.pk, request.account.business_cycle)
+        data['withdrawal_restricted'] = restricted
+        if restricted:
+            data.update(can_withdraw=False, withdrawal_restriction_reason=MESSAGE)
 
         raw_amount = request.query_params.get('amount')
         if raw_amount is not None and str(raw_amount).strip() != '':
@@ -558,6 +563,9 @@ class WithdrawView(APIView):
             lock_withdraw_rules()
             rules = withdraw_rule_snapshot(lock=True)
             wallet, _ = _get_wallet(request, for_update=True)
+            from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
+            if withdrawal_held(request.account.pk, request.account.business_cycle):
+                return Response({'code': 409, 'errorCode': ERROR_CODE, 'msg': MESSAGE}, status=409)
             units = wallet.coin_units_per_coin
             if submitted_units != units:
                 return _withdraw_unit_changed()

@@ -23,6 +23,7 @@ ROLE_ACTIONS = {
     PlatformRoleGrant.Role.ORDER_OPERATOR: frozenset({'orders:view'}),
     PlatformRoleGrant.Role.FINANCE: frozenset({
         'withdraw:view', 'withdraw:final_review', 'withdraw:record_payment',
+        'aftersale_income_adjustment:review',
         'salary:view', 'salary:configure', 'salary:calculate',
         'platform_salary:view', 'platform_salary:configure', 'platform_salary:confirm', 'platform_ledger:view',
         'platform_service_fee:view',

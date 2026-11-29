@@ -365,7 +365,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     required_perms = {'resolve':'order:settle', 'refund':'order:refund', 'open_negotiation':'support:edit',
                       'negotiation_proposal':'support:edit', 'negotiation_preview':'support:edit',
                       'negotiation_funding':'order:refund', 'negotiation_execution':'order:refund',
-                      'subsidy_negotiation_execution':'order:refund'}
+                      'subsidy_negotiation_execution':'order:refund', 'withdrawal_holds':'aftersale:withdraw_hold',
+                      'income_adjustments':'aftersale:income_adjustment'}
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -1767,6 +1768,44 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             message = '售后申请已登记，双方确认及退款尚需后续处理'
         return Response({'code': 0, 'data': self.get_serializer(case).data,
                          'msg': message})
+
+    @action(detail=True, methods=['get', 'post'], url_path='withdrawal-holds')
+    def withdrawal_holds(self, request, pk=None):
+        from .aftersale_withdrawal_hold import place, serialize
+
+        case = self.get_object()
+        if request.method == 'GET':
+            holds = case.withdrawal_holds.select_related('provider_account').order_by('-pk')
+            return Response({'code': 0, 'data': [serialize(hold) for hold in holds]})
+        provider_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('provider_account_id'))
+        reason = serializers.CharField(min_length=2, max_length=255).run_validation(request.data.get('reason'))
+        key = serializers.CharField(min_length=1, max_length=64).run_validation(request.data.get('client_request_id'))
+        hold = place(case, actor=request.account, provider_id=provider_id, reason=reason, request_id=key)
+        return Response({'code': 0, 'data': serialize(hold)})
+
+    @action(detail=True, methods=['get', 'post'], url_path='income-adjustments')
+    def income_adjustments(self, request, pk=None):
+        from wallet.money import COIN_HUNDREDTHS, coin_amount_limit
+        from .aftersale_income_adjustment import serialize, submit
+
+        case = self.get_object()
+        if request.method == 'GET':
+            rows = case.income_adjustments.select_related('adjustment', 'original_income').order_by('-pk')
+            return Response({'code': 0, 'data': [serialize(row) for row in rows]})
+        if request.data.get('coin_units_per_coin') != COIN_HUNDREDTHS:
+            raise serializers.ValidationError('请使用百分位提交调账金额')
+        account = serializers.IntegerField(min_value=1).run_validation(request.data.get('provider_account_id'))
+        income = serializers.IntegerField(min_value=1).run_validation(request.data.get('income_transaction_id'))
+        amount = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(COIN_HUNDREDTHS)).run_validation(
+            request.data.get('amount'))
+        reference = serializers.CharField(min_length=1, max_length=160).run_validation(request.data.get('offline_reference'))
+        reason = serializers.CharField(min_length=2, max_length=255).run_validation(request.data.get('reason'))
+        key = serializers.CharField(min_length=1, max_length=64).run_validation(request.data.get('client_request_id'))
+        case_key = serializers.CharField(max_length=64, allow_blank=True).run_validation(request.data['case_request_id']) \
+            if 'case_request_id' in request.data else None
+        row = submit(case, actor=request.account, provider_id=account, income_id=income, amount=amount, reference=reference,
+                     reason=reason, key=key, case_key=case_key)
+        return Response({'code': 0, 'data': serialize(row)})
 
     @action(detail=True, methods=['post'])
     @transaction.atomic

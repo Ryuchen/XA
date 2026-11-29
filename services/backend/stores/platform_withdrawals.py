@@ -144,6 +144,9 @@ class PlatformWithdrawalListView(APIView):
                 qs = qs.select_related('account', 'auditor_account').order_by('-created_at', '-id')
                 total = qs.count()
                 rows = list(qs[(page - 1) * 30:page * 30])
+                from orders.aftersale_withdrawal_hold import active_holds
+                restricted = set(active_holds().filter(provider_account_id__in=[row.account_id for row in rows])
+                                 .values_list('provider_account_id', 'provider_business_cycle')) if scope == 'open' else set()
                 data = [{'id': row.pk, 'amount': row.amount, 'actual_amount': row.actual_amount,
                          'coin_units_per_coin': row.coin_units_per_coin, 'payout_fen': row.payout_fen,
                          'retained_hundredths': row.retained_hundredths,
@@ -157,7 +160,9 @@ class PlatformWithdrawalListView(APIView):
                          'platform_reviewer_id': str(row.platform_reviewer_id) if row.platform_reviewer_id else None,
                          'platform_payer_id': str(row.platform_payer_id) if row.platform_payer_id else None,
                          'payee_method': row.get_payee_method_display(), 'payee_name': row.payee_name,
-                         'payee_account': row.payee_account, 'created_at': row.created_at.isoformat(),
+                         'payee_account': (None if (row.account_id, row.account_business_cycle) in restricted else row.payee_account),
+                         'withdrawal_restricted': (row.account_id, row.account_business_cycle) in restricted,
+                         'created_at': row.created_at.isoformat(),
                          'platform_reviewed_at': row.platform_reviewed_at.isoformat() if row.platform_reviewed_at else None,
                          'payout_reference': row.payout_reference, 'audit_remark': row.audit_remark,
                          'paid_at': row.paid_at.isoformat() if row.paid_at else None,
@@ -351,6 +356,13 @@ class PlatformWithdrawalActionView(APIView):
             if action == 'approve':
                 if previous != WithdrawRequest.Status.STORE_APPROVED:
                     return fail('提现状态已变化，请刷新', 409)
+                from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
+                from wallet.models import Wallet
+                wallet = Wallet.objects.select_for_update().filter(account_id=row.account_id, user_id=row.user_id).first()
+                if not wallet:
+                    return fail('原提现钱包归属待核对', 409)
+                if withdrawal_held(row.account_id, row.account_business_cycle):
+                    return fail(MESSAGE, 409, ERROR_CODE)
                 row.status = WithdrawRequest.Status.PLATFORM_APPROVED
                 row.platform_reviewer_id, row.platform_reviewed_at = actor.pk, timezone.now()
             elif action == 'mark-unknown':

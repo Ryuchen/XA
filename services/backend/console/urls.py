@@ -9,6 +9,7 @@ from club_accounts.provider_retirement_views import ProviderRetirementView
 from orders.continuations import ContinuationReviewView, ContinuationRetryView
 from orders.continuation_staff_claim import StaffContinuationClaimView
 from stores.platform_withdrawals import PlatformWithdrawalStoresView, PlatformWithdrawalListView, PlatformWithdrawalActionView
+from stores.platform_aftersale_adjustments import PlatformAfterSaleAdjustmentView
 from stores.platform_pass_repayment import PlatformPassRepaymentRegistrationView, PlatformPassRepaymentActionView
 from stores.platform_referral_funding import (PlatformReferralFundingView, PlatformReferralFundingVoidView,
     PlatformReferralFundingQuoteView, PlatformReferralFundingReleaseView, PlatformReferralFundingReleaseVoidView,
@@ -376,6 +377,8 @@ urlpatterns = [
     path('platform/withdrawals', PlatformWithdrawalStoresView.as_view()),
     path('platform/withdrawals/<slug:slug>', PlatformWithdrawalListView.as_view()),
     path('platform/withdrawals/<slug:slug>/<int:pk>/<str:action>', PlatformWithdrawalActionView.as_view()),
+    path('platform/aftersale-adjustments/<slug:slug>', PlatformAfterSaleAdjustmentView.as_view()),
+    path('platform/aftersale-adjustments/<slug:slug>/<int:pk>/review', PlatformAfterSaleAdjustmentView.as_view()),
     path('platform/pass-refund-shortfalls', PlatformPassRefundShortfallsView.as_view()),
     path('platform/pass-refund-shortfalls/<slug:slug>', PlatformPassRefundShortfallDetailView.as_view()),
     path('platform/pass-refund-repayments/<slug:slug>/register', PlatformPassRepaymentRegistrationView.as_view()),

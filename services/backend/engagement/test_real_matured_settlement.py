@@ -347,6 +347,169 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(order.transactions.filter(tx_type='REFUND', amount=200, coin_units_per_coin=100).count(), 1)
         return order, second, shop, case['id'], payload, receipt
 
+    def _aftersale_finance_client(self, *, scope_slug=None):
+        from stores.context import resolve_store
+        from stores.models import PlatformAccount, PlatformRoleGrant, Store
+        from stores.platform_auth import issue_tokens
+
+        store = resolve_store()
+        Store.objects.filter(pk=store.pk).update(initialized_at=timezone.now())
+        finance = PlatformAccount(username='after-sale-finance', phone='13800009960', is_phone_verified=True)
+        finance.set_password('test-only-finance-password')
+        finance.save()
+        grant = PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=scope_slug or store.slug)
+        client = APIClient(HTTP_HOST='admin.esports.club',
+            HTTP_AUTHORIZATION='Bearer ' + issue_tokens(finance, 'SMS', finance.phone)[0])
+        return store.slug, client, grant
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ALLOWED_HOSTS=['*'])
+    def test_aftersale_withdrawal_hold_blocks_only_the_target_until_case_closes(self):
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        order, second, _ = self._selected_two_person_order(complete=False)
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'support:edit', 'wallet:adjust', 'withdraw:view', 'withdraw:audit']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        first_account, second_account = (self.accounts[provider.pk].pk for provider in (self.provider, second))
+        for account_id in (first_account, second_account):
+            wallet = Wallet.objects.get(account_id=account_id)
+            self.ok(self.client.post(f'/api/admin/wallets/{wallet.pk}/adjust/', {
+                'amount': 1000000, 'coin_units_per_coin': 100, 'remark': '隔离测试钱包余额',
+                'client_request_id': f'withdraw-hold-balance-{account_id}',
+            }, format='json'))
+
+        def withdraw(provider, key='withdraw-during-aftersale-hold'):
+            self.login(provider)
+            return self.client.post('/api/wallet/withdraw/', {
+                'amount': 100000, 'coin_units_per_coin': 100, 'payee_method': 'WECHAT',
+                'payee_account': 'isolated-hold-payee', 'payee_name': '隔离测试', 'client_request_id': key,
+            }, format='json')
+
+        previous = self.ok(withdraw(self.provider, 'pending-before-hold'))['request']['id']
+        approved = self.ok(withdraw(self.provider, 'initial-approved-before-hold'))['request']['id']
+        self.login(self.admin)
+        claims = {}
+        for withdrawal in (previous, approved):
+            claims[withdrawal] = self.ok(self.client.post(f'/api/admin/withdrawals/{withdrawal}/claim/'))['claimed_at']
+        initial_review = '/api/admin/withdrawals/{}/approve/'
+        self.ok(self.client.post(initial_review.format(approved), {'expected_claimed_at': claims[approved]}, format='json'))
+        slug, finance, _ = self._aftersale_finance_client()
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [first_account],
+            'reason': '第一席履约争议核对中', 'client_request_id': 'withdraw-hold-case',
+        }, format='json'))
+        case_path = f'/api/admin/aftersales/{case["id"]}'
+        holds = case_path + '/withdrawal-holds/'
+        body = {'provider_account_id': first_account, 'reason': '线下核对期间暂缓提现',
+                'client_request_id': 'first-seat-withdrawal-hold'}
+        self.assertEqual(self.client.post(holds, body, format='json').status_code, 403)
+        role.permissions = [*role.permissions, 'aftersale:withdraw_hold']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        self.assertNotEqual(self.client.post(holds, {**body, 'provider_account_id': second_account},
+                                             format='json').data['code'], 0)
+        hold = self.ok(self.client.post(holds, body, format='json'))
+        self.assertEqual(self.ok(self.client.post(holds, body, format='json')), hold)
+        self.assertEqual(self.client.post(holds, {**body, 'reason': '另一个操作理由'}, format='json').status_code, 409)
+        self.assertTrue(hold['active'])
+        self.assertEqual(hold['provider_account_id'], first_account)
+        initial_block = self.client.post(initial_review.format(previous), {'expected_claimed_at': claims[previous]}, format='json')
+        self.assertEqual((initial_block.status_code, initial_block.data['errorCode']), (409, 'WITHDRAWAL_AFTERSALE_HOLD'))
+        platform_path = f'/api/admin/platform/withdrawals/{slug}'
+        review_path = f'{platform_path}/{approved}/approve'
+        review_body = {'client_request_id': 'platform-review-hold'}
+        final_block = finance.post(review_path, review_body, format='json')
+        self.assertEqual((final_block.status_code, final_block.data['errorCode']), (409, 'WITHDRAWAL_AFTERSALE_HOLD'))
+        queue = self.ok(finance.get(platform_path))['results']
+        item = next(item for item in queue if item['id'] == approved)
+        self.assertTrue(item['withdrawal_restricted'])
+        self.assertIsNone(item['payee_account'])
+        denied = withdraw(self.provider)
+        self.assertEqual((denied.status_code, denied.data['errorCode']), (409, 'WITHDRAWAL_AFTERSALE_HOLD'))
+        self.assertEqual(self.ok(self.client.get('/api/wallet/withdraw/'))['can_withdraw'], False)
+        self.assertEqual((Wallet.objects.get(account_id=first_account).balance,
+                          Wallet.objects.get(account_id=first_account).frozen_amount), (800000, 200000))
+        self.ok(withdraw(second))
+        self.login(self.admin)
+        self.ok(self.client.post(case_path + '/resolve/', {'resolution': '线下核对已完成'}, format='json'))
+        self.assertFalse(self.ok(self.client.post(holds, body, format='json'))['active'])
+        self.ok(self.client.post(initial_review.format(previous), {'expected_claimed_at': claims[previous]}, format='json'))
+        self.assertEqual(self.ok(finance.post(review_path, review_body, format='json'))['status'], 'PLATFORM_APPROVED')
+        self.ok(withdraw(self.provider))
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ALLOWED_HOSTS=['*'])
+    def test_aftersale_settled_income_adjustment_posts_only_after_scoped_finance_review(self):
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, second, _ = self._selected_two_person_order(complete=False)
+        first_account = self.accounts[self.provider.pk].pk
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'support:edit', 'aftersale:income_adjustment']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [first_account],
+            'reason': '记录本单的原服务售后', 'client_request_id': 'offline-adjustment-original-case',
+        }, format='json'))
+        case_path = f'/api/admin/aftersales/{case["id"]}'
+        self.ok(self.client.post(case_path + '/resolve/', {'resolution': '已记录原案，服务继续'}, format='json'))
+        for provider in (self.provider, second):
+            self.login(provider)
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/',
+                                     {'completion_image': flow.screenshot()}, format='multipart'))
+        for provider in (self.provider, second):
+            self._approve_precise_report(order, provider)
+        confirm_due_consumption()
+        wallet = Wallet.objects.get(account_id=first_account)
+        original = order.transactions.get(wallet=wallet, tx_type='INCOME')
+        self.assertEqual((wallet.balance, original.amount), (1395, 1395))
+        before_count = order.transactions.count()
+        submit = case_path + '/income-adjustments/'
+        body = {'provider_account_id': first_account, 'income_transaction_id': original.pk,
+                'amount': 205, 'coin_units_per_coin': 100, 'offline_reference': 'OFFLINE-CASE-20261129-A',
+                'reason': '线下核对完成，按实际差额追回', 'client_request_id': 'offline-adjustment-application'}
+        pending = self.ok(self.client.post(submit, body, format='json'))
+        self.assertEqual(pending['status'], 'PENDING')
+        self.assertEqual(self.ok(self.client.post(submit, body, format='json')), pending)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 1395)
+        self.assertEqual(self.client.post(submit, {**body, 'amount': 206}, format='json').status_code, 409)
+
+        slug, finance_client, grant = self._aftersale_finance_client(scope_slug='xinan')
+        queue = f'/api/admin/platform/aftersale-adjustments/{slug}'
+        review = f'{queue}/{pending["id"]}/review'
+        decision = {'decision': 'APPROVE', 'reason': '财务核对原凭证一致', 'client_request_id': 'offline-adjustment-review'}
+        self.assertEqual(finance_client.post(review, decision, format='json').status_code, 404)
+        grant.scope_slug = slug
+        grant.save(update_fields=['scope_slug'])
+        self.assertEqual(self.ok(finance_client.get(queue))['results'], [pending])
+        posted = self.ok(finance_client.post(review, decision, format='json'))
+        self.assertEqual(posted['status'], 'APPROVED')
+        self.assertEqual(self.ok(finance_client.post(review, decision, format='json')), posted)
+        self.assertEqual(finance_client.post(review, {**decision, 'decision': 'REJECT'}, format='json').status_code, 409)
+        wallet.refresh_from_db()
+        adjustment = wallet.transactions.get(tx_type='ADJUST')
+        self.assertEqual((wallet.balance, wallet.frozen_amount, adjustment.amount, adjustment.coin_units_per_coin),
+                         (1190, 0, -205, 100))
+        self.assertIsNone(adjustment.order_id)
+        self.assertEqual((order.transactions.count(), order.refund_records.count()), (before_count, 0))
+        self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['settlement_status'], 'SETTLED')
+        over = self.client.post(submit, {**body, 'client_request_id': 'offline-adjustment-over',
+            'offline_reference': 'OFFLINE-CASE-OVER', 'amount': 1191}, format='json')
+        self.assertEqual(over.status_code, 409)
+        followup = self.ok(self.client.post(submit, {**body, 'client_request_id': 'offline-adjustment-reject-request',
+            'offline_reference': 'OFFLINE-CASE-REJECT'}, format='json'))
+        rejected = self.ok(finance_client.post(f'{queue}/{followup["id"]}/review', {
+            **decision, 'decision': 'REJECT', 'client_request_id': 'offline-adjustment-reject',
+        }, format='json'))
+        self.assertEqual((rejected['status'], rejected['adjustment_transaction_id']), ('REJECTED', None))
+        wallet.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.transactions.filter(tx_type='ADJUST').count()), (1190, 1))
+
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_two_person_first_refund_only_affects_original_selected_seat(self):
