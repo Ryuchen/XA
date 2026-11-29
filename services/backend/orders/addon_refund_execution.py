@@ -185,7 +185,7 @@ def _main_posting_after_room_addon_refund(order, payment_id, proposal_id):
         termination_processed_at__isnull=False).first()
 
 
-def _has_transfer_addon_refund_receipt(order, payment_id, proposal_id):
+def _has_transfer_addon_refund_receipt(order, payment_id, proposal_id, *, allow_unsettled_room=False):
     recorded = OrderAddonRefund.objects.filter(order=order, payment_id=payment_id, proposal_id=proposal_id)
     room_order = order.room_required_snapshot is True
     if order.prestart_handoffs.exists():
@@ -202,7 +202,9 @@ def _has_transfer_addon_refund_receipt(order, payment_id, proposal_id):
         refund = recorded.filter(payment__handovers__status='ACCEPTED', payment__handovers__kind='STANDARD',
             payment__handovers__previous__isnull=True, payment__handovers__accepted_at__lt=F('created_at')).first()
     if not refund:
-        if not order.settled_at or order.status != order.Status.COMPLETED:
+        room_in_progress = (allow_unsettled_room and room_order and not order.settled_at
+                            and order.status in (order.Status.IN_SERVICE, order.Status.COMPLETED))
+        if not room_in_progress and (not order.settled_at or order.status != order.Status.COMPLETED):
             return False
         prior = recorded.filter(funding_release_run__points_addon_snapshot__isnull=False,
             payment__buyer_transaction__created_at__lt=F('created_at')).select_related(
@@ -231,7 +233,7 @@ def _has_transfer_addon_refund_receipt(order, payment_id, proposal_id):
                                payment__handovers__previous__isnull=False).exists())
 
 
-def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator):
+def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator, *, allow_unsettled_room=False):
     from console.models import AdminAuditLog
     from .addon_funding_release import verify_run
     from .points_transfer_refund_access import after_transfer, verification_scope
@@ -242,7 +244,8 @@ def _replay_transfer_addon_refund(order_id, payment_id, proposal_id, operator):
         refund = OrderAddonRefund.objects.select_related('funding_release_run', 'payment__intent',
             'payment__buyer_transaction').filter(
             order=order, payment_id=payment_id, proposal_id=proposal_id).first()
-        if not refund or not _has_transfer_addon_refund_receipt(order, payment_id, proposal_id):
+        if not refund or not _has_transfer_addon_refund_receipt(
+                order, payment_id, proposal_id, allow_unsettled_room=allow_unsettled_room):
             raise ValidationError('原加购退款状态已变化，请先核对')
         if order.room_required_snapshot is True and order.refund_records.exists():
             from .points_negotiation_termination import verify_termination_locked

@@ -305,4 +305,6 @@ class StaffOrderAddonPaymentView(APIView):
             return Response({'code': 404, 'msg': '加购申请不存在'}, status=404)
         from .addon_payment import pay
         payment = pay(intent_id, actor=request.account)
+        if getattr(payment, '_wallet_book_payment_replay', False):
+            request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': _data(payment.intent, actor=request.account, verified_payment=payment)})

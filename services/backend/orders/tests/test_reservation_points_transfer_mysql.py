@@ -1245,16 +1245,21 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=1000)
         return addon
 
-    def pay_consultation_addon(self, provider, *, addon=None, request_id='consultation-addon-confirm', gift=0):
+    def pay_consultation_addon(self, provider, *, addon=None, request_id='consultation-addon-confirm', gift=0,
+                               staff_pays=False):
         if addon is None:
             addon = self.make_consultation_addon()
-        buyer = self.api(self.buyer)
-        path = f'/api/orders/orders/{self.order_id}/addons/intents/'
-        intent = self.ok(buyer.post(path, {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1,
+        actor = self.api(self.staff if staff_pays else self.buyer)
+        prefix = '/api/admin' if staff_pays else '/api/orders'
+        path = f'{prefix}/orders/{self.order_id}/addons/intents/'
+        payload = {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1,
             'configuration_version': 1, 'provider_account_id': provider.pk,
             'request_id': request_id, 'expected_amount': 1000, 'gift_balance_amount': gift,
-            'compensation_balance_amount': 0}, format='json'))
-        paid = self.ok(buyer.post(path + f'{intent["id"]}/pay/', {}, format='json'))
+            'compensation_balance_amount': 0}
+        if staff_pays:
+            payload.update(confirmation_method='电话', confirmation_content='老板确认加购一小时', review_note='核对来电记录')
+        intent = self.ok(actor.post(path, payload, format='json'))
+        paid = self.ok(actor.post(path + f'{intent["id"]}/pay/', {}, format='json'))
         return OrderAddonPayment.objects.select_related('intent', 'buyer_transaction').get(pk=paid['payment_id'])
 
     @override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True, PAYROLL_REFUND_ACCOUNTING_ENABLED=True,
@@ -2451,16 +2456,16 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
 
     def settle_consultation_addon_refund(self, staff, transfer, refund):
         first_report = self.approve_report(self.original, transfer.previous_segment_id)
-        with patch('django.utils.timezone.now', return_value=first_report.submitted_at + timedelta(minutes=15)):
+        with mysql_settlement_time(first_report.submitted_at + timedelta(minutes=15)):
             second_report = self.approve_report(self.replacement, transfer.next_segment_id)
         order = Order.objects.get(pk=self.order_id)
         freeze = timedelta(hours=order.service_freeze_hours)
         income = order.transactions.filter(tx_type=Transaction.TxType.INCOME).order_by('pk')
-        with patch('django.utils.timezone.now', return_value=first_report.submitted_at + freeze):
+        with mysql_settlement_time(first_report.submitted_at + freeze):
             self.assertEqual(confirm_due_consumption.run(), 0)
         self.assertEqual(list(income.values_list('wallet__account_id', 'amount')), [(self.original.pk, 3200)])
         self.assertFalse(refund.payment.segment_settlements.exists())
-        with patch('django.utils.timezone.now', return_value=second_report.submitted_at + freeze):
+        with mysql_settlement_time(second_report.submitted_at + freeze):
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
         order.refresh_from_db()
@@ -2951,6 +2956,19 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                 self.assertEqual(staff.get(path, HTTP_HOST=wrong_host).status_code, 401)
 
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_room_addon_payment_and_refund_replay_during_wallet_cutover(self):
+        self.room_service = self.room_addon_purchase = True
+        self.addon_receipt_reads = []
+        self.addon_cutover_replays = []
+        self.run_in_stores(lambda: self.exercise_room_addon_refund_before_confirmation(wallet_cutover=True))
+        if len(self.routes) > 1:
+            for slug, boss, boss_path, staff, execute in self.addon_cutover_replays:
+                wrong_host = next(host for other_slug, host, _ in self.routes if other_slug != slug)
+                self.assertEqual(boss.post(boss_path, {}, format='json', HTTP_HOST=wrong_host).status_code, 401)
+                self.assertEqual(staff.post(execute, {}, format='json', HTTP_HOST=wrong_host).status_code, 401)
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
         NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_room_main_refund_after_addon_refund_keeps_original_receipts(self):
@@ -2971,9 +2989,10 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.room_service = self.room_addon_purchase = self.team_returned_addon = self.teammate_paid_addon = True
         self.run_in_stores(lambda: self.exercise_room_addon_refund_before_confirmation(refund_main=True))
 
-    def exercise_room_addon_refund_before_confirmation(self, *, refund_main=False):
+    def exercise_room_addon_refund_before_confirmation(self, *, refund_main=False, wallet_cutover=False):
         former, replacement, transfer = self.transfer_and_enter_room()
-        payment = self.pay_consultation_addon(self.replacement, addon=self.room_addon)
+        payment = self.pay_consultation_addon(self.replacement, addon=self.room_addon,
+                                             staff_pays=wallet_cutover and self.store.slug == 'xinan')
         other_payment = None
         if self.teammate_paid_addon:
             other_payment = self.pay_consultation_addon(self.teammate, addon=self.room_addon,
@@ -3006,6 +3025,8 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual(Wallet.objects.get(account=self.buyer).balance, self.balance_before - other_paid - 500)
         self.ok(self.api(self.staff).post(f'/api/admin/aftersales/{case["id"]}/resolve/',
             {'resolution': '已退指定加购，本次主单继续'}, format='json'))
+        if wallet_cutover:
+            self.assert_room_addon_wallet_cutover(staff, payment, refund, execute, posted, convert=False)
         order = Order.objects.get(pk=self.order_id)
         self.assertEqual((order.status, order.payment_status, order.room.pk),
                          (Order.Status.IN_SERVICE, Order.PaymentStatus.PAID, self.room_id))
@@ -3036,8 +3057,75 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                          (order.pk, payment.pk, proposal['id'], case['id'], proposal['case_request_id'], True))
         self.assertEqual(receipt['execution_receipt'], posted['execution_receipt'])
         self.addon_receipt_reads.append((self.store.slug, staff, receipt_path))
+        if wallet_cutover:
+            self.assert_room_addon_wallet_cutover(staff, payment, refund, execute, posted)
         print(f'{self.store.slug} order={order.pk} addon_net_income_transaction={settled.income_transaction_id}:'
               f'{settled.amount} refund_replay={refund.pk}', flush=True)
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+    def assert_room_addon_wallet_cutover(self, staff, payment, refund, execute, posted, *, convert=True):
+        from orders.points_service_payment import NATIVE_WALLET_MARKER
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.assertEqual((payment.coin_units_per_coin, refund.buyer_coin_units_per_coin), (10, 10))
+        boss, dispatcher = self.api(self.buyer), self.api(self.staff)
+        intent = f'/orders/{self.order_id}/addons/intents/{payment.intent_id}/pay/'
+        boss_path, staff_path = '/api/orders' + intent, '/api/admin' + intent
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        pause = f'room-addon-{payment.pk}-{convert}'
+        self.assertTrue(pause_wallet_writes(pause))
+        for after_conversion in ((False, True) if convert else (False,)):
+            if after_conversion:
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            for client, path in ((boss, boss_path), (dispatcher, staff_path), (staff, execute)):
+                with self.subTest(store=self.store.slug, after_conversion=after_conversion, path=path):
+                    with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                          connections['default'].execute_wrapper(self.reject_detail_writes)):
+                        data = self.ok(client.post(path, {}, format='json'))
+                    if path == execute:
+                        self.assertEqual((data['execution_receipt'], data['provider_income_raw']),
+                                         (posted['execution_receipt'], 200))
+                    else:
+                        self.assertEqual((data['payment_id'], data['amount_raw']), (payment.pk, 1000))
+        if convert:
+            self.addon_cutover_replays.append((self.store.slug, boss, boss_path, staff, execute))
+            self.assertEqual(self.api(self.replacement).post(execute, {}, format='json').status_code, 403)
+            unknown_proposal = execute.replace(f'/{refund.proposal_id}/execute/', '/99999999/execute/')
+            blocked = staff.post(unknown_proposal, {}, format='json')
+            self.assertEqual((blocked.status_code, blocked.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            ledger = self.receipt.ledger
+            PointLedger.objects.filter(pk=ledger.pk).update(amount=ledger.amount - 1)
+            try:
+                self.assertEqual(boss.post(boss_path, {}, format='json').status_code, 400)
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                PointLedger.objects.filter(pk=ledger.pk).update(amount=ledger.amount)
+            order = refund.order
+            Order.objects.filter(pk=order.pk).update(funding_terms={**order.funding_terms, NATIVE_WALLET_MARKER: {}})
+            try:
+                self.assertEqual(boss.post(boss_path, {}, format='json').status_code, 400)
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                Order.objects.filter(pk=order.pk).update(funding_terms=order.funding_terms)
+            audit = AdminAuditLog.objects.get(resource='addon-refund', object_id=str(refund.pk))
+            AdminAuditLog.objects.filter(pk=audit.pk).update(request_body={})
+            try:
+                self.assertEqual(staff.post(execute, {}, format='json').status_code, 400)
+            finally:
+                AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=audit.request_body)
+            if payment.operator.account_type == ClubAccount.AccountType.STAFF:
+                audit = AdminAuditLog.objects.get(resource='order-addon-payment', object_id=str(payment.pk))
+                AdminAuditLog.objects.filter(pk=audit.pk).update(request_body={})
+                try:
+                    self.assertEqual(boss.post(boss_path, {}, format='json').status_code, 400)
+                finally:
+                    AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=audit.request_body)
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100 if convert else 10))
+        self.assertEqual(self.ok(boss.post(boss_path, {}, format='json'))['payment_id'], payment.pk)
+        self.assertEqual(self.ok(staff.post(execute, {}, format='json'))['execution_receipt'], posted['execution_receipt'])
+        self.assertEqual(list(payment.refund_records.values_list('pk', flat=True)), [refund.pk])
+        self.assertEqual(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).count(), 1)
 
     def exercise_room_main_refund_after_addon(self, staff, message, transfer, addon_refund, addon_url, addon_receipt,
                                             *, other_payment=None):

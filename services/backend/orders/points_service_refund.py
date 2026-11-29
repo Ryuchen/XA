@@ -242,25 +242,8 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False):
     receipt = OrderPointsRedemption.objects.select_for_update().select_related('ledger', 'payment').filter(order=order).first()
     if not receipt:
         raise ValidationError('原积分付款凭据缺失，请先核对')
-    from .points_service_payment import uses_native_payment, verify_payment_source_units
-    units = COIN_HUNDREDTHS if uses_native_payment(order) else LEGACY_COIN_UNITS
-    if (receipt.ledger.account_id != order.customer_account_id or receipt.ledger.order_id != order.pk
-            or receipt.ledger.amount != -receipt.points_hundredths
-            or receipt.ledger.kind != 'ORDER_POINTS_REDEEM'
-            or receipt.ledger.event_key != f'order:{order.pk}:points-redemption'
-            or receipt.payment.order_id != order.pk
-            or receipt.payment.coin_units_per_coin != units
-            or receipt.payment.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, units)
-            or receipt.paid_units != order.amount
-            or receipt.payment.tx_type != Transaction.TxType.PAY or receipt.payment.status != Transaction.Status.SUCCESS
-            or receipt.payment.wallet.account_id != order.customer_account_id
-            or receipt.payment.wallet.user_id != order.customer_id
-            or receipt.payment.balance_after != receipt.payment.balance_before + receipt.payment.amount
-            or receipt.payment.reversal_of_id or receipt.payment.reversals.exists()
-            or PointLedger.objects.filter(order=order, kind='ORDER_POINTS_REDEEM').exclude(pk=receipt.ledger_id).exists()
-            or Transaction.objects.filter(order=order, tx_type=Transaction.TxType.PAY,
-                status=Transaction.Status.SUCCESS).exclude(pk=receipt.payment_id).exists()):
-        raise ValidationError('原积分付款凭据不一致，请先核对')
+    from .points_service_payment import verify_original_payment, verify_payment_source_units
+    units = verify_original_payment(order, receipt)
     previous = list(OrderPointsRefund.objects.select_for_update().filter(redemption=receipt)
                     .select_related('refund', 'coin_transaction__wallet', 'points_ledger').order_by('refund_id'))
     other_refunds = set(OrderRefund.objects.select_for_update().filter(order=order)

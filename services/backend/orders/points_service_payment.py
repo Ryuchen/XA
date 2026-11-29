@@ -159,6 +159,25 @@ def verify_payment_source_units(order, payment, sources):
     return COIN_HUNDREDTHS
 
 
+def verify_original_payment(order, receipt):
+    units = COIN_HUNDREDTHS if uses_native_payment(order) else LEGACY_COIN_UNITS
+    ledger, debit = receipt.ledger, receipt.payment
+    if (ledger.account_id != order.customer_account_id or ledger.order_id != order.pk
+            or ledger.amount != -receipt.points_hundredths or ledger.kind != 'ORDER_POINTS_REDEEM'
+            or ledger.event_key != f'order:{order.pk}:points-redemption'
+            or debit.order_id != order.pk or debit.coin_units_per_coin != units
+            or debit.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, units)
+            or receipt.paid_units != order.amount or debit.tx_type != Transaction.TxType.PAY
+            or debit.status != Transaction.Status.SUCCESS or debit.wallet.account_id != order.customer_account_id
+            or debit.wallet.user_id != order.customer_id or debit.balance_after != debit.balance_before + debit.amount
+            or debit.reversal_of_id or debit.reversals.exists()
+            or PointLedger.objects.filter(order=order, kind='ORDER_POINTS_REDEEM').exclude(pk=ledger.pk).exists()
+            or Transaction.objects.filter(order=order, tx_type=Transaction.TxType.PAY,
+                status=Transaction.Status.SUCCESS).exclude(pk=debit.pk).exists()):
+        raise ValidationError('原积分付款凭据不一致，请先核对')
+    return units
+
+
 def points_receipt_table_exists():
     """Distinguish an older schema from loss of a previously migrated table."""
     connection = transaction.get_connection()

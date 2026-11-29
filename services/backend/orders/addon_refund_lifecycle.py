@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
-from wallet.money import COIN_HUNDREDTHS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .refunds import current_refund_staff
 
 
@@ -53,6 +53,39 @@ def _recover_precise_refund(request, order_id, payment_id, proposal_id):
     return Response({'code': 0, 'data': data})
 
 
+def _recover_refund(request, order_id, payment_id, proposal_id):
+    from .addon_refund import _data, _execution_receipt
+    from .addon_refund_execution import _has_transfer_addon_refund_receipt, _replay_transfer_addon_refund
+    from .models import OrderAddonRefund
+    from .points_service_payment import needs_integrated_processing, uses_native_payment
+
+    keys = (order_id, payment_id, proposal_id)
+    replay = _recover_precise_refund(request, *keys)
+    if replay is not None or not settings.SERVICE_POINTS_MYSQL_ENABLED:
+        return replay
+    try:
+        with transaction.atomic():
+            refund = OrderAddonRefund.objects.select_related('order', 'payment__intent').filter(
+                order_id=order_id, payment_id=payment_id, proposal_id=proposal_id,
+                payment__buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
+            if (refund is None or not needs_integrated_processing(refund.order)
+                    or not _has_transfer_addon_refund_receipt(refund.order, payment_id, proposal_id,
+                                                              allow_unsettled_room=True)):
+                return None
+            if refund.payment.coin_units_per_coin != LEGACY_COIN_UNITS or uses_native_payment(refund.order):
+                raise ValidationError('原积分加购退款的付款单位待核对')
+            current = current_refund_staff(request.account)
+            refund, income = _replay_transfer_addon_refund(*keys, current, allow_unsettled_room=True)
+            if not _execution_receipt(refund.proposal, refund):
+                raise ValidationError('原加购退款钱包凭证待核对')
+            data = _data(refund.proposal, account=current, execution_income=income, include_execution_receipt=True)
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
+    current_refund_staff(request.account)
+    request._request._business_audit_recorded = True
+    return Response({'code': 0, 'data': data})
+
+
 def protect_addon_refund(fn):
     @wraps(fn)
     def wrapped(view, request, order_id, payment_id, proposal_id):
@@ -62,13 +95,13 @@ def protect_addon_refund(fn):
         if 'order:refund' not in get_account_permissions(request.account):
             raise PermissionDenied('无权执行退款')
         keys = (order_id, payment_id, proposal_id)
-        replay = _recover_precise_refund(request, *keys)
+        replay = _recover_refund(request, *keys)
         if replay is not None:
             return replay
         try:
             return protected(view, request, *keys)
         except WalletBookWritePaused:
-            replay = _recover_precise_refund(request, *keys)
+            replay = _recover_refund(request, *keys)
             if replay is not None:
                 return replay
             raise

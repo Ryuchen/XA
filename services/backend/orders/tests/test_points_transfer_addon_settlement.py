@@ -45,7 +45,8 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
             provider_income_units=120, pending_deduction_units=0, provider_external_units=0,
             inviter_rate=0, allocated_units=30)
         plan = SegmentSettlementPlan(150, (), (PersonAmount(7, (8,), 120, None, ()),), 0, 0, 0)
-        posting = SimpleNamespace(pk=11, created_at=timezone.now(), funding_release_evidence=None)
+        posting = SimpleNamespace(pk=11, created_at=timezone.now(), funding_release_evidence=None,
+                                  points_refund=SimpleNamespace(refund=SimpleNamespace(benefit_effects={})))
         basis = VerifiedTransferRefundBasis(funding, posting, None, ())
         with (patch('orders.points_transfer_refunded_plan.build_refunded_plan', return_value=(plan, funding)) as build,
               patch('orders.points_transfer_addon_events.later_runs') as reload_events,
@@ -125,7 +126,7 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
             verify_run.assert_called_once_with(run, _skip_usage=True)
             verify_paid.assert_called_once_with(run)
             verify_handover.assert_not_called()
-            has_receipt.assert_called_once_with(order, 7, 8)
+            has_receipt.assert_called_once_with(order, 7, 8, allow_unsettled_room=False)
 
             has_receipt.return_value = False
             with self.assertRaisesMessage(ValidationError, '原加购退款状态已变化'):
@@ -313,7 +314,7 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
         from orders.points_business_access import _bind
         from orders.services import _settle_order
 
-        order = SimpleNamespace(pk=12, status='COMPLETED', Status=Order.Status,
+        order = SimpleNamespace(pk=12, status='COMPLETED', Status=Order.Status, payment_status=Order.PaymentStatus.PAID,
             settlement_mode='REPORT_APPROVAL', SettlementMode=Order.SettlementMode,
             commission_allocation_pending=False, commission_rate=20, provider_income=80, shop_income=20,
             is_gift_snapshot=False, service_clock_version=1, service_aftersale_hours=1,

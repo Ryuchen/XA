@@ -887,12 +887,45 @@ def payment_available(intent, *, actor):
     except (ValidationError, AddonSelectionError, PointsFundingPlanError):
         return False
 
+def _verify_legacy_points_payment(payment):
+    from engagement.funding_wallet import validate_order_funding_sources
+    from .models import OrderPointsRedemption
+    from .points_service_payment import MARKER, uses_native_payment, verify_original_payment as verify_points_payment
+
+    intent = payment.intent
+    order, debit = intent.order, payment.buyer_transaction
+    if (uses_native_payment(order) or payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or debit.coin_units_per_coin != LEGACY_COIN_UNITS
+            or payment.paid_at != debit.created_at):
+        raise ValidationError('积分加购原付款单位或扣款时间待核对')
+    original = OrderPointsRedemption.objects.select_related('payment__wallet', 'ledger').filter(order=order).first()
+    if (not original or not isinstance(order.funding_terms, dict)
+            or order.funding_terms.get(MARKER) != {'receipt_id': original.pk}
+            or original.payment.wallet_id != debit.wallet_id or original.payment.created_at >= debit.created_at):
+        raise ValidationError('积分加购所属主单付款凭证待核对')
+    verify_points_payment(order, original)
+    sources = list(order.funding_allocations.select_related('lot'))
+    validate_order_funding_sources(order, sources)
+    if not sources or sum(row.amount for row in sources) != original.paid_units:
+        raise ValidationError('积分加购所属主单原资金来源待核对')
+    if payment.operator.account_type == ClubAccount.AccountType.STAFF:
+        from console.models import AdminAuditLog
+
+        audits = list(AdminAuditLog.objects.filter(resource='order-addon-payment', object_id=str(payment.pk),
+            method='POST', path='/api/admin/orders/addons/pay/', status_code=200)[:2])
+        expected = {'order_id': order.pk, 'intent_id': intent.pk, 'buyer_id': intent.buyer_id, 'amount': -debit.amount}
+        if len(audits) != 1 or audits[0].operator_account_id != payment.operator_id or audits[0].request_body != expected:
+            raise ValidationError('原积分加购代扣审计凭证待核对')
+    elif (payment.operator.account_type, payment.operator_id) != (ClubAccount.AccountType.BOSS, intent.buyer_id):
+        raise ValidationError('原积分加购付款人待核对')
+
+
 def _recover_payment(intent_id, actor):
     from .points_service_payment import needs_integrated_processing, uses_native_payment
 
     try:
         with read_wallet_book():
-            payment = OrderAddonPayment.objects.select_related('intent__order', 'intent__operator',
+            payment = OrderAddonPayment.objects.select_related('intent__order', 'intent__operator', 'operator',
                 'intent__segment__attribution', 'buyer_transaction__wallet').filter(intent_id=intent_id).first()
             if payment is None:
                 return None
@@ -905,17 +938,20 @@ def _recover_payment(intent_id, actor):
             order = intent.order
             if current.account_type == ClubAccount.AccountType.BOSS and order.business_cycle != current.business_cycle:
                 raise ValidationError('订单属于此前入店周期')
-            # The native principal payment carries its original batches in its
-            # receipt. Older points paths can also depend on cross-store funding.
-            if needs_integrated_processing(order) and not uses_native_payment(order):
-                return None
+            if (needs_integrated_processing(order)
+                    and (payment.coin_units_per_coin != COIN_HUNDREDTHS or not uses_native_payment(order))):
+                if not settings.SERVICE_POINTS_MYSQL_ENABLED:
+                    return None
+                _verify_legacy_points_payment(payment)
             _verify_intent(intent, order)
             wallet = payment.buyer_transaction.wallet
             if (wallet.account_id, wallet.user_id) != resolve_identity(
                     account_id=order.customer_account_id, user_id=order.customer_id):
                 raise ValidationError('加购原付款钱包归属待核对')
             verify_order_debit_links(order, table_exists=True)
-            return verify_receipt(payment)
+            verified = verify_receipt(payment)
+            verified._wallet_book_payment_replay = True
+            return verified
     except (DatabaseError, ValueError) as exc:
         raise WalletBookGateUnavailable() from exc
 
@@ -1010,7 +1046,14 @@ def _pay(intent_id, *, actor, lifecycle=None):
         existing = OrderAddonPayment.objects.select_for_update().select_related(
             'intent', 'buyer_transaction__wallet').filter(intent=intent).first()
         if existing:
-            return verify_receipt(existing)
+            from .points_service_payment import uses_native_payment
+
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED and formal and not precise and not uses_native_payment(order):
+                _verify_legacy_points_payment(existing)
+            verified = verify_receipt(existing)
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                verified._wallet_book_payment_replay = True
+            return verified
         from .points_transfer_refund_access import permits as transfer_permits
         paid_before = None
         if (formal and order.refund_records.exists() and order.refund_records.count() < 3
