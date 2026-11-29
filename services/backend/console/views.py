@@ -1081,21 +1081,47 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
         return Response({'code': 0, 'data': self.get_serializer(profile).data})
 
     @action(detail=True, methods=['get', 'post'])
-    @recover_fund_result('admin.dispose')
     def dispose(self, request, pk=None):
-        """奖励或罚款：直接影响陪玩钱包余额，落流水 + 累加统计 + 记录。"""
-        from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
-                                  coin_amount_limit, convert_coin_units, submitted_coin_units)
+        if request.method == 'GET':
+            return self._dispose_quote(request)
+        profile = self.get_object()
+        result = self._post_dispose(request, profile)
+        from wallet.money import COIN_HUNDREDTHS
+        precise = request.data.get('coin_units_per_coin') in (COIN_HUNDREDTHS, str(COIN_HUNDREDTHS))
+        if (settings.WALLET_BOOK_WRITE_GATE_ENABLED or precise) and result.data.get('errorCode') == 'FUND_ALREADY_PROCESSED':
+            from django.db import DatabaseError, InterfaceError
+            from .dispose_receipts import verify_dispose_receipt
+            try:
+                verify_dispose_receipt(request, profile, result.data.get('fundResult'))
+            except ValueError as exc:
+                return Response({'code': 409, 'errorCode': 'DISPOSE_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+            except (DatabaseError, InterfaceError):
+                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                                 'msg': '原奖罚回执暂不可核对，可按原号重试'}, status=503)
+        return result
+
+    @wallet_book_read
+    def _dispose_quote(self, request):
+        from wallet.models import new_wallet_coin_units
+        from wallet.money import LEGACY_COIN_UNITS
 
         profile = self.get_object()
-        if request.method == 'GET':
-            try:
-                wallet = get_wallet(user_id=profile.user_id, account_id=profile.account_id,
-                                    create=False, bind_missing=False)
-            except WalletAddressingError:
-                return Response({'code': 409, 'msg': '陪玩钱包归属待核对'}, status=409)
-            return Response({'code': 0, 'data': {'profile_id': profile.pk,
-                'coin_units_per_coin': wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS}})
+        try:
+            wallet = get_wallet(user_id=profile.user_id, account_id=profile.account_id, create=False, bind_missing=False)
+        except WalletAddressingError:
+            return Response({'code': 409, 'msg': '陪玩钱包归属待核对'}, status=409)
+        units = wallet.coin_units_per_coin if wallet else (
+            new_wallet_coin_units() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else LEGACY_COIN_UNITS)
+        return Response({'code': 0, 'data': {'profile_id': profile.pk, 'coin_units_per_coin': units}})
+
+    @recover_fund_result('admin.dispose')
+    def _post_dispose(self, request, profile):
+        from wallet.book_write_gate import admit_wallet_write
+        from wallet.models import new_wallet_coin_units
+        from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
+                                  coin_amount_limit, convert_coin_units, submitted_coin_units)
+        from .dispose_receipts import require_dispose_operator
+
         dispose_type = request.data.get('dispose_type')
         dispose_type = dispose_type.strip().upper() if isinstance(dispose_type, str) else ''
         if dispose_type not in DisposeRecord.DisposeType.values:
@@ -1116,6 +1142,8 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
         is_reward = dispose_type == DisposeRecord.DisposeType.REWARD
         signed = amount if is_reward else -amount
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        original_cycle = profile.account.business_cycle if book_enabled and profile.account_id else None
 
         lifecycle_provider = None
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
@@ -1130,6 +1158,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
                 return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请联系客服'}, status=503)
 
         with transaction.atomic():
+            admit_wallet_write()
             if lifecycle_provider is not None:
                 from club_accounts.provider_lifecycle import lock_provider_operation
                 try:
@@ -1143,32 +1172,57 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             locked_profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
             if (locked_profile.account_id, locked_profile.user_id) != (profile.account_id, profile.user_id):
                 return Response({'code': 409, 'msg': '陪玩档案归属已变化，请重新核对'}, status=409)
-            wallet = get_wallet(
-                user_id=locked_profile.user_id,
-                account_id=locked_profile.account_id,
-                for_update=True,
-            )
+            if book_enabled:
+                require_dispose_operator(request)
+                current_provider = ClubAccount.objects.filter(pk=locked_profile.account_id,
+                    account_type=ClubAccount.AccountType.PROVIDER, business_cycle=original_cycle,
+                    license_membership_active=True).exists()
+                if not current_provider:
+                    return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '原陪玩账号周期待核对'}, status=409)
             replayed, duplicate_reason = peek_fund_write(account=request.account, request_id=request.data.get('client_request_id'))
             if replayed:
                 return Response({'code': 409, 'msg': duplicate_reason}, status=409)
+            wallet = get_wallet(
+                user_id=locked_profile.user_id,
+                account_id=locked_profile.account_id,
+                for_update=True, create=not book_enabled, bind_missing=not book_enabled,
+            )
+            if book_enabled:
+                if wallet and not wallet.is_active:
+                    return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '陪玩钱包归属或状态待核对'}, status=409)
+                if wallet is None or not wallet.account_id or not wallet.user_id:
+                    current_units = wallet.coin_units_per_coin if wallet else new_wallet_coin_units()
+                    if current_units != units:
+                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                         'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                    if not LegacyAccountMap.objects.filter(account_id=locked_profile.account_id,
+                            legacy_user_id=locked_profile.user_id).exists():
+                        return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '陪玩钱包归属待核对'}, status=409)
+                    wallet = get_wallet(user_id=locked_profile.user_id, account_id=locked_profile.account_id, for_update=True)
+                require_dispose_operator(request)
             if wallet.coin_units_per_coin != units:
+                transaction.set_rollback(True)
                 return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                  'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
             if wallet.balance + signed < 0:
+                transaction.set_rollback(True)
                 return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '罚款后余额不能为负'})
             if wallet.balance + signed > coin_amount_limit(units):
+                transaction.set_rollback(True)
                 return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '奖励后余额超过系统范围'})
             total_field = 'total_reward' if is_reward else 'total_penalty'
             tail_field = f'{total_field}_tail_hundredths'
             total = convert_coin_units(getattr(locked_profile, total_field), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             total += getattr(locked_profile, tail_field) + convert_coin_units(amount, units, COIN_HUNDREDTHS)
             if total > coin_amount_limit(COIN_HUNDREDTHS):
+                transaction.set_rollback(True)
                 return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '奖罚累计超过系统范围'})
             allowed, duplicate_reason = claim_fund_write(
                 account=request.account, request_id=request.data.get('client_request_id'),
                 scope='admin.dispose', fingerprint=f'{profile.pk}:{dispose_type}:{amount}:{reason}',
             )
             if not allowed:
+                transaction.set_rollback(True)
                 return Response({'code': 409, 'msg': duplicate_reason}, status=409)
             balance_before = wallet.balance
             wallet.balance += signed
