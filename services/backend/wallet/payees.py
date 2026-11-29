@@ -6,6 +6,8 @@ from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.provider_lifecycle import provider_membership_current
+from .book_write_gate import admit_wallet_write
 from .models import WithdrawalAccount, WithdrawRequest
 from .services import get_wallet
 
@@ -64,24 +66,25 @@ class WithdrawalAccountDetailView(APIView):
             except ProviderLifecycleError:
                 return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
         with transaction.atomic():
+            admit_wallet_write()
             if lifecycle:
                 from club_accounts.provider_lifecycle import lock_provider_operation
                 try:
                     lock_provider_operation(request.account)
                 except ProviderLifecycleError:
                     return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
-                if not ClubAccount.objects.filter(pk=request.account.pk,
-                        account_type=ClubAccount.AccountType.PROVIDER, license_membership_active=True,
-                        business_cycle=request.account.business_cycle).exists():
-                    return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新登录核对'}, status=409)
             # Match withdrawal's wallet -> destination lock order, including the
             # first binding (which has no destination row to lock yet). Locking
             # ClubAccount here would deadlock with the withdrawal receipt's FK.
             get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+            if (lifecycle or settings.WALLET_BOOK_WRITE_GATE_ENABLED) and not provider_membership_current(request.account):
+                transaction.set_rollback(True)
+                return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新登录核对'}, status=409)
             row = WithdrawalAccount.objects.select_for_update().filter(
                 account=request.account, business_cycle=request.account.business_cycle, payee_method=payee_method,
             ).first()
             if (row.version if row else 0) != expected or (row.pk if row else 0) != expected_id:
+                transaction.set_rollback(True)
                 return Response({'code': 409, 'errorCode': 'PAYEE_CHANGED',
                                  'msg': '收款账户已变化，请刷新后核对再操作'})
             if delete:
@@ -89,6 +92,8 @@ class WithdrawalAccountDetailView(APIView):
                     row.delete()
                     from .notifier import notify_withdraw_account_update
                     transaction.on_commit(lambda: notify_withdraw_account_update(request.account.pk))
+                else:
+                    transaction.set_rollback(True)
                 return Response({'code': 0, 'msg': '已解绑，已提交的提现申请不受影响'})
             if row:
                 row.payee_account, row.payee_name = number, name

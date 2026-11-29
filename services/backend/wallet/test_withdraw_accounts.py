@@ -9,6 +9,7 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_provider, make_user
+from stores.context import current_store, store_context
 from wallet.models import IdempotencyKey, Transaction, WithdrawalAccount, WithdrawRequest
 from wallet.services import get_wallet
 from wallet.views import claim_fund_write
@@ -142,6 +143,7 @@ class WithdrawalAccountTest(PayeeFixture, APITestCase):
 class WithdrawalAccountConcurrencyTest(PayeeFixture, TransactionTestCase):
     def assert_destination_change_during_submission(self, method):
         row = self.bind().data['data']
+        store = current_store()
         withdrawal_ready, editor_waiting = Event(), Event()
 
         def pause_before_receipt(**kwargs):
@@ -162,17 +164,18 @@ class WithdrawalAccountConcurrencyTest(PayeeFixture, TransactionTestCase):
         def submit():
             close_old_connections()
             try:
-                return self.client_for(self.account).post('/api/wallet/withdraw/', {
-                    'amount': 20000, 'withdrawal_account_id': row['id'],
-                    'expected_payee_version': row['version'], 'client_request_id': 'overlap-payee',
-                }, format='json').data
+                with store_context(store):
+                    return self.client_for(self.account).post('/api/wallet/withdraw/', {
+                        'amount': 20000, 'withdrawal_account_id': row['id'],
+                        'expected_payee_version': row['version'], 'client_request_id': 'overlap-payee',
+                    }, format='json').data
             finally:
                 connections.close_all()
 
         def change():
             close_old_connections()
             try:
-                with connections['default'].execute_wrapper(observe_destination_lock):
+                with store_context(store), connections['default'].execute_wrapper(observe_destination_lock):
                     return getattr(self.client_for(self.account), method)(URL + 'WECHAT/', {
                         'expected_id': row['id'], 'expected_version': row['version'],
                         'payee_account': 'changed', 'payee_name': '李四',
@@ -210,12 +213,14 @@ class WithdrawalAccountConcurrencyTest(PayeeFixture, TransactionTestCase):
 
     def race(self, operations):
         barrier = Barrier(2)
+        store = current_store()
         def send(item):
             close_old_connections()
             try:
-                client = self.client_for(self.account)
-                barrier.wait(timeout=5)
-                return getattr(client, item[0])(item[1], item[2], format='json').data
+                with store_context(store):
+                    client = self.client_for(self.account)
+                    barrier.wait(timeout=5)
+                    return getattr(client, item[0])(item[1], item[2], format='json').data
             finally:
                 connections.close_all()
         with ThreadPoolExecutor(max_workers=2) as pool:
