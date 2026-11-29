@@ -159,11 +159,13 @@ def capture_cutover(order, manifest, clock):
     return True
 
 
-def require_recipient(order, person, profile, cycle):
+def require_recipient(order, person, profile, cycle, *, refund_deficit_id=None):
     segments = list(OrderParticipationSegment.objects.filter(pk__in=person.segment_ids,
         attribution__order=order, provider_account_id=person.account_id).values_list('provider_business_cycle', flat=True))
-    if (not cycle or segments != [cycle] * len(person.segment_ids)
-            or RefundDepositDeficit.objects.filter(account_id=person.account_id, remaining__gt=0).exists()
+    open_deficits = RefundDepositDeficit.objects.filter(account_id=person.account_id, remaining__gt=0)
+    if not person.income and refund_deficit_id:
+        open_deficits = open_deficits.exclude(pk=refund_deficit_id, profile=profile, account_business_cycle=cycle)
+    if (not cycle or segments != [cycle] * len(person.segment_ids) or open_deficits.exists()
             or RefundDepositRecoveryPermit.objects.filter(profile=profile, closed_at__isnull=True).exists()):
         raise SettlementError('逐段结算陪玩原周期或押金补差待核对')
 

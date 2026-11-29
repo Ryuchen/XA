@@ -261,10 +261,17 @@ def _verify_direct_deficit(deficit, platform, *, lock=True, mixed_origin_already
             raise ValueError('加购退款的原押金缺口凭证待核对')
     if deficit.refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS and not mixed_origin_already_verified:
         from rest_framework.exceptions import ValidationError
+        from orders.points_native_transfer_refund import signed
+        from orders.points_native_transfer_recovery import verify as verify_points_recovery
         from orders.precise_negotiation import verify_mixed_full_deposit_origin
 
         try:
-            verify_mixed_full_deposit_origin(deficit)
+            refund = deficit.refund
+            posting = getattr(getattr(refund, 'points_refund', None), 'negotiation_posting', None)
+            if posting and signed(posting.proposal):
+                verify_points_recovery(refund.order, posting, refund)
+            else:
+                verify_mixed_full_deposit_origin(deficit)
         except ValidationError as exc:
             raise ValueError('混合退款的原押金扣款凭证待核对') from exc
     repayments = deficit.repayments.select_related('application__source_transaction',
@@ -465,11 +472,19 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     allowed_amount = participant.burden if addon else refund.amount
     from orders.points_service_payment import needs_integrated_processing
     points_refund = not addon and needs_integrated_processing(order)
+    native_posting = None
+    if points_refund and units == COIN_HUNDREDTHS:
+        from orders.points_business_access import permits
+        from orders.points_native_transfer_refund import signed
+
+        candidate = getattr(getattr(refund, 'points_refund', None), 'negotiation_posting', None)
+        if candidate and signed(candidate.proposal) and permits(order, phase='refund', kind='transfer'):
+            native_posting = candidate
     if units == COIN_HUNDREDTHS:
-        if (addon and not precise_addon) or points_refund:
+        if (addon and not precise_addon) or (points_refund and not native_posting):
             raise ValueError('当前退款资金尚未接通百分位直接扣押金')
         allowed_amount = convert_coin_units(allowed_amount, LEGACY_COIN_UNITS, units)
-    if points_refund:
+    if points_refund and not native_posting:
         from rest_framework.exceptions import ValidationError as RestValidationError
         from orders.models import PointsNegotiationPosting
         from orders.points_checkout_test import require_isolated_checkout
@@ -540,6 +555,31 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     wallets = [wallet] if wallet else []
     platform = get_platform_wallet(for_update=True)
     if units == COIN_HUNDREDTHS:
+        if native_posting:
+            from rest_framework.exceptions import ValidationError
+            from orders.points_native_transfer_recovery import require_cash_charge
+            from orders.points_transfer_wallet_refund import MARKER, basis
+            from orders.refunds import current_refund_staff
+
+            current_refund_staff(operator_account)
+            proof = native_posting.points_refund
+            credit = proof.coin_transaction
+            if (not wallet or not platform or not wallet.is_active or not platform.is_active
+                    or wallet.coin_units_per_coin != units or platform.coin_units_per_coin != units
+                    or not credit or refund.customer_transaction_id != credit.pk
+                    or not _valid(credit, kind='REFUND', amount=allowed_amount, wallet_id=proof.redemption.payment.wallet_id,
+                                  order_id=order.pk, units=units)
+                    or (credit.operator_id, credit.operator_account_id) != (refund.operator_id, refund.operator_account_id)
+                    or credit.reversal_of_id or credit.reversals.exists()):
+                raise ValueError('积分转单的原店币退款或现金押金待核对')
+            try:
+                expected = basis(order, proof.redemption, credit.wallet, native_posting.proposal, refund, posted=True)
+                if expected != (refund.benefit_effects or {}).get(MARKER):
+                    raise ValidationError('原积分转单退款签名待核对')
+                require_cash_charge(order, native_posting, refund, wallet, profile, amount)
+            except ValidationError as exc:
+                raise ValueError('原积分转单的现金押金扣款待核对') from exc
+            return _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key)
         if precise_addon:
             return _charge_precise_addon_deposit(refund, participant, profile, wallet, platform, amount,
                                                 operator, operator_account, cycle, key)

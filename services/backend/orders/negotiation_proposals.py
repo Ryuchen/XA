@@ -612,7 +612,7 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     if native_transfer_refund(order):
         from .points_native_transfer_refund import executable
         if not executable(calculation):
-            raise ValidationError('该原生积分首退须由原接替段待结足额承担')
+            raise ValidationError('该积分转单退款须由原接替陪玩足额承担且符合可办理范围')
     elif api_units is not None:
         require_pending_coverage(calculation)
     verified_terms = calculation['provider_terms']

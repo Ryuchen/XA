@@ -696,6 +696,9 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     native_fixed = bool(plan.native_wallet_transfer and 'fixed_commission' in plan.native_wallet_transfer['transfer'])
     known = set()
     accounted_deposits = set()
+    native_recovery = (plan.native_wallet_transfer or {}).get('refund', {}).get('recovery', {})
+    if native_recovery.get('deposit_debit_id'):
+        accounted_deposits.add(native_recovery['deposit_debit_id'])
     for row in records:
         person = people.get(row.account_id)
         if (not person or row.amount != person.income or row.segment_ids != list(person.segment_ids)
@@ -1468,12 +1471,14 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         from wallet.services import get_wallet
         accounts = lock_provider_accounts_for_read(mappings)
         selected = native is not None and 'selected_funding' in native['funding']
+        recovery = (native or {}).get('refund', {}).get('recovery', {})
         for person in sorted(due, key=lambda row: row.account_id):
             account = accounts.get(person.account_id)
             profile = profiles[person.account_id]
             if not account or not account.is_active or not account.license_membership_active:
                 raise SettlementError('逐段结算陪玩原账号待核对')
-            require_recipient(order, person, profile, account.business_cycle)
+            require_recipient(order, person, profile, account.business_cycle,
+                refund_deficit_id=recovery.get('deficit_id') if recovery.get('account_id') == person.account_id else None)
             if (selected or native_fixed) and not precise_cash_deposit_ready(profile):
                 raise SettlementError('转单陪玩的现金押金待核对')
             wallet = get_wallet(account_id=account.pk, user_id=profile.user_id, for_update=True, create=False)

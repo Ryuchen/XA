@@ -1126,6 +1126,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
+    from .points_native_transfer_refund import applies as native_points_transfer
+    from .points_native_transfer_recovery import KEY as NATIVE_POINTS_RECOVERY
     from .precise_discount import requires_proof as requires_discount_proof, verify_prestart_return
     from .precise_negotiation import requires_discount_refund_proof
     from .models import NegotiationExecution
@@ -1147,14 +1149,18 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         effects = row.benefit_effects if isinstance(row.benefit_effects, dict) else {}
         allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
         discount_refund = requires_discount_refund_proof(row)
-        commissioned = discount_refund or row.pk in exact_refund_ids or row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
+        native_recovery = (row.recovered_amount or NATIVE_POINTS_RECOVERY in effects or
+                           row.recovered_coin_units_per_coin == COIN_HUNDREDTHS) and native_points_transfer(order)
+        commissioned = native_recovery or discount_refund or row.pk in exact_refund_ids or row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
             isinstance(allocation, dict) and allocation.get('coin_units_per_coin') == COIN_HUNDREDTHS
             for allocation in allocations)
         exact = None
+        native_share = None
         if commissioned:
             precise_recovery = True
-            from wallet.settlement_display import _precise_refunded_share
-            exact = _precise_refunded_share(order)
+            if not native_recovery:
+                from wallet.settlement_display import _precise_refunded_share
+                exact = _precise_refunded_share(order)
             if exact and (exact.execution.refund_id != row.pk or exact.coin_units_per_coin != COIN_HUNDREDTHS):
                 exact = None
             if detailed or customer_owner:
@@ -1178,22 +1184,26 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             else:
                 item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                          'transaction_id': credit.pk}
-        if row.pk in cutover_points_ids:
+        if row.pk in cutover_points_ids or (provider and native_recovery):
             from rest_framework.exceptions import ValidationError
             try:
                 with transaction.atomic():
                     posted = verify_refund_history_locked(row.pk)
                     credit = posted.coin_transaction
+                    if native_recovery:
+                        native_share = posted.negotiation_posting.shares.get()
             except ValidationError:
-                item.update(wallet_credit=None, points_return_hundredths=None)
+                if detailed or customer_owner:
+                    item.update(wallet_credit=None, points_return_hundredths=None)
             else:
-                item['points_return_hundredths'] = posted.points_hundredths
-                if credit:
-                    item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
-                                             'transaction_id': credit.pk}
-                else:
-                    item.pop('wallet_credit', None)
-                    item['points_ledger_id'] = posted.points_ledger_id
+                if detailed or customer_owner:
+                    item['points_return_hundredths'] = posted.points_hundredths
+                    if credit:
+                        item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                                 'transaction_id': credit.pk}
+                    else:
+                        item.pop('wallet_credit', None)
+                        item['points_ledger_id'] = posted.points_ledger_id
         from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
         if (detailed or customer_owner) and requires_staff_prestart_proof(row, order):
             from rest_framework.exceptions import ValidationError
@@ -1247,7 +1257,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 recovery_lines = recovery_lines.select_related('wallet', 'reversal_transaction', 'original_transaction')
             lines = list(recovery_lines)
         if detailed:
-            item.update(recovered_amount=(exact.wallet_deduction + exact.deposit_deduction if exact else None)
+            precise_share = native_share or exact
+            item.update(recovered_amount=(precise_share.wallet_deduction + precise_share.deposit_deduction if precise_share else None)
                 if commissioned else (None if gift_history_unavailable else row.recovered_amount),
                 benefit_effects=row.benefit_effects, negotiated_allocation=row.negotiated_allocation,
                 recovery_lines=[{'original_transaction_id':r.original_transaction_id,'reversal_transaction_id':r.reversal_transaction_id,
@@ -1255,8 +1266,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                 'coin_units_per_coin':r.reversal_transaction.coin_units_per_coin,'source':r.source} for r in lines])
             if commissioned:
                 item['recovered_coin_units_per_coin'] = COIN_HUNDREDTHS
-                if exact and exact.deposit_deduction:
-                    item.update(wallet_deduction=exact.wallet_deduction, deposit_deduction=exact.deposit_deduction)
+                if precise_share and (native_share or precise_share.deposit_deduction):
+                    item.update(wallet_deduction=precise_share.wallet_deduction, deposit_deduction=precise_share.deposit_deduction)
+                if native_share:
+                    item['pending_deduction'] = native_share.pending_deduction
             funding = funding_by_refund.get(row.pk)
             item['referral_store_funding'] = ({'amount': funding.amount, 'coin_units_per_coin': LEGACY_COIN_UNITS,
                 'allocation_id': funding.pk, 'receipt_id': funding.receipt_id} if funding and not gift_history_unavailable else None)
@@ -1267,14 +1280,18 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                             wallet_deduction=deposit.credit.balance_before, deduction_coin_units_per_coin=COIN_HUNDREDTHS)
             all_lines.extend(item['recovery_lines'])
         elif provider and commissioned:
-            mine = exact if exact and exact.account_id == account.pk else None
+            precise_share = native_share or exact
+            mine = precise_share if precise_share and precise_share.account_id == account.pk else None
             item.update(recovered_amount=mine.wallet_deduction + mine.deposit_deduction if mine else None,
                 referral_recovered_amount=0 if mine else None,
                 negotiated_provider_burden=mine.burden if mine else None,
                 negotiated_provider_retained=mine.retained_income if mine else None,
-                net_income=((mine.retained_income if mine.settled_at else 0) - mine.wallet_deduction) if mine else None)
+                net_income=((mine.retained_income if getattr(mine, 'settled_at', None) else 0) - mine.wallet_deduction)
+                if mine else None)
             if mine and mine.deposit_deduction:
                 item.update(wallet_deduction=mine.wallet_deduction, deposit_deduction=mine.deposit_deduction)
+            if mine and native_share:
+                item['pending_deduction'] = native_share.pending_deduction
         elif provider:
             if rounding and rounding.debit.wallet.account_id == account.pk:
                 item['rounding_to_store_amount'] = rounding.credit.amount

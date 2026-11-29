@@ -44,6 +44,49 @@ def terms(order, scope, segments, coin_amount, *, refund=None):
         'retained_units': max(original - burden, 0), 'additional_units': max(burden - original, 0)}
 
 
+def recovery_preview(order, term):
+    """Apply D105 in the locked store book, using only verified cash deposit."""
+    account = term['account_id']
+    extra = term['additional_units']
+    breakdown = {'account_id': account, 'pending_units': term['burden_units'] - extra,
+                 'wallet_units': 0, 'deposit_units': 0, 'shortfall_units': 0}
+    if not extra:
+        return breakdown
+    from django.conf import settings
+    from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
+    from users.models import EscortProfile
+    from wallet.cash_deposits import verify_cash_deposit_balance
+    from wallet.deposit_amounts import deposit_pool_balance, precise_cash_deposit_ready
+    from wallet.models import Wallet
+    from wallet.refund_recovery_order import enabled as deposit_enabled
+
+    assignment = order.providers.get(provider_account_id=account)
+    profile = EscortProfile.objects.select_for_update().filter(account_id=account, user_id=assignment.provider_id).first()
+    current = lock_provider_accounts_for_read([account]).get(account)
+    wallet = Wallet.objects.select_for_update().filter(account_id=account, user_id=assignment.provider_id,
+        is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).first()
+    if (not wallet or wallet.balance < 0 or not profile or not current or not current.is_active
+            or not current.license_membership_active or current.business_cycle != assignment.provider_business_cycle):
+        raise ValidationError('接替陪玩的百分位钱包或现金押金归属待核对')
+    breakdown['wallet_units'] = min(wallet.balance, extra)
+    extra -= breakdown['wallet_units']
+    if extra and deposit_enabled() and precise_cash_deposit_ready(profile):
+        platform = Wallet.objects.select_for_update().filter(user__username=settings.PLATFORM_SYSTEM_USERNAME,
+            account_id__isnull=True, is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).first()
+        if not platform:
+            raise ValidationError('本店现金押金钱包待核对')
+        try:
+            verify_cash_deposit_balance(profile, wallet, platform)
+            pool = deposit_pool_balance(platform)
+        except ValueError as exc:
+            raise ValidationError('本店实缴现金押金凭证待核对') from exc
+        if platform.balance < pool or pool < 0:
+            raise ValidationError('本店现金押金资金待核对')
+        breakdown['deposit_units'] = min(extra, profile.deposit_paid_hundredths, pool)
+    breakdown['shortfall_units'] = extra - breakdown['deposit_units']
+    return breakdown
+
+
 def preview(order, case, refund_equivalent_units):
     from .points_service_refund import _plan
 
@@ -54,7 +97,7 @@ def preview(order, case, refund_equivalent_units):
     receipt, assets, sources = _plan(order, None, refund_equivalent_units)
     from .points_negotiation_preview import PAID_COINS_V1
     basis, term = terms(order, case.affected_provider_account_ids, case.affected_segment_ids, assets.coin_units)
-    extra = term['additional_units']
+    recovery = recovery_preview(order, term)
     return {'order_id': order.pk, 'case_id': case.pk, 'redemption_id': receipt.pk,
             'refund_equivalent_units': refund_equivalent_units, 'coin_units': assets.coin_units,
             'points_hundredths': assets.point_hundredths, 'returned_prepaid_units': sources.prepaid_units,
@@ -62,9 +105,7 @@ def preview(order, case, refund_equivalent_units):
             'is_final': assets.is_final, 'provider_burden_basis': PAID_COINS_V1,
             'provider_terms': [term], 'precise_basis': basis, 'rounding_to_store_units': 0,
             'provider_recovery_coin_units_per_coin': COIN_HUNDREDTHS,
-            'provider_recovery_preview': [{'account_id': term['account_id'], 'pending_units': term['burden_units'] - extra,
-                'wallet_units': 0, 'deposit_units': 0, 'shortfall_units': extra}],
-            'estimated_sufficient': extra == 0}
+            'provider_recovery_preview': [recovery], 'estimated_sufficient': recovery['shortfall_units'] == 0}
 
 
 def signed(proposal):

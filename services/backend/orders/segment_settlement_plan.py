@@ -185,6 +185,7 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     from .segment_native_wallet import verify as verify_native
     native = verify_native(order, events, refund=native_refund)
     refund_segment, pending_deduction = None, 0
+    recovered = 0
     if native_refund:
         posting = verify_closed(order, native_refund)
         share = posting.shares.get()
@@ -195,6 +196,13 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             'pending_deduction': pending_deduction}}
         if native_refund.amount == 0:
             native['refund']['points_ledger_id'] = posting.points_refund.points_ledger_id
+        recovered = share.wallet_deduction + share.deposit_deduction
+        if recovered:
+            native['refund']['recovery'] = {
+                'account_id': share.account_id, 'wallet_debit_id': share.wallet_transaction_id,
+                'deficit_id': share.deposit_deficit_id,
+                'deposit_debit_id': share.deposit_deficit.source_store_transaction_id if share.deposit_deficit_id else None,
+            }
     units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     by_id = {s.pk: s for s in segments}
     outgoing = {e.previous_segment_id: e for e in events}
@@ -392,7 +400,7 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     inviter = order.amount * rate // 100 if order.inviter_account_id or order.inviter_id else 0
     paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     if native_refund:
-        paid_amount -= convert_coin_units(native_refund.amount, LEGACY_COIN_UNITS, units)
+        paid_amount -= convert_coin_units(native_refund.amount, LEGACY_COIN_UNITS, units) - recovered
     if native_points and (not native or sum(line.income for line in lines) + native['transfer']['remaining_principal'] != paid_amount):
         _fail('百分位积分转单的原本金与逐段收益不守恒')
     return SegmentSettlementPlan(deal_amount, tuple(lines), tuple(people), inviter,

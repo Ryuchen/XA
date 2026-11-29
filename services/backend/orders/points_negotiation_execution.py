@@ -14,7 +14,7 @@ from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import Wallet
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
 from .financial_lock import lock_order_money
 from .models import NegotiationProposal
@@ -198,7 +198,7 @@ def prepare_locked(case_id, proposal_id, *, operator):
             from .points_native_transfer_refund import executable as native_executable
             allowed = (native_executable(calculated) if native_refund else legacy_executable(order, case, calculated))
             if not allowed:
-                raise ValidationError('积分转单的百分位退款须由原段待结收益全额承担')
+                raise ValidationError('积分转单退款承担资金不足或超出当前可办理范围')
     else:
         calculated = preview_locked(case.pk, refund_equivalent_units=proposal.refund_units)
     if native_refund and proposal.precise_basis != calculated.get('precise_basis'):
@@ -234,6 +234,10 @@ def prepare_locked(case_id, proposal_id, *, operator):
         available = min(remaining, wallet.balance if wallet else 0)
         remaining -= available
         deposit = min(remaining, profile.deposit_paid)
+        if native_refund:
+            recovery = calculated['provider_recovery_preview'][0]
+            available, deposit = recovery['wallet_units'], recovery['deposit_units']
+            remaining = deposit + recovery['shortfall_units']
         plans.append({'account_id': account_id, 'assignment': assignment, 'profile': profile, 'wallet': wallet,
                       'pending_units': pending, 'wallet_units': available, 'deposit_units': deposit,
                       'shortfall_units': remaining - deposit})
@@ -493,6 +497,7 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
             {'proposal_id': proposal.pk, 'terms_hash': proposal.terms_hash, 'equivalent_units': proposal.refund_units}))
     proof = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, equivalent_units=proposal.refund_units,
                                  transfer_proposal=proposal if plan['wallet_cutover'] else None)
+    refund = proof.refund
     posting = PointsNegotiationPosting.objects.create(proposal=proposal, points_refund=proof, operator=operator,
         terms_hash=proposal.terms_hash, accepted_at=proposal.accepted_at,
         rounding_to_store_units=calc['rounding_to_store_units'], participants=participants,
@@ -500,9 +505,15 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
     terms = {row['account_id']: row for row in proposal.provider_terms}
     for item in plan['providers']:
         wallet_tx = deficit = None
-        # Legacy share rows record external sources considered for this refund.
-        wallet_before = item['wallet'].balance if item['wallet'] and not plan['wallet_cutover'] else 0
-        deposit_before = item['profile'].deposit_paid if not plan['wallet_cutover'] else 0
+        if native_refund and (item['wallet_units'] or item['deposit_units']):
+            from .points_native_transfer_recovery import remember
+            remember(posting, refund, item)
+        # Native rows store the external balances in the signed hundredths.
+        wallet_before = item['wallet'].balance if item['wallet'] and (
+            not plan['wallet_cutover'] or native_refund and item['wallet_units']) else 0
+        deposit_before = (item['profile'].deposit_paid_hundredths if native_refund and item['deposit_units']
+                          else 0 if plan['wallet_cutover'] else item['profile'].deposit_paid)
+        units = COIN_HUNDREDTHS if native_refund else LEGACY_COIN_UNITS
         if item['wallet_units']:
             from wallet.services import get_wallet, WalletAddressingError
             try:
@@ -515,13 +526,13 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
             before = wallet.balance
             wallet.balance -= item['wallet_units']; wallet.save(update_fields=['balance'])
             wallet_tx = Transaction.objects.create(wallet=wallet, order=order, tx_type='REFUND',
-                amount=-item['wallet_units'], balance_before=before, balance_after=wallet.balance,
+                amount=-item['wallet_units'], balance_before=before, balance_after=wallet.balance, coin_units_per_coin=units,
                 operator=legacy_operator, operator_account=operator, remark=f'积分协商退款承担：{order.order_no}')
         if item['deposit_units']:
             from wallet.refund_deposit import charge_refund_deposit
             try:
                 deficit = charge_refund_deposit(refund=refund, profile=item['profile'], amount=item['deposit_units'],
-                    operator=legacy_operator, operator_account=operator)
+                    operator=legacy_operator, operator_account=operator, units=units)
             except ValueError as exc:
                 raise ValidationError('陪玩押金资金或凭证待核对') from exc
         term = terms[item['account_id']]
@@ -532,7 +543,9 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
             deposit_deduction=item['deposit_units'], retained_income=term['retained_units'],
             wallet_transaction=wallet_tx, deposit_deficit=deficit)
     refund.recovered_amount = sum(row['wallet_units'] + row['deposit_units'] for row in plan['providers'])
-    refund.save(update_fields=['recovered_amount'])
+    if native_refund and refund.recovered_amount:
+        refund.recovered_coin_units_per_coin = COIN_HUNDREDTHS
+    refund.save(update_fields=['recovered_amount', 'recovered_coin_units_per_coin'])
     posting = verify_posting_locked(posting)
     if transferred and not native_refund and (has_funding or permits(order, phase='refund')
                         or getattr(settings, 'SERVICE_POINTS_TRANSFER_REFUND_RELEASE_TESTING', False)):

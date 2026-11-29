@@ -46,11 +46,14 @@ def original_terms(order, assignment, *, original_segment=None, refund=None):
         raise SettlementError('百分位积分转单的原付款待核对')
     payment, points = receipt.payment, receipt.ledger
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    refunds = order.transactions.filter(tx_type=Transaction.TxType.REFUND)
+    if refund is not None:
+        # Recovery debits are verified against the original posting separately.
+        refunds = refunds.filter(amount__gte=0).exclude(pk=refund.customer_transaction_id)
     if (not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
             or (payment.wallet.user_id, payment.wallet.account_id) != (order.customer_id, order.customer_account_id)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
-            or order.transactions.filter(tx_type=Transaction.TxType.REFUND)
-                .exclude(pk=getattr(refund, 'customer_transaction_id', None)).exists()
+            or refunds.exists()
             or not receipt.discount_units or receipt.deal_units != receipt.paid_units + receipt.discount_units
             or not points or (points.order_id, points.account_id, points.kind, points.amount) != (
                 order.pk, order.customer_account_id, 'ORDER_POINTS_REDEEM', -receipt.points_hundredths)
