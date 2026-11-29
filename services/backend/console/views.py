@@ -3953,31 +3953,28 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'data': staff_recharge_snapshot(intent)}, headers={'Cache-Control': 'no-store'})
         intent = get_object_or_404(WeChatRechargeIntent, pk=intent_id)
         return reconcile_wechat_recharge(intent, request.store,
-                                         authorize_close=lambda: _require_recharge_actor(request.account))
+                                         authorize_close=lambda: _require_recharge_actor(request.account),
+                                         refresh_unposted=True)
 
     @action(detail=False, methods=['get'], url_path='wechat-recharge-receipts')
     def wechat_recharge_receipts(self, request):
-        from wallet.wechat_recharge import RechargeIntentConflict
-        from wallet.wechat_recharge_models import WeChatRechargeReceipt
-        from wallet.wechat_recharge_posting import _verify_receipt
+        from wallet.wechat_recharge_models import WeChatRechargeIntent
+        from wallet.wechat_recharge_views import staff_recharge_snapshot
 
         page = rest_serializers.IntegerField(min_value=1, max_value=100000).run_validation(request.query_params.get('page', 1))
-        receipts = WeChatRechargeReceipt.objects.filter(recharge__isnull=True, closure_refund__isnull=True).select_related(
-            'intent__buyer').order_by('-pk')
+        receipts = Q(channel_receipt__isnull=False, channel_receipt__recharge__isnull=True,
+                     channel_receipt__closure_refund__isnull=True)
+        observations = Q(channel_receipt__isnull=True) & (~Q(refund_observation='') | Q(refund_transaction_id__isnull=False))
+        orders = WeChatRechargeIntent.objects.filter(receipts | observations).select_related(
+            'buyer', 'channel_receipt__closure_refund').order_by('-channel_receipt__pk', '-pk')
         results = []
-        for receipt in receipts[(page - 1) * 30:page * 30]:
-            intent = receipt.intent
-            try:
-                _verify_receipt(receipt)
-                status, paid_fen = 'AWAITING_STAFF', intent.amount_fen
-                transaction_id, paid_at = receipt.transaction_id, receipt.paid_at
-            except RechargeIntentConflict:
-                status, paid_fen = 'REVIEW', None
-                transaction_id, paid_at = None, None
+        for intent in orders[(page - 1) * 30:page * 30]:
+            snapshot = staff_recharge_snapshot(intent)
+            paid_at = intent.channel_receipt.paid_at if snapshot['paid_fen'] is not None else None
             results.append({'intent_id': intent.pk, 'buyer_account_id': intent.buyer_id,
-                'buyer_account_no': intent.buyer.account_no, 'paid_fen': paid_fen,
-                'wechat_transaction_id': transaction_id, 'paid_at': paid_at, 'status': status})
-        return Response({'code': 0, 'data': {'page': page, 'total': receipts.count(), 'results': results}},
+                'buyer_account_no': intent.buyer.account_no, 'paid_fen': snapshot['paid_fen'],
+                'wechat_transaction_id': snapshot['wechat_transaction_id'], 'paid_at': paid_at, 'status': snapshot['status']})
+        return Response({'code': 0, 'data': {'page': page, 'total': orders.count(), 'results': results}},
                         headers={'Cache-Control': 'no-store'})
 
     @action(detail=False, methods=['post'], url_path=r'wechat-recharge-receipts/(?P<intent_id>\d+)/post')
@@ -4450,6 +4447,13 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             if prior:
                 return replay_response(prior)
+            from wallet.wechat_recharge_models import WeChatRechargeIntent
+            if trade_no and WeChatRechargeIntent.objects.filter(
+                Q(refund_transaction_id__iexact=trade_no)
+                | (Q(channel_receipt__transaction_id__iexact=trade_no) & ~Q(refund_observation=''))
+            ).exists():
+                return Response({'code': 409, 'errorCode': 'WECHAT_RECHARGE_REFUND_REVIEW',
+                                 'msg': '该微信交易已转入退款，须核对渠道结果后处理'}, status=409)
             # 等待档位/钱包锁期间可能开始闭店；持久回执之后再次守住新写。
             denied = recharge_closure_refusal()
             if denied is not None:

@@ -6,11 +6,14 @@ from django.core import signing
 from django.db import IntegrityError
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions
 from engagement.models import PointFundingLot
-from integrations.wechatpay_payment_evidence import PaymentEvidenceBundle
+from engagement.recharge_pricing import lock_recharge_packages
+from integrations.wechatpay_gateway import WeChatPayOutcomeUnknown
+from integrations.wechatpay_payment_evidence import PaymentEvidenceBundle, payment_from_authenticated_query
 from stores.closure import ClosureError, assert_new_activity_allowed
 from stores.context import current_database, current_store
 from stores.db import transaction
@@ -26,6 +29,7 @@ from .wechat_recharge_models import WeChatRechargeIntent, WeChatRechargeReceipt
 
 
 RECEIPT_SALT = 'wallet.wechat-recharge-receipt.v1'
+REFUND_OBSERVATION_SALT = 'wallet.wechat-recharge-trade-refund.v1'
 
 
 def _receipt_facts(intent, transaction_id, paid_at):
@@ -55,47 +59,117 @@ def _verify_receipt(receipt, *, require_created_at=False):
     raise RechargeIntentConflict('微信实际收款凭证与原充值不一致')
 
 
-def register_verified_receipt(bundle, *, late_refund_only=False):
+def _refund_observation_facts(intent, checked_at, trade_checked_at):
+    return {'store': current_store().slug, 'intent': intent.pk, 'buyer': intent.buyer_id, 'cycle': intent.buyer_cycle,
+            'merchant_order_no': intent.merchant_order_no, 'mchid': intent.mchid, 'appid': intent.appid,
+            'openid': intent.openid, 'amount_fen': intent.amount_fen, 'transaction_id': intent.refund_transaction_id,
+            'trade_state': 'REFUND', 'checked_at': checked_at, 'trade_checked_at': trade_checked_at}
+
+
+def verified_refund_observation(intent):
+    if not intent.refund_observation and not intent.refund_transaction_id:
+        return None
+    try:
+        facts = signing.loads(intent.refund_observation, salt=REFUND_OBSERVATION_SALT)
+        checked_at, trade_checked_at = facts['checked_at'], facts['trade_checked_at']
+        times = (checked_at, trade_checked_at) if intent.refund_transaction_id else (checked_at,)
+        if (bool(trade_checked_at) == bool(intent.refund_transaction_id)
+                and all((instant := parse_datetime(value)) and timezone.is_aware(instant) for value in times)
+                and facts == _refund_observation_facts(intent, checked_at, trade_checked_at)):
+            return facts
+    except (signing.BadSignature, KeyError, TypeError, ValueError):
+        pass
+    raise RechargeIntentConflict('微信交易退款状态凭证待核对')
+
+
+def _matches_payment(intent, paid):
+    return ((paid.mchid, paid.appid, paid.openid, paid.amount_fen, paid.payer_total_fen)
+            == (intent.mchid, intent.appid, intent.openid, intent.amount_fen, intent.amount_fen)
+            and paid.payer_currency == 'CNY' and paid.currency == 'CNY' and not paid.promotion_detail
+            and intent.created_at.replace(microsecond=0) <= paid.paid_at <= timezone.now() + timedelta(minutes=5))
+
+
+def _register_locked(intent, bundle):
+    paid = bundle.verified_payment
+    if not intent or not _matches_payment(intent, paid):
+        raise RechargeIntentConflict('微信实收与本店原充值不一致')
+    if ((intent.refund_transaction_id and intent.refund_transaction_id != paid.transaction_id)
+            or WeChatRechargeIntent.objects.filter(refund_transaction_id=paid.transaction_id).exclude(pk=intent.pk).exists()):
+        raise RechargeIntentConflict('该微信交易与原退款状态凭证不一致')
+    receipt = WeChatRechargeReceipt.objects.filter(intent=intent).first()
+    if not receipt:
+        return WeChatRechargeReceipt.objects.create(
+            intent=intent, transaction_id=paid.transaction_id, paid_at=paid.paid_at, notification_id=bundle.notification_id,
+            evidence_signature=signing.dumps(_receipt_facts(intent, paid.transaction_id, paid.paid_at), salt=RECEIPT_SALT))
+    _verify_receipt(receipt)
+    if (receipt.transaction_id, receipt.paid_at) != (paid.transaction_id, paid.paid_at):
+        raise RechargeIntentConflict('该充值已关联另一笔微信交易')
+    if bundle.notification_id:
+        if receipt.notification_id and receipt.notification_id != bundle.notification_id:
+            raise RechargeIntentConflict('该充值已关联另一笔支付通知')
+        if not receipt.notification_id:
+            receipt.notification_id = bundle.notification_id
+            receipt.save(update_fields=['notification_id'])
+    return receipt
+
+
+def register_verified_receipt(bundle):
     if not current_store() or not isinstance(bundle, PaymentEvidenceBundle):
         raise RechargeIntentConflict('缺少本店微信收款凭证')
     paid = bundle.verified_payment
     try:
         with transaction.atomic():
+            lock_recharge_packages()
             intent = WeChatRechargeIntent.objects.select_for_update().filter(
                 merchant_order_no=paid.merchant_order_no).first()
-            if (not intent or (paid.mchid, paid.appid, paid.openid, paid.amount_fen, paid.payer_total_fen)
-                    != (intent.mchid, intent.appid, intent.openid, intent.amount_fen, intent.amount_fen)
-                    or paid.payer_currency != 'CNY' or paid.currency != 'CNY' or paid.promotion_detail
-                    or paid.paid_at < intent.created_at.replace(microsecond=0)
-                    or paid.paid_at > timezone.now() + timedelta(minutes=5)):
-                raise RechargeIntentConflict('微信实收与本店原充值不一致')
-            if late_refund_only:
-                from stores.models import StoreClosureNotice
-                from .wechat_recharge_closure import is_late_payment
-
-                notice = StoreClosureNotice.objects.filter(store_id=current_store().pk).first()
-                if not is_late_payment(intent, paid.paid_at, notice):
-                    return None
-            receipt = WeChatRechargeReceipt.objects.filter(intent=intent).first()
-            if not receipt:
-                return WeChatRechargeReceipt.objects.create(
-                    intent=intent, transaction_id=paid.transaction_id, paid_at=paid.paid_at,
-                    notification_id=bundle.notification_id,
-                    evidence_signature=signing.dumps(
-                        _receipt_facts(intent, paid.transaction_id, paid.paid_at), salt=RECEIPT_SALT))
-            _verify_receipt(receipt)
-            if (receipt.transaction_id, receipt.paid_at) != (paid.transaction_id, paid.paid_at):
-                raise RechargeIntentConflict('该充值已关联另一笔微信交易')
-            if bundle.notification_id:
-                if receipt.notification_id and receipt.notification_id != bundle.notification_id:
-                    raise RechargeIntentConflict('该充值已关联另一笔支付通知')
-                if not receipt.notification_id:
-                    receipt.notification_id = bundle.notification_id
-                    receipt.save(update_fields=['notification_id'])
-            return receipt
+            return _register_locked(intent, bundle)
     except IntegrityError as exc:
         raise RechargeIntentConflict('该微信交易或通知已关联另一笔充值') from exc
 
+
+def record_authenticated_refund(intent_id, payload):
+    """Retain a signed query's state even when its optional payment fields are absent."""
+    if not current_store() or payload.get('trade_state') != 'REFUND':
+        raise RechargeIntentConflict('缺少本店微信退款状态查单')
+    try:
+        bundle = payment_from_authenticated_query(payload, allow_refund_state=True)
+    except WeChatPayOutcomeUnknown:
+        bundle = None
+    trade = payload.get('transaction_id')
+    payer, amount = payload.get('payer', {}), payload.get('amount', {})
+    try:
+        with transaction.atomic():
+            lock_recharge_packages()
+            intent = WeChatRechargeIntent.objects.select_for_update().filter(pk=intent_id).first()
+            if (not intent or (payload.get('out_trade_no'), payload.get('mchid'), payload.get('appid'))
+                    != (intent.merchant_order_no, intent.mchid, intent.appid)
+                    or not isinstance(payer, dict) or payer.get('openid', intent.openid) != intent.openid
+                    or not isinstance(amount, dict) or amount.get('total', intent.amount_fen) != intent.amount_fen
+                    or amount.get('currency', 'CNY') != 'CNY'
+                    or (trade is not None and (not isinstance(trade, str) or not 0 < len(trade) <= 32
+                                             or trade != trade.strip() or any(ord(char) < 32 for char in trade)))):
+                raise RechargeIntentConflict('微信退款状态与本店原充值不一致')
+            receipt = WeChatRechargeReceipt.objects.filter(intent=intent).first()
+            if receipt:
+                _verify_receipt(receipt)
+                if trade and receipt.transaction_id != trade:
+                    raise RechargeIntentConflict('该充值已关联另一笔微信交易')
+                trade = receipt.transaction_id
+            if trade and (intent.refund_transaction_id not in (None, trade)
+                    or WeChatRechargeReceipt.objects.filter(transaction_id=trade).exclude(intent=intent).exists()):
+                raise RechargeIntentConflict('该微信交易已关联另一笔充值或退款状态')
+            observation = verified_refund_observation(intent)
+            if not observation or (trade and not intent.refund_transaction_id):
+                intent.refund_transaction_id = trade
+                now = timezone.now().astimezone(datetime_timezone.utc).isoformat()
+                checked_at = observation['checked_at'] if observation else now
+                facts = _refund_observation_facts(intent, checked_at, now if trade else None)
+                intent.refund_observation = signing.dumps(facts, salt=REFUND_OBSERVATION_SALT)
+                intent.save(update_fields=['refund_transaction_id', 'refund_observation'])
+            if not receipt and bundle and _matches_payment(intent, bundle.verified_payment):
+                _register_locked(intent, bundle)
+    except IntegrityError as exc:
+        raise RechargeIntentConflict('该微信交易已关联另一笔充值或退款状态') from exc
 
 def _verify_posted(record, receipt):
     intent = receipt.intent
@@ -147,6 +221,7 @@ def post_verified_recharge(intent_id, *, actor):
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                 from console.payroll_event_barrier import lock_payment_refund_events
                 lock_payment_refund_events()
+            lock_recharge_packages()
             receipt = receipts.select_for_update().get()
             _verify_receipt(receipt)
             if receipt.recharge_id:
@@ -167,6 +242,8 @@ def post_verified_recharge(intent_id, *, actor):
             if records:
                 record = _verify_posted(records[0], receipt)
             else:
+                if intent.refund_observation or intent.refund_transaction_id:
+                    raise RechargeIntentConflict('该微信交易已转入退款，须核对渠道结果后处理')
                 try:
                     assert_new_activity_allowed(current_store())
                 except ClosureError as exc:

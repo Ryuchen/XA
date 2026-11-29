@@ -25,7 +25,9 @@ from .book_write_gate import admit_wallet_write
 from .wechat_recharge import RechargeIntentConflict, prepare_recharge
 from .wechat_recharge_gateway import MerchantUnavailable, load_merchant
 from .wechat_recharge_models import WeChatRechargeIntent
-from .wechat_recharge_posting import _verify_posted, _verify_receipt, register_verified_receipt
+from .wechat_recharge_posting import (
+    _verify_posted, _verify_receipt, record_authenticated_refund, register_verified_receipt, verified_refund_observation,
+)
 
 
 LEASE = timedelta(seconds=30)
@@ -44,7 +46,7 @@ def _reply(intent, status, *, payment=None):
 def _receipt_reply(intent):
     receipt = getattr(intent, 'channel_receipt', None)
     if not receipt:
-        return None
+        return _reply(intent, 'PENDING') if verified_refund_observation(intent) else None
     _verify_receipt(receipt)
     if receipt.recharge_id:
         _verify_posted(receipt.recharge, receipt)
@@ -57,6 +59,8 @@ def _receipt_reply(intent):
         notice = StoreClosureNotice.objects.filter(store=current_store()).first()
         if verified_closure_refund(receipt, notice):
             return _reply(intent, 'REFUNDED')
+    if verified_refund_observation(intent):
+        return _reply(intent, 'PENDING')
     return _reply(intent, 'AWAITING_STAFF')
 
 
@@ -76,8 +80,7 @@ def _query_original(intent, gateway):
     if state == 'SUCCESS':
         register_verified_receipt(payment_from_authenticated_query(payload))
     elif state == 'REFUND':
-        register_verified_receipt(payment_from_authenticated_query(payload, allow_refund_state=True),
-                                  late_refund_only=True)
+        record_authenticated_refund(intent.pk, payload)
     return state
 
 
@@ -113,8 +116,11 @@ def staff_recharge_snapshot(intent):
             'wechat_transaction_id': None, 'paid_fen': None, 'status': 'PENDING'}
     try:
         if reply := _receipt_reply(intent):
-            return {**data, 'status': reply.data['data']['status'], 'paid_fen': intent.amount_fen,
-                    'wechat_transaction_id': intent.channel_receipt.transaction_id}
+            status = reply.data['data']['status']
+            receipt = getattr(intent, 'channel_receipt', None)
+            return {**data, 'status': 'REVIEW' if status == 'PENDING' else status,
+                    'paid_fen': intent.amount_fen if receipt else None,
+                    'wechat_transaction_id': receipt.transaction_id if receipt else intent.refund_transaction_id}
     except RechargeIntentConflict:
         return {**data, 'status': 'REVIEW'}
     if intent.channel_closed_at:
@@ -242,13 +248,14 @@ class WeChatRechargeCheckoutView(APIView):
             return Response({'code': 409, 'msg': str(error)}, status=409)
 
 
-def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
+def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_unposted=False):
     try:
-        if receipt := _receipt_reply(intent):
-            return receipt
-        if intent.channel_closed_at:
+        prior = _receipt_reply(intent)
+        if prior and (not refresh_unposted or prior.data['data']['status'] not in ('AWAITING_STAFF', 'PENDING')):
+            return prior
+        if not prior and intent.channel_closed_at:
             return _reply(intent, 'CLOSED')
-        if not intent.last_submit_at:
+        if not prior and not intent.last_submit_at:
             if _missing_send_lease(intent):
                 return _reply(intent, 'PENDING')
             now = timezone.now()
@@ -275,6 +282,8 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
         if state in ('SUCCESS', 'REFUND'):
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
             return _receipt_reply(updated) or _reply(updated, 'PENDING')
+        if prior:
+            return _reply(intent, 'PENDING')
         now = timezone.now()
         if (state == 'NOTPAY' and intent.payment_expires_at <= now
                 and intent.last_submit_at + LEASE <= now):

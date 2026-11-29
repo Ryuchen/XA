@@ -20,6 +20,8 @@ class WeChatRechargeIntent(models.Model):
     last_submit_at = models.DateTimeField(null=True, blank=True)
     prepay_id = models.CharField(max_length=64, blank=True)
     channel_closed_at = models.DateTimeField(null=True, blank=True)
+    refund_transaction_id = models.CharField(max_length=32, unique=True, null=True, blank=True)
+    refund_observation = models.TextField(blank=True)
 
     class Meta:
         constraints = [

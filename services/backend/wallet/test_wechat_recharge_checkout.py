@@ -101,6 +101,141 @@ class WeChatRechargeCheckoutTest(APITestCase):
         self.assertEqual(response.json()['data']['status'], 'UNPAID')
         self.assertIsNone(response.json()['data']['payment'])
 
+    def test_observed_refund_blocks_late_success_and_manual_credit_for_the_same_trade(self):
+        self.exercise_observed_refund(callback_first=False)
+
+    def test_staff_rechecks_the_channel_after_a_success_notice_before_posting(self):
+        self.exercise_observed_refund(callback_first=True)
+
+    def test_refund_observation_survives_optional_missing_payment_details(self):
+        self.exercise_observed_refund(callback_first=False, limited_details=True)
+
+    def test_staff_can_complete_the_trade_identity_of_an_existing_refund_observation(self):
+        self.exercise_observed_refund(callback_first=False, limited_details=True, initially_missing_trade=True)
+
+    def recharge_operator(self):
+        from .models import Wallet
+
+        employee = make_console_user(['wallet:recharge'])
+        staff = get_or_create_account_for_legacy_user(employee)
+        employee.admin_membership.account = staff
+        employee.admin_membership.save(update_fields=['account'])
+        admin = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
+        wallet = Wallet.objects.get(user_id=self.boss.legacy_mapping.legacy_user_id)
+        Wallet.objects.filter(pk=wallet.pk).update(account=self.boss)
+        return admin, wallet
+
+    def manual_recharge(self, admin, trade):
+        from orders.tests.test_release_flow import screenshot
+
+        return admin.post('/api/admin/wallets/recharge/', {
+            'account_id': self.boss.pk, 'amount': 123, 'coin_units_per_coin': 10,
+            'trade_no': trade, 'proof_image': screenshot(), 'client_request_id': 'isolated-manual-duplicate',
+        }, format='multipart')
+
+    def exercise_observed_refund(self, *, callback_first, limited_details=False, initially_missing_trade=False):
+        from engagement.models import PointFundingLot, PointLedger
+        from stores.db import transaction
+        from .models import Transaction
+
+        admin, wallet = self.recharge_operator()
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            staff_url = f'/api/admin/wallets/wechat-recharge-orders/{intent.pk}/reconcile/'
+            success = self.paid_payload(intent)
+            if callback_first:
+                self.assertEqual(self.notify(success).status_code, 204)
+                self.assertEqual(admin.get(staff_url).json()['data']['status'], 'AWAITING_STAFF')
+            refunded = {**success, 'trade_state': 'REFUND'}
+            if callback_first:
+                refunded['success_time'] = (timezone.now() + timedelta(seconds=1)).isoformat()
+            if limited_details:
+                for field in ('payer', 'amount', 'success_time'):
+                    refunded.pop(field)
+            self.accept({key: value for key, value in refunded.items() if key != 'transaction_id'}
+                        if initially_missing_trade else refunded)
+            observed = (admin.post(staff_url) if callback_first else
+                        self.client.post(status_url, HTTP_HOST='sl.esports.club'))
+            self.assertEqual(observed.json()['data']['status'], 'PENDING')
+            if limited_details:
+                self.assertFalse(WeChatRechargeReceipt.objects.exists())
+                data = admin.get(staff_url).json()['data']
+                self.assertEqual((data['status'], data['paid_fen']), ('REVIEW', None))
+                if initially_missing_trade:
+                    self.assertIsNone(data['wechat_transaction_id'])
+                    self.accept(refunded)
+                    self.assertEqual(admin.post(staff_url).json()['data']['status'], 'PENDING')
+                    identified = admin.get(staff_url).json()['data']
+                    self.assertEqual((identified['wechat_transaction_id'], identified['paid_fen']),
+                                     (success['transaction_id'], None))
+                queue = admin.get('/api/admin/wallets/wechat-recharge-receipts/').json()['data']['results']
+                self.assertEqual([(row['intent_id'], row['status'], row['paid_fen']) for row in queue],
+                                 [(intent.pk, 'REVIEW', None)])
+                self.assertEqual(self.manual_recharge(admin, success['transaction_id']).status_code, 409)
+            signature = WeChatRechargeIntent.objects.get(pk=intent.pk).refund_observation
+            self.responses.reset_mock()
+            self.assertEqual(self.notify(success).status_code, 204)
+            self.assertEqual(self.notify(success).status_code, 204)
+            status = self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']
+            self.assertEqual((status['status'], status['payment']), ('PENDING', None))
+            checkout = self.checkout().json()['data']
+            self.assertEqual((checkout['status'], checkout['payment']), ('PENDING', None))
+            self.responses.assert_not_called()
+            self.assertEqual(WeChatRechargeIntent.objects.get(pk=intent.pk).refund_observation, signature)
+
+        receipt = WeChatRechargeReceipt.objects.get(intent=intent)
+        self.assertEqual(receipt.notification_id, 'recharge-notice-1')
+        self.assertIsNone(receipt.recharge_id)
+        self.assertFalse(hasattr(receipt, 'closure_refund'))
+        self.assertEqual(admin.get(staff_url).json()['data']['status'], 'REVIEW')
+        queue = admin.get('/api/admin/wallets/wechat-recharge-receipts/').json()['data']['results']
+        self.assertEqual([(row['intent_id'], row['status']) for row in queue], [(intent.pk, 'REVIEW')])
+        self.assertEqual(admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/').status_code, 409)
+        manual = self.manual_recharge(admin, success['transaction_id'])
+        self.assertEqual(manual.status_code, 409, manual.content)
+        self.assertEqual(manual.json()['errorCode'], 'WECHAT_RECHARGE_REFUND_REVIEW')
+        with transaction.atomic():
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(refund_observation='invalid')
+            damaged = admin.get(staff_url).json()['data']
+            self.assertEqual((damaged['status'], damaged['paid_fen'], damaged['wechat_transaction_id']),
+                             ('REVIEW', None, None))
+            self.assertEqual(admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/').status_code, 409)
+            transaction.set_rollback(True)
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        self.assertFalse(PointFundingLot.objects.exists())
+        self.assertFalse(PointLedger.objects.exists())
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 0)
+
+    def test_observed_refund_still_recovers_a_verified_credit_posted_before_the_query(self):
+        from .models import Transaction
+
+        admin, wallet = self.recharge_operator()
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            payload = self.paid_payload(intent)
+            manual = self.manual_recharge(admin, payload['transaction_id'])
+            self.assertEqual(manual.status_code, 200, manual.content)
+            record = RechargeRecord.objects.get()
+            self.accept({**payload, 'trade_state': 'REFUND'})
+            self.client.post(f'{self.path}{intent.pk}/status/', HTTP_HOST='sl.esports.club')
+            self.assertEqual(self.notify(payload).status_code, 204)
+            url = f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/'
+            original = admin.post(url)
+            self.assertEqual(original.status_code, 200, original.content)
+            self.assertEqual(admin.post(url).json(), original.json())
+            self.assertEqual(WeChatRechargeReceipt.objects.get(intent=intent).recharge_id, record.pk)
+        self.assertEqual(RechargeRecord.objects.count(), 1)
+        self.assertEqual(Transaction.objects.count(), 1)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 123)
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True)
     def test_refund_state_recovers_late_payment_without_treating_it_as_refunded(self):
         from stores.closure import NOTICE_POLICY_VERSION
@@ -114,11 +249,6 @@ class WeChatRechargeCheckoutTest(APITestCase):
             self.assertEqual(self.checkout().status_code, 200)
             intent = WeChatRechargeIntent.objects.get()
             status_url = f'{self.path}{intent.pk}/status/'
-            before_notice = self.paid_payload(intent)
-            self.accept({**before_notice, 'trade_state': 'REFUND'})
-            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
-            self.assertFalse(WeChatRechargeReceipt.objects.exists())
-
             store, started_at = current_store(), timezone.now()
             finance = PlatformAccount.objects.create(username='finance-lost-recharge-notification',
                 phone='13800009885', is_phone_verified=True)
@@ -126,9 +256,6 @@ class WeChatRechargeCheckoutTest(APITestCase):
                 reason='隔离闭店充值恢复', started_at=started_at, notice_policy_version=NOTICE_POLICY_VERSION, notice_days=30,
                 earliest_settlement_at=started_at + timedelta(days=30), client_request_id='closure-original-recovery',
                 request_fingerprint='a' * 64, clock_source='ISOLATED', clock_identity='ISOLATED')
-            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
-            self.assertFalse(WeChatRechargeReceipt.objects.exists())
-
             late_payment = {**self.paid_payload(intent), 'trade_state': 'REFUND'}
             self.accept({**late_payment, 'payer': {'openid': 'other-payer'}})
             self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').status_code, 409)
@@ -136,8 +263,8 @@ class WeChatRechargeCheckoutTest(APITestCase):
             self.accept(late_payment)
             self.responses.reset_mock()
             recovered = self.client.post(status_url, HTTP_HOST='sl.esports.club')
-            self.assertEqual(recovered.status_code, 200, recovered.content)
-            self.assertEqual(recovered.json()['data']['status'], 'AWAITING_STAFF')
+            self.assertEqual(recovered.status_code, 202, recovered.content)
+            self.assertEqual(recovered.json()['data']['status'], 'PENDING')
             self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json(), recovered.json())
             self.responses.assert_called_once()
 
