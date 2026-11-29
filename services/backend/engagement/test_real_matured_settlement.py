@@ -1873,7 +1873,9 @@ class MaturedSettlementRealTest(APITestCase):
             transaction.set_rollback(True)
 
     def verify_precise_mixed_refund_cash_topup(self, profile, deficit, refund):
+        from orders.tests.factories import make_service, make_service_category
         from stores.db import transaction
+        from wallet.models import RefundDepositIncomeApplication
         from wallet.refund_deposit import cash_repayment_hundredths
 
         topup_path = f'/api/admin/escorts/{profile.pk}/deposit-topups/'
@@ -1917,6 +1919,26 @@ class MaturedSettlementRealTest(APITestCase):
                                  'client_request_id': 'mixed-discount-full-deposit-excess'}, format='json')
         self.assertEqual(extra.status_code, 400, extra.data)
         self.assertEqual(refund.deposit_deficits.count(), 1)
+        gift = make_service(name='隔离补差礼物', price=10, service_category=make_service_category(is_gift=True))
+        self.login(self.boss)
+        path = '/api/orders/gifts/send/'
+        payload = {'gift_service_id': gift.pk, 'provider_id': profile.account_id, 'quantity': 1,
+                   'expected_amount': 100, 'coin_units_per_coin': 100, 'client_request_id': 'mixed-cash-gap-gift'}
+        sent = self.ok(self.client.post(path, payload, format='json'))
+        gift_order = Order.objects.get(pk=sent['id'])
+        income = gift_order.transactions.get(tx_type='GIFT', wallet__account_id=profile.account_id)
+        application = RefundDepositIncomeApplication.objects.get(source_transaction=income)
+        final_repayment = deficit.repayments.get(application=application)
+        deficit.refresh_from_db()
+        profile.refresh_from_db()
+        self.assertEqual((income.amount, application.applied_amount, final_repayment.provider_transaction.amount,
+                          final_repayment.store_transaction.amount, deficit.remaining_hundredths,
+                          income.wallet.balance, profile.deposit_paid_hundredths),
+                         (100, 1, -1, 1, 0, 99, profile.effective_deposit_required * 10))
+        self.assertIsNotNone(deficit.closed_at)
+        replay = self.client.post(path, payload, format='json')
+        self.assertEqual(replay.data['fundResult']['data'], sent)
+        self.assertEqual(deficit.repayments.count(), 1)
 
     def verify_precise_mixed_refund_vip_review(self, order):
         from uuid import uuid4
