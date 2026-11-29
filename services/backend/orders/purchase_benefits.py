@@ -91,23 +91,14 @@ def prepare_purchase(account, service, units=1, coupon_id=None, reservation_minu
         uc = (coupons.select_for_update() if locked else coupons).first()
         if not uc:
             raise ValidationError('优惠券不存在、已使用或已过期')
-        # VIP safe-box coupons follow the member's current tier configuration.
-        # A checkout can remain open while staff changes that configuration, so
-        # do not rely on an earlier visit to the coupon list to refresh it.
-        if (uc.coupon.scope == 'SAFE_BOX' and
-                (uc.coupon.grant_key or '').startswith(f'vip-safe:{account.pk}:{account.business_cycle}:')):
-            from coupons.benefits import try_grant_periodic
-            try_grant_periodic(account)
-            coupons = usable_coupons(account).filter(pk=coupon_id)
-            uc = (coupons.select_for_update() if locked else coupons).first()
-            if not uc:
-                raise ValidationError('优惠券不存在、已使用或已过期')
     elif service.experience_kind in VALUE_KINDS:
         uc = next((row for row in usable_coupons(account).filter(coupon__experience_kind=service.experience_kind)
                    if applies_to(row.coupon, service)), None)
     if service.experience_kind in VALUE_KINDS and not uc:
         raise ValidationError('请先到领券中心领取该平台的超值资格券')
     if uc:
+        # Quote live VIP terms without changing or issuing benefits. The
+        # authoritative payment stores the effective terms when it uses the coupon.
         effective = _effective_owned_coupon(account, uc, locked=locked)
         if not applies_to(effective, service):
             raise ValidationError('该优惠券不适用于此套餐')
