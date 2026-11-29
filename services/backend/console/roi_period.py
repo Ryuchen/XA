@@ -169,12 +169,12 @@ def period_revenue(start, end):
     addons = list(OrderAddonPayment.objects.filter(intent__order__direct_payment__isnull=True,
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('intent__order', 'buyer_transaction__wallet'))
     from orders.precise_addon import mixed_refund_movements
-    from orders.precise_addon_store_funding import PAYMENT_SCOPE, PRINCIPAL_SOURCES, TERMS
+    from orders.precise_addon_store_funding import PAYMENT_SCOPE, PRINCIPAL_SOURCES
 
-    funded_payments = OrderAddonPayment.objects.filter(PAYMENT_SCOPE).values('pk')
+    funded_orders = OrderAddonPayment.objects.filter(PAYMENT_SCOPE).values('intent__order_id')
     addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True).filter(
         Q(buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end)
-        | (Q(payment_id__in=funded_payments) & mixed_refund_movements(start=start, end=end))
+        | (Q(order_id__in=funded_orders) & mixed_refund_movements(start=start, end=end))
     ).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
     unlinked_addons = _unlinked_native_addon_refund_orders(start, end, {row.buyer_transaction_id for row in addon_refunds})
     from orders.precise_addon import unlinked_mixed_refund_orders
@@ -346,17 +346,18 @@ def period_revenue(start, end):
     from orders.precise_addon_funding_release import verify_reporting_history
     related_addons = {row.pk: row for row in addons}
     related_addons.update({row.payment_id: row.payment for row in addon_refunds})
+    grouped_orders = set(funded_orders.filter(intent__order_id__in=ids).values_list('intent__order_id', flat=True))
     checked_funded = set()
     for row in related_addons.values():
         tx = row.buyer_transaction
         native_addon = uses_native_payment(row.intent.order)
-        if (native_addon or requires_mixed_precise_receipt(row)
+        if (native_addon or requires_mixed_precise_receipt(row) or row.intent.order_id in grouped_orders
                 or isinstance(row.benefit_terms, dict) and PRINCIPAL_SOURCES in row.benefit_terms):
             try:
                 verify_original_payment(row)
                 if native_addon:
                     credited_amount(row)
-                if TERMS in (row.benefit_terms or {}) and row.intent.order_id not in checked_funded:
+                if row.intent.order_id in grouped_orders and row.intent.order_id not in checked_funded:
                     verify_reporting_history(row, before=end)
                     checked_funded.add(row.intent.order_id)
             except ValidationError:

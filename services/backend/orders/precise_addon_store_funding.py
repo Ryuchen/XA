@@ -40,6 +40,14 @@ def principal_group_payment(payment):
             and _principal_intent(payment.intent))
 
 
+def funded_principal_payment(payment):
+    return principal_group_payment(payment) and recorded_payments(payment.intent.order).exists()
+
+
+def funded_refund_payment(payment):
+    return has_funding_terms(payment) or funded_principal_payment(payment)
+
+
 def funding_group(order, *, payments=None):
     if payments is None:
         payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(

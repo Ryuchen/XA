@@ -8,7 +8,8 @@ from rest_framework.exceptions import ValidationError
 
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun
 from .points_funding_allocation import plan_rebalance
-from .precise_addon_store_funding import PRINCIPAL_SOURCES, TERMS, funding_group, group_share, has_funding_terms
+from .precise_addon_store_funding import (PRINCIPAL_SOURCES, TERMS, funded_refund_payment, funding_group, group_share,
+                                           has_funding_terms)
 from .settlement import SettlementError
 
 
@@ -17,7 +18,7 @@ SALT = 'orders.precise-mixed-addon-release.v1'
 
 
 def applies_to_run(run):
-    return ((run.refund_id and TERMS in (run.refund.payment.benefit_terms or {}))
+    return ((run.refund_id and funded_refund_payment(run.refund.payment))
             or (isinstance(run.ordinary_refund_snapshot, dict) and run.ordinary_refund_snapshot.get('kind') == KIND))
 
 
@@ -37,12 +38,11 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
     verify_order_debit_links(order, table_exists=True)
     terms = {}
     for paid in payments:
-        verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of if has_funding_terms(paid) else None)
+        verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of)
         terms[paid.pk] = group_share(paid)
     main_terms = next(terms[row.pk] for row in payments if has_funding_terms(row))
-    purchases_digest = (digest([[row.pk, row.benefit_terms[TERMS] if has_funding_terms(row)
-                                else row.benefit_terms[PRINCIPAL_SOURCES]] for row in payments])
-                        if len(payments) > 1 else None)
+    sources = {row.pk: row.benefit_terms[TERMS if has_funding_terms(row) else PRINCIPAL_SOURCES] for row in payments}
+    purchases_digest = digest([[row.pk, sources[row.pk]] for row in payments]) if len(payments) > 1 else None
     refunds = order.addon_refunds.select_related('payment', 'proposal', 'buyer_transaction').order_by('buyer_transaction_id')
     if through is not None:
         refunds = refunds.filter(buyer_transaction_id__lte=through.buyer_transaction_id)
@@ -59,7 +59,7 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
     checked_runs = []
     margin = main_terms['main_shop'] + sum(row['principal'] - row['income'] for row in terms.values())
     for refund in refunds:
-        if refund.payment_id not in terms or not has_funding_terms(refund.payment):
+        if refund.payment_id not in terms:
             raise ValidationError('退款与原混合加购凭证不一致')
         pending = refund.proposal.precise_pending_plan or {}
         margin += (pending.get('addon_pending_deduction', _hundredths(refund.addon_pending_deduction))
@@ -76,7 +76,7 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
         except (DjangoValidationError, ObjectDoesNotExist, RepaymentError, ValueError) as exc:
             raise ValidationError('混合加购退款的原到账分配待核对') from exc
         parts = [[part.allocation_id, part.amount] for part in plan.release_parts]
-        facts = {'payment_terms': refund.payment.benefit_terms[TERMS], 'refund': refund.pk,
+        facts = {'payment_terms': sources[refund.payment_id], 'refund': refund.pk,
                  'credit': refund.buyer_transaction_id, 'proposal': refund.proposal_id,
                  'allocated_before': plan.allocated_before, 'required': plan.required,
                  'allocations': snapshot, 'releases': parts}

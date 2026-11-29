@@ -15,6 +15,7 @@ def addon_clearance(profile, wallet, *, now=None):
     from orders.addon_payment import requires_mixed_precise_receipt, verify_receipt
     from orders.models import (OrderAddonPayment, OrderAddonRefund,
                                OrderAddonSettlement, OrderSegmentAddonSettlement)
+    from orders.precise_addon_store_funding import funded_refund_payment
     from orders.settlement import SettlementError
     from orders.points_service_payment import uses_native_payment
     from wallet.models import RefundDepositDeficit, Transaction
@@ -221,7 +222,8 @@ def addon_clearance(profile, wallet, *, now=None):
         plan = refund.proposal.precise_pending_plan
         from orders.precise_addon import uses_cash_deposit
         native = (uses_native_payment(refund.order) and isinstance(plan, dict) and plan.get('version') in (4, 5))
-        precise_wallet = native or (requires_mixed_precise_receipt(refund.payment) and isinstance(plan, dict)
+        precise_wallet = native or ((requires_mixed_precise_receipt(refund.payment) or funded_refund_payment(refund.payment))
+                                    and isinstance(plan, dict)
                                     and plan.get('version') in (4, 5, 6))
         if precise_wallet:
             from orders.addon_refund import _execution_receipt

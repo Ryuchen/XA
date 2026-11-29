@@ -295,8 +295,7 @@ def verify_original_payment(payment):
     return rows
 
 
-def _verify_ordinary_main_deductions(payment, refunds, *, mixed, refund_as_of=None):
-    from .precise_addon_store_funding import TERMS
+def _verify_ordinary_main_deductions(payment, refunds, *, mixed, grouped, refund_as_of=None):
     from .precise_settlement_models import OrderPreciseSettlementShare
 
     intent = payment.intent
@@ -316,9 +315,9 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed, refund_as_of=No
                for refund in refunds):
             raise ValidationError('加购退款时该主单收益已入账')
         return
-    if not mixed or not share.zero_addon_refund_id:
+    if not (mixed or grouped) or not share.zero_addon_refund_id:
         raise ValidationError('加购退款的主单零收益缺少原承担')
-    if TERMS in payment.benefit_terms:
+    if grouped:
         refunds = intent.order.addon_refunds.filter(Q(main_pending_deduction__gt=0)
             | Q(proposal__precise_pending_plan__main_pending_deduction__gt=0))
         if refund_as_of is not None:
@@ -359,17 +358,17 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed, refund_as_of=No
 def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, refund_as_of=None):
     """Reconcile a posted debit and refund history from their original terms."""
     from .precise_addon import mixed_refund_movements, uses_cash_deposit, uses_raw_deductions, verify_mixed_refund_links
+    from .precise_addon_store_funding import funded_refund_payment
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     mixed = requires_mixed_precise_receipt(payment)
+    grouped = funded_refund_payment(payment)
     if refund_as_of is not None:
-        from .precise_addon_store_funding import TERMS
-
-        if not mixed or TERMS not in payment.benefit_terms or through_refund is not None:
+        if not grouped or through_refund is not None:
             raise ValidationError('经营期间的混合加购原付款待核对')
         mixed_refund_cutoff = refund_as_of - timedelta(microseconds=1)
-    if mixed:
+    if mixed or grouped:
         verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
@@ -432,7 +431,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
                     or (refund.addon_pending_deduction, refund.main_pending_deduction) != deductions):
                 raise ValidationError('百分位加购退款金额或原待结承担待核对')
             main_pending = precise['main_pending_deduction'] if precise else refund.main_pending_deduction
-            if mixed:
+            if mixed or grouped:
                 parts = list(refund.proposal.participants.filter(main_segment_deductions__isnull=False).values_list(
                     'account_id', 'main_segment_deductions__segment_id', 'main_segment_deductions__amount'))
                 projected_main = refund.main_pending_deduction
@@ -463,7 +462,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
 
             verify_main_deduction_history(intent.order, intent, main_usage)
         elif main_usage:
-            _verify_ordinary_main_deductions(payment, main_usage, mixed=mixed, refund_as_of=refund_as_of)
+            _verify_ordinary_main_deductions(payment, main_usage, mixed=mixed, grouped=grouped, refund_as_of=refund_as_of)
     for refund in refunds:
         customer_tx = refund.buyer_transaction
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk

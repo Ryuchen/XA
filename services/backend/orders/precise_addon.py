@@ -184,8 +184,12 @@ def refund_share_income_projection(payment, deductions):
 
 
 def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, allow_cash_deposit=False):
-    from .precise_addon_store_funding import TERMS
+    from .precise_addon_store_funding import TERMS, funded_principal_payment
 
+    if funded_principal_payment(payment):
+        if refunded_before is None:
+            refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
+        return _mixed_pending_plan(payment, amount, refunded_before, before=before, allow_cash_deposit=allow_cash_deposit)
     split = original_principal_split(payment)
     multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
     if split is None:
@@ -348,14 +352,14 @@ def verify_multi_refund_links(order, *, cutoff=None):
 
 def verify_mixed_refund_links(payment, *, cutoff=None):
     from wallet.models import RefundDepositDeficit
-    from .precise_addon_store_funding import TERMS
+    from .precise_addon_store_funding import funded_refund_payment
 
     intent, order = payment.intent, payment.intent.order
     verify_multi_refund_links(order, cutoff=cutoff)
     debits = Transaction.objects.filter(wallet__account_id=intent.provider_id, wallet__user_id=order.provider_id,
         tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, order__isnull=True,
         remark=f'订单 {order.order_no} 加购退款承担')
-    funded = TERMS in payment.benefit_terms
+    funded = funded_refund_payment(payment)
     refunds = order.addon_refunds.all() if funded else payment.refund_records.all()
     linked = refunds.filter(provider_transaction__isnull=False)
     if cutoff is not None:
@@ -544,13 +548,16 @@ class AddonTotals:
 
 def _mixed_pending(payment, amount, refunded_before, *, before):
     from .addon_payment import verify_original_payment
-    from .precise_addon_store_funding import funding_group, group_share, verify as verify_own_funding
+    from .precise_addon_store_funding import funded_principal_payment, funding_group, group_share, verify as verify_own_funding
 
     own = verify_own_funding(payment)
+    grouped_principal = funded_principal_payment(payment)
+    funded = bool(own) or grouped_principal
     if (refunded_before < 0 or (payment.funding_required and not own)
             or not 0 < amount <= payment.intent.amount - refunded_before):
         return None
-    provider_income = own['income'] if own else _hundredths(payment.provider_income)
+    terms = group_share(payment) if grouped_principal else own
+    provider_income = terms['income'] if terms else _hundredths(payment.provider_income)
     prior, raw = _hundredths(refunded_before), _hundredths(amount)
 
     def pending_rows(candidate):
@@ -560,8 +567,8 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
         return deductions
 
     own_rows = pending_rows(payment)
-    used = _funded_pending_used(payment, own_rows) if own else prior
-    replay_raw = own and own_rows.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists()
+    used = _funded_pending_used(payment, own_rows) if funded else prior
+    replay_raw = grouped_principal or (funded and own_rows.filter(coin_units_per_coin=COIN_HUNDREDTHS).exists())
     intent = payment.intent
     addon_before = max(provider_income - used, 0)
     addon = min(raw, addon_before)
@@ -573,11 +580,11 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
     if not plan:
         return None
     try:
-        share = _original_provider(intent.order, intent, plan, own_funding=bool(own))
+        share = _original_provider(intent.order, intent, plan, own_funding=funded)
     except SettlementError:
         return None
     main_used = max(prior - provider_income, 0)
-    if own:
+    if funded:
         refunds = intent.order.addon_refunds.all()
         if before is not None:
             refunds = refunds.filter(buyer_transaction__created_at__lt=before)
@@ -592,7 +599,7 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
     main_before = max(share.current_income - main_used, 0)
     main = min(raw - addon, main_before)
     remaining = raw - addon - main
-    if own and remaining:
+    if funded and remaining:
         supporting = []
         for sibling in funding_group(intent.order):
             if sibling.pk == payment.pk:
@@ -617,6 +624,7 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
     from .points_service_payment import uses_native_payment
+    from .precise_addon_store_funding import TERMS, funded_principal_payment
     if uses_native_payment(payment.intent.order):
         from .points_native_addon import legacy_income_projection, original_main_income
 
@@ -627,10 +635,9 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         main_available = max(legacy_income_projection(original_main_income(payment.intent.order))
                              - max(refunded_before - payment.provider_income, 0), 0)
         return addon_pending, min(amount - addon_pending, main_available)
-    if payment.intent.gift or payment.intent.compensation:
-        from .precise_addon_store_funding import TERMS
-
-        if TERMS not in payment.benefit_terms and has_other_paid_addons(payment):
+    grouped_principal = funded_principal_payment(payment)
+    if payment.intent.gift or payment.intent.compensation or grouped_principal:
+        if not grouped_principal and TERMS not in payment.benefit_terms and has_other_paid_addons(payment):
             return None
         pending = _mixed_pending(payment, amount, refunded_before, before=before)
         if pending is None:
@@ -698,7 +705,7 @@ def timely_case_opening(order, opened_at):
 def verify_refund_episode(payment, refund, *, next_opened_at=None):
     from .addon_refund import case_opening_records
     from .points_service_payment import uses_native_payment
-    from .precise_addon_store_funding import TERMS
+    from .precise_addon_store_funding import funded_refund_payment
 
     proposal = refund.proposal
     case, opened = proposal.case, proposal.case_opened_at
@@ -710,8 +717,8 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
     precise_plan = proposal.precise_pending_plan
     mixed = bool(payment.intent.gift or payment.intent.compensation)
     posted_at = refund.created_at
-    funded = TERMS in payment.benefit_terms
-    matured_at = payment.intent.order.settled_at if mixed and (precise_plan or funded) else None
+    funded = funded_refund_payment(payment)
+    matured_at = payment.intent.order.settled_at if funded or (mixed and precise_plan) else None
     if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
             and refund.provider_transaction.created_at >= matured_at)):
         raise ValidationError('混合加购退款晚于原收益成熟时点')
@@ -881,7 +888,7 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
     refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
     exact = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
                  .select_related('refund__proposal', 'refund__payment'))
-    if exact and not funding:
+    if exact and not group_funded:
         deduction = sum(row.amount for row in exact)
         if (deduction > original_provider or payment.refund_earning_deductions.exclude(
                      coin_units_per_coin=COIN_HUNDREDTHS).exists()
@@ -894,18 +901,17 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
                     verify_receipt(row.refund.payment)
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
-        shop = original_shop + deduction if group_funded else original_shop
-        return AddonAmounts(payment, original_provider - deduction, shop, 0)
-    if not refunds and not funding:
+        return AddonAmounts(payment, original_provider - deduction, original_shop, 0)
+    if not refunds and not group_funded:
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
     mixed = bool(payment.intent.gift or payment.intent.compensation)
     main_deduction = sum(refund.proposal.precise_pending_plan['main_pending_deduction'] if
-                         (split or (mixed and refund.proposal.precise_pending_plan))
+                         (split or ((mixed or group_funded) and refund.proposal.precise_pending_plan))
                          else _hundredths(refund.main_pending_deduction) for refund in refunds)
     zero_main = None
-    if mixed and (funding and main_deduction > 0 or main_deduction == share.current_income > 0):
+    if ((group_funded and main_deduction > 0) or (mixed and main_deduction == share.current_income > 0)):
         exhaustion = [refund.pk for refund in refunds if (terms := refund.proposal.precise_pending_plan)
                       and terms['main_pending_deduction'] == terms['main_income_before'] > 0]
         if len(exhaustion) == 1:
@@ -919,7 +925,7 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
             verify_share_allocations(refund)
         except DjangoValidationError as exc:
             raise SettlementError('百分位加购退款的原份额待核对') from exc
-    if funding:
+    if group_funded:
         try:
             addon_deduction = _funded_pending_used(payment, payment.refund_earning_deductions.all())
         except ValidationError as exc:
@@ -929,13 +935,13 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
                               else _hundredths(refund.addon_pending_deduction) for refund in refunds)
     provider = original_provider - addon_deduction
     shop = original_shop - main_deduction
-    if mixed:
+    if mixed or group_funded:
         # Principal and the provider's verified wallet debits back the net split.
         sources = payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount')
         backing = sum(terms.get('wallet_or_deposit_deduction', terms.get('wallet_deduction', 0))
                       for refund in refunds if (terms := refund.proposal.precise_pending_plan))
         shop = sum(paid - returned for paid, returned in sources) + backing - provider
-    if provider < 0 or (shop < 0 and not funding):
+    if provider < 0 or (shop < 0 and not group_funded):
         raise SettlementError('百分位加购退款后的本金分账待核对')
     return AddonAmounts(payment, provider, max(shop, 0), main_deduction, zero_main, max(-shop, 0))
 
@@ -955,11 +961,6 @@ def refundable(order, payment, *, case=None):
     if uses_native_payment(order):
         from .points_native_addon import refundable as native_refundable
         return native_refundable(order, payment, case=case)
-    if _principal_intent(payment.intent):
-        from .precise_addon_store_funding import recorded_payments
-
-        if recorded_payments(order).exists():
-            return False
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
         if (order.addon_refunds.filter(

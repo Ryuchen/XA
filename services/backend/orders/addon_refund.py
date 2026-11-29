@@ -299,10 +299,10 @@ def _wallet_execution_receipt(proposal, refund, *, verify_payment=True, mixed_re
     if verify_payment:
         from .addon_payment import requires_precise_refund_receipt
         from .precise_discount_addon_funding import applies_to_run
-        from .precise_addon_store_funding import TERMS
+        from .precise_addon_store_funding import funded_refund_payment
         from .precise_discount_funding import recorded
 
-        funded = recorded(intent.order) or TERMS in (payment.benefit_terms or {})
+        funded = recorded(intent.order) or funded_refund_payment(payment)
         precise = requires_precise_refund_receipt(payment)
         if precise and not funded:
             run = getattr(refund, 'funding_release_run', None)

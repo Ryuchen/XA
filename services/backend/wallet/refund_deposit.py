@@ -442,13 +442,15 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
         production_addon = production_addon or is_posting_refund(refund)
         from orders.addon_payment import requires_mixed_precise_receipt
         from orders.precise_addon import uses_cash_deposit
+        from orders.precise_addon_store_funding import funded_principal_payment
         from orders.points_business_access import permits
         from orders.points_service_payment import uses_native_payment
         points_addon = permits(order, phase='refund', kind='addon')
         refund = OrderAddonRefund.objects.select_for_update().select_related('payment__intent', 'proposal').get(pk=refund.pk, order=order)
         plan = refund.proposal.precise_pending_plan
         precise_addon = units == COIN_HUNDREDTHS and (uses_native_payment(order) or (
-            production_addon and requires_mixed_precise_receipt(refund.payment) and uses_cash_deposit(plan)))
+            production_addon and uses_cash_deposit(plan)
+            and (requires_mixed_precise_receipt(refund.payment) or funded_principal_payment(refund.payment))))
         if not (getattr(settings, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING', False)
                 or production_addon or points_addon or precise_addon):
             raise ValueError('加购退款押金扣款尚未开放')
@@ -618,7 +620,7 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     from orders.points_native_addon import refund_scope_matches
     from orders.points_native_addon_refund import cash_deposit_wallet_evidence, legacy_supplement
     from orders.precise_addon import uses_cash_deposit, verify_pending_plan, verify_precise_refund_decisions
-    from orders.precise_addon_store_funding import verify as verify_own_funding
+    from orders.precise_addon_store_funding import funded_principal_payment, verify as verify_own_funding
     from orders.precise_discount_addon_funding import funded_payment
     from orders.refunds import current_refund_staff
     from .deposit_amounts import precise_cash_deposit_ready
@@ -628,7 +630,8 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     intent = payment.intent
     current_refund_staff(operator_account)
     try:
-        funded_addon = funded_payment(order) == payment or bool(verify_own_funding(payment))
+        funded_addon = (funded_payment(order) == payment or bool(verify_own_funding(payment))
+                        or funded_principal_payment(payment))
     except ValidationError as exc:
         raise ValueError('加购退款的原补资待核对') from exc
     if (not recovery_enabled() or not refund_scope_matches(order, payment, proposal.case,
