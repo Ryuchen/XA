@@ -141,7 +141,7 @@ def capture_isolated_payment(order, payment, pool):
 
 
 def _order_and_payment(order_id, payment_id):
-    from .staff_grab_funding import marked
+    from .staff_grab_funding import marked, verify_pending_commission
 
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     payment = (Transaction.objects.select_for_update().select_related('wallet')
@@ -166,8 +166,9 @@ def _order_and_payment(order_id, payment_id):
         from rest_framework.exceptions import ValidationError
         try:
             verify_sources(order, payment)
+            verify_pending_commission(order)
         except ValidationError as exc:
-            raise StaffGrabPaymentReview('待开池客服订单的原资金批次待核对') from exc
+            raise StaffGrabPaymentReview('待开池客服订单的原付款或抽成待核对') from exc
     return order, payment
 
 

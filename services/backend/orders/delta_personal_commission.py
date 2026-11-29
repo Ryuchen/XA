@@ -287,15 +287,19 @@ def resolve_order_candidate(order, provider):
     must repeat it after acquiring the provider and order transaction locks.
     """
     from .prestart_handoff import _purchased_service
+    from .staff_grab_funding import personal_commission
     snapshot = order.game_commission_snapshot
     frozen = snapshot.get('personal_rules') if isinstance(snapshot, dict) else None
     if not frozen:
         raise ValueError('订单付款规则或陪玩资料不完整')
     from .state_machine import IllegalTransitionError
     try:
-        purchased, _ = _purchased_service(order, order.service)
+        staff_payment = personal_commission(order)
+        purchased, _ = _purchased_service(order, order.service, verify_commission=not staff_payment)
     except IllegalTransitionError as exc:
         raise ValueError(str(exc)) from exc
+    if staff_payment:
+        purchased.commission_override = snapshot['service_scope']['commission_override']
     scope_fields = ('game_category_id', 'provider_kind', 'platform', 'security_level',
                     'provider_grade', 'gameplay_id', 'catalog_family')
     exclude = ({order.service_id} if any(getattr(purchased, key) != getattr(order.service, key)

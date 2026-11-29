@@ -2267,11 +2267,27 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_team_grab_waits_for_exact_funding_for_both_winners(self):
         self._exercise_staff_grab_funding(seats=2)
 
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_staff_grab_uses_the_winners_frozen_delta_grade(self):
+        self._exercise_staff_grab_funding(seats=1, personal=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True, GRAB_TEAM_WINDOW_ENABLED=True)
+    def test_staff_team_uses_individual_delta_grades_and_actual_shortfall(self):
+        self._exercise_staff_grab_funding(seats=2, personal=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_staff_grab_records_zero_gap_when_the_winner_needs_no_funding(self):
+        self._exercise_staff_grab_funding(seats=1, personal=True, sufficient=True)
+
+    @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_staff_grab_with_mismatched_pending_rules_requires_review(self):
+        self._exercise_staff_grab_funding(seats=1, personal=True, damaged_pending=True)
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
-    def _exercise_staff_grab_funding(self, *, seats):
+    def _exercise_staff_grab_funding(self, *, seats, personal=False, sufficient=False, damaged_pending=False):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2281,6 +2297,11 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self.store = self.second
         license_ = self.authorize_store()
         paid_amount, expected_income, shortfall, gift = (5500, 5115, 15, 300) if seats == 1 else (2900, 1349, 98, 200)
+        incomes = [expected_income] * seats
+        if personal and seats == 2:
+            incomes, shortfall, gift = [1349, 1407], 56, 100
+        if sufficient:
+            shortfall, gift = 0, 100
         partial_allocation = shortfall // 2
         claim = self.ok(self.post('xinan', {**self.data, 'amount': 12}))['claim_id']
         self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
@@ -2295,6 +2316,22 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.service.billing_provider_count = 1
             self.service.save(update_fields=['price', 'commission_rate', 'commission_override',
                                              'fulfillment_provider_count', 'billing_provider_count'])
+            if personal:
+                from orders.models import GameCategory, GameCommissionProfile
+
+                category = GameCategory.objects.create(name='隔离三角洲客服单')
+                scope = {'provider_kind': 'GUARD', 'platform': 'PC', 'security_level': 'TOP_SECRET'}
+                self.service.game_category = category
+                self.service.provider_kind = scope['provider_kind']
+                self.service.platform = scope['platform']
+                self.service.security_level = scope['security_level']
+                self.service.provider_grade = 'MASTER'
+                self.service.commission_override = False
+                self.service.save(update_fields=['game_category', 'provider_kind', 'platform', 'security_level',
+                                                 'provider_grade', 'commission_override'])
+                rules = {'scopes': [{**scope, 'grade': grade, 'gameplay_id': None, 'rate': rate}
+                                    for grade, rate in (('MASTER', 7), ('LEGEND', 3))]}
+                game_rule = GameCommissionProfile.objects.create(game_category=category, game='DELTA', rules=rules, version=1)
             SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
                 'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
             })
@@ -2313,12 +2350,15 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 partner_wallet.save(update_fields=['coin_units_per_coin'])
                 provider_wallets.append(partner_wallet)
             players = []
-            for user, account in providers:
+            for index, (user, account) in enumerate(providers):
                 profile = user.escort_profile
                 profile.account = account
                 profile.wechat_avatar_verified_at = timezone.now()
                 profile.save(update_fields=['account', 'wechat_avatar_verified_at'])
                 profile.service_items.add(self.service)
+                if personal:
+                    profile.qualifications.create(game_category=category, **scope,
+                                                  grade=('MASTER', 'LEGEND')[index])
                 account.is_openid_bound = True
                 account.openid = f'staff-grab-funding-{account.pk}'
                 account.save(update_fields=['is_openid_bound', 'openid'])
@@ -2337,12 +2377,53 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 selection['escort_mode'] = 'DOUBLE'
             quote = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', selection))
             self.assertTrue(quote['balance_sufficient'], quote)
-            self.assertEqual(quote['store_funding_required'], shortfall)
+            self.assertEqual(quote.get('store_funding_required'), None if personal else shortfall)
+            if personal:
+                self.assertTrue(quote['commission_allocation_pending'])
+                self.assertIsNone(quote['commission_rate'])
             body = {**selection, 'expected_amount': paid_amount, 'client_request_id': 'staff-grab-with-funding',
                     'boss_confirmation_method': '站内咨询', 'boss_confirmation': f'老板确认赠送 {gift // 100} 店币、赔付一店币'}
+            if personal and seats == 2:
+                from engagement.models import PointFundingLot
+
+                with self.settings(PRECISE_DISCOUNT_STORE_FUNDING_ENABLED=False):
+                    unavailable = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', selection))
+                    self.assertFalse(unavailable['balance_sufficient'])
+                    denied = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                    self.assertEqual(denied.data['code'], 400, denied.data)
+                    self.assertFalse(Order.objects.filter(customer_account=self.account).exists())
+                self.wallet.refresh_from_db()
+                before = self.wallet.balance
+                lots = PointFundingLot.objects.filter(account=self.account).order_by('pk')
+                original_lots = list(lots.values_list('kind', 'remaining', 'coin_units_per_coin'))
+                with patch.object(open_committed_grab_order, 'delay'):
+                    pending = self.ok(self.admin.post('/api/admin/orders/dispatch/', {
+                        **body, 'client_request_id': 'staff-personal-before-open-cancel'}, format='json'))
+                cancel_url = f'/api/orders/orders/{pending["id"]}/cancel/'
+                cancel_body = {'client_request_id': 'staff-personal-buyer-cancel', 'reason': '开池前取消'}
+                cancel = self.ok(self.boss.post(cancel_url, cancel_body, format='json'))
+                self.assertEqual(self.ok(self.boss.post(cancel_url, cancel_body, format='json')), cancel)
+                self.assertEqual(cancel['wallet_credit']['amount'], paid_amount)
+                self.wallet.refresh_from_db()
+                self.assertEqual(self.wallet.balance, before)
+                self.assertEqual(list(lots.values_list('kind', 'remaining', 'coin_units_per_coin')),
+                    [(kind, amount * (10 if units == 10 else 1), 100) for kind, amount, units in original_lots])
+                cancelled = Order.objects.get(pk=pending['id'])
+                self.assertEqual(cancelled.platform_service_fees.get().fee_coin_hundredths, 0)
+                self.assertFalse(cancelled.service_funding_allocations.exists())
             with patch.object(open_committed_grab_order, 'delay'):
                 order_id = self.ok(self.admin.post('/api/admin/orders/dispatch/', body, format='json'))['id']
             order = Order.objects.get(pk=order_id)
+            if personal:
+                self.assertTrue(order.commission_allocation_pending)
+                self.assertIsNone(order.provider_income)
+                self.assertNotIn(SHORTFALL_KEY, order.funding_terms)
+                game_rule.rules = {'scopes': [{**row, 'rate': 44} for row in rules['scopes']]}
+                game_rule.version = 2
+                game_rule.save(update_fields=['rules', 'version'])
+                if not damaged_pending:
+                    self.service.commission_override = True
+                    self.service.save(update_fields=['commission_override'])
             self.assertFalse(order.providers.exists())
             self.assertFalse(order.service_funding_allocations.exists())
             allocation = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': partial_allocation,
@@ -2362,9 +2443,29 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     {'client_request_id': 'staff-funded-grab-team-confirm'}, format='json'))
             sleep(1.075)
             resolve = grab_single_flow.resolve if seats == 1 else grab_team_flow.resolve
+            if damaged_pending:
+                from orders.delta_personal_commission import pending_payment_snapshot
+                from orders.grab_round_facts import latest_round_state
+
+                Order.objects.filter(pk=order_id).update(
+                    game_commission_snapshot=pending_payment_snapshot(self.service, game_rule))
+                self.assertEqual(resolve(order_id), 'REVIEW')
+                self.assertEqual(latest_round_state(order_id, seats=1).status, 'REVIEW')
+                self.assertFalse(order.providers.exists())
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                retry = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                self.assertEqual(retry.data['fundResult']['data']['id'], order_id)
+                self.assertEqual(order.transactions.filter(tx_type='PAY').count(), 1)
+                return
             self.assertEqual(resolve(order_id), 'ASSIGNED')
-            self.assertEqual(list(order.precise_settlement.shares.values_list('provider_income', flat=True)),
-                             [expected_income] * seats)
+            self.assertEqual(dict(order.precise_settlement.shares.values_list('provider_account_id', 'provider_income')),
+                             {account.pk: income for (_, account), income in zip(providers, incomes, strict=True)})
+            if personal:
+                self.assertEqual(set(order.providers.values_list('game_commission_snapshot__version', flat=True)), {1})
+                order.refresh_from_db()
+                self.assertEqual(order.funding_terms[SHORTFALL_KEY]['amount'], shortfall)
+                retry = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                self.assertEqual(retry.data['fundResult']['data']['id'], order_id)
             for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
                 for client in players:
                     self.ok(client.post(path + action + '/', {field: screenshot()}, format='multipart'))
@@ -2374,9 +2475,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.ok(client.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
                 self.ok(client.post(report_url + 'submit/', {}, format='json'))
                 self.ok(reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
-                self.assertFalse(process_order(order_id))
-                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
-            self.assertTrue(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+                if shortfall:
+                    self.assertFalse(process_order(order_id))
+                    self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            self.assertEqual(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'], bool(shortfall))
 
         status_url = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
         with store_context(self.second):
@@ -2386,40 +2488,66 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 key: value for key, value in funding_terms.items() if key != SHORTFALL_KEY})
             self.assertIsNone(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
             self.assertEqual(self.client.get(status_url, **auth).data.get('errorCode'), 'POINTS_FUNDING_REVIEW')
-            with self.assertRaisesMessage(SettlementError, '百分位订单的补资手续待核对'):
-                process_order(order_id)
-            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            if shortfall:
+                with self.assertRaisesMessage(SettlementError, '百分位订单的补资手续待核对'):
+                    process_order(order_id)
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
             Order.objects.filter(pk=order_id).update(funding_terms=funding_terms)
+            if personal and shortfall:
+                assignment = order.providers.get(provider_account=providers[-1][1])
+                snapshot = assignment.game_commission_snapshot
+                identity = snapshot['qualification']
+                other = order.providers.exclude(pk=assignment.pk).first()
+                other_identity = other.game_commission_snapshot['qualification'] if other else {
+                    'id': identity['id'] + 1, 'provider_id': identity['provider_id'] + 1}
+                order.providers.filter(pk=assignment.pk).update(game_commission_snapshot={
+                    **snapshot, 'qualification': {**identity, 'id': other_identity['id'], 'provider_id': other_identity['provider_id']}})
+                retry = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                self.assertEqual(retry.data['fundResult']['data']['id'], order_id)
+                self.assertEqual(self.client.get(status_url, **auth).data.get('errorCode'), 'POINTS_FUNDING_REVIEW')
+                with self.assertRaisesMessage(SettlementError, '原履约档位凭证待核对'):
+                    process_order(order_id)
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                order.providers.filter(pk=assignment.pk).update(game_commission_snapshot=snapshot)
         status = self.ok(self.client.get(status_url, **auth))
         self.assertEqual((status['required_units'], status['allocated_units'], status['remaining_units'],
                           status['coin_units_per_coin']), (shortfall, 0, shortfall, 100))
-        allocation = {**allocation, 'request_id': str(uuid4())}
-        for invalid in ({'coin_units_per_coin': 10}, {'amount': shortfall + 1}):
-            response = self.client.post(allocation_url, {
-                **allocation, **invalid, 'request_id': str(uuid4())}, format='json', **auth)
-            self.assertGreaterEqual(response.status_code, 400, response.data)
-        unauthorized = self.admin.post(allocation_url, allocation, format='json')
-        self.assertGreaterEqual(unauthorized.status_code, 400, unauthorized.data)
-        self.assertEqual(self.ok(self.client.get(status_url, **auth))['allocated_units'], 0)
-        result = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
-        self.assertEqual(self.ok(self.client.post(allocation_url, allocation, format='json', **auth)), result)
-        with store_context(self.second):
-            self.assertFalse(process_order(order_id))
-            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
-        second = {**allocation, 'request_id': str(uuid4()), 'amount': shortfall - partial_allocation}
-        self.ok(self.client.post(allocation_url, second, format='json', **auth))
+        if shortfall:
+            allocation = {**allocation, 'request_id': str(uuid4())}
+            for invalid in ({'coin_units_per_coin': 10}, {'amount': shortfall + 1}):
+                response = self.client.post(allocation_url, {
+                    **allocation, **invalid, 'request_id': str(uuid4())}, format='json', **auth)
+                self.assertGreaterEqual(response.status_code, 400, response.data)
+            unauthorized = self.admin.post(allocation_url, allocation, format='json')
+            self.assertGreaterEqual(unauthorized.status_code, 400, unauthorized.data)
+            self.assertEqual(self.ok(self.client.get(status_url, **auth))['allocated_units'], 0)
+            result = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+            self.assertEqual(self.ok(self.client.post(allocation_url, allocation, format='json', **auth)), result)
+            with store_context(self.second):
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            second = {**allocation, 'request_id': str(uuid4()), 'amount': shortfall - partial_allocation}
+            self.ok(self.client.post(allocation_url, second, format='json', **auth))
         self.assertTrue(self.ok(self.client.get(status_url, **auth))['fully_funded'])
         with store_context(self.second):
-            self.assertTrue(process_order(order_id))
-            self.assertFalse(process_order(order_id))
-            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
-                             [('PAY', -paid_amount, 100)] + [('INCOME', expected_income, 100)] * seats)
-            for wallet in provider_wallets:
-                wallet.refresh_from_db()
-                self.assertEqual(wallet.balance, expected_income)
-            shop.refresh_from_db()
-            self.assertEqual(shop.balance, 0)
+            if shortfall:
+                self.assertTrue(process_order(order_id))
+                self.assertFalse(process_order(order_id))
+            else:
+                process_order(order_id)
+                process_order(order_id)
             order.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+            shop_income = 185 if sufficient else 0
+            movements = [('PAY', -paid_amount, 100)] + [('INCOME', income, 100) for income in incomes]
+            if shop_income:
+                movements.append(('SHOP_INCOME', shop_income, 100))
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')), movements)
+            for wallet, income in zip(provider_wallets, incomes, strict=True):
+                wallet.refresh_from_db()
+                self.assertEqual(wallet.balance, income)
+            shop.refresh_from_db()
+            self.assertEqual(shop.balance, shop_income)
             self.assertEqual(AdminOrderSerializer(order).data['precise_income']['settlement_store_funding'], shortfall)
             fee = order.platform_service_fees.get()
             self.assertEqual((fee.status, fee.fee_coin_hundredths, fee.license_reference),

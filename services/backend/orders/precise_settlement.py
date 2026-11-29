@@ -100,12 +100,13 @@ def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=Fa
         verify_default_sources(order, payment)
     shop_income = principal - sum(row.provider_income for row in shares)
     from .precise_discount_funding import SHORTFALL_KEY, recorded
-    from .staff_grab_funding import capture_shortfall, marked
-    if shop_income < 0:
-        if marked(order):
-            capture_shortfall(order, payment, grab_round, -shop_income)
-        elif not discount_terms or discount_terms.get(SHORTFALL_KEY) != -shop_income:
-            raise SettlementError('百分位原本金不足以覆盖陪玩收益')
+    from .staff_grab_funding import capture_shortfall, marked, personal_commission, verify_personal_shares
+    if personal_commission(order):
+        verify_personal_shares(order, assignments)
+    if marked(order) and (shop_income < 0 or personal_commission(order)):
+        capture_shortfall(order, payment, grab_round, max(0, -shop_income))
+    elif shop_income < 0 and (not discount_terms or discount_terms.get(SHORTFALL_KEY) != -shop_income):
+        raise SettlementError('百分位原本金不足以覆盖陪玩收益')
     if recorded(order) and not discount_terms:
         raise SettlementError('百分位补资缺少原优惠分账')
     plan = OrderPreciseSettlement.objects.create(order=order, payment=payment, paid_amount=paid,
@@ -177,7 +178,11 @@ def capture_grab_winner(order, round_):
     if ((getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False) and not opening) or (
             opening and (opening.payment_id != payment.pk or opening.paid_amount != order.amount or opening.state != 'OBSERVED'))):
         raise ValueError('百分位抢单的原付款开池凭证待核对')
-    if not capture_selected_service(order, payment, grab_round=round_):
+    try:
+        plan = capture_selected_service(order, payment, grab_round=round_)
+    except SettlementError as exc:
+        raise ValueError(str(exc)) from exc
+    if not plan:
         raise ValueError('百分位抢单的原陪玩份额待核对')
 
 
@@ -275,7 +280,9 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
     from .precise_addon import _mixed_deposit_debits, amounts_for_order, team_addons_supported, verified_credits
-    from .staff_grab_funding import marked, verified_shortfall, verify_winning_team
+    from .staff_grab_funding import marked, personal_commission, verified_shortfall, verify_personal_shares, verify_winning_team
+    if personal_commission(order):
+        verify_personal_shares(order, assignments, verify_segments=True)
     team_addons = team_addons_supported(order, plan)
     staff_team = count == 2 and marked(order)
     if staff_team:

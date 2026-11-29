@@ -1693,13 +1693,16 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             or coupon or promotion or pricing.amount <= 0 or pricing.amount != pricing.original_amount
                             or pricing.amount % seats
                             or (selected_funding and principal_required is None)
-                            or data['commission_type'] != 'PERCENT' or data.get('commission_allocation_pending')):
+                            or data['commission_type'] != 'PERCENT'
+                            or (data.get('commission_allocation_pending') and principal_required is None)):
                         return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                          'msg': '该服务的百分位代下单条件待核对'}, status=409)
                 if funding_selection or units != LEGACY_COIN_UNITS:
                     data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote,
                                               precise_provider=principal_required, store_funding_required=staff_shortfall,
                                               account_id=boss.pk if book_enabled else None))
+                    if data.get('commission_allocation_pending'):
+                        data.pop('store_funding_required', None)
                 else:
                     data['funding_selection_enabled'] = False
         except (DatabaseError, ValueError, WalletAddressingError) as exc:
@@ -3162,7 +3165,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     or service.is_addon or is_experience(service) or promotion or user_coupon
                     or amount <= 0 or amount != pricing.original_amount or inviter or inviter_account
                     or funding_allocated and principal_required is None
-                    or commission_pending or commission_plan['commission_type'] != 'PERCENT'
+                    or (commission_pending and principal_required is None) or commission_plan['commission_type'] != 'PERCENT'
                     or service.fulfillment_provider_count not in (1, 2) or amount % service.fulfillment_provider_count):
                 return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                                  'msg': '该服务的百分位代下单条件待核对'}, status=409)
@@ -3315,7 +3318,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if principal_required is not None:
                     order.funding_confirmation['client_request_id'] = dispatch_request_id
                     order.funding_confirmation['required_provider_count'] = order.required_provider_count
-                    if staff_shortfall:
+                    if staff_shortfall and not commission_pending:
                         order.funding_confirmation['expected_store_funding'] = staff_shortfall
                 order.save(update_fields=['funding_confirmation'])
             if funding_allocated:
@@ -3358,7 +3361,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
             if funding_allocated:
                 snapshot_service_funding_terms(order, paid_at=payment.created_at,
-                    precise_payment=payment if principal_required is not None else None, staff_grab=principal_required is not None)
+                    precise_payment=payment if principal_required is not None else None, staff_grab=principal_required is not None,
+                    staff_personal_limit=staff_shortfall if principal_required is not None and commission_pending else None)
             if points_quote:
                 from orders.points_service_payment import record_locked
                 record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
