@@ -1,0 +1,243 @@
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from unittest import skipUnless
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from django.conf import settings
+from django.db import close_old_connections, connections
+from django.test import TransactionTestCase, override_settings
+from rest_framework.test import APIClient
+
+from club_accounts.models import ClubAccount, LegacyAccountMap, WechatIdentity
+from club_accounts.services import get_or_create_account_for_legacy_user
+from club_accounts.tokens import issue_account_tokens
+from common.mysql_test_support import mysql_locking_statements, require_disposable_mysql
+from console.models import AdminMembership, AdminRole
+from orders.tests.factories import make_console_user
+from stores.context import store_context
+from stores.db import transaction
+from stores.models import StoreDomain
+from users.models import BossRegistrationChallenge, CustomUser, WebLoginSession
+from wallet.book_write_gate import lock_wallet_book_gate
+from wallet.models import Wallet, WalletBookWriteGate
+from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+
+@skipUnless('store_b' in settings.DATABASES and connections['store_b'].vendor == 'mysql',
+            'Requires two disposable MySQL stores')
+@override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+                   LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False,
+                   PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'],
+                   DEBUG=True, WECHAT_H5_APPID='wx-isolated-test', WECHAT_H5_SECRET='isolated-only',
+                   WECHAT_H5_ALLOWED_ORIGINS=['http://sl.esports.club', 'http://xa.esports.club'])
+class AccountOpeningCutoverTests(TransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+
+    def setUp(self):
+        from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
+
+        for alias in self.databases:
+            require_disposable_mysql(connections[alias])
+        self.left, self.right = WalletPrecisionAuditTests.make_stores(self)
+        hosts = ('sl.esports.club', 'xa.esports.club')
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=hosts))
+        self.clients = {}
+        for store, host in zip((self.left, self.right), hosts, strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                user = make_console_user(['admin:edit', 'user:retire'])
+                actor = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = actor
+                user.admin_membership.save(update_fields=['account'])
+                role = AdminRole.objects.create(code='opening-test-role', name='隔离客服角色', permissions=['user:view'])
+                operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+                self.clients[store.slug] = (APIClient(HTTP_HOST=host), operator, role)
+
+    def sms(self, client):
+        codes = []
+        with patch('users.boss_registration.send_verification_code', side_effect=lambda _phone, code: codes.append(code)):
+            response = client.post('/api/users/boss-registration/sms/', {'phone': '13800001111'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(codes), 1)
+        return {'smsChallenge': response.data['data']['smsChallenge'], 'smsCode': codes[0], 'username': 'cutover-boss',
+                'password': 'isolated-test-password'}
+
+    def assert_opened(self, username, units, *, linked=True):
+        account = ClubAccount.objects.get(username=username)
+        mapping = LegacyAccountMap.objects.get(account=account)
+        wallet = Wallet.objects.get(user_id=mapping.legacy_user_id)
+        self.assertEqual((wallet.account_id, wallet.coin_units_per_coin, wallet.balance), (account.pk if linked else None, units, 0))
+        return account
+
+    def assert_paused(self, response):
+        self.assertEqual((response.status_code, response.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'))
+
+    def test_sms_and_staff_openings_wait_for_the_local_book_without_consuming_the_challenge(self):
+        register = '/api/users/boss-registration/'
+        admins = '/api/admin/admins/'
+        left, left_staff, role = self.clients[self.left.slug]
+        right, right_staff, other_role = self.clients[self.right.slug]
+        staff = {'username': 'cutover-staff', 'password': 'isolated-staff-password', 'phone': '13800002222', 'roles': [role.pk]}
+        with store_context(self.left):
+            body = self.sms(left)
+            before = Wallet.objects.count()
+            self.assertTrue(pause_wallet_writes('account-openings-pause'))
+            self.assert_paused(left.post(register, body, format='json'))
+            self.assert_paused(left_staff.post(admins, staff, format='json'))
+            challenge = BossRegistrationChallenge.objects.get(nonce=body['smsChallenge'])
+            self.assertEqual((challenge.consumed, challenge.attempts), (False, 0))
+            self.assertFalse(ClubAccount.objects.filter(username__in=(body['username'], staff['username'])).exists())
+            self.assertFalse(CustomUser.objects.filter(username__in=(body['username'], staff['username'])).exists())
+            self.assertEqual(Wallet.objects.count(), before)
+            self.assertTrue(convert_live_wallets(pause_request_id='account-openings-pause')['changed'])
+            self.assert_paused(left.post(register, body, format='json'))
+
+        with store_context(self.right):
+            other_body = self.sms(right)
+            self.assertNotEqual(right.post(register, body, format='json').status_code, 201)
+            result = right.post(register, other_body, format='json')
+            self.assertEqual(result.status_code, 201)
+            result = right_staff.post(admins, {**staff, 'roles': [other_role.pk]}, format='json')
+            self.assertEqual(result.status_code, 201, result.data)
+            self.assert_opened(body['username'], 10)
+            account = self.assert_opened(staff['username'], 10, linked=False)
+            self.assertTrue(AdminMembership.objects.filter(account=account).exists())
+
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('account-openings-pause', expected_coin_units=100))
+            result = left.post(register, body, format='json')
+            self.assertEqual(result.status_code, 201)
+            result = left_staff.post(admins, staff, format='json')
+            self.assertEqual(result.status_code, 201, result.data)
+            self.assert_opened(body['username'], 100)
+            account = self.assert_opened(staff['username'], 100, linked=False)
+            self.assertTrue(AdminMembership.objects.filter(account=account).exists())
+            challenge.refresh_from_db()
+            self.assertEqual((challenge.consumed, challenge.attempts), (True, 0))
+            self.assertEqual(left.post(register, body, format='json').data['errorCode'], 'SMS_CODE_EXPIRED')
+            self.assertEqual(Wallet.objects.count(), before + 2)
+
+    def h5_flow(self, client):
+        result = client.post('/api/users/h5-login/start/', {'audience': 'boss',
+            'return_origin': 'http://' + client.defaults['HTTP_HOST']}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        return result.data['data']
+
+    def h5_callback(self, client, flow, identity):
+        state = parse_qs(urlsplit(flow['authorization_url']).query)['state'][0]
+        with patch('users.h5_login.exchange_code', return_value={'openid': identity, 'unionid': ''}):
+            return client.get('/api/users/h5-login/callback/', {'code': 'isolated-channel-code', 'state': state})
+
+    def h5_status(self, client, flow):
+        return client.get('/api/users/h5-login/status/', {'ticket': flow['ticket'], 'poll_token': flow['poll_token']}).data['data']
+
+    def test_h5_waits_only_for_new_boss_and_does_not_publish_a_failed_login_ticket(self):
+        left, _, _ = self.clients[self.left.slug]
+        right, _, _ = self.clients[self.right.slug]
+        with store_context(self.left):
+            flow = self.h5_flow(left)
+            original = self.h5_flow(left)
+            bound = self.h5_callback(left, original, 'isolated-bound-boss')
+            self.assertEqual(bound.status_code, 200)
+            self.assertIn('微信授权已完成'.encode(), bound.content)
+            account = WechatIdentity.objects.get(openid='isolated-bound-boss').account
+            self.assertTrue(pause_wallet_writes('h5-opening-pause'))
+            before = Wallet.objects.count()
+            denied = self.h5_callback(left, flow, 'isolated-new-boss')
+            self.assertEqual(denied.status_code, 503)
+            self.assertIn('门店钱包正在切换记账单位'.encode(), denied.content)
+            pending = WebLoginSession.objects.get(ticket=flow['ticket'])
+            self.assertIsNone(pending.confirmed_account_id)
+            self.assertEqual(self.h5_status(left, flow), {'status': 'PENDING'})
+            self.assertEqual(self.h5_status(left, original)['userInfo']['id'], str(account.pk))
+            self.assertEqual(Wallet.objects.count(), before)
+            self.assertFalse(WechatIdentity.objects.filter(openid='isolated-new-boss').exists())
+            again = self.h5_callback(left, self.h5_flow(left), 'isolated-bound-boss')
+            self.assertEqual(again.status_code, 200)
+            self.assertIn('微信授权已完成'.encode(), again.content)
+            self.assertEqual(Wallet.objects.count(), before)
+            self.assertTrue(convert_live_wallets(pause_request_id='h5-opening-pause')['changed'])
+
+        with store_context(self.right):
+            response = self.h5_callback(right, self.h5_flow(right), 'isolated-new-boss')
+            self.assertEqual(response.status_code, 200)
+            identity = WechatIdentity.objects.get(openid='isolated-new-boss')
+            self.assert_opened(identity.account.username, 10)
+
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('h5-opening-pause', expected_coin_units=100))
+            confirmed = self.h5_callback(left, self.h5_flow(left), 'isolated-new-boss')
+            self.assertEqual(confirmed.status_code, 200)
+            identity = WechatIdentity.objects.get(openid='isolated-new-boss')
+            self.assert_opened(identity.account.username, 100)
+            pending.refresh_from_db()
+            self.assertIsNone(pending.confirmed_account_id)
+            self.assertEqual(Wallet.objects.count(), before + 1)
+
+    def test_staff_opening_rechecks_the_operator_after_waiting_for_the_wallet_gate(self):
+        with store_context(self.left):
+            _, staff, role = self.clients[self.left.slug]
+            operator = AdminMembership.objects.get()
+            before = Wallet.objects.count()
+            body = {'username': 'opening-after-revocation', 'password': 'isolated-staff-password',
+                    'phone': '13800002222', 'roles': [role.pk]}
+
+            def create():
+                close_old_connections()
+                try:
+                    return staff.post('/api/admin/admins/', body, format='json')
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with transaction.atomic():
+                    lock_wallet_book_gate(exclusive=True)
+                    result = worker.submit(create)
+                    deadline = monotonic() + 10
+                    while not mysql_locking_statements(connections[self.left.database_alias],
+                            WalletBookWriteGate._meta.db_table, include_shared=True):
+                        if result.done() or monotonic() >= deadline:
+                            self.fail('客服开户未等待本店钱包门禁')
+                        sleep(0.02)
+                    operator.roles.clear()
+                denied = result.result(timeout=10)
+            self.assertEqual(denied.status_code, 403, denied.data)
+            self.assertFalse(ClubAccount.objects.filter(username=body['username']).exists())
+            self.assertEqual(Wallet.objects.count(), before)
+
+    def test_confirmed_h5_boss_ticket_expires_at_retirement_but_fresh_authorization_can_rejoin(self):
+        left, staff, _ = self.clients[self.left.slug]
+        with store_context(self.left):
+            original = self.h5_flow(left)
+            opened = self.h5_callback(left, original, 'isolated-retiring-boss')
+            self.assertIn('微信授权已完成'.encode(), opened.content)
+            account = WechatIdentity.objects.get(openid='isolated-retiring-boss').account
+            cycle = account.business_cycle
+            self.assertEqual(WebLoginSession.objects.get(ticket=original['ticket']).expected_business_cycle, cycle)
+            legacy = self.h5_flow(left)
+            self.h5_callback(left, legacy, 'isolated-retiring-boss')
+            WebLoginSession.objects.filter(ticket=legacy['ticket']).update(expected_business_cycle=None)
+            self.assertEqual(self.h5_status(left, legacy)['status'], 'CONFIRMED')
+            path = f'/api/admin/users/{account.pk}/'
+            preview = staff.get(path + 'retire-preview/')
+            self.assertTrue(preview.data['data']['can_retire'])
+            retired = staff.post(path + 'retire/', {'confirm': True, 'reason': '隔离测试老板主动退店',
+                'confirmation_token': preview.data['data']['confirmation_token']}, format='json')
+            self.assertEqual(retired.data['data']['business_cycle'], cycle + 1)
+            self.assertEqual(self.h5_status(left, original)['status'], 'EXPIRED')
+            self.assertEqual(self.h5_status(left, legacy)['status'], 'EXPIRED')
+            account.refresh_from_db()
+            self.assertFalse(account.license_membership_active)
+            fresh = self.h5_flow(left)
+            authorized = self.h5_callback(left, fresh, 'isolated-retiring-boss')
+            self.assertIn('微信授权已完成'.encode(), authorized.content)
+            self.assertEqual(self.h5_status(left, fresh)['userInfo']['id'], str(account.pk))
+            account.refresh_from_db()
+            self.assertTrue(account.license_membership_active)
+            self.assertEqual(account.business_cycle, cycle + 1)
+            self.assertEqual(self.h5_status(left, original)['status'], 'EXPIRED')
+            self.assertEqual(self.h5_status(left, legacy)['status'], 'EXPIRED')

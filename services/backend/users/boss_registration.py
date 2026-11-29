@@ -19,6 +19,7 @@ from club_accounts.tokens import issue_account_tokens
 from stores.closure import closure_refusal_response
 from stores.context import current_store
 from stores.db import transaction
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import Wallet
 
 from .boss_registration_models import BossRegistrationChallenge
@@ -112,6 +113,7 @@ class BossRegistrationView(APIView):
             return _fail('验证码请求无效，请重新获取')
         try:
             with transaction.atomic():
+                admit_wallet_write()
                 _lock_wechat_phone(phone)
                 row = BossRegistrationChallenge.objects.select_for_update().filter(phone=phone, nonce=nonce).first()
                 if not row or row.consumed or row.expires_at <= timezone.now() or row.attempts >= 5:
@@ -154,5 +156,7 @@ class BossRegistrationView(APIView):
                 token, refresh = issue_account_tokens(account, auth_method='password_sms')
                 payload = user_payload(account, 'boss')
             return Response({'code': 0, 'data': {'token': token, 'refreshToken': refresh, 'userInfo': payload}}, status=201)
+        except WalletBookWritePaused:
+            return _fail('门店钱包正在切换记账单位，请稍后使用仍有效的验证码重试', 503, 'WALLET_BOOK_WRITE_PAUSED')
         except IntegrityError:
             return _fail('账号注册发生冲突，请重新核对后重试', 409, 'ACCOUNT_CONFLICT')

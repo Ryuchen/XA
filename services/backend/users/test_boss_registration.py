@@ -13,7 +13,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
-from stores.context import resolve_store, store_context
+from stores.context import store_context
 from users.models import BossRegistrationChallenge
 from users.sms_transport import SmsUnavailable
 from wallet.models import Wallet
@@ -161,9 +161,7 @@ class BossRegistrationLicenseTests(TestCase):
                    LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
 class BossRegistrationConcurrencyTests(TransactionTestCase):
     @skipUnlessDBFeature('has_select_for_update')
-    def test_sms_registration_and_wechat_registration_same_phone_create_one_account(self):
-        from stores.db import transaction
-        from users.views import WechatLoginView, _lock_wechat_phone
+    def test_parallel_submissions_of_one_sms_challenge_create_one_account_and_wallet(self):
         client, codes = APIClient(HTTP_HOST='sl.esports.club'), []
         with patch('users.boss_registration.send_verification_code', side_effect=lambda phone, code: codes.append(code)):
             challenge = client.post('/api/users/boss-registration/sms/', {'phone': '13800001111'}, format='json')
@@ -181,26 +179,11 @@ class BossRegistrationConcurrencyTests(TransactionTestCase):
             finally:
                 close_old_connections()
 
-        def wechat_register():
-            close_old_connections()
-            try:
-                store = resolve_store()
-                barrier.wait()
-                with store_context(store), transaction.atomic():
-                    _lock_wechat_phone('13800001111')
-                    account, _, _ = WechatLoginView._resolve_customer('wx-race-proof', '13800001111', {
-                        'username': 'wx-race-boss', 'account_type': 'BOSS', 'nickname': '微信老板',
-                        'phone': '13800001111', 'is_phone_verified': True, 'is_openid_bound': True}, True)
-                    return account.pk
-            finally:
-                close_old_connections()
-
         with ThreadPoolExecutor(max_workers=2) as pool:
-            sms = pool.submit(sms_register)
-            wechat = pool.submit(wechat_register)
-            self.assertIn(sms.result(timeout=30), (201, 409))
-            account_id = wechat.result(timeout=30)
-        accounts = ClubAccount.objects.filter(account_type='BOSS', phone='13800001111')
-        self.assertEqual(accounts.count(), 1)
-        self.assertEqual(accounts.get().pk, account_id)
-        self.assertEqual(Wallet.objects.filter(account_id=account_id).count(), 1)
+            a, b = pool.submit(sms_register), pool.submit(sms_register)
+            self.assertCountEqual((a.result(timeout=30), b.result(timeout=30)), (201, 400))
+        account = ClubAccount.objects.get(account_type='BOSS', phone='13800001111')
+        mapping = LegacyAccountMap.objects.get(account=account)
+        wallet = Wallet.objects.get(account=account)
+        self.assertEqual((wallet.user_id, wallet.balance), (mapping.legacy_user_id, 0))
+        self.assertTrue(BossRegistrationChallenge.objects.get(nonce=nonce).consumed)

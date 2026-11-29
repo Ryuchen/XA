@@ -27,6 +27,7 @@ from stores.conf import settings
 from stores.context import current_store, store_context
 from stores.db import transaction
 from stores.models import AdminLoginHandoff, Store
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 
 from .models import WebLoginSession
 from .views import _wechat_http_get
@@ -305,7 +306,8 @@ def new_h5_boss(proof):
         user = get_user_model().objects.create_user(username=account.username, password=None,
             role='CUSTOMER', nickname=account.nickname, boss_type=boss_type)
         LegacyAccountMap.objects.create(legacy_user_id=user.id, account=account, legacy_role='CUSTOMER')
-        Wallet.objects.filter(user=user).update(account=account)
+        if Wallet.objects.filter(user=user, account__isnull=True).update(account=account) != 1:
+            raise ValueError('老板钱包初始化失败，请重新发起微信授权')
         return identity_for(account, proof)
 
 
@@ -330,28 +332,46 @@ def state_from(request):
         raise ValueError('微信授权请求无效或已过期，请重新发起') from exc
 
 
+def _pending_h5_session(sessions, purpose):
+    session = sessions.get()
+    if session.purpose != purpose or session.expires_at <= timezone.now() or session.confirmed_account_id:
+        raise ValueError('微信授权请求已失效，请重新发起')
+    return session
+
+
 class H5LoginCallbackView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
     throttle_scope = 'login'
 
-    @transaction.atomic
     def get(self, request):
         origin = ''
         try:
             state = state_from(request)
             origin = state['return_origin']
             audience = state['audience']
-            if audience not in ('boss', 'provider') or state.get('purpose') not in ('login', 'bind_wechat', 'sync_avatar'):
+            purpose = state.get('purpose')
+            store = current_store()
+            if not store or state.get('store_slug') != store.slug:
+                raise ValueError('微信授权与当前门店不一致，请重新发起')
+            if audience not in ('boss', 'provider') or purpose not in ('login', 'bind_wechat', 'sync_avatar'):
                 raise ValueError('微信授权用途无效')
-            if state.get('purpose') == 'sync_avatar' and not settings.WECHAT_H5_AVATAR_SYNC_ENABLED:
+            if purpose == 'sync_avatar' and not settings.WECHAT_H5_AVATAR_SYNC_ENABLED:
                 raise ValueError('当前环境未开放真实微信头像获取')
-            session = WebLoginSession.objects.select_for_update().get(ticket=state['ticket'], audience=audience)
-            if session.purpose != state.get('purpose') or session.expires_at <= timezone.now() or session.confirmed_account_id:
-                raise ValueError('微信授权请求已失效，请重新发起')
+            sessions = WebLoginSession.objects.filter(ticket=state['ticket'], audience=audience)
+            _pending_h5_session(sessions, purpose)
             proof = exchange_code(request.GET.get('code'))
             with transaction.atomic():
-                if state['purpose'] == 'sync_avatar':
+                identities = WechatIdentity.objects.filter(channel=H5_CHANNEL, appid=settings.WECHAT_H5_APPID, openid=proof['openid'])
+                can_open = audience == 'boss' and purpose == 'login' and not identities.exists()
+                gate_error = None
+                if can_open:
+                    try:
+                        admit_wallet_write()
+                    except (WalletBookWritePaused, WalletBookGateUnavailable) as error:
+                        gate_error = error
+                session = _pending_h5_session(sessions.select_for_update(), purpose)
+                if purpose == 'sync_avatar':
                     if audience != 'provider':
                         raise ValueError('微信授权用途无效')
                     account = ClubAccount.objects.select_for_update().get(pk=session.expected_account_id,
@@ -375,7 +395,7 @@ class H5LoginCallbackView(APIView):
                     profile.save(update_fields=['avatar', 'wechat_avatar_verified_at', 'avatar_source', 'updated_at'])
                     from django.contrib.auth import get_user_model
                     get_user_model().objects.filter(pk=profile.user_id).update(avatar_url=avatar)
-                elif state['purpose'] == 'bind_wechat':
+                elif purpose == 'bind_wechat':
                     account = ClubAccount.objects.select_for_update().get(pk=session.expected_account_id)
                     expected = ClubAccount.AccountType.BOSS if audience == 'boss' else ClubAccount.AccountType.PROVIDER
                     if (account.account_type != expected or not account.is_active or not account.can_login
@@ -384,11 +404,14 @@ class H5LoginCallbackView(APIView):
                         raise ValueError('账号状态或业务周期已变化，请重新发起微信授权')
                     identity = identity_for(account, proof)
                 else:
-                    identity = WechatIdentity.objects.select_for_update().select_related('account').filter(
-                        channel=H5_CHANNEL, appid=settings.WECHAT_H5_APPID, openid=proof['openid']).first()
+                    identity = identities.select_for_update().select_related('account').first()
                     if identity is None:
                         if audience != 'boss':
                             raise ValueError('当前微信尚未绑定陪玩账号，请先使用账号密码和短信登录后绑定')
+                        if gate_error is not None:
+                            raise gate_error
+                        if not can_open:
+                            raise ValueError('微信绑定已变化，请重新发起微信授权')
                         identity = new_h5_boss(proof)
                     account = identity.account
                     expected = ClubAccount.AccountType.BOSS if audience == 'boss' else ClubAccount.AccountType.PROVIDER
@@ -397,10 +420,18 @@ class H5LoginCallbackView(APIView):
                 session.wechat_openid = proof['openid']
                 session.confirmed_account = account
                 session.confirmed_at = timezone.now()
-                session.save(update_fields=['wechat_openid', 'confirmed_account', 'confirmed_at'])
+                fields = ['wechat_openid', 'confirmed_account', 'confirmed_at']
+                if audience == 'boss':
+                    session.expected_business_cycle = account.business_cycle
+                    fields.append('expected_business_cycle')
+                session.save(update_fields=fields)
             return callback_page(origin, True, '')
         except H5ClosureRefusal as error:
             return error.response
+        except (WalletBookWritePaused, WalletBookGateUnavailable) as error:
+            response = callback_page(origin, False, '门店钱包正在切换记账单位或暂不可核对，请稍后重新发起微信授权')
+            response.status_code = error.status_code
+            return response
         except (ValueError, TypeError, WebLoginSession.DoesNotExist, ClubAccount.DoesNotExist, IntegrityError) as error:
             return callback_page(origin, False, str(error) or '微信授权暂不可用，请稍后重试')
         except (OSError, DatabaseError):
@@ -430,6 +461,14 @@ class H5LoginStatusView(APIView):
             if not session.confirmed_account_id:
                 return Response({'code': 0, 'data': {'status': 'PENDING'}})
             account = session.confirmed_account
+            if session.audience == 'boss':
+                expected_cycle = session.expected_business_cycle
+                # Old tickets without a cycle can only be established for active first memberships.
+                if expected_cycle is None and account.license_membership_active:
+                    expected_cycle = 1
+                if (account.account_type != ClubAccount.AccountType.BOSS or not account.is_active or not account.can_login
+                        or account.business_cycle != expected_cycle):
+                    return Response({'code': 0, 'data': {'status': 'EXPIRED'}})
             identity = WechatIdentity.objects.get(account=account, channel=H5_CHANNEL,
                 appid=settings.WECHAT_H5_APPID, openid=session.wechat_openid)
             if session.purpose == 'sync_avatar':

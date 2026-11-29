@@ -6581,6 +6581,8 @@ class AdminMembershipViewSet(EnvelopeViewSetMixin, ModelViewSet):
         return self._today_dispatch_metrics
 
     def create(self, request, *args, **kwargs):
+        from rest_framework.exceptions import PermissionDenied
+        from wallet.book_write_gate import admit_wallet_write
         from .closure_recharge_accounts import account_create_closure_refusal
         denied = account_create_closure_refusal()
         if denied is not None:
@@ -6589,6 +6591,12 @@ class AdminMembershipViewSet(EnvelopeViewSetMixin, ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         with transaction.atomic():
+            admit_wallet_write()
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                    business_cycle=request.account.business_cycle).first()
+                if self.required_perms['create'] not in get_account_permissions(actor):
+                    raise PermissionDenied('本店开户权限已变化，请重新登录核对')
             denied = account_create_closure_refusal()
             if denied is not None:
                 return denied
