@@ -62,6 +62,98 @@ class WeChatRechargeCheckoutTest(APITestCase):
         return patch('wallet.wechat_recharge_views.load_merchant',
             return_value=(self.protocol, True, 'https://sl.esports.club/api/wallet/wechat-recharges/notify/'))
 
+    def capabilities(self):
+        return self.client.get(self.path, HTTP_HOST='sl.esports.club')
+
+    def test_capabilities_scope_and_never_contact_wechat(self):
+        self.assertFalse(self.capabilities().json()['data']['available'])
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            self.responses.reset_mock()
+            data = self.capabilities().json()['data']
+            self.assertEqual((data['available'], data['linked'], data['business_cycle']),
+                             (True, True, intent.buyer_cycle))
+            self.assertEqual(data['pending'], {'id': intent.pk, 'amount_fen': intent.amount_fen,
+                                              'client_request_id': intent.client_request_id})
+            self.assertEqual(data['account_id'], str(self.boss.pk))
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(buyer_cycle=intent.buyer_cycle + 1)
+            self.assertIsNone(self.capabilities().json()['data']['pending'])
+            other = get_or_create_account_for_legacy_user(make_user())
+            self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(other)[0])
+            data = self.capabilities().json()['data']
+            self.assertFalse(data['linked'])
+            self.assertIsNone(data['pending'])
+            self.responses.assert_not_called()
+
+    def test_only_signed_unpaid_original_with_prepay_can_resume_cashier(self):
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            url = f'{self.path}{intent.pk}/status/'
+            self.responses.side_effect = TimeoutError
+            response = self.client.post(url, HTTP_HOST='sl.esports.club')
+            self.assertEqual(response.json()['data']['status'], 'PENDING')
+            self.accept({**self.paid_payload(intent), 'trade_state': 'NOTPAY'})
+            response = self.client.post(url, HTTP_HOST='sl.esports.club')
+        self.assertEqual(response.json()['data']['status'], 'UNPAID')
+        self.assertIsNone(response.json()['data']['payment'])
+
+    def test_signed_not_found_allows_same_key_retry_only_before_deadline_after_lease(self):
+        self.responses.side_effect = TimeoutError
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 202)
+            intent = WeChatRechargeIntent.objects.get()
+            url = f'{self.path}{intent.pk}/status/'
+            self.accept({'code': 'ORDER_NOT_EXIST'}, status=404)
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+            stale = timezone.now() - timedelta(minutes=1)
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(last_submit_at=stale)
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'RETRYABLE')
+            WeChatRechargeIntent.objects.filter(pk=intent.pk).update(payment_expires_at=stale)
+            self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+            intent.refresh_from_db()
+        self.assertIsNone(intent.channel_closed_at)
+
+    def test_original_never_submitted_expires_without_contacting_wechat(self):
+        from .wechat_recharge import prepare_recharge
+
+        intent = prepare_recharge(self.boss, **self.request)
+        url = f'{self.path}{intent.pk}/status/'
+        self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'UNSUBMITTED')
+        WeChatRechargeIntent.objects.filter(pk=intent.pk).update(created_at=timezone.now() - timedelta(hours=1))
+        self.assertEqual(self.capabilities().json()['data']['pending']['id'], intent.pk)
+        self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'CLOSED')
+        self.assertIsNone(self.capabilities().json()['data']['pending'])
+        self.responses.assert_not_called()
+
+    def test_capabilities_keeps_unproven_older_recharge_after_newer_recharge_is_posted(self):
+        from .models import Wallet
+        from .wechat_recharge_posting import post_verified_recharge
+
+        staff_user = make_console_user(['wallet:recharge'])
+        staff = get_or_create_account_for_legacy_user(staff_user)
+        staff_user.admin_membership.account = staff
+        staff_user.admin_membership.save(update_fields=['account'])
+        Wallet.objects.filter(user_id=self.boss.legacy_mapping.legacy_user_id).update(account=self.boss)
+        intents = []
+        with self.credentials():
+            for number in range(2):
+                self.accept({'prepay_id': f'wx-test-prepay-{number}'})
+                result = self.checkout(client_request_id=f'checkout-pending-evidence-{number}')
+                self.assertEqual(result.status_code, 200, result.content)
+                intent = WeChatRechargeIntent.objects.get(pk=result.json()['data']['id'])
+                intents.append(intent)
+                self.accept({**self.paid_payload(intent), 'transaction_id': f'{number + 1:032d}'})
+                url = f'{self.path}{intent.pk}/status/'
+                self.assertEqual(self.client.post(url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'AWAITING_STAFF')
+                post_verified_recharge(intent.pk, actor=staff)
+            self.assertIsNone(self.capabilities().json()['data']['pending'])
+            WeChatRechargeReceipt.objects.filter(intent=intents[0]).update(evidence_signature='damaged-evidence')
+            self.assertEqual(self.capabilities().json()['data']['pending']['id'], intents[0].pk)
+
     def real_credentials(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         private_key, platform_key = root / 'merchant.pem', root / 'platform.pem'

@@ -1,5 +1,6 @@
 import { coinText, coinUnit } from "@xa/shared"
 import { useBossBrand } from "./h5-module"
+import { WalletRecharge } from "./wallet-recharge"
 import { useCurrentStore, getStoreSlug, useH5Auth } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
@@ -707,7 +708,6 @@ function WalletTransactionIcon({ type, positive }: { type: string; positive: boo
 export function WalletPage() {
   const query = useQuery(),
     filterNav = useRef<HTMLElement | null>(null),
-    [rechargeOpen, setRechargeOpen] = useState(false),
     [filter, setFilter] = useState(query.get("tx_type") || ""),
     [page, setPage] = useState(1),
     load = useLoad(
@@ -819,11 +819,13 @@ export function WalletPage() {
                 </Button>
               </div>}
             </Panel>
-            <aside className="boss-wallet-aside"><Panel className="boss-wallet-recharge"><div className="boss-wallet-recharge-heading"><span><Wallet size={20} /></span><div><h2>钱包充值</h2><p>由客服核对付款结果</p></div></div><p>联系客服核对充值金额与付款结果，实际入账以余额和流水为准。</p><Button onClick={() => setRechargeOpen(true)}><Headphones size={16} />联系客服充值</Button></Panel><Explanation title="钱包与流水说明" returnLabel="返回钱包">可用余额与冻结金额分开显示；每笔记录包含变动金额、业务备注、发生时间和变动后余额。充值由客服核对，结果未明确时请先刷新钱包，避免重复付款。</Explanation></aside>
+            <aside className="boss-wallet-aside">
+              <WalletRecharge />
+              <Explanation title="钱包与流水说明" returnLabel="返回钱包">可用余额与冻结金额分开显示。每笔流水包含变动金额、业务备注、发生时间和变动后余额。微信付款结果待核对时，请查询原充值。</Explanation>
+            </aside>
           </div>
         )}
       </State>
-      <Dialog open={rechargeOpen} onOpenChange={setRechargeOpen}><DialogContent className="boss-explanation-dialog"><DialogHeader><span className="boss-explanation-icon"><Headphones size={20} /></span><DialogTitle>联系客服充值</DialogTitle><DialogDescription>客服将核对充值金额与付款结果。请勿重复付款，实际入账以钱包余额和充值流水为准。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={() => setRechargeOpen(false)}>返回钱包</Button><Button asChild><Link to="/support?scene=recharge" onClick={() => setRechargeOpen(false)}>联系充值客服</Link></Button></DialogFooter></DialogContent></Dialog>
     </>
   )
 }

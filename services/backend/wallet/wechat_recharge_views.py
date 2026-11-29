@@ -18,7 +18,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from integrations.wechatpay_callback_headers import MAX_BODY_BYTES, raw_signed_headers
 from integrations.wechatpay_gateway import WeChatPayGateway, WeChatPayInputError, WeChatPayOutcomeUnknown, WeChatPayResponseError
 from integrations.wechatpay_payment_evidence import parse_payment_notification, payment_from_authenticated_query
-from stores.closure import ClosureError, assert_new_activity_allowed
+from stores.closure import ClosureError, assert_new_activity_allowed, new_activity_allowed
 from stores.db import transaction
 
 from .book_write_gate import admit_wallet_write
@@ -82,6 +82,28 @@ def _owned_intent(account, pk, *, lock=False):
     return get_object_or_404(rows.select_for_update() if lock else rows, pk=pk)
 
 
+def _checkout_expiry(intent):
+    return intent.payment_expires_at or (intent.created_at + PAYMENT_WINDOW).replace(microsecond=0)
+
+
+def _missing_send_lease(intent):
+    return not intent.last_submit_at and bool(intent.prepay_id or intent.notify_url or intent.payment_expires_at)
+
+
+def _pending_for_boss(account):
+    rows = WeChatRechargeIntent.objects.filter(buyer=account, buyer_cycle=account.business_cycle).exclude(
+        channel_closed_at__isnull=False, channel_receipt__isnull=True).select_related(
+            'channel_receipt__recharge', 'channel_receipt__closure_refund').order_by('-pk')
+    for intent in rows.iterator(chunk_size=32):
+        try:
+            reply = _receipt_reply(intent)
+        except RechargeIntentConflict:
+            reply = None
+        if not reply or reply.data['data']['status'] not in ('POSTED', 'REFUNDED'):
+            return {'id': intent.pk, 'amount_fen': intent.amount_fen, 'client_request_id': intent.client_request_id}
+    return None
+
+
 def _require_current_payer(intent):
     buyer = ClubAccount.objects.select_for_update().filter(
         pk=intent.buyer_id, account_type='BOSS', business_cycle=intent.buyer_cycle,
@@ -106,10 +128,12 @@ def _admit_checkout(request, pk, notify_url, enabled):
             return intent, receipt, False
         if intent.channel_closed_at:
             return intent, _reply(intent, 'CLOSED'), False
+        if _missing_send_lease(intent):
+            return intent, _reply(intent, 'PENDING'), False
         _require_current_payer(intent)
         assert_new_activity_allowed(request.store)
         now = timezone.now()
-        expiry = intent.payment_expires_at or (intent.created_at + PAYMENT_WINDOW).replace(microsecond=0)
+        expiry = _checkout_expiry(intent)
         if expiry <= now or (not intent.prepay_id and expiry <= now + MIN_SUBMIT_WINDOW):
             return intent, _reply(intent, 'PENDING'), False
         if intent.prepay_id:
@@ -148,6 +172,22 @@ def _present_checkout(request, intent, protocol):
 
 class WeChatRechargeCheckoutView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
+
+    def get(self, request):
+        account = request.account
+        if account.account_type != ClubAccount.AccountType.BOSS:
+            raise PermissionDenied('仅老板可查询本店充值入口')
+        available = linked = False
+        try:
+            protocol, enabled, _ = load_merchant(request.store)
+            available = enabled and account.license_membership_active and new_activity_allowed(request.store)
+            linked = WechatIdentity.objects.filter(account=account, channel='OFFICIAL_H5',
+                                                   appid=protocol.app_id).exclude(openid='').exists()
+        except MerchantUnavailable:
+            pass
+        return Response({'code': 0, 'data': {'available': available, 'linked': linked, 'account_id': str(account.pk),
+            'business_cycle': account.business_cycle, 'pending': _pending_for_boss(account)}},
+            headers={'Cache-Control': 'no-store'})
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
@@ -189,7 +229,23 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
         if intent.channel_closed_at:
             return _reply(intent, 'CLOSED')
         if not intent.last_submit_at:
-            return _reply(intent, 'UNSUBMITTED')
+            if _missing_send_lease(intent):
+                return _reply(intent, 'PENDING')
+            now = timezone.now()
+            if _checkout_expiry(intent) > now:
+                return _reply(intent, 'UNSUBMITTED')
+            # A local expiry is conclusive only when this original never reserved a send.
+            with transaction.atomic():
+                intent = WeChatRechargeIntent.objects.select_for_update().get(pk=intent.pk)
+                if receipt := _receipt_reply(intent):
+                    return receipt
+                if _missing_send_lease(intent):
+                    return _reply(intent, 'PENDING')
+                if not intent.last_submit_at and not intent.channel_closed_at:
+                    intent.channel_closed_at = now
+                    intent.save(update_fields=['channel_closed_at'])
+                if intent.channel_closed_at:
+                    return _reply(intent, 'CLOSED')
         protocol, _, _ = load_merchant(store)
         _require_original_merchant(intent, protocol)
         gateway = WeChatPayGateway(protocol)
@@ -208,6 +264,18 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
                 last_submit_at=intent.last_submit_at).update(channel_closed_at=now)
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
             return _receipt_reply(updated) or _reply(updated, 'CLOSED' if updated.channel_closed_at else 'PENDING')
+        if state in ('NOTPAY', 'ABSENT'):
+            updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
+            if receipt := _receipt_reply(updated):
+                return receipt
+            if updated.channel_closed_at:
+                return _reply(updated, 'CLOSED')
+            if updated.last_submit_at == intent.last_submit_at and updated.payment_expires_at > now:
+                if state == 'NOTPAY' and updated.prepay_id:
+                    return _reply(updated, 'UNPAID')
+                if (not updated.prepay_id and updated.last_submit_at + LEASE <= now
+                        and updated.payment_expires_at > now + MIN_SUBMIT_WINDOW):
+                    return _reply(updated, 'RETRYABLE')
         return _reply(intent, 'PENDING')
     except (MerchantUnavailable, WeChatPayOutcomeUnknown, WeChatPayResponseError, WeChatPayInputError):
         return _reply(intent, 'PENDING')

@@ -83,3 +83,13 @@ export async function readFundMarkers(prefix: string): Promise<Map<string, strin
     }
   })
 }
+
+export async function readFundMarker(key: string): Promise<string | null> {
+  const database = await openFundMarkers()
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(markerStore, "readonly")
+    const request = transaction.objectStore(markerStore).get(key)
+    transaction.oncomplete = () => resolve(pendingId(request.result))
+    transaction.onabort = () => reject(transaction.error)
+  })
+}
