@@ -385,8 +385,15 @@ def verify_execution(execution):
                 raise ValidationError('陪玩押金扣款凭证异常')
             from wallet.models import get_platform_wallet
             from wallet.refund_deposit import _verify_direct_deficit
+            from .precise_negotiation import is_mixed_full_refund
+
             try:
-                _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
+                if is_mixed_full_refund(proposal.precise_basis):
+                    # The original precise refund above already checked this system wallet.
+                    platform = Wallet.objects.select_for_update().get(pk=deficit.source_store_transaction.wallet_id)
+                    _verify_direct_deficit(deficit, platform, mixed_origin_already_verified=True)
+                else:
+                    _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
         elif deficit:

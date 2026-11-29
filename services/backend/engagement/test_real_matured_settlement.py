@@ -1651,6 +1651,15 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True)
+    def test_precise_signed_discount_full_mixed_refund_uses_verified_cash_deposit(self):
+        self.exercise_precise_discount_refund(selected=True, full=True, cash=True, mixed=True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        REFUND_DEPOSIT_DEFICIT_ENABLED=True)
     def test_precise_signed_discount_full_default_refund_uses_verified_cash_deposit(self):
         self.exercise_precise_discount_refund(full=True, cash=True)
@@ -1734,6 +1743,15 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertNotEqual(self.client.post(execution_path, body, format='json').data['code'], 0)
             self.assertFalse(order.refund_records.exists())
             transaction.set_rollback(True)
+        if cash and mixed:
+            original_deposit = profile.cash_deposit_topups.get().platform_transaction
+            with transaction.atomic():
+                Transaction.objects.filter(pk=original_deposit.pk).update(balance_after=original_deposit.balance_after + 1)
+                self.assertNotEqual(self.client.post(execution_path, body, format='json').data['code'], 0)
+                self.assertFalse(order.refund_records.exists())
+                self.assertFalse(order.funding_allocations.filter(refunded_amount__gt=0).exists())
+                self.assertEqual(Wallet.objects.get(pk=provider_wallet.pk).balance, available)
+                transaction.set_rollback(True)
         reply = self.ok(self.client.post(execution_path, body, format='json'))
         self.assertEqual(self.ok(self.client.post(execution_path, body, format='json')), reply)
         order.refresh_from_db()
@@ -1775,14 +1793,17 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertIsNotNone(order.funding_benefits_resolved_at)
         expected_provider = [('REFUND', -available, 100)] if full else [('INCOME', retained, 100)]
         if cash:
-            expected_provider.append(('DEPOSIT_INCOME', -(85 - available), 100))
+            cash_debit = burden_after_pending - available
+            expected_provider.append(('DEPOSIT_INCOME', -cash_debit, 100))
             deficit = refund.deposit_deficits.get()
-            self.assertEqual((deficit.amount, deficit.coin_units_per_coin), (51, 100))
+            self.assertEqual((deficit.amount, deficit.coin_units_per_coin), (cash_debit, 100))
             profile.refresh_from_db()
-            self.assertEqual(profile.deposit_paid_hundredths, profile.effective_deposit_required * 10 - 51)
+            self.assertEqual(profile.deposit_paid_hundredths, profile.effective_deposit_required * 10 - cash_debit)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
                          [('PAY', -5200, 100), ('REFUND', refund_amount, 100), *expected_provider,
                           ('SHOP_INCOME', shop_income, 100)])
+        if cash and mixed:
+            self.verify_precise_mixed_refund_cash_topup(profile, deficit, refund)
         if mixed:
             from console.roi_period import ordinary_negotiation_cost
             from engagement.models import PointLedger
@@ -1850,6 +1871,52 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertIsNone(customer_result['coupon_results'])
             self.assertIsNone(customer_result['wallet_credit'])
             transaction.set_rollback(True)
+
+    def verify_precise_mixed_refund_cash_topup(self, profile, deficit, refund):
+        from stores.db import transaction
+        from wallet.refund_deposit import cash_repayment_hundredths
+
+        topup_path = f'/api/admin/escorts/{profile.pk}/deposit-topups/'
+        self.assertEqual((deficit.source_store_transaction.amount, deficit.source_store_transaction.deposit_owner_id),
+                         (-601, profile.account_id))
+        self.login(self.admin)
+        body = {'amount': 60, 'reference': 'MIXED-FULL-DEP-SUPPLEMENT', 'reason': '隔离测试补退单押金',
+                'client_request_id': 'mixed-discount-full-deposit-supplement'}
+        with transaction.atomic():
+            refund.order.funding_allocations.filter(kind='GIFT').update(refunded_amount=299)
+            rejected = self.client.post(topup_path, body, format='json')
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+            self.assertFalse(profile.cash_deposit_topups.filter(client_request_id=body['client_request_id']).exists())
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            execution = refund.negotiation_execution
+            after_resolution = execution.termination_processed_at + timedelta(microseconds=1)
+            self.assertLess(after_resolution, execution.shares.get().settled_at)
+            type(deficit).objects.filter(pk=deficit.pk).update(created_at=after_resolution)
+            rejected = self.client.post(topup_path, body, format='json')
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+            self.assertFalse(profile.cash_deposit_topups.filter(client_request_id=body['client_request_id']).exists())
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            debit = refund.negotiation_execution.shares.get().wallet_transaction
+            Transaction.objects.filter(pk=debit.pk).update(amount=debit.amount + 1)
+            rejected = self.client.post(topup_path, body, format='json')
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+            self.assertFalse(profile.cash_deposit_topups.filter(client_request_id=body['client_request_id']).exists())
+            transaction.set_rollback(True)
+        result = self.ok(self.client.post(topup_path, body, format='json'))
+        self.assertEqual(self.ok(self.client.post(topup_path, body, format='json')), result)
+        topup = profile.cash_deposit_topups.get(client_request_id=body['client_request_id'])
+        repayment = deficit.cash_repayments.get()
+        deficit.refresh_from_db()
+        profile.refresh_from_db()
+        self.assertEqual((topup.platform_transaction.amount, repayment.topup_id, cash_repayment_hundredths(repayment),
+                          deficit.remaining_hundredths, profile.deposit_paid_hundredths),
+                         (600, topup.pk, 600, 1, profile.effective_deposit_required * 10 - 1))
+        extra = self.client.post(topup_path, {**body, 'amount': 1, 'reference': 'MIXED-FULL-DEP-EXCESS',
+                                 'client_request_id': 'mixed-discount-full-deposit-excess'}, format='json')
+        self.assertEqual(extra.status_code, 400, extra.data)
+        self.assertEqual(refund.deposit_deficits.count(), 1)
 
     def verify_precise_mixed_refund_vip_review(self, order):
         from uuid import uuid4

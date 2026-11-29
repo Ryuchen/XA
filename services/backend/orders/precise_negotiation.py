@@ -45,13 +45,22 @@ def terms_unit(basis):
     return COIN_HUNDREDTHS if exact_terms(basis) else LEGACY_COIN_UNITS
 
 
+def is_mixed_full_refund(basis):
+    selected = basis.get('selected_principal') if isinstance(basis, dict) else None
+    return isinstance(selected, dict) and selected.get('version') == 3
+
+
 def cash_deposit_recovery_allowed(order, basis):
+    from .precise_discount_funding import recorded
+
     full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
     if not full:
         return False
     selected = basis.get('selected_principal')
     default_principal = not selected and order.funding_terms is None
-    selected_discount = basis.get('ordinary_discount') and selected and selected.get('version') == 1
+    discount = basis.get('ordinary_discount')
+    selected_discount = discount and isinstance(selected, dict) and (
+        selected.get('version') == 1 or is_mixed_full_refund(basis) and not recorded(order))
     return bool(isinstance(full, dict) and type(full.get('commission_rate')) is int and full['commission_rate'] > 0
         and not basis.get('partial_refund') and not basis.get('fixed_commission')
         and (default_principal or selected_discount)
@@ -343,11 +352,13 @@ def _verify_full_wallet(execution, share, recovery, evidence):
         raise ValidationError('优惠订单全退的可用余额或押金承担待核对')
 
 
-def verify_refund(execution):
+def verify_refund(execution, *, lock_sources=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
     if recorded(order):
+        if not lock_sources:
+            raise ValidationError('含补资的原退款须单独核对')
         from .financial_lock import lock_existing_order_money
         from .models import Order
 
@@ -364,7 +375,7 @@ def verify_refund(execution):
             raise ValidationError('陪玩百分位退款承担记录待核对')
         share = shares[0]
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
-    basis = basis_for(order, lock=True, refund=refund, settlement_transactions=settlement_transactions,
+    basis = basis_for(order, lock=lock_sources, refund=refund, settlement_transactions=settlement_transactions,
                       proposal_at=proposal.created_at)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
@@ -394,8 +405,19 @@ def verify_refund(execution):
         debit = share.wallet_transaction
         deficit = share.deposit_deficit
         deposit = deficit.source_store_transaction if deficit else None
+        mixed_full = is_mixed_full_refund(basis)
         if not execution.accepted_at <= refund.created_at <= tx.created_at <= execution.created_at:
             raise ValidationError('百分位本单退款时间待核对')
+        if mixed_full and (
+                share.assignment.order_id != order.pk
+                or share.account_id != basis['scope'] or share.assignment.provider_account_id != share.account_id
+                or share.coin_units_per_coin != COIN_HUNDREDTHS or share.burden != paid
+                or share.original_income != exact['provider_income']
+                or share.pending_deduction != share.original_income or share.retained_income != 0
+                or debit and (not _exact_credit(debit, order, Transaction.TxType.REFUND, -share.wallet_deduction,
+                                                execution.created_at)
+                    or (debit.operator_id, debit.operator_account_id) != (refund.operator_id, execution.operator_id))):
+            raise ValidationError('混合退款的原陪玩承担及钱包扣款待核对')
         if (share.wallet_deduction + share.deposit_deduction != recovery
                 or bool(debit) != bool(share.wallet_deduction) or bool(deposit) != bool(share.deposit_deduction)
                 or debit and (tx.pk >= debit.pk or execution.created_at > debit.created_at)
@@ -413,6 +435,7 @@ def verify_refund(execution):
                     or deposit.pk <= last_money.pk or deposit.created_at < max(execution.created_at, last_money.created_at)
                     or (wallet_key and (deposit.balance_after < 0 or deposit.created_at > deficit.created_at
                                  or share.settled_at and deficit.created_at > share.settled_at))
+                    or (mixed_full and execution.termination_processed_at and deficit.created_at > execution.termination_processed_at)
                     or deposit.wallet.account_id or not deposit.wallet.user
                     or deposit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
                 raise ValidationError('百分位现金押金的原协商扣款待核对')
@@ -485,6 +508,42 @@ def verify_refund(execution):
     elif REFUND_FUNDING_KEY in effects:
         raise ValidationError('协商退款存在未核对的补资凭证')
     return tx
+
+
+def verify_mixed_full_deposit_origin(deficit):
+    from copy import copy
+    from .models import NegotiationExecution
+    from .negotiation_proposals import _decisions, _verified
+    from .negotiation_termination import verify_termination_evidence
+
+    refund = deficit.refund
+    execution = NegotiationExecution.objects.filter(refund=refund).select_related(
+        'proposal__case', 'customer_transaction__wallet').first()
+    marked = (isinstance(refund.benefit_effects, dict)
+              and refund.benefit_effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) == 3)
+    signed = execution and is_mixed_full_refund(execution.proposal.precise_basis)
+    if not marked and not signed:
+        return
+    if (not marked or not signed or not execution.customer_transaction_id
+            or not execution.shares.filter(deposit_deficit=deficit, account_id=deficit.account_id,
+                                           deposit_deduction=deficit.amount).exists()):
+        raise ValidationError('混合退款的原押金承担待核对')
+    proposal = execution.proposal
+    tx = execution.customer_transaction
+    paid_back = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
+            or not execution.accepted_at or execution.accepted_at != proposal.accepted_at
+            or proposal.refund_units != refund.amount
+            or refund.order_id != proposal.case.order_id or refund.operator_account_id != execution.operator_id
+            or not _exact_credit(tx, refund.order, Transaction.TxType.REFUND, paid_back, execution.accepted_at)
+            or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)):
+        raise ValidationError('混合退款的原执行及老板返款待核对')
+    episode = copy(proposal.case)
+    episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
+    _verified(episode, proposal)
+    _decisions(episode, proposal)
+    verify_refund(execution, lock_sources=False)
+    verify_termination_evidence(execution)
 
 
 def settled_refund_evidence(order):

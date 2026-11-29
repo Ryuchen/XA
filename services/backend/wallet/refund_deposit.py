@@ -244,7 +244,7 @@ def direct_deficit_debit(deficit, platform, *, lock=False):
     return tx
 
 
-def _verify_direct_deficit(deficit, platform, *, lock=True):
+def _verify_direct_deficit(deficit, platform, *, lock=True, mixed_origin_already_verified=False):
     direct_deficit_debit(deficit, platform, lock=lock)
     from orders.gift_refund_deposit import applies
 
@@ -259,6 +259,14 @@ def _verify_direct_deficit(deficit, platform, *, lock=True):
 
         if not _execution_receipt(deficit.addon_refund.proposal, deficit.addon_refund):
             raise ValueError('加购退款的原押金缺口凭证待核对')
+    if deficit.refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS and not mixed_origin_already_verified:
+        from rest_framework.exceptions import ValidationError
+        from orders.precise_negotiation import verify_mixed_full_deposit_origin
+
+        try:
+            verify_mixed_full_deposit_origin(deficit)
+        except ValidationError as exc:
+            raise ValueError('混合退款的原押金扣款凭证待核对') from exc
     repayments = deficit.repayments.select_related('application__source_transaction',
         'provider_transaction__wallet', 'store_transaction')
     repayments = list(repayments.select_for_update() if lock else repayments)
