@@ -1161,6 +1161,61 @@ class ClaimTermsChanged(Exception):
     """The entitlement's delivery terms have changed."""
 
 
+class ClaimReceiptReview(APIException):
+    status_code = 409
+    default_code = 'CLAIM_RECEIPT_REVIEW'
+    default_detail = '原权益经办凭证待核对，请保留原记录'
+
+
+def _claim_delivery_terms(claim):
+    return {'duration_days': claim.duration_days, 'duration_months': claim.duration_months,
+            'highlighted': claim.highlighted}
+
+
+def _claim_debit_exists(claim):
+    return PointLedger.objects.filter(account_id=claim.account_id, event_key=claim.event_key, kind='REDEMPTION',
+        amount=-claim.points_spent * 100, order__isnull=True, created_at__lte=claim.created_at).exists()
+
+
+def _verify_claim_processing_receipt(claim):
+    from site_messages.claim_cycle import recipient_cycle
+
+    if (not claim.operator_id or not claim.account.license_membership_active
+            or recipient_cycle(claim) != claim.account.business_cycle):
+        raise ClaimReceiptReview()
+    if claim.status == RewardClaim.Status.CANCELLED:
+        if (claim.source != 'REDEMPTION' or claim.points_spent <= 0 or not _claim_debit_exists(claim)
+                or not PointLedger.objects.filter(account_id=claim.account_id, event_key=f'claim:{claim.pk}:return',
+                    kind='RETURN', amount=claim.points_spent * 100, operator_id=claim.operator_id,
+                    order__isnull=True, created_at__gte=claim.created_at).exists()):
+            raise ClaimReceiptReview()
+    if claim.status == RewardClaim.Status.COMPLETED:
+        if not claim.completed_at or claim.completed_at < claim.created_at:
+            raise ClaimReceiptReview()
+        if claim.kind_snapshot == RewardItem.Kind.TAG and not MemberTag.objects.filter(
+                account_id=claim.account_id, event_key=f'claim:{claim.pk}:tag', expires_at=claim.expires_at).exists():
+            raise ClaimReceiptReview()
+
+
+def _read_processed_claim(initial, status, note, operator, expected_details, expected_terms):
+    if operator is None or operator._state.db != initial._state.db:
+        return None
+    claim = RewardClaim.objects.select_related('account').filter(pk=initial.pk, account_id=initial.account_id,
+        reward_id=initial.reward_id, source=initial.source, event_key=initial.event_key, status=status).first()
+    if not claim:
+        return None
+    if claim.delivery_note != note or claim.operator_id != operator.pk:
+        if status == RewardClaim.Status.CANCELLED:
+            raise ClaimStatusChanged
+        return None
+    if expected_details is not None and claim.details != expected_details:
+        raise ClaimDetailsChanged
+    if expected_terms is not None and _claim_delivery_terms(claim) != expected_terms:
+        raise ClaimTermsChanged
+    _verify_claim_processing_receipt(claim)
+    return claim
+
+
 def _provider_claim_processing_lifecycle(fn):
     """Take the recipient's lifecycle lock before staff lock a reward or claim."""
     from functools import wraps
@@ -1206,6 +1261,14 @@ def process_claim(claim_id, status, note, operator, expected_details=None, expec
     initial = RewardClaim.objects.get(pk=claim_id)
     from wallet.services import get_wallet
     from club_accounts.models import ClubAccount
+    try:
+        admit_wallet_write()
+    except WalletBookWritePaused:
+        # Read again after draining writers so a response lost during cutover remains recoverable.
+        claim = _read_processed_claim(initial, status, note, operator, expected_details, expected_terms)
+        if claim is not None:
+            return claim
+        raise
     get_wallet(account_id=initial.account_id, for_update=True)
     config()
     ClubOperationConfig.objects.select_for_update().get(pk=1)
@@ -1220,17 +1283,20 @@ def process_claim(claim_id, status, note, operator, expected_details=None, expec
         raise ValidationError('权益归属或来源已变化，请重新核对')
     claim.account = account
     transitions = {'PENDING': {'FULFILLING', 'COMPLETED', 'CANCELLED'}, 'FULFILLING': {'PENDING', 'COMPLETED', 'CANCELLED'}}
-    if expected_status is not None and claim.status != expected_status:
-        if claim.status == status and claim.delivery_note == note:
-            return claim
+    if (expected_status is not None and claim.status != expected_status
+            and (claim.status != status or claim.delivery_note != note)):
         raise ClaimStatusChanged
     tag_revision = claim.status == 'PENDING' and status == 'PENDING' and claim.kind_snapshot == 'TAG' and claim.delivery_note != note
     if claim.status == status and not tag_revision:
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED and status == RewardClaim.Status.CANCELLED:
+            if (operator is None or operator._state.db != claim._state.db
+                    or operator.pk != claim.operator_id or note != claim.delivery_note):
+                raise ClaimStatusChanged
+            _verify_claim_processing_receipt(claim)
         return claim
     if expected_details is not None and claim.details != expected_details:
         raise ClaimDetailsChanged
-    if expected_terms is not None and expected_terms != {'duration_days': claim.duration_days,
-            'duration_months': claim.duration_months, 'highlighted': claim.highlighted}:
+    if expected_terms is not None and expected_terms != _claim_delivery_terms(claim):
         raise ClaimTermsChanged
     if not tag_revision and status not in transitions.get(claim.status, set()):
         raise ValidationError('该兑换记录不能执行此操作')
@@ -1244,11 +1310,13 @@ def process_claim(claim_id, status, note, operator, expected_details=None, expec
         from site_messages.claim_cycle import recipient_cycle
         if recipient_cycle(claim) != account.business_cycle or not account.license_membership_active:
             raise ValidationError('兑换所属业务周期已结束，请核对原权益')
-        if not PointLedger.objects.filter(account_id=account.pk, event_key=claim.event_key,
-                kind='REDEMPTION', amount=-claim.points_spent * 100).exists():
+        if claim.points_spent <= 0 or not _claim_debit_exists(claim):
             raise ValidationError('原兑换积分流水无法核实，请先核对')
+        return_key = f'claim:{claim.pk}:return'
+        if PointLedger.objects.filter(event_key=return_key).exists():
+            raise ClaimReceiptReview()
         profile = locked_profile(account)
-        change_points(profile, claim.points_spent * 100, f'claim:{claim.pk}:return', 'RETURN', '兑换取消退回积分', operator=operator)
+        change_points(profile, claim.points_spent * 100, return_key, 'RETURN', '兑换取消退回积分', operator=operator)
         if reward.stock is not None:
             reward.stock += 1
         reward.redeemed_count = max(0, reward.redeemed_count - 1)

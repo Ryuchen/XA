@@ -113,6 +113,72 @@ class LotteryCutoverTest(TransactionTestCase):
             self.assertEqual(PointLedger.objects.count(), ledger_count + 1)
             self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 29_000)
 
+    def test_staff_claim_processing_waits_for_cutover_and_checks_the_original_point_return(self):
+        owner, boss = self.seed(self.left, 'sl.esports.club')
+        with store_context(self.left):
+            officer = make_console_user(['engagement:fulfill'])
+            actor = get_or_create_account_for_legacy_user(officer)
+            officer.admin_membership.account = actor
+            officer.admin_membership.save(update_fields=['account'])
+            staff = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+            reward = RewardItem.objects.create(code='cutover-claim', name='原兑换实物', kind='PHYSICAL',
+                                               point_cost=10, stock=1, is_active=True, in_shop=True)
+            redeemed = boss.post('/api/club/redeem/', {'reward_id': reward.pk, 'client_request_id': 'cutover-claim'}, format='json')
+            self.assertEqual(redeemed.status_code, 200, redeemed.data)
+            claim = RewardClaim.objects.get(pk=redeemed.data['data']['id'])
+            path = f'/api/admin/club-claims/{claim.pk}/process/'
+            cancel = {'status': 'CANCELLED', 'expected_status': 'PENDING', 'note': '隔离测试，原实物缺货'}
+            returned = PointLedger.objects.filter(account=owner, event_key=f'claim:{claim.pk}:return')
+
+            self.assertTrue(pause_wallet_writes('process-claim-cutover'))
+            for state in ('FULFILLING', 'COMPLETED', 'CANCELLED'):
+                with self.subTest(state=state):
+                    pending = staff.post(path, {**cancel, 'status': state}, format='json')
+                    self.assertEqual((pending.status_code, pending.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_WRITE_PAUSED'), pending.data)
+            claim.refresh_from_db()
+            reward.refresh_from_db()
+            self.assertEqual((claim.status, reward.stock, reward.redeemed_count), ('PENDING', 0, 1))
+            self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 29_000)
+            self.assertFalse(returned.exists())
+
+            self.assertTrue(convert_live_wallets(pause_request_id='process-claim-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('process-claim-cutover', expected_coin_units=100))
+            with transaction.atomic():
+                PointLedger.objects.create(account=owner, event_key=f'claim:{claim.pk}:return', kind='RETURN',
+                    amount=1000, balance_after=30_000, remark='隔离矛盾凭证', operator=actor)
+                unknown = staff.post(path, cancel, format='json')
+                self.assertEqual((unknown.status_code, unknown.data.get('errorCode')),
+                                 (409, 'CLAIM_RECEIPT_REVIEW'), unknown.data)
+                claim.refresh_from_db()
+                reward.refresh_from_db()
+                self.assertEqual((claim.status, reward.stock, reward.redeemed_count), ('PENDING', 0, 1))
+                transaction.set_rollback(True)
+            completed = staff.post(path, cancel, format='json')
+            self.assertEqual(completed.status_code, 200, completed.data)
+            self.assertTrue(completed.data['data']['points_returned'])
+
+            self.assertTrue(pause_wallet_writes('process-claim-replay'))
+            repeat = staff.post(path, cancel, format='json')
+            self.assertEqual(repeat.status_code, 200, repeat.data)
+            self.assertEqual(repeat.data['data'], completed.data['data'])
+            reward.refresh_from_db()
+            self.assertEqual((reward.stock, reward.redeemed_count), (1, 0))
+            self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 30_000)
+            self.assertEqual(list(returned.values_list('kind', 'amount', 'operator_id')), [('RETURN', 1000, actor.pk)])
+            for paused in (True, False):
+                if not paused:
+                    self.assertTrue(resume_wallet_writes('process-claim-replay', expected_coin_units=100))
+                conflict = staff.post(path, {**cancel, 'expected_status': 'CANCELLED', 'note': '其他处理说明'}, format='json')
+                self.assertEqual((conflict.status_code, conflict.data.get('errorCode')),
+                                 (409, 'CLAIM_STATUS_CHANGED'), conflict.data)
+                with self.subTest(paused=paused), transaction.atomic():
+                    returned.update(amount=999)
+                    unknown = staff.post(path, cancel, format='json')
+                    self.assertEqual((unknown.status_code, unknown.data.get('errorCode')),
+                                     (409, 'CLAIM_RECEIPT_REVIEW'), unknown.data)
+                    transaction.set_rollback(True)
+
     def test_shop_redemption_read_missed_before_pause_recovers_the_committed_request(self):
         owner, client = self.seed(self.left, 'sl.esports.club')
         with store_context(self.left):

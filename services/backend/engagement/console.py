@@ -17,7 +17,8 @@ from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, Lot
 from .serializers import (BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
     ClaimSerializer, ConfigSerializer, ContentSerializer, PackageSerializer, RewardSerializer,
     TierSerializer, VipUpgradeReviewSerializer, GiftBenefitSerializer, with_claim_return_status)
-from .services import ClaimDetailsChanged, ClaimStatusChanged, ClaimTermsChanged, config, process_claim, record_external_points, validate_campaign
+from .services import (ClaimDetailsChanged, ClaimReceiptReview, ClaimStatusChanged, ClaimTermsChanged,
+                       config, process_claim, record_external_points, validate_campaign)
 from .provider_entitlement_lifecycle import staff_provider_claim_edit, staff_provider_naming_edit
 from .db_conflict import api_lock_conflict
 
@@ -185,6 +186,9 @@ class ClaimViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except ClaimTermsChanged:
             return Response({'code': 409, 'errorCode': 'CLAIM_TERMS_CHANGED',
                 'msg': '权益规格已变化，请核对最新时长和类型'}, status=409)
+        except ClaimReceiptReview as exc:
+            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc.detail)},
+                            status=exc.status_code)
         return Response({'code': 0, 'data': ClaimSerializer(claim).data})
 
     @action(detail=True, methods=['post'], url_path='review-tag')
