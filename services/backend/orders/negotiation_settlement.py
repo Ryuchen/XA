@@ -608,16 +608,18 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
     from .precise_discount_funding_release import negotiated_release
+    staff_agreement = execution if (basis or {}).get('staff_grab') else None
     if recorded(order) and negotiated_release(order):
         if selected_principal and selected_principal['version'] == 4:
             net_funding += execution.proposal.precise_basis['partial_refund']['required_after_refund']
-    elif recorded(order):
+    elif recorded(order) or staff_agreement:
         from .points_funding_plan import PointsFundingPlanError
         discount = (execution.proposal.precise_basis or {}).get('ordinary_discount') or {}
-        if not clock or discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]:
+        if not clock or (not staff_agreement and discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]):
             raise SettlementError('协商退款缺少原百分位补资凭证')
         try:
-            funding = verified_capacity_locked(order, cutoff=clock.at)
+            cutoff = order.settled_at if staff_agreement and order.settled_at else clock.at
+            funding = verified_capacity_locked(order, cutoff=cutoff, staff_agreement=staff_agreement)
         except (PointsFundingPlanError, ValidationError) as exc:
             raise SettlementError('协商退款后的门店补资待核对') from exc
         if not funding.fully_funded:
@@ -631,7 +633,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     open_cases = list(order.aftersales.filter(status='OPEN'))
     reports = {row.provider_account_id: row for row in order.provider_reports.select_for_update().filter(
         provider_account_id__in=[row.provider_account_id for row in rows])}
-    posting_clock = clock if team or (basis or {}).get('ordinary_discount') else None
+    posting_clock = clock if team or staff_agreement or (basis or {}).get('ordinary_discount') else None
     now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:
         return []

@@ -111,7 +111,7 @@ def assign(order, profiles):
     return shares, aggregate_order_split(order.amount, shares, 0)
 
 
-def verify_shares(order, assignments, *, verify_segments=False):
+def verify_shares(order, assignments, *, verify_segments=False, released_at=None):
     from .settlement import SettlementError
 
     terms = payment_rules(order)
@@ -133,7 +133,7 @@ def verify_shares(order, assignments, *, verify_segments=False):
         from .models import OrderSegmentFinancialSnapshot
 
         original = list(OrderSegmentFinancialSnapshot.objects.filter(
-            segment__attribution__order=order, segment__released_at__isnull=True).values_list(
+            segment__attribution__order=order, segment__released_at=released_at).values_list(
                 'segment__provider_account_id', 'segment__provider_business_cycle', 'commission_rate'))
         expected = {(row.provider_account_id, row.provider_business_cycle, row.commission_rate) for row in assignments}
         if len(original) != len(expected) or set(original) != expected:

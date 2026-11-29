@@ -1,4 +1,5 @@
 """Original source and cancellation evidence for staff-funded grabs."""
+from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from rest_framework.exceptions import ValidationError
 
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
@@ -123,7 +124,7 @@ def capture_shortfall(order, payment, round_, gap):
     order.save(update_fields=['funding_terms'])
 
 
-def verified_shortfall(order, plan, *, shares=None, principal=None):
+def verified_shortfall(order, plan, *, shares=None, principal=None, released_at=None):
     from engagement.selected_funding_precision import verify_sources
     from site_messages.grab_cycle import receipt_cycle
     from .grab_round_facts import latest_round_state
@@ -144,12 +145,49 @@ def verified_shortfall(order, plan, *, shares=None, principal=None):
     if order.required_provider_count == 1:
         cycle = receipt_cycle(state.winner, order.provider_account_id, round_id=state.round_id, kind='SINGLE')
         if not cycle or not order.providers.filter(provider_account_id=order.provider_account_id,
-                provider_business_cycle=cycle, released_at__isnull=True).exists():
+                provider_business_cycle=cycle, released_at=released_at).exists():
             raise SettlementError('客服单陪的原胜出账号周期待核对')
     return gap
 
 
-def verify_personal_shares(order, assignments, *, verify_segments=False):
+def agreement_basis(order, plan, assignment, share, principal, *, lock):
+    """Bind a started solo agreement to the original staff payment and winner."""
+    from site_messages.grab_cycle import receipt_cycle
+    from .grab_round_facts import latest_round_state
+    from .models import OrderGrabPoolOpeningIntent, OrderParticipationSegment
+    from .settlement import SettlementError
+    from .staff_grab_level_commission import applies as uses_levels, verify_shares as verify_levels
+
+    try:
+        state = latest_round_state(order.pk, seats=1, lock=lock)
+        opening = OrderGrabPoolOpeningIntent.objects.get(order=order, payment=plan.payment,
+            state='OBSERVED', paid_amount=order.amount)
+        segment = OrderParticipationSegment.objects.get(attribution__order=order)
+        stint = order.work_stints.get()
+        action = order.status_logs.get(action='GRAB', from_status='PENDING', to_status='GRABBED',
+            operator_id=assignment.provider_id, operator_account_id=assignment.provider_account_id)
+        gap = verified_shortfall(order, plan, shares=[share], principal=principal, released_at=assignment.released_at)
+        if personal_commission(order):
+            verify_personal_shares(order, [assignment], verify_segments=True, released_at=assignment.released_at)
+        if uses_levels(order):
+            verify_levels(order, [assignment], verify_segments=True, released_at=assignment.released_at)
+    except (ValueError, SettlementError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+        raise ValidationError('客服抢单的原胜出、开工或补资凭证待核对') from exc
+    if (not state or state.status != 'ASSIGNED' or not state.winner_id
+            or not order.grabbed_at or not plan.payment.created_at <= order.grabbed_at <= action.created_at <= order.in_service_at
+            or assignment.provider_business_cycle != receipt_cycle(
+                state.winner, assignment.provider_account_id, round_id=state.round_id, kind='SINGLE')
+            or not order.in_service_at == segment.started_at == stint.started_at
+            or (segment.slot, segment.provider_account_id, segment.provider_business_cycle, segment.original_share,
+                segment.released_at, stint.account_id, stint.released_at)
+                != (1, assignment.provider_account_id, assignment.provider_business_cycle, order.original_amount,
+                    assignment.released_at, assignment.provider_account_id, assignment.released_at)):
+        raise ValidationError('客服抢单的原胜出、开工或补资凭证待核对')
+    return {'opening_id': opening.pk, 'round_id': state.round_id, 'winner_id': state.winner_id,
+            'grab_action_id': action.pk, 'segment_id': segment.pk, 'stint_id': stint.pk, 'shortfall': gap}
+
+
+def verify_personal_shares(order, assignments, *, verify_segments=False, released_at=None):
     from .delta_personal_commission import verify_assignment_evidence
     from .settlement import SettlementError
 
@@ -167,7 +205,7 @@ def verify_personal_shares(order, assignments, *, verify_segments=False):
         from .models import OrderSegmentFinancialSnapshot
 
         original = list(OrderSegmentFinancialSnapshot.objects.filter(
-            segment__attribution__order=order, segment__released_at__isnull=True).values_list(
+            segment__attribution__order=order, segment__released_at=released_at).values_list(
                 'segment__provider_account_id', 'segment__provider_business_cycle', 'game_commission_snapshot'))
         expected = {row.provider_account_id: (row.provider_business_cycle, row.game_commission_snapshot) for row in assignments}
         if len(original) != len(expected) or {account: (cycle, rules) for account, cycle, rules in original} != expected:

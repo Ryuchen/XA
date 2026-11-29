@@ -82,15 +82,20 @@ def prelock_receipts(order, *, extra_receipt_id=None):
 def _funded_partial_execution(order):
     from .models import NegotiationExecution
     from .points_checkout_test import matches_simple_ordinary_funding_order
+    from .staff_grab_funding import needs_shortfall_evidence
 
-    if (not recorded(order) or order.status != order.Status.COMPLETED
+    if (not (recorded(order) or needs_shortfall_evidence(order)) or order.status != order.Status.COMPLETED
             or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
         return None
-    execution = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
+    executions = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
         proposal__status='ACCEPTED', termination_processed_at__isnull=False,
-        proposal__precise_basis__partial_refund__isnull=False, **{
-            f'proposal__precise_basis__ordinary_discount__{SHORTFALL_KEY}': order.funding_terms[SHORTFALL_KEY],
-        }).select_related('refund', 'proposal').first()
+        proposal__precise_basis__partial_refund__isnull=False)
+    if recorded(order):
+        executions = executions.filter(**{
+            f'proposal__precise_basis__ordinary_discount__{SHORTFALL_KEY}': order.funding_terms[SHORTFALL_KEY]})
+    else:
+        executions = executions.filter(proposal__precise_basis__staff_grab__isnull=False)
+    execution = executions.select_related('refund', 'proposal').first()
     if execution and matches_simple_ordinary_funding_order(order, allow_open_case=True, negotiation=execution):
         return execution
     return None
@@ -182,18 +187,25 @@ def verify_refund_funding(execution, *, cutoff=None, verify_allocations=True):
         verify_refund_source_allocations(refund.order, allocation_ids=[row[0] for row in signed['allocations']])
 
 
-def verified_capacity_locked(order, *, cutoff=None):
+def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     """Verify original shared receipt usage and completed directory actions."""
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
     from .staff_grab_funding import deferred_commission, needs_shortfall_evidence, verified_shortfall
 
-    if not transaction.get_connection().in_atomic_block or not uses_precise_allocations(order):
+    if not transaction.get_connection().in_atomic_block or not (staff_agreement or uses_precise_allocations(order)):
         raise PointsFundingPlanError('百分位优惠补资凭证须在本店事务内核对')
     original_discount = recorded(order)
     own_addon = recorded_payment(order)
-    if needs_shortfall_evidence(order):
+    if staff_agreement:
+        basis = staff_agreement.proposal.precise_basis['staff_grab']
+        required = basis['shortfall']
+        if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
+                or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
+                or own_addon or original_discount or type(required) is not int or required < 0):
+            raise PointsFundingPlanError('客服抢单的退款后补资凭证待核对')
+    elif needs_shortfall_evidence(order):
         from .precise_settlement_models import OrderPreciseSettlement
 
         plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
@@ -222,6 +234,8 @@ def verified_capacity_locked(order, *, cutoff=None):
     if any(row.service_order_id != order.pk or row.redemption_id
             or row.coin_units_per_coin != COIN_HUNDREDTHS for row in allocations):
         raise PointsFundingPlanError('原补资对象待核对')
+    if staff_agreement and any(row.created_at < staff_agreement.termination_processed_at for row in allocations):
+        raise PointsFundingPlanError('客服抢单的补资分配早于原协商结案')
     total = sum(row.amount for row in allocations)
     if own_addon:
         from .precise_addon_funding_release import released_amount
@@ -296,7 +310,9 @@ def funding_status_locked(order, *, allow_finalized):
             prelock_receipts(order)
             verify_execution(execution)
             verify_termination_evidence(execution)
-            return verified_capacity_locked(order)
+            staff_agreement = execution if execution.proposal.precise_basis.get('staff_grab') else None
+            return verified_capacity_locked(order, cutoff=order.settled_at if staff_agreement else None,
+                                           staff_agreement=staff_agreement)
         except (SettlementError, ValidationError, ValueError) as exc:
             raise PointsFundingPlanError('原补资型协商退款及到账待核对') from exc
     if (not (recorded(order) or needs_shortfall_evidence(order))
