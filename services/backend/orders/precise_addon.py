@@ -492,13 +492,25 @@ def verify_precise_refund_decisions(proposal, decisions, *, before):
     verify_cash_refund_decisions(proposal, proposal.precise_pending_plan)
 
 
+def timely_case_opening(order, opened_at):
+    from engagement.confirmation import aftersale_deadline
+
+    if opened_at is None or timezone.is_naive(opened_at):
+        return False
+    if order.completed_at is None:
+        return order.status != order.Status.COMPLETED
+    deadline = aftersale_deadline(order)
+    return bool(deadline and opened_at < deadline)
+
+
 def verify_refund_episode(payment, refund, *, next_opened_at=None):
     from .addon_refund import case_opening_records
     from .points_service_payment import uses_native_payment
 
     proposal = refund.proposal
     case, opened = proposal.case, proposal.case_opened_at
-    if (case.order_id != payment.intent.order_id or not opened or not proposal.case_request_id
+    if (case.order_id != payment.intent.order_id or not timely_case_opening(payment.intent.order, opened)
+            or not proposal.case_request_id
             or not proposal.accepted_at or not opened <= proposal.created_at <= proposal.accepted_at
                 <= refund.buyer_transaction.created_at <= refund.created_at):
         raise ValidationError('百分位加购退款时点或原售后待核对')
@@ -701,6 +713,7 @@ def refundable(order, payment, *, case=None):
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
             or sum(payment.refund_records.values_list('amount', flat=True)) >= payment.intent.amount
             or (case and (case.addon_payment_id != payment.pk or case.status != 'OPEN'
+                          or not timely_case_opening(order, case.created_at)
                           or case.affected_provider_account_ids != [payment.intent.provider_id]
                           or case.affected_segment_ids != [payment.intent.segment_id]
                           or payment.refund_records.filter(proposal__case=case,

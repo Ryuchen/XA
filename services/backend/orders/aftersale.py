@@ -1319,6 +1319,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if returned:
                     require_other_seat(order, returned, segments)
         addon_only = False
+        precise_addon_case = False
         addon_segments = None
         if addon_payment_id is not None:
             from .financial_lock import lock_order_money
@@ -1330,20 +1331,16 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from .points_returned_addon_refund import returned_handover
             returned = returned_handover(order, payment_id=payment.pk) if payment else None
             deadline = aftersale_deadline(order)
-            eligible_state = ((order.required_provider_count == 1 and order.status == Order.Status.COMPLETED
-                               and deadline and timezone.now() < deadline)
-                              or (order.required_provider_count == 2 and order.status == Order.Status.IN_SERVICE))
             from .points_business_access import permits as points_permits
             points_addon = points_permits(order, phase='refund', kind='addon')
             from wallet.money import COIN_HUNDREDTHS
             if payment and payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from .precise_addon import refundable
-                if (not (order.status == Order.Status.IN_SERVICE
-                         or order.status == Order.Status.COMPLETED and deadline and timezone.now() < deadline)
-                        or not refundable(order, payment) or scope != [payment.intent.provider_id]
+                if (not refundable(order, payment) or scope != [payment.intent.provider_id]
                         or requested_segments != [payment.intent.segment_id]):
                     raise serializers.ValidationError('百分位加购售后须在服务中或售后期内选择原付款及履约段')
                 addon_only = True
+                precise_addon_case = True
             elif points_addon:
                 from .points_third_addon_refund import active as third_addon_refund_active
                 third_addon = bool(payment and third_addon_refund_active(order, payment))
@@ -1472,6 +1469,9 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             from .points_followup_termination import verify_followup_termination_locked
                             verify_followup_termination_locked(postings[1])
             else:
+                eligible_state = ((order.required_provider_count == 1 and order.status == Order.Status.COMPLETED
+                                   and deadline and timezone.now() < deadline)
+                                  or (order.required_provider_count == 2 and order.status == Order.Status.IN_SERVICE))
                 from .ordinary_transfer_capability import permits as transferred_permits
                 transferred_addon = transferred_permits(order, allow_addon_refund=True,
                                                         allow_addon_handover=True)
@@ -1629,21 +1629,38 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             account_id__in=[account for _, account in active]).order_by('pk').values_list('user_id', 'account_id'))
         if set(profiles) != set(active):
             raise serializers.ValidationError('当前陪玩账号归属待核对，请刷新订单')
+        if precise_addon_case:
+            from wallet.settlement_clocks import ClockUnavailable, sample
+            from .precise_addon import timely_case_opening
+
+            try:
+                opened_at = sample(fresh=True).at
+            except ClockUnavailable:
+                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+            if not timely_case_opening(order, opened_at):
+                raise serializers.ValidationError('已超过原订单售后期限，不能新开加购售后')
+        else:
+            opened_at = timezone.now()
         if case:
             if not case.history:
                 append_history(case)
             case.reason, case.resolution, case.status = reason, '', 'OPEN'
-            case.resolved_at, case.created_at = None, timezone.now()
+            case.resolved_at = None
             case.account_id = order.customer_account_id
         else:
             case = AfterSale(order=order, account_id=order.customer_account_id, reason=reason)
-            case.created_at = timezone.now()
+        case.created_at = opened_at
         case.operator = request.account
         case.client_request_id = request_id
         case.affected_provider_account_ids = scope
         case.affected_segment_ids = addon_segments if addon_only else segments
         case.addon_payment_id = addon_payment_id if addon_only else None
         case.save()
+        if precise_addon_case:
+            # The first insert uses auto_now_add. Keep the same UTC clock for the row and history.
+            if case.created_at != opened_at:
+                AfterSale.objects.filter(pk=case.pk).update(created_at=opened_at)
+            case.created_at = opened_at
         append_history(case)
         if consultation:
             case.history[-1]['consultation_message_id'] = consultation['message_id']
@@ -1702,6 +1719,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         row.status = 'RESOLVED'
         row.operator = request.account
         row.resolved_at = timezone.now()
+        from wallet.money import COIN_HUNDREDTHS
+        precise_addon = row.addon_payment_id is not None and row.addon_payment.coin_units_per_coin == COIN_HUNDREDTHS
+        if precise_addon and row.resolved_at < row.created_at:
+            from .addon_refund import AddonRefundClockBehind
+
+            raise AddonRefundClockBehind()
         append_history(row)
         if priority_guarded and order.is_gift_snapshot:
             row.history[-1]['gift_income_priority_guard'] = 1
@@ -1711,6 +1734,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if evidence:
                 row.history[-1]['income_priority_closure_id'] = evidence.pk
         row.save()
+        if precise_addon:
+            from .addon_payment import verify_receipt
+
+            verify_receipt(row.addon_payment)
         transaction.on_commit(lambda: notify_order_update(order))
         transaction.on_commit(lambda: notify_aftersale_reports(order))
         schedule_aftersale_notices(order, row, resolved=True)

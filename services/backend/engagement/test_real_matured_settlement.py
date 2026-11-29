@@ -2108,6 +2108,139 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(self.ok(self.client.post(payment_path, {}, format='json')), result)
         return order, payment, buyer, recipient, shop, payment_path, result
 
+    @skipUnlessDBFeature('has_select_for_update')
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_addon_case_cannot_cross_its_deadline_while_opening(self):
+        from unittest.mock import Mock
+
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import aftersale_deadline
+        from site_messages.models import AfterSaleOpenNotice
+        from wallet.settlement_clocks import ClockUnavailable
+
+        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon(mixed=True, settlement_hours=2)
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        order.refresh_from_db()
+        deadline = aftersale_deadline(order)
+        payload = {'order_id': order.pk, 'reason': '核对超过原售后截止的开案', 'addon_payment_id': payment.pk,
+                   'affected_provider_account_ids': [payment.intent.provider_id],
+                   'affected_segment_ids': [payment.intent.segment_id], 'client_request_id': 'addon-deadline-race'}
+        observed_before_lock = deadline - timedelta(microseconds=1)
+        self.login(self.admin)
+        with patch('wallet.settlement_clocks.sample', side_effect=ClockUnavailable('隔离时钟暂不可读')):
+            unavailable = self.client.post('/api/admin/aftersales/open-negotiation/', payload, format='json')
+        self.assertEqual(unavailable.status_code, 503, unavailable.data)
+        self.assertFalse(order.aftersales.exists())
+        with mysql_settlement_time(deadline):
+            app_clock = Mock(wraps=timezone)
+            app_clock.now.side_effect = [observed_before_lock, observed_before_lock, deadline]
+            with patch('orders.aftersale.timezone', app_clock):
+                denied = self.client.post('/api/admin/aftersales/open-negotiation/', payload, format='json')
+            self.assertEqual(denied.status_code, 400, denied.data)
+        self.assertFalse(order.aftersales.exists())
+        self.assertFalse(AfterSaleOpenNotice.objects.filter(case__order=order).exists())
+        self.assertFalse(payment.refund_proposals.exists())
+        self.assertEqual(list(Wallet.objects.filter(pk__in=(buyer.pk, recipient.pk, shop.pk)).values_list('balance', flat=True)),
+                         [0, 0, 0])
+
+    @skipUnlessDBFeature('has_select_for_update')
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_timely_precise_addon_case_keeps_the_original_fee_pending_until_next_month(self):
+        from common.mysql_test_support import mysql_settlement_time
+        from console.payroll_calculation import month_bounds
+        from engagement.confirmation import aftersale_deadline, process_order
+        from orders.platform_service_fee_period import fee_period
+        from stores.db import transaction
+
+        original_month = timezone.localdate().replace(day=1)
+        next_month = (original_month + timedelta(days=32)).replace(day=1)
+        boundary, _ = month_bounds(next_month)
+        purchase_at = boundary - timedelta(hours=3)
+        with mysql_settlement_time(purchase_at):
+            self.authorize_platform_service_fee_store()
+            order, payment, buyer, provider_wallet, shop, _, _ = self._buy_precise_addon(mixed=True, settlement_hours=2)
+        with mysql_settlement_time(purchase_at + timedelta(minutes=10)):
+            self.login(self.provider)
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+                'completion_image': flow.screenshot(),
+            }, format='multipart'))
+            self._approve_precise_report(order, self.provider)
+        order.refresh_from_db()
+        opened_at = purchase_at + timedelta(minutes=30)
+        payload = {'order_id': order.pk, 'reason': '跨月核对原加购部分退款', 'addon_payment_id': payment.pk,
+                   'affected_provider_account_ids': [payment.intent.provider_id],
+                   'affected_segment_ids': [payment.intent.segment_id], 'client_request_id': 'month-end-addon-original'}
+        case_path = '/api/admin/aftersales/open-negotiation/'
+        next_period = boundary + timedelta(hours=1)
+        self.assertLess(opened_at, aftersale_deadline(order))
+        self.assertLess(aftersale_deadline(order), next_period)
+        with mysql_settlement_time(opened_at):
+            self.login(self.admin)
+            case = self.ok(self.client.post(case_path, payload, format='json'))
+            opening = order.aftersales.get(pk=case['id'])
+            self.assertEqual(opening.created_at, opened_at)
+            self.assertEqual(opening.history[-1]['created_at'], opening.created_at.isoformat())
+            stem = f'orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+            proposals = '/api/admin/' + stem
+            terms = {'case_id': case['id'], 'case_request_id': payload['client_request_id'],
+                     'request_id': 'month-end-addon-proposal', 'create_only': True, 'coin_units_per_coin': 100,
+                     'amount_raw': 500, 'explanation': '协商退回原付款五店币'}
+            with patch('django.utils.timezone.now', return_value=opened_at - timedelta(seconds=1)):
+                clock_behind = self.client.post(proposals, terms, format='json')
+            self.assertEqual(clock_behind.status_code, 503, clock_behind.data)
+            self.assertFalse(payment.refund_proposals.exists())
+        with mysql_settlement_time(next_period):
+            process_order(order.pk)
+            order.refresh_from_db()
+            self.assertIsNone(order.settled_at)
+            self.assertFalse(payment.settlements.exists())
+            self.assertFalse(order.platform_service_fees.exists())
+            self.assertEqual(fee_period(original_month)['net_coin_hundredths'], 0)
+            self.assertEqual(fee_period(next_month)['net_coin_hundredths'], 0)
+            self.assertEqual(self.ok(self.client.post(case_path, payload, format='json'))['id'], case['id'])
+            proposal = self.ok(self.client.post(proposals, terms, format='json'))
+            decision = f'/api/orders/{stem}{proposal["id"]}/'
+            for user in (self.boss, self.provider):
+                self.login(user)
+                self.ok(self.client.post(decision, {'accepted': True}, format='json'))
+            self.login(self.admin)
+            execute = f'{proposals}{proposal["id"]}/execute/'
+            with patch('orders.addon_refund._execution_receipt', return_value=None):
+                broken = self.client.post(execute, {}, format='json')
+            self.assertEqual(broken.status_code, 400, broken.data)
+            self.assertFalse(payment.refund_records.exists())
+            self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 0)
+            receipt = self.ok(self.client.post(execute, {}, format='json'))['execution_receipt']
+            self.assertEqual((receipt['wallet_amount'], receipt['executed_at']), (500, next_period))
+            self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {
+                'resolution': '已沿原加购付款退回'}, format='json'))
+            rejected = self.client.post(case_path, {**payload, 'client_request_id': 'month-end-addon-too-late'}, format='json')
+            self.assertEqual(rejected.status_code, 400, rejected.data)
+            self.assertFalse(order.platform_service_fees.exists())
+        with mysql_settlement_time(next_period + timedelta(seconds=1)):
+            process_order(order.pk)
+            order.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+            fee = order.platform_service_fees.get(payment=payment.buyer_transaction)
+            self.assertEqual((fee.net_original_coin_hundredths, fee.fee_coin_hundredths), (3500, 35))
+            self.assertEqual((Wallet.objects.get(pk=buyer.pk).balance, Wallet.objects.get(pk=provider_wallet.pk).balance,
+                              Wallet.objects.get(pk=shop.pk).balance), (500, 4615, 185))
+            old_fees, next_fees = fee_period(original_month), fee_period(next_month)
+            self.assertEqual((old_fees['net_coin_hundredths'], next_fees['net_coin_hundredths'],
+                              next_fees['reversed_coin_hundredths']), (0, 50, 0))
+            self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+            with transaction.atomic():
+                Order.objects.filter(pk=order.pk).update(service_aftersale_hours=0)
+                self.assertNotEqual(self.client.post(execute, {}, format='json').data['code'], 0)
+                transaction.set_rollback(True)
+
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_mixed_addon_returns_original_principal_and_posts_net_income(self):

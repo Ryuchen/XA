@@ -23,6 +23,12 @@ class AddonRefundProposalConflict(APIException):
     status_code = 409
 
 
+class AddonRefundClockBehind(APIException):
+    status_code = 503
+    default_detail = '退款记录时钟暂未同步，可按原请求编号重试'
+    default_code = 'addon_refund_clock_behind'
+
+
 def _responsibilities_locked(order, payment):
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.count() >= 3:
@@ -78,6 +84,11 @@ def _locked(order_id, payment_id, *, case_id=None, expected_case_request_id=None
                .filter(pk=payment_id, intent__order=order).first())
     if not payment or not case:
         raise ValidationError('加购或适用的售后记录不存在')
+    if payment.coin_units_per_coin == COIN_HUNDREDTHS:
+        from .precise_addon import timely_case_opening
+
+        if not timely_case_opening(order, case.created_at):
+            raise ValidationError('原加购售后开案时间不在适用期限内')
     from .addon_payment import requires_precise_refund_receipt, verify_receipt
     if requires_precise_refund_receipt(payment):
         verify_receipt(payment)
@@ -677,11 +688,15 @@ class StaffAddonRefundProposalView(APIView):
                 refresh_delivered(current)
         from .addon_refund_cross_plan import capture as capture_cross_plan
         cross_plan = capture_cross_plan(order, payment, people)
+        if units == COIN_HUNDREDTHS and timezone.now() < case.created_at:
+            raise AddonRefundClockBehind()
         proposal = OrderAddonRefundProposal.objects.create(payment=payment, case=case,
             case_opened_at=case.created_at, case_request_id=case.client_request_id,
             created_by=request.account, request_id=request_id, amount=amount,
             source_plan=_source_plan(payment, amount), cross_pending_plan=cross_plan,
             precise_pending_plan=precise_plan, explanation=explanation)
+        if units == COIN_HUNDREDTHS and proposal.created_at < case.created_at:
+            raise AddonRefundClockBehind()
         OrderAddonRefundParticipant.objects.bulk_create([OrderAddonRefundParticipant(proposal=proposal, **person)
                                                         for person in people])
         OrderAddonRefundDecision.objects.bulk_create(
@@ -773,6 +788,8 @@ class UserAddonRefundProposalView(APIView):
                 or proposal.amount > _remaining(payment)
                 or proposal.source_plan != _source_plan(payment, proposal.amount)):
             raise ValidationError('加购退款金额已变化，请联系客服')
+        if payment.coin_units_per_coin == COIN_HUNDREDTHS and proposal.created_at < case.created_at:
+            raise ValidationError('原加购退款方案登记早于工单，待核对')
         from .precise_addon import (cash_refund_terms_digest, has_other_paid_addons, pending_refund_deductions,
                                     refundable, verify_pending_plan)
         plan = verify_pending_plan(proposal)
@@ -792,7 +809,11 @@ class UserAddonRefundProposalView(APIView):
         require_current(proposal, saved)
         from .points_transfer_zero_addon_settlement import guard_unpaid_participants_locked
         guard_unpaid_participants_locked(payment, saved)
-        decision.accepted, decision.decided_at, decision.cash_terms_digest = accepted, timezone.now(), terms_digest
+        decided_at = timezone.now()
+        if payment.coin_units_per_coin == COIN_HUNDREDTHS and (decided_at < proposal.created_at
+                or proposal.decisions.filter(decided_at__gt=decided_at).exists()):
+            raise AddonRefundClockBehind()
+        decision.accepted, decision.decided_at, decision.cash_terms_digest = accepted, decided_at, terms_digest
         decision.save(update_fields=['accepted', 'decided_at', 'cash_terms_digest'])
         if not accepted:
             proposal.status = 'REJECTED'

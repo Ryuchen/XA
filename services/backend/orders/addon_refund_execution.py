@@ -590,6 +590,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     if (not proposal or proposal.status != 'ACCEPTED' or proposal.case_opened_at != case.created_at
             or proposal.case_request_id != case.client_request_id):
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
+    if payment.coin_units_per_coin == COIN_HUNDREDTHS and proposal.created_at < case.created_at:
+        raise ValidationError('原加购退款方案登记早于工单，待核对')
     from .precise_addon import pending_refund_deductions, uses_raw_deductions, verify_pending_plan
     precise_pending = verify_pending_plan(proposal)
     precise_cross = uses_raw_deductions(precise_pending)
@@ -608,8 +610,13 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         raise ValidationError('退款方案尚未获得双方同意或售后已变化')
     strict_precise = mixed_precise or precise_pending is not None
     if strict_precise:
+        from .addon_refund import AddonRefundClockBehind
         from .precise_addon import verify_precise_refund_decisions
-        verify_precise_refund_decisions(proposal, decisions, before=timezone.now())
+
+        observed_at = timezone.now()
+        if proposal.accepted_at and observed_at < proposal.accepted_at:
+            raise AddonRefundClockBehind()
+        verify_precise_refund_decisions(proposal, decisions, before=observed_at)
     from .addon_refund import _participants
     saved = [{'account_id': row.account_id, 'basis': row.basis, 'burden': row.burden, 'excess_burden': row.excess_burden,
               'share_plan': row.share_plan} for row in participants]
@@ -1268,6 +1275,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                     funding_facts(refund, receipt_id=None)
             except DjangoValidationError as exc:
                 raise ValidationError('无到账加购退款资金事实待核对') from exc
+    if source_units == COIN_HUNDREDTHS:
+        verify_precise_execution(refund)
     from site_messages.addon_refund_notice import record_all as record_refund_notices
     record_refund_notices(refund)
     if order.settled_at:
