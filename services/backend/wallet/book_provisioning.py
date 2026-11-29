@@ -2,6 +2,7 @@
 
 from django.conf import settings
 from django.core.management.base import CommandError
+from django.db.models import F
 
 from stores.context import current_store
 from stores.db import connection, transaction
@@ -55,14 +56,20 @@ def initialize_wallet_book(expected_units, admin_username):
 
     with transaction.atomic():
         try:
-            paused, _ = lock_wallet_book_gate(exclusive=True)
+            paused, pause_request_id = lock_wallet_book_gate(exclusive=True)
         except WalletBookGateUnavailable as exc:
             raise CommandError('本店钱包门禁待核对') from exc
-        if paused or WalletBookPause.objects.exists():
-            raise CommandError('已有钱包停写或换算凭证，不能按新店初始化')
+        if paused:
+            raise CommandError('钱包仍在停写，须先按原请求恢复')
         original = configured.select_for_update().first()
         if original and original.value != str(COIN_HUNDREDTHS):
             raise CommandError('原记账单位已登记，须先核对原初始化凭证')
+        pauses = WalletBookPause.objects.all()
+        if (pause_request_id or pauses.exists()) and (
+                not original or not pauses.filter(pk=pause_request_id).exists()
+                or pauses.exclude(resumed_at__gte=F('created_at'), resumed_coin_units=expected_units,
+                                  conversion_result__isnull=True).exists()):
+            raise CommandError('钱包停写或换算凭证待核对，不能继续新店初始化')
         wallets = Wallet.objects.all()
         system = _system_wallet(wallets)
         if (not system or wallets.exclude(balance=0, frozen_amount=0, total_recharge=0, total_gift=0).exists()

@@ -19,8 +19,8 @@ from stores.models import Store, StoreDomain
 from stores.provision_claim import reserve_claim
 from stores.provisioning import _initialize_store_data
 from wallet.book_write_gate import WalletBookWritePaused
-from wallet.models import SystemConfig, Transaction, Wallet, WalletBookWriteGate, WALLET_COIN_UNITS_KEY
-from wallet.precision_upgrade import pause_wallet_writes
+from wallet.models import SystemConfig, Transaction, Wallet, WalletBookPause, WalletBookWriteGate, WALLET_COIN_UNITS_KEY
+from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
 from wallet.services import get_wallet
 
 
@@ -144,6 +144,26 @@ class WalletBookProvisioningTests(TransactionTestCase):
         with store_context(self.store):
             self.assertFalse(ClubAccount.objects.exists())
             self.assertEqual(Wallet.objects.count(), 1)
+            system_wallet = Wallet.objects.get(user__username=settings.PLATFORM_SYSTEM_USERNAME)
+        with self.assertRaisesMessage(CommandError, '停写'):
+            self.initialize()
+        with store_context(self.store):
+            self.assertTrue(resume_wallet_writes('pause-before-first-admin', expected_coin_units=100))
+            pause = WalletBookPause.objects.get(pk='pause-before-first-admin')
+            self.assertEqual(pause.resumed_coin_units, 100)
+            WalletBookPause.objects.filter(pk=pause.pk).update(resumed_coin_units=10)
+        with self.assertRaisesMessage(CommandError, '停写'):
+            self.initialize()
+        with store_context(self.store):
+            self.assertFalse(ClubAccount.objects.exists())
+            WalletBookPause.objects.filter(pk=pause.pk).update(resumed_coin_units=100)
+        self.initialize()
+        self.assertEqual(self.store.status, Store.Status.CONFIGURING)
+        with store_context(self.store):
+            self.assertEqual(WalletBookPause.objects.get(pk=pause.pk).resumed_at, pause.resumed_at)
+            self.assertEqual(Wallet.objects.get(user__username=settings.PLATFORM_SYSTEM_USERNAME).pk, system_wallet.pk)
+            admin = ClubAccount.objects.get(username='wallet-bootstrap-admin')
+            self.assertEqual(Wallet.objects.get(account=admin).coin_units_per_coin, 100)
 
     def test_legacy_reservation_retains_its_unit_when_switches_are_enabled_before_retry(self):
         with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
