@@ -14,6 +14,7 @@ from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import Wallet
+from wallet.money import LEGACY_COIN_UNITS
 
 from .financial_lock import lock_order_money
 from .models import NegotiationProposal
@@ -183,6 +184,8 @@ def prepare_locked(case_id, proposal_id, *, operator):
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         from .points_transfer_refund_preview import preview_locked as transfer_preview
         calculated = transfer_preview(case.pk, refund_equivalent_units=proposal.refund_units)
+        if calculated['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS:
+            raise ValidationError('积分转单退款暂不支持本店钱包记账单位')
     else:
         calculated = preview_locked(case.pk, refund_equivalent_units=proposal.refund_units)
     if (calculated['provider_terms'] != proposal.provider_terms

@@ -4,6 +4,8 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.money import LEGACY_COIN_UNITS
+
 from .financial_lock import lock_order_money
 from .models import (AfterSale, Order, OrderParticipationSegment, OrderPointsFundingAllocation,
                      OrderPointsFundingReleaseEvidence, PointsNegotiationPosting)
@@ -142,6 +144,8 @@ def available_for_order(order):
                     return False
                 from .points_transfer_refund_preview import preview_locked
                 preview = preview_locked(case.pk, refund_equivalent_units=10)
+            if preview['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS:
+                return False
             return not formal_transfer or 1 <= len(preview['provider_terms']) <= 2
         except (ValidationError, Order.DoesNotExist):
             return False

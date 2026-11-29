@@ -14,7 +14,8 @@ from rest_framework.exceptions import ValidationError
 from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
-from wallet.models import Transaction, Wallet
+from wallet.models import Transaction, Wallet, new_wallet_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import (AfterSale, Order, OrderParticipationSegment, OrderSegmentSettlementManifest,
                      OrderPointsTransferFundingRevision)
 from .points_checkout_test import require_isolated_checkout, settlement_enabled
@@ -205,30 +206,40 @@ def preview_locked(case_id, *, refund_equivalent_units):
                                         original_price_weights={pk: weights[pk] for pk in scope})
     except RefundCalculationError as exc:
         raise ValidationError(str(exc)) from exc
+    try:
+        recovery_units = new_wallet_coin_units(using=order._state.db)
+    except ValueError as exc:
+        raise ValidationError('本店钱包记账单位待核对') from exc
     terms, recoveries = [], []
     for pk in sorted(scope):
         amount, original_income = burden.amounts[pk], income.get(pk, 0)
-        pending = min(original_income, amount)
         wallets = list(Wallet.objects.select_for_update().filter(
             Q(account_id=pk) | Q(user_id=assignments[pk].provider_id)).order_by('pk'))
         if len(wallets) > 1 or (wallets and (not wallets[0].is_active or wallets[0].balance < 0
                 or wallets[0].account_id not in (None, pk)
                 or wallets[0].user_id not in (None, assignments[pk].provider_id))):
             raise ValidationError('陪玩钱包归属或余额待核对')
-        available = wallets[0].balance if wallets else 0
-        wallet = min(amount - pending, available)
-        deposit = min(amount - pending - wallet, profiles[pk].deposit_paid)
+        if wallets and wallets[0].coin_units_per_coin != recovery_units:
+            raise ValidationError('陪玩钱包与本店记账单位待核对')
+        try:
+            paid_deposit = convert_coin_units(profiles[pk].deposit_paid_hundredths, COIN_HUNDREDTHS, recovery_units)
+        except ValueError as exc:
+            raise ValidationError('陪玩押金与本店记账单位待核对') from exc
+        pending = convert_coin_units(min(original_income, amount), LEGACY_COIN_UNITS, recovery_units)
+        external = convert_coin_units(max(amount - original_income, 0), LEGACY_COIN_UNITS, recovery_units)
+        wallet = min(external, wallets[0].balance if wallets else 0)
+        deposit = min(external - wallet, paid_deposit)
         terms.append({'account_id': pk, 'original_income_units': original_income, 'burden_units': amount,
                       'retained_units': max(original_income - amount, 0), 'additional_units': max(amount - original_income, 0)})
         recoveries.append({'account_id': pk, 'pending_units': pending, 'wallet_units': wallet,
-                           'deposit_units': deposit, 'shortfall_units': amount - pending - wallet - deposit})
+                           'deposit_units': deposit, 'shortfall_units': external - wallet - deposit})
     original_funding = original.funding
     post = funding_after_refund(principal_units=original_funding.principal_units, gift_units=original_funding.gift_units,
         compensation_units=original_funding.compensation_units, returned_prepaid_units=sources.prepaid_units,
         returned_gift_units=sources.gift_units, returned_compensation_units=sources.compensation_units,
         provider_income_units=original_funding.provider_income_units,
-        pending_deduction_units=sum(row['pending_units'] for row in recoveries),
-        provider_external_units=sum(row['wallet_units'] + row['deposit_units'] + row['shortfall_units'] for row in recoveries),
+        pending_deduction_units=sum(row['burden_units'] - row['additional_units'] for row in terms),
+        provider_external_units=sum(row['additional_units'] for row in terms),
         inviter_rate=order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0,
         allocated_units=funding.allocated, rounding_reserved_units=burden.rounding_to_store_units)
     if has_paid_addons:
@@ -238,15 +249,16 @@ def preview_locked(case_id, *, refund_equivalent_units):
         segment_income = {line.segment_id: line.income for line in original.segments.segments}
         for line in original.segments.segments:
             retained[line.account_id] += line.income
-        for recovery in recoveries:
-            retained[recovery['account_id']] -= recovery['pending_units']
+        for term in terms:
+            pending = term['burden_units'] - term['additional_units']
+            retained[term['account_id']] -= pending
             affected = [line.segment_id for line in original.segments.segments
-                        if line.account_id == recovery['account_id'] and by_segment[line.segment_id].started_at
+                        if line.account_id == term['account_id'] and by_segment[line.segment_id].started_at
                         and (not selected_segments or line.segment_id in selected_segments)]
-            if recovery['pending_units'] and len(affected) != 1:
+            if pending and len(affected) != 1:
                 raise ValidationError('加购退款后的主单扣减须明确唯一履约段')
-            if recovery['pending_units']:
-                segment_income[affected[0]] -= recovery['pending_units']
+            if pending:
+                segment_income[affected[0]] -= pending
         if any(value < 0 for value in retained.values()):
             raise ValidationError('退款后的逐人收益异常')
         try:
@@ -266,6 +278,7 @@ def preview_locked(case_id, *, refund_equivalent_units):
         'points_hundredths': assets.point_hundredths, 'returned_prepaid_units': sources.prepaid_units,
         'returned_gift_units': sources.gift_units, 'returned_compensation_units': sources.compensation_units,
         'is_final': assets.is_final, 'provider_terms': terms, 'provider_recovery_preview': recoveries,
+        'provider_recovery_coin_units_per_coin': recovery_units,
         'rounding_to_store_units': burden.rounding_to_store_units, 'original_required_units': funding.required,
         'conditional_funding_if_recovered': asdict(post),
         'conditional_release_parts': [asdict(part) for part in releases],

@@ -733,13 +733,17 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 0, 'data': precise_negotiation.project_amounts(result, None, api_units=api_units,
                 amount_fields=('refund_units',), row_field='providers',
                 row_amount_fields=('pending_income_units', 'wallet_units', 'deposit_units', 'shortfall_units'))})
-        if units != LEGACY_COIN_UNITS:
-            raise serializers.ValidationError('协商金额单位待核对')
         from .points_service_payment import needs_integrated_processing
-        if needs_integrated_processing(order):
-            from .models import OrderOriginalShareTransfer
-            if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
-                if order.refund_records.exists():
+        from .models import OrderOriginalShareTransfer
+        integrated = needs_integrated_processing(order)
+        transferred = integrated and OrderOriginalShareTransfer.objects.filter(
+            previous_segment__attribution__order=order).exists()
+        followup = transferred and order.refund_records.exists()
+        if units != LEGACY_COIN_UNITS and (units != COIN_HUNDREDTHS or not transferred or followup):
+            raise serializers.ValidationError('协商金额单位待核对')
+        if integrated:
+            if transferred:
+                if followup:
                     if order.refund_records.count() == 2:
                         from .points_third_refund_preview import preview_locked, available_for_case
                     else:
@@ -765,19 +769,34 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from .points_negotiation_termination import main_refund_preview_capability
                 from .refunds import authorized_refund
                 from wallet.refund_recovery_order import enabled as deposit_recovery_enabled
-                calculated = preview_locked(case.pk, refund_equivalent_units=requested)
-                providers = [{'account_id': item['account_id'], 'pending_income_units': item['pending_units'],
-                              'wallet_units': item['wallet_units'], 'deposit_units': item['deposit_units'],
-                              'shortfall_units': item['shortfall_units']} for item in calculated['provider_recovery_preview']]
+                try:
+                    equivalent = convert_coin_units(requested, units, LEGACY_COIN_UNITS)
+                except ValueError as exc:
+                    raise serializers.ValidationError('协商金额无法按原付款单位核对') from exc
+                calculated = preview_locked(case.pk, refund_equivalent_units=equivalent)
+                recovery_units = calculated['provider_recovery_coin_units_per_coin']
+                if units == COIN_HUNDREDTHS and units != recovery_units:
+                    raise serializers.ValidationError('协商金额单位待核对')
+                # The original agreement can still be displayed in legacy units.
+                # Sufficiency and execution decisions always use the exact amounts.
+                factor = recovery_units // units
+                recovery = calculated['provider_recovery_preview']
+                providers = [{'account_id': item['account_id'], 'pending_income_units': item['pending_units'] // factor,
+                              'wallet_units': item['wallet_units'] // factor, 'deposit_units': item['deposit_units'] // factor,
+                              'shortfall_units': item['shortfall_units'] // factor} for item in recovery]
                 check_required, path_enabled = main_refund_preview_capability(order, case)
                 available = path_enabled and authorized_refund(request.account)
                 sufficient = calculated['estimated_sufficient']
-                needs_deposit = any(row['deposit_units'] for row in providers)
+                needs_deposit = any(row['deposit_units'] for row in recovery)
                 executable = available and sufficient and (not needs_deposit or deposit_recovery_enabled())
                 result = {'providers': providers, 'book_amounts_sufficient': sufficient, 'calculated_at': timezone.now(),
-                    'executable': executable, 'read_only_points': not available, 'refund_units': requested,
-                    'refund_coin_units': calculated['coin_units'], 'refund_points_hundredths': calculated['points_hundredths']}
-                if check_required:
+                    'executable': executable, 'read_only_points': not available, 'coin_units_per_coin': units,
+                    'refund_units': requested,
+                    'refund_coin_units': convert_coin_units(calculated['coin_units'], LEGACY_COIN_UNITS, units),
+                    'refund_points_hundredths': calculated['points_hundredths']}
+                if factor != 1:
+                    result['provider_recovery_display_only'] = True
+                if check_required or recovery_units == COIN_HUNDREDTHS:
                     result['execution_check_required'] = True
                 if check_required and len(providers) > 2:
                     message = '当前转单首退最多支持两名受影响陪玩，请核对售后范围'
