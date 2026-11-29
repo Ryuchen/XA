@@ -182,6 +182,12 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertEqual(own['affected_provider_account_ids'], [self.provider.pk])
             self.assertTrue(own['completed_followup_supported'])
             self.assertNotIn(OPENING_KEY, own['history'][-1])
+            with transaction.atomic():
+                saved = order.aftersales.get()
+                order.aftersales.update(history=[*saved.history[:-1], {**saved.history[-1], OPENING_KEY: 'invalid'}])
+                rejected = self.boss.post(order_url + 'aftersale/', opening, format='json')
+                self.assertEqual(rejected.status_code, 409, rejected.data)
+                transaction.set_rollback(True)
             self.ok(self.admin.post(f'/api/admin/aftersales/{own["id"]}/resolve/',
                                     {'resolution': '客服已沟通，原轮次未退款'}, format='json'))
             original = {**opening, **staff_scope, 'client_request_id': str(uuid4())}
@@ -199,6 +205,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertFalse(process_order(order_id))
                 damaged_history = [*saved.history[:-1], {**saved.history[-1], OPENING_KEY: 'invalid'}]
                 order.aftersales.update(history=damaged_history)
+                rejected = self.admin.post(staff_open, original, format='json')
+                self.assertEqual(rejected.status_code, 409, rejected.data)
                 rejected = self.admin.get(path + 'negotiation-preview/', terms)
                 self.assertEqual(rejected.status_code, 400, rejected.data)
                 order.aftersales.update(history=saved.history)

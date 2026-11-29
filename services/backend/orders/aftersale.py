@@ -35,6 +35,17 @@ def append_history(row):
     row.history = [*row.history, entry]
 
 
+def _completed_opening_conflict(order, case):
+    from .precise_discount_aftersale import needs_opening_evidence, verified_completed_opening
+
+    if (case.addon_payment_id is None
+            and needs_opening_evidence(order, case, case.created_at, case.client_request_id)
+            and not verified_completed_opening(order, case, case.created_at, case.client_request_id)):
+        return Response({'code': 409, 'errorCode': 'AFTERSALE_OPENING_REVIEW',
+                         'msg': '原售后开案凭证待核对，请保留原请求编号'}, status=409)
+    return None
+
+
 def notify_aftersale_reports(order):
     """Refresh report-only reviewers when a case changes the settlement context."""
     try:
@@ -233,7 +244,9 @@ class AfterSaleView(APIView):
         requested_segments = normalize_scope(request.data.get('affected_segment_ids'))
         existing = order.aftersales.first()
         if existing:
-            original = next((item for item in existing.history if request_id and item.get('client_request_id') == request_id), None)
+            history = existing.history if isinstance(existing.history, list) else []
+            original = next((item for item in history if isinstance(item, dict)
+                             and request_id and item.get('client_request_id') == request_id), None)
             if not original and request_id and existing.client_request_id == request_id:
                 original = {'reason': existing.reason, 'affected_provider_account_ids': existing.affected_provider_account_ids}
             if original:
@@ -245,6 +258,9 @@ class AfterSaleView(APIView):
                 if existing.client_request_id != request_id:
                     return Response({'code':409, 'errorCode':'AFTERSALE_REQUEST_PREVIOUS',
                                      'msg':'原售后申请已处理，当前已有更新的记录，请查看售后历史。'}, status=409)
+                conflict = _completed_opening_conflict(order, existing)
+                if conflict is not None:
+                    return conflict
                 return Response({'code': 0, 'data': AfterSaleSerializer(existing).data, 'msg': '售后已提交'})
             if existing.status == 'OPEN':
                 if (existing.reason == reason and (scope is None or existing.affected_provider_account_ids == scope)
@@ -252,6 +268,9 @@ class AfterSaleView(APIView):
                     if request_id and request_id != existing.client_request_id:
                         return Response({'code':409, 'errorCode':'AFTERSALE_ALREADY_OPEN',
                                          'msg':'已有售后处理中，请使用原请求编号重试或查看已有申请。'}, status=409)
+                    conflict = _completed_opening_conflict(order, existing)
+                    if conflict is not None:
+                        return conflict
                     return Response({'code': 0, 'data': AfterSaleSerializer(existing).data, 'msg': '售后已提交'})
                 return Response({'code':409, 'errorCode':'AFTERSALE_ALREADY_OPEN',
                                  'msg':'已有售后处理中。本次说明未提交，请查看已有申请，或联系客服补充说明。'}, status=409)
@@ -1320,7 +1339,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if context is not None:
             from chat.aftersale_context import verify_order
             consultation = verify_order(context, order, scope, actor=actor)
-        prior = next((entry for entry in case.history if entry.get('client_request_id') == request_id), None) if case else None
+        if case and case.client_request_id == request_id:
+            conflict = _completed_opening_conflict(order, case)
+            if conflict is not None:
+                return conflict
+        history = case.history if case and isinstance(case.history, list) else []
+        prior = next((entry for entry in history if isinstance(entry, dict) and entry.get('client_request_id') == request_id), None)
         if prior:
             segments_changed = ((addon_payment_id is not None or requested_segments is not None)
                                 and prior.get('affected_segment_ids') != requested_segments)
