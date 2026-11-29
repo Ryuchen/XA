@@ -37,7 +37,14 @@ def append_history(row):
 
 def _completed_opening_conflict(order, case):
     from .precise_discount_aftersale import needs_opening_evidence, verified_completed_opening
+    from .points_native_transfer_refund import applies as native_transfer_refund, verify_opening
 
+    if case.addon_payment_id is None and native_transfer_refund(order):
+        try:
+            verify_opening(order, case)
+        except serializers.ValidationError:
+            return Response({'code': 409, 'errorCode': 'AFTERSALE_OPENING_REVIEW',
+                             'msg': '原售后开案凭证待核对，请保留原请求编号'}, status=409)
     if (case.addon_payment_id is None
             and needs_opening_evidence(order, case, case.created_at, case.client_request_id)
             and not verified_completed_opening(order, case, case.created_at, case.client_request_id)):
@@ -240,6 +247,10 @@ class AfterSaleView(APIView):
         order = get_object_or_404(self.customer_orders(request).select_for_update(), pk=order_id)
         reason = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data.get('reason'))
         request_id = serializers.CharField(max_length=64, allow_blank=True).run_validation(request.data.get('client_request_id',''))
+        from .points_native_transfer_refund import applies as native_transfer_refund, remember_opening
+        native = native_transfer_refund(order)
+        if native and (not request_id or request_id != request_id.strip()):
+            raise serializers.ValidationError('请输入原售后请求编号')
         scope = normalize_scope(request.data.get('affected_provider_account_ids'))
         requested_segments = normalize_scope(request.data.get('affected_segment_ids'))
         existing = order.aftersales.first()
@@ -347,6 +358,8 @@ class AfterSaleView(APIView):
         append_history(row)
         if opening_clock:
             precise_discount_aftersale.append_opening_evidence(row, opening_clock)
+        elif native and opened_at is not None:
+            remember_opening(row)
         # Preserve the submitted scope independently of the resolved scope:
         # omission can select the entire order or infer accounts from segments.
         row.history[-1]['request_provider_account_ids'] = normalize_scope(request.data.get('affected_provider_account_ids'))
@@ -458,14 +471,19 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     points_followup_execution = endpoint_available(latest.points_terms.prior_refund_id)
             from .precise_negotiation import applies as precise_applies
             from .legacy_negotiation_wallet import uses_current_proposal_api
+            from .points_native_transfer_refund import applies as native_transfer_refund
             from wallet.money import COIN_HUNDREDTHS
+            native = native_transfer_refund(case.order)
+            first_points_execution = (points_pending and not followup
+                and (not native or (latest and latest.status == 'ACCEPTED'))
+                and points_termination_available(case.order, refund_units=latest.refund_units if native and latest else None))
             return Response({'code':0, 'data':{'version':version,
                 **({'coin_units_per_coin': COIN_HUNDREDTHS} if precise_applies(case.order)
-                    or uses_current_proposal_api(case.order) else {}),
+                    or uses_current_proposal_api(case.order) or native else {}),
                 'proposal':proposals.serialize(latest, actor=request.account, staff=True) if latest else None,
                 'followup_preview_only':followup_only,
                 'execution_available':bool(not followup_only and authorized_refund(request.account) and
-                    (points_followup_execution or (points_pending and not followup and points_termination_available(case.order))
+                    (points_followup_execution or first_points_execution
                      or (not points_pending and
                      getattr(settings, 'NEGOTIATION_REFUND_EXECUTION_ENABLED', False))))}})
         data = request.data
@@ -575,13 +593,23 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from .points_transfer_refund_preview import agreement_available_for_order, preview_locked
                 from .points_negotiation_termination import available_for_order
                 from .refunds import authorized_refund
+                from .points_native_transfer_refund import applies as native_transfer_refund, executable as native_executable
+                native = native_transfer_refund(order)
+                if native:
+                    from wallet.money import COIN_HUNDREDTHS
+                    units = serializers.IntegerField().run_validation(request.query_params.get('coin_units_per_coin'))
+                    requested = precise_negotiation.request_amount(order, requested, units, api_units=COIN_HUNDREDTHS)
                 calculated = preview_locked(case.pk, refund_equivalent_units=requested)
                 can_execute = authorized_refund(request.account) and available_for_order(order, refund_units=requested)
-                can_agree = agreement_available_for_order(order)
-                return Response({'code': 0, 'data': {'refund_units': requested,
+                can_agree = agreement_available_for_order(order) and (not native or native_executable(calculated))
+                result = {'refund_units': requested,
                     'refund_coin_units': calculated['coin_units'], 'refund_points_hundredths': calculated['points_hundredths'],
                     'provider_terms': calculated['provider_terms'], 'rounding_to_store_units': calculated['rounding_to_store_units'],
-                    'read_only': not can_agree, 'agreement_available': can_agree, 'execution_available': can_execute},
+                    'read_only': not can_agree, 'agreement_available': can_agree, 'execution_available': can_execute}
+                if native:
+                    result = precise_negotiation.project_amounts(result, calculated['precise_basis'],
+                        amount_fields=('refund_units', 'refund_coin_units', 'rounding_to_store_units'))
+                return Response({'code': 0, 'data': result,
                     'msg': ('等待双方确认后由授权客服处理' if can_execute else
                             '退款尚未开放' if can_agree else '仅供核对，转单后的积分协商确认和退款尚未开放')})
             from .points_business_access import permits as points_permits
@@ -1014,13 +1042,25 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                                    and not completed_followup_execution_enabled())))))),
                                               'zero_execution_enabled':getattr(settings, 'NEGOTIATION_ZERO_EXECUTION_ENABLED', False)}})
         from .negotiation_execution import execution_response, parse_execution_request
-        proposal_id, request_id = parse_execution_request(data, post=request.method == 'POST')
         initial = self.get_object()
+        from .points_native_transfer_refund import applies as native_transfer_refund
+        native_refund = native_transfer_refund(initial.order)
+        proposal_id, request_id = parse_execution_request(data, post=request.method == 'POST', amount_confirmation=native_refund)
         from .points_service_payment import needs_integrated_processing
         from .points_negotiation_termination import enabled as points_termination_enabled
         points_order = needs_integrated_processing(initial.order)
         if points_order:
-            from .models import NegotiationProposal, PointsZeroFollowupTermination
+            from .models import NegotiationProposal, PointsNegotiationPosting, PointsZeroFollowupTermination
+            from .points_native_transfer_refund import NativeRefundRequestConflict, verify_requested_amount
+            if native_refund:
+                original = PointsNegotiationPosting.objects.filter(proposal__case=initial, operator_id=request.account.pk,
+                    termination_processed_at__isnull=False, points_refund__refund__client_request_id=request_id).first()
+                if original and original.proposal_id != proposal_id:
+                    raise NativeRefundRequestConflict('该请求编号已用于原退款方案，请使用原内容重试。')
+                native_proposal = NegotiationProposal.objects.filter(pk=proposal_id, case=initial).first()
+                if not native_proposal:
+                    raise serializers.ValidationError('原退款方案不属于当前售后')
+                verify_requested_amount(native_proposal, data, recorded_request_id=request_id if original else None)
             zero_proposal = NegotiationProposal.objects.filter(pk=proposal_id, case=initial, refund_units=0).first()
             if zero_proposal:
                 from .points_zero_followup import execute_locked, verify_record_locked
@@ -1142,7 +1182,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 points_readback = PointsNegotiationPosting.objects.filter(proposal_id=proposal_id,
                     proposal__case=initial).exists()
         if points_order and (points_termination_enabled() or points_readback):
-            from .models import PointsNegotiationPosting, PointsNegotiationTerms
+            from .models import PointsNegotiationTerms
             from .points_negotiation_termination import (execute_and_terminate as execute_points,
                 execution_response as points_execution_response, verify_termination_locked)
             is_points_followup = PointsNegotiationTerms.objects.filter(proposal_id=proposal_id,
@@ -1198,7 +1238,9 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     if transferred:
                         existing = PointsNegotiationPosting.objects.filter(proposal_id=proposal_id,
                                                                             proposal__case=initial).exists()
-                        if not transfer_endpoint_enabled() or (not existing and not available_for_order(initial.order)):
+                        agreed_units = native_proposal.refund_units if native_refund else None
+                        if not transfer_endpoint_enabled() or (
+                                not existing and not available_for_order(initial.order, refund_units=agreed_units)):
                             raise serializers.ValidationError('转单后的积分退款结案暂未开放')
                     receipt = execute_points(initial.pk, proposal_id, operator=request.account,
                                              legacy_operator=request.legacy_user, request_id=request_id,
@@ -1230,6 +1272,11 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         require_followup_request_locked(receipt, request_id)
                     if receipt.operator_id != request.account.pk or receipt.points_refund.refund.client_request_id != request_id:
                         raise serializers.ValidationError('退款操作凭证不匹配，请联系原经办人核对')
+                    if native_refund:
+                        from .refunds import current_refund_staff
+                        current_refund_staff(request.account)
+                        if receipt.points_refund.refund.operator_id != getattr(request.legacy_user, 'pk', None):
+                            raise serializers.ValidationError('退款操作凭证不匹配，请联系原经办人核对')
                     if is_points_followup:
                         if transferred_followup:
                             from .models import PointsRefundRoundEvidence
@@ -1621,10 +1668,15 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if requested_segments is not None or returned:
                 from .addon_refund import resolve_case_segments_locked
                 addon_segments = resolve_case_segments_locked(order, payment, scope, requested_segments)
+        from .points_native_transfer_refund import applies as native_transfer_refund
+        native_transfer_case = segments is not None and native_transfer_refund(order)
         completed_transfer_case = False
         if order.status == Order.Status.COMPLETED and segments is not None and not order.settled_at:
-            deadline = aftersale_deadline(order)
-            completed_transfer_case = bool(deadline and timezone.now() < deadline)
+            if native_transfer_case:
+                completed_transfer_case = True
+            else:
+                deadline = aftersale_deadline(order)
+                completed_transfer_case = bool(deadline and timezone.now() < deadline)
         completed_points_continuation = False
         if order.status == Order.Status.COMPLETED and not addon_only and not order.settled_at:
             from .points_zero_followup import applies as points_zero_applies
@@ -1730,6 +1782,16 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if opening_clock is None:
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
             opened_at = opening_clock.at
+        elif native_transfer_case:
+            from wallet.settlement_clocks import ClockUnavailable
+            from .points_native_transfer_refund import sample_opening
+
+            try:
+                opened_at = sample_opening(order)
+            except ClockUnavailable:
+                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+            if opened_at is None:
+                raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         elif precise_addon_case:
             from wallet.settlement_clocks import ClockUnavailable, sample
             from .precise_addon import timely_case_opening
@@ -1757,7 +1819,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         case.affected_segment_ids = addon_segments if addon_only else segments
         case.addon_payment_id = addon_payment_id if addon_only else None
         case.save()
-        if precise_addon_case:
+        if precise_addon_case or native_transfer_case:
             # The first insert uses auto_now_add. Keep the same UTC clock for the row and history.
             if case.created_at != opened_at:
                 AfterSale.objects.filter(pk=case.pk).update(created_at=opened_at)
@@ -1765,6 +1827,9 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         append_history(case)
         if opening_clock:
             precise_discount_aftersale.append_opening_evidence(case, opening_clock)
+        elif native_transfer_case:
+            from .points_native_transfer_refund import remember_opening
+            remember_opening(case)
         if consultation:
             case.history[-1]['consultation_message_id'] = consultation['message_id']
             case.history[-1]['consultation_session_id'] = consultation['session_id']

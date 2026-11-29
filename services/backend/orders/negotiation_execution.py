@@ -201,11 +201,13 @@ def prepare_locked(case_id, proposal_id, *, operator):
     return {'order': order, 'case': case, 'proposal': proposal, 'calculation': calculation, 'providers': plans}
 
 
-def parse_execution_request(data, *, post):
+def parse_execution_request(data, *, post, amount_confirmation=False):
     from collections.abc import Mapping
     from rest_framework.serializers import IntegerField
 
-    if not isinstance(data, Mapping) or set(data) != {'proposal_id', 'client_request_id'}:
+    required = {'proposal_id', 'client_request_id'}
+    accepted = (required, required | {'refund_units', 'coin_units_per_coin'}) if amount_confirmation else (required,)
+    if not isinstance(data, Mapping) or set(data) not in accepted:
         raise ValidationError('协商退款请求格式无效')
     raw_id = data.get('proposal_id')
     if post and type(raw_id) is not int:

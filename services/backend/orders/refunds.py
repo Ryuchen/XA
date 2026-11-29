@@ -242,7 +242,8 @@ def uses_service_aftersale_clock(order):
     if order.status != Order.Status.COMPLETED or order.is_gift_snapshot or order.service_clock_version is None:
         return False
     from .precise_negotiation import applies
-    return applies(order)
+    from .points_native_transfer_refund import applies as native_transfer_refund
+    return applies(order) or native_transfer_refund(order)
 
 
 def sample_service_aftersale_opening(order):

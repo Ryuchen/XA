@@ -375,7 +375,7 @@ def serialize(proposal, *, actor, staff=False):
             'decisions':[{'account_id':row.account_id, 'role':row.role, 'accepted':row.accepted,
                           'decided_at':row.decided_at} for row in visible_decisions]}
     return project_amounts(result, proposal.precise_basis, api_units=proposal.api_coin_units_per_coin,
-                           amount_fields=('refund_units', 'rounding_to_store_units'),
+                           amount_fields=('refund_units', 'refund_coin_units', 'rounding_to_store_units'),
                            row_field='provider_terms', row_amount_fields=(
                                'retained_units', 'original_income_units', 'burden_units', 'additional_units'))
 
@@ -523,18 +523,20 @@ def _proposal_calculation(order, case, scope, refund_units, requested_terms=None
 
 def _replay_cutover_proposal(case, previous, *, actor, expected_version, refund_units, provider_terms, explanation, units):
     from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+    from .precise_negotiation import terms_unit
 
     if not _episode(case, previous) or previous.created_by_id != actor.pk:
         raise NegotiationProposalConflict('操作凭证已用于其他售后轮次或经办人')
     _verified(case, previous)
-    original_units = previous.api_coin_units_per_coin or LEGACY_COIN_UNITS
+    source_units = terms_unit(previous.precise_basis)
+    original_units = previous.api_coin_units_per_coin or source_units
     if units is None:
         units = LEGACY_COIN_UNITS
     if type(units) is not int or units != original_units:
         raise NegotiationProposalConflict('操作凭证已用于其他金额单位，请按原请求重试')
     submitted = _terms(provider_terms, previous.affected_accounts, limit=coin_amount_limit(original_units))
     expected = [{'account_id': item['account_id'], 'retained_units': convert_coin_units(
-        item['retained_units'], LEGACY_COIN_UNITS, original_units)} for item in previous.provider_terms]
+        item['retained_units'], source_units, original_units)} for item in previous.provider_terms]
     if (previous.version != expected_version + 1
             or refund_units != convert_coin_units(previous.refund_units, LEGACY_COIN_UNITS, original_units)
             or submitted != expected or previous.explanation != explanation.strip()
@@ -560,13 +562,18 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     from .precise_negotiation import applies as precise_applies, request_amount
     from .legacy_negotiation_wallet import (has_cutover_refund, has_supported_wallet,
         require_pending_coverage, uses_current_proposal_api)
+    from .points_native_transfer_refund import applies as native_transfer_refund, signed as native_signed, verify_opening
     from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
     previous = NegotiationProposal.objects.select_for_update().filter(case=case, request_id=request_id).first()
+    if previous and native_signed(previous):
+        verify_opening(order, case)
+        return _replay_cutover_proposal(case, previous, actor=actor, expected_version=expected_version,
+            refund_units=refund_units, provider_terms=provider_terms, explanation=explanation, units=coin_units_per_coin)
     if previous and previous.precise_basis is None and (
             previous.api_coin_units_per_coin or has_cutover_refund(order) or has_supported_wallet(order)):
         return _replay_cutover_proposal(case, previous, actor=actor, expected_version=expected_version,
             refund_units=refund_units, provider_terms=provider_terms, explanation=explanation, units=coin_units_per_coin)
-    api_units = COIN_HUNDREDTHS if uses_current_proposal_api(order) else None
+    api_units = COIN_HUNDREDTHS if uses_current_proposal_api(order) or native_transfer_refund(order) else None
     input_units = LEGACY_COIN_UNITS
     if precise_applies(order) or api_units:
         from .financial_lock import lock_order_money
@@ -602,7 +609,11 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
     terms = _terms(provider_terms, scope, limit=coin_amount_limit(input_units))
     explanation = explanation.strip()
     calculation, assets = _proposal_calculation(order, case, scope, refund_units, terms)
-    if api_units is not None:
+    if native_transfer_refund(order):
+        from .points_native_transfer_refund import executable
+        if not executable(calculation):
+            raise ValidationError('该原生积分首退须由原接替段待结足额承担')
+    elif api_units is not None:
         require_pending_coverage(calculation)
     verified_terms = calculation['provider_terms']
     from .points_service_payment import needs_integrated_processing
@@ -657,6 +668,7 @@ def create(case_id, *, actor, request_id, expected_version, refund_units, provid
         _decisions(case, latest, lock=True)
     if latest and _episode(case, latest) and latest.status == 'PENDING':
         latest.status = 'SUPERSEDED'; latest.save(update_fields=['status'])
+    api_units = api_units if precise_basis is None else None
     proposal = NegotiationProposal.objects.create(case=case, case_opened_at=case.created_at,
         case_request_id=case.client_request_id, version=expected_version + 1, request_id=request_id,
         created_by=actor, affected_accounts=scope, refund_units=refund_units,

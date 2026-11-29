@@ -443,8 +443,11 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
     if plan.coin_units:
         if before_post is not None:
             before_post()
+        from .points_service_payment import uses_native_payment
+        native_partial = cutover_transfer and uses_native_payment(order)
         refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None,
-                                    legacy_signed_principal=cutover_transfer)
+                                    legacy_signed_principal=cutover_transfer and not native_partial,
+                                    native_points_partial=native_partial)
         before = wallet.balance
         wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])

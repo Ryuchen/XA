@@ -307,7 +307,7 @@ def _verify_penalty(order, penalty, event, seat, log, provider_id):
         raise SettlementError('百分位转单的原罚单及实扣流水待核对')
 
 
-def verify(order, events=None):
+def verify(order, events=None, *, refund=None):
     from .points_service_payment import uses_native_payment
 
     if events is None:
@@ -333,7 +333,7 @@ def verify(order, events=None):
     share = shares[0]
     if points:
         from .points_native_transfer import original_terms
-        funding = original_terms(order, share, original_segment=event.previous_segment)
+        funding = original_terms(order, share, original_segment=event.previous_segment, refund=refund)
         payment_at = order.points_redemption.payment.created_at
     else:
         funding = _original_terms(order, plan, share)

@@ -90,6 +90,11 @@ def _verify_transfer_terms_from_facts(posting, facts, history):
 def verify_participants(posting):
     from .models import OrderSegmentFinancialSnapshot
     rows = posting.participants
+    from .points_native_transfer_refund import signed
+    if signed(posting.proposal):
+        if rows != posting.proposal.precise_basis or posting.participants_hash != participant_digest(posting.proposal, rows):
+            raise ValidationError('原生积分转单首退的履约凭证待核对')
+        return rows
     if isinstance(rows, dict):
         from .points_transfer_refund_access import permits, require_refund_or_isolated
         require_refund_or_isolated()
@@ -182,16 +187,22 @@ def prepare_locked(case_id, proposal_id, *, operator):
         raise ValidationError('协商方案尚未获得全部当事人同意')
     from .models import OrderOriginalShareTransfer
     cutover = False
+    from .points_native_transfer_refund import signed
+    native_refund = signed(proposal)
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         from .points_transfer_refund_preview import preview_locked as transfer_preview
         calculated = transfer_preview(case.pk, refund_equivalent_units=proposal.refund_units)
         cutover = calculated['provider_recovery_coin_units_per_coin'] != LEGACY_COIN_UNITS
         if cutover:
-            from .points_transfer_wallet_refund import executable
-            if not executable(order, case, calculated):
+            from .points_transfer_wallet_refund import executable as legacy_executable
+            from .points_native_transfer_refund import executable as native_executable
+            allowed = (native_executable(calculated) if native_refund else legacy_executable(order, case, calculated))
+            if not allowed:
                 raise ValidationError('积分转单的百分位退款须由原段待结收益全额承担')
     else:
         calculated = preview_locked(case.pk, refund_equivalent_units=proposal.refund_units)
+    if native_refund and proposal.precise_basis != calculated.get('precise_basis'):
+        raise ValidationError('原生积分退款的接替段已变化，请重新确认')
     if (calculated['provider_terms'] != proposal.provider_terms
             or asset_terms(calculated) != verified_asset_terms(proposal)):
         raise ValidationError('订单收益或退款构成已变化，请重新确认方案')
@@ -313,7 +324,10 @@ def _verify_posting_core_locked(posting):
     if (segment_plan is not None and not isinstance(segment_plan, list)) or (
             sorted(segments, key=key) != sorted(segment_plan or [], key=key)):
         raise ValidationError('积分协商逐段承担与确认方案不一致')
-    if (posting.rounding_to_store_units != sum(row.burden for row in rows)
+    from .precise_negotiation import terms_unit
+    from wallet.money import convert_coin_units
+    if (posting.rounding_to_store_units != convert_coin_units(
+            sum(row.burden for row in rows), terms_unit(proposal.precise_basis), LEGACY_COIN_UNITS)
             - provider_burden_base(proposal.refund_units, assets)
             or refund.recovered_amount != sum(row.wallet_deduction + row.deposit_deduction for row in rows)):
         raise ValidationError('积分协商退款承担合计异常')
@@ -454,7 +468,11 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
             raise ValidationError('积分退款押金扣款或后续补差尚未启用')
     from .models import OrderOriginalShareTransfer
     transferred = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
-    if transferred:
+    from .points_native_transfer_refund import signed
+    native_refund = signed(proposal)
+    if native_refund:
+        participants = proposal.precise_basis
+    elif transferred:
         from .points_transfer_refund_preview import agreement_enabled as transfer_agreement_enabled
         from .models import OrderSegmentSettlementManifest
         prior_manifest = OrderSegmentSettlementManifest.objects.select_for_update().filter(order=order).first()
@@ -516,7 +534,7 @@ def _post_locked(case_id, proposal_id, *, operator, legacy_operator, request_id)
     refund.recovered_amount = sum(row['wallet_units'] + row['deposit_units'] for row in plan['providers'])
     refund.save(update_fields=['recovered_amount'])
     posting = verify_posting_locked(posting)
-    if transferred and (has_funding or permits(order, phase='refund')
+    if transferred and not native_refund and (has_funding or permits(order, phase='refund')
                         or getattr(settings, 'SERVICE_POINTS_TRANSFER_REFUND_RELEASE_TESTING', False)):
         from .points_transfer_refund_release import record_release_locked
         record_release_locked(posting, calc)

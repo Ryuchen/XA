@@ -504,10 +504,20 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10)
         self.assert_native_settlement(basis=150, paid=1400, provider=1395, shop=5)
 
+    def test_native_points_transfer_rechecks_principal_and_settles_both_segments(self):
+        self.exercise_native_points_transfer()
+
+    def test_native_points_transfer_refunds_original_assets_and_settles_retained_segments(self):
+        self.exercise_native_points_transfer(refund=True)
+
+    def test_native_points_transfer_keeps_case_opened_during_service(self):
+        self.exercise_native_points_transfer(refund=True, open_during_service=True)
+
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        SEGMENT_STANDARD_TRANSFER_ENABLED=True, SEGMENT_REPORT_ENABLED=True,
-                       SEGMENT_SETTLEMENT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
-    def test_native_points_transfer_rechecks_principal_and_settles_both_segments(self):
+                       SEGMENT_SETTLEMENT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def exercise_native_points_transfer(self, *, refund=False, open_during_service=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
 
@@ -535,7 +545,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
             new = APIClient(HTTP_HOST=self.admin_host,
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(new_account)[0])
-            staff = self.native_points_staff('order:view', 'order:dispatch', 'report:view', 'report:audit')
+            staff = self.native_points_staff('order:view', 'order:dispatch', 'report:view', 'report:audit',
+                                            'order:refund', 'support:edit')
             order_path = f'/api/orders/orders/{order.pk}/'
             admin_path = f'/api/admin/orders/{order.pk}/'
             def ok(response):
@@ -549,7 +560,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     'penalty_coin_units_per_coin': 100, 'transfers': [{
                         'old_provider_id': assignment.provider_account_id, 'new_provider_id': new_account.pk,
                         'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
-                        'original_share': {'retained': 50, 'transferred': 100, 'agreement': '双方确认原价份额'}}]}
+                        'original_share': {'retained': 60 if refund else 50, 'transferred': 90 if refund else 100,
+                                           'agreement': '双方确认原价份额'}}]}
             self.service.commission_rate = 0
             self.service.save(update_fields=['commission_rate'])
             refused = staff.post(admin_path + 'transfer/', body, format='json')
@@ -577,6 +589,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 'completion_image': screenshot()}, format='multipart'))
             ok(new.post(order_path + 'participation-start/', {'segment_id': event.next_segment_id,
                 'entry_image': screenshot()}, format='multipart'))
+            opened = ok(self.open_native_points_case(order, staff, event)) if open_during_service else None
             ok(new.post(order_path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
             for player, segment in ((old, event.previous_segment_id), (new, event.next_segment_id)):
                 for action, fields, request_format in (
@@ -585,6 +598,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     ok(player.post(order_path + 'segment-report/', {'segment_id': segment, 'action': action,
                         'client_request_id': f'points-segment-{segment}-{action}', **fields}, format=request_format))
                 ok(staff.post(admin_path + f'segments/{segment}/report-review/', {'action': 'approve', 'version': 1}, format='json'))
+            if refund:
+                return self.exercise_native_points_transfer_refund(order, staff, new, event, body, result, opened=opened)
             preview = ok(staff.get(admin_path + 'segment-settlement-plan/'))
             self.assertEqual((preview['coin_units_per_coin'], preview['store_income']), (100, 35))
             reports = OrderSegmentReportSubmission.objects.filter(report__segment__attribution__order=order)
@@ -620,6 +635,152 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 day = timezone.localdate(later)
                 self.assertIsNone(operating_roi(day, day)['operating']['provider_cost_fen'])
                 transaction.set_rollback(True)
+
+    def open_native_points_case(self, order, staff, event):
+        return staff.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'reason': '按接替段部分退还原本金和积分',
+            'client_request_id': 'native-transfer-points-refund-case',
+            'affected_provider_account_ids': [event.next_segment.provider_account_id],
+            'affected_segment_ids': [event.next_segment_id]}, format='json')
+
+    def exercise_native_points_transfer_refund(self, order, staff, replacement, event, transfer_body, transfer_receipt,
+                                               *, opened):
+        from datetime import timedelta
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import aftersale_deadline, process_order
+        from engagement.models import TransferRefundPointsConsumptionEvidence
+        from console.roi_period import period_revenue, points_negotiation_cost
+        from orders.models import OrderSegmentReportSubmission, OrderSegmentSettlementManifest
+        from orders.points_native_transfer_refund import OPENING_KEY
+        from stores.db import transaction
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        def ok(response):
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']
+
+        opened_before_completion = opened is not None
+        order.refresh_from_db()
+        buyer_case_path = f'/api/orders/orders/{order.pk}/aftersale/'
+        if opened is None:
+            deadline = aftersale_deadline(order)
+            with (mysql_settlement_time(deadline),
+                  patch('django.utils.timezone.now', return_value=deadline - timedelta(seconds=30))):
+                expired = self.open_native_points_case(order, staff, event)
+            self.assertIn('已超过原订单售后期限', expired.data['msg'])
+            self.assertFalse(order.aftersales.exists())
+            no_key = self.client.post(buyer_case_path, {'reason': '申请核对接替段'}, format='json')
+            self.assertIn('请输入原售后请求编号', no_key.data['msg'])
+            self.assertFalse(order.aftersales.exists())
+            with transaction.atomic():
+                ok(self.client.post(buyer_case_path, {'client_request_id': 'buyer-default-points-transfer',
+                    'reason': '申请核对接替段'}, format='json'))
+                self.assertEqual(order.aftersales.get().affected_segment_ids, [event.next_segment_id])
+                transaction.set_rollback(True)
+            opened = ok(self.open_native_points_case(order, staff, event))
+        case = opened
+        path = f'/api/admin/aftersales/{case["id"]}/'
+        self.assertEqual(ok(staff.get(path + 'negotiation-proposal/'))['coin_units_per_coin'], 100)
+        terms = {'refund_units': 200, 'coin_units_per_coin': 100}
+        with transaction.atomic():
+            opened = order.aftersales.get()
+            opened.history[-1][OPENING_KEY] = 'invalid'
+            opened.save(update_fields=['history'])
+            disputed = staff.get(path + 'negotiation-preview/', terms)
+            self.assertIn('开案凭证待核对', disputed.data['msg'])
+            transaction.set_rollback(True)
+        short = ok(staff.get(path + 'negotiation-preview/', {**terms, 'refund_units': 1200}))
+        self.assertFalse(short['agreement_available'])
+        self.assertFalse(short['execution_available'])
+        quote = ok(staff.get(path + 'negotiation-preview/', terms))
+        self.assertEqual((quote['coin_units_per_coin'], quote['refund_units'], quote['refund_coin_units'],
+                          quote['refund_points_hundredths']), (100, 200, 100, 1333))
+        self.assertEqual(quote['provider_terms'], [{'account_id': event.next_segment.provider_account_id,
+            'original_income_units': 837, 'burden_units': 100, 'retained_units': 737, 'additional_units': 0}])
+        proposal_input = {**terms,
+            'request_id': 'native-transfer-points-refund-proposal', 'expected_version': 0,
+            'provider_terms': [{'account_id': event.next_segment.provider_account_id, 'retained_units': 737}],
+            'explanation': '按原构成退本金与积分'}
+        proposal = ok(staff.post(path + 'negotiation-proposal/', proposal_input, format='json'))
+        for client in (self.client, replacement):
+            ok(client.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
+                {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        self.assertTrue(ok(staff.get(path + 'negotiation-proposal/'))['execution_available'])
+        funding = ok(staff.get(path + 'negotiation-funding/', terms))
+        self.assertTrue(funding['executable'])
+        self.wallet.refresh_from_db()
+        self.profile.refresh_from_db()
+        allocation = order.funding_allocations.get()
+        opening_lot, wallet_before, points_before = allocation.lot.remaining, self.wallet.balance, self.profile.points_balance
+        payload = {'proposal_id': proposal['id'], 'client_request_id': 'native-transfer-points-refund-execute',
+                   **terms}
+        due = max(OrderSegmentReportSubmission.objects.filter(report__segment__attribution__order=order)
+                  .values_list('submitted_at', flat=True)) + timedelta(hours=order.service_freeze_hours)
+        if opened_before_completion:
+            with mysql_settlement_time(due):
+                process_order(order.pk)
+                self.assertFalse(OrderSegmentSettlementManifest.objects.filter(order=order).exists())
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                result = ok(staff.post(path + 'negotiation-execution/', payload, format='json'))
+            due += timedelta(seconds=1)
+        else:
+            result = ok(staff.post(path + 'negotiation-execution/', payload, format='json'))
+        self.assertEqual((result['wallet_refund_amount'], result['wallet_coin_units_per_coin']), (100, 100))
+        self.assertTrue(pause_wallet_writes('native-transfer-refund-replay'))
+        self.assertEqual(ok(staff.post(path + 'negotiation-execution/', payload, format='json')), result)
+        admin_path = f'/api/admin/orders/{order.pk}/'
+        self.assertEqual(ok(staff.post(admin_path + 'transfer/', transfer_body, format='json'))[
+            'native_transfer_receipt'], transfer_receipt)
+        changed = staff.post(path + 'negotiation-execution/', {**payload, 'refund_units': 300}, format='json')
+        self.assertEqual(changed.status_code, 409, changed.data)
+        changed_proposal = {**payload, 'proposal_id': proposal['id'] + 1000}
+        for response in (staff.post(path + 'negotiation-execution/', changed_proposal, format='json'),
+                         staff.get(path + 'negotiation-execution/', changed_proposal)):
+            self.assertEqual(response.status_code, 409, response.data)
+        with transaction.atomic():
+            points = order.refund_records.get().points_refund.points_ledger
+            PointLedger.objects.filter(pk=points.pk).update(created_at=points.created_at + timedelta(days=1))
+            disputed = staff.post(admin_path + 'transfer/', transfer_body, format='json')
+            self.assertEqual(disputed.data['errorCode'], 'SERVICE_TRANSFER_RECEIPT_REVIEW', disputed.data)
+            transaction.set_rollback(True)
+        self.assertTrue(resume_wallet_writes('native-transfer-refund-replay', expected_coin_units=100))
+        self.assertEqual(ok(staff.post(path + 'negotiation-proposal/', proposal_input, format='json'))['id'], proposal['id'])
+        buyer_case = ok(self.client.get(buyer_case_path))
+        self.assertEqual((buyer_case['status'], buyer_case['confirmed_termination_segment_ids']),
+                         ('PARTIALLY_REFUNDED', [event.next_segment_id]))
+        allocation.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual((allocation.refunded_amount, allocation.lot.remaining, self.wallet.balance,
+                          self.profile.points_balance), (100, opening_lot + 100, wallet_before + 100, points_before + 1333))
+        with mysql_settlement_time(due):
+            process_order(order.pk)
+            process_order(order.pk)
+            self.assertEqual(ok(staff.get(path + 'negotiation-execution/', payload)), result)
+            self.assertEqual(ok(staff.post(admin_path + 'transfer/', transfer_body, format='json'))[
+                'native_transfer_receipt'], transfer_receipt)
+            self.assertEqual(ok(staff.get(admin_path))['precise_income'],
+                {'coin_units_per_coin': 100, 'provider_income': 1259, 'shop_income': 41})
+            order_path = f'/api/orders/orders/{order.pk}/'
+            self.assertEqual(ok(self.client.get(order_path))['settlement_status'], 'SETTLED')
+            breakdown = ok(replacement.get(order_path + 'settlement-breakdown/'))
+            self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw']), (100, 737))
+            payment_at = order.points_redemption.payment.created_at
+            refund_at = order.refund_records.get().customer_transaction.created_at
+            self.assertEqual(points_negotiation_cost(order, payment_at, refund_at)['provider'], 1359)
+            self.assertEqual(points_negotiation_cost(order, refund_at, due + timedelta(seconds=1))['provider'], -100)
+            self.assertEqual(period_revenue(payment_at, refund_at)['net_units'], 140)
+            after = period_revenue(refund_at, due + timedelta(seconds=1))
+            self.assertEqual((after['net_units'], after['refunded_points_hundredths']), (-10, 1333))
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        self.assertEqual(list(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).order_by('amount')
+                              .values_list('amount', 'coin_units_per_coin')), [(41, 100), (522, 100), (737, 100)])
+        self.assertEqual(order.refund_records.count(), 1)
+        consumption = TransferRefundPointsConsumptionEvidence.objects.get(manifest__order=order)
+        self.assertEqual((consumption.paid_units, consumption.refunded_coin_units, consumption.net_paid_units,
+                          consumption.net_principal_units, consumption.refunded_principal_units),
+                         (140, 10, 130, 130, 10))
 
     def test_new_selected_points_order_pays_original_share_after_coupon_discount(self):
         self.create_paid_order(commission_rate=20, wallet_cutover=True, native_price=150, native_point_value=10,

@@ -147,6 +147,9 @@ def available_for_order(order, *, refund_units=None):
                 cutover = new_wallet_coin_units(using=locked._state.db) == COIN_HUNDREDTHS
                 preview = preview_locked(case.pk, refund_equivalent_units=refund_units or (20 if cutover else 10))
                 if cutover:
+                    from .points_native_transfer_refund import applies as native_refund, executable as native_executable
+                    if native_refund(locked):
+                        return native_executable(preview)
                     from .points_transfer_wallet_refund import executable
                     return executable(locked, case, preview)
             return not formal_transfer or 1 <= len(preview['provider_terms']) <= 2
@@ -221,6 +224,12 @@ def execution_response(posting):
     if MARKER in (refund.benefit_effects or {}):
         data.update(customer_transaction_id=proof.coin_transaction_id, wallet_refund_amount=proof.coin_transaction.amount,
                     wallet_coin_units_per_coin=proof.coin_transaction.coin_units_per_coin)
+    from .points_native_transfer_refund import signed
+    if signed(posting.proposal):
+        from .precise_negotiation import project_amounts
+        data.update(proposal_id=posting.proposal_id, refund_units=proof.equivalent_units)
+        data = project_amounts(data, posting.proposal.precise_basis,
+                               amount_fields=('refund_units', 'refund_equivalent_units', 'refund_coin_units'))
     return Response({'code': 0, 'data': data, 'msg': '积分协商退款已完成'})
 
 
@@ -301,11 +310,12 @@ def _verify_termination_from_verified_posting(posting, *, allow_verified_later_f
         raise ValidationError('积分协商终止范围缺失')
     # Service already completed before the case remains historically ended at
     # its own completion time; in-service affected assignments end at consent.
+    from .points_native_transfer_refund import signed
     if ((posting.completed_by_negotiation and (not posting.termination_in_service
             or order.status != Order.Status.COMPLETED or order.completed_at != posting.accepted_at))
             or (posting.termination_in_service and order.completed_at and order.completed_at < posting.accepted_at)
             or (not posting.termination_in_service and (not order.completed_at
-                or order.completed_at > proposal.case_opened_at))):
+                or order.completed_at > (posting.accepted_at if signed(proposal) else proposal.case_opened_at)))):
         raise ValidationError('积分协商结束时的履约状态不一致')
     if posting.termination_in_service:
         if isinstance(posting.participants, dict):
@@ -390,6 +400,10 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
             service_permits(order, phase='refund', kind=kind) for kind in ('service', 'addon')):
         raise ValidationError('积分退款上下文不属于当前订单')
     lock_order_money()
+    from .points_native_transfer_refund import applies as native_transfer_refund
+    if native_transfer_refund(order):
+        from .refunds import current_refund_staff
+        operator = current_refund_staff(operator)
     from .points_receipt_usage import prelock_transfer_refund_receipts
     prelock_transfer_refund_receipts(order)
     from .models import OrderOriginalShareTransfer

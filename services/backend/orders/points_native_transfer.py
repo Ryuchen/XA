@@ -14,18 +14,21 @@ from .precise_settlement import _valid_credit
 from .settlement import SettlementError, compute_provider_income
 
 
-def eligible(order):
+def eligible(order, *, refund=None):
     from .models import OrderPaidServiceScope, OrderPlatformSubsidy, ReferralRefundFunding, Reservation
 
     return (uses_native_payment(order) and order.funding_terms.get(NATIVE_SPLIT_MARKER) is not None
             and order.required_provider_count == 1 and order.dispatch_route == order.DispatchRoute.PUBLIC
             and order.settlement_mode == order.SettlementMode.REPORT_APPROVAL
-            and order.payment_status == order.PaymentStatus.PAID and order.commission_type == 'PERCENT'
+            and (order.payment_status == order.PaymentStatus.PAID
+                 or (refund and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED))
+            and order.commission_type == 'PERCENT'
             and not any((order.boss_discount, order.coupon_discount, order.promo_discount, order.inviter_id,
                          order.inviter_account_id, order.inviter_commission, order.source_order_id,
                          order.experience_kind, order.room_required_snapshot, order.game_commission_snapshot))
             and not order.is_gift_snapshot and not order.prestart_handoffs.exists()
-            and not order.refund_records.exists() and not order.addon_intents.filter(payment__isnull=False).exists()
+            and not order.refund_records.exclude(pk=getattr(refund, 'pk', None)).exists()
+            and not order.addon_intents.filter(payment__isnull=False).exists()
             and not OrderPointsFundingAllocation.objects.filter(redemption__order=order).exists()
             and not OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             and not ReferralRefundFunding.objects.filter(order=order).exists()
@@ -34,8 +37,8 @@ def eligible(order):
             and OrderPaidServiceScope.objects.filter(order=order).exists())
 
 
-def original_terms(order, assignment, *, original_segment=None):
-    if not eligible(order) or not order.business_cycle:
+def original_terms(order, assignment, *, original_segment=None, refund=None):
+    if not eligible(order, refund=refund) or not order.business_cycle:
         raise SettlementError('该百分位积分订单的当前转单资金范围待核对')
     receipt = OrderPointsRedemption.objects.filter(order=order).select_related('payment__wallet', 'ledger').first()
     rows = list(order.funding_allocations.select_related('lot').order_by('pk'))
@@ -46,13 +49,14 @@ def original_terms(order, assignment, *, original_segment=None):
     if (not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
             or (payment.wallet.user_id, payment.wallet.account_id) != (order.customer_id, order.customer_account_id)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
-            or order.transactions.filter(tx_type=Transaction.TxType.REFUND).exists()
+            or order.transactions.filter(tx_type=Transaction.TxType.REFUND)
+                .exclude(pk=getattr(refund, 'customer_transaction_id', None)).exists()
             or not receipt.discount_units or receipt.deal_units != receipt.paid_units + receipt.discount_units
             or not points or (points.order_id, points.account_id, points.kind, points.amount) != (
                 order.pk, order.customer_account_id, 'ORDER_POINTS_REDEEM', -receipt.points_hundredths)
             or points.event_key != f'order:{order.pk}:points-redemption'
             or PointLedger.objects.filter(order=order, kind='ORDER_POINTS_REDEEM').exclude(pk=points.pk).exists()
-            or any(row.refunded_amount for row in rows)):
+            or (refund is None and any(row.refunded_amount for row in rows))):
         raise SettlementError('百分位积分转单的原本金或积分流水待核对')
     try:
         validate_order_funding_sources(order, rows)
@@ -82,10 +86,10 @@ def remaining_principal(original, retained, incoming, rate):
 def provider_cost(order, start, end):
     """Keep the payment estimate in its own period and recognize the transfer change once."""
     from .models import OrderSegmentSettlementManifest
-    from .segment_native_wallet import verify
     from .segment_settlement import verify_finalized
+    from .points_native_transfer_refund import verify_original_locked
 
-    proof = verify(order)
+    proof, returned = verify_original_locked(order)
     original, transfer = proof['funding'], proof['transfer']
     if order.settled_at and order.settled_at < end:
         manifest = OrderSegmentSettlementManifest.objects.filter(order=order).first()
@@ -96,4 +100,8 @@ def provider_cost(order, start, end):
     cost = original_income if start <= parse_datetime(original['payment_at']) < end else 0
     if start <= parse_datetime(transfer['transferred_at']) < end:
         cost += original['paid_amount'] - transfer['remaining_principal'] - original_income
+    if returned:
+        credit = returned.coin_transaction
+        if start <= credit.created_at < end:
+            cost -= credit.amount
     return {'provider': cost, 'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0, 'gift_compensation': 0}

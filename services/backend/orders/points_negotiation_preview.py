@@ -120,10 +120,13 @@ def verified_asset_terms(proposal):
     if row.round_context is not None:
         values['round_context'] = row.round_context
     if row.provider_burden_basis is not None:
+        from .precise_negotiation import terms_unit
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         terms = proposal.provider_terms
         if (row.provider_burden_basis != PAID_COINS_V1 or row.prior_refund_id or row.is_final
                 or not isinstance(terms, list) or len(terms) != 1 or not isinstance(terms[0], dict)
-                or terms[0].get('burden_units') != row.coin_units):
+                or terms[0].get('burden_units') != convert_coin_units(
+                    row.coin_units, LEGACY_COIN_UNITS, terms_unit(proposal.precise_basis))):
             raise ValidationError('积分协商退款承担基数凭证不一致')
         values['provider_burden_basis'] = row.provider_burden_basis
     prior_equivalent = 0

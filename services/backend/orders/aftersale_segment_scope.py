@@ -86,6 +86,15 @@ def resolve_locked(order, accounts, requested):
             or len(set(requested)) != len(requested)):
         raise ValidationError('请选择有效且不重复的履约段')
     closed = closed_segments_locked(order)
+    from .points_native_transfer_refund import applies as native_transfer_refund
+    if native_transfer_refund(order):
+        from .models import OrderOriginalShareTransfer
+        transfer = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order)
+        replacement = transfer.next_segment
+        if (not replacement.started_at or replacement.pk in closed or accounts not in (
+                None, [replacement.provider_account_id]) or requested not in (None, [replacement.pk])):
+            raise ValidationError('当前仅支持原接替陪玩的已开工履约段办理首笔退款')
+        return [replacement.pk]
     if closed is None:
         from .models import OrderOriginalShareTransfer
         from .points_service_payment import needs_integrated_processing
@@ -129,6 +138,19 @@ def _closed_points_segments_locked(order):
     if not permits(order, phase='refund') or not transaction.get_connection().in_atomic_block:
         raise ValidationError('积分转单售后范围须在已核验的订单资金事务中确定')
     refund_count = order.refund_records.count()
+    from .points_native_transfer_refund import applies, recorded, verify_closed
+    if applies(order):
+        if not refund_count:
+            return set()
+        refund = recorded(order)
+        if refund_count != 1 or refund is None:
+            raise ValidationError('原生积分转单退款范围凭证不完整')
+        from .settlement import SettlementError
+        try:
+            posting = verify_closed(order, refund)
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
+        return set(posting.proposal.affected_segment_ids)
     if refund_count >= 3:
         from .points_round_funding import current_locked
         return current_locked(order)['closed_segment_ids']

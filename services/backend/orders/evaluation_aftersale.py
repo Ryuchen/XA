@@ -33,7 +33,9 @@ def register_low_rating(evaluation, order):
     target = evaluation.provider_account_id
     closed_accounts, closed_segments, target_segments = set(), set(), None
     from . import precise_discount_aftersale
+    from .points_native_transfer_refund import applies as native_transfer_refund, remember_opening
     from .precise_discount_funding import allocation_started
+    native = native_transfer_refund(order)
     funded_opening = case is None and precise_discount_aftersale.applies(order)
     service_clock = not funded_opening and uses_service_aftersale_clock(order)
     if funded_opening:
@@ -76,7 +78,7 @@ def register_low_rating(evaluation, order):
     if (closed_accounts or closed_segments) and not target:
         from rest_framework.exceptions import ValidationError
         raise ValidationError('评价陪玩身份待核对，无法登记低星售后')
-    reopened_for_other = bool(case and case.status != 'OPEN' and (closed_accounts or closed_segments)
+    reopened_for_other = bool(not native and case and case.status != 'OPEN' and (closed_accounts or closed_segments)
                               and target not in closed_accounts)
     closed_target = bool(closed_accounts and target in closed_accounts)
     if not deadline:
@@ -119,6 +121,10 @@ def register_low_rating(evaluation, order):
             evaluation.save(update_fields=['low_rating_aftersale_state', 'low_rating_aftersale'])
             return
         scope = [target] if target and order.service_clock_version is not None else None
+        if native and case is None and target:
+            from .models import OrderParticipationSegment
+            target_segments = list(OrderParticipationSegment.objects.filter(attribution__order=order,
+                provider_account_id=target, started_at__isnull=False).order_by('pk').values_list('pk', flat=True))
         already_affected = bool(case and case.status == 'OPEN' and applies_to(case, target))
         if (closed_accounts or closed_segments) and not scope:
             from rest_framework.exceptions import ValidationError
@@ -150,6 +156,8 @@ def register_low_rating(evaluation, order):
             append_history(case)
             if opening_clock:
                 precise_discount_aftersale.append_opening_evidence(case, opening_clock)
+            elif native and opened_at is not None:
+                remember_opening(case)
             state = 'OPENED'
         elif reopened_for_other:
             # The schema holds one row per order. Preserve the prior scope and
@@ -166,14 +174,14 @@ def register_low_rating(evaluation, order):
             state = 'OPENED'
         else:
             state = 'ATTACHED'
-            if case.affected_provider_account_ids is not None:
+            if not native and case.affected_provider_account_ids is not None:
                 previous = case.affected_provider_account_ids
                 if (not isinstance(previous, list) or not previous
                         or any(type(item) is not int or item <= 0 for item in previous)):
                     case.affected_provider_account_ids = None
                 else:
                     case.affected_provider_account_ids = sorted(set(previous + scope)) if scope else None
-        if not reopened_for_other and case.affected_segment_ids is not None:
+        if not native and not reopened_for_other and case.affected_segment_ids is not None:
             if target_segments is None:
                 case.affected_segment_ids = None
             else:

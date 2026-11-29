@@ -124,6 +124,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     coverage = OrderSegmentFinancialCoverage.objects.filter(attribution=attribution).first() if attribution else None
     from .points_service_payment import uses_native_payment
     native_points = bool(coverage and coverage.source == 'WALLET_POINTS' and uses_native_payment(order))
+    from .points_native_transfer_refund import recorded, verify_closed
+    native_refund = recorded(order) if native_points else None
     points_internal = native_points
     subsidy_internal = False
     if _allow_points and coverage and coverage.source == 'WALLET_POINTS':
@@ -144,9 +146,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             or (_allow_points and not points_internal)
             or (_allow_subsidy and not subsidy_internal)
             or (not order.amount and not subsidy_internal)
-            or (order.payment_status != order.PaymentStatus.PAID and not (_allow_recorded_refunds
+            or (order.payment_status != order.PaymentStatus.PAID and not native_refund and not (_allow_recorded_refunds
                 and order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED)))
-            or (order.refund_records.exists() and not _allow_recorded_refunds) or order.is_gift_snapshot
+            or (order.refund_records.exists() and not (_allow_recorded_refunds or native_refund)) or order.is_gift_snapshot
             or (not subsidy_internal and OrderPlatformSubsidy.objects.filter(order=order).exists())
             or DirectPaymentIntent.objects.filter(order=order).exists()):
         _fail('订单成交、退款或资金来源待核对，不能生成逐段收益')
@@ -181,7 +183,16 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     if not segments or not events or len(snapshots) != len(segments) or len(allocations) != len(events):
         _fail('履约段、转单或抽成快照缺失')
     from .segment_native_wallet import verify as verify_native
-    native = verify_native(order, events)
+    native = verify_native(order, events, refund=native_refund)
+    refund_segment, pending_deduction = None, 0
+    if native_refund:
+        posting = verify_closed(order, native_refund)
+        share = posting.shares.get()
+        refund_segment = posting.proposal.affected_segment_ids[0]
+        pending_deduction = share.pending_deduction
+        native = {**native, 'refund': {'posting_id': posting.pk, 'refund_id': native_refund.pk,
+            'segment_id': refund_segment, 'credit_id': native_refund.customer_transaction_id,
+            'pending_deduction': pending_deduction}}
     units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     by_id = {s.pk: s for s in segments}
     outgoing = {e.previous_segment_id: e for e in events}
@@ -277,7 +288,12 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             if not _preview_unstarted or segment.released_at or order.status != order.Status.IN_SERVICE:
                 _fail('有收益份额缺少本人实际履约记录')
         basis_amount = convert_coin_units(basis, LEGACY_COIN_UNITS, units)
-        lines.append(SegmentAmount(segment.pk, segment.provider_account_id, basis_amount, fee, basis_amount - fee))
+        income = basis_amount - fee
+        if segment.pk == refund_segment:
+            if pending_deduction > income:
+                _fail('原生积分转单的退款承担超过原段收益')
+            income -= pending_deduction
+        lines.append(SegmentAmount(segment.pk, segment.provider_account_id, basis_amount, fee, income))
         if segment.started_at and (not segment.released_at or segment.original_share > 0):
             required[segment.provider_account_id].append(segment.pk)
     if points_internal and not order.refund_records.exists():
@@ -332,6 +348,7 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
         _fail('有收益份额缺少本人履约报单范围')
     reports = {r.segment_id: r for r in OrderSegmentReport.objects.filter(segment_id__in=[i for ids in required.values() for i in ids])}
     cases = list(order.aftersales.filter(status='OPEN'))
+    native_first_case_pending = native_points and not native_refund and bool(cases)
     deadline = aftersale_deadline(order)
     people = []
     for account_id, ids in sorted(required.items()):
@@ -342,6 +359,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             blockers.append('售后等待期尚未结束')
         if any(applies_to(case, account_id) for case in cases):
             blockers.append('本人相关售后尚未结束')
+        elif native_first_case_pending:
+            blockers.append('同一席位的首笔积分售后尚未结束')
         for segment_id in ids:
             report = reports.get(segment_id)
             submission = report.submissions.order_by('-version').first() if report else None
@@ -370,6 +389,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
         _fail('推荐佣金比例快照无效')
     inviter = order.amount * rate // 100 if order.inviter_account_id or order.inviter_id else 0
     paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    if native_refund:
+        paid_amount -= convert_coin_units(native_refund.amount, LEGACY_COIN_UNITS, units)
     if native_points and (not native or sum(line.income for line in lines) + native['transfer']['remaining_principal'] != paid_amount):
         _fail('百分位积分转单的原本金与逐段收益不守恒')
     return SegmentSettlementPlan(deal_amount, tuple(lines), tuple(people), inviter,

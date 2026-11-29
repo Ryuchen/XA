@@ -66,9 +66,19 @@ def _facts_locked(order):
                              and getattr(settings, 'SERVICE_POINTS_TRANSFER_FOLLOWUP_SETTLEMENT_TESTING', False))):
         raise ValidationError('转单追加退款后的会员实销尚未开放')
     posting = postings[-1]
+    from orders.points_native_transfer_refund import signed as native_signed
+    native = native_signed(posting.proposal)
     try:
         verify_finalized(order, manifest)
-        if third:
+        if native:
+            from types import SimpleNamespace
+            if len(postings) != 1 or manifest.plan.get('native_wallet_transfer', {}).get('refund', {}).get('posting_id') != posting.pk:
+                raise ValidationError('原生积分转单退款结算凭证待核对')
+            proof = verify_refund_history_locked(posting.points_refund.refund_id)
+            funding = SimpleNamespace(net_coin_units=proof.redemption.paid_units - proof.coin_units,
+                                      net_principal_units=proof.redemption.paid_units - proof.prepaid_units)
+            fully_funded = True
+        elif third:
             from types import SimpleNamespace
             if len(postings) == 3:
                 from orders.points_third_refund_settlement_plan import prepare_locked
@@ -132,7 +142,7 @@ def _facts_locked(order):
     receipt = proof.redemption
     if ((not followup and (proof.pk != posting.points_refund_id or proof.refund.amount != proof.coin_units))
             or receipt.order_id != order.pk or receipt.paid_units != order.amount
-            or (len(postings) <= 3 and manifest.plan.get('points_funding', {}).get('refund_posting_id') != postings[0].pk)
+            or (not native and len(postings) <= 3 and manifest.plan.get('points_funding', {}).get('refund_posting_id') != postings[0].pk)
             or (followup and not third and manifest.plan.get('points_funding', {}).get('followup_posting_id') != posting.pk)
             or not fully_funded):
         raise ValidationError('转单退款付款、退款或补资归属不一致')
@@ -140,6 +150,10 @@ def _facts_locked(order):
     principal = OrderFundingAllocation.objects.filter(order=order, kind='PREPAID').aggregate(
         paid=Sum('amount'), returned=Sum('refunded_amount'))
     paid_principal, refunded_principal = principal['paid'] or 0, principal['returned'] or 0
+    if native:
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        paid_principal = convert_coin_units(paid_principal, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+        refunded_principal = convert_coin_units(refunded_principal, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
     net_paid, net_principal = receipt.paid_units - proof.coin_units, paid_principal - refunded_principal
     # The verified funding plan is for the whole order, including separately
     # paid add-ons. Their membership decision is recorded independently, so

@@ -109,13 +109,17 @@ def _recover_points_transfer(case_id, proposal_id, request_id, request):
     from wallet.money import COIN_HUNDREDTHS
     from .models import PointsNegotiationPosting
     from .negotiation_proposals import _lock_case
+    from .points_native_transfer_refund import KEY, NativeRefundRequestConflict, verify_requested_amount
     from .points_negotiation_termination import execution_response, verify_termination_locked
     from .points_transfer_refund_access import after_transfer, verification_scope
     from .points_transfer_wallet_refund import MARKER
     from .settlement import SettlementError
 
-    receipts = PointsNegotiationPosting.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
-        termination_processed_at__isnull=False).filter(Q(points_refund__refund__benefit_effects__has_key=MARKER)
+    receipts = PointsNegotiationPosting.objects.filter(proposal__case_id=case_id,
+        termination_processed_at__isnull=False).filter(
+            Q(proposal_id=proposal_id) | Q(proposal__precise_basis__has_key=KEY,
+                                          points_refund__refund__client_request_id=request_id)).filter(
+            Q(points_refund__refund__benefit_effects__has_key=MARKER)
             | Q(points_refund__coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS))
     try:
         order_id = receipts.values_list('proposal__case__order_id', flat=True).first()
@@ -134,6 +138,9 @@ def _recover_points_transfer(case_id, proposal_id, request_id, request):
             if (posting.operator_id != request.account.pk or refund.client_request_id != request_id
                     or refund.operator_id != getattr(request.legacy_user, 'pk', None)):
                 raise ValidationError('退款操作凭证不匹配，请联系原经办人核对')
+            if posting.proposal_id != proposal_id:
+                raise NativeRefundRequestConflict('该请求编号已用于原退款方案，请使用原内容重试。')
+            verify_requested_amount(posting.proposal, request.data, recorded_request_id=refund.client_request_id)
             response = execution_response(verify_termination_locked(posting, allow_verified_later_final=True))
     except (SettlementError, ValueError) as exc:
         raise ValidationError('积分转单退款凭证待核对') from exc
@@ -168,9 +175,10 @@ def protect_execution(method):
                 or not getattr(settings, 'NEGOTIATION_REFUND_EXECUTION_ENABLED', False)):
             return protected(self, request, *args, **kwargs)
         from .negotiation_execution import parse_execution_request
+        from .points_native_transfer_refund import applies
         current_refund_staff(request.account)
-        proposal_id, request_id = parse_execution_request(request.data, post=True)
         case = self.get_object()
+        proposal_id, request_id = parse_execution_request(request.data, post=True, amount_confirmation=applies(case.order))
         def recover():
             return (_recover_signed_principal(case.pk, proposal_id, request_id, request)
                     or _recover_points_transfer(case.pk, proposal_id, request_id, request))

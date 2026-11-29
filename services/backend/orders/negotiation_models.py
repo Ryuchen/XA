@@ -99,14 +99,14 @@ class PointsNegotiationPostingShare(models.Model):
     posting = models.ForeignKey(PointsNegotiationPosting, on_delete=models.PROTECT, related_name='shares')
     assignment = models.ForeignKey('orders.OrderProvider', on_delete=models.PROTECT, related_name='+')
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
-    original_income = models.PositiveIntegerField()
-    burden = models.PositiveIntegerField()
-    pending_deduction = models.PositiveIntegerField()
+    original_income = models.PositiveBigIntegerField()
+    burden = models.PositiveBigIntegerField()
+    pending_deduction = models.PositiveBigIntegerField()
     wallet_available_before = models.PositiveIntegerField(default=0)
     deposit_paid_before = models.PositiveIntegerField(default=0)
     wallet_deduction = models.PositiveIntegerField()
     deposit_deduction = models.PositiveIntegerField()
-    retained_income = models.PositiveIntegerField()
+    retained_income = models.PositiveBigIntegerField()
     wallet_transaction = models.OneToOneField('wallet.Transaction', null=True, blank=True,
                                                on_delete=models.PROTECT, related_name='+')
     deposit_deficit = models.OneToOneField('wallet.RefundDepositDeficit', null=True, blank=True,

@@ -1092,11 +1092,13 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
         from .points_business_access import _bind
         from .segment_native_wallet import verify
         from .settlement import SettlementError
-        if (phase not in ('report', 'settlement') or pending_payment_id or pending_intent_id
+        if (pending_payment_id or pending_intent_id
                 or extra_receipt_id or order.status not in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)):
             raise ValidationError('该百分位积分转单的售后或补资范围待核对')
+        from .points_native_transfer_refund import recorded
+        refund = recorded(order)
         try:
-            verify(order)
+            verify(order, refund=refund)
         except SettlementError as exc:
             raise ValidationError(str(exc)) from exc
         with _bind(phase=phase, kind='transfer', order_id=order.pk,

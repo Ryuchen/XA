@@ -570,7 +570,9 @@ def _verify_person_credit(order, row, prior):
 @contextmanager
 def _wallet_cutover_read_scope(order, manifest):
     proof = manifest.legacy_wallet_cutover
-    if not isinstance(proof, dict) or proof.get('version') != 2:
+    native = manifest.plan.get('native_wallet_transfer') if isinstance(manifest.plan, dict) else None
+    native_refund = isinstance(native, dict) and 'refund' in native
+    if not native_refund and (not isinstance(proof, dict) or proof.get('version') != 2):
         yield
         return
     from .points_transfer_refund_access import after_transfer, permits, verification_scope

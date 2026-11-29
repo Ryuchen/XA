@@ -6,7 +6,7 @@ from rest_framework.response import Response
 
 from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions
-from stores.db import connection
+from stores.db import connection, transaction
 from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable
 from wallet.models import DisposeRecord, IdempotencyKey, Transaction
@@ -128,7 +128,15 @@ def replay(order, request):
         return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '操作编号已用于其他请求'}, status=409)
     native = found.scope == NATIVE_TRANSFER_SCOPE
     try:
-        if connection.vendor == 'mysql' and not connection.in_atomic_block:
+        from .points_native_transfer_refund import applies as native_points_transfer, verify_original_locked
+        if native and native_points_transfer(order):
+            from .financial_lock import lock_existing_order_money
+            with transaction.atomic():
+                order = type(order).objects.select_for_update().get(pk=order.pk)
+                lock_existing_order_money()
+                proof, _ = verify_original_locked(order)
+                verified = _verified(order, request, request_id, found.response, native=True, verified_transfer=proof)
+        elif connection.vendor == 'mysql' and not connection.in_atomic_block:
             with read_wallet_book():
                 verified = _verified(order, request, request_id, found.response, native=native)
         else:
@@ -147,7 +155,7 @@ def replay(order, request):
     return Response(found.response)
 
 
-def _verified(order, request, request_id, response, *, native=False):
+def _verified(order, request, request_id, response, *, native=False, verified_transfer=None):
     data = response.get('data') if isinstance(response, dict) and response.get('code') == 0 else None
     moves = request.data.get('transfers')
     if not isinstance(data, dict) or data.get('id') != order.pk or not isinstance(moves, list):
@@ -158,7 +166,7 @@ def _verified(order, request, request_id, response, *, native=False):
         if not isinstance(proof, dict):
             return False
         from .segment_native_wallet import verify
-        terms = verify(order)
+        terms = verified_transfer if verified_transfer is not None else verify(order)
         if not terms or proof != {
             'order_id': order.pk, 'client_request_id': request_id, 'operator_cycle': request.account.business_cycle,
             'transfer_log_id': terms['transfer']['status_log_id'], 'event_id': terms['transfer']['event_id'],

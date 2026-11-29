@@ -42,7 +42,8 @@ def exact_terms(basis):
 
 
 def terms_unit(basis):
-    return COIN_HUNDREDTHS if exact_terms(basis) else LEGACY_COIN_UNITS
+    return COIN_HUNDREDTHS if exact_terms(basis) or (
+        isinstance(basis, dict) and 'native_points_transfer' in basis) else LEGACY_COIN_UNITS
 
 
 def is_mixed_full_refund(basis):

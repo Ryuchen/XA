@@ -599,6 +599,10 @@ def points_negotiation_cost(order, start, end):
     from orders.points_negotiation_execution import verify_posting_locked
     from orders.referral_evidence import ReferralEvidenceError, paid_referral_credits
 
+    from orders.points_native_transfer_refund import applies as native_transfer_refund
+    if native_transfer_refund(order):
+        return _precise_service_payment_cost(order.pk, start, end)
+
     addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                   .select_related('intent', 'buyer_transaction__wallet'))
     if (order.is_gift_snapshot or not order.amount

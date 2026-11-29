@@ -75,13 +75,15 @@ def preview_locked(case_id, *, refund_equivalent_units):
     lock_order_money()
     from .points_receipt_usage import prelock_transfer_refund_receipts, transfer_refund_eligible
     prelock_transfer_refund_receipts(order)
+    from .points_native_transfer_refund import applies, preview
+    native = applies(order)
     scope = case.affected_provider_account_ids
     selected_segments = set(case.affected_segment_ids or [])
     if (case.status != 'OPEN' or order.status not in ('IN_SERVICE', 'COMPLETED')
             or order.payment_status != 'PAID' or order.refund_records.exists() or order.is_gift_snapshot
             or order.source_order_id or Order.objects.filter(source_order_id=order.pk).exists()
             or not order.in_service_at or not case.created_at or case.created_at < order.in_service_at
-            or case.created_at > timezone.now()
+            or (not native and case.created_at > timezone.now())
             or case.account_id != order.customer_account_id or not order.customer_id
             or (scope is not None and (not isinstance(scope, list) or not scope
                 or any(type(pk) is not int or pk <= 0 for pk in scope)
@@ -94,6 +96,8 @@ def preview_locked(case_id, *, refund_equivalent_units):
         deadline = aftersale_deadline(order)
         if not deadline or case.created_at >= deadline:
             raise ValidationError('售后申请时间超出订单售后期')
+    if native:
+        return preview(order, case, refund_equivalent_units)
     other_room_seat = False
     if formal:
         from .points_returned_addon_refund import before_first_main_refund, require_other_seat
