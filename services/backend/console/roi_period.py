@@ -169,7 +169,7 @@ def period_revenue(start, end):
     addons = list(OrderAddonPayment.objects.filter(intent__order__direct_payment__isnull=True,
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('intent__order', 'buyer_transaction__wallet'))
     from orders.precise_addon import mixed_refund_movements
-    from orders.precise_addon_store_funding import PAYMENT_SCOPE, TERMS
+    from orders.precise_addon_store_funding import PAYMENT_SCOPE, PRINCIPAL_SOURCES, TERMS
 
     funded_payments = OrderAddonPayment.objects.filter(PAYMENT_SCOPE).values('pk')
     addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True).filter(
@@ -350,7 +350,8 @@ def period_revenue(start, end):
     for row in related_addons.values():
         tx = row.buyer_transaction
         native_addon = uses_native_payment(row.intent.order)
-        if native_addon or requires_mixed_precise_receipt(row):
+        if (native_addon or requires_mixed_precise_receipt(row)
+                or isinstance(row.benefit_terms, dict) and PRINCIPAL_SOURCES in row.benefit_terms):
             try:
                 verify_original_payment(row)
                 if native_addon:

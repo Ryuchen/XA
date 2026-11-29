@@ -208,8 +208,10 @@ def verified_capacity_locked(order, *, cutoff=None):
     total = sum(row.amount for row in allocations)
     if not original_discount:
         from .precise_addon_funding_release import released_amount
+        from .precise_addon_store_funding import has_funding_terms
 
-        total -= released_amount(addons.lines[0].payment, cutoff=cutoff)
+        anchor = next(line.payment for line in addons.lines if has_funding_terms(line.payment))
+        total -= released_amount(anchor, cutoff=cutoff)
     if total > required:
         raise PointsFundingPlanError('补资超出原百分位缺口')
     if cutoff is not None:

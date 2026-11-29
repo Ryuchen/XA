@@ -12,6 +12,7 @@ from .settlement import SettlementError, compute_provider_income
 
 
 TERMS = 'precise_mixed_addon_store_funding'
+PRINCIPAL_SOURCES = 'precise_principal_sources'
 SALT = 'orders.precise-mixed-addon-store-funding.v1'
 PAYMENT_SCOPE = Q(benefit_terms__has_key=TERMS) | (
     Q(funding_required__gt=0)
@@ -28,13 +29,39 @@ def recorded_payments(order):
     return OrderAddonPayment.objects.filter(PAYMENT_SCOPE, intent__order=order)
 
 
-def funding_group(order):
-    payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
-        'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
-    if (not payments or any(not isinstance(row.benefit_terms, dict) or TERMS not in row.benefit_terms for row in payments)
+def has_funding_terms(payment):
+    return isinstance(payment.benefit_terms, dict) and TERMS in payment.benefit_terms
+
+
+def principal_group_payment(payment):
+    from .precise_addon import _principal_intent
+
+    return (isinstance(payment.benefit_terms, dict) and PRINCIPAL_SOURCES in payment.benefit_terms
+            and _principal_intent(payment.intent))
+
+
+def funding_group(order, *, payments=None):
+    if payments is None:
+        payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
+            'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
+    if (not any(has_funding_terms(row) for row in payments)
+            or any(not has_funding_terms(row) and not principal_group_payment(row) for row in payments)
             or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1):
         raise ValidationError('整单的混合加购原付款范围待核对')
     return payments
+
+
+def group_share(payment):
+    """Read the original funding contribution after verifying the debit and its sources."""
+    from .precise_addon import _hundredths, original_principal_split
+
+    if funding := verify(payment):
+        return funding
+    if not principal_group_payment(payment):
+        raise ValidationError('混合加购缺少纯本金原付款凭证')
+    split = original_principal_split(payment)
+    return {'principal': _hundredths(payment.principal),
+            'income': split['provider_income'] if split else _hundredths(payment.provider_income)}
 
 
 def quote(order, intent, plan):

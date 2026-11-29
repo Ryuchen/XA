@@ -8,7 +8,7 @@ from rest_framework.exceptions import ValidationError
 
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun
 from .points_funding_allocation import plan_rebalance
-from .precise_addon_store_funding import TERMS, funding_group, verify
+from .precise_addon_store_funding import PRINCIPAL_SOURCES, TERMS, funding_group, group_share, has_funding_terms
 from .settlement import SettlementError
 
 
@@ -37,11 +37,11 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
     verify_order_debit_links(order, table_exists=True)
     terms = {}
     for paid in payments:
-        terms[paid.pk] = verify(paid)
-        if not terms[paid.pk]:
-            raise ValidationError('缺少原混合加购补资凭证')
-        verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of)
-    purchases_digest = (digest([[row.pk, row.benefit_terms[TERMS]] for row in payments])
+        verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of if has_funding_terms(paid) else None)
+        terms[paid.pk] = group_share(paid)
+    main_terms = next(terms[row.pk] for row in payments if has_funding_terms(row))
+    purchases_digest = (digest([[row.pk, row.benefit_terms[TERMS] if has_funding_terms(row)
+                                else row.benefit_terms[PRINCIPAL_SOURCES]] for row in payments])
                         if len(payments) > 1 else None)
     refunds = order.addon_refunds.select_related('payment', 'proposal', 'buyer_transaction').order_by('buyer_transaction_id')
     if through is not None:
@@ -57,9 +57,9 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
     prior = {row.pk: 0 for row in allocations}
     checked = None
     checked_runs = []
-    margin = terms[payments[0].pk]['main_shop'] + sum(row['principal'] - row['income'] for row in terms.values())
+    margin = main_terms['main_shop'] + sum(row['principal'] - row['income'] for row in terms.values())
     for refund in refunds:
-        if refund.payment_id not in terms:
+        if refund.payment_id not in terms or not has_funding_terms(refund.payment):
             raise ValidationError('退款与原混合加购凭证不一致')
         pending = refund.proposal.precise_pending_plan or {}
         margin += (pending.get('addon_pending_deduction', _hundredths(refund.addon_pending_deduction))

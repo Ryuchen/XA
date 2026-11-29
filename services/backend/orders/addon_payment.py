@@ -246,6 +246,8 @@ def requires_precise_refund_receipt(payment):
 
 def verify_original_payment(payment):
     """Reconcile the immutable debit and original funding allocations."""
+    from .precise_addon_store_funding import PRINCIPAL_SOURCES
+
     intent, tx = payment.intent, payment.buyer_transaction
     if (tx.order_id is not None or tx.wallet.account_id != intent.buyer_id or tx.tx_type != 'PAY'
             or tx.status != 'SUCCESS' or not payment.matches_buyer_debit_amount() or tx.reversal_of_id
@@ -282,15 +284,14 @@ def verify_original_payment(payment):
             raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
     elif 'mixed_precise_sources' in payment.benefit_terms:
         raise ValidationError('混合加购原付款单位或来源待核对')
-    from .precise_addon import original_principal_split
-    if original_principal_split(payment):
+    from .precise_addon import _principal_intent, original_principal_split
+    if original_principal_split(payment) or PRINCIPAL_SOURCES in payment.benefit_terms:
         _verify_intent(intent, intent.order)
-        if (tx.wallet.user_id != intent.order.customer_id or payment.paid_at != tx.created_at
+        if (not _principal_intent(intent) or units != COIN_HUNDREDTHS or tx.wallet.user_id != intent.order.customer_id
+                or payment.paid_at != tx.created_at
                 or any(row.lot.coin_units_per_coin != units for row in rows)
-                or payment.benefit_terms.get('precise_principal_sources') != _precise_source_receipt(payment, rows)):
+                or payment.benefit_terms.get(PRINCIPAL_SOURCES) != _precise_source_receipt(payment, rows)):
             raise ValidationError('加购原百分位支付归属、时点或批次待核对')
-    elif 'precise_principal_sources' in payment.benefit_terms:
-        raise ValidationError('加购原百分位支付批次与分账不符')
     return rows
 
 
@@ -994,7 +995,8 @@ def _pay(intent_id, *, actor, lifecycle=None):
         paid_at = debit.created_at
         from engagement.funding_wallet import snapshot_payment_funding_terms
         benefit_terms = snapshot_payment_funding_terms(intent.buyer_id, paid_at)
-        from .precise_addon import PRECISE_PRINCIPAL_SPLIT, precise_principal_split
+        from .precise_addon import PRECISE_PRINCIPAL_SPLIT, _principal_intent, precise_principal_split
+        from .precise_addon_store_funding import PRINCIPAL_SOURCES
         split = split or precise_principal_split(intent)
         if split:
             benefit_terms[PRECISE_PRINCIPAL_SPLIT] = split
@@ -1005,8 +1007,9 @@ def _pay(intent_id, *, actor, lifecycle=None):
             funding_required=plan.additional_store_funding_units, benefit_terms=benefit_terms, paid_at=paid_at)
         OrderAddonFundingAllocation.objects.bulk_create([OrderAddonFundingAllocation(payment=payment,
             lot_id=part.lot_id, kind=part.kind, amount=part.amount) for part in allocations])
-        if split or (precise and (intent.gift or intent.compensation)):
-            key = 'precise_principal_sources' if split else 'mixed_precise_sources'
+        principal = _principal_intent(intent)
+        if split or principal or (precise and (intent.gift or intent.compensation)):
+            key = PRINCIPAL_SOURCES if split or principal else 'mixed_precise_sources'
             payment.benefit_terms[key] = _precise_source_receipt(payment, payment.allocations.order_by('pk'))
             if precise_funding:
                 from .precise_addon_store_funding import TERMS, sign
