@@ -7,6 +7,7 @@ from django.db import close_old_connections, connections
 from django.db.models import Sum
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from rest_framework.exceptions import ValidationError
+from stores.context import current_store, store_context
 
 from .models import (
     LotteryBatch, LotteryCampaign, LotteryDraw, LotteryPityState, LotteryPrize,
@@ -19,6 +20,7 @@ from .test_lottery_gacha import legacy_draws, lottery_member, lottery_pool
 @skipUnlessDBFeature('has_select_for_update')
 class LotteryGachaConcurrencyTests(TransactionTestCase):
     def setUp(self):
+        self.store = current_store()
         self.user, self.account = lottery_member()
         self.campaign, self.rare, self.normal = lottery_pool(point_value=1)
 
@@ -29,7 +31,8 @@ class LotteryGachaConcurrencyTests(TransactionTestCase):
             try:
                 barrier.wait(timeout=15)
                 campaign_id = request[2] if len(request) > 2 else self.campaign.pk
-                batch = draw_batch(self.account, campaign_id, request[0], 1, count=request[1])
+                with store_context(self.store):
+                    batch = draw_batch(self.account, campaign_id, request[0], 1, count=request[1])
                 return ('ok', batch.pk, batch.count)
             except ValidationError as exc:
                 return ('validation', str(exc))

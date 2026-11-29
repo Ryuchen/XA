@@ -1,0 +1,214 @@
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
+from threading import Event, current_thread
+from unittest import skipUnless
+from unittest.mock import patch
+
+from django.conf import settings
+from django.db import close_old_connections, connections
+from django.test import TransactionTestCase, override_settings
+from rest_framework.test import APIClient
+
+from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
+from club_accounts.tokens import issue_account_tokens
+from common.mysql_test_support import require_disposable_mysql
+from engagement import services
+from engagement.models import (
+    LotteryBatch, LotteryCampaign, LotteryDraw, LotteryPrize, MemberProfile, PointFundingLot, PointLedger, RewardClaim, RewardItem,
+)
+from engagement.services import change_points
+from orders.tests.factories import make_console_user, make_user
+from stores.context import store_context
+from stores.db import transaction
+from stores.models import StoreDomain
+from wallet.models import Transaction, WalletBookWriteGate
+from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+from wallet.services import get_wallet
+
+
+@skipUnless('store_b' in settings.DATABASES and connections['store_b'].vendor == 'mysql',
+            'Requires two disposable MySQL stores')
+@override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+                   LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False)
+class LotteryCutoverTest(TransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+    url = '/api/club/lottery/'
+
+    def setUp(self):
+        from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
+
+        for alias in self.databases:
+            require_disposable_mysql(connections[alias])
+        self.left, self.right = WalletPrecisionAuditTests.make_stores(self)
+        self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+                                           ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club']))
+
+    def seed(self, store, host, *, points=30_000):
+        StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+        with store_context(store), transaction.atomic():
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            user = make_user()
+            account = get_or_create_account_for_legacy_user(user)
+            link_legacy_relations(user, account)
+            member = MemberProfile.objects.create(account=account)
+            change_points(member, points, f'lottery-cutover:{account.pk}', 'MANUAL', '隔离测试积分')
+            campaign = LotteryCampaign.objects.create(pk=77001, name='本店余额奖池', point_cost=100, enabled=True)
+            prize = RewardItem.objects.create(code='wallet-cutover-award', name='本店余额奖励', kind='BALANCE',
+                                              balance_amount=13, stock=3, is_active=True, in_shop=False)
+            LotteryPrize.objects.create(campaign=campaign, reward=prize, probability=10000)
+            token, _ = issue_account_tokens(account)
+            return account, APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+
+    def test_balance_awards_wait_for_resume_and_original_draw_replays_in_its_unit(self):
+        owner, client = self.seed(self.left, 'sl.esports.club')
+        other, other_client = self.seed(self.right, 'xa.esports.club')
+        first = {'campaign_id': 77001, 'version': 1, 'client_request_id': 'lottery-cutover-old'}
+        second = {**first, 'client_request_id': 'lottery-cutover-next'}
+
+        with store_context(self.left):
+            initial = client.post(self.url, first, format='json')
+            self.assertEqual(initial.status_code, 200, initial.data)
+            original = RewardClaim.objects.get(account=owner)
+            old_tx = original.balance_transaction
+            self.assertEqual((old_tx.amount, old_tx.coin_units_per_coin), (13, 10))
+            # Before the relation was added, the original transaction carried the claim number in the ledger description.
+            RewardClaim.objects.filter(pk=original.pk).update(balance_transaction=None)
+            self.assertTrue(pause_wallet_writes('lottery-balance-cutover'))
+            self.assertTrue(convert_live_wallets(pause_request_id='lottery-balance-cutover')['changed'])
+            blocked = client.post(self.url, second, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+            self.assertEqual((get_wallet(account=owner).balance, LotteryBatch.objects.count(), LotteryDraw.objects.count()), (130, 1, 1))
+            self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 20_000)
+            self.assertEqual(RewardItem.objects.get(code='wallet-cutover-award').stock, 2)
+            self.assertEqual(client.post(self.url, first, format='json').data['data']['claim'], initial.data['data']['claim'])
+            changed = client.post(self.url, {**first, 'count': 10}, format='json')
+            self.assertEqual((changed.status_code, changed.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'), changed.data)
+            cost = PointLedger.objects.filter(event_key=original.event_key)
+            cost.update(kind='MANUAL')
+            wrong_cost = client.post(self.url, first, format='json')
+            self.assertEqual((wrong_cost.status_code, wrong_cost.data.get('errorCode')), (409, 'LOTTERY_RECEIPT_REVIEW'))
+            cost.update(kind='LOTTERY_COST')
+            Transaction.objects.filter(pk=old_tx.pk).update(remark='损坏的原抽奖凭证')
+            conflict = client.post(self.url, first, format='json')
+            self.assertEqual((conflict.status_code, conflict.data.get('errorCode')), (409, 'LOTTERY_RECEIPT_REVIEW'), conflict.data)
+            Transaction.objects.filter(pk=old_tx.pk).update(remark=old_tx.remark)
+            original_batch = LotteryBatch.objects.get(account=owner)
+            LotteryBatch.objects.filter(pk=original_batch.pk).update(event_key=f'isolated:{original_batch.event_key}')
+            LotteryDraw.objects.filter(claim=original).update(batch=None)
+            unbatched = client.post(self.url, first, format='json')
+            self.assertEqual(unbatched.status_code, 200, unbatched.data)
+            self.assertIsNone(unbatched.data['data']['batch_id'])
+            self.assertEqual(unbatched.data['data']['claim'], initial.data['data']['claim'])
+            original.refresh_from_db()
+            old_tx.refresh_from_db()
+            self.assertIsNone(original.balance_transaction_id)
+            self.assertEqual((old_tx.amount, old_tx.coin_units_per_coin), (13, 10))
+
+        with store_context(self.right):
+            success = other_client.post(self.url, second, format='json')
+            self.assertEqual(success.status_code, 200, success.data)
+            self.assertEqual((get_wallet(account=other).balance, RewardClaim.objects.get(account=other).balance_transaction.amount), (13, 13))
+
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('lottery-balance-cutover', expected_coin_units=100))
+            gained = client.post(self.url, second, format='json')
+            self.assertEqual(gained.status_code, 200, gained.data)
+            self.assertEqual((gained.data['data']['claim']['balance_amount'], gained.data['data']['claim']['coin_units_per_coin']), (130, 100))
+            fresh = RewardClaim.objects.filter(account=owner).exclude(pk=original.pk).get()
+            self.assertEqual((fresh.balance_transaction.amount, fresh.balance_transaction.coin_units_per_coin), (130, 100))
+            self.assertEqual((get_wallet(account=owner).balance, MemberProfile.objects.get(account=owner).points_balance), (260, 10_000))
+            lot = PointFundingLot.objects.get(source_key=f'reward-claim:{fresh.pk}')
+            self.assertEqual((lot.kind, lot.remaining, lot.coin_units_per_coin), ('GIFT', 130, 100))
+            # Apply a real authorized debit. It uses the old gift lot before the new one.
+            officer = make_console_user(['wallet:adjust'])
+            actor = get_or_create_account_for_legacy_user(officer)
+            officer.admin_membership.account = actor
+            officer.admin_membership.save(update_fields=['account'])
+            wallet = get_wallet(account=owner)
+            staff = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+            adjusted = staff.post(f'/api/admin/wallets/{wallet.pk}/adjust/', {
+                'amount': -130, 'coin_units_per_coin': 100, 'balance_kind': 'GIFT',
+                'remark': '隔离抽奖余额冲减', 'client_request_id': 'lottery-cutover-spent',
+            }, format='json')
+            self.assertEqual(adjusted.data['code'], 0, adjusted.data)
+            old_lot = PointFundingLot.objects.get(source_key=f'reward-claim:{original.pk}')
+            self.assertEqual((old_lot.remaining, get_wallet(account=owner).balance), (0, 130))
+            self.assertTrue(pause_wallet_writes('lottery-balance-replay'))
+            consumed = client.post(self.url, first, format='json')
+            self.assertEqual(consumed.data['data']['claim'], initial.data['data']['claim'])
+            replay = client.post(self.url, second, format='json')
+            self.assertEqual(replay.data['data']['claim'], gained.data['data']['claim'])
+            self.assertEqual(Transaction.objects.filter(wallet__account=owner, tx_type='GIFT').count(), 2)
+            with transaction.atomic():
+                Transaction.objects.create(wallet=wallet, tx_type='ADJUST', status='SUCCESS', coin_units_per_coin=100,
+                    amount=-130, balance_before=130, balance_after=0, reversal_of=fresh.balance_transaction)
+                reversed_credit = client.post(self.url, second, format='json')
+                self.assertEqual((reversed_credit.status_code, reversed_credit.data.get('errorCode')),
+                                 (409, 'LOTTERY_RECEIPT_REVIEW'), reversed_credit.data)
+                transaction.set_rollback(True)
+            PointFundingLot.objects.filter(pk=lot.pk).update(remaining=131)
+            invalid = client.post(self.url, second, format='json')
+            self.assertEqual((invalid.status_code, invalid.data.get('errorCode')), (409, 'LOTTERY_RECEIPT_REVIEW'), invalid.data)
+
+    def test_request_missed_before_pause_recovers_the_draw_committed_by_the_other_request(self):
+        owner, client = self.seed(self.left, 'sl.esports.club')
+        body = {'campaign_id': 77001, 'version': 1, 'client_request_id': 'lottery-pause-race'}
+        missed, release = Event(), Event()
+        find_original = services._existing_lottery_batch
+
+        def read_after_commit(*args, **kwargs):
+            result = find_original(*args, **kwargs)
+            if result is None and current_thread().name.startswith('lottery-pausing'):
+                missed.set()
+                if not release.wait(10):
+                    raise TimeoutError('等待原抽奖提交超时')
+            return result
+
+        def retry():
+            close_old_connections()
+            try:
+                pending = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=client.defaults['HTTP_AUTHORIZATION'])
+                return pending.post(self.url, body, format='json')
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='lottery-pausing') as workers, \
+                patch.object(services, '_existing_lottery_batch', side_effect=read_after_commit):
+            pending = workers.submit(retry)
+            try:
+                self.assertTrue(missed.wait(10), '先开始的请求没有读取到空的原号')
+                succeeded = client.post(self.url, body, format='json')
+                self.assertEqual(succeeded.status_code, 200, succeeded.data)
+                with store_context(self.left):
+                    self.assertTrue(pause_wallet_writes('lottery-race-pause'))
+            finally:
+                release.set()
+            response = pending.result(timeout=10)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, succeeded.data)
+        with store_context(self.left):
+            self.assertEqual(LotteryBatch.objects.filter(account=owner).count(), 1)
+            self.assertEqual(Transaction.objects.filter(wallet__account=owner, tx_type='GIFT').count(), 1)
+
+    def test_ten_draw_recovery_reconciles_the_original_points_awards_and_balance(self):
+        owner, client = self.seed(self.left, 'sl.esports.club', points=100_000)
+        body = {'campaign_id': 77001, 'count': 10, 'version': 1, 'client_request_id': 'lottery-cutover-ten'}
+        with store_context(self.left):
+            prize = LotteryPrize.objects.get(campaign_id=77001)
+            LotteryPrize.objects.filter(pk=prize.pk).update(probability=1)
+            points = RewardItem.objects.create(code='wallet-cutover-points', name='隔离积分奖', kind='POINTS',
+                                               point_value=1, is_active=True, in_shop=False)
+            LotteryPrize.objects.create(campaign_id=77001, reward=points, probability=9999, sort_order=1)
+            with patch('engagement.services.secrets.randbelow', side_effect=lambda upper: upper - 1):
+                awarded = client.post(self.url, body, format='json')
+            self.assertEqual(awarded.status_code, 200, awarded.data)
+            batch = LotteryBatch.objects.get(account=owner)
+            self.assertEqual((batch.total_point_cost, batch.points_balance), (1000, 900))
+            self.assertEqual(PointLedger.objects.filter(account=owner, kind='LOTTERY_AWARD').count(), 9)
+            self.assertTrue(pause_wallet_writes('lottery-ten-replay'))
+            self.assertEqual(client.post(self.url, body, format='json').data, awarded.data)
+            LotteryBatch.objects.filter(pk=batch.pk).update(points_balance=901)
+            invalid = client.post(self.url, body, format='json')
+            self.assertEqual((invalid.status_code, invalid.data.get('errorCode')), (409, 'LOTTERY_RECEIPT_REVIEW'))
+            self.assertEqual(Transaction.objects.filter(wallet__account=owner, tx_type='GIFT').count(), 1)

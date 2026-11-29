@@ -5,8 +5,10 @@ import string
 from datetime import timedelta
 from stores.db import transaction
 from django.db.models import Q, Sum, F
+from django.conf import settings
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (
@@ -596,6 +598,16 @@ def reward_wallet(account, reward):
         return wallet
 
 
+def valid_balance_reward_transaction(claim, tx):
+    return (claim.kind_snapshot == RewardItem.Kind.BALANCE and claim.status == RewardClaim.Status.COMPLETED
+            and tx.wallet.account_id == claim.account_id and tx.order_id is None
+            and tx.tx_type == 'GIFT' and tx.status == 'SUCCESS' and not tx.reversal_of_id
+            and tx.coin_units_per_coin in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            and tx.amount == convert_coin_units(claim.balance_amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+            and tx.amount > 0 and tx.balance_after == tx.balance_before + tx.amount
+            and claim.completed_at and claim.created_at <= tx.created_at <= claim.completed_at)
+
+
 def reserve_reward(reward):
     if not reward.is_active:
         raise ValidationError('奖品暂未上架')
@@ -876,9 +888,100 @@ def lottery_ten_guarantee(campaign, *, prizes=None):
 
 
 def lottery_batch_draws(batch):
+    if hasattr(batch, '_verified_replay_draws'):
+        return batch._verified_replay_draws
     if hasattr(batch, '_legacy_draw'):
         return [batch._legacy_draw]
     return list(batch.draws.select_related('claim__balance_transaction__wallet', 'prize__reward').order_by('draw_index'))
+
+
+class LotteryReceiptReview(APIException):
+    status_code = 409
+    default_code = 'LOTTERY_RECEIPT_REVIEW'
+    default_detail = '原抽奖批次或余额奖励流水待核对，请保留原操作编号'
+
+
+class LotteryRequestConflict(APIException):
+    status_code = 409
+    default_code = 'REQUEST_ID_CONFLICT'
+    default_detail = '同一操作凭证不能更改活动、抽奖次数或奖池版本'
+
+
+def _reject_lottery_request_conflict():
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        raise LotteryRequestConflict()
+    raise ValidationError(LotteryRequestConflict.default_detail)
+
+
+def _original_lottery_credit(claim):
+    if claim.balance_transaction_id:
+        return claim.balance_transaction
+    # Before the FK, the credit carried the original claim number and name.
+    if not claim.completed_at:
+        return None
+    from wallet.models import Transaction
+    matches = list(Transaction.objects.select_related('wallet').filter(
+        wallet__account_id=claim.account_id, coin_units_per_coin=LEGACY_COIN_UNITS,
+        remark=f'积分抽奖：{claim.name_snapshot}（权益记录 {claim.pk}）',
+        created_at__range=(claim.created_at, claim.completed_at),
+    ).order_by('id')[:2])
+    return matches[0] if len(matches) == 1 else None
+
+
+def _lottery_points_after_draw(draw, ledgers, previous):
+    cost = ledgers.get(draw.event_key)
+    if (not cost or cost.account_id != draw.account_id or cost.kind != 'LOTTERY_COST' or cost.order_id
+            or draw.point_cost <= 0 or cost.amount != -draw.point_cost * 100 or cost.balance_after < 0
+            or cost.created_at > draw.claim.created_at
+            or (previous is not None and cost.balance_after != previous + cost.amount)):
+        raise LotteryReceiptReview()
+    award = ledgers.get(f'{draw.event_key}:award')
+    if draw.claim.kind_snapshot != RewardItem.Kind.POINTS:
+        if award is not None:
+            raise LotteryReceiptReview()
+        return cost.balance_after
+    if (not award or award.account_id != draw.account_id or award.kind != 'LOTTERY_AWARD' or award.order_id
+            or award.amount <= 0 or award.balance_after != cost.balance_after + award.amount
+            or not draw.claim.completed_at or not draw.claim.created_at <= award.created_at <= draw.claim.completed_at):
+        raise LotteryReceiptReview()
+    return award.balance_after
+
+
+def _verify_lottery_replay(batch, account, campaign_id, count, expected_version):
+    if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        return batch
+    draws = lottery_batch_draws(batch)
+    if ((batch.account_id, batch.business_cycle, batch.campaign_id, batch.count)
+            != (account.pk, account.business_cycle, campaign_id, count)
+            or (expected_version is not None and batch.campaign_version != expected_version)
+            or len(draws) != count or sum(draw.point_cost for draw in draws) != batch.total_point_cost):
+        raise LotteryReceiptReview()
+    ledger_keys = [key for draw in draws for key in (draw.event_key, f'{draw.event_key}:award')]
+    ledgers = PointLedger.objects.in_bulk(ledger_keys, field_name='event_key')
+    points = None
+    for index, draw in enumerate(draws, 1):
+        claim = draw.claim
+        event_key = batch.event_key if count == 1 else f'{batch.event_key}:{index}'
+        if ((draw.account_id, draw.business_cycle, draw.campaign_id, draw.campaign_version, draw.draw_index)
+                != (account.pk, account.business_cycle, campaign_id, batch.campaign_version, index)
+                or draw.event_key != event_key or claim.event_key != event_key or claim.account_id != account.pk
+                or claim.reward_id != draw.prize.reward_id or draw.prize.campaign_id != campaign_id or claim.source != 'LOTTERY'):
+            raise LotteryReceiptReview()
+        points = _lottery_points_after_draw(draw, ledgers, points)
+        if claim.kind_snapshot == RewardItem.Kind.BALANCE or claim.balance_transaction_id:
+            tx = _original_lottery_credit(claim)
+            lot = PointFundingLot.objects.filter(account=account, source_key=f'reward-claim:{claim.pk}',
+                                                 kind=PointFundingLot.Kind.GIFT).first()
+            if (not tx or not valid_balance_reward_transaction(claim, tx) or tx.reversals.filter(status='SUCCESS').exists() or not lot
+                    or lot.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                    or lot.coin_units_per_coin < tx.coin_units_per_coin
+                    or not tx.created_at <= lot.created_at <= claim.completed_at
+                    or lot.remaining > convert_coin_units(tx.amount, tx.coin_units_per_coin, lot.coin_units_per_coin)):
+                raise LotteryReceiptReview()
+    if points != batch.points_balance:
+        raise LotteryReceiptReview()
+    batch._verified_replay_draws = draws
+    return batch
 
 
 def _existing_lottery_batch(key, campaign_id, count, fp, expected_version, account, *, lock=False):
@@ -886,32 +989,45 @@ def _existing_lottery_batch(key, campaign_id, count, fp, expected_version, accou
     existing = query.filter(event_key=key).first()
     if existing:
         if existing.request_fingerprint != fp:
-            raise ValidationError('同一操作凭证不能更改活动、抽奖次数或奖池版本')
-        return existing
+            _reject_lottery_request_conflict()
+        return _verify_lottery_replay(existing, account, campaign_id, count, expected_version)
     # 升级前的单抽仍可重放，不改写历史中奖、库存或积分记录。
     legacy = LotteryDraw.objects.select_related('claim', 'prize__reward').filter(event_key=key, batch__isnull=True).first()
     if legacy:
         if legacy.campaign_id != campaign_id or count != 1 or (expected_version is not None and expected_version != legacy.campaign_version):
-            raise ValidationError('同一操作凭证不能更改活动、抽奖次数或奖池版本')
-        last_ledger = PointLedger.objects.filter(event_key__in=[key, key + ':award']).order_by('-id').first()
+            _reject_lottery_request_conflict()
+        last_ledger = PointLedger.objects.filter(account=account, event_key__in=[key, key + ':award']).order_by('-id').first()
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED and last_ledger is None:
+            raise LotteryReceiptReview()
         batch = LotteryBatch(account=account, campaign_id=campaign_id, business_cycle=legacy.business_cycle,
             event_key=key, request_fingerprint=fp, count=1, campaign_version=legacy.campaign_version,
             total_point_cost=legacy.point_cost, points_balance=last_ledger.balance_after if last_ledger else 0,
             pity_snapshot={'enabled': False, 'target_reward_code': LOTTERY_PITY_REWARD, 'target_prize_id': None,
                 'target_name': '68 体验单', 'limit': LOTTERY_PITY_LIMIT, 'count': 0, 'remaining': None})
         batch._legacy_draw = legacy
-        return batch
+        return _verify_lottery_replay(batch, account, campaign_id, count, expected_version)
 
 
 @transaction.atomic
 def draw_batch(account, campaign_id, client_request_id, expected_version=None, count=1):
     if type(count) is not int or count not in (1, 10):
         raise ValidationError('抽奖次数仅支持 1 次或 10 次')
+    from stores.context import current_database, current_store
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED and (current_store() is None or account._state.db != current_database()):
+        raise ValidationError('无法确定账号所属门店，请重新登录')
     key = f'draw:{account.pk}:{account.business_cycle}:{request_key(client_request_id)}'
     fp = fingerprint({'campaign_id': campaign_id, 'count': count, 'version': expected_version})
     existing = _existing_lottery_batch(key, campaign_id, count, fp, expected_version, account)
     if existing:
         return existing
+    try:
+        admit_wallet_write()
+    except WalletBookWritePaused:
+        # The pause may have drained and committed this very request while we waited for the gate.
+        existing = _existing_lottery_batch(key, campaign_id, count, fp, expected_version, account)
+        if existing:
+            return existing
+        raise
     _lock_points_purchase_context(account, 'LOTTERY')
     campaign = LotteryCampaign.objects.select_for_update().get(pk=campaign_id)
     existing = _existing_lottery_batch(key, campaign.pk, count, fp, expected_version, account, lock=True)

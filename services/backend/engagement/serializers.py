@@ -7,10 +7,10 @@ from django.db.models.functions import Cast, Concat
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import LEGACY_COIN_UNITS
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
     LotteryPrize, MemberProfile, MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
-from .services import validate_template
+from .services import valid_balance_reward_transaction, validate_template
 
 
 def image_url(value):
@@ -147,13 +147,7 @@ class ClaimSerializer(EntityNumberModelSerializer):
         if not claim.balance_transaction_id:
             return data
         tx = claim.balance_transaction
-        if (claim.kind_snapshot != RewardItem.Kind.BALANCE or claim.status != RewardClaim.Status.COMPLETED
-                or tx.wallet.account_id != claim.account_id or tx.order_id is not None
-                or tx.tx_type != 'GIFT' or tx.status != 'SUCCESS' or tx.reversal_of_id
-                or tx.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-                or tx.amount != convert_coin_units(claim.balance_amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
-                or tx.amount <= 0 or tx.balance_after != tx.balance_before + tx.amount
-                or not claim.completed_at or not claim.created_at <= tx.created_at <= claim.completed_at):
+        if not valid_balance_reward_transaction(claim, tx):
             data['balance_amount'] = None
         elif tx.coin_units_per_coin != LEGACY_COIN_UNITS:
             data.update(balance_amount=tx.amount, coin_units_per_coin=tx.coin_units_per_coin,

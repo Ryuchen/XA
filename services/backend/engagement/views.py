@@ -16,7 +16,8 @@ from .models import (Broadcast, LotteryCampaign, LotteryDraw, MemberProfile,
     MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier)
 from .serializers import (CampaignSerializer, ClaimDetailsSerializer, ClaimSerializer, ContentSerializer,
     MemberEditSerializer, RewardSerializer, TierSerializer, lottery_daily_remaining, with_claim_return_status)
-from .services import draw_batch, lottery_batch_draws, lottery_rarity, lottery_ten_guarantee, locked_profile, redeem, completed_consumption
+from .services import (LotteryReceiptReview, LotteryRequestConflict, completed_consumption, draw_batch,
+                       locked_profile, lottery_batch_draws, lottery_rarity, lottery_ten_guarantee, redeem)
 from .provider_entitlement_lifecycle import provider_entitlement_edit
 from .public_content import PUBLIC_CONTENT_LIMIT, current_content, published_content
 
@@ -295,7 +296,10 @@ class LotteryView(APIView):
         count = request.data.get('count', 1)
         if type(count) is not int or count not in (1, 10):
             raise serializers.ValidationError('抽奖次数仅支持 1 次或 10 次')
-        batch = draw_batch(request.account, campaign_id, request.data.get('client_request_id'), version, count=count)
+        try:
+            batch = draw_batch(request.account, campaign_id, request.data.get('client_request_id'), version, count=count)
+        except (LotteryReceiptReview, LotteryRequestConflict) as error:
+            return Response({'code': 409, 'errorCode': error.default_code, 'msg': str(error.detail)}, status=409)
         draws = [{'id': row.pk, 'prize_id': row.prize_id, 'point_cost': row.point_cost,
             'claim': ClaimSerializer(row.claim).data, 'rarity': row.rarity or lottery_rarity(row.prize.reward),
             'is_pity': row.is_pity, 'pity_before': row.pity_before, 'pity_after': row.pity_after,
