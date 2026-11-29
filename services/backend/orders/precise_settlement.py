@@ -234,7 +234,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if count == 1 and (order.provider_id, order.provider_account_id) != (
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
-    from .precise_addon import amounts_for_order, verified_credits
+    from .precise_addon import _mixed_deposit_debits, amounts_for_order, verified_credits
     addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff)
     main_deduction = addon.main_deduction if addon else 0
     zero_addon_refund_id = addon.zero_main_refund_id if addon else None
@@ -310,8 +310,21 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         elif tx:
             raise SettlementError('未入账或零额席位不应关联收益流水')
     from wallet.precise_earnings_deposit import verify_order_deposits
+    verified_addon_debits = set()
+    later_addon_debits = ()
+    if addon and len(addon.lines) == 1:
+        payment = addon.lines[0].payment
+        if payment.intent.gift or payment.intent.compensation:
+            from wallet.models import RefundDepositDeficit
+
+            verified_addon_debits = set(RefundDepositDeficit.objects.filter(
+                addon_refund__payment=payment, source_kind='DIRECT').values_list('source_store_transaction_id', flat=True))
+            if mixed_refund_cutoff is not None:
+                later_addon_debits = _mixed_deposit_debits().filter(order_id=order.pk, created_at__gt=mixed_refund_cutoff
+                    ).exclude(pk__in=verified_addon_debits).values('pk')
     try:
-        verify_order_deposits(order, income_cycles=income_cycles)
+        verify_order_deposits(order, income_cycles=income_cycles, verified_addon_debits=verified_addon_debits,
+                              later_addon_debits=later_addon_debits)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
     retained_shop = shop_amount(plan, shares)
@@ -369,7 +382,32 @@ def assignment_precedes_deposit_gap(plan, share, gap):
         created_at__lt=gap.created_at).count() == 1
 
 
-def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False):
+def _verified_zero_addon_deposit(addon, share, profile, wallet, gaps, *, clock):
+    if (not gaps or not addon or len(addon.lines) != 1 or addon.provider or share.current_income != addon.main_deduction
+            or share.commission_type != 'PERCENT' or profile.deposit_mode != 'CASH'):
+        return False
+    payment = addon.lines[0].payment
+    if not (payment.intent.gift or payment.intent.compensation):
+        return False
+    if any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
+           != (profile.pk, share.provider_account_id, share.provider_business_cycle, 'DIRECT')
+           or not gap.addon_refund_id or gap.addon_refund.payment_id != payment.pk
+           or (gap.addon_refund.proposal.precise_pending_plan or {}).get('version') != 5 for gap in gaps):
+        return False
+    shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,
+                                   COIN_HUNDREDTHS) - profile.deposit_paid_hundredths
+    if sum(gap.remaining_hundredths for gap in gaps) < shortfall:
+        return False
+    from wallet.cash_deposits import verify_cash_deposit_balance
+
+    try:
+        verify_cash_deposit_balance(profile, wallet, get_platform_wallet(for_update=True), now=clock.at)
+    except ValueError as exc:
+        raise SettlementError(str(exc)) from exc
+    return True
+
+
+def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False, addon=None):
     from wallet.models import RefundDepositRecoveryPermit
     from wallet.refund_deposit import enabled as deficit_enabled
     from wallet.refund_recovery_order import tracking_enabled
@@ -392,9 +430,12 @@ def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False)
             raise SettlementError('陪玩钱包单位或余额范围待核对')
         gaps = RefundDepositDeficit.objects.filter(Q(account=account) | Q(profile=profile), remaining__gt=0)
         if gaps.exists():
+            current_gaps = list(gaps.select_for_update().order_by('created_at', 'pk'))
+            if _verified_zero_addon_deposit(addon, share, profile, wallet, current_gaps, clock=clock):
+                recovery_accounts.add(account.pk)
+                continue  # This order has no earnings to consume a recovery permit.
             if not cash_recovery or share.commission_type != 'PERCENT' or profile.deposit_mode != 'CASH':
                 raise SettlementError('陪玩钱包、押金或业务周期待核对')
-            current_gaps = list(gaps.select_for_update().order_by('created_at', 'pk'))
             current_permits = list(RefundDepositRecoveryPermit.objects.select_for_update().filter(
                 Q(profile=profile) | Q(account=account), closed_at__isnull=True).order_by('pk'))
             shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,

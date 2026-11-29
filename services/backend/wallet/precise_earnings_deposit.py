@@ -40,7 +40,7 @@ def verify_earnings_deposit(posting):
     return amount
 
 
-def verify_order_deposits(order, *, income_cycles):
+def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), later_addon_debits=()):
     from orders.precise_settlement import assignment_precedes_deposit_gap
     from .income import valid_release_transaction
     from .models import IncomeHold, RefundDepositRecoveryPermit, RefundDepositRepayment
@@ -48,7 +48,7 @@ def verify_order_deposits(order, *, income_cycles):
 
     postings = (PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
                 .select_related(*_POSTING_RELATIONS))
-    movements = set()
+    movements = set(verified_addon_debits)
     for posting in postings:
         if income_cycles.get(posting.income_transaction_id) != posting.account_business_cycle:
             raise ValueError('押金抵扣没有可核对的原席位收益')
@@ -81,7 +81,8 @@ def verify_order_deposits(order, *, income_cycles):
         _verify_direct_deficit(gap, repayment.store_transaction.wallet, lock=False)
         movements.update((repayment.provider_transaction_id, repayment.store_transaction_id))
     observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
-        tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME)).values_list('pk', flat=True))
+        tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
+        .exclude(pk__in=later_addon_debits).values_list('pk', flat=True))
     if movements != observed:
         raise ValueError('订单存在未核对的押金流水')
 

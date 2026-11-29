@@ -591,7 +591,7 @@ class StaffAddonRefundProposalView(APIView):
         people = _participants(payment, case, amount, selected)
         from .points_service_payment import needs_integrated_processing
         from .ordinary_addon_production import eligible as ordinary_addon_eligible
-        if (not (precise_plan and precise_plan['version'] == 4)
+        if (not (precise_plan and precise_plan['version'] in (4, 5))
                 and not needs_integrated_processing(order) and not order.refund_records.exists()
                 and order.addon_intents.count() >= 1 and ordinary_addon_eligible(order, allow_open=True)):
             from .addon_handover import current_responsibilities

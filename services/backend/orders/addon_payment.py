@@ -355,7 +355,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
     recorded = sum(row.refunded_amount for row in rows)
     if recorded < matched or (not later_refunds and recorded != matched):
         raise ValidationError('加购退款与原资金来源不一致')
-    native_supplements = {}
+    precise_supplements = {}
     if units == COIN_HUNDREDTHS and refunds:
         from .addon_refund import _source_plan
         from .points_native_addon_refund import legacy_supplement, verify_cash_deposit_supplement
@@ -378,7 +378,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
                     refund, person, precise['wallet_or_deposit_deduction'])
                 deposit_due = gap.amount if gap else 0
             if wallet_due or deposit_due:
-                native_supplements[refund.pk] = (wallet_due, deposit_due)
+                precise_supplements[refund.pk] = (wallet_due, deposit_due)
             expected_supplement = (legacy_supplement(refund.amount, deductions, wallet_due, deposit_due)
                                    if deductions and (wallet_due or deposit_due) else (0, 0))
             if uses_native_payment(intent.order) and not wallet_due and refund.provider_transaction_id:
@@ -443,7 +443,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
             if ([person.account_id for person in people] != [intent.provider_id]
                     or sorted((row.payment_id, row.segment_id, row.amount) for row in deductions) != sorted(original_deduction)):
                 raise ValidationError('百分位加购退款须核对原履约人与原履约段')
-        wallet_due, deposit_due = native_supplements.get(refund.pk, (0, refund.deposit_deduction))
+        wallet_due, deposit_due = precise_supplements.get(refund.pk, (0, refund.deposit_deduction))
         expected_decisions = {(intent.buyer_id, 'BOSS', True)} | {(row.account_id, 'PROVIDER', True) for row in people}
         decisions = set(refund.proposal.decisions.values_list('account_id', 'role', 'accepted'))
         if (not people or sum(row.burden for row in people) != refund.amount + refund.rounding_surplus
@@ -488,7 +488,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
                     or sum(row.amount for row in deductions if row.participant_id == person.pk) != convert_coin_units(
                         person.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units)
                     or sum(refund.deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True))
-                    != (deposit_due if refund.pk in native_supplements else person.deposit_deduction)
+                    != (deposit_due if refund.pk in precise_supplements else person.deposit_deduction)
                     or (not wallet_due and not person.wallet_deduction and provider_tx)
                     or (not wallet_due and person.wallet_deduction and (not provider_tx or provider_tx.tx_type != 'REFUND'
                         or provider_tx.status != 'SUCCESS' or provider_tx.amount != -person.wallet_deduction

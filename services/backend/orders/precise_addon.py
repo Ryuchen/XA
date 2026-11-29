@@ -153,7 +153,7 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
                 return None
             if refunded_before is None:
                 refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
-            return _mixed_pending_plan(payment, amount, refunded_before)
+            return _mixed_pending_plan(payment, amount, refunded_before, allow_cash_deposit=allow_cash_deposit)
         split = {'amount': _hundredths(payment.intent.amount), 'provider_income': _hundredths(payment.provider_income),
                  'provider_account_id': payment.intent.provider_id, 'segment_id': payment.intent.segment_id}
     if refunded_before is None:
@@ -192,7 +192,7 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
     return plan
 
 
-def _mixed_pending_plan(payment, amount, refunded_before):
+def _mixed_pending_plan(payment, amount, refunded_before, *, allow_cash_deposit):
     pending = _mixed_pending(payment, amount, refunded_before)
     if not pending:
         return None
@@ -202,11 +202,13 @@ def _mixed_pending_plan(payment, amount, refunded_before):
     if not wallet and not (main > 0 and main == main_before):
         return None  # Previously confirmed mixed refunds have no precise plan.
     intent = payment.intent
-    return {'version': 4, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
+    cash = allow_cash_deposit and wallet > 0
+    return {'version': 5 if cash else 4, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
             'provider_account_id': intent.provider_id, 'segment_id': intent.segment_id,
             'amount': raw, 'refunded_before': _hundredths(refunded_before),
             'provider_income_before': addon_before, 'addon_pending_deduction': addon,
-            'main_pending_deduction': main, 'main_income_before': main_before, 'wallet_deduction': wallet}
+            'main_pending_deduction': main, 'main_income_before': main_before,
+            ('wallet_or_deposit_deduction' if cash else 'wallet_deduction'): wallet}
 
 
 def verify_pending_plan(proposal, *, refunded_before=None):
@@ -265,6 +267,8 @@ def verify_multi_refund_links(order, *, cutoff=None):
 
 
 def verify_mixed_refund_links(payment, *, cutoff=None):
+    from wallet.models import RefundDepositDeficit
+
     intent, order = payment.intent, payment.intent.order
     verify_multi_refund_links(order, cutoff=cutoff)
     debits = Transaction.objects.filter(wallet__account_id=intent.provider_id, wallet__user_id=order.provider_id,
@@ -276,10 +280,24 @@ def verify_mixed_refund_links(payment, *, cutoff=None):
         linked = linked.filter(provider_transaction__created_at__lte=cutoff)
     if set(debits.values_list('pk', flat=True)) != set(linked.values_list('provider_transaction_id', flat=True)):
         raise ValidationError('混合加购退款的陪玩实际扣款待核对')
+    cash_debits = _mixed_deposit_debits().filter(order_id=order.pk)
+    gaps = RefundDepositDeficit.objects.filter(addon_refund__payment=payment, source_kind='DIRECT')
+    if cutoff is not None:
+        cash_debits = cash_debits.filter(created_at__lte=cutoff)
+        gaps = gaps.filter(source_store_transaction__created_at__lte=cutoff)
+    if set(cash_debits.values_list('pk', flat=True)) != set(gaps.values_list('source_store_transaction_id', flat=True)):
+        raise ValidationError('混合加购退款的实际押金扣款待核对')
+
+
+def _mixed_deposit_debits():
+    return Transaction.objects.filter(tx_type=Transaction.TxType.DEPOSIT_INCOME, status=Transaction.Status.SUCCESS,
+        order__isnull=False, amount__lt=0, remark__startswith='加购退款 ', remark__endswith=' 直接扣陪玩押金')
 
 
 def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
-    """Find unlinked customer credits and provider debits in the event period."""
+    """Find actual refund movements without matching receipts in the period."""
+    from wallet.models import RefundDepositDeficit
+
     prefix, credit_suffix, debit_suffix = '订单 ', ' 加购退款', ' 加购退款承担'
     candidates = Transaction.objects.filter(
         Q(amount__gt=0, remark__endswith=credit_suffix) | Q(amount__lt=0, remark__endswith=debit_suffix),
@@ -287,8 +305,12 @@ def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
         created_at__gte=start, created_at__lt=end, remark__startswith=prefix).exclude(
             pk__in=OrderAddonRefund.objects.values('buyer_transaction_id')).exclude(
             pk__in=OrderAddonRefund.objects.filter(provider_transaction__isnull=False).values('provider_transaction_id'))
+    cash_debits = _mixed_deposit_debits().filter(created_at__gte=start, created_at__lt=end).exclude(
+        pk__in=RefundDepositDeficit.objects.filter(addon_refund__isnull=False, source_kind='DIRECT')
+            .values('source_store_transaction_id'))
     if cutoff is not None:
         candidates = candidates.filter(created_at__lte=cutoff)
+        cash_debits = cash_debits.filter(created_at__lte=cutoff)
     credits, debits = set(), set()
     for wallet_id, account_id, user_id, remark in candidates.values_list(
             'wallet_id', 'wallet__account_id', 'wallet__user_id', 'remark'):
@@ -297,18 +319,19 @@ def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
             debits.add((account_id, user_id, number.removesuffix(debit_suffix)))
         else:
             credits.add((wallet_id, number.removesuffix(credit_suffix)))
-    if not credits and not debits:
+    cash_order_ids = set(cash_debits.values_list('order_id', flat=True))
+    if not credits and not debits and not cash_order_ids:
         return set()
     payments = OrderAddonPayment.objects.filter(
         (Q(intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS)
          & (Q(intent__gift__gt=0) | Q(intent__compensation__gt=0)))
         | Q(benefit_terms__has_key='mixed_precise_sources'),
-        intent__order__order_no__in={row[-1] for row in credits | debits},
-        intent__order__direct_payment__isnull=True)
+        intent__order__direct_payment__isnull=True).filter(
+            Q(intent__order__order_no__in={row[-1] for row in credits | debits}) | Q(intent__order_id__in=cash_order_ids))
     return {order_id for order_id, wallet_id, account_id, user_id, number in payments.values_list(
         'intent__order_id', 'buyer_transaction__wallet_id', 'intent__provider_id',
         'intent__order__provider_id', 'intent__order__order_no')
-            if (wallet_id, number) in credits or (account_id, user_id, number) in debits}
+            if (wallet_id, number) in credits or (account_id, user_id, number) in debits or order_id in cash_order_ids}
 
 
 def verify_purchase(order, intent, wallet, *, lock):
@@ -481,6 +504,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
         raise ValidationError('百分位加购退款时点或原售后待核对')
     precise_plan = proposal.precise_pending_plan
     mixed = bool(payment.intent.gift or payment.intent.compensation)
+    posted_at = refund.created_at
     matured_at = payment.intent.order.settled_at if mixed and precise_plan else None
     if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
             and refund.provider_transaction.created_at >= matured_at)):
@@ -510,13 +534,19 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
         verify_precise_refund_decisions(proposal, decisions, before=refund.buyer_transaction.created_at)
         path = f'/api/admin/orders/{refund.order_id}/addons/payments/{payment.pk}/refund-proposals/{proposal.pk}/execute/'
         audit = list(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk),
-            method='POST', path=path, status_code=200).values_list('operator_account_id', 'request_body')[:2])
+            method='POST', path=path, status_code=200).values_list('operator_account_id', 'request_body', 'created_at')[:2])
         expected = {'order_id': refund.order_id, 'payment_id': payment.pk, 'proposal_id': proposal.pk,
                     'amount': refund.amount, 'buyer_transaction_id': refund.buyer_transaction_id,
                     'coin_units_per_coin': COIN_HUNDREDTHS,
                     **({'precise_pending_plan': precise_plan} if precise_plan else {})}
-        if audit != [(refund.operator_id, expected)] or not _wallet_execution_receipt(proposal, refund, verify_payment=False):
+        if (len(audit) != 1 or audit[0][:2] != (refund.operator_id, expected)
+                or not _wallet_execution_receipt(proposal, refund, verify_payment=False)):
             raise ValidationError('百分位加购原退款流水及操作凭证待核对')
+        if mixed and precise_plan and precise_plan['version'] == 5:
+            posted_at = audit[0][2]
+            if (posted_at < refund.created_at or refund.deposit_deficits.filter(
+                    Q(created_at__gt=posted_at) | Q(source_store_transaction__created_at__gt=posted_at)).exists()):
+                raise ValidationError('混合加购的现金押金扣款晚于原退款执行凭证')
     entries = case_opening_records(case, payment.pk, proposal.case_request_id, opened)
     if (len(entries) != 1 or entries[0].get('affected_segment_ids') != [payment.intent.segment_id]
             or entries[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
@@ -558,7 +588,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
         resolved = parse_datetime(closure.get('resolved_at', ''))
     except (TypeError, ValueError) as exc:
         raise ValidationError('百分位加购上轮结案时间待核对') from exc
-    if (not resolved or timezone.is_naive(resolved) or resolved < refund.created_at
+    if (not resolved or timezone.is_naive(resolved) or resolved < posted_at
             or not closure.get('operator_id')
             or closure.get('affected_segment_ids') != entries[0].get('affected_segment_ids')
             or closure.get('affected_provider_account_ids') != entries[0].get('affected_provider_account_ids')
@@ -658,7 +688,8 @@ def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):
     if mixed:
         # Principal and the provider's verified wallet debits back the net split.
         sources = payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount')
-        backing = sum((refund.proposal.precise_pending_plan or {}).get('wallet_deduction', 0) for refund in refunds)
+        backing = sum(terms.get('wallet_or_deposit_deduction', terms.get('wallet_deduction', 0))
+                      for refund in refunds if (terms := refund.proposal.precise_pending_plan))
         shop = sum(paid - returned for paid, returned in sources) + backing - provider
     if min(provider, shop) < 0:
         raise SettlementError('百分位加购退款后的本金分账待核对')
@@ -738,7 +769,7 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
         raise SettlementError('百分位加购收益与原履约不一致')
     intent = addon.payment.intent
     precise_mixed_refund = bool((intent.gift or intent.compensation) and addon.payment.refund_records.filter(
-        proposal__precise_pending_plan__version=4).exists())
+        proposal__precise_pending_plan__version__in=(4, 5)).exists())
     credits = set()
     for amount, tx, kind in (
         (addon.provider, row.income_transaction, Transaction.TxType.INCOME),

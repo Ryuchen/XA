@@ -594,7 +594,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     precise_pending = verify_pending_plan(proposal)
     precise_cross = uses_raw_deductions(precise_pending)
     mixed_precise = payment.coin_units_per_coin == COIN_HUNDREDTHS and (payment.intent.gift or payment.intent.compensation)
-    native_cash = native_points and precise_pending and precise_pending['version'] == 5
+    precise_cash = (native_points or mixed_precise) and precise_pending and precise_pending['version'] == 5
     precise_shortfall = (precise_pending.get('wallet_or_deposit_deduction', precise_pending.get('wallet_deduction', 0))
                          if (native_points or mixed_precise) and precise_pending else 0)
     precise_wallet_due = precise_deposit_due = 0
@@ -706,7 +706,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             precise_deposit_due = precise_shortfall - precise_wallet_due
             if precise_deposit_due:
                 from wallet.refund_recovery_order import enabled as recovery_enabled
-                if not native_cash or not recovery_enabled():
+                if not precise_cash or not recovery_enabled():
                     raise ValidationError('陪玩可用店币不足，请补足后按原方案重试')
                 if not precise_wallet_due:
                     zero_wallet_states[person.pk] = (seller.pk, person.account_id, intent.segment.provider_business_cycle,
@@ -944,7 +944,7 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     buyer = get_wallet(account_id=payment.intent.buyer_id, user_id=order.customer_id, for_update=True, create=False)
     if not buyer or not buyer.is_active:
         raise ValidationError('老板钱包不可用')
-    if native_cash:
+    if precise_cash:
         from .refunds import current_refund_staff
 
         operator = current_refund_staff(operator)

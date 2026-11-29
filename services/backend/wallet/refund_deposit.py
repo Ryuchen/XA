@@ -255,10 +255,10 @@ def _verify_direct_deficit(deficit, platform, *, lock=True):
         if not proof or not proof.deposit or proof.deposit.deficit.pk != deficit.pk:
             raise ValueError('礼物退款的押金补足凭证待核对')
     if deficit.addon_refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS:
-        from orders.points_native_addon_refund import original_receipt
+        from orders.addon_refund import _execution_receipt
 
-        if not original_receipt(deficit.addon_refund.proposal, deficit.addon_refund):
-            raise ValueError('积分加购退款的原押金缺口凭证待核对')
+        if not _execution_receipt(deficit.addon_refund.proposal, deficit.addon_refund):
+            raise ValueError('加购退款的原押金缺口凭证待核对')
     repayments = deficit.repayments.select_related('application__source_transaction',
         'provider_transaction__wallet', 'store_transaction')
     repayments = list(repayments.select_for_update() if lock else repayments)
@@ -426,23 +426,26 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from orders.financial_lock import lock_order_money
     lock_order_money()
     addon = isinstance(refund, OrderAddonRefund)
-    native_addon = False
+    precise_addon = False
     if addon:
         from orders.ordinary_addon_production import eligible as ordinary_addon_eligible
         production_addon = ordinary_addon_eligible(order, allow_open=True)
         from orders.ordinary_refunded_team_handover import is_posting_refund
         production_addon = production_addon or is_posting_refund(refund)
+        from orders.addon_payment import requires_mixed_precise_receipt
         from orders.points_business_access import permits
         from orders.points_service_payment import uses_native_payment
         points_addon = permits(order, phase='refund', kind='addon')
-        native_addon = units == COIN_HUNDREDTHS and uses_native_payment(order)
+        refund = OrderAddonRefund.objects.select_for_update().select_related('payment__intent', 'proposal').get(pk=refund.pk, order=order)
+        plan = refund.proposal.precise_pending_plan
+        precise_addon = units == COIN_HUNDREDTHS and (uses_native_payment(order) or (
+            production_addon and requires_mixed_precise_receipt(refund.payment) and isinstance(plan, dict) and plan.get('version') == 5))
         if not (getattr(settings, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING', False)
-                or production_addon or points_addon or native_addon):
+                or production_addon or points_addon or precise_addon):
             raise ValueError('加购退款押金扣款尚未开放')
-        refund = OrderAddonRefund.objects.select_for_update().select_related('proposal').get(pk=refund.pk, order=order)
         participant = refund.proposal.participants.filter(account_id=profile.account_id).first()
         if (refund.proposal.status != 'ACCEPTED' or refund.proposal.payment_id != refund.payment_id
-                or not participant or (not native_addon and participant.deposit_deduction != amount)):
+                or not participant or (not precise_addon and participant.deposit_deduction != amount)):
             raise ValueError('加购退款协议或押金承担不一致')
     else:
         refund = OrderRefund.objects.select_for_update().get(pk=refund.pk, order=order)
@@ -452,7 +455,7 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from orders.points_service_payment import needs_integrated_processing
     points_refund = not addon and needs_integrated_processing(order)
     if units == COIN_HUNDREDTHS:
-        if (addon and not native_addon) or points_refund:
+        if (addon and not precise_addon) or points_refund:
             raise ValueError('当前退款资金尚未接通百分位直接扣押金')
         allowed_amount = convert_coin_units(allowed_amount, LEGACY_COIN_UNITS, units)
     if points_refund:
@@ -526,7 +529,7 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     wallets = [wallet] if wallet else []
     platform = get_platform_wallet(for_update=True)
     if units == COIN_HUNDREDTHS:
-        if native_addon:
+        if precise_addon:
             return _charge_precise_addon_deposit(refund, participant, profile, wallet, platform, amount,
                                                 operator, operator_account, cycle, key)
         return _charge_precise_cash_deposit(refund, order, profile, wallet, platform, amount,

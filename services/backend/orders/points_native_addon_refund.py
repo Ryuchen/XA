@@ -8,11 +8,12 @@ from .points_service_payment import uses_native_payment
 
 
 def allows_cash_deposit(payment):
+    from .addon_payment import requires_mixed_precise_receipt
     from users.models import EscortProfile
     from wallet.deposit_amounts import precise_cash_deposit_ready
     from wallet.refund_recovery_order import enabled
 
-    if not enabled() or not uses_native_payment(payment.intent.order):
+    if not enabled() or not (uses_native_payment(payment.intent.order) or requires_mixed_precise_receipt(payment)):
         return False
     intent = payment.intent
     profile = EscortProfile.objects.filter(account_id=intent.provider_id, user_id=intent.order.provider_id,

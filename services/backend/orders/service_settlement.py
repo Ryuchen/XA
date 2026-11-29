@@ -307,12 +307,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             from .early_completion_hours import require_cash_deposit
             require_cash_deposit(rows[0], lock=True)
         recovery_accounts = lock_recipients(
-            precision, precise_shares, profiles, clock=clock, allow_cash_recovery=not addon and not completion_return)
+            precision, precise_shares, profiles, clock=clock,
+            allow_cash_recovery=not addon and not completion_return, addon=addon)
         if recovery_accounts is None:
             return []
         if addon:
             profile = profiles.get(order.provider_id)
-            if not profile or profile.deposit_mode != 'CASH' or profile.deposit_paid < profile.effective_deposit_required:
+            if (not profile or profile.deposit_mode != 'CASH' or (order.provider_account_id not in recovery_accounts
+                    and profile.deposit_paid < profile.effective_deposit_required)):
                 raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
     completion_refund = order.refund_records.get() if completion_return else None
