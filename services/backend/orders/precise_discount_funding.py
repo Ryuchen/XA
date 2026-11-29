@@ -106,7 +106,8 @@ def _funded_team_execution(order):
     from .precise_team_negotiation import linked_rounds, required_team_funding
     from .staff_grab_funding import marked
 
-    if (not marked(order) or order.required_provider_count != 2 or order.status != order.Status.COMPLETED
+    if (not marked(order) or order.required_provider_count != 2
+            or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
             or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
         return None
     last = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
@@ -223,7 +224,8 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
 
         basis = staff_agreement.proposal.precise_basis
         team_gap = required_team_funding(basis)
-        required = team_gap or basis['partial_refund'].get('required_after_refund', basis['staff_grab']['shortfall'])
+        staff_basis = basis['team']['staff_grab'] if team_gap else basis['staff_grab']
+        required = team_gap or basis['partial_refund'].get('required_after_refund', staff_basis['shortfall'])
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
                 or SNAPSHOT_KEY in staff_agreement.refund.benefit_effects
@@ -264,7 +266,7 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
             or row.coin_units_per_coin != COIN_HUNDREDTHS for row in allocations):
         raise PointsFundingPlanError('原补资对象待核对')
     if staff_agreement:
-        reserved = {pk for pk, _ in basis.get('staff_grab', {}).get('reserved', ())}
+        reserved = {pk for pk, _ in staff_basis.get('reserved', ())}
         if any(row.pk not in reserved and row.created_at < staff_agreement.termination_processed_at for row in allocations):
             raise PointsFundingPlanError('客服抢单的补资分配缺少原保留凭证或早于协商结案')
     total = sum(row.amount for row in allocations)
@@ -403,12 +405,43 @@ def allocate_precise_locked(order, *, actor, request_key, receipt_id, amount):
 def staff_can_reserve_during_service(order):
     from .staff_grab_funding import marked, recorded_shortfall
 
-    return (order.status == order.Status.IN_SERVICE and order.in_service_at and not order.settled_at
-            and order.payment_status == order.PaymentStatus.PAID and order.required_provider_count == 1
-            and marked(order) and recorded_shortfall(order)
-            and not order.aftersales.filter(status='OPEN').exists()
-            and order.work_stints.filter(account_id=order.provider_account_id, started_at=order.in_service_at,
-                                         released_at__isnull=True).exists())
+    if (order.status != order.Status.IN_SERVICE or not order.in_service_at or order.settled_at
+            or order.payment_status != order.PaymentStatus.PAID or not marked(order) or not recorded_shortfall(order)
+            or order.aftersales.filter(status='OPEN').exists()):
+        return False
+    active = order.work_stints.filter(released_at__isnull=True, completed_at__isnull=True)
+    if order.required_provider_count == 1:
+        return active.filter(account_id=order.provider_account_id, started_at=order.in_service_at).exists()
+    return (order.required_provider_count == 2
+            and active.filter(started_at__isnull=False, incoming__isnull=True).count() == 2)
+
+
+def _verify_team_reservation(order):
+    from wallet.settlement_clocks import require_clock
+    from .models import OrderStatusLog
+    from .precise_settlement_models import OrderPreciseSettlement
+    from .staff_grab_funding import team_agreement_basis
+
+    plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment').first()
+    assignments = list(order.providers.select_related('provider_account').order_by('pk'))
+    work = list(order.work_stints.order_by('pk'))
+    starts = list(order.status_logs.filter(action=OrderStatusLog.Action.START)[:2])
+    if (not plan or plan.finalized_at or order.consumption_confirmed_at or len(assignments) != 2 or len(work) != 2
+            or {row.account_id for row in work} != {row.provider_account_id for row in assignments}
+            or any(not row.entry_image for row in work) or max(row.started_at for row in work) > order.in_service_at
+            or len(starts) != 1 or starts[0].from_status != order.Status.GRABBED
+            or starts[0].to_status != order.Status.IN_SERVICE
+            or not order.in_service_at <= starts[0].created_at <= require_clock().at
+            or not any((row.provider_account_id, row.provider_id) == (
+                starts[0].operator_account_id, starts[0].operator_id) for row in assignments)
+            or any(row.released_at or row.settled_at or not row.provider_account_id
+                   or row.provider_account.business_cycle != row.provider_business_cycle for row in assignments)
+            or order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME'), status='SUCCESS').exists()):
+        raise PointsFundingPlanError('客服双陪的原开工席位和到账凭证待核对')
+    try:
+        team_agreement_basis(order, plan, assignments, work, lock=True)
+    except ValidationError as exc:
+        raise PointsFundingPlanError('客服双陪的原胜出或开工凭证待核对') from exc
 
 
 def check_allocation_ready(order):
@@ -417,9 +450,12 @@ def check_allocation_ready(order):
     from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
     from .precise_addon_store_funding import recorded_payment
 
-    if staff_can_reserve_during_service(order) or (order.status == order.Status.IN_SERVICE and order.in_service_at
-            and not order.settled_at and not order.aftersales.filter(status='OPEN').exists()
-            and recorded_payment(order)):
+    if staff_can_reserve_during_service(order):
+        if order.required_provider_count == 2:
+            _verify_team_reservation(order)
+        return
+    if (order.status == order.Status.IN_SERVICE and order.in_service_at and not order.settled_at
+            and not order.aftersales.filter(status='OPEN').exists() and recorded_payment(order)):
         # Reserving verified funds during service does not mature either payment.
         return
     if (prestart_release_version(order) and order.status == order.Status.GRABBED

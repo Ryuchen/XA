@@ -95,7 +95,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         from engagement.models import PointLedger
         from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 
-        if not refund and (order.service_funding_allocations.exists() or order.funding_benefits_resolved_at
+        if not refund and (order.funding_benefits_resolved_at
                            or PointLedger.objects.filter(event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('客服双陪须核对原本金分账')
         sources = verify_principal_for_negotiation(order, payment, returned=remaining, lock=lock, allow_mixed=True)
@@ -160,7 +160,19 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             raise ValidationError('客服双陪的原补资证据待核对') from exc
         staff_terms['staff_grab'] = team_agreement_basis(order, plan, assignments, work, lock=lock)
         if shortfall:
-            staff_terms['staff_grab']['shortfall'] = shortfall
+            from .precise_discount_funding_release import verify_original_allocations_for_read
+
+            details = staff_terms['staff_grab']
+            details['shortfall'] = shortfall
+            allocations = order.service_funding_allocations.select_related('receipt').order_by('pk')
+            if refund:
+                allocations = allocations.filter(created_at__lte=refund.created_at)
+            rows = list(allocations)
+            if sum(row.amount for row in rows) > shortfall:
+                raise ValidationError('客服双陪的原预留补资超过缺口')
+            if rows:
+                verify_original_allocations_for_read(order, rows, cutoff=refund.created_at if refund else None)
+                details['reserved'] = [[row.pk, row.amount] for row in rows]
         elif order.service_funding_allocations.exists():
             raise ValidationError('客服双陪的零缺口与补资分配不一致')
     if (len({seat['account_id'] for seat in seats}) != 2

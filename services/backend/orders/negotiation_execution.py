@@ -596,6 +596,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             or releases_funding_after_partial_refund(proposal.precise_basis)))
     if precise and proposal.precise_basis.get('staff_grab', {}).get('reserved'):
         verify_refund_source_allocations(order, require_confirmed=True)
+    if precise and proposal.precise_basis.get('team', {}).get('staff_grab', {}).get('reserved'):
+        verify_refund_source_allocations(order, require_confirmed=True)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,

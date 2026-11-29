@@ -211,14 +211,12 @@ def verify_complete_release_for_read(order, refund, credit):
 
 def verify_staff_retained_for_read(order, execution, *, cutoff):
     from django.db.models import Q
-    from stores.models import PlatformPointsFundingOperation
-    from stores.platform_pass_repayment import RepaymentError
-    from users.receipt_usage_sources import verify_allocations_for_read
     from .precise_team_negotiation import required_team_funding
 
     basis = execution.proposal.precise_basis
-    staff = basis.get('staff_grab', {})
-    required = required_team_funding(basis) or basis['partial_refund'].get('required_after_refund', staff.get('shortfall'))
+    team_gap = required_team_funding(basis)
+    staff = basis['team']['staff_grab'] if team_gap else basis['staff_grab']
+    required = team_gap or basis['partial_refund'].get('required_after_refund', staff['shortfall'])
     reserved = {pk for pk, _ in staff.get('reserved', ())}
     rows = list(OrderPointsFundingAllocation.objects.filter(
         Q(service_order=order) | Q(redemption__order=order)).select_related('receipt').order_by('pk'))
@@ -227,6 +225,14 @@ def verify_staff_retained_for_read(order, execution, *, cutoff):
             or any(row.pk not in reserved and row.created_at < execution.termination_processed_at for row in rows)
             or OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()):
         raise ValidationError('客服抢单的原保留补资待核对')
+    verify_original_allocations_for_read(order, rows, cutoff=cutoff)
+
+
+def verify_original_allocations_for_read(order, rows, *, cutoff):
+    from stores.models import PlatformPointsFundingOperation
+    from stores.platform_pass_repayment import RepaymentError
+    from users.receipt_usage_sources import verify_allocations_for_read
+
     try:
         receipts = {}
         for row in rows:
