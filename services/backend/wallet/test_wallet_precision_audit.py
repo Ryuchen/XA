@@ -1795,7 +1795,31 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
                 print(f'{store.slug} order={order.pk} addon={record.payment_id} completion={record.pk}', flush=True)
 
-        def replay_handover(handover_id, actors):
+        def verify_handover_creation(path, body, order_id):
+            from club_accounts.models import ProviderLifecycleLock
+            from engagement.settlement_lifecycle import provider_ids
+
+            for account_id in provider_ids(order_id):
+                ProviderLifecycleLock.objects.get_or_create(account_id=account_id)
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            pause = 'ordinary-handover-create-pause'
+            ledger = Transaction.objects.count()
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                self.assertTrue(pause_wallet_writes(pause))
+                for lifecycle in (False, True):
+                    with (override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=lifecycle),
+                          connections[store.database_alias].execute_wrapper(reject_writes),
+                          connections['default'].execute_wrapper(reject_writes)):
+                        response = fixture.client.post(path, body, format='json')
+                    self.assertEqual((response.status_code, response.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_WRITE_PAUSED'), response.data)
+                self.assertFalse(OrderAddonHandover.objects.filter(request_id=body['request_id']).exists())
+                self.assertEqual(Transaction.objects.count(), ledger)
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=10))
+                with override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True):
+                    return fixture.client.post(path, body, format='json')
+
+        def replay_handover(handover_id, actors, staff_path, body):
             record = OrderAddonHandover.objects.get(pk=handover_id)
             order = record.payment.intent.order
             run = OrderAddonFundingReleaseRun.objects.get(handover=record)
@@ -1811,14 +1835,32 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
+                    fixture.login(fixture.admin)
+                    staff_result = fixture.ok(fixture.client.post(staff_path, body, format='json'))
+                    self.assertEqual((staff_result['id'], staff_result['status'], staff_result['coin_units_per_coin'],
+                                      staff_result['retained_basis_raw']), (record.pk, 'ACCEPTED', 10, 400))
                     for actor in actors:
                         fixture.login(actor)
                         result = fixture.ok(fixture.client.post(path, {'accepted': True}, format='json'))
                         self.assertEqual((result['id'], result['status'], result['coin_units_per_coin'],
                                           result['accepted_at']), (record.pk, 'ACCEPTED', 10, record.accepted_at))
                 self.assertEqual(fixture.client.post(path, {'accepted': False}, format='json').status_code, 400)
+                fixture.login(fixture.admin)
+                changed = fixture.client.post(staff_path, {**body, 'retained_basis_raw': 401}, format='json')
+                self.assertEqual((changed.status_code, changed.data.get('errorCode')),
+                                 (409, 'REQUEST_ID_CONFLICT'), changed.data)
+                with transaction.atomic(using=store.database_alias):
+                    from orders.addon_handover import _fingerprint
+                    changed_body = {**body, 'retained_basis_raw': 401}
+                    OrderAddonHandover.objects.filter(pk=record.pk).update(request_hash=_fingerprint(changed_body))
+                    changed = fixture.client.post(staff_path, changed_body, format='json')
+                    self.assertEqual((changed.status_code, changed.data.get('errorCode')),
+                                     (409, 'REQUEST_ID_CONFLICT'), changed.data)
+                    transaction.set_rollback(True, using=store.database_alias)
                 with transaction.atomic(using=store.database_alias):
                     OrderAddonFundingReleaseRun.objects.filter(pk=run.pk).update(ordinary_refund_hash='0' * 64)
+                    self.assertEqual(fixture.client.post(staff_path, body, format='json').status_code, 400)
+                    fixture.login(actors[-1])
                     self.assertEqual(fixture.client.post(path, {'accepted': True}, format='json').status_code, 400)
                     transaction.set_rollback(True, using=store.database_alias)
                 self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin')), entries)
@@ -1842,7 +1884,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 fixture.exercise_refund_funding(double=handover, addon=True, addon_on_affected=True, handover=handover,
                     preallocated=handover, refund_preallocated=handover, completion=not handover,
                     concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
-                    verify_handover_cutover=replay_handover if handover else None, funding_finance=finance)
+                    verify_handover_cutover=replay_handover if handover else None,
+                    verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
         from tempfile import TemporaryDirectory

@@ -518,7 +518,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 achievement_vip_disabled=False, concurrent_refund=False, expect_rejected=False,
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
-                                funding_finance=None):
+                                verify_handover_creation=None, funding_finance=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1001,7 +1001,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     self.assertNotEqual(self.client.post(url, handover_payload, format='json').status_code, 200)
                     self.assertFalse(OrderAddonHandover.objects.filter(payment_id=addon_payment).exists())
                     transaction.set_rollback(True)
-            handover_response = self.client.post(url, handover_payload, format='json')
+            handover_response = (verify_handover_creation(url, handover_payload, order_id) if verify_handover_creation
+                                 else self.client.post(url, handover_payload, format='json'))
             if handover_response.status_code != 200:
                 from orders.models import OrderParticipationSegment
                 self.fail(f'{handover_response.data}; order={Order.objects.get(pk=order_id).status}; '
@@ -1253,7 +1254,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                             self.assertEqual(confirmed_service_metrics(boss), {'amount': 1000, 'count': 1})
                             transaction.set_rollback(True)
                 if verify_handover_cutover is not None:
-                    verify_handover_cutover(change['id'], (self.boss, self.provider, second))
+                    verify_handover_cutover(change['id'], (self.boss, self.provider, second), url, handover_payload)
                 return
             if preallocated:
                 from orders.addon_funding_release import verify_run

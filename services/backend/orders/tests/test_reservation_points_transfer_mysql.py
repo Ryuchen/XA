@@ -3820,7 +3820,10 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         replay = self.ok(staff.post(handover_url, payload, format='json'))
         self.assertEqual((replay['id'], replay['status']), (handover.pk, 'ACCEPTED'))
         conflict = staff.post(handover_url, {**payload, 'retained_basis_raw': 300}, format='json')
-        self.assertEqual((conflict.status_code, conflict.data['msg']), (400, '请求编号已用于其他换人方案'))
+        if wallet_gate:
+            self.assertEqual((conflict.status_code, conflict.data.get('errorCode')), (409, 'REQUEST_ID_CONFLICT'))
+        else:
+            self.assertEqual((conflict.status_code, conflict.data['msg']), (400, '请求编号已用于其他换人方案'))
         self.assertEqual((payment.handovers.count(), OrderAddonFundingReleaseRun.objects.filter(handover=handover).count(),
                           income.count(), Wallet.objects.get(account=self.buyer).balance),
                          (1, 1, 4, self.balance_before - 1000))
