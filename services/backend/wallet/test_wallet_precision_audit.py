@@ -1027,7 +1027,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
                 boss = get_or_create_account_for_legacy_user(make_user())
                 buyers[store.slug] = boss
-                staff_user = make_console_user(['wallet:recharge', 'order:view'])
+                staff_user = make_console_user(['wallet:recharge', 'order:view', 'dashboard:view'])
                 staff = get_or_create_account_for_legacy_user(staff_user)
                 staff_user.admin_membership.account = staff
                 staff_user.admin_membership.save(update_fields=['account'])
@@ -1111,6 +1111,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(loaded.data['code'], 0, loaded.data)
                 detail = loaded.data['data']
                 self.assertEqual((detail['amount'], detail.get('coin_units_per_coin', 10)), expected)
+            dashboard = readers[store.slug][-1][0].get('/api/admin/dashboard/stats')
+            self.assertEqual(dashboard.data['code'], 0, dashboard.data)
+            stats = dashboard.data['data']
+            self.assertEqual((stats['order_amount_total'], stats['order_coin_units_per_coin']), expected)
+            self.assertEqual(stats['paid_amount_total'], expected[0])
+            self.assertEqual(stats['daily_new_orders'][-1]['net_amount'], expected[0])
+            self.assertEqual(stats['recent_orders'][0]['amount'], expected[0])
         with store_context(left):
             self.assertTrue(resume_wallet_writes('book-order-cutover', expected_coin_units=100))
             with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
@@ -1176,6 +1183,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             with store_context(store):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
                 fixture.setUp()
+                role = fixture.admin.admin_membership.roles.get()
+                role.permissions = [*role.permissions, 'dashboard:view']
+                role.save(update_fields=['permissions'])
                 fixture.ok(fixture.recharge(trade_no='book-refund-recharge', request_id='book-refund-recharge'))
                 if store == left:
                     original_id = create_order(fixture, 'book-refund-old-order')
@@ -1254,6 +1264,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(pause_wallet_writes('book-refund-recovery'))
         fixture.ok(fixture.client.post(old_path, original_body, format='json'))
         fixture.ok(fixture.client.post(admin_path, current, format='json'))
+        for reader, expected in ((fixture, (200000, 100)), (other, (10000, 10))):
+            dashboard = reader.ok(reader.client.get('/api/admin/dashboard/stats'))
+            self.assertEqual((dashboard['today_refund_amount'], dashboard['order_coin_units_per_coin']), expected)
         for store, paid_order, refund_amount, units in ((left, order_id, 100000, 100), (right, other_id, 10000, 10)):
             with store_context(store):
                 order = Order.objects.get(pk=paid_order)

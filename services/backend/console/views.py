@@ -236,7 +236,10 @@ class DashboardView(APIView):
         # represent real customer payment. Keep its test orders out of the
         # operational snapshot until a distinct live payment source exists.
         orders = Order.objects.filter(direct_payment__isnull=True)
+        from orders.amount_contract import order_amount_units
         from orders.refunds import with_net_amount,PAID_STATES
+        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+        order_units = order_amount_units()
         snapshot_at = timezone.now()
         from .serializers import pending_report_order_block_q
         operational_reports = ProviderReport.objects.filter(Q(order__isnull=True) | Q(order__direct_payment__isnull=True))
@@ -255,7 +258,6 @@ class DashboardView(APIView):
         subsidy_units = None
         if 'wallet:view' in permissions and getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             from orders.subsidies import pending_subsidy_shares, with_subsidy_obligation
-            from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
             subsidy_units = (Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME)
                              .values_list('coin_units_per_coin', flat=True).first() or LEGACY_COIN_UNITS)
             pending_subsidies = with_subsidy_obligation(pending_subsidy_shares()).aggregate(
@@ -291,7 +293,6 @@ class DashboardView(APIView):
         today_subsidy = None
         if 'wallet:view' in permissions and getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
             from wallet.models import Transaction
-            from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
             subsidy_rows = list(Transaction.objects.filter(
                 Q(order__isnull=True) | Q(order__direct_payment__isnull=True),
                 wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME,
@@ -330,7 +331,9 @@ class DashboardView(APIView):
         )).annotate(day=TruncDate('created_at', tzinfo=zone)).values('day').annotate(
             amount=Sum('_net_paid_amount'),
         )
-        daily_net_amounts = {row['day']: row['amount'] or 0 for row in daily_net}
+        daily_net_amounts = {row['day']: convert_coin_units(row['amount'] or 0, LEGACY_COIN_UNITS, order_units)
+                             for row in daily_net}
+        paid_amount = convert_coin_units(paid['amount'] or 0, LEGACY_COIN_UNITS, order_units)
 
         return Response({
             'code': 0,
@@ -346,7 +349,7 @@ class DashboardView(APIView):
                 'today_order_total': today_counts['total'],
                 'today_service_order_total': today_counts['total'] - today_counts['gifts'],
                 'today_gift_order_total': today_counts['gifts'],
-                'today_refund_amount': today_refunds['amount'] or 0,
+                'today_refund_amount': convert_coin_units(today_refunds['amount'] or 0, LEGACY_COIN_UNITS, order_units),
                 'today_refund_operations': today_refunds['operations'],
                 'today_refund_orders': today_refunds['orders'],
                 'today_subsidy_paid': -(today_subsidy['paid'] or 0) if today_subsidy is not None else None,
@@ -383,14 +386,15 @@ class DashboardView(APIView):
                      'net_amount': daily_net_amounts.get(first_day + timedelta(days=i), 0)}
                     for i in range(7)
                 ],
-                'order_amount_total': paid['amount'] or 0,
-                'gift_order_net_amount': paid['gift_amount'] or 0,
-                'paid_amount_total': paid['amount'] or 0,
+                'order_coin_units_per_coin': order_units,
+                'order_amount_total': paid_amount,
+                'gift_order_net_amount': convert_coin_units(paid['gift_amount'] or 0, LEGACY_COIN_UNITS, order_units),
+                'paid_amount_total': paid_amount,
                 'paid_order_total': paid['count'],
                 'order_status': status_map,
                 'recent_orders': (AdminOrderWithIdentitySerializer if 'order:view' in permissions else AdminOrderSerializer)(
                     orders.select_related('customer', 'customer_account', 'provider__escort_profile', 'provider_account__escort_profile', 'source_order').prefetch_related('providers__provider_account__escort_profile', 'providers__provider__escort_profile').order_by('-created_at')[:10],
-                    many=True,
+                    many=True, context={'_order_amount_units': order_units},
                 ).data,
             },
         })
