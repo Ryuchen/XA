@@ -15,6 +15,11 @@ class WeChatRechargeIntent(models.Model):
     recharge_quote = models.JSONField()
     points_rate = models.PositiveSmallIntegerField()
     created_at = models.DateTimeField(auto_now_add=True)
+    notify_url = models.URLField(max_length=300, blank=True)
+    payment_expires_at = models.DateTimeField(null=True, blank=True)
+    last_submit_at = models.DateTimeField(null=True, blank=True)
+    prepay_id = models.CharField(max_length=64, blank=True)
+    channel_closed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [

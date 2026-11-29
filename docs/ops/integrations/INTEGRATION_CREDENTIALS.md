@@ -108,7 +108,13 @@ API `access_token`、消息同步事件中的 Token、消息游标和 `external_
 | DNS 自动化 / 自带 TLS | DNS API Token，或证书及对应私钥 | 当前 Caddy 采用常规自动 HTTPS，通常不需要 DNS Token；自带证书或 DNS 验证方案另配 |
 | 备份 / 监控 | 备份目标凭证、监控 DSN / 通知凭证 | 取决于选定服务；当前未绑定云服务商，不存在通用必填 Token |
 
-短信、邮件、微信支付均不在当前流程中。人工客服收款和后台充值不需要微信支付商户号、API v3 Key、商户私钥或支付回调 Token。
+人工客服收款和后台充值沿用收款凭证。公众号 H5 微信充值另用本店的商户凭据。
+
+### 微信充值商户配置
+
+由服务端环境变量 `WECHAT_RECHARGE_CREDENTIALS_FILE` 指向容器内只读的 JSON 文件。每个门店 slug 对应一组 `appid`、`mchid`、`serial`、`private_key_file`、`api_v3_key`、`platform_key_files`。`platform_key_files` 按微信支付公钥 ID 或证书序列号映射到容器内 PEM 文件路径。配置 `enabled` 为 `true` 且 `appid` 与当前公众号 H5 登录配置一致时允许预下单。未配置的店沿用线下充值。
+
+回调使用本店注册域名上的 HTTPS 路径 `/api/wallet/wechat-recharges/notify/`，可用同店的 `notify_host` 指定回调域名。代理须把原始请求体和签名头传给 ASGI。上线验收须验证重复签名头经过代理后仍能被识别并拒绝。停开新支付可将 `enabled` 设为 `false`。保留原商户身份、验签与解密凭据及原回调域名，直到原预下单全部核对完毕。密钥文件及挂载参数按 M7 真实渠道验证要求登记。
 
 ## 8. 交接顺序
 

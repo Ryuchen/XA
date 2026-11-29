@@ -86,6 +86,11 @@ def parse_payment_notification(notice: VerifiedNotification) -> PaymentEvidenceB
     return PaymentEvidenceBundle(_payment(notice.payload), notification_id)
 
 
+def payment_from_authenticated_query(payload) -> PaymentEvidenceBundle:
+    """Convert a body returned by WeChatPayGateway.query_order."""
+    return PaymentEvidenceBundle(_payment(payload))
+
+
 def query_payment_evidence(gateway: WeChatPayGateway, *, intent_mchid: str, intent_appid: str,
                            out_trade_no: str, notification: PaymentEvidenceBundle | None = None) -> PaymentEvidenceBundle:
     """Query once using the immutable merchant snapshot; never retry automatically."""

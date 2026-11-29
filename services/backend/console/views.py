@@ -3938,7 +3938,18 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     default_perm = 'wallet:view'
     required_perms = {'adjust': 'wallet:adjust', 'recharge': 'wallet:recharge', 'recharge_packages': 'wallet:recharge', 'recharge_quote': 'wallet:recharge',
                       'wechat_recharge_receipts': 'wallet:recharge', 'post_wechat_recharge': 'wallet:recharge',
+                      'reconcile_wechat_recharge_order': 'wallet:recharge',
                       'platform_topup': 'wallet:adjust'}
+
+    @action(detail=False, methods=['post'], url_path=r'wechat-recharge-orders/(?P<intent_id>\d+)/reconcile')
+    def reconcile_wechat_recharge_order(self, request, intent_id):
+        from wallet.wechat_recharge_models import WeChatRechargeIntent
+        from wallet.wechat_recharge_posting import _require_recharge_actor
+        from wallet.wechat_recharge_views import reconcile_wechat_recharge
+
+        intent = get_object_or_404(WeChatRechargeIntent, pk=intent_id, last_submit_at__isnull=False)
+        return reconcile_wechat_recharge(intent, request.store,
+                                         authorize_close=lambda: _require_recharge_actor(request.account))
 
     @action(detail=False, methods=['get'], url_path='wechat-recharge-receipts')
     def wechat_recharge_receipts(self, request):

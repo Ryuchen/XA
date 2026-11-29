@@ -20,7 +20,7 @@ from wallet.models import (
 )
 from wallet.money import LEGACY_COIN_UNITS
 from wallet.refund_deposit_models import RefundDepositDeficit, RefundDepositRecoveryPermit
-from wallet.wechat_recharge_models import WeChatRechargeReceipt
+from wallet.wechat_recharge_models import WeChatRechargeIntent
 
 from .context import current_database, current_store
 
@@ -195,14 +195,23 @@ def _read_other_rights(store):
         {'id': pk, 'type': 'member_benefit_grant', 'kind': kind, 'quantity': quantity}
         for pk, kind, quantity in rows
     ]
-    unposted = WeChatRechargeReceipt.objects.using(store.database_alias).filter(
-        recharge__isnull=True).select_related('intent', 'closure_refund').order_by('pk')
+    orders = WeChatRechargeIntent.objects.using(store.database_alias).filter(
+        Q(channel_receipt__isnull=False, channel_receipt__recharge__isnull=True)
+        | Q(last_submit_at__isnull=False, channel_closed_at__isnull=True, channel_receipt__isnull=True)
+    ).select_related('channel_receipt__closure_refund').order_by('pk')
     notice = StoreClosureNotice.objects.filter(store_id=store.pk).first()
-    pending = [receipt for receipt in unposted if not verified_closure_refund(receipt, notice)]
-    facts.extend({'id': row.pk, 'type': 'wechat_recharge_receipt', 'amount_fen': row.intent.amount_fen}
-                 for row in pending)
     blockers = [_store_blocker(store, 'OTHER_RIGHTS_UNVERIFIABLE', 'other_rights')]
-    blockers.extend(_record_blocker('WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', row.pk) for row in pending)
+    # One read puts a payment racing its callback on exactly one side.
+    for order in orders:
+        receipt = getattr(order, 'channel_receipt', None)
+        if receipt:
+            if verified_closure_refund(receipt, notice):
+                continue
+            code, resource, pk = 'WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', receipt.pk
+        else:
+            code, resource, pk = 'WECHAT_RECHARGE_ORDER_UNRESOLVED', 'wechat_recharge_intent', order.pk
+        facts.append({'id': pk, 'type': resource, 'amount_fen': order.amount_fen})
+        blockers.append(_record_blocker(code, resource, pk))
     return (
         None, facts, blockers, 'UNVERIFIABLE',
     )

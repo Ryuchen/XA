@@ -512,6 +512,7 @@ CELERY_BEAT_SCHEDULE = {
 # 微信公众号网页授权与未来开放平台身份分开保存。
 WECHAT_H5_APPID = os.environ.get('WECHAT_H5_APPID', os.environ.get('WECHAT_OFFICIAL_APPID', ''))
 WECHAT_H5_SECRET = os.environ.get('WECHAT_H5_SECRET', os.environ.get('WECHAT_OFFICIAL_SECRET', ''))
+WECHAT_RECHARGE_CREDENTIALS_FILE = os.environ.get('WECHAT_RECHARGE_CREDENTIALS_FILE', '')
 WECHAT_H5_ALLOWED_ORIGINS = [value.strip() for value in os.environ.get('WECHAT_H5_ALLOWED_ORIGINS', '').split(',') if value.strip()]
 # 缺少凭证时必须明确不可用；模拟登录只能在明确启用的隔离开发环境使用。
 WECHAT_MOCK_LOGIN = env_bool(
