@@ -510,6 +510,80 @@ class MaturedSettlementRealTest(APITestCase):
         wallet.refresh_from_db()
         self.assertEqual((wallet.balance, wallet.transactions.filter(tx_type='ADJUST').count()), (1190, 1))
 
+    def test_aftersale_adjustment_distinguishes_equal_referral_and_service_credits(self):
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        provider, buyer = self.accounts[self.provider.pk], self.accounts[self.boss.pk]
+        buyer.inviter, buyer.inviter_commission_rate = provider, 10
+        buyer.save(update_fields=['inviter', 'inviter_commission_rate'])
+        self.service.commission_rate = 90
+        self.service.save(update_fields=['commission_rate'])
+        order = self.new_order()
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'support:edit', 'aftersale:income_adjustment']
+        role.save(update_fields=['permissions'])
+        self.login(self.provider)
+        order_path = f'/api/orders/orders/{order.pk}'
+        self.ok(self.client.post(order_path + '/start/', {'entry_image': flow.screenshot()}, format='multipart'))
+        self.login(self.admin)
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [provider.pk],
+            'reason': '原服务线下核对', 'client_request_id': 'same-credit-original-case',
+        }, format='json'))
+        case_path = f'/api/admin/aftersales/{case["id"]}'
+        self.ok(self.client.post(case_path + '/resolve/', {'resolution': '记录原案，服务继续'}, format='json'))
+        self.login(self.provider)
+        self.ok(self.client.post(order_path + '/complete/', {'completion_image': flow.screenshot()}, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        service = order.transactions.get(tx_type='INCOME', remark=f'订单收入：{order.order_no}')
+        referral = order.transactions.get(tx_type='INCOME', remark=f'推荐分佣：{order.order_no}')
+        self.assertEqual((service.wallet_id, service.amount), (referral.wallet_id, referral.amount))
+        path = case_path + '/income-adjustments/'
+        body = {'provider_account_id': provider.pk, 'amount': 100, 'coin_units_per_coin': 100,
+                'offline_reference': 'OFFLINE-SAME-CREDIT', 'reason': '线下核对原服务收益',
+                'client_request_id': 'same-credit-adjustment'}
+        self.assertEqual(self.client.post(path, {**body, 'income_transaction_id': referral.pk}, format='json').status_code, 409)
+        pending = self.ok(self.client.post(path, {**body, 'income_transaction_id': service.pk}, format='json'))
+        self.assertEqual((pending['status'], pending['income_transaction_id']), ('PENDING', service.pk))
+
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_aftersale_adjustment_distinguishes_equal_addon_and_service_credits(self):
+        order, payment, _, _, _, _, _ = self._buy_precise_addon(addon_price=150)
+        provider = self.accounts[self.provider.pk]
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'aftersale:income_adjustment']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [provider.pk], 'reason': '原服务线下核对',
+            'client_request_id': 'same-addon-original-case',
+        }, format='json'))
+        case_path = f'/api/admin/aftersales/{case["id"]}'
+        self.ok(self.client.post(case_path + '/resolve/', {'resolution': '记录原案，服务继续'}, format='json'))
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order.pk}/complete/', {
+            'completion_image': flow.screenshot(),
+        }, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        service = order.precise_settlement.shares.get().income_transaction
+        addon = payment.settlements.get().income_transaction
+        self.assertEqual((service.wallet_id, service.amount), (addon.wallet_id, addon.amount))
+        Transaction.objects.filter(pk=addon.pk).update(remark=service.remark)
+        path = case_path + '/income-adjustments/'
+        body = {'provider_account_id': provider.pk, 'amount': 100, 'coin_units_per_coin': 100,
+                'offline_reference': 'OFFLINE-SAME-ADDON', 'reason': '线下核对原服务收益',
+                'client_request_id': 'same-addon-adjustment'}
+        wrong = self.client.post(path, {**body, 'income_transaction_id': addon.pk}, format='json')
+        self.assertEqual(wrong.status_code, 409, wrong.data)
+        pending = self.ok(self.client.post(path, {**body, 'income_transaction_id': service.pk}, format='json'))
+        self.assertEqual((pending['status'], pending['income_transaction_id']), ('PENDING', service.pk))
+
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        BOSS_FUNDING_SELECTION_ENABLED=False)
     def test_precise_two_person_first_refund_only_affects_original_selected_seat(self):

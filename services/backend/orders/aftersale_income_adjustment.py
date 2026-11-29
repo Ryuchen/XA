@@ -6,7 +6,6 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from console.permissions import get_account_permissions, is_console_account
 from engagement.confirmation import aftersale_deadline
-from site_messages.order_cycle import recipient_cycle
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import Transaction
@@ -55,22 +54,31 @@ def _scope(case, key, provider_id):
 
 def _original_credit(order, provider_id, income_id):
     from wallet.settlement_display import SETTLED, order_settlement_status, precise_provider_income
+    from .addon_funding_models import OrderAddonSettlement
+    from .precise_settlement_models import OrderPreciseSettlementShare
 
     if order.is_gift_snapshot:
         raise ValidationError('本入口用于原服务收益调账')
-    cycle = recipient_cycle(order, provider_id)
+    cycles = set(order.providers.filter(provider_account_id=provider_id).values_list('provider_business_cycle', flat=True))
+    cycle = next(iter(cycles)) if len(cycles) == 1 else None
     credit = Transaction.objects.select_related('wallet').filter(pk=income_id, order=order,
         wallet__account_id=provider_id, tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
-        reversal_of__isnull=True, amount__gt=0).first()
+        reversal_of__isnull=True, amount__gt=0, remark=f'订单收入：{order.order_no}').first()
     if (not cycle or not credit or not credit.wallet.user_id or credit.balance_before + credit.amount != credit.balance_after
             or credit.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             or credit.reversals.exists() or not LegacyAccountMap.objects.filter(account_id=provider_id,
                                                                                legacy_user_id=credit.wallet.user_id).exists()):
         raise AdjustmentConflict('原陪玩实际到账凭证待核对')
+    service_credits = OrderPreciseSettlementShare.objects.filter(settlement__order=order, provider_account_id=provider_id,
+        provider_id=credit.wallet.user_id, provider_business_cycle=cycle, income_transaction__isnull=False)
+    if (OrderAddonSettlement.objects.filter(income_transaction_id=income_id).exists()
+            or (service_credits.exists() and not service_credits.filter(income_transaction_id=income_id).exists())):
+        raise AdjustmentConflict('原流水不属于该陪玩在主单的服务收益')
     original = convert_coin_units(credit.amount, credit.coin_units_per_coin, COIN_HUNDREDTHS)
-    precise = precise_provider_income(order, provider_id, credit.wallet.user_id)
+    precise = precise_provider_income(order, provider_id, credit.wallet.user_id, include_addons=False)
     if precise is None:
-        valid = bool(order_settlement_status(order) == SETTLED and order.providers.filter(provider_account_id=provider_id,
+        valid = bool(credit.coin_units_per_coin == LEGACY_COIN_UNITS and order_settlement_status(order) == SETTLED
+            and order.providers.filter(provider_account_id=provider_id,
             provider_id=credit.wallet.user_id, provider_business_cycle=cycle, settled_at__isnull=False,
             provider_income=credit.amount).exists())
     else:
