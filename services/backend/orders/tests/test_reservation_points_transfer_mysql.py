@@ -1,6 +1,6 @@
 """Verify formal points funding and the lifecycle lock order on a paid reservation."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 import os
 from pathlib import Path
@@ -3181,6 +3181,13 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
         NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_room_refunded_addon_completion_waits_and_replays_during_wallet_cutover(self):
+        self.room_service = self.room_addon_purchase = self.check_addon_completion_cutover = True
+        self.run_in_stores(lambda: self.exercise_room_addon_refund_before_confirmation(refund_main=True))
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
+        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_team_room_other_seat_finishes_after_separate_addon_and_main_refunds(self):
         self.room_service = self.room_addon_purchase = self.team_returned_addon = True
         self.run_in_stores(lambda: self.exercise_room_addon_refund_before_confirmation(refund_main=True))
@@ -3387,8 +3394,9 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                  'client_request_id': 'refunded-room-ending-evidence'}, format='multipart'))
             reporting.append((self.teammate, segment.pk))
         affected_payment = other_payment if self.teammate else payment
+        completion_receipt = None
         if affected_payment:
-            self.confirm_completed_room_addon(affected_payment, affected)
+            completion_receipt = self.confirm_completed_room_addon(affected_payment, affected)
         reports = [self.approve_report(account, segment_id) for account, segment_id in reporting]
         due = max(report.submitted_at for report in reports) + timedelta(hours=order.service_freeze_hours)
         with mysql_settlement_time(due):
@@ -3423,19 +3431,94 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual((order.refund_records.count(), payment.refund_records.count()), (1, 1))
         self.assertEqual(OrderAddonFundingReleaseRun.objects.get(refund=addon_refund).points_addon_hash,
                          original_run.points_addon_hash)
+        if completion_receipt and getattr(self, 'check_addon_completion_cutover', False):
+            self.assert_settled_addon_completion_after_cutover(affected_payment, *completion_receipt)
         print(f'{self.store.slug} room={self.room_id} order={order.pk} addon_refund={addon_refund.pk} '
               f'main_refund={main.refund_id} main_wallet_tx={main.coin_transaction_id} points_tx={main.points_ledger_id} '
               f'settled={[amount for _, amount in provider_income + addon_income]} funding={funding}', flush=True)
 
     def confirm_completed_room_addon(self, payment, provider):
         path = f'/orders/{self.order_id}/addons/payments/{payment.pk}/completion/'
-        completion = self.ok(self.api(self.staff).post('/api/admin' + path,
-            {'request_id': 'room-addon-work-after-main-refund', 'completed_work': '已核实剩余加购服务履行完毕'},
-            format='json'))
-        for actor in (self.buyer, provider):
-            accepted = self.ok(self.api(actor).post(f'/api/orders{path}{completion["id"]}/decision/',
-                {'accepted': True}, format='json'))
+        staff_path = '/api/admin' + path
+        body = {'request_id': 'room-addon-work-after-main-refund', 'completed_work': '已核实剩余加购服务履行完毕'}
+        staff = self.api(self.staff)
+        buyer, player = self.api(self.buyer), self.api(provider)
+        vote = {'accepted': True}
+        gated = getattr(self, 'check_addon_completion_cutover', False)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True) if gated else nullcontext():
+            if gated:
+                self.assert_addon_completion_wallet_pause(payment, staff, staff_path, body)
+            completion = self.ok(staff.post(staff_path, body, format='json'))
+            decision = f'/api/orders{path}{completion["id"]}/decision/'
+            pending = self.ok(buyer.post(decision, vote, format='json'))
+            if gated:
+                self.assert_addon_completion_wallet_pause(payment, staff, staff_path, body,
+                    parties=(buyer, player), decision=decision, pending=pending)
+            accepted = self.ok(player.post(decision, vote, format='json'))
         self.assertEqual(accepted['status'], 'ACCEPTED')
+        return staff, staff_path, body, (buyer, player), decision, accepted
+
+    def assert_addon_completion_wallet_pause(self, payment, staff, path, body, *, parties=None, decision=None, pending=None):
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        pause = f'addon-completion-{payment.pk}-{"decision" if decision else "create"}'
+        self.assertTrue(pause_wallet_writes(pause))
+        payload = {**body, 'request_id': 'new-completion-during-pause'} if decision else body
+        blocked = staff.post(path, payload, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        if decision:
+            buyer, player = parties
+            blocked_vote = player.post(decision, {'accepted': True}, format='json')
+            self.assertEqual((blocked_vote.status_code, blocked_vote.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked_vote.data)
+            with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                  connections['default'].execute_wrapper(self.reject_detail_writes)):
+                self.assertEqual(self.ok(staff.post(path, body, format='json')), pending)
+                self.assertEqual(self.ok(buyer.post(decision, {'accepted': True}, format='json')), pending)
+            self.assertFalse(payment.completion_requests.filter(provider_accepted__isnull=False).exists())
+        self.assertEqual(payment.completion_requests.count(), int(bool(decision)))
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=10))
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+    def assert_settled_addon_completion_after_cutover(self, payment, staff, path, body, parties, decision, accepted):
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        pause = f'addon-completion-cutover-{payment.pk}'
+        self.assertTrue(pause_wallet_writes(pause))
+        self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+        self.assertEqual((accepted['completed_basis_raw'], accepted['coin_units_per_coin']), (500, 10))
+        with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+              connections['default'].execute_wrapper(self.reject_detail_writes)):
+            self.assertEqual(self.ok(staff.post(path, body, format='json')), accepted)
+            for party in parties:
+                self.assertEqual(self.ok(party.post(decision, {'accepted': True}, format='json')), accepted)
+        self.assertEqual(staff.post(path, {**body, 'completed_work': '改动原确认'}, format='json').status_code, 400)
+        self.assertEqual(parties[0].post(decision, {'accepted': False}, format='json').status_code, 400)
+        other_host = 'sl.esports.club' if self.store.slug == 'xinan' else 'xa.esports.club'
+        wrong_store = parties[0].post(decision, {'accepted': True}, format='json', HTTP_HOST=other_host)
+        self.assertIn(wrong_store.status_code, (401, 403, 404), getattr(wrong_store, 'data', None))
+        with transaction.atomic(using=self.store.database_alias):
+            payment.completion_requests.filter(pk=accepted['id']).update(snapshot_hash='0' * 64)
+            self.assertEqual(parties[1].post(decision, {'accepted': True}, format='json').status_code, 400)
+            transaction.set_rollback(True, using=self.store.database_alias)
+        with transaction.atomic(using=self.store.database_alias):
+            for role in self.staff.admin_membership.roles.all():
+                role.permissions = [permission for permission in role.permissions if permission != 'order:dispatch']
+                role.save(update_fields=['permissions'])
+            self.assertEqual(staff.post(path, body, format='json').status_code, 403)
+            transaction.set_rollback(True, using=self.store.database_alias)
+        with transaction.atomic(using=self.store.database_alias):
+            OrderFinancialLock.objects.filter(pk=1).delete()
+            self.assertEqual(staff.get(path).status_code, 400)
+            self.assertEqual(parties[0].get(decision).status_code, 400)
+            self.assertFalse(OrderFinancialLock.objects.filter(pk=1).exists())
+            transaction.set_rollback(True, using=self.store.database_alias)
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+        self.assertEqual(payment.completion_requests.count(), 1)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='addon-completion', object_id=str(accepted['id'])).count(), 1)
+        print(f'{self.store.slug} order={self.order_id} addon={payment.pk} completion={accepted["id"]}', flush=True)
 
     def exercise_refunded_points_room_preview(self, *, deposit_recovery=False):
         former, replacement, transfer = self.transfer_and_enter_room()
