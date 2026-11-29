@@ -34,3 +34,17 @@ class WeChatRechargeReceipt(models.Model):
     recharge = models.OneToOneField('wallet.RechargeRecord', on_delete=models.PROTECT, related_name='wechat_receipt',
                                     null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class WeChatRechargeClosureRefund(models.Model):
+    """Authenticated original cash returned for one unposted closure receipt."""
+
+    receipt = models.OneToOneField(WeChatRechargeReceipt, on_delete=models.PROTECT, related_name='closure_refund')
+    closure_notice_id = models.UUIDField()
+    merchant_refund_no = models.CharField(max_length=64, unique=True)
+    channel_refund_id = models.CharField(max_length=32, unique=True)
+    amount_fen = models.PositiveIntegerField()
+    refunded_at = models.DateTimeField()
+    finance_account_id = models.UUIDField()
+    evidence_signature = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)

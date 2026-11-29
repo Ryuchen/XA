@@ -1341,4 +1341,4 @@ from .deposit_application_models import DepositRefundApplication  # noqa: E402,F
 from .precise_deposit_models import PreciseEarningsDeposit  # noqa: E402,F401
 from .refund_deposit_models import RefundDepositCashRepayment, RefundDepositDeficit, RefundDepositIncomeApplication, RefundDepositRepayment  # noqa: E402,F401
 from .refund_deposit_models import RefundDepositRecoveryPermit  # noqa: E402,F401
-from .wechat_recharge_models import WeChatRechargeIntent, WeChatRechargeReceipt  # noqa: E402,F401
+from .wechat_recharge_models import WeChatRechargeClosureRefund, WeChatRechargeIntent, WeChatRechargeReceipt  # noqa: E402,F401

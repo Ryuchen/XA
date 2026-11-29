@@ -62,6 +62,8 @@ class RefundEvidenceBundle:
     settlement_total_fen: int | None = None
     settlement_refund_fen: int | None = None
     discount_refund_fen: int | None = None
+    channel: str | None = None
+    appid: str | None = None
 
 
 def _field(payload, name, max_length):
@@ -165,8 +167,9 @@ def _response_evidence(gateway, intent_mchid, intent_appid, response):
         total_fen=total, currency='CNY', status=status, success_at=_success_time(response, status),
         payer_total_fen=payer_total, payer_refund_fen=payer_refund, **settlement,
     )
+    channel = _field(response, 'channel', 16) if 'channel' in response else None
     return RefundEvidenceBundle(verified_refund=evidence, payer_total_fen=payer_total,
-                                payer_refund_fen=payer_refund, **settlement)
+                                payer_refund_fen=payer_refund, channel=channel, appid=intent_appid, **settlement)
 
 
 def query_refund_evidence(gateway: WeChatPayGateway, *, intent_mchid: str, intent_appid: str, out_refund_no: str,

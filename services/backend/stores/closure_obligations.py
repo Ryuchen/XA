@@ -181,6 +181,9 @@ def _read_orders(store):
 
 
 def _read_other_rights(store):
+    from wallet.wechat_recharge_closure import verified_closure_refund
+    from .models import StoreClosureNotice
+
     # MemberBenefitGrant has a claim time but no fulfillment/consumption state.
     # Read safe facts for change detection without turning an empty table into 0.
     rows = list(
@@ -192,13 +195,14 @@ def _read_other_rights(store):
         {'id': pk, 'type': 'member_benefit_grant', 'kind': kind, 'quantity': quantity}
         for pk, kind, quantity in rows
     ]
-    unposted_recharges = list(WeChatRechargeReceipt.objects.using(store.database_alias).filter(
-        recharge__isnull=True).order_by('pk').values_list('pk', 'intent__amount_fen'))
-    facts.extend({'id': pk, 'type': 'wechat_recharge_receipt', 'amount_fen': fen}
-                 for pk, fen in unposted_recharges)
+    unposted = WeChatRechargeReceipt.objects.using(store.database_alias).filter(
+        recharge__isnull=True).select_related('intent', 'closure_refund').order_by('pk')
+    notice = StoreClosureNotice.objects.filter(store_id=store.pk).first()
+    pending = [receipt for receipt in unposted if not verified_closure_refund(receipt, notice)]
+    facts.extend({'id': row.pk, 'type': 'wechat_recharge_receipt', 'amount_fen': row.intent.amount_fen}
+                 for row in pending)
     blockers = [_store_blocker(store, 'OTHER_RIGHTS_UNVERIFIABLE', 'other_rights')]
-    blockers.extend(_record_blocker('WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', pk)
-                    for pk, _fen in unposted_recharges)
+    blockers.extend(_record_blocker('WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', row.pk) for row in pending)
     return (
         None, facts, blockers, 'UNVERIFIABLE',
     )

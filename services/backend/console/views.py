@@ -3937,7 +3937,43 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = AdminWalletSerializer
     default_perm = 'wallet:view'
     required_perms = {'adjust': 'wallet:adjust', 'recharge': 'wallet:recharge', 'recharge_packages': 'wallet:recharge', 'recharge_quote': 'wallet:recharge',
+                      'wechat_recharge_receipts': 'wallet:recharge', 'post_wechat_recharge': 'wallet:recharge',
                       'platform_topup': 'wallet:adjust'}
+
+    @action(detail=False, methods=['get'], url_path='wechat-recharge-receipts')
+    def wechat_recharge_receipts(self, request):
+        from wallet.wechat_recharge import RechargeIntentConflict
+        from wallet.wechat_recharge_models import WeChatRechargeReceipt
+        from wallet.wechat_recharge_posting import _verify_receipt
+
+        page = rest_serializers.IntegerField(min_value=1, max_value=100000).run_validation(request.query_params.get('page', 1))
+        receipts = WeChatRechargeReceipt.objects.filter(recharge__isnull=True, closure_refund__isnull=True).select_related(
+            'intent__buyer').order_by('-pk')
+        results = []
+        for receipt in receipts[(page - 1) * 30:page * 30]:
+            intent = receipt.intent
+            try:
+                _verify_receipt(receipt)
+                status, paid_fen = 'AWAITING_STAFF', intent.amount_fen
+            except RechargeIntentConflict:
+                status, paid_fen = 'REVIEW', None
+            results.append({'intent_id': intent.pk, 'buyer_account_id': intent.buyer_id,
+                'buyer_account_no': intent.buyer.account_no, 'paid_fen': paid_fen,
+                'wechat_transaction_id': receipt.transaction_id, 'paid_at': receipt.paid_at, 'status': status})
+        return Response({'code': 0, 'data': {'page': page, 'total': receipts.count(), 'results': results}},
+                        headers={'Cache-Control': 'no-store'})
+
+    @action(detail=False, methods=['post'], url_path=r'wechat-recharge-receipts/(?P<intent_id>\d+)/post')
+    def post_wechat_recharge(self, request, intent_id):
+        from wallet.wechat_recharge import RechargeIntentConflict
+        from wallet.wechat_recharge_posting import post_verified_recharge
+
+        try:
+            record = post_verified_recharge(intent_id, actor=request.account)
+        except RechargeIntentConflict as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        return Response({'code': 0, 'data': {'record': AdminRechargeRecordSerializer(record).data}},
+                        headers={'Cache-Control': 'no-store'})
 
     @action(detail=False, methods=['get'], url_path='platform-funds')
     def platform_funds(self, request):

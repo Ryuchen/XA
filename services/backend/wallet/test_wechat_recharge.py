@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.utils import timezone
@@ -123,8 +124,15 @@ class WeChatRechargeTest(APITestCase):
         self.assertIn(pending, closure_obligation_readiness(current_store())['blockers'])
         self.offer.gift_amount, self.offer.points_rate = 20, 180
         self.offer.save(update_fields=['gift_amount', 'points_rate'])
-
-        posted = post_verified_recharge(intent.pk, actor=staff)
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
+        queue_url = '/api/admin/wallets/wechat-recharge-receipts/'
+        queue = self.client.get(queue_url)
+        self.assertEqual(queue.status_code, 200, queue.data)
+        self.assertEqual([(row['intent_id'], row['paid_fen']) for row in queue.data['data']['results']], [(intent.pk, 123)])
+        posted_response = self.client.post(f'{queue_url}{intent.pk}/post/', {}, format='json')
+        self.assertEqual(posted_response.status_code, 200, posted_response.data)
+        posted = RechargeRecord.objects.get(pk=posted_response.data['data']['record']['id'])
+        self.assertEqual(self.client.get(queue_url).data['data']['total'], 0)
         self.assertEqual(post_verified_recharge(intent.pk, actor=staff).pk, posted.pk)
         self.assertEqual((posted.amount, posted.gift_amount, posted.paid_fen, posted.operator_account_id),
                          (1230, 80, 123, staff.pk))
@@ -135,7 +143,6 @@ class WeChatRechargeTest(APITestCase):
         self.assertEqual(wallet.balance, 1310)
         self.assertEqual(list(Transaction.objects.filter(wallet=wallet).order_by('pk').values_list('amount', flat=True)),
                          [1230, 80])
-        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
         admin_recharge = '/api/admin/wallets/recharge/'
         manual = dict(account_id=self.boss.pk, amount=1230, gift_amount=200, coin_units_per_coin=100)
         with override_settings(REQUIRE_RECHARGE_PROOF=False):
@@ -154,3 +161,87 @@ class WeChatRechargeTest(APITestCase):
         linked = post_verified_recharge(second.pk, actor=staff)
         self.assertEqual(linked.pk, manual_result.data['data']['record']['id'])
         self.assertEqual((RechargeRecord.objects.count(), Transaction.objects.filter(wallet=wallet).count()), (2, 4))
+
+    def test_closure_late_cash_is_cleared_only_by_original_full_wechat_refund(self):
+        import json
+        from integrations.test_wechatpay_payment_evidence import PaymentEvidenceTest
+        from integrations.test_wechatpay_refund_evidence import WeChatPayRefundEvidenceTest
+        from integrations.wechatpay_gateway import TransportResponse
+        from integrations.wechatpay_payment_evidence import query_payment_evidence
+        from integrations.wechatpay_refund_evidence import query_refund_evidence
+        from stores.closure import NOTICE_POLICY_VERSION
+        from stores.closure_obligations import closure_obligation_readiness
+        from stores.context import current_store
+        from stores.models import PlatformAccount, PlatformRoleGrant, StoreClosureNotice
+        from .wechat_recharge import RechargeIntentConflict, prepare_recharge
+        from .wechat_recharge_closure import register_closure_refund
+        from .wechat_recharge_posting import register_verified_receipt
+
+        store = current_store()
+        intent = prepare_recharge(self.boss, **self.request)
+        started_at = timezone.now()
+        finance = PlatformAccount.objects.create(username='wx-closure-finance', phone='13800009888', is_phone_verified=True)
+        grant = PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=store.slug)
+        StoreClosureNotice.objects.create(store=store, applicant=finance, reason_category='OPERATOR_REQUEST',
+            reason='隔离充值退款', started_at=started_at, notice_policy_version=NOTICE_POLICY_VERSION, notice_days=30,
+            earliest_settlement_at=started_at + timedelta(days=30), client_request_id='wx-closure-start',
+            request_fingerprint='a' * 64, clock_source='ISOLATED', clock_identity='ISOLATED')
+        PaymentEvidenceTest.setUpClass()
+        payment_channel = PaymentEvidenceTest()
+        payment_channel.setUp()
+        payment_channel.protocol.app_id, payment_channel.protocol.merchant_id = intent.appid, intent.mchid
+        payment_channel.set_response({**payment_channel.payload(), 'appid': intent.appid, 'mchid': intent.mchid,
+            'out_trade_no': intent.merchant_order_no, 'payer': {'openid': intent.openid}, 'promotion_detail': [],
+            'success_time': timezone.now().isoformat(),
+            'amount': {'total': 123, 'payer_total': 123, 'currency': 'CNY', 'payer_currency': 'CNY'}})
+        channel_options = dict(intent_mchid=intent.mchid, intent_appid=intent.appid)
+        payment = register_verified_receipt(query_payment_evidence(
+            payment_channel.gateway, **channel_options, out_trade_no=intent.merchant_order_no))
+        pending = {'code': 'WECHAT_RECHARGE_PENDING', 'resource': 'wechat_recharge_receipt',
+                   'reference': f'wechat_recharge_receipt:{payment.pk}'}
+        self.assertIn(pending, closure_obligation_readiness(store)['blockers'])
+
+        WeChatPayRefundEvidenceTest.setUpClass()
+        refunds = WeChatPayRefundEvidenceTest()
+        refunds.setUp()
+        refunds.protocol.app_id, refunds.protocol.merchant_id = intent.appid, intent.mchid
+        payload = {'out_trade_no': intent.merchant_order_no, 'transaction_id': payment.transaction_id,
+                   'out_refund_no': 'RC-refund123', 'refund_id': 'wx-original-refund', 'status': 'SUCCESS',
+                   'channel': 'ORIGINAL',
+                   'success_time': timezone.now().isoformat(),
+                   'amount': {'total': 123, 'refund': 123, 'payer_total': 123, 'payer_refund': 123,
+                              'settlement_total': 123, 'settlement_refund': 123, 'discount_refund': 0, 'currency': 'CNY'}}
+
+        def evidence(changes):
+            response = {**payload, **changes}
+            if response['status'] != 'SUCCESS':
+                response.pop('success_time')
+            body = json.dumps(response).encode()
+            refunds.transport.response = TransportResponse(200, refunds.signed(body), body)
+            return query_refund_evidence(refunds.gateway, **channel_options, out_refund_no='RC-refund123')
+
+        with self.assertRaises(RechargeIntentConflict):
+            register_closure_refund(payment.pk, evidence({'transaction_id': 'different-payment'}), actor=finance)
+        with self.assertRaises(RechargeIntentConflict):
+            register_closure_refund(payment.pk, evidence({'channel': 'BALANCE'}), actor=finance)
+        with self.assertRaises(RechargeIntentConflict):
+            register_closure_refund(payment.pk, evidence({'status': 'PROCESSING'}), actor=finance)
+        grant.is_active = False
+        grant.save(update_fields=['is_active'])
+        with self.assertRaises(RechargeIntentConflict):
+            register_closure_refund(payment.pk, evidence({}), actor=finance)
+        self.assertIn(pending, closure_obligation_readiness(store)['blockers'])
+        grant.is_active = True
+        grant.save(update_fields=['is_active'])
+        refund = register_closure_refund(payment.pk, evidence({}), actor=finance)
+        self.assertEqual(register_closure_refund(payment.pk, evidence({}), actor=finance).pk, refund.pk)
+        self.assertEqual((refund.amount_fen, refund.finance_account_id, refund.channel_refund_id),
+                         (123, finance.pk, 'wx-original-refund'))
+        self.assertNotIn(pending, closure_obligation_readiness(store)['blockers'])
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        type(intent).objects.filter(pk=intent.pk).update(created_at=intent.created_at - timedelta(seconds=1))
+        self.assertIn(pending, closure_obligation_readiness(store)['blockers'])
+        type(intent).objects.filter(pk=intent.pk).update(created_at=intent.created_at)
+        type(refund).objects.filter(pk=refund.pk).update(amount_fen=122)
+        self.assertIn(pending, closure_obligation_readiness(store)['blockers'])

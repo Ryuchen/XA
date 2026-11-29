@@ -35,18 +35,24 @@ def _receipt_facts(intent, transaction_id, paid_at):
         'mchid': intent.mchid, 'appid': intent.appid,
         'openid': intent.openid, 'amount_fen': intent.amount_fen, 'currency': 'CNY', 'transaction_id': transaction_id,
         'paid_at': paid_at.astimezone(datetime_timezone.utc).isoformat(),
+        'intent_created_at': intent.created_at.astimezone(datetime_timezone.utc).isoformat(),
         'recharge_quote': intent.recharge_quote, 'points_rate': intent.points_rate,
     }
 
 
-def _verify_receipt(receipt):
+def _verify_receipt(receipt, *, require_created_at=False):
     expected = _receipt_facts(receipt.intent, receipt.transaction_id, receipt.paid_at)
     try:
         actual = signing.loads(receipt.evidence_signature, salt=RECEIPT_SALT)
     except signing.BadSignature as exc:
         raise RechargeIntentConflict('微信实际收款凭证待核对') from exc
-    if actual != expected:
-        raise RechargeIntentConflict('微信实际收款凭证与原充值不一致')
+    if actual == expected:
+        return
+    if not require_created_at:
+        del expected['intent_created_at']
+        if actual == expected:
+            return
+    raise RechargeIntentConflict('微信实际收款凭证与原充值不一致')
 
 
 def register_verified_receipt(bundle):
