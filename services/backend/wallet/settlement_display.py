@@ -462,7 +462,7 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
     if addon and known:
         income -= addon.main_deduction
         if include_addons:
-            income += addon.provider
+            income += sum(line.provider for line in addon.lines if line.payment.intent.provider_id == account_id)
     return {'coin_units_per_coin': plan.coin_units_per_coin,
             'expected_income': income,
             'posted_income': income if known and share.posted_at else None,

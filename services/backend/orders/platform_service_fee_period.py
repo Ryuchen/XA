@@ -3,7 +3,7 @@ from calendar import monthrange
 from contextlib import nullcontext
 from datetime import datetime, time, timedelta
 
-from django.db.models import F, Prefetch, Q
+from django.db.models import Exists, F, OuterRef, Prefetch, Q
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -15,18 +15,29 @@ from stores.db import connection
 from wallet.book_snapshot import read_wallet_book
 from wallet.models import Transaction
 
-from .models import Order, OrderAddonPayment, OrderAddonRefund, OrderRefund, PlatformServiceFeeAccrual, PlatformServiceFeeReversal
-from .platform_service_fee import COIN_HUNDREDTHS, _addon_fee_scope, whole_coins
+from .models import (Order, OrderAddonPayment, OrderAddonRefund, OrderAddonSettlement, OrderRefund,
+                     PlatformServiceFeeAccrual, PlatformServiceFeeReversal)
+from .platform_service_fee import COIN_HUNDREDTHS, _addon_fee_scope, _team_addon_fee_scope, whole_coins
 from .platform_service_fee_cancellation import CANCELLATION_MARKER
 from .platform_service_fee_evidence import accrued_amount
 from .platform_service_fee_refunds import _verified_history
+from .precise_settlement_models import OrderPreciseSettlementShare
 from .settlement import SettlementError
 
 
 def _charge_for_order(order, fees, start, end):
+    from .precise_addon import team_addons_supported
+
     payments = set(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
         reversal_of__isnull=True, amount__lt=0).values_list('pk', flat=True))
     addons = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent', 'buyer_transaction__wallet'))
+    plan = getattr(order, 'precise_settlement', None)
+    if addons and plan and team_addons_supported(order, plan):
+        period_fees = [fee for fee in fees if start <= fee.settled_at < end]
+        if not _team_addon_fee_scope(order, plan, period_fees, start=start, end=end):
+            return None
+        amounts = [accrued_amount(fee) for fee in period_fees]
+        return sum(amounts) if all(amount is not None for amount in amounts) else None
     expected = payments | {addon.buyer_transaction_id for addon in addons}
     if (len(payments) != 1 or expected != {fee.payment_id for fee in fees}
             or any(not start <= fee.settled_at < end for fee in fees)
@@ -81,6 +92,13 @@ def _period_candidates(complete_months, start, end):
                        .values_list('pk', 'settled_at'))
         recorded = list(PlatformServiceFeeAccrual.objects.filter(settled_at__gte=start, settled_at__lt=end)
                         .order_by('pk').values_list('order_id', 'pk', 'settled_at', 'fee_coin_hundredths'))
+        team_addons = list(OrderAddonSettlement.objects.filter(precise_settlement__order__required_provider_count=2,
+            settled_at__gte=start, settled_at__lt=end).order_by('pk').values_list('precise_settlement__order_id', 'pk', 'settled_at'))
+        seat_payment = OrderAddonPayment.objects.filter(intent__order_id=OuterRef('settlement__order_id'),
+                                                       intent__provider_id=OuterRef('provider_account_id'))
+        team_seats = list(OrderPreciseSettlementShare.objects.filter(settlement__order__required_provider_count=2,
+            posted_at__gte=start, posted_at__lt=end).filter(Exists(seat_payment)).order_by('pk')
+            .values_list('settlement__order_id', 'pk', 'posted_at'))
         cancellations = list(OrderRefund.objects.filter(benefit_effects__has_key=CANCELLATION_MARKER).filter(
             Q(customer_transaction__created_at__gte=start, customer_transaction__created_at__lt=end)
             | Q(customer_transaction__isnull=True, created_at__gte=start, created_at__lt=end)
@@ -93,10 +111,11 @@ def _period_candidates(complete_months, start, end):
             Q(refund_month__in=complete_months) | Q(refunded_at__gte=start, refunded_at__lt=end)
         ).order_by('pk').values_list('accrual__order_id', 'pk', 'refund_month', 'refunded_at',
                                     'reversed_fee_coin_hundredths'))
-    charge_orders = {row[0] for group in (charges, recorded, cancellations) for row in group}
+    charge_orders = {row[0] for group in (charges, recorded, cancellations, team_addons, team_seats) for row in group}
     returned_orders = {row[0] for events in (*late, adjustments) for row in events} | set(unlinked)
     refund_review_orders = {row[0] for events in (late[1], late[3]) for row in events} | set(unlinked)
-    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, late, adjustments, unlinked)
+    return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, team_addons,
+        team_seats, late, adjustments, unlinked)
 
 
 def _reversed_in_period(order, fees, start, end):

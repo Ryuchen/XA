@@ -136,8 +136,15 @@ def accrued_amount(fee):
 
         return (accrued_cancellation_amount(fee)
                 if fee.policy_version in SUPPORTED_POLICY_VERSIONS and fee.rate_bps == RATE_BPS else None)
+    settlement = fee.addon_settlement
+    at = order.settled_at
+    if settlement and settlement.precise_settlement_id:
+        from .precise_addon import team_addons_supported
+
+        if team_addons_supported(order, settlement.precise_settlement):
+            at = settlement.settled_at
     if (fee.status == PlatformServiceFeeAccrual.Status.REVIEW or fee.fee_coin_hundredths is None
-            or fee.settled_at != order.settled_at or fee.policy_version not in SUPPORTED_POLICY_VERSIONS
+            or fee.settled_at != at or fee.policy_version not in SUPPORTED_POLICY_VERSIONS
             or fee.rate_bps != RATE_BPS
             or not accrued_license_matches(fee)):
         return None

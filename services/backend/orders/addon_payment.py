@@ -325,8 +325,8 @@ def verify_original_payment(payment):
             raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
     elif 'mixed_precise_sources' in payment.benefit_terms:
         raise ValidationError('混合加购原付款单位或来源待核对')
-    from .precise_addon import _principal_intent, original_principal_split
-    if original_principal_split(payment) or PRINCIPAL_SOURCES in payment.benefit_terms:
+    from .precise_addon import _principal_intent, is_precise_team_payment, original_principal_split
+    if original_principal_split(payment) or is_precise_team_payment(payment) or PRINCIPAL_SOURCES in payment.benefit_terms:
         _verify_intent(intent, intent.order)
         if (not _principal_intent(intent) or units != COIN_HUNDREDTHS or tx.wallet.user_id != intent.order.customer_id
                 or payment.paid_at != tx.created_at
@@ -398,7 +398,8 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed, grouped, refund
 
 def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, refund_as_of=None):
     """Reconcile a posted debit and refund history from their original terms."""
-    from .precise_addon import mixed_refund_movements, uses_cash_deposit, uses_raw_deductions, verify_mixed_refund_links
+    from .precise_addon import (is_precise_team_payment, mixed_refund_movements, uses_cash_deposit, uses_raw_deductions,
+                                verify_mixed_refund_links, verify_multi_refund_links)
     from .precise_addon_store_funding import funded_refund_payment, principal_group_payment
 
     rows = verify_original_payment(payment)
@@ -411,6 +412,8 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
         mixed_refund_cutoff = refund_as_of - timedelta(microseconds=1)
     if mixed or grouped:
         verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff)
+    elif is_precise_team_payment(payment):
+        verify_multi_refund_links(intent.order, cutoff=mixed_refund_cutoff)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
     later_refunds = False

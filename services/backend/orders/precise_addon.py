@@ -191,9 +191,10 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
             refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
         return _mixed_pending_plan(payment, amount, refunded_before, before=before, allow_cash_deposit=allow_cash_deposit)
     split = original_principal_split(payment)
-    multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
+    team = is_precise_team_payment(payment)
+    multiple = not team and _principal_intent(payment.intent) and has_other_paid_addons(payment)
     if split is None:
-        if not multiple:
+        if not (multiple or team):
             if (payment.coin_units_per_coin != COIN_HUNDREDTHS
                     or not (payment.intent.gift or payment.intent.compensation)
                     or (TERMS not in payment.benefit_terms and has_other_paid_addons(payment))):
@@ -211,6 +212,8 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
     contribution = prior_cross_contribution(payment, before=before) if multiple else None
     used = contribution.amount if contribution else 0
     available = max(split['provider_income'] - previously_refunded - used, 0)
+    if team and raw > available:
+        return None
     addon = min(raw, available)
     plan = {'version': 1, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
             'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
@@ -286,12 +289,34 @@ def verify_pending_plan(proposal, *, refunded_before=None):
     return expected
 
 
+def team_addons_supported(order, plan):
+    from .precise_settlement import _ordinary_service
+
+    return (order.required_provider_count == 2 and _ordinary_service(order)
+            and order.funding_terms is None and plan.discount_terms is None and plan.vip_discount_terms is None
+            and not plan.finalized_handoff_id and not hasattr(order, 'reservation'))
+
+
+def is_precise_team_payment(payment):
+    order = payment.intent.order
+    if order.required_provider_count != 2 or not _principal_intent(payment.intent):
+        return False
+    plan = getattr(order, 'precise_settlement', None)
+    return bool(plan and team_addons_supported(order, plan))
+
+
 def _original_provider(order, intent, plan, *, own_funding=False):
     from .precise_discount_funding import recorded
 
     funded = recorded(order)
-    shares = list(plan.shares.all()[:2])
-    if (order.required_provider_count != 1 or order.service_clock_version is None or plan.vip_discount_terms is not None
+    team = team_addons_supported(order, plan)
+    shares = plan.shares.select_related('assignment')
+    if team:
+        shares = shares.filter(provider_account_id=intent.provider_id)
+    shares = list(shares[:2])
+    if ((order.required_provider_count != 1 and not team)
+            or (team and (not _principal_intent(intent) or own_funding or funded))
+            or order.service_clock_version is None or plan.vip_discount_terms is not None
             or (funded and (not plan.discount_terms or _principal_intent(intent)))
             or (not funded and plan.discount_terms is not None)
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
@@ -310,7 +335,12 @@ def _original_provider(order, intent, plan, *, own_funding=False):
             or intent.commission_snapshot.get('rate') != shares[0].commission_rate
             or (not own_funding and (intent.gift or intent.compensation) and intent.amount * shares[0].commission_rate % 100)):
         raise SettlementError('加购原付款、陪玩或比例抽成待核对')
-    return shares[0]
+    share = shares[0]
+    if team and (share.version or share.handoff_id or share.transfer_event_id or share.assignment.order_id != order.pk
+            or share.assignment.released_at or intent.segment.released_at or not intent.segment.started_at
+            or intent.segment.original_share != share.assignment.settlement_base):
+        raise SettlementError('加购与原双陪席位待核对')
+    return share
 
 
 def _principal_intent(intent):
@@ -457,7 +487,8 @@ def verify_purchase(order, intent, wallet, *, lock):
                             and all(has_funding_terms(row) or principal_group_payment(row) for row in existing))
             else:
                 matching = _principal_intent(intent) and all(_principal_intent(row.intent) for row in existing)
-            if not same_segment or not matching or recorded(order) or order.addon_refunds.exists():
+            if ((not same_segment and not team_addons_supported(order, plan))
+                    or not matching or recorded(order) or order.addon_refunds.exists()):
                 raise ValidationError('继续加购须核对同一履约段的原付款')
         share = _original_provider(order, intent, plan, own_funding=group_funding)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
@@ -505,6 +536,11 @@ def verify_purchase(order, intent, wallet, *, lock):
             or not Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME,
                                          is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).exists()):
         raise ValidationError('加购陪玩押金或收款钱包待核对')
+    if team_addons_supported(order, plan):
+        from wallet.deposit_amounts import precise_cash_deposit_ready
+
+        if not precise_cash_deposit_ready(profile):
+            raise ValidationError('双陪加购的原席位押金待核对')
     return terms
 
 
@@ -623,6 +659,9 @@ def pending_refund_deductions(payment, amount, *, refunded_before=None, before=N
         refunded_before = sum(payment.refund_records.values_list('amount', flat=True))
     if not 0 < amount <= payment.intent.amount - refunded_before or amount % LEGACY_COIN_UNITS:
         return None
+    if is_precise_team_payment(payment):
+        plan = precise_pending_plan(payment, amount, refunded_before=refunded_before, before=before)
+        return (amount, 0) if plan else None
     from .points_service_payment import uses_native_payment
     from .precise_addon_store_funding import TERMS, funded_principal_payment
     if uses_native_payment(payment.intent.order):
@@ -835,7 +874,7 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
         try:
             if funded:
                 funding_group(order, payments=payments)
-            elif (len({payment.intent.segment_id for payment in payments}) != 1
+            elif ((len({payment.intent.segment_id for payment in payments}) != 1 and not team_addons_supported(order, plan))
                     or not all(_principal_intent(payment.intent) for payment in payments)):
                 raise ValidationError('多笔百分位加购须核对同一履约段的原本金付款')
             if order.addon_refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists():
@@ -845,6 +884,8 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
             raise SettlementError(str(exc)) from exc
     parts = tuple(_payment_amounts(order, plan, payment, group_funded=funded, mixed_refund_cutoff=mixed_refund_cutoff)
                   for payment in payments)
+    if team_addons_supported(order, plan) and (funded or any(part.main_deduction for part in parts)):
+        raise SettlementError('双陪加购须分别核对各自的原本金')
     if funded:
         deficit = sum(line.cash_deficit for line in parts)
         main_used = min(plan.shop_income + sum(line.main_deduction for line in parts), deficit)
@@ -964,6 +1005,9 @@ def refundable(order, payment, *, case=None):
     if uses_native_payment(order):
         from .points_native_addon import refundable as native_refundable
         return native_refundable(order, payment, case=case)
+    if order.required_provider_count == 2 and (not is_precise_team_payment(payment)
+            or not pending_refund_deductions(payment, LEGACY_COIN_UNITS)):
+        return False
     if has_other_paid_addons(payment):
         cutoff = case.created_at if case else timezone.now()
         if (order.addon_refunds.filter(
@@ -985,25 +1029,35 @@ def refundable(order, payment, *, case=None):
         shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
     except SettlementError:
         return False
+    if is_precise_team_payment(payment):
+        own = [row for row in shares.values() if row.provider_account_id == payment.intent.provider_id]
+        return len(own) == 1 and not own[0].posted_at
     return bool(shares and all(not row.posted_at for row in shares.values()))
 
 
 def verified_credits(order, plan, addons, shares):
     rows = list(plan.addon_settlements.select_related(
         'report', 'income_transaction__wallet', 'shop_income_transaction__wallet__user'))
-    if not addons or not plan.finalized_at:
+    team = bool(addons and team_addons_supported(order, plan))
+    if not addons or (not plan.finalized_at and not team):
         if rows:
             raise SettlementError('存在与主单结算时点不一致的加购收益')
         return set()
-    share = next(iter(shares.values()))
+    by_account = {share.provider_account_id: share for share in shares.values()}
+    lines = [(line, by_account.get(line.payment.intent.provider_id)) for line in addons.lines]
+    if any(share is None for _, share in lines):
+        raise SettlementError('百分位加购缺少原陪玩席位')
+    if team:
+        lines = [(line, share) for line, share in lines if share.posted_at]
     receipts = {row.payment_id: row for row in rows}
-    if len(rows) != len(addons.lines) or set(receipts) != {line.payment.pk for line in addons.lines}:
+    if len(rows) != len(lines) or set(receipts) != {line.payment.pk for line, _ in lines}:
         raise SettlementError('百分位加购结算缺少原收益凭证')
     credits = set()
     multiple = len(addons.lines) > 1
-    for addon in addons.lines:
-        credits.update(_verified_receipt_credits(order, plan, addon, receipts[addon.payment.pk], share,
-                                                 multiple=multiple))
+    for addon, share in lines:
+        settled_at = share.posted_at if team else plan.finalized_at
+        credits.update(_verified_receipt_credits(order, addon, receipts[addon.payment.pk], share,
+                                                 settled_at=settled_at, multiple=multiple))
     return credits
 
 
@@ -1013,15 +1067,16 @@ def _income_remark(order, payment, kind, *, multiple):
     return f'订单 {order.order_no} {name}{suffix}'
 
 
-def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
+def _verified_receipt_credits(order, addon, row, share, *, settled_at, multiple):
     from .precise_settlement import _valid_credit
 
     if (row.segment_id != addon.payment.intent.segment_id
-            or row.amount != addon.provider or row.settled_at != plan.finalized_at
+            or row.amount != addon.provider or row.settled_at != settled_at
             or row.report.order_id != order.pk or row.report.provider_id != share.provider_id
             or row.report.provider_account_id != share.provider_account_id):
         raise SettlementError('百分位加购收益与原履约不一致')
     intent = addon.payment.intent
+    team = order.required_provider_count == 2
     precise_refund = (addon.payment.refund_earning_deductions.filter(refund__proposal__precise_pending_plan__version=6).exists()
         or ((intent.gift or intent.compensation)
             and addon.payment.refund_records.filter(proposal__precise_pending_plan__version__in=(4, 5, 6)).exists()))
@@ -1034,8 +1089,9 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
             continue
         if (not amount or not _valid_credit(tx, order_id=order.pk, amount=amount, kind=kind, units=COIN_HUNDREDTHS)
                 or tx.created_at < addon.payment.buyer_transaction.created_at
+                or (team and tx.created_at != settled_at)
                 or (precise_refund and tx.created_at < row.settled_at)
-                or ((multiple or precise_refund)
+                or ((team or multiple or precise_refund)
                     and tx.remark != _income_remark(order, addon.payment, kind, multiple=multiple))):
             raise SettlementError('百分位加购实际收益流水待核对')
         if (kind == Transaction.TxType.INCOME
@@ -1047,12 +1103,11 @@ def _verified_receipt_credits(order, plan, addon, row, share, *, multiple):
     return credits
 
 
-def post_addon(order, plan, addon, report, trace_id, *, multiple, posting_clock=None):
+def post_addon(order, plan, addon, report, trace_id, *, share, settled_at, multiple, posting_clock=None):
     from stores.db import transaction
     from wallet.notifier import notify_wallet_update
     from .services import _credit_wallet
 
-    share = plan.shares.get()
     income = _credit_wallet(order=order, amount=addon.provider, tx_type=Transaction.TxType.INCOME,
         remark=_income_remark(order, addon.payment, Transaction.TxType.INCOME, multiple=multiple),
         event='order.settle.addon.provider', trace_id=trace_id,
@@ -1064,7 +1119,7 @@ def post_addon(order, plan, addon, report, trace_id, *, multiple, posting_clock=
         platform=True, coin_units_per_coin=COIN_HUNDREDTHS, log_after_commit=True, posting_clock=posting_clock)
     row = OrderAddonSettlement.objects.create(payment=addon.payment, segment_id=addon.payment.intent.segment_id,
         precise_settlement=plan, report=report, amount=addon.provider, income_transaction=income,
-        shop_income_transaction=shop, settled_at=plan.finalized_at)
+        shop_income_transaction=shop, settled_at=settled_at)
     for credit in (income, shop):
         if credit:
             transaction.on_commit(lambda wallet=credit.wallet: notify_wallet_update(wallet))

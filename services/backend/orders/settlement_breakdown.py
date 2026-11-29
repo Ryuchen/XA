@@ -516,18 +516,20 @@ def _precise_addon_parts(order, account, segments, legacy_user, unknowns):
     if not projection:
         return None
     plan, shares, addons = projection
-    if not addons or not shares or any(segments[0].pk != row.payment.intent.segment_id for row in addons.lines):
+    if not addons or not shares:
         return None
-    share = next(iter(shares.values()))
-    if not _identity_matches(share.assignment, account, legacy_user):
+    share = next((row for row in shares.values() if _identity_matches(row.assignment, account, legacy_user)), None)
+    lines = [row for row in addons.lines if row.payment.intent.provider_id == account.pk]
+    if not share or any(segments[0].pk != row.payment.intent.segment_id for row in lines):
         return None
     settled = {row.payment_id: row.income_transaction
-               for row in plan.addon_settlements.select_related('income_transaction__wallet')}
-    if plan.finalized_at and set(settled) != {row.payment.pk for row in addons.lines}:
+               for row in plan.addon_settlements.filter(segment=segments[0]).select_related('income_transaction__wallet')}
+    settled_at = share.posted_at if len(shares) == 2 else plan.finalized_at
+    if settled_at and set(settled) != {row.payment.pk for row in lines}:
         return None
     entries = [(None, share.provider_income - addons.main_deduction, share.income_transaction)]
-    entries.extend((row.payment, row.provider, settled.get(row.payment.pk)) for row in addons.lines)
-    return _precise_credit_lines(order, account, segments[0], share.assignment_id, plan.finalized_at,
+    entries.extend((row.payment, row.provider, settled.get(row.payment.pk)) for row in lines)
+    return _precise_credit_lines(order, account, segments[0], share.assignment_id, settled_at,
                                  plan.coin_units_per_coin, entries, unknowns)
 
 

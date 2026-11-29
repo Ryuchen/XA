@@ -313,6 +313,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     ids = sorted({item[1] for item in (participants if precision and eligible else eligible)})
     profiles = {profile.user_id: profile for profile in EscortProfile.objects.select_for_update().filter(user_id__in=ids).order_by('user_id')}
     recovery_accounts = set()
+    team_addons = bool(addon and len(precise_shares) == 2)
     if precision and (eligible or all(share.posted_at for share in precise_shares.values()) and not open_cases):
         from .precise_settlement import lock_recipients
         if completion_return and eligible:
@@ -324,10 +325,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if recovery_accounts is None:
             return []
         if addon:
-            profile = profiles.get(order.provider_id)
-            if (not profile or profile.deposit_mode != 'CASH' or (order.provider_account_id not in recovery_accounts
-                    and profile.deposit_paid < profile.effective_deposit_required)):
-                raise SettlementError('百分位加购收益的现金押金待核对')
+            addon_accounts = {line.payment.intent.provider_id for line in addon.lines}
+            for share in precise_shares.values():
+                if share.provider_account_id not in addon_accounts or (team_addons and share.posted_at):
+                    continue
+                profile = profiles.get(share.provider_id)
+                if (not profile or profile.deposit_mode != 'CASH' or (share.provider_account_id not in recovery_accounts
+                        and profile.deposit_paid < profile.effective_deposit_required)):
+                    raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
     funded_addon = addon and addon.store_funding_required is not None
     posting_clock = clock if precision and (precision.discount_terms is not None or funded_addon) else None
@@ -360,6 +365,15 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             if addon:
                 share.zero_addon_refund_id = addon.zero_main_refund_id
             share.save(update_fields=['income_transaction', 'posted_at', 'zero_completion_refund', 'zero_addon_refund'])
+            if team_addons:
+                from .platform_service_fee import record_team_addon_fee
+                from .precise_addon import post_addon
+
+                for line in addon.lines:
+                    if line.payment.intent.provider_id == share.provider_account_id:
+                        receipt = post_addon(order, precision, line, reports[user_id], trace_id, share=share,
+                                             settled_at=now, multiple=len(addon.lines) > 1, posting_clock=clock)
+                        record_team_addon_fee(order, receipt)
         if row:
             row.settled_at = now
             row.save(update_fields=['settled_at'])
@@ -379,9 +393,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     all_settled = not open_cases and (bool(eligible) if not rows else all(row.settled_at for row, _, _, _ in participants))
     if all_settled:
         from django.db.models import Q
-        if order.transactions.filter(status=Transaction.Status.SUCCESS, reversal_of__isnull=True).filter(
+        store_or_referral = order.transactions.filter(status=Transaction.Status.SUCCESS, reversal_of__isnull=True).filter(
                 Q(tx_type=Transaction.TxType.SHOP_INCOME) |
-                Q(tx_type=Transaction.TxType.INCOME, remark=f'推荐分佣：{order.order_no}')).exists():
+                Q(tx_type=Transaction.TxType.INCOME, remark=f'推荐分佣：{order.order_no}'))
+        if team_addons:
+            receipts = precision.addon_settlements.filter(shop_income_transaction__isnull=False)
+            store_or_referral = store_or_referral.exclude(pk__in=receipts.values('shop_income_transaction_id'))
+        if store_or_referral.exists():
             raise SettlementError('订单已有门店或推荐收益流水，请先核对')
         if order.inviter_id or order.inviter_account_id:
             inviter = _credit_wallet(order=order, amount=order.inviter_commission, tx_type=Transaction.TxType.INCOME,
@@ -413,11 +431,12 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff',
                                           'finalized_hourly_shop_income', 'finalized_addon_shop_income', 'zero_completion_refund'])
         addon_settlements = []
-        if addon:
+        if addon and not team_addons:
             from .precise_addon import post_addon
+            share = next(iter(precise_shares.values()))
             for line in addon.lines:
-                addon_settlements.append(post_addon(order, precision, line, reports[order.provider_id], trace_id,
-                                                    multiple=len(addon.lines) > 1, posting_clock=clock if funded_addon else None))
+                addon_settlements.append(post_addon(order, precision, line, reports[share.provider_id], trace_id,
+                    share=share, settled_at=now, multiple=len(addon.lines) > 1, posting_clock=clock if funded_addon else None))
         order.settled_at = now
         order.save(update_fields=['settled_at'])
         if precision and (posting_clock or any(share.commission_type == 'FIXED' for share in precise_shares.values())):

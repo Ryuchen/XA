@@ -386,7 +386,10 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         credits.add(tx.pk)
     elif tx:
         raise SettlementError('未入账或零额门店收益不应关联流水')
-    credits.update(verified_credits(order, plan, addon, shares))
+    addon_credits = verified_credits(order, plan, addon, shares)
+    if credits & addon_credits:
+        raise SettlementError('加购与主单收益不能引用同一笔实际入账')
+    credits.update(addon_credits)
     observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
         tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME]).values_list('pk', flat=True))
     if observed != credits:
@@ -457,8 +460,9 @@ def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False,
                 or not profile or profile.account_id != share.provider_account_id):
             raise SettlementError('陪玩钱包、押金或业务周期待核对')
         wallet = get_wallet(account_id=account.pk, user_id=share.provider_id, for_update=True, create=False)
+        addon_income = sum(line.provider for line in addon.lines if line.payment.intent.provider_id == account.pk) if addon else 0
         if (not wallet or not wallet.is_active or wallet.coin_units_per_coin != plan.coin_units_per_coin
-                or wallet.balance + share.current_income > limit):
+                or wallet.balance + share.current_income + addon_income > limit):
             raise SettlementError('陪玩钱包单位或余额范围待核对')
         gaps = RefundDepositDeficit.objects.filter(Q(account=account) | Q(profile=profile), remaining__gt=0)
         if gaps.exists():

@@ -516,6 +516,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             raise ValidationError('追加加购退款尚未开放')
     case_id = OrderAddonRefundProposal.objects.filter(pk=proposal_id, payment_id=payment_id).values_list('case_id', flat=True).first()
     order, case, payment = _locked(order_id, payment_id, case_id=case_id)
+    from .precise_addon import is_precise_team_payment
+
+    team_addon = is_precise_team_payment(payment)
     if native and (case.addon_payment_id != payment.pk or case.affected_segment_ids != [payment.intent.segment_id]):
         raise ValidationError('百分位加购须关联原付款及履约段售后')
     from .points_voluntary_handover_event import entry_matches
@@ -651,10 +654,11 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         from .ordinary_refunded_addon_paid_revision import capture_locked
         ordinary_refunded_paid_snapshot = capture_locked(order, case, [row.account_id for row in participants])
     if (production_addon and (not 0 < proposal.amount <= payment.intent.amount or order.settled_at
-            or (order.providers.filter(settled_at__isnull=False).exists() and not ordinary_refunded_paid_snapshot))):
+            or (order.providers.filter(settled_at__isnull=False).exists()
+                and not (team_addon or ordinary_refunded_paid_snapshot)))):
         raise ValidationError('当前加购退款范围尚未开放')
     ordinary_direct_paid_snapshot = None
-    if (production_addon and not needs_integrated_processing(order) and not order.refund_records.exists()
+    if (production_addon and not team_addon and not needs_integrated_processing(order) and not order.refund_records.exists()
             and not OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
         from .ordinary_addon_paid_refund import capture_locked
         ordinary_direct_paid_snapshot = capture_locked(order, case, [row.account_id for row in participants])
@@ -1000,7 +1004,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .models import OrderPointsFundingAllocation
     if (source_units > buyer_units or (buyer_units != LEGACY_COIN_UNITS and (
             not production_addon or transferred_addon or (needs_integrated_processing(order) and not native_points)
-            or order.required_provider_count != 1 or order.settled_at or order.refund_records.exists()
+            or (order.required_provider_count != 1 and not (team_addon and precise_pending))
+            or order.settled_at or order.refund_records.exists()
             or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
             or payment.handovers.exists()
             or usage_receipts or (not funded_addon and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())

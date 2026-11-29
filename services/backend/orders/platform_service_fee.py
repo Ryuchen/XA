@@ -193,6 +193,7 @@ def team_fee_proof_required(order, payment):
 def verify_team_fee_settlement(order, payment, settled_at):
     """Require the original payment and both settled shares of a precise principal order."""
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from .precise_addon import team_addons_supported
     from .precise_settlement import legacy_wallet_conversion_supported, verify_plan
 
     if (order.required_provider_count != 2 or order.funding_terms is not None
@@ -203,7 +204,8 @@ def verify_team_fee_settlement(order, payment, settled_at):
     plan = getattr(order, 'precise_settlement', None)
     assignments = list(order.providers.order_by('pk'))
     if (not plan or plan.payment_id != payment.pk or plan.finalized_at != settled_at
-            or not legacy_wallet_conversion_supported(order, assignments)):
+            or not (legacy_wallet_conversion_supported(order, assignments)
+                    or (team_addons_supported(order, plan) and plan.addon_settlements.exists()))):
         return False
     try:
         snapshot = verify_default_principal_posting(order, payment.wallet)
@@ -243,6 +245,9 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
     store = current_store()
     hourly_return = len(prior_refunds) == 1 and is_hourly_refund(prior_refunds[0])
     plan = getattr(order, 'precise_settlement', None)
+    from .precise_addon import team_addons_supported
+
+    team = plan and team_addons_supported(order, plan)
     discount = plan and plan.discount_terms is not None
     if (not store or order._state.db != current_database() or payment.reversals.exists()
             or (order.funding_terms is not None and not prior_refunds and not discount
@@ -260,7 +265,7 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
                 or any(row.settled_at != settled_at or not row.precise_settlement_id
                        or row.precise_settlement.payment_id != payment.pk for row in addon_settlements)):
             raise SettlementError('加购平台服务费的原付款和结算待核对')
-    elif paid_addons:
+    elif paid_addons and not team:
         return
 
     original = _original_order_basis(order)
@@ -279,6 +284,18 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
         original, net = _addon_basis(addon, settled_at)
         _accrue(store, order, addon.buyer_transaction, settled_at, original=original, net_original=net,
                 addon_settlement=addon_settlement)
+
+
+def record_team_addon_fee(order, settlement):
+    if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+        return
+    store = current_store()
+    if not store or order._state.db != current_database():
+        return
+    payment = settlement.payment
+    original, net = _addon_basis(payment, settlement.settled_at)
+    _accrue(store, order, payment.buyer_transaction, settlement.settled_at,
+            original=original, net_original=net, addon_settlement=settlement)
 
 
 def _original_cash_payment(order):
@@ -374,10 +391,39 @@ def _verify_funded_addons(origin, plan, addons):
         return False
 
 
+def _team_addon_fee_scope(order, plan, fees, *, start=None, end=None):
+    from .precise_settlement import verify_plan
+
+    try:
+        verify_plan(order, plan, list(order.providers.order_by('pk')))
+        settlements = plan.addon_settlements.select_related('payment__buyer_transaction')
+        if start is not None:
+            settlements = settlements.filter(settled_at__gte=start, settled_at__lt=end)
+        expected = {row.payment.buyer_transaction_id: (row, row.settled_at) for row in settlements}
+        if plan.finalized_at and (start is None or start <= plan.finalized_at < end):
+            expected[plan.payment_id] = (None, plan.finalized_at)
+        if len(fees) != len(expected) or {fee.payment_id for fee in fees} != expected.keys():
+            return False
+        for fee in fees:
+            settlement, settled_at = expected[fee.payment_id]
+            if (fee.addon_settlement_id, fee.settled_at) != (getattr(settlement, 'pk', None), settled_at):
+                return False
+            if settlement is not None:
+                original, net = _addon_basis(settlement.payment, settled_at)
+                if (original, net) != (fee.original_coin_hundredths, fee.net_original_coin_hundredths):
+                    return False
+    except (SettlementError, ValidationError, ValueError):
+        return False
+    return True
+
+
 def _addon_fee_scope(order, addons, fees, *, mixed_refund_cutoff=None):
     from .addon_payment import verify_receipt
+    from .precise_addon import team_addons_supported
 
     plan = getattr(order, 'precise_settlement', None)
+    if plan and team_addons_supported(order, plan):
+        return _team_addon_fee_scope(order, plan, fees)
     funded = plan is None
     payment_id = plan.payment_id if plan else None
     if plan is None:
@@ -470,8 +516,10 @@ class PlatformServiceFeeView(APIView):
                 data.update(settled_at=None, refund_id=fee.cancellation_refund_id, refunded_at=fee.settled_at)
         elif order.refund_records.filter(benefit_effects__has_key=CANCELLATION_MARKER).exists():
             data.update(status='REVIEW', fee_coin_hundredths=None, review_reason='CANCELLATION_FEE_UNVERIFIED')
+        plan = getattr(order, 'precise_settlement', None)
+        posted_addon = bool(plan and plan.addon_settlements.exists())
         addons = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
-            'intent', 'buyer_transaction__wallet')) if fees and order.settled_at else []
+            'intent', 'buyer_transaction__wallet')) if fees or posted_addon else []
         if addons or any(item.addon_settlement_id is not None or item.payment.order_id != order.pk for item in fees):
             verified = _addon_fee_scope(order, addons, fees)
             original = (sum(item.original_coin_hundredths for item in fees)
