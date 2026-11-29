@@ -362,6 +362,8 @@ def verify_execution(execution):
     terms = {item['account_id']: item for item in proposal.provider_terms}
     burden_units = terms_unit(proposal.precise_basis)
     exact = exact_terms(proposal.precise_basis)
+    from .precise_team_negotiation import covers_both_seats
+    exact_person = exact if not covers_both_seats(proposal.precise_basis) else None
     if [row.account_id for row in rows] != sorted(terms):
         raise ValidationError('协商退款陪玩承担记录不完整')
     for row in rows:
@@ -371,8 +373,8 @@ def verify_execution(execution):
                 or row.original_income != term['original_income_units']
                 or (burden_units == LEGACY_COIN_UNITS and not transfer_evidence and row.original_income != row.assignment.provider_income
                     - prior_addon_deductions.get(row.account_id, 0))
-                or (exact and (row.retained_income != exact.get('retained_income', 0)
-                    or row.original_income != exact['provider_income']))
+                or (exact_person and (row.retained_income != exact_person.get('retained_income', 0)
+                    or row.original_income != exact_person['provider_income']))
                 or row.burden != term['burden_units']
                 or row.retained_income != term['retained_units']
                 or row.original_income != row.pending_deduction + row.retained_income
@@ -631,6 +633,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         from .legacy_negotiation_wallet import EVIDENCE_KEY
         refund.benefit_effects[EVIDENCE_KEY] = legacy_wallet_basis
     if precise:
+        from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats
+        if covers_both_seats(proposal.precise_basis):
+            refund.benefit_effects[BOTH_SEATS_REFUND_VERSION] = 1
         refund.benefit_effects['preexisting_completion_at'] = order.completed_at.isoformat() if order.completed_at else None
         if burden_units == COIN_HUNDREDTHS and any(item['deposit_units'] for item in plan['providers']):
             refund.benefit_effects[CASH_DEPOSIT_RECOVERY_VERSION] = 1

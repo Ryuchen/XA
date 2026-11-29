@@ -331,13 +331,18 @@ def precise_order_income(order):
         terms = exact_terms(basis)
         provider_total = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
         previous = getattr(refunded, '_verified_previous_share', None)
-        if previous:
+        both = getattr(refunded, '_verified_team_shares', None)
+        shop_total = terms['shop_income'] if terms else 0
+        if both:
+            provider_total = sum(share.retained_income for share in both)
+            shop_total += convert_coin_units(refunded.execution.rounding_to_store_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+        elif previous:
             provider_total += previous.retained_income
         elif team := basis.get('team'):
             provider_total += sum(seat['income'] for seat in team['seats'] if seat['account_id'] != refunded.account_id)
         data = {'coin_units_per_coin': COIN_HUNDREDTHS,
                 'provider_income': provider_total,
-                'shop_income': terms['shop_income'] if terms else 0}
+                'shop_income': shop_total}
         if terms and 'required_after_refund' in terms:
             data['settlement_store_funding'] = terms['required_after_refund'] if refunded.settled_at else None
         return data
@@ -401,7 +406,12 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         return data
     refunded = _precise_refunded_share(order)
     previous = getattr(refunded, '_verified_previous_share', None)
-    if previous and (previous.account_id, previous.assignment.provider_id) == (account_id, user_id):
+    both = getattr(refunded, '_verified_team_shares', None)
+    if both:
+        refunded = next((share for share in both if (share.account_id, share.assignment.provider_id) == (account_id, user_id)), None)
+        if not refunded:
+            return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': None, 'posted_income': None, 'posted_at': None}
+    elif previous and (previous.account_id, previous.assignment.provider_id) == (account_id, user_id):
         refunded = previous
     if refunded and (refunded.account_id, refunded.assignment.provider_id) == (account_id, user_id):
         from .reporting import report_has_valid_order_share

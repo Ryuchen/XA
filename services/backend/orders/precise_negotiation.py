@@ -321,6 +321,11 @@ def preview(order, scope, amount, *, lock):
     if not 0 < amount <= order.amount or amount % LEGACY_COIN_UNITS:
         raise ValidationError('百分位协商退款须为不超过原实付的整数店币')
     basis = basis_for(order, lock=lock, refund_amount=amount, scope=scope)
+    from .precise_team_negotiation import covers_both_seats
+    if covers_both_seats(basis):
+        team = basis['team']
+        return {'refund_units': amount, 'rounding_to_store_units': team['rounding_to_store_units'],
+                'precise_basis': basis, 'provider_terms': team['provider_terms']}
     if scope != [basis['scope']]:
         raise ValidationError('受影响的陪玩与原分账不一致')
     term_units = terms_unit(basis)
@@ -379,6 +384,7 @@ def verify_refund(execution, *, lock_sources=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
+    from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats
     exact = exact_terms(proposal.precise_basis)
     team = proposal.precise_basis.get('team') if isinstance(proposal.precise_basis, dict) else None
     link = None
@@ -398,7 +404,7 @@ def verify_refund(execution, *, lock_sources=True):
             prelock_receipts(order)
             refund.order = order
     settlement_transactions = ()
-    if exact:
+    if exact and not covers_both_seats(proposal.precise_basis):
         shares = list(execution.shares.select_related(
             'wallet_transaction', 'assignment', 'settled_report', 'income_transaction__wallet')[:2])
         if len(shares) != 1:
@@ -416,6 +422,7 @@ def verify_refund(execution, *, lock_sources=True):
     discount = basis.get('ordinary_discount')
     effects = refund.benefit_effects
     if (basis != proposal.precise_basis or not isinstance(effects, dict)
+            or (effects.get(BOTH_SEATS_REFUND_VERSION) != 1 if covers_both_seats(basis) else BOTH_SEATS_REFUND_VERSION in effects)
             or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)
             or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != selected['version'] if selected
                 else SELECTED_PRINCIPAL_REFUND_VERSION in effects)
@@ -430,8 +437,15 @@ def verify_refund(execution, *, lock_sources=True):
             raise ValidationError('双陪第二次退款的资金状态待核对')
         verify_linked_money(order, link)
         return tx
+    if covers_both_seats(basis):
+        from .precise_team_negotiation import verify_both_seats_money
+        if any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
+                                          VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE)):
+            raise ValidationError('双陪同单退款的资金范围待核对')
+        verify_both_seats_money(order, execution, basis)
+        return tx
     if team:
-        settlement_transactions += tuple(verified_posted_ids(order, execution, share))
+        settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     wallet_key = discounted_full_wallet_key(basis)
     wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE} & effects.keys()
@@ -644,6 +658,11 @@ def _verified_share_under_money_lock(order):
     receipt = receipts[0]
     shares = verify_execution(receipt)
     verify_termination_evidence(receipt)
+    from .precise_team_negotiation import covers_both_seats
+    if covers_both_seats(receipt.proposal.precise_basis):
+        share = shares[0]
+        share._verified_team_shares = shares
+        return share
     if len(shares) != 1:
         raise ValidationError('退款缺少唯一陪玩承担凭证')
     share = shares[0]

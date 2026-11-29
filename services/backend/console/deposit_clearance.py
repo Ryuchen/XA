@@ -40,13 +40,17 @@ def _verified_refund_execution(refund):
     from orders.models import NegotiationExecution
     from orders.negotiation_execution import _allocation_hash
     from orders.negotiation_proposals import _decisions, _verified
+    from orders.precise_team_negotiation import covers_both_seats
     from orders.refunds import request_fingerprint
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
     execution = NegotiationExecution.objects.filter(refund=refund).select_related(
         'proposal__case__order', 'customer_transaction__wallet').first()
     if not execution or not execution.customer_transaction_id:
         return None
     proposal, tx = execution.proposal, execution.customer_transaction
+    both_seats = covers_both_seats(proposal.precise_basis)
+    amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if both_seats else refund.amount
     case = proposal.case
     episode = copy(case)
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
@@ -66,7 +70,8 @@ def _verified_refund_execution(refund):
             or not isinstance(refund.negotiated_allocation, list)
             or execution.allocation_hash != _allocation_hash(refund.negotiated_allocation)
             or tx.order_id != refund.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
-            or tx.amount != refund.amount or tx.wallet.account_id != case.account_id
+            or tx.amount != amount or (both_seats and tx.coin_units_per_coin != COIN_HUNDREDTHS)
+            or tx.wallet.account_id != case.account_id
             or tx.wallet.user_id != case.order.customer_id or tx.operator_account_id != execution.operator_id
             or tx.operator_id != refund.operator_id or tx.reversal_of_id or tx.reversals.exists()
             or tx.balance_after != tx.balance_before + tx.amount):
@@ -90,6 +95,7 @@ def _verified_ordinary_negotiated_person(order, assignment):
     from orders.addon_main_deduction import deductions_at
     from orders.negotiation_settlement import negotiated_aftersale_start
     from orders.services import missing_report_evidence
+    from orders.precise_team_negotiation import requires_both_seats_refund_proof
     from wallet.models import ProviderReport
 
     refunds = [row for row in order.refund_records.all()
@@ -107,6 +113,18 @@ def _verified_ordinary_negotiated_person(order, assignment):
     execution = _verified_refund_execution(refund)
     if not execution or not execution.termination_processed_at:
         return True, None
+    if requires_both_seats_refund_proof(refund):
+        from orders.negotiation_termination import verify_termination_evidence
+        from orders.precise_negotiation import verify_refund
+        from orders.settlement import SettlementError
+
+        try:
+            verify_refund(execution, lock_sources=False)
+            verify_termination_evidence(execution)
+        except (SettlementError, ValidationError, ValueError):
+            return True, None
+        return True, execution.shares.filter(assignment=assignment, account_id=assignment.provider_account_id,
+                                             settled_at__isnull=False).first()
     if assignment.provider_account_id not in execution.proposal.affected_accounts:
         return False, None
     if order.addon_refunds.filter(main_pending_deduction__gt=0).exists():

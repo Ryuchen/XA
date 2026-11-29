@@ -269,10 +269,12 @@ def _decisions(case, proposal, *, lock=False):
             or (proposal.status == 'REJECTED' and not any(state is False for state in states))):
         raise ValidationError('方案确认状态不一致，请联系管理员')
     from .precise_negotiation import discounted_full_wallet_key
-    if discounted_full_wallet_key(proposal.precise_basis):
+    from .precise_team_negotiation import covers_both_seats
+    both_seats = covers_both_seats(proposal.precise_basis)
+    if both_seats or discounted_full_wallet_key(proposal.precise_basis):
         now = timezone.now()
         if any(row.decided_at and not proposal.created_at <= row.decided_at <= now for row in decisions):
-            raise ValidationError('优惠订单全退的双方确认时点待核对')
+            raise ValidationError('双陪同单退款的三方确认时点待核对' if both_seats else '优惠订单全退的双方确认时点待核对')
     return decisions
 
 
@@ -760,9 +762,14 @@ def decide(case_id, *, actor, proposal_id, accepted):
     cycles = agreement_cycles(proposal.precise_basis)
     if cycles:
         from club_accounts.models import ClubAccount
-        key = 'customer_business_cycle' if mine.role == 'BOSS' else 'provider_business_cycle'
+        from .precise_team_negotiation import covers_both_seats
+        if mine.role == 'PROVIDER' and covers_both_seats(proposal.precise_basis):
+            original = next((seat['cycle'] for seat in cycles['seats'] if seat['account_id'] == actor.pk), None)
+        else:
+            key = 'customer_business_cycle' if mine.role == 'BOSS' else 'provider_business_cycle'
+            original = cycles[key]
         if not ClubAccount.objects.select_for_update().filter(pk=actor.pk, account_type=mine.role,
-                business_cycle=cycles[key], is_active=True, can_login=True, license_membership_active=True).exists():
+                business_cycle=original, is_active=True, can_login=True, license_membership_active=True).exists():
             raise ValidationError('账号业务周期已变化，不能确认原方案')
     if mine.accepted is not None:
         if mine.accepted != accepted:

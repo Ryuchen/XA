@@ -626,6 +626,130 @@ class MaturedSettlementRealTest(APITestCase):
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
                        BOSS_FUNDING_SELECTION_ENABLED=False, PLATFORM_IDENTITY_ENABLED=True,
                        ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_precise_selected_team_one_refund_charges_both_original_seats(self):
+        from rest_framework.exceptions import ValidationError
+        from console.deposit_clearance import _verified_ordinary_negotiated_person
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import ordinary_negotiation_cost
+        from engagement.models import DefaultPaymentSource
+        from orders.grab_refunded_facts import negotiated_provider_burdens, verified_coin_refund
+        from stores.db import transaction
+        from wallet.book_write_gate import WalletBookWritePaused
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        self.authorize_platform_service_fee_store()
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+        })
+        order, second, shop = self._selected_two_person_order(complete=False, first_recharge=250)
+        people = sorted(self.accounts[provider.pk].pk for provider in (self.provider, second))
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'support:edit']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': people,
+            'reason': '两席均停止服务', 'client_request_id': 'both-seats-refund-case',
+        }, format='json'))
+        case_path = f'/api/admin/aftersales/{case["id"]}'
+        query = {'refund_units': 500, 'coin_units_per_coin': 100}
+        preview = self.ok(self.client.get(f'{case_path}/negotiation-preview/', query))
+        self.assertEqual(preview['rounding_to_store_units'], 100)
+        self.assertEqual(preview['provider_terms'], [
+            {'account_id': person, 'original_income_units': 1395, 'retained_units': 1095,
+             'burden_units': 300, 'additional_units': 0} for person in people
+        ])
+        proposal = self.ok(self.client.post(f'{case_path}/negotiation-proposal/', {
+            **query, 'request_id': 'both-seats-refund-proposal', 'expected_version': 0,
+            'explanation': '按两席原价份额分摊',
+            'provider_terms': [{'account_id': person, 'retained_units': 1095} for person in people],
+        }, format='json'))
+        reply_path = f'/api/orders/orders/{order.pk}/negotiation-proposal/'
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(reply_path, {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        self.login(self.admin)
+        execute = f'{case_path}/negotiation-execution/'
+        payload = {'proposal_id': proposal['id'], 'client_request_id': 'both-seats-refund-execute'}
+        self.assertEqual(self.client.post(execute, payload, format='json').status_code, 400)
+        self.assertFalse(order.refund_records.exists())
+        self.login(second)
+        self.ok(self.client.post(reply_path, {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        self.login(self.admin)
+        receipt = self.ok(self.client.post(execute, payload, format='json'))
+        self.assertEqual(self.ok(self.client.post(execute, payload, format='json')), receipt)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'PARTIALLY_REFUNDED'))
+        self.assertFalse(order.providers.filter(released_at__isnull=True).exists())
+        self.assertEqual(list(order.transactions.filter(tx_type='REFUND').values_list('amount', flat=True)), [500])
+        self.assertEqual(list(DefaultPaymentSource.objects.filter(snapshot__order=order).order_by('allocation_id')
+                              .values_list('refunded_amount', flat=True)), [250, 250])
+        for user in (self.provider, second):
+            report = ProviderReport.objects.get(order=order, provider=user)
+            self.login(user)
+            self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                     {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
+            self._approve_precise_report(order, user)
+            confirm_due_consumption()
+            if user == self.provider:
+                self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+                self.assertFalse(order.platform_service_fees.exists())
+        self.assertEqual(confirm_due_consumption(), 0)
+        self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
+                         {person: 1095 for person in people})
+        self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').order_by('pk')
+                              .values_list('amount', 'coin_units_per_coin')), [(210, 100), (100, 100)])
+        shop.refresh_from_db()
+        self.assertEqual(shop.balance, 310)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.net_original_coin_hundredths, fee.fee_coin_hundredths), (2500, 25))
+        self.assertEqual(self.ok(self.client.get(execute, payload)), receipt)
+        with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+              patch('orders.referral_refund_lifecycle.admit_wallet_write', side_effect=WalletBookWritePaused) as admit):
+            self.assertEqual(self.ok(self.client.post(execute, payload, format='json')), receipt)
+            admit.assert_not_called()
+        order.refresh_from_db()
+        refund = order.refund_records.get()
+        now = timezone.now()
+        fact = verified_coin_refund(order, as_of=now)
+        self.assertEqual(fact.refunded_units, 50)
+        self.assertEqual(negotiated_provider_burdens(order, fact.refund_ids, people, as_of=now)[0],
+                         {person: 30 for person in people})
+        self.assertEqual(verify_refund_wallet_event(refund).amount, 500)
+        for assignment in order.providers.all():
+            handled, person = _verified_ordinary_negotiated_person(order, assignment)
+            self.assertTrue(handled)
+            self.assertEqual(person.retained_income, 1095)
+        detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual((detail['precise_income']['provider_income'], detail['precise_income']['shop_income']), (2190, 310))
+        self.assertEqual(ordinary_negotiation_cost(order, order.created_at - timedelta(minutes=1),
+                                                  timezone.now() + timedelta(minutes=1)),
+                         {'provider': 2190, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100})
+        for user in (self.provider, second):
+            self.login(user)
+            person = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))['precise_income']
+            self.assertEqual((person['expected_income'], person['posted_income']), (1095, 1095))
+        self.login(self.admin)
+        with transaction.atomic():
+            order.transactions.filter(tx_type='SHOP_INCOME', amount=100).update(coin_units_per_coin=10)
+            self.assertNotEqual(self.client.get(execute, payload).status_code, 200)
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            self.assertIsNone(negotiated_provider_burdens(order, fact.refund_ids, people, as_of=now))
+            self.assertEqual(_verified_ordinary_negotiated_person(order, order.providers.first()), (True, None))
+            with self.assertRaises(ValidationError):
+                verify_refund_wallet_event(refund)
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            saved_proposal = refund.negotiation_execution.proposal
+            saved_proposal.decisions.filter(role='BOSS').update(decided_at=saved_proposal.created_at - timedelta(seconds=1))
+            with self.assertRaises(ValidationError):
+                verify_refund_wallet_event(refund)
+            transaction.set_rollback(True)
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_two_person_first_refund_only_affects_original_selected_seat(self):
         from stores.db import transaction
 

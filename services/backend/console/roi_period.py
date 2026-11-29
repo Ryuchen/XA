@@ -439,12 +439,16 @@ def ordinary_negotiation_cost(order, start, end):
                 verify_termination_evidence(execution)
                 payment = order.precise_settlement.payment
                 refund_at = ordinary_refund_event_time(execution.refund)
-                units = terms_unit(execution.proposal.precise_basis)
-                original_income = (order.precise_settlement.shares.get().provider_income
-                                   if units == COIN_HUNDREDTHS else order.provider_income)
+                basis = execution.proposal.precise_basis
+                units = terms_unit(basis)
+                if team := basis.get('team'):
+                    original_income = sum(seat['income'] for seat in team['seats'])
+                else:
+                    original_income = (order.precise_settlement.shares.get().provider_income
+                                       if units == COIN_HUNDREDTHS else order.provider_income)
                 paid_in_period = start <= payment.created_at < end
                 refunded_in_period = start <= refund_at < end
-                selected = execution.proposal.precise_basis.get('selected_principal')
+                selected = basis.get('selected_principal')
                 gift_compensation = 0
                 if selected and selected['version'] in (2, 3, 4) and paid_in_period:
                     gift_compensation = convert_coin_units(selected['gift_hundredths'] + selected['compensation_hundredths'],

@@ -715,13 +715,14 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         refresh_escort_status(provider_ids=settled_users, account_ids=settled_accounts, exclude_order_ids=[order.pk])
     if not open_cases and all(row.settled_at for row in rows):
         wallet_store_income = convert_coin_units(net_store_income, burden_units, wallet_units)
+        rounding_income = convert_coin_units(execution.rounding_to_store_units, LEGACY_COIN_UNITS, wallet_units)
         if execution.finalized_at or order.settled_at:
             if execution.finalized_at != order.settled_at:
                 raise SettlementError('协商订单最终结算状态不一致')
             _check_credit(execution.shop_transaction, order=order, amount=wallet_store_income,
                           kind='SHOP_INCOME', platform=True, units=wallet_units)
-            _check_credit(execution.rounding_transaction, order=order, amount=execution.rounding_to_store_units,
-                          kind='SHOP_INCOME', platform=True)
+            _check_credit(execution.rounding_transaction, order=order, amount=rounding_income,
+                          kind='SHOP_INCOME', platform=True, units=wallet_units)
             _check_credit(execution.inviter_transaction, order=order, amount=net_inviter_commission,
                           account_id=order.inviter_account_id, user_id=order.inviter_id)
         else:
@@ -744,9 +745,9 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             execution.shop_transaction = _credit(order, amount=wallet_store_income,
                 kind='SHOP_INCOME', remark=f'平台收入：{order.order_no}', event='order.settle.platform',
                 trace_id=trace_id, platform=True, units=wallet_units, posting_clock=posting_clock)
-            execution.rounding_transaction = _credit(order, amount=execution.rounding_to_store_units,
+            execution.rounding_transaction = _credit(order, amount=rounding_income,
                 kind='SHOP_INCOME', remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding',
-                trace_id=trace_id, platform=True)
+                trace_id=trace_id, platform=True, units=wallet_units, posting_clock=posting_clock)
             execution.finalized_at = now
             execution.save(update_fields=['inviter_transaction', 'shop_transaction', 'rounding_transaction', 'finalized_at'])
             order.settled_at = now; order.save(update_fields=['settled_at'])

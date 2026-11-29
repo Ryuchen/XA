@@ -63,6 +63,7 @@ def verify_refund_wallet_event(refund):
         requires_vip_renewal_refund_proof, verified_precise_refund_credit,
     )
     from orders.precise_discount import verify_prestart_return
+    from orders.precise_team_negotiation import requires_both_seats_refund_proof
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from orders.settlement import SettlementError
 
@@ -79,6 +80,8 @@ def verify_refund_wallet_event(refund):
         return verified_precise_refund_credit(refund, basis_key='fixed_commission')
     if requires_vip_renewal_refund_proof(refund):
         return verified_precise_refund_credit(refund, basis_key='vip_renewal')
+    if requires_both_seats_refund_proof(refund):
+        return verified_precise_refund_credit(refund, basis_key='team')
     if not refund.order.in_service_at:
         try:
             verify_prestart_return(refund.order, refund)

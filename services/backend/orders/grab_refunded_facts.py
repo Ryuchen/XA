@@ -46,10 +46,12 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
         from .negotiation_execution import _allocation_hash
         from .negotiation_proposals import _decisions, _verified
         from .negotiation_termination import verify_termination_evidence
+        from .precise_team_negotiation import requires_both_seats_refund_proof
         proposal = execution.proposal
         episode = copy(proposal.case)
         episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
         shares = list(execution.shares.all())
+        both_seats = requires_both_seats_refund_proof(execution.refund)
         try:
             _verified(episode, proposal)
             _decisions(episode, proposal)
@@ -57,6 +59,11 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
                 if execution.termination_processed_at > as_of:
                     return None
                 verify_termination_evidence(execution)
+            if both_seats:
+                from .precise_negotiation import verify_refund
+                verify_refund(execution, lock_sources=False)
+            burdens = {share.account_id: (convert_coin_units(share.burden, share.coin_units_per_coin, LEGACY_COIN_UNITS)
+                                          if both_seats else share.burden) for share in shares}
         except (ValidationError, ValueError, TypeError):
             return None
         terms = {item['account_id']: item for item in proposal.provider_terms}
@@ -65,14 +72,14 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
                 or execution.allocation_hash != _allocation_hash(execution.refund.negotiated_allocation)
                 or set(terms) != {share.account_id for share in shares}
                 or len({share.account_id for share in shares}) != len(shares)
-                or any(share.account_id not in provider_ids or share.burden % 10
+                or any(share.account_id not in provider_ids or burdens[share.account_id] % LEGACY_COIN_UNITS
                        or share.assignment.order_id != order.pk
                        or share.assignment.provider_account_id != share.account_id
                        or share.burden != terms[share.account_id]['burden_units'] for share in shares)
-                or sum(share.burden for share in shares) != execution.refund.amount + execution.rounding_to_store_units):
+                or sum(burdens.values()) != execution.refund.amount + execution.rounding_to_store_units):
             return None
         for share in shares:
-            totals[share.account_id] += share.burden
+            totals[share.account_id] += burdens[share.account_id]
             if execution.termination_processed_at and share.assignment.released_at == execution.accepted_at:
                 ended[share.account_id] = execution.accepted_at
     return totals, ended
