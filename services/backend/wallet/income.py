@@ -499,6 +499,22 @@ def _direct_income_blocked(order_id):
     return DirectPaymentIntent.objects.select_for_update().filter(order_id=order_id).exists()
 
 
+def _converted_cash_hold(hold, order, profile, wallet):
+    """Old service holds deferred refund recovery even in CASH mode."""
+    income = hold.income_transaction
+    return (income.coin_units_per_coin == LEGACY_COIN_UNITS and order is not None
+            and order.status == order.Status.COMPLETED and order.settled_at is not None
+            and not order.is_gift_snapshot and income.tx_type == Transaction.TxType.INCOME
+            and income.remark.startswith('订单收入：') and income.amount == hold.amount
+            and not income.reversals.exists() and not hold.deposit_amount
+            and not (hold.initial_deposit_debit_id or hold.initial_deposit_credit_id
+                     or hold.deferred_deposit_debit_id or hold.deferred_deposit_credit_id)
+            and 0 <= hold.deferred_deposit_percent <= 100
+            and profile is not None and profile.deposit_mode == 'CASH' and wallet.account_id is not None
+            and hold.account_business_cycle is not None
+            and hold.account_business_cycle == profile.deposit_business_cycle == wallet.account.business_cycle)
+
+
 def release_due_income(*, now=None, limit=500):
     explicit_clock = now is not None
     initial_clock = require_clock(now)
@@ -549,6 +565,7 @@ def release_due_income(*, now=None, limit=500):
             # The release ledger INSERT checks its order FK. Lock that order
             # before its wallet, matching refund/settlement and avoiding the
             # implicit wallet -> order shared-lock cycle on MySQL.
+            order = None
             if order_id is not None:
                 from orders.models import Order
                 order = Order.objects.select_for_update().get(pk=order_id)
@@ -645,12 +662,26 @@ def release_due_income(*, now=None, limit=500):
             remaining = convert_coin_units(hold.amount - hold.recovered_amount, original_units, units)
             if wallet.frozen_amount < remaining:
                 raise ValueError(f'收益冻结余额不足：hold={hold.pk}')
+            converted_cash_hold = (units == COIN_HUNDREDTHS and deferred_deposit
+                                   and _converted_cash_hold(hold, order, profile, wallet))
             if units != LEGACY_COIN_UNITS and (wallet.balance + remaining > coin_amount_limit(units)
-                    or deferred_deposit):
+                    or (deferred_deposit and not converted_cash_hold)):
                 logging.getLogger(__name__).warning('冻结收益的钱包范围或押金记账待核对 hold_id=%s', hold.pk)
                 continue
             if deficit_protected() or deferred_deposit:
                 outstanding = RefundDepositDeficit.objects.filter(account_id=wallet.account_id, remaining__gt=0).exists() if wallet.account_id else False
+                if converted_cash_hold and not outstanding:
+                    from .cash_deposits import verify_cash_deposit_balance
+
+                    platform = Wallet.objects.select_for_update().filter(account__isnull=True,
+                        user__username=settings.PLATFORM_SYSTEM_USERNAME, coin_units_per_coin=units, is_active=True).first()
+                    try:
+                        if not platform:
+                            raise ValueError('门店押金钱包待核对')
+                        verify_cash_deposit_balance(profile, wallet, platform, now=now)
+                    except ValueError as exc:
+                        logging.getLogger(__name__).warning('旧现金押金冻结收益待核对 hold_id=%s reason=%s', hold.pk, exc)
+                        continue
                 if (outstanding and units == COIN_HUNDREDTHS and RefundDepositDeficit.objects.filter(
                         account_id=wallet.account_id, remaining__gt=0).exclude(
                         source_kind='DIRECT', profile=profile, profile__deposit_mode='CASH').exists()):
@@ -706,8 +737,8 @@ def release_due_income(*, now=None, limit=500):
                                        amount=remaining, coin_units_per_coin=units, tx_type=Transaction.TxType.EARNINGS_RELEASE,
                                        balance_before=before, balance_after=wallet.balance,
                                        remark='订单收益冻结到期解冻')
-            if (original_units == COIN_HUNDREDTHS and order_id and order.is_gift_snapshot
-                    and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED):
+            if converted_cash_hold or (original_units == COIN_HUNDREDTHS and order_id
+                    and order.is_gift_snapshot and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED):
                 # Save the trusted store observation before committing this new ledger row.
                 Transaction.objects.filter(pk=released_tx.pk).update(created_at=now)
                 released_tx.created_at = now

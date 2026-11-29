@@ -3108,6 +3108,136 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=hold.pk,
                     operation='RELEASE', observed_at__gte=deadline).count(), 1)
 
+    def test_legacy_cash_deposit_holds_release_after_wallet_cutover(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from rest_framework.test import APIClient
+
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from orders.financial_lock import lock_order_money
+        from orders.models import Order, OrderProvider
+        from orders.services import _credit_wallet
+        from orders.tests.factories import make_completed_order
+        from stores.db import transaction
+        from stores.models import StoreDomain
+        from wallet.income import hold_provider_income, valid_release_transaction
+        from wallet.models import RefundDepositIncomeApplication, SettlementClockEvidence, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.tasks import release_due_provider_income
+        from wallet.test_refund_income_priority import RefundIncomePriorityTest
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club', 'admin.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
+            REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=False, REQUIRE_RECHARGE_PROOF=False,
+            REQUIRE_ORDER_EVIDENCE_IMAGES=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False))
+
+        def scan(store, at):
+            with store_context(store), mysql_settlement_time(at):
+                release_due_provider_income.push_request(headers={'store_slug': store.slug}, called_directly=False)
+                try:
+                    return release_due_provider_income()
+                finally:
+                    release_due_provider_income.pop_request()
+
+        rows = []
+        for store, host, cash_repay in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), (False, True), strict=True):
+            with store_context(store):
+                StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                RefundIncomePriorityTest.setUp(self)
+                deficit = RefundIncomePriorityTest.gap(self, 205)
+                # An order of the former completion-mode shape must already
+                # have posted the original income by the time it is converted.
+                order = make_completed_order(self.boss, self.provider, amount=2000, provider_income=1703,
+                    shop_income=297, commission_rate=15, customer_account=self.accounts[0],
+                    provider_account=self.account, payment_status='PAID', settlement_mode='COMPLETION',
+                    completed_at=timezone.now(), settled_at=timezone.now(), service_aftersale_hours=1, income_hold_hours=2,
+                    service_deposit_percent=60)
+                OrderProvider.objects.create(order=order, provider=self.provider, provider_account=self.account,
+                    provider_business_cycle=self.account.business_cycle, settlement_base=2000, provider_income=1703)
+                with transaction.atomic():
+                    order = Order.objects.select_for_update().get(pk=order.pk)
+                    lock_order_money()
+                    income = _credit_wallet(order=order, amount=1703, tx_type=Transaction.TxType.INCOME,
+                        remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id='test-cutover-hold',
+                        user_id=self.provider.pk, account_id=self.account.pk)
+                    hold = hold_provider_income(income, profile=self.profile, hold_hours=2,
+                                                deposit_percent=order.service_deposit_percent)
+                self.assertEqual((hold.amount, hold.deferred_deposit_percent,
+                                  hold.income_transaction.coin_units_per_coin), (1703, 60, 10))
+                if cash_repay:
+                    admin = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.operator_account)[0])
+                    response = admin.post(f'/api/admin/escorts/{self.profile.pk}/deposit-topups/', {
+                        'amount': 205, 'reason': '隔离核对现金押金补缴', 'reference': 'HOLD-CASH-REPAY',
+                        'client_request_id': 'hold-cash-repay'}, format='multipart')
+                    self.assertEqual(response.data['code'], 0, response.data)
+                    deficit.refresh_from_db()
+                    self.assertEqual(deficit.remaining, 0)
+                rows.append((store, hold, deficit, self.profile, self.clients[1], cash_repay))
+
+        for store, hold, deficit, profile, provider_client, cash_repay in rows:
+            deadline = hold.release_at
+            at = deadline + timedelta(seconds=1)
+            with self.subTest(store=store.slug, already_repaid=cash_repay), store_context(store):
+                self.assertTrue(pause_wallet_writes('legacy-cash-hold-cutover'))
+                self.assertEqual(scan(store, at), 0)
+                self.assertTrue(convert_live_wallets(pause_request_id='legacy-cash-hold-cutover')['changed'])
+                wallet = Wallet.objects.get(pk=hold.wallet_id)
+                self.assertEqual((wallet.balance, wallet.frozen_amount, wallet.coin_units_per_coin), (0, 17030, 100))
+                self.assertTrue(resume_wallet_writes('legacy-cash-hold-cutover', expected_coin_units=100))
+                freeze = Transaction.objects.filter(pk=hold.freeze_transaction_id)
+                freeze.update(coin_units_per_coin=100)
+                try:
+                    with self.assertLogs('wallet.income', level='WARNING') as warning:
+                        self.assertEqual(scan(store, at), 0)
+                    self.assertNotIn('生命周期锁不可用', str(warning.output))
+                finally:
+                    freeze.update(coin_units_per_coin=10)
+                if cash_repay:
+                    cash_credit = Transaction.objects.filter(pk=deficit.cash_repayments.get().topup.platform_transaction_id)
+                    cash_credit.update(status=Transaction.Status.FAILED)
+                    try:
+                        with self.assertLogs('wallet.income', level='WARNING') as warning:
+                            self.assertEqual(scan(store, at), 0)
+                        self.assertIn('旧现金押金冻结收益待核对', str(warning.output))
+                    finally:
+                        cash_credit.update(status=Transaction.Status.SUCCESS)
+                self.assertEqual(scan(store, deadline - timedelta(microseconds=1)), 0)
+                self.assertEqual(scan(store, at), 1)
+                self.assertEqual(scan(store, at), 0)
+                hold.refresh_from_db()
+                wallet.refresh_from_db()
+                deficit.refresh_from_db()
+                profile.refresh_from_db()
+                expected_repayment = 0 if cash_repay else 2050
+                self.assertTrue(valid_release_transaction(hold))
+                self.assertEqual((hold.release_transaction.amount, hold.release_transaction.coin_units_per_coin,
+                    wallet.balance, wallet.frozen_amount, deficit.remaining, profile.deposit_paid_hundredths),
+                    (17030, 100, 17030 - expected_repayment, 0, 0, 100000))
+                self.assertEqual(hold.release_transaction.created_at, hold.released_at)
+                self.assertIsNone(hold.deferred_deposit_debit_id)
+                self.assertIsNone(hold.deferred_deposit_credit_id)
+                application = RefundDepositIncomeApplication.objects.get(source_transaction=hold.release_transaction)
+                self.assertEqual((application.applied_amount, application.repayments.count()),
+                                 (expected_repayment, int(not cash_repay)))
+                if not cash_repay:
+                    paired = application.repayments.get()
+                    self.assertEqual((paired.deficit_id, paired.provider_transaction.amount,
+                        paired.provider_transaction.coin_units_per_coin, paired.store_transaction.amount,
+                        paired.store_transaction.coin_units_per_coin, paired.store_transaction.deposit_pair_id),
+                        (deficit.pk, -2050, 100, 2050, 100, paired.provider_transaction_id))
+                self.assertTrue(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=hold.pk,
+                    operation='RELEASE', deadline_at=deadline).exists())
+                overview = provider_client.get('/api/wallet/info/').data['data']
+                self.assertEqual((overview['balance'], overview['frozen_amount'], overview['coin_units_per_coin']),
+                                 (wallet.balance, 0, 100))
+
     def test_mature_order_tasks_defer_until_store_book_resumes(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
