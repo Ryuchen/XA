@@ -2924,6 +2924,28 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.run_in_stores(self.exercise_paid_room_addon_handover)
 
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_addon_handover_votes_wait_and_replay_during_wallet_cutover(self):
+        self.run_paid_room_handover_cutover()
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_addon_handover_rejected_vote_replays_during_wallet_cutover(self):
+        self.run_paid_room_handover_cutover(reject=True)
+
+    def run_paid_room_handover_cutover(self, *, reject=False):
+        self.room_service = self.room_addon_purchase = True
+
+        @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+        def exercise():
+            from wallet.models import WalletBookWriteGate
+
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.exercise_paid_room_addon_handover(wallet_gate=True, reject=reject)
+
+        self.run_in_stores(exercise)
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True, ROOM_AUTO_CONFIRMATION_ENABLED=True)
     def test_paid_room_waits_for_addon_handover_before_review(self):
         self.room_service = self.room_addon_purchase = True
@@ -3558,7 +3580,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.join_replacement(replacement, change)
         return original, replacement, change
 
-    def exercise_paid_room_addon_handover(self):
+    def exercise_paid_room_addon_handover(self, *, wallet_gate=False, reject=False):
         payment = self.pay_consultation_addon(self.original, addon=self.room_addon)
         former, replacement, transfer = self.transfer_and_enter_room()
         path = f'/api/orders/orders/{self.order_id}/'
@@ -3581,8 +3603,26 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                    'remaining_work': '接替陪玩完成剩余加购'}
         proposal = self.ok(staff.post(handover_url, payload, format='json'))
         decision = f'{path}addons/payments/{payment.pk}/handovers/{proposal["id"]}/decision/'
+        if reject:
+            self.assert_rejected_handover_vote_after_cutover(boss, former, replacement, decision, proposal['id'])
+            return
         for actor in (boss, former):
             self.assertEqual(self.ok(actor.post(decision, {'accepted': True}, format='json'))['status'], 'PENDING')
+        if wallet_gate:
+            from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+            pause = f'handover-pending-{proposal["id"]}'
+            self.assertTrue(pause_wallet_writes(pause))
+            blocked = replacement.post(decision, {'accepted': True}, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            pending = OrderAddonHandover.objects.get(pk=proposal['id'])
+            self.assertIsNone(pending.decisions.get(account=self.replacement).accepted)
+            self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover=pending).exists())
+            with connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes):
+                original_vote = self.ok(former.post(decision, {'accepted': True}, format='json'))
+            self.assertEqual(original_vote['status'], 'PENDING')
+            self.assertEqual(former.post(decision, {'accepted': False}, format='json').status_code, 400)
+            self.assertTrue(resume_wallet_writes(pause, expected_coin_units=10))
         accepted, resume = Event(), Event()
         handover_table = OrderAddonHandover._meta.db_table
 
@@ -3626,7 +3666,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         original_report = self.approve_report(self.original, transfer.previous_segment_id)
         current_report = self.approve_report(self.replacement, transfer.next_segment_id)
         due = max(original_report.submitted_at, current_report.submitted_at) + timedelta(hours=order.service_freeze_hours)
-        with patch('django.utils.timezone.now', return_value=due):
+        with mysql_settlement_time(due):
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
         self.assertCountEqual(payment.segment_settlements.values_list('segment_id', 'amount'), expected_addon)
@@ -3644,11 +3684,94 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual((payment.handovers.count(), OrderAddonFundingReleaseRun.objects.filter(handover=handover).count(),
                           income.count(), Wallet.objects.get(account=self.buyer).balance),
                          (1, 1, 4, self.balance_before - 1000))
+        if wallet_gate:
+            self.assert_handover_replay_after_cutover((boss, former, replacement), decision, handover)
         print(f'{self.store.slug} room={self.room_id} order={order.pk} addon={payment.pk} '
               f'addon_wallet_tx={payment.buyer_transaction_id} handover={handover.pk} '
               f'addon_income={[amount for _, amount in expected_addon]} funding={order.settlement_store_funding} '
               f'waiting_session={waited}',
               flush=True)
+
+    def assert_rejected_handover_vote_after_cutover(self, boss, former, replacement, decision, proposal_id):
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.assertEqual(self.ok(boss.post(decision, {'accepted': True}, format='json'))['status'], 'PENDING')
+        rejected = self.ok(former.post(decision, {'accepted': False}, format='json'))
+        self.assertEqual(rejected['status'], 'REJECTED')
+        pause = f'handover-rejected-{proposal_id}'
+        self.assertTrue(pause_wallet_writes(pause))
+        self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+        for actor, accepted in ((boss, True), (former, False)):
+            with connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes):
+                replay = self.ok(actor.post(decision, {'accepted': accepted}, format='json'))
+            self.assertEqual((replay['id'], replay['status'], replay['decisions']),
+                             (proposal_id, 'REJECTED', rejected['decisions']))
+        blocked = replacement.post(decision, {'accepted': True}, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+        self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=proposal_id).exists())
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+
+    def assert_handover_replay_after_cutover(self, signers, decision, handover):
+        from stores.models import PlatformPointsFundingOperation
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        run = handover.funding_release_run
+        events = PassReceiptUsageEvent.objects.filter(state__receipt=self.funding_receipt).order_by('version')
+        original_events = list(events.values_list('pk', 'kind', 'amount'))
+        original_votes = list(handover.decisions.order_by('pk').values_list('pk', 'accepted', 'decided_at'))
+        pause = f'handover-accepted-{handover.pk}'
+        self.assertTrue(pause_wallet_writes(pause))
+        for converted in (False, True):
+            if converted:
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            for actor in signers:
+                with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                      connections['default'].execute_wrapper(self.reject_detail_writes)):
+                    replay = self.ok(actor.post(decision, {'accepted': True}, format='json'))
+                self.assertEqual((replay['id'], replay['status'], replay['coin_units_per_coin'], replay['retained_basis_raw']),
+                                 (handover.pk, 'ACCEPTED', 10, 400))
+        self.assertEqual(self.api(self.staff).post(decision, {'accepted': True}, format='json').status_code, 404)
+        runs = OrderAddonFundingReleaseRun.objects.filter(pk=run.pk)
+        runs.update(points_handover_hash='damaged')
+        try:
+            self.assertEqual(signers[0].post(decision, {'accepted': True}, format='json').status_code, 400)
+        finally:
+            runs.update(points_handover_hash=run.points_handover_hash)
+        operations = PlatformPointsFundingOperation.objects.using('default').filter(
+            pk=run.releases.get().allocation.request_key.removeprefix('points:'))
+        operation = operations.get()
+        operations.update(completed_at=handover.accepted_at + timedelta(seconds=1))
+        try:
+            self.assertEqual(signers[0].post(decision, {'accepted': True}, format='json').status_code, 400)
+        finally:
+            operations.update(completed_at=operation.completed_at)
+        self.assert_handover_replay_rechecks_login(decision)
+        self.assertEqual(list(events.values_list('pk', 'kind', 'amount')), original_events)
+        self.assertEqual(list(handover.decisions.order_by('pk').values_list('pk', 'accepted', 'decided_at')), original_votes)
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+        self.assertEqual(self.ok(signers[-1].post(decision, {'accepted': True}, format='json'))['accepted_at'], handover.accepted_at)
+
+    def assert_handover_replay_rechecks_login(self, decision):
+        from club_accounts.tokens import issue_account_tokens
+
+        accounts = ClubAccount.objects.filter(pk=self.buyer.pk)
+        buyer = accounts.get()
+        accounts.update(phone='19900009991', is_phone_verified=True)
+        token, _ = issue_account_tokens(accounts.get(), auth_method='password_sms')
+        client = APIClient(HTTP_HOST=self.store_host, HTTP_AUTHORIZATION='Bearer ' + token)
+        table, attempts = Order._meta.db_table, Queue()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic(using=self.store.database_alias):
+                    Order.objects.select_for_update().get(pk=self.order_id)
+                    replay = pool.submit(self.independent_request,
+                        lambda: client.post(decision, {'accepted': True}, format='json'),
+                        self.observe_lock_attempt(attempts, table, 'for update', account_id=self.order_id))
+                    self.wait_for_lock(replay, attempts, table=table)
+                    accounts.update(phone='19900009992')
+                self.assertEqual(replay.result(timeout=10).status_code, 403)
+        finally:
+            accounts.update(phone=buyer.phone, is_phone_verified=buyer.is_phone_verified)
 
     def exercise_paid_transfer_room_confirmation(self):
         original, _, _ = self.transfer_and_enter_room()

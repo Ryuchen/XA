@@ -205,11 +205,31 @@ def _points_handover_scope(method):
 def _handover_lifecycle(method):
     """Lock both providers before the order and funding locks in confirmation."""
     from functools import wraps
+    from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 
     @wraps(method)
     def wrapped(self, request, order_id, payment_id, handover_id):
+        gate = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+        keys = (order_id, payment_id, handover_id)
+        if not gate:
+            return post(self, request, *keys)
+        _decision_value(request.data)
+        if replay := _recover_handover_vote(request, *keys):
+            return replay
+        try:
+            return post(self, request, *keys)
+        except WalletBookWritePaused:
+            if replay := _recover_handover_vote(request, *keys):
+                return replay
+            raise
+
+    def post(self, request, order_id, payment_id, handover_id):
         if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
-            return method(self, request, order_id, payment_id, handover_id)
+            if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                return method(self, request, order_id, payment_id, handover_id)
+            with transaction.atomic():
+                admit_wallet_write()
+                return method(self, request, order_id, payment_id, handover_id)
         snapshot = (OrderAddonHandover.objects.filter(pk=handover_id, payment_id=payment_id,
             payment__intent__order_id=order_id, decisions__account=request.account)
             .values_list('source_segment__provider_account_id', 'target_segment__provider_account_id').first())
@@ -222,12 +242,109 @@ def _handover_lifecycle(method):
             if None in snapshot or not set(snapshot).issubset({account.pk for account in accounts}):
                 raise ValueError('换人方案的陪玩账号待核对')
             with transaction.atomic():
+                admit_wallet_write()
                 lock_provider_operations(accounts)
                 request._addon_handover_lifecycle = (snapshot, {account.pk: account for account in accounts})
                 return method(self, request, order_id, payment_id, handover_id)
         except (ProviderLifecycleError, ValueError) as exc:
             raise ValidationError('陪玩账号状态暂不可核验，请稍后重试') from exc
     return wrapped
+
+
+def _decision_value(data):
+    if not isinstance(data, Mapping) or set(data) != {'accepted'} or type(data['accepted']) is not bool:
+        raise ValidationError('请选择同意或拒绝')
+    return data['accepted']
+
+
+def _verify_vote_account(decision, order, proposal, request):
+    from rest_framework.exceptions import PermissionDenied
+    from rest_framework_simplejwt.exceptions import TokenError
+    from club_accounts.authentication import ClubAccountAuthentication
+    from club_accounts.models import ClubAccount
+    from club_accounts.tokens import account_for_claims
+
+    actor = request.account
+    if actor._state.db != transaction.get_connection().alias or actor.pk != decision.account_id:
+        raise ValidationError('原加购接替确认归属待核对')
+    if isinstance(request.successful_authenticator, ClubAccountAuthentication):
+        try:
+            current = account_for_claims(request.auth)
+        except TokenError as exc:
+            raise PermissionDenied('账号状态已变化，请重新登录') from exc
+    else:
+        current = ClubAccount.objects.filter(pk=actor.pk, is_active=True, can_login=True,
+                                             license_membership_active=True).first()
+    sides = {proposal.source_segment.provider_account_id: proposal.source_segment.provider_business_cycle,
+             proposal.target_segment.provider_account_id: proposal.target_segment.provider_business_cycle}
+    if decision.role == 'BOSS':
+        expected = order.business_cycle if actor.pk == order.customer_account_id == proposal.payment.intent.buyer_id else None
+    else:
+        expected = sides.get(actor.pk) if decision.role == 'PROVIDER' else None
+    if (not expected or not current or current.pk != actor.pk or current.account_type != decision.role
+            or current.business_cycle != expected or actor.business_cycle != expected):
+        raise ValidationError('加购接替确认不属于当前入店周期')
+
+
+def _recover_handover_vote(request, order_id, payment_id, handover_id):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db import DatabaseError
+    from wallet.book_write_gate import WalletBookGateUnavailable
+    from wallet.money import LEGACY_COIN_UNITS
+    from .addon_payment import _verify_intent, _verify_legacy_points_payment, verify_receipt
+    from .financial_lock import lock_existing_order_money
+    from .models import OrderOriginalShareTransfer, OrderPointsFundingAllocation
+    from .points_funding_evidence import verified_order_allocations_locked
+    from .points_funding_plan import PointsFundingPlanError
+    from .points_service_payment import needs_integrated_processing
+    from .points_transfer_followup_handover_scope import _verify_rejected
+    from .points_transfer_refund_access import after_transfer
+    from .settlement import SettlementError
+
+    if not settings.SERVICE_POINTS_MYSQL_ENABLED or transaction.get_connection().vendor != 'mysql':
+        return None
+    votes = OrderAddonHandoverDecision.objects.filter(handover_id=handover_id, handover__payment_id=payment_id,
+        handover__payment__intent__order_id=order_id, account_id=request.account.pk, accepted__isnull=False,
+        handover__kind=OrderAddonHandover.Kind.STANDARD, handover__status__in=('PENDING', 'REJECTED', 'ACCEPTED'))
+    try:
+        if not votes.exists():
+            return None
+        with transaction.atomic():
+            order = Order.objects.select_for_update().filter(pk=order_id).first()
+            if (not order or not needs_integrated_processing(order) or order.refund_records.exists()
+                    or not OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+                return None
+            lock_existing_order_money()
+            vote = votes.select_related('handover__source_segment', 'handover__target_segment',
+                                       'handover__payment__intent').first()
+            if not vote:
+                raise ValidationError('原加购接替确认状态已变化，请先核对')
+            proposal = vote.handover
+            payment = proposal.payment
+            _verify_vote_account(vote, order, proposal, request)
+            if vote.accepted != request.data['accepted']:
+                raise ValidationError('确认已记录，请联系客服修改方案')
+            _verify_intent(payment.intent, order)
+            _verify_legacy_points_payment(payment)
+            if proposal.status == 'ACCEPTED':
+                with after_transfer(order_id, phase='report', pending_payment_id=payment_id, read_only=True) as locked:
+                    verify_transferred_handover_funding(locked, payment, proposal)
+                    allocation_ids = set(OrderPointsFundingAllocation.objects.filter(redemption__order=locked,
+                        created_at__lte=proposal.accepted_at).values_list('pk', flat=True))
+                    if allocation_ids:
+                        verified_order_allocations_locked(locked, allocation_ids=allocation_ids,
+                                                          completed_by=proposal.accepted_at)
+            else:
+                verify_receipt(payment)
+                _verify_rejected(payment, proposal, pending=proposal.status == 'PENDING')
+            _verify_vote_account(vote, order, proposal, request)
+            data = _data(proposal, account=request.account)
+            data['coin_units_per_coin'] = LEGACY_COIN_UNITS
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
+    except (DjangoValidationError, PointsFundingPlanError, SettlementError) as exc:
+        raise ValidationError('原加购接替资金或签字凭证待核对') from exc
+    return Response({'code': 0, 'data': data})
 
 
 def _handover_creation_lifecycle(method):
@@ -1131,8 +1248,7 @@ class UserAddonHandoverDecisionView(APIView):
     @_ordinary_funding_scope
     @_points_handover_scope
     def post(self, request, order_id, payment_id, handover_id):
-        if not isinstance(request.data, Mapping) or set(request.data) != {'accepted'} or type(request.data['accepted']) is not bool:
-            raise ValidationError('请选择同意或拒绝')
+        accepted = _decision_value(request.data)
         replay_only = getattr(request, '_points_transferred_handover_replay', False)
         # The replay scope already holds the order, money mutex and receipt locks.
         order, payment = _payment_locked(order_id, payment_id, funding_first=not replay_only)
@@ -1144,7 +1260,8 @@ class UserAddonHandoverDecisionView(APIView):
         if proposal is None:
             return Response({'code': 404, 'msg': '换人方案不存在'}, status=404)
         decision = proposal.decisions.select_for_update().get(account=request.account)
-        accepted = request.data['accepted']
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            _verify_vote_account(decision, order, proposal, request)
         ordinary_team = ordinary_team_permits(order)
         pre_main_team = pre_main_team_permits(order)
         from .ordinary_zero_post_addon import handover_permitted as zero_handover_permitted
