@@ -19,6 +19,7 @@ class OrderPreciseSettlement(models.Model):
                                              null=True, editable=False, related_name='+')
     finalized_at = models.DateTimeField(null=True, blank=True)
     finalized_hourly_shop_income = models.PositiveBigIntegerField(null=True, editable=False)
+    finalized_addon_shop_income = models.PositiveBigIntegerField(null=True, editable=False)
     zero_completion_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
                                                   null=True, editable=False, related_name='+')
 
@@ -26,7 +27,7 @@ class OrderPreciseSettlement(models.Model):
         constraints = [
             models.CheckConstraint(condition=models.Q(coin_units_per_coin=COIN_HUNDREDTHS, paid_amount__gt=0)
                                    & models.Q(shop_income__lte=models.F('paid_amount')), name='precise_settlement_amount_shape'),
-            models.CheckConstraint(condition=(models.Q(zero_completion_refund__isnull=True) & ((
+            models.CheckConstraint(condition=(models.Q(finalized_addon_shop_income__isnull=True) & ((models.Q(zero_completion_refund__isnull=True) & ((
                 models.Q(finalized_hourly_shop_income__isnull=True) & (
                 models.Q(finalized_at__isnull=True, shop_transaction__isnull=True, finalized_handoff__isnull=True)
                 | models.Q(finalized_at__isnull=False, finalized_handoff__isnull=False)
@@ -37,7 +38,13 @@ class OrderPreciseSettlement(models.Model):
                     models.Q(finalized_hourly_shop_income=0, shop_transaction__isnull=True)
                     | models.Q(finalized_hourly_shop_income__gt=0, shop_transaction__isnull=False)))))
                 | models.Q(zero_completion_refund__isnull=False, finalized_at__isnull=False,
-                           finalized_hourly_shop_income__isnull=True, finalized_handoff__isnull=True, shop_transaction__isnull=True),
+                           finalized_hourly_shop_income__isnull=True, finalized_handoff__isnull=True, shop_transaction__isnull=True)))
+                | (models.Q(finalized_addon_shop_income__lte=models.F('paid_amount'),
+                            finalized_addon_shop_income__isnull=False, finalized_at__isnull=False,
+                            finalized_hourly_shop_income__isnull=True, finalized_handoff__isnull=True,
+                            zero_completion_refund__isnull=True) & (
+                    models.Q(finalized_addon_shop_income=0, shop_transaction__isnull=True)
+                    | models.Q(finalized_addon_shop_income__gt=0, shop_transaction__isnull=False))),
                 name='precise_settlement_shop_posting'),
         ]
 

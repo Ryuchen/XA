@@ -130,7 +130,9 @@ def verify_sources(receipt, state):
     for row in _pages(OrderAddonFundingRelease.objects.filter(allocation__receipt=receipt)
                       .select_related('allocation__redemption', 'run__refund__payment__intent', 'run__refund__proposal')):
         run = row.run
+        from orders.precise_discount_addon_funding import applies_to_run
         is_ordinary = bool(row.allocation.service_order_id and (run.ordinary_prestart_snapshot is not None
+            or applies_to_run(run)
             or (run.refund_id and isinstance(run.ordinary_refund_snapshot, dict)
                 and run.ordinary_refund_snapshot.get('kind') == 'ordinary_addon_after_main_refund_v1')
             or (run.negotiation_id and isinstance(run.ordinary_refund_snapshot, dict)

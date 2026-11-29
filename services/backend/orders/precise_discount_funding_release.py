@@ -198,12 +198,12 @@ def verify_complete_release_for_read(order, refund, credit):
         raise ValidationError('原退款补资释放待核对') from exc
 
 
-def _verified_original_allocation(allocation, refund):
+def verified_original_allocation(allocation, order, *, cutoff=None):
     from stores.models import PlatformPointsFundingOperation
     from stores.platform_pass_repayment import _claimed_receipt
     from stores.platform_points_funding import _verified_receipt, allocation_digest, allocation_result
 
-    order, store = refund.order, current_store()
+    store = current_store()
     key = allocation.request_key
     if not key.startswith('points:') or len(key) != 39:
         raise ValueError('invalid allocation request')
@@ -218,8 +218,8 @@ def _verified_original_allocation(allocation, refund):
             or action.result != allocation_result(allocation)
             or operation.payload_digest != allocation_digest(operation.claim_id, order.pk, allocation.amount,
                                                               COIN_HUNDREDTHS)
-            or not operation.created_at <= allocation.created_at <= action.created_at
-            <= operation.completed_at <= refund.created_at):
+            or not operation.created_at <= allocation.created_at <= action.created_at <= operation.completed_at
+            or (cutoff is not None and operation.completed_at > cutoff)):
         raise ValueError('invalid allocation evidence')
     receipt = _claimed_receipt(operation.claim, store.slug, allocation.receipt)
     _verified_receipt(operation.claim, receipt, verified_before=allocation.created_at, verify_usage=False)
@@ -235,7 +235,7 @@ def _verify_retained_allocations(refund, credit):
     releases = {row.allocation_id: row for row in OrderPreciseFundingRelease.objects.filter(refund=refund)
                 .select_related('allocation')}
     for allocation in refund.order.service_funding_allocations.select_related('receipt').order_by('pk'):
-        receipt = _verified_original_allocation(allocation, refund)
+        receipt = verified_original_allocation(allocation, refund.order, cutoff=refund.created_at)
         if receipt.pk not in states:
             state = PassReceiptUsageState.objects.filter(receipt=receipt).first()
             if not state:
@@ -285,7 +285,7 @@ def release_facts(release, *, posting=False):
         if (not refund.created_at <= credit.created_at <= order.refunded_at <= release.created_at
                 or (negotiated and refund.negotiation_execution.termination_processed_at > release.created_at)):
             raise ValueError('invalid release timing')
-        _verified_original_allocation(allocation, refund)
+        verified_original_allocation(allocation, order, cutoff=refund.created_at)
         if required and not posting:
             # Posting verifies the set again after every event has been appended.
             _verify_retained_allocations(refund, credit)

@@ -21,6 +21,9 @@ def _same_funding_record(current, verified):
 
 
 def verify_run(run, *, _skip_usage=False, witness_receipt_id=None, _verified_first_release=None, _verified_rows=None):
+    from .precise_discount_addon_funding import applies_to_run, verify_run as verify_discount_run
+    if applies_to_run(run):
+        return verify_discount_run(run)
     from .points_service_payment import uses_native_payment
     if run.refund_id and uses_native_payment(run.refund.order):
         from .points_native_addon_refund import verify_run as verify_native_run
@@ -348,6 +351,10 @@ def record_addon_funding_release(order, refund):
     previous_run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
     if previous_run:
         return verify_run(previous_run)
+    from .precise_discount_funding import recorded
+    if recorded(order):
+        from .precise_discount_addon_funding import record
+        return record(order, refund)
     from .points_service_payment import needs_integrated_processing, uses_native_payment
     if uses_native_payment(order):
         from .points_native_addon_refund import record

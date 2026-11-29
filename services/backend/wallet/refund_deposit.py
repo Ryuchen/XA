@@ -617,6 +617,7 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     from orders.points_native_addon import refund_scope_matches
     from orders.points_native_addon_refund import cash_deposit_wallet_evidence, legacy_supplement
     from orders.precise_addon import verify_pending_plan, verify_precise_refund_decisions
+    from orders.precise_discount_addon_funding import funded_payment
     from orders.refunds import current_refund_staff
     from .deposit_amounts import precise_cash_deposit_ready
     from .refund_recovery_order import enabled as recovery_enabled
@@ -624,7 +625,8 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     order, payment, proposal = refund.order, refund.payment, refund.proposal
     intent = payment.intent
     current_refund_staff(operator_account)
-    if (not recovery_enabled() or not refund_scope_matches(order, payment, proposal.case)
+    if (not recovery_enabled() or not refund_scope_matches(order, payment, proposal.case,
+                                                          funded_discount_addon=funded_payment(order) == payment)
             or payment.coin_units_per_coin != COIN_HUNDREDTHS or refund.buyer_coin_units_per_coin != COIN_HUNDREDTHS
             or not wallet or not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS or wallet.balance
             or (profile.user_id, profile.account_id, cycle) != (order.provider_id, intent.provider_id,

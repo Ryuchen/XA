@@ -361,7 +361,7 @@ def precise_order_income(order):
     shop_total = shop_amount(plan, shares) if shares else None
     if addon:
         provider_total += addon.provider - addon.main_deduction
-        shop_total += addon.shop + addon.main_deduction
+        shop_total += addon.shop + addon.main_shop_credit
     return {'coin_units_per_coin': plan.coin_units_per_coin,
             'provider_income': provider_total, 'shop_income': shop_total}
 

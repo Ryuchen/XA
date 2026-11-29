@@ -296,22 +296,40 @@ def _wallet_execution_receipt(proposal, refund, *, verify_payment=True, mixed_re
             or credit.reversal_of_id or credit.reversals.exists()):
         return None
     units = payment.coin_units_per_coin
+    if verify_payment:
+        from .addon_payment import requires_precise_refund_receipt
+        from .precise_discount_addon_funding import applies_to_run
+        from .precise_discount_funding import recorded
+
+        funded = recorded(intent.order)
+        precise = requires_precise_refund_receipt(payment)
+        if precise and not funded:
+            run = getattr(refund, 'funding_release_run', None)
+            funded = bool(run and applies_to_run(run))
+        if (funded or precise) and (
+                units != COIN_HUNDREDTHS or debit.coin_units_per_coin != COIN_HUNDREDTHS):
+            return None
     if (units == COIN_HUNDREDTHS and (intent.gift or intent.compensation or proposal.precise_pending_plan)
             and credit.remark != f'订单 {intent.order.order_no} 加购退款'):
         return None
     if units == COIN_HUNDREDTHS and verify_payment:
         from .addon_payment import verify_receipt
         from .precise_addon import has_other_paid_addons, verify_multi_refund_links
+        from .precise_discount_addon_funding import verify_refund_funding
+        from .settlement import SettlementError
 
         try:
-            verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
+            if funded:
+                verify_refund_funding(refund, cutoff=mixed_refund_cutoff)
+            else:
+                verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
             if has_other_paid_addons(payment):
                 verify_multi_refund_links(intent.order, cutoff=refund.created_at)
                 earlier = intent.order.addon_refunds.filter(
                     proposal__case_opened_at__lt=proposal.case_opened_at).exclude(payment=payment)
                 for previous in earlier.select_related('payment__intent', 'payment__buyer_transaction__wallet'):
                     verify_receipt(previous.payment)
-        except ValidationError:
+        except (SettlementError, ValidationError):
             return None
     return {'refund_id': refund.pk, 'buyer_transaction_id': credit.pk,
             'amount_raw': convert_coin_units(refund.amount, LEGACY_COIN_UNITS, units), 'executed_at': refund.created_at,

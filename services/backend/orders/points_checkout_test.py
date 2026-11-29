@@ -159,7 +159,7 @@ def require_ordinary_funding_order(order):
         raise ValidationError('当前订单不在普通订单补资开放范围，请联系门店核对')
 
 
-def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negotiation=None):
+def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negotiation=None, paid_addon_id=None):
     """Check the order facts shared by the ordinary funding and historical read paths."""
     from .models import (NegotiationExecution, OrderOriginalShareTransfer,
                          OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog)
@@ -182,7 +182,7 @@ def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negot
                 or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
                 or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
                 or OrderPrestartHandoff.objects.filter(order=order).exists()
-                or order.addon_intents.filter(payment__isnull=False).exists()
+                or order.addon_intents.filter(payment__isnull=False).exclude(payment__pk=paid_addon_id).exists()
                 or OrderPlatformSubsidy.objects.filter(order=order).exists())
 
 

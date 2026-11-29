@@ -581,6 +581,9 @@ def addon_payment_release_facts(row, *, witness_receipt_id=None):
 
 
 def _addon_release_facts(row, *, witness_receipt_id=None):
+    from orders.precise_discount_addon_funding import applies_to_run, release_facts
+    if applies_to_run(row.run):
+        return release_facts(row)
     from orders.models import PointsThirdAddonFundingRevision
     if PointsThirdAddonFundingRevision.objects.filter(run_id=row.run_id).exists():
         from orders.points_third_addon_receipt_usage import facts

@@ -193,13 +193,15 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
 
 
 def _mixed_pending_plan(payment, amount, refunded_before, *, allow_cash_deposit):
+    from .precise_discount_funding import recorded
+
     pending = _mixed_pending(payment, amount, refunded_before)
     if not pending:
         return None
     addon, addon_before, main, main_before = pending
     raw = _hundredths(amount)
     wallet = raw - addon - main
-    if not wallet and not (main > 0 and main == main_before):
+    if not wallet and not (main > 0 and (main == main_before or recorded(payment.intent.order))):
         return None  # Previously confirmed mixed refunds have no precise plan.
     intent = payment.intent
     cash = allow_cash_deposit and wallet > 0
@@ -224,12 +226,16 @@ def verify_pending_plan(proposal, *, refunded_before=None):
 
 
 def _original_provider(order, intent, plan):
+    from .precise_discount_funding import recorded
+
+    funded = recorded(order)
     shares = list(plan.shares.all()[:2])
     if (order.required_provider_count != 1 or order.service_clock_version is None or plan.vip_discount_terms is not None
-            or plan.discount_terms is not None
+            or (funded and (not plan.discount_terms or _principal_intent(intent)))
+            or (not funded and plan.discount_terms is not None)
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.refund_records.exists()
-            or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
+            or (not funded and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or len(shares) != 1 or shares[0].provider_account_id != intent.provider_id
             or shares[0].commission_type != 'PERCENT'
@@ -341,6 +347,9 @@ def verify_purchase(order, intent, wallet, *, lock):
     from users.models import EscortProfile
     from .addon_payment import _commission_plan
     from .precise_settlement import verify_plan
+    from .precise_discount_addon_funding import verify_purchase_funding
+    from .precise_discount_funding import recorded, verified_capacity_locked
+    from .points_funding_plan import PointsFundingPlanError
 
     if (not getattr(settings, 'ORDINARY_SERVICE_FUNDING_ENABLED', False)
             or order.status != order.Status.IN_SERVICE or order.settled_at
@@ -349,7 +358,7 @@ def verify_purchase(order, intent, wallet, *, lock):
             or order.aftersales.filter(status='OPEN').exists()):
         raise ValidationError('当前订单尚不能按百分位支付加购')
     existing = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent'))
-    if existing and (not _principal_intent(intent) or order.addon_refunds.exists()
+    if existing and (recorded(order) or not _principal_intent(intent) or order.addon_refunds.exists()
             or any(not _principal_intent(row.intent) or row.intent.segment_id != intent.segment_id for row in existing)):
         raise ValidationError('继续加购须核对同一履约段的原本金付款')
     plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
@@ -359,15 +368,23 @@ def verify_purchase(order, intent, wallet, *, lock):
         share = _original_provider(order, intent, plan)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
         if uses_precise_funding(order):
-            if plan.payment.wallet_id != wallet.pk or verify_selected_sources(
-                    order, plan.payment, lock=lock)['PREPAID'] != -plan.payment.amount:
+            if plan.payment.wallet_id != wallet.pk:
+                raise ValidationError('主单原本金来源待核对')
+            sources = verify_selected_sources(order, plan.payment, lock=lock)
+            if recorded(order):
+                if lock:
+                    if not verified_capacity_locked(order).fully_funded:
+                        raise ValidationError('请先核对主单足额到账补资')
+                else:
+                    verify_purchase_funding(order)
+            elif sources['PREPAID'] != -plan.payment.amount:
                 raise ValidationError('主单原本金来源待核对')
         else:
             snapshot = verify_default_principal_posting(order, wallet)
             sources = verified_sources(order, snapshot, lock=lock)
             if any(item.kind != 'PREPAID' or item.refunded_amount for item in sources):
                 raise ValidationError('主单原本金来源待核对')
-    except SettlementError as exc:
+    except (SettlementError, PointsFundingPlanError) as exc:
         raise ValidationError(str(exc)) from exc
     fee, funding = _commission_plan(intent, 0)
     if funding.additional_store_funding_units:
@@ -397,6 +414,7 @@ class AddonAmounts:
 @dataclass(frozen=True)
 class AddonTotals:
     lines: tuple[AddonAmounts, ...]
+    funding_released: int = 0
 
     @property
     def provider(self):
@@ -409,6 +427,10 @@ class AddonTotals:
     @property
     def main_deduction(self):
         return sum(line.main_deduction for line in self.lines)
+
+    @property
+    def main_shop_credit(self):
+        return self.main_deduction - self.funding_released
 
     @property
     def zero_main_refund_id(self):
@@ -641,8 +663,22 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
             verify_multi_refund_links(order)
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
-    return AddonTotals(tuple(_payment_amounts(order, plan, payment, mixed_refund_cutoff=mixed_refund_cutoff)
-                             for payment in payments))
+    parts = tuple(_payment_amounts(order, plan, payment, mixed_refund_cutoff=mixed_refund_cutoff)
+                  for payment in payments)
+    from .precise_discount_funding import recorded
+    if not recorded(order):
+        return AddonTotals(parts)
+    from .precise_discount_addon_funding import funded_payment, funding_reduction
+    payment = funded_payment(order)
+    if len(parts) != 1 or not payment:
+        raise SettlementError('补资主单须核对唯一原混合加购付款')
+    try:
+        released = funding_reduction(order, payment, cutoff=mixed_refund_cutoff)
+    except ValidationError as exc:
+        raise SettlementError('加购实际退款的补资释放待核对') from exc
+    if released > parts[0].main_deduction:
+        raise SettlementError('原补资释放超过加购实际冲减的主单收益')
+    return AddonTotals(parts, released)
 
 
 def _payment_amounts(order, plan, payment, *, mixed_refund_cutoff=None):

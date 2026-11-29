@@ -357,7 +357,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if (sum(share.current_income for share in shares.values()) + retained_shop + returned
             != _principal_available(order, payment, paid) + shortfall):
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
-    shop_income = retained_shop + main_deduction
+    shop_income = retained_shop + (addon.main_shop_credit if addon else 0)
     credits = set(income_cycles)
     tx = plan.shop_transaction
     if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
@@ -366,6 +366,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         raise SettlementError('退清后的门店零收益结算缺少原退款凭证')
     if plan.finalized_hourly_shop_income != (retained_shop if commissioned_hourly and plan.finalized_at else None):
         raise SettlementError('预约小时单门店保留额与成熟凭证不一致')
+    if plan.finalized_addon_shop_income != (shop_income if shortfall and addon and plan.finalized_at else None):
+        raise SettlementError('补资主单的加购退款与门店最终收益不一致')
     if plan.finalized_handoff_id != (revisions[-1].handoff_id if revisions and plan.finalized_at else None):
         raise SettlementError('百分位最终分账的改派版本待核对')
     if plan.finalized_at:

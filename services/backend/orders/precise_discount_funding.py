@@ -97,8 +97,10 @@ def permits_order_funding(order):
     if not recorded(order):
         return False
     if order.payment_status == order.PaymentStatus.PAID:
+        from .precise_discount_addon_funding import funded_payment
+        addon = funded_payment(order)
         return (order.status in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
-                and matches_simple_ordinary_funding_order(order, allow_open_case=True))
+                and matches_simple_ordinary_funding_order(order, allow_open_case=True, paid_addon_id=addon.pk if addon else None))
     return _funded_partial_execution(order) is not None
 
 
@@ -195,6 +197,12 @@ def verified_capacity_locked(order, *, cutoff=None):
             pk__in=operation_ids, completed_at__lte=cutoff).count()
         if eligible != len(allocations) or any(row.created_at > cutoff for row in allocations):
             raise PointsFundingPlanError('补资到账分配完成晚于原结算')
+    from .precise_discount_addon_funding import funded_payment, funding_reduction
+    if addon := funded_payment(order):
+        if total != required:
+            raise PointsFundingPlanError('原加购付款缺少已足额分配的主单补资')
+        released = funding_reduction(order, addon, cutoff=cutoff)
+        return PreciseDiscountFunding(required - released, total - released, 0, True)
     return PreciseDiscountFunding(required, total, required - total, total == required)
 
 
@@ -221,6 +229,11 @@ def funding_status_locked(order, *, allow_finalized):
 
     if order.settled_at and not allow_finalized:
         raise PointsFundingPlanError('订单已结算，不能继续分配补资')
+    from .precise_discount_addon_funding import funded_payment
+    if funded_payment(order):
+        if not allow_finalized:
+            raise PointsFundingPlanError('已付加购的主单补资按原已到账分配核对')
+        return verified_capacity_locked(order)
     if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
         if negotiated_release(order):
             raise PointsFundingPlanError('退款后保留的补资已分配，不能继续新增')

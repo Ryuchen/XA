@@ -884,6 +884,8 @@ def _pay(intent_id, *, actor, lifecycle=None):
         order = Order.objects.select_for_update().select_related('service', 'customer_account').get(pk=order_id)
         from .points_addon_receipt_usage import prelock as prelock_addon_receipts
         prelock_addon_receipts(order)
+        from .precise_discount_funding import prelock_receipts
+        prelock_receipts(order)
         from .ordinary_addon_production import eligible as ordinary_addon_eligible
         from .ordinary_transfer_capability import permits as ordinary_transfer_permits
         from .points_business_access import permits

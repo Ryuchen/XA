@@ -231,6 +231,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     if precision or units != LEGACY_COIN_UNITS:
         if not precision or precision.payment_id != payments[0].pk or precision.coin_units_per_coin != units:
             raise SettlementError('订单缺少原百分位分账凭证，请先核对')
+        # The funding check can cache the plan before it is locked and finalized.
+        order.precise_settlement = precision
         from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
         from .precise_settlement import shop_amount, verify_plan
         from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
@@ -389,7 +391,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 record_referral_principal(inviter)
                 transaction.on_commit(lambda: notify_wallet_update(inviter.wallet))
         current_shop = shop_amount(precision, precise_shares) if precision else order.shop_income
-        shop = _credit_wallet(order=order, amount=current_shop + main_deduction if precision else current_shop,
+        final_shop = current_shop + (addon.main_shop_credit if addon else 0)
+        shop = _credit_wallet(order=order, amount=final_shop,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
             log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion,
@@ -402,10 +405,12 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             from .early_completion_hours import is_hourly_refund
             if completion_refund and rows[0].commission_rate and is_hourly_refund(completion_refund):
                 precision.finalized_hourly_shop_income = current_shop
+            if store_funding and addon:
+                precision.finalized_addon_shop_income = final_shop
             if zero_completion:
                 precision.zero_completion_refund = completion_refund
             precision.save(update_fields=['shop_transaction', 'finalized_at', 'finalized_handoff',
-                                          'finalized_hourly_shop_income', 'zero_completion_refund'])
+                                          'finalized_hourly_shop_income', 'finalized_addon_shop_income', 'zero_completion_refund'])
         addon_settlements = []
         if addon:
             from .precise_addon import post_addon
