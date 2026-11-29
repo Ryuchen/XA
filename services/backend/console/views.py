@@ -3308,6 +3308,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     order.funding_confirmation.update(audition_payment.audit())
                 if principal_required is not None:
                     order.funding_confirmation['client_request_id'] = dispatch_request_id
+                    order.funding_confirmation['required_provider_count'] = order.required_provider_count
                 order.save(update_fields=['funding_confirmation'])
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms

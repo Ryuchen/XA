@@ -124,17 +124,27 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             self.assertEqual((plan.payment_id, plan.shares.get().provider_income, plan.shop_income), (original.pk, 1395, 105))
             self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
 
+    def test_staff_mixed_payment_uses_original_sources_for_a_winner_or_timeout(self):
+        self._exercise_staff_mixed_payment(seats=1)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True)
+    def test_staff_team_mixed_payment_uses_original_sources_for_winners_or_timeout(self):
+        self._exercise_staff_mixed_payment(seats=2)
+
     @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
         ORDINARY_SERVICE_FUNDING_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
         SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
         ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
-    def test_staff_mixed_payment_uses_original_sources_for_a_winner_or_timeout(self):
+    def _exercise_staff_mixed_payment(self, *, seats):
         from common.mysql_test_support import mysql_settlement_time
         from engagement.confirmation import process_order
         from engagement.selected_funding_precision import verify_sources
         from orders.grab_round_opening import cutoff_bounds
-        from orders.grab_single_flow import resolve
+        if seats == 1:
+            from orders.grab_single_flow import resolve
+        else:
+            from orders.grab_team_flow import resolve
         from orders.tests.factories import make_console_user
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
         from orders.tests.test_release_flow import screenshot
@@ -146,8 +156,15 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
         license_ = PlatformServiceFeeTests.authorize_store(self)
         with store_context(store):
             flow.configure_precise_single_wallets()
-            flow.service.price = 300
-            flow.service.save(update_fields=['price'])
+            # The team price deliberately needs rounding at each seat.
+            pay = 2900 if seats == 2 else 3000
+            each_income = 1349 if seats == 2 else 2790
+            shop_income = 2 if seats == 2 else 10
+            sources = {'PREPAID': pay - 200, 'GIFT': 100, 'COMPENSATION': 100}
+            flow.service.price = pay // 10
+            flow.service.fulfillment_provider_count = seats
+            flow.service.billing_provider_count = 1
+            flow.service.save(update_fields=['price', 'fulfillment_provider_count', 'billing_provider_count'])
             flow.wallet.refresh_from_db()
             staff = make_console_user(['order:view', 'order:dispatch', 'order:refund', 'wallet:adjust', 'report:view', 'report:audit',
                                        'order:platform_fee_view'])
@@ -166,9 +183,11 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             quote = flow.client.get('/api/admin/orders/dispatch-quote/', args)
             self.assertEqual(quote.data['code'], 0, quote.data)
             self.assertEqual((quote.data['data']['amount'], quote.data['data']['coin_units_per_coin'],
-                              quote.data['data']['balance_sufficient']), (3000, 100, True))
-            request = {**args, 'expected_amount': 3000, 'client_request_id': 'staff-mixed-single-grab',
+                              quote.data['data']['balance_sufficient']), (pay, 100, True))
+            request = {**args, 'expected_amount': pay, 'client_request_id': 'staff-mixed-single-grab',
                        'boss_confirmation_method': '店内咨询', 'boss_confirmation': '老板确认使用各一店币赠送与赔付'}
+            if seats == 2:
+                request['escort_mode'] = 'DOUBLE'
             with patch.object(open_committed_grab_order, 'delay') as enqueue:
                 created = flow.client.post('/api/admin/orders/dispatch/', request, format='json')
             self.assertEqual(created.data['code'], 0, created.data)
@@ -176,9 +195,9 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             enqueue.assert_called_once_with(order.pk)
             payment = order.transactions.get(tx_type='PAY')
             self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.operator_account_id),
-                             (-3000, 100, staff_account.pk))
+                             (-pay, 100, staff_account.pk))
             self.assertEqual(dict(order.funding_allocations.values_list('kind', 'amount')),
-                             {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+                             sources)
             self.assertEqual(order.funding_confirmation['actor_account_id'], staff_account.pk)
             self.assertNotIn('deposit_mode', order.funding_terms)
             self.assertEqual(order.grab_opening_intent.payment_id, payment.pk)
@@ -193,35 +212,72 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             self.assertEqual(open_committed_grab_order.run(order.pk), 'OPENED')
             sleep(.075)
             flow.auth(flow.accounts[0])
-            admitted = flow.client.post(f'/api/orders/orders/{order.pk}/grab/',
-                {'client_request_id': 'staff-mixed-single-candidate'}, format='json')
+            url = f'/api/orders/orders/{order.pk}/'
+            if seats == 1:
+                admitted = flow.client.post(url + 'grab/', {'client_request_id': 'staff-mixed-candidate'}, format='json')
+            else:
+                invite = flow.client.post(url + 'grab-team/', {'partner_id': flow.accounts[1].pk,
+                    'client_request_id': 'staff-mixed-team-invite'}, format='json')
+                self.assertEqual(invite.data['code'], 0, invite.data)
+                team_id = invite.data['data']['team_id']
+                flow.auth(flow.accounts[1])
+                admitted = flow.client.post(f'/api/orders/grab-team/invitations/{team_id}/confirm/',
+                    {'client_request_id': 'staff-mixed-team-confirm'}, format='json')
             self.assertEqual(admitted.data['code'], 0, admitted.data)
             sleep(1.075)
             self.assertEqual(resolve(order.pk), 'ASSIGNED')
-            self.assertEqual(verify_sources(order, payment), {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+            order.refresh_from_db()
+            self.assertEqual(verify_sources(order, payment), sources)
             plan = order.precise_settlement
-            self.assertEqual((plan.payment_id, plan.shares.get().provider_income, plan.shop_income), (payment.pk, 2790, 10))
+            self.assertEqual((plan.payment_id, plan.shop_income), (payment.pk, shop_income))
+            self.assertEqual(dict(plan.shares.values_list('provider_account_id', 'provider_income')),
+                             {account.pk: each_income for account in flow.accounts[:seats]})
             self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
-            url = f'/api/orders/orders/{order.pk}/'
             for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
-                self.assertEqual(flow.client.post(url + f'{action}/', {field: screenshot()}, format='multipart').data['code'], 0)
-            report = ProviderReport.objects.get(order=order)
-            report_url = f'/api/wallet/reports/{report.pk}/'
-            self.assertEqual(flow.client.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()},
-                                              format='multipart').data['code'], 0)
-            self.assertEqual(flow.client.post(report_url + 'submit/', {}, format='json').data['code'], 0)
-
-            flow.auth(staff_account)
-            self.assertEqual(flow.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json').data['code'], 0)
-            report.refresh_from_db()
-            with mysql_settlement_time(report.submitted_at + timedelta(seconds=2)):
-                process_order(order.pk)
-                process_order(order.pk)
+                for account in flow.accounts[:seats]:
+                    flow.auth(account)
+                    self.assertEqual(flow.client.post(url + f'{action}/', {field: screenshot()}, format='multipart').data['code'], 0)
+            for index, account in enumerate(flow.accounts[:seats], start=1):
+                flow.auth(account)
+                report = ProviderReport.objects.get(order=order, provider_account=account)
+                report_url = f'/api/wallet/reports/{report.pk}/'
+                self.assertEqual(flow.client.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()},
+                                                  format='multipart').data['code'], 0)
+                self.assertEqual(flow.client.post(report_url + 'submit/', {}, format='json').data['code'], 0)
+                flow.auth(staff_account)
+                self.assertEqual(flow.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json').data['code'], 0)
+                report.refresh_from_db()
+                with mysql_settlement_time(report.submitted_at + timedelta(seconds=2)):
+                    process_order(order.pk)
+                    process_order(order.pk)
+                    self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), index)
+                    self.assertEqual(order.transactions.filter(tx_type='SHOP_INCOME').count(), int(index == seats))
+                    self.assertEqual(order.platform_service_fees.count(), int(index == seats))
             self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
-                             [('PAY', -3000, 100), ('INCOME', 2790, 100), ('SHOP_INCOME', 10, 100)])
+                             [('PAY', -pay, 100)] + [('INCOME', each_income, 100)] * seats + [('SHOP_INCOME', shop_income, 100)])
             fee = order.platform_service_fees.get()
             self.assertEqual((fee.status, fee.payment_id, fee.license_reference, fee.fee_coin_hundredths),
-                             ('ACCRUED', payment.pk, str(license_.pk), 30))
+                             ('ACCRUED', payment.pk, str(license_.pk), pay // 100))
+            detail_path = f'/api/admin/orders/{order.pk}/platform-service-fee/'
+            detail = flow.client.get(detail_path).data['data']
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths'], detail['fee_coins']),
+                             ('ACCRUED', pay // 100, 0))
+            if seats == 2:
+                month = {'month': timezone.localtime(fee.settled_at).strftime('%Y-%m')}
+                period_path = '/api/admin/orders/platform-service-fees/'
+                period = flow.client.get(period_path, month).data['data']
+                self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('VERIFIED', pay // 100))
+                confirm = OrderGrabReceiptProbe.objects.get(round__pool__order=order, kind='CONFIRM')
+                OrderGrabReceiptProbe.objects.filter(pk=confirm.pk).update(actor_business_cycle=confirm.actor_business_cycle + 1)
+                try:
+                    detail = flow.client.get(detail_path).data['data']
+                    period = flow.client.get(period_path, month).data['data']
+                    self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
+                    self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('REVIEW', None))
+                    recovered = flow.client.post('/api/admin/orders/dispatch/', request, format='json')
+                    self.assertEqual(recovered.data.get('fundResult'), created.data, recovered.data)
+                finally:
+                    OrderGrabReceiptProbe.objects.filter(pk=confirm.pk).update(actor_business_cycle=confirm.actor_business_cycle)
             flow.wallet.refresh_from_db()
             balance_before_timeout_order = flow.wallet.balance
             with patch.object(open_committed_grab_order, 'delay'):
@@ -250,9 +306,9 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             self.assertFalse(timed_order.providers.exists())
             timed_payment = timed_order.transactions.get(tx_type='PAY')
             self.assertEqual(verify_sources(timed_order, timed_payment, fully_refunded=True),
-                             {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+                             sources)
             refund = timed_order.refund_records.get().customer_transaction
-            self.assertEqual((refund.amount, refund.coin_units_per_coin), (3000, 100))
+            self.assertEqual((refund.amount, refund.coin_units_per_coin), (pay, 100))
             from orders.legacy_funding_refunds import verify_posted
             self.assertEqual(verify_posted(timed_order.refund_records.get()).pk, refund.pk)
 
@@ -270,7 +326,7 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             self.assertEqual(cancelled.data['code'], 0, cancelled.data)
             result = cancelled.data['data']
             self.assertIn('wallet_credit', result, cancelled.data)
-            self.assertEqual((result['wallet_credit']['amount'], result['coin_units_per_coin']), (3000, 100))
+            self.assertEqual((result['wallet_credit']['amount'], result['coin_units_per_coin']), (pay, 100))
             self.assertEqual(flow.client.post(cancel_url, body, format='json').data['data'], result)
 
             flow.auth(staff_account)
@@ -284,7 +340,7 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             body = {'client_request_id': 'boss-cancels-before-mixed-open', 'reason': '开池前取消'}
             returned = flow.client.post(pending_url, body, format='json')
             self.assertEqual(returned.data['code'], 0, returned.data)
-            self.assertEqual(returned.data['data']['wallet_credit']['amount'], 3000)
+            self.assertEqual(returned.data['data']['wallet_credit']['amount'], pay)
             self.assertEqual(flow.client.post(pending_url, body, format='json').data['data'], returned.data['data'])
             self.assertEqual(open_committed_grab_order.run(pending_id), 'NOT_PENDING')
 
@@ -315,7 +371,13 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
                 self.assertEqual(paused_retry.data, reviewed.data)
                 write_gate.assert_not_called()
             refund = review_order.refund_records.get()
-            self.assertEqual(verify_posted(refund).amount, 3000)
+            self.assertEqual(verify_posted(refund).amount, pay)
+            for returned_id in (timed_order.pk, voluntary_id, pending_id, review_order.pk):
+                fee = Order.objects.get(pk=returned_id).platform_service_fees.get()
+                self.assertEqual((fee.status, fee.fee_coin_hundredths, fee.net_original_coin_hundredths), ('NOT_DUE', 0, 0))
+                self.assertEqual(fee.cancellation_refund.order_id, returned_id)
+                detail = flow.client.get(f'/api/admin/orders/{returned_id}/platform-service-fee/').data['data']
+                self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('NOT_DUE', 0))
 
     @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
                        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)

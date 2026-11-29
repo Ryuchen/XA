@@ -271,8 +271,17 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
     from .precise_addon import _mixed_deposit_debits, amounts_for_order, team_addons_supported, verified_credits
+    from .staff_grab_funding import marked, verify_winning_team
     team_addons = team_addons_supported(order, plan)
-    if team_period_end is not None and not team_addons:
+    staff_team = count == 2 and marked(order)
+    if staff_team:
+        try:
+            verify_winning_team(order)
+        except ValidationError as exc:
+            raise SettlementError('客服双陪的原胜出队伍及席位待核对') from exc
+        if order.addon_intents.filter(payment__isnull=False).exists():
+            raise SettlementError('客服双陪混合主单的加购分账待核对')
+    if team_period_end is not None and not (team_addons or staff_team):
         raise SettlementError('逐席费用须核对原双陪结算')
     addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff, team_period_end=team_period_end)
     main_deduction = addon.main_deduction if addon else 0

@@ -1,4 +1,4 @@
-"""Original source and cancellation evidence for staff-funded single grabs."""
+"""Original source and cancellation evidence for staff-funded grabs."""
 from rest_framework.exceptions import ValidationError
 
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
@@ -18,27 +18,46 @@ def required_principal(service, plan, amount):
     from .points_checkout_test import ordinary_settlement_enabled
     from .settlement import compute_provider_income
 
-    if (not production_enabled() or not ordinary_settlement_enabled() or service.fulfillment_provider_count != 1
+    seats = service.fulfillment_provider_count
+    if (not production_enabled() or not ordinary_settlement_enabled() or seats not in (1, 2) or amount % seats
             or not service.commission_override or not plan['commission_override'] or plan['commission_source'] != 'service'
             or plan['commission_type'] != 'PERCENT' or service.commission_rate != plan['commission_rate']):
         return None
-    return compute_provider_income(convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
-                                   commission_rate=service.commission_rate)
+    per_seat = convert_coin_units(amount // seats, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    return seats * compute_provider_income(per_seat, commission_rate=service.commission_rate)
+
+
+def verify_winning_team(order):
+    from site_messages.grab_cycle import team_cycle
+    from .grab_round_facts import latest_round_state
+
+    state = latest_round_state(order.pk, seats=2)
+    winner = state.winner if state and state.status == 'ASSIGNED' else None
+    if (not winner or winner.round_id != state.round_id or winner.captain_id != order.provider_account_id
+            or not order.requires_boss_selection):
+        raise ValidationError('客服双陪的原胜出队伍待核对')
+    expected = {(account, team_cycle(winner, account)) for account in (winner.captain_id, winner.partner_id)}
+    seats = set(order.providers.filter(released_at__isnull=True).values_list('provider_account_id', 'provider_business_cycle'))
+    if len(seats) != 2 or any(cycle is None for _, cycle in expected) or seats != expected:
+        raise ValidationError('客服双陪的原席位或业务周期待核对')
 
 
 def verify_payment_route(order, payment):
     terms = order.funding_terms
     confirmation = order.funding_confirmation
+    seats = order.required_provider_count
+    mode = {1: order.EscortMode.SINGLE, 2: order.EscortMode.DOUBLE}.get(seats)
     if (type(terms.get(VERSION_KEY)) is not int or terms[VERSION_KEY] != 1 or 'deposit_mode' in terms
             or order.dispatch_route != order.DispatchRoute.STAFF
-            or order.required_provider_count != 1 or order.escort_mode != order.EscortMode.SINGLE
-            or order.requires_boss_selection or order.source_order_id or order.amount <= 0
+            or not mode or order.escort_mode != mode or order.amount % seats
+            or (seats == 1 and order.requires_boss_selection) or order.source_order_id or order.amount <= 0
             or order.original_amount != order.amount or order.is_gift_snapshot or order.experience_kind
             or order.inviter_id or order.inviter_account_id or order.inviter_commission or order.commission_allocation_pending
             or order.commission_source != 'service' or order.commission_type != 'PERCENT' or not order.commission_override
             or not isinstance(confirmation, dict) or not payment.operator_account_id
             or payment.operator_account_id != confirmation.get('actor_account_id')
             or not confirmation.get('method') or not confirmation.get('confirmation')
+            or confirmation.get('required_provider_count', 1) != seats
             or confirmation.get('service_id') != order.service_id or confirmation.get('payable_amount') != order.amount):
         raise ValidationError('客服抢单的原确认及付款规则待核对')
 
@@ -123,6 +142,7 @@ def refund_basis(order, state, wallet, amount, *, review=False):
         valid_close = (opening.state in ('PENDING', 'OBSERVED') or review and opening.state == 'REVIEW') and not pool_exists(order.pk)
     else:
         valid_close = (opening.state == 'OBSERVED' and state.round.pool.order_id == order.pk
+                       and state.round.pool.required_provider_count == order.required_provider_count
                        and (state.status in ('OPEN', 'PARKED') or review and state.status == 'REVIEW') and not state.winner_id)
     if not valid_close:
         raise ValidationError('客服抢单的原开池状态待核对')
@@ -137,7 +157,7 @@ def verify_posted_refund(order, refund):
     from .models import OrderGrabPoolOpeningIntent
 
     opening = OrderGrabPoolOpeningIntent.objects.select_related('payment__wallet').filter(order=order).first()
-    state = latest_round_state(order.pk, seats=1)
+    state = latest_round_state(order.pk, seats=order.required_provider_count)
     credit = refund.customer_transaction
     effects = refund.benefit_effects if isinstance(refund.benefit_effects, dict) else {}
     basis = effects.get(REFUND_KEY)

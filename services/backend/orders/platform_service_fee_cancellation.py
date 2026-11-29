@@ -10,6 +10,7 @@ from .customer_wallet_cancellation import CancellationReceiptUnavailable, origin
 from .models import PlatformServiceFeeAccrual
 from .platform_service_fee import _accrue, _original_order_basis
 from .settlement import SettlementError
+from .staff_grab_funding import marked, verify_posted_refund
 
 
 CANCELLATION_MARKER = 'platform_fee_cancellation'
@@ -38,12 +39,16 @@ def _supported_order(order):
             and not order.is_gift_snapshot and not order.experience_kind and not order.source_order_id
             and not hasattr(order, 'reservation') and not hasattr(order, 'direct_payment')
             and not hasattr(order, 'platform_subsidy') and not hasattr(order, 'points_redemption')
-            and (default_principal or selected_discount)
+            and (default_principal or selected_discount or marked(order))
             and not order.addon_intents.filter(payment__isnull=False).exists())
 
 
 def _verify_return(order, refund):
-    if not _supported_order(order) or not refund.operator_account_id:
+    if not _supported_order(order):
+        raise ValidationError('未履约全额返款凭证待核对')
+    if marked(order):
+        return verify_posted_refund(order, refund)
+    if not refund.operator_account_id:
         raise ValidationError('未履约全额返款凭证待核对')
     actor = refund.operator_account
     from .precise_discount import verify_prestart_return
@@ -71,11 +76,12 @@ def record_full_cancellation(order):
     if not store or order._state.db != current_database() or not _supported_order(order):
         return
     refunds = list(order.refund_records.select_related('customer_transaction', 'operator_account')[:2])
-    if len(refunds) != 1 or not refunds[0].operator_account_id:
+    if len(refunds) != 1:
         return
     refund = refunds[0]
-    if refund.operator_account.account_type == 'BOSS' and not refund.client_request_id:
-        return
+    if not marked(order):
+        if not refund.operator_account_id or (refund.operator_account.account_type == 'BOSS' and not refund.client_request_id):
+            return
     marker = _marker(order, refund)
     if CANCELLATION_MARKER not in refund.benefit_effects:
         refund.benefit_effects = {**refund.benefit_effects, CANCELLATION_MARKER: marker}

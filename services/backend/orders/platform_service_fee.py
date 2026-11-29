@@ -191,12 +191,15 @@ def team_fee_proof_required(order, payment):
 
 
 def verify_team_fee_settlement(order, payment, settled_at, *, team_period_end=None):
-    """Require the original payment and both settled shares of a precise principal order."""
+    """Require the original payment and both settled shares of a precise team order."""
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from engagement.selected_funding_precision import verify_sources
     from .precise_addon import team_addons_supported
     from .precise_settlement import legacy_wallet_conversion_supported, verify_plan
+    from .staff_grab_funding import marked
 
-    if (order.required_provider_count != 2 or order.funding_terms is not None
+    staff_team = marked(order)
+    if (order.required_provider_count != 2 or (order.funding_terms is not None and not staff_team)
             or payment.coin_units_per_coin != COIN_HUNDREDTHS or payment.order_id != order.pk
             or not settled_at or settled_at != order.settled_at or hasattr(order, 'reservation')
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
@@ -208,10 +211,13 @@ def verify_team_fee_settlement(order, payment, settled_at, *, team_period_end=No
                     or (team_addons_supported(order, plan) and plan.addon_settlements.exists()))):
         return False
     try:
-        snapshot = verify_default_principal_posting(order, payment.wallet)
-        sources = verified_sources(order, snapshot, lock=False)
-        if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
-            return False
+        if staff_team:
+            verify_sources(order, payment)
+        else:
+            snapshot = verify_default_principal_posting(order, payment.wallet)
+            sources = verified_sources(order, snapshot, lock=False)
+            if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
+                return False
         verify_plan(order, plan, assignments, team_period_end=team_period_end)
     except (SettlementError, ValidationError, ValueError):
         return False
@@ -247,11 +253,13 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
     hourly_return = len(prior_refunds) == 1 and is_hourly_refund(prior_refunds[0])
     plan = getattr(order, 'precise_settlement', None)
     from .precise_addon import team_addons_supported
+    from .staff_grab_funding import marked
 
     team = plan and team_addons_supported(order, plan)
     discount = plan and plan.discount_terms is not None
     if (not store or order._state.db != current_database() or payment.reversals.exists()
             or (order.funding_terms is not None and not prior_refunds and not discount
+                and not (order.required_provider_count == 2 and marked(order))
                 and not _verified_selected_funding_fee(order, payment, settled_at))):
         return
     if not _supported_solo_payment(order, hourly_return=hourly_return):

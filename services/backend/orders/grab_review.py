@@ -196,6 +196,7 @@ class GrabReviewActionView(APIView):
         from .financial_lock import lock_order_money
         from .grab_receipt_probe import _effective_state
         from .points_service_payment import needs_integrated_processing
+        from .staff_grab_funding import marked
         with transaction.atomic(), ExitStack() as stack:
             actor = request.account
             if book_enabled:
@@ -321,7 +322,6 @@ class GrabReviewActionView(APIView):
 
                 def refund(locked):
                     nonlocal refund_result
-                    from .staff_grab_funding import marked
                     if needs_integrated_processing(locked):
                         from .points_service_timeout import refund_staff_review_locked
                         refund_result = refund_staff_review_locked(
@@ -332,7 +332,7 @@ class GrabReviewActionView(APIView):
                     elif marked(locked):
                         refund_result = refund_to_customer(locked, reason=data['reason'], operator=request.legacy_user,
                             operator_account=current_review_staff(actor), client_request_id=data['client_request_id'],
-                            before_post=lambda: current_review_staff(actor), single_grab_refund_state=state,
+                            before_post=lambda: current_review_staff(actor), staff_grab_round_state=state,
                             staff_grab_review=True)
                     else:
                         refund_result = refund_to_customer(locked, reason=data['reason'],
@@ -365,6 +365,9 @@ class GrabReviewActionView(APIView):
             if data['action'] == 'CANCEL':
                 from .points_grab_review_refund import record_finished
                 record_finished(order, refund_result, state, audit, actor)
+                if marked(order):
+                    from .platform_service_fee_cancellation import record_full_cancellation
+                    record_full_cancellation(order)
             if data['action'] == 'CANCEL' and completed_application:
                 from site_messages.order_customer_cancel_notice import prepare
                 prepare(order, refund=refund_result, review_audit=audit)

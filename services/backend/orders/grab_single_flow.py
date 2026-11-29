@@ -157,7 +157,7 @@ def _cancel_order(order, state, *, receipt=None):
                 refund_fact['refund'] = refund_expired_locked(locked, grab_single_state=state)
         else:
             refund_fact['refund'] = refund_to_customer(locked, reason=reason,
-                operator_account=receipt.actor if receipt else None, single_grab_refund_state=state if marked(locked) else None)
+                operator_account=receipt.actor if receipt else None, staff_grab_round_state=state if marked(locked) else None)
         after_cancel(locked, refund_fact['refund'], zero_subsidy)
         locked.cancel_reason = reason
     cancelled = transition(order.pk, Order.Status.CANCELLED,
@@ -168,6 +168,9 @@ def _cancel_order(order, state, *, receipt=None):
     state.save(update_fields=['status', 'updated_at'])
     from .grab_customer_wallet_refund import record_wallet_refund
     record_wallet_refund(cancelled, state, receipt, refund_fact.get('refund'))
+    if marked(cancelled):
+        from .platform_service_fee_cancellation import record_full_cancellation
+        record_full_cancellation(cancelled)
     if not receipt:
         from .timeout import record_timeout_notice
         record_timeout_notice(cancelled, refund=refund_fact.get('refund'))

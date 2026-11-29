@@ -418,6 +418,7 @@ def _notify_result(order, state, teams, *, winner=None, reopened=False):
 def _cancel_order(order, state, *, receipt=None):
     """Return the original wallet and points assets in the order transition."""
     from .services import refund_to_customer
+    from .staff_grab_funding import marked
     from .state_machine import transition
     reason = (receipt.payload.get('reason') if receipt else '') or ('客户取消' if receipt else '超时未接单自动取消')
     refund_fact = {}
@@ -433,7 +434,8 @@ def _cancel_order(order, state, *, receipt=None):
                 refund_fact['refund'] = refund_expired_locked(locked, grab_team_state=state)
         else:
             refund_fact['refund'] = refund_to_customer(locked, reason=reason,
-                                                       operator_account=receipt.actor if receipt else None)
+                operator_account=receipt.actor if receipt else None,
+                staff_grab_round_state=state if marked(locked) else None)
         locked.cancel_reason = reason
 
     cancelled = transition(order.pk, Order.Status.CANCELLED,
@@ -444,6 +446,9 @@ def _cancel_order(order, state, *, receipt=None):
     state.save(update_fields=['status', 'updated_at'])
     from .grab_customer_wallet_refund import record_wallet_refund
     record_wallet_refund(cancelled, state, receipt, refund_fact.get('refund'))
+    if marked(cancelled):
+        from .platform_service_fee_cancellation import record_full_cancellation
+        record_full_cancellation(cancelled)
     if not receipt:
         from .timeout import record_timeout_notice
         record_timeout_notice(cancelled, refund=refund_fact.get('refund'))

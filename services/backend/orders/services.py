@@ -1350,7 +1350,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
 def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=None, operator_account=None,
                        allow_settled_recovery=False, plan_token=None, refund_amount=None, client_request_id=None,
                        negotiated=None, before_post=None, gift_case_id=None,
-                       single_grab_refund_state=None, staff_grab_before_open=False, staff_grab_review=False):
+                       staff_grab_round_state=None, staff_grab_before_open=False, staff_grab_review=False):
     """Refund an authorized amount; caller holds the order and saves its state."""
     from .financial_lock import lock_order_money
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
@@ -1439,11 +1439,11 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     units = customer_wallet.coin_units_per_coin if customer_wallet else LEGACY_COIN_UNITS
     legacy_return = None
     staff_grab_return = None
-    if single_grab_refund_state is not None or staff_grab_before_open or staff_grab_review:
+    if staff_grab_round_state is not None or staff_grab_before_open or staff_grab_review:
         from .staff_grab_funding import refund_basis
         from rest_framework.exceptions import ValidationError
         try:
-            staff_grab_return = refund_basis(order, single_grab_refund_state, customer_wallet, amount, review=staff_grab_review)
+            staff_grab_return = refund_basis(order, staff_grab_round_state, customer_wallet, amount, review=staff_grab_review)
         except ValidationError as exc:
             raise RefundError('客服抢单的原扣款或关池待核对', code='REFUND_LEDGER_INCOMPLETE') from exc
         if staff_grab_review:
