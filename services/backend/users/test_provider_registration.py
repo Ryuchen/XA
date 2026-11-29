@@ -546,7 +546,8 @@ class ConcurrentRegistrationApprovalTests(APITransactionTestCase):
         token = self.client._credentials['HTTP_AUTHORIZATION']
         barrier = Barrier(2)
         url = f'/api/admin/provider-registrations/{row.pk}/approve/'
-        payload = {'revision':1,'level_id':self.level.pk,'identity_confirmed':True,'deposit_confirmed':True,'deposit_paid':20000}
+        payload = {'revision': row.revision, 'level_id': self.level.pk, 'identity_confirmed': True,
+                   'deposit_confirmed': True, 'deposit_paid': row.deposit_required}
         def approve_once():
             close_old_connections()
             try:
@@ -563,4 +564,4 @@ class ConcurrentRegistrationApprovalTests(APITransactionTestCase):
         self.assertEqual(ClubAccount.objects.filter(username=row.username).count(),1)
         self.assertEqual(EscortProfile.objects.filter(account__username=row.username).count(),1)
         self.assertEqual(Transaction.objects.filter(tx_type='DEPOSIT_INCOME').count(),1)
-        self.assertEqual(get_platform_wallet().balance,20000)
+        self.assertEqual(get_platform_wallet().balance, row.deposit_required)

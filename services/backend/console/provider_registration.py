@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import IntegrityError
 from stores.db import transaction
 from django.db.models import Q
@@ -5,6 +6,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
@@ -19,12 +21,15 @@ from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration, RecruitmentAdmission
 from users.provider_registration import decrypt_identity, recruitment_summary
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from wallet.cash_deposits import valid_cash_topup
 from wallet.models import CashDepositTopup, Transaction, get_platform_wallet
 from wallet.services import get_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
 from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
 from .recruitment_admission import admission_response, prepare_admission, record_admission
+from .permissions import get_account_permissions
 
 
 class RegistrationAdminSerializer(EntityNumberModelSerializer):
@@ -102,6 +107,28 @@ class RecruitmentAdmitInput(RegistrationApproveInput):
     client_request_id = serializers.CharField(max_length=64)
 
 
+def _approval_response(request, row, admission=None):
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED and row.deposit_mode == 'CASH':
+        # INITIAL receipts belong to the cycle created by this approval, even after a later re-entry.
+        original_cycle = admission.business_cycle if admission else 1
+        receipt = CashDepositTopup.objects.select_related('profile', 'platform_transaction__wallet__user').filter(
+            source_registration=row, kind=CashDepositTopup.Kind.INITIAL,
+            account_id=row.account_id, profile__account_id=row.account_id, operator_id=row.reviewer_id,
+            amount=row.deposit_paid, paid_before=0, paid_tail_hundredths=0, target_snapshot=row.deposit_required,
+            client_request_id=f'registration-{row.pk}', account_business_cycle=original_cycle,
+        ).first()
+        if (receipt is None or receipt.amount < receipt.target_snapshot
+                or receipt.created_at < row.submitted_at
+                or receipt.platform_transaction.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                or not valid_cash_topup(receipt)):
+            return Response({'code': 409, 'errorCode': 'REGISTRATION_DEPOSIT_REVIEW',
+                             'msg': '入驻现金押金原凭证或流水待核对'}, status=409)
+    request._request._business_audit_recorded = True
+    if admission is not None:
+        return admission_response(admission)
+    return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
+
+
 class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = RegistrationAdminSerializer
     default_perm = 'registration:view'
@@ -137,12 +164,29 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         data = serializer.validated_data
         try:
             with transaction.atomic():
-                row = ProviderRegistration.objects.select_for_update().get(pk=self.get_object().pk)
+                paused = None
+                if approve:
+                    try:
+                        admit_wallet_write()
+                    except WalletBookWritePaused as exc:
+                        paused = exc
+                row = self.get_object()
+                if paused is not None:
+                    # The gate still holds its shared lock while we look up a committed approval.
+                    if row.status != ProviderRegistration.Status.APPROVED:
+                        raise paused
+                else:
+                    row = ProviderRegistration.objects.select_for_update().get(pk=row.pk)
+                if approve and not admit and settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                    actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                        business_cycle=request.account.business_cycle).first()
+                    if not set(self.required_perms['approve']).issubset(get_account_permissions(actor)):
+                        raise PermissionDenied('本店审核权限已变化，请重新登录核对')
                 attempt = None
                 if admit:
                     attempt = prepare_admission(request, row, data)
                     if isinstance(attempt, RecruitmentAdmission):
-                        return admission_response(attempt)
+                        return _approval_response(request, row, attempt)
                     level = EscortLevel.objects.filter(pk=data['level_id'], is_active=True).first()
                     if level is None:
                         return Response({'code': 409, 'msg': '录取档位已停用或不存在'}, status=409)
@@ -152,7 +196,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if approve and row.recruitment_rule_id and not admit:
                     return Response({'code': 409, 'msg': '岗位申请须通过本店招聘考核和录取后开户'}, status=409)
                 if row.status == 'APPROVED' and approve:
-                    return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
+                    return _approval_response(request, row)
                 if row.status != 'PENDING':
                     return Response({'code': 409, 'msg': '该申请已处理，请刷新列表'}, status=409)
                 if approve:
@@ -208,12 +252,16 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         amount = data['deposit_paid']
                         platform = get_platform_wallet(for_update=True)
                         units = platform.coin_units_per_coin
+                        if settings.WALLET_BOOK_WRITE_GATE_ENABLED and wallet.coin_units_per_coin != units:
+                            transaction.set_rollback(True)
+                            return Response({'code': 409, 'errorCode': 'REGISTRATION_DEPOSIT_REVIEW',
+                                             'msg': '新钱包与门店押金钱包单位不一致，请先核对'}, status=409)
                         platform_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
                         before = platform.balance
                         if before + platform_amount > coin_amount_limit(units):
                             transaction.set_rollback(True)
                             return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
-                        if units == COIN_HUNDREDTHS:
+                        if units == COIN_HUNDREDTHS and wallet.coin_units_per_coin != units:
                             wallet.coin_units_per_coin = units
                             wallet.save(update_fields=['coin_units_per_coin'])
                         platform.balance += platform_amount
@@ -250,6 +298,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
 
     @action(detail=True, methods=['post'])
+    @api_lock_conflict
     def approve(self, request, pk=None):
         return self._review(request, RegistrationApproveInput, approve=True)
 

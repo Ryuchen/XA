@@ -45,7 +45,7 @@ def admission_response(admission):
 
 
 def prepare_admission(request, application, data):
-    actor = ClubAccount.objects.filter(pk=request.account.pk).first()
+    actor = ClubAccount.objects.filter(pk=request.account.pk, business_cycle=request.account.business_cycle).first()
     if not is_console_account(actor) or not set(PERMISSIONS).issubset(get_account_permissions(actor)):
         raise PermissionDenied('本店招聘录取权限已变化')
     if application.recruitment_rule_id is None:
