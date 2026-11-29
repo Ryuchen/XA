@@ -119,6 +119,7 @@ def _assignment_payment(order, *, opening=None):
     from .direct_payment_models import DirectPaymentIntent
     from .order_commission_override import OVERRIDE_SOURCE
     from .points_service_payment import needs_integrated_processing
+    from .staff_grab_funding import marked
 
     snapshot = getattr(order, 'default_points_snapshot', None)
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY).select_related('wallet').order_by('pk')[:2])
@@ -133,13 +134,18 @@ def _assignment_payment(order, *, opening=None):
             or order.commission_source == OVERRIDE_SOURCE or order.commission_allocation_pending or needs_integrated_processing(order)
             or order.payment_status != order.PaymentStatus.PAID
             or len(payments) != 1 or payments[0].coin_units_per_coin != COIN_HUNDREDTHS
-            or order.funding_allocations.exists() or DirectPaymentIntent.objects.filter(order=order).exists()
+            or (order.funding_allocations.exists() and not marked(order)) or DirectPaymentIntent.objects.filter(order=order).exists()
             or OrderPreciseSettlement.objects.filter(order=order).exists()):
         raise ValueError('原百分位付款或派单条件待核对')
     payment = payments[0]
     if payment.wallet.user_id != order.customer_id:
         raise ValueError('百分位订单的原付款人待核对')
     try:
+        if marked(order):
+            if not opening:
+                raise ValidationError('客服原付款的开池凭证缺失')
+            verify_selected_sources(order, payment)
+            return payment
         snapshot = verify_default_principal_posting(order, payment.wallet)
         # The order lock protects the payment and its allocations. This
         # snapshot must not acquire funding-lot locks after the winner profile.

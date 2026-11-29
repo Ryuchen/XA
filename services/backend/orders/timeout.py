@@ -16,6 +16,16 @@ def record_timeout_notice(order, *, refund=None, refunded_to_wallet=None, refund
     from stores.context import current_currency_name
     if refund is None:
         refund = order.refund_records.order_by('-pk').first()
+    from .staff_grab_funding import marked, verify_posted_refund
+    if marked(order):
+        from rest_framework.exceptions import ValidationError
+        from .settlement import SettlementError
+        try:
+            if refund is None:
+                raise ValidationError('客服抢单退款凭证缺失')
+            verify_posted_refund(order, refund)
+        except (ValidationError, ValueError) as exc:
+            raise SettlementError('客服抢单超时退款凭证待核对') from exc
     if refunded_to_wallet is None:
         refunded_to_wallet = bool(refund and refund.amount)
     from .points_payment_models import OrderPointsRefund

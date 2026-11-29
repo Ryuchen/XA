@@ -125,6 +125,199 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
             self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
 
     @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
+        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
+        ORDINARY_SERVICE_FUNDING_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
+        SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+        ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_staff_mixed_payment_uses_original_sources_for_a_winner_or_timeout(self):
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import process_order
+        from engagement.selected_funding_precision import verify_sources
+        from orders.grab_round_opening import cutoff_bounds
+        from orders.grab_single_flow import resolve
+        from orders.tests.factories import make_console_user
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from orders.tests.test_release_flow import screenshot
+        from wallet.book_write_gate import WalletBookWritePaused
+        from wallet.models import IdempotencyKey, ProviderReport, Transaction
+
+        store, flow = self.prepare_flow()
+        self.store = store
+        license_ = PlatformServiceFeeTests.authorize_store(self)
+        with store_context(store):
+            flow.configure_precise_single_wallets()
+            flow.service.price = 300
+            flow.service.save(update_fields=['price'])
+            flow.wallet.refresh_from_db()
+            staff = make_console_user(['order:view', 'order:dispatch', 'order:refund', 'wallet:adjust', 'report:view', 'report:audit',
+                                       'order:platform_fee_view'])
+            staff_account = flow.link(staff)
+            staff.admin_membership.account = staff_account
+            staff.admin_membership.save(update_fields=['account'])
+            flow.auth(staff_account)
+            for kind in ('GIFT', 'COMPENSATION'):
+                credited = flow.client.post(f'/api/admin/wallets/{flow.wallet.pk}/adjust/', {
+                    'balance_kind': kind, 'amount': 200, 'coin_units_per_coin': 100,
+                    'client_request_id': f'staff-grab-funds-{kind}', 'remark': '隔离代单选资余额',
+                }, format='json')
+                self.assertEqual(credited.data['code'], 0, credited.data)
+            args = {'customer_id': flow.boss_account.pk, 'service_id': flow.service.pk, 'coin_units_per_coin': 100,
+                    'gift_balance_amount': 100, 'compensation_balance_amount': 100}
+            quote = flow.client.get('/api/admin/orders/dispatch-quote/', args)
+            self.assertEqual(quote.data['code'], 0, quote.data)
+            self.assertEqual((quote.data['data']['amount'], quote.data['data']['coin_units_per_coin'],
+                              quote.data['data']['balance_sufficient']), (3000, 100, True))
+            request = {**args, 'expected_amount': 3000, 'client_request_id': 'staff-mixed-single-grab',
+                       'boss_confirmation_method': '店内咨询', 'boss_confirmation': '老板确认使用各一店币赠送与赔付'}
+            with patch.object(open_committed_grab_order, 'delay') as enqueue:
+                created = flow.client.post('/api/admin/orders/dispatch/', request, format='json')
+            self.assertEqual(created.data['code'], 0, created.data)
+            order = Order.objects.get(pk=created.data['data']['id'])
+            enqueue.assert_called_once_with(order.pk)
+            payment = order.transactions.get(tx_type='PAY')
+            self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.operator_account_id),
+                             (-3000, 100, staff_account.pk))
+            self.assertEqual(dict(order.funding_allocations.values_list('kind', 'amount')),
+                             {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+            self.assertEqual(order.funding_confirmation['actor_account_id'], staff_account.pk)
+            self.assertNotIn('deposit_mode', order.funding_terms)
+            self.assertEqual(order.grab_opening_intent.payment_id, payment.pk)
+            self.assertFalse(order.providers.exists())
+            self.assertFalse(OrderGrabPoolSnapshot.objects.filter(order=order).exists())
+            self.assertEqual(flow.client.post('/api/admin/orders/dispatch/', request, format='json').data['fundResult'], created.data)
+            Transaction.objects.filter(pk=payment.pk).update(status='FAILED')
+            damaged = flow.client.post('/api/admin/orders/dispatch/', request, format='json')
+            self.assertEqual(damaged.data.get('errorCode'), 'DISPATCH_PAYMENT_RECEIPT_REVIEW')
+            self.assertNotIn('fundResult', damaged.data)
+            Transaction.objects.filter(pk=payment.pk).update(status='SUCCESS')
+            self.assertEqual(open_committed_grab_order.run(order.pk), 'OPENED')
+            sleep(.075)
+            flow.auth(flow.accounts[0])
+            admitted = flow.client.post(f'/api/orders/orders/{order.pk}/grab/',
+                {'client_request_id': 'staff-mixed-single-candidate'}, format='json')
+            self.assertEqual(admitted.data['code'], 0, admitted.data)
+            sleep(1.075)
+            self.assertEqual(resolve(order.pk), 'ASSIGNED')
+            self.assertEqual(verify_sources(order, payment), {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+            plan = order.precise_settlement
+            self.assertEqual((plan.payment_id, plan.shares.get().provider_income, plan.shop_income), (payment.pk, 2790, 10))
+            self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+            url = f'/api/orders/orders/{order.pk}/'
+            for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+                self.assertEqual(flow.client.post(url + f'{action}/', {field: screenshot()}, format='multipart').data['code'], 0)
+            report = ProviderReport.objects.get(order=order)
+            report_url = f'/api/wallet/reports/{report.pk}/'
+            self.assertEqual(flow.client.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()},
+                                              format='multipart').data['code'], 0)
+            self.assertEqual(flow.client.post(report_url + 'submit/', {}, format='json').data['code'], 0)
+
+            flow.auth(staff_account)
+            self.assertEqual(flow.client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json').data['code'], 0)
+            report.refresh_from_db()
+            with mysql_settlement_time(report.submitted_at + timedelta(seconds=2)):
+                process_order(order.pk)
+                process_order(order.pk)
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -3000, 100), ('INCOME', 2790, 100), ('SHOP_INCOME', 10, 100)])
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.status, fee.payment_id, fee.license_reference, fee.fee_coin_hundredths),
+                             ('ACCRUED', payment.pk, str(license_.pk), 30))
+            flow.wallet.refresh_from_db()
+            balance_before_timeout_order = flow.wallet.balance
+            with patch.object(open_committed_grab_order, 'delay'):
+                timed = flow.client.post('/api/admin/orders/dispatch/', {
+                    **request, 'client_request_id': 'staff-mixed-single-timeout'}, format='json')
+            self.assertEqual(timed.data['code'], 0, timed.data)
+            original_key = IdempotencyKey.objects.get(account=staff_account, request_id=request['client_request_id'])
+            IdempotencyKey.objects.filter(pk=original_key.pk).update(response=timed.data)
+            try:
+                wrong_order = flow.client.post('/api/admin/orders/dispatch/', request, format='json')
+                self.assertEqual(wrong_order.data.get('errorCode'), 'DISPATCH_PAYMENT_RECEIPT_REVIEW')
+                self.assertNotIn('fundResult', wrong_order.data)
+            finally:
+                IdempotencyKey.objects.filter(pk=original_key.pk).update(response=original_key.response)
+            timed_order = Order.objects.get(pk=timed.data['data']['id'])
+            self.assertEqual(open_committed_grab_order.run(timed_order.pk), 'OPENED')
+            round_ = OrderGrabRound.objects.get(pool__order=timed_order)
+            _, deadline = cutoff_bounds(round_, 'PARKED')
+            with mysql_settlement_time(deadline + timedelta(seconds=1)):
+                self.assertEqual(resolve(timed_order.pk), 'CANCELLED')
+                self.assertEqual(resolve(timed_order.pk), 'CANCELLED')
+            timed_order.refresh_from_db()
+            flow.wallet.refresh_from_db()
+            self.assertEqual((timed_order.status, timed_order.payment_status, flow.wallet.balance),
+                             ('CANCELLED', 'REFUNDED', balance_before_timeout_order))
+            self.assertFalse(timed_order.providers.exists())
+            timed_payment = timed_order.transactions.get(tx_type='PAY')
+            self.assertEqual(verify_sources(timed_order, timed_payment, fully_refunded=True),
+                             {'PREPAID': 2800, 'GIFT': 100, 'COMPENSATION': 100})
+            refund = timed_order.refund_records.get().customer_transaction
+            self.assertEqual((refund.amount, refund.coin_units_per_coin), (3000, 100))
+            from orders.legacy_funding_refunds import verify_posted
+            self.assertEqual(verify_posted(timed_order.refund_records.get()).pk, refund.pk)
+
+            with patch.object(open_committed_grab_order, 'delay'):
+                cancelled_payment = flow.client.post('/api/admin/orders/dispatch/', {
+                    **request, 'client_request_id': 'staff-mixed-single-buyer-cancels'}, format='json')
+            self.assertEqual(cancelled_payment.data['code'], 0, cancelled_payment.data)
+            voluntary_id = cancelled_payment.data['data']['id']
+            self.assertEqual(open_committed_grab_order.run(voluntary_id), 'OPENED')
+            sleep(.075)
+            flow.auth(flow.boss_account)
+            cancel_url = f'/api/orders/orders/{voluntary_id}/cancel/'
+            body = {'client_request_id': 'boss-cancels-mixed-grab', 'reason': '本次预约取消'}
+            cancelled = flow.client.post(cancel_url, body, format='json')
+            self.assertEqual(cancelled.data['code'], 0, cancelled.data)
+            result = cancelled.data['data']
+            self.assertIn('wallet_credit', result, cancelled.data)
+            self.assertEqual((result['wallet_credit']['amount'], result['coin_units_per_coin']), (3000, 100))
+            self.assertEqual(flow.client.post(cancel_url, body, format='json').data['data'], result)
+
+            flow.auth(staff_account)
+            with patch.object(open_committed_grab_order, 'delay'):
+                before_open = flow.client.post('/api/admin/orders/dispatch/', {
+                    **request, 'client_request_id': 'staff-mixed-before-open'}, format='json')
+            self.assertEqual(before_open.data['code'], 0, before_open.data)
+            pending_id = before_open.data['data']['id']
+            flow.auth(flow.boss_account)
+            pending_url = f'/api/orders/orders/{pending_id}/cancel/'
+            body = {'client_request_id': 'boss-cancels-before-mixed-open', 'reason': '开池前取消'}
+            returned = flow.client.post(pending_url, body, format='json')
+            self.assertEqual(returned.data['code'], 0, returned.data)
+            self.assertEqual(returned.data['data']['wallet_credit']['amount'], 3000)
+            self.assertEqual(flow.client.post(pending_url, body, format='json').data['data'], returned.data['data'])
+            self.assertEqual(open_committed_grab_order.run(pending_id), 'NOT_PENDING')
+
+            flow.auth(staff_account)
+            review_request = {**request, 'client_request_id': 'staff-mixed-opening-review'}
+            with patch.object(open_committed_grab_order, 'delay'):
+                pending = flow.client.post('/api/admin/orders/dispatch/', review_request, format='json')
+            self.assertEqual(pending.data['code'], 0, pending.data)
+            review_order = Order.objects.get(pk=pending.data['data']['id'])
+            prior_terms = review_order.funding_terms
+            Order.objects.filter(pk=review_order.pk).update(funding_terms={**prior_terms, 'sources': []})
+            self.assertEqual(open_committed_grab_order.run(review_order.pk), 'REVIEW')
+            self.assertEqual(review_order.grab_opening_intent.state, 'REVIEW')
+            review_url = f'/api/admin/grab-reviews/{review_order.pk}/actions/'
+            body = {'action': 'CANCEL', 'reason': '开池资金核对后取消', 'client_request_id': 'staff-cancels-after-review'}
+            cannot_refund = flow.client.post(review_url, body, format='json')
+            self.assertEqual(cannot_refund.data['code'], 409, cannot_refund.data)
+            self.assertFalse(review_order.refund_records.exists())
+            Order.objects.filter(pk=review_order.pk).update(funding_terms=prior_terms)
+            self.assertEqual(flow.client.post('/api/admin/orders/dispatch/', review_request, format='json').data['fundResult'],
+                             pending.data)
+            reviewed = flow.client.post(review_url, body, format='json')
+            self.assertEqual(reviewed.data['code'], 0, reviewed.data)
+            self.assertEqual(flow.client.post(review_url, body, format='json').data, reviewed.data)
+            with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), patch('orders.grab_review.admit_wallet_write',
+                    side_effect=WalletBookWritePaused()) as write_gate:
+                paused_retry = flow.client.post(review_url, body, format='json')
+                self.assertEqual(paused_retry.data, reviewed.data)
+                write_gate.assert_not_called()
+            refund = review_order.refund_records.get()
+            self.assertEqual(verify_posted(refund).amount, 3000)
+
+    @override_settings(GRAB_COMMITTED_OPENING_ENABLED=True, GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=False,
                        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)
     def test_formal_pool_queries_are_bounded_for_committed_rounds(self):
         from orders.grab_round_opening import opening_bounds

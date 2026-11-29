@@ -27,21 +27,25 @@ class TimedGrabRefundReview(APIException):
 
 
 def supports_wallet_receipt(order):
+    from .staff_grab_funding import marked
+
     snapshot = getattr(order, 'default_points_snapshot', None)
     opening = getattr(order, 'grab_opening_intent', None)
+    native_sources = marked(order) or (snapshot and order.funding_terms is None
+        and snapshot.sources.exists() and not snapshot.sources.exclude(kind='PREPAID').exists())
     return bool(order.amount > 0 and order.customer_account_id and order.required_provider_count in (1, 2)
-        and opening and opening.state == 'OBSERVED' and snapshot and order.funding_terms is None
+        and opening and opening.state == 'OBSERVED' and native_sources
         and not order.provider_account_id and not order.provider_id and not order.providers.exists()
         and not order.is_gift_snapshot and not order.requires_boss_selection and not order.source_order_id
         and not order.in_service_at and not order.settled_at and not order.consumption_confirmed_at
         and not hasattr(order, 'reservation') and not hasattr(order, 'platform_subsidy')
         and not hasattr(order, 'points_redemption') and not hasattr(order, 'direct_payment')
-        and not hasattr(order, 'grab_review_cancellation')
-        and snapshot.sources.exists() and not snapshot.sources.exclude(kind='PREPAID').exists())
+        and not hasattr(order, 'grab_review_cancellation'))
 
 
 def _verified_evidence(order, state, probe, refund):
     from .grab_receipt_probe import _effective_state
+    from .staff_grab_funding import marked, verify_posted_refund
 
     credit = refund.customer_transaction
     buyer = order.customer_account_id
@@ -63,9 +67,14 @@ def _verified_evidence(order, state, probe, refund):
             or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]):
         raise TimedGrabRefundReview()
     current_round(state.round.pool, state.round_id)
-    verify_full_restoration(order, refund, principal_only=True)
     opening = order.grab_opening_intent
     payment = order.transactions.get(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS)
+    if marked(order):
+        verify_posted_refund(order, refund)
+        sources = order.funding_terms['sources']
+    else:
+        verify_full_restoration(order, refund, principal_only=True)
+        sources = original_source_rows(order)
     if (opening.payment_id != payment.pk or opening.paid_amount != order.amount
             or order.status_logs.filter(action='CANCEL', from_status=order.Status.PENDING,
                 to_status=order.Status.CANCELLED, operator_account_id=buyer, reason=reason,
@@ -75,12 +84,15 @@ def _verified_evidence(order, state, probe, refund):
         'version': 1, 'probe_id': probe.pk, 'request_key': probe.request_key, 'fingerprint': probe.fingerprint,
         'round_id': state.round_id, 'order_cycle': order.business_cycle, 'payment_id': payment.pk,
         'refund_id': refund.pk, 'credit_id': credit.pk, 'credit_units': credit.coin_units_per_coin,
-        'sources': original_source_rows(order),
+        'sources': sources,
     }, payment.coin_units_per_coin
 
 
 def record_wallet_refund(order, state, probe, refund):
-    if not settings.WALLET_BOOK_WRITE_GATE_ENABLED or not probe or not supports_wallet_receipt(order):
+    from .staff_grab_funding import marked
+
+    if (not (settings.WALLET_BOOK_WRITE_GATE_ENABLED or marked(order))
+            or not probe or not supports_wallet_receipt(order)):
         return
     try:
         if refund is None:
@@ -124,11 +136,13 @@ def verify_timed_notice(order, refund, receipt_id):
 
 def recover_wallet_refund(request, order_id, key, reason):
     from .grab_receipt_probe import _effective_state
+    from .staff_grab_funding import VERSION_KEY
     from site_messages.models import CustomerCancellationNotice
 
     if transaction.get_connection().vendor != 'mysql':
         return None
     if (not settings.WALLET_BOOK_WRITE_GATE_ENABLED
+            and not Order.objects.filter(pk=order_id, funding_terms__has_key=VERSION_KEY).exists()
             and not OrderRefund.objects.filter(order_id=order_id, benefit_effects__has_key=MARKER).exists()
             and not OrderGrabRound.objects.filter(pool__order_id=order_id).filter(
                 Q(single_state__ranking_snapshot__has_key=MARKER) | Q(team_state__ranking_snapshot__has_key=MARKER)).exists()):

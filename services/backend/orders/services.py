@@ -1349,7 +1349,8 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
 @transaction.atomic
 def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=None, operator_account=None,
                        allow_settled_recovery=False, plan_token=None, refund_amount=None, client_request_id=None,
-                       negotiated=None, before_post=None, gift_case_id=None):
+                       negotiated=None, before_post=None, gift_case_id=None,
+                       single_grab_refund_state=None, staff_grab_before_open=False, staff_grab_review=False):
     """Refund an authorized amount; caller holds the order and saves its state."""
     from .financial_lock import lock_order_money
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
@@ -1437,15 +1438,25 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
     units = customer_wallet.coin_units_per_coin if customer_wallet else LEGACY_COIN_UNITS
     legacy_return = None
+    staff_grab_return = None
+    if single_grab_refund_state is not None or staff_grab_before_open or staff_grab_review:
+        from .staff_grab_funding import refund_basis
+        from rest_framework.exceptions import ValidationError
+        try:
+            staff_grab_return = refund_basis(order, single_grab_refund_state, customer_wallet, amount, review=staff_grab_review)
+        except ValidationError as exc:
+            raise RefundError('客服抢单的原扣款或关池待核对', code='REFUND_LEDGER_INCOMPLETE') from exc
+        if staff_grab_review:
+            staff_grab_return['operator_cycle'] = operator_account.business_cycle
     if (units != LEGACY_COIN_UNITS and order.funding_terms is not None and client_request_id
-            and negotiated is None and authorized_refund(operator_account)):
+            and negotiated is None and staff_grab_return is None and authorized_refund(operator_account)):
         from .legacy_funding_refunds import basis_for, verify_confirmed_plan
         legacy_return = basis_for(order, customer_wallet, amount, lock=True)
         verify_confirmed_plan(order, amount, legacy_return, plan_token)
-    if not precise_gift and not legacy_return and units != LEGACY_COIN_UNITS and (
+    if not precise_gift and not (legacy_return or staff_grab_return) and units != LEGACY_COIN_UNITS and (
             settled or order.is_gift_snapshot or order.funding_terms is not None):
         raise SettlementError('该退款方式的钱包记账单位待核对')
-    if units != LEGACY_COIN_UNITS and not precise_gift and not legacy_return:
+    if units != LEGACY_COIN_UNITS and not precise_gift and not (legacy_return or staff_grab_return):
         from rest_framework.exceptions import ValidationError
         from engagement.default_funding_refunds import verify_default_principal_posting
         try:
@@ -1500,7 +1511,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if order.funding_terms is not None and amount:
         from engagement.funding_wallet import refund_locked_order_funding
         refund_locked_order_funding(order, customer_wallet, amount,
-                                    verified_precise_wallet=legacy_return is not None)
+                                    verified_precise_wallet=bool(legacy_return or staff_grab_return))
     if order.funding_terms is None and amount and not order.is_gift_snapshot:
         from engagement.default_funding_refunds import refund_default_sources
         refund_default_sources(order, amount, wallet_units=units)
@@ -1543,6 +1554,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if legacy_return:
         from .legacy_funding_refunds import evidence_key
         refund.benefit_effects[evidence_key(legacy_return)] = legacy_return
+    if staff_grab_return:
+        from .staff_grab_funding import REFUND_KEY
+        refund.benefit_effects[REFUND_KEY] = staff_grab_return
     if coupon_results or discount_terms:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])

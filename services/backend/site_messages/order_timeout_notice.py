@@ -55,6 +55,13 @@ def deliver(intent_id):
                     refund_valid = verify_refund_history_locked(refund.pk).pk == points.pk
                 except ValidationError:
                     refund_valid = False
+        if refund and refund_valid:
+            from orders.staff_grab_funding import REFUND_KEY, marked, verify_posted_refund
+            if marked(order) or (isinstance(refund.benefit_effects, dict) and REFUND_KEY in refund.benefit_effects):
+                try:
+                    verify_posted_refund(order, refund)
+                except (ValidationError, ValueError):
+                    refund_valid = False
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         valid = bool(order and order.status == Order.Status.CANCELLED and order.status_logs.filter(
             from_status='PENDING', to_status='CANCELLED', action='AUTO_CANCEL').exists() and refund_valid

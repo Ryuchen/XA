@@ -92,8 +92,14 @@ def verify_confirmed_plan(order, amount, basis, token):
 def verify_posted(refund):
     from .models import Order
     from .refunds import RefundError
+    from .staff_grab_funding import REFUND_KEY, verify_posted_refund
 
     order = Order.objects.get(pk=refund.order_id)
+    if isinstance(refund.benefit_effects, dict) and REFUND_KEY in refund.benefit_effects:
+        try:
+            return verify_posted_refund(order, refund)
+        except (ValidationError, ValueError) as exc:
+            raise RefundError('客服抢单的原关池退款凭证待核对', code='REFUND_RECEIPT_REVIEW') from exc
     tx = refund.customer_transaction
     if (not tx or tx.order_id != order.pk or tx.coin_units_per_coin != COIN_HUNDREDTHS
             or not isinstance(refund.benefit_effects, dict)

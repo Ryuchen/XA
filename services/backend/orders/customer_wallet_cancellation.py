@@ -52,6 +52,11 @@ def current_owner(actor, order):
 
 def supports_receipt(order, *, for_new=True):
     from .grab_round_facts import pool_exists
+    from .staff_grab_funding import marked
+
+    if marked(order):
+        return (not pool_exists(order.pk) and OrderGrabPoolOpeningIntent.objects.filter(
+            order=order, state__in=['PENDING', 'OBSERVED']).exists())
 
     snapshot = getattr(order, 'default_points_snapshot', None)
     return (bool(order.amount and order.customer_account_id and snapshot)
@@ -63,6 +68,10 @@ def supports_receipt(order, *, for_new=True):
 
 
 def original_source_rows(order):
+    from .staff_grab_funding import marked
+
+    if marked(order):
+        return order.funding_terms.get('sources') if isinstance(order.funding_terms, dict) else None
     snapshot = getattr(order, 'default_points_snapshot', None)
     if snapshot is None:
         return None
@@ -83,6 +92,7 @@ def original_sources_match(order, refund):
 
 def verify_paid_cancellation(order, actor, key, reason):
     from .refunds import request_fingerprint
+    from .staff_grab_funding import marked, verify_posted_refund
 
     refunds = list(order.refund_records.select_related('customer_transaction__wallet').all()[:2])
     if (len(refunds) != 1 or order.status != Order.Status.CANCELLED or order.payment_status != Order.PaymentStatus.REFUNDED
@@ -107,7 +117,10 @@ def verify_paid_cancellation(order, actor, key, reason):
             or not order.cancelled_at <= refund.created_at <= credit.created_at <= order.refunded_at
             or len(actions) != 1 or actions[0] < order.refunded_at):
         raise CancellationReceiptUnavailable()
-    verify_full_restoration(order, refund, principal_only=True)
+    if marked(order):
+        verify_posted_refund(order, refund)
+    else:
+        verify_full_restoration(order, refund, principal_only=True)
     return refund
 
 

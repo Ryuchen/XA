@@ -321,6 +321,7 @@ class GrabReviewActionView(APIView):
 
                 def refund(locked):
                     nonlocal refund_result
+                    from .staff_grab_funding import marked
                     if needs_integrated_processing(locked):
                         from .points_service_timeout import refund_staff_review_locked
                         refund_result = refund_staff_review_locked(
@@ -328,6 +329,11 @@ class GrabReviewActionView(APIView):
                             reason=data['reason'], grab_single_state=state if order.required_provider_count == 1 else None,
                             grab_team_state=state if order.required_provider_count == 2 else None,
                             opening_intent=opening if not state else None, request_id=data['client_request_id'])
+                    elif marked(locked):
+                        refund_result = refund_to_customer(locked, reason=data['reason'], operator=request.legacy_user,
+                            operator_account=current_review_staff(actor), client_request_id=data['client_request_id'],
+                            before_post=lambda: current_review_staff(actor), single_grab_refund_state=state,
+                            staff_grab_review=True)
                     else:
                         refund_result = refund_to_customer(locked, reason=data['reason'],
                             operator=request.legacy_user, operator_account=actor,

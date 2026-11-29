@@ -2456,10 +2456,14 @@ class CancelOrderView(APIView):
         from .customer_wallet_cancellation import (CancellationReceiptConflict, REFUND_REASON, SCOPE,
             current_owner, record_sources, recover_cancellation, request_key, supports_receipt, verify_paid_cancellation, wallet_credit)
         from .direct_payment_models import DirectPaymentIntent
+        from .staff_grab_funding import VERSION_KEY, marked
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
         raw_reason = request.data.get('reason')
         reason = raw_reason.strip()[:255] if isinstance(raw_reason, str) else ''
-        key = request_key(request) if book_enabled and request.account.account_type == ClubAccount.AccountType.BOSS else ''
+        precise_staff_grab = Order.objects.filter(pk=order_id, customer_account_id=request.account.pk,
+                                                 funding_terms__has_key=VERSION_KEY).exists()
+        key = (request_key(request) if (book_enabled or precise_staff_grab)
+               and request.account.account_type == ClubAccount.AccountType.BOSS else '')
         replay = recover_cancellation(request, order_id, key, reason)
         if replay is not None:
             return replay
@@ -2493,7 +2497,7 @@ class CancelOrderView(APIView):
             from .ownership import owns_order_party
             if request.account.account_type != ClubAccount.AccountType.BOSS or not owns_order_party(order, request, 'customer'):
                 raise IllegalTransitionError('仅订单所属客户可取消')
-            if book_enabled and order.customer_account_id and not current_owner(request.account, order):
+            if (book_enabled or marked(order)) and order.customer_account_id and not current_owner(request.account, order):
                 raise IllegalTransitionError('老板门店账号或订单周期已变化，请重新登录')
             if external and not DirectPaymentIntent.objects.filter(order_id=order.pk).exists():
                 raise IllegalTransitionError('订单原付款渠道待核对')
@@ -2526,7 +2530,8 @@ class CancelOrderView(APIView):
                     if not claim_fund_write(account=request.account, request_id=key, scope=SCOPE)[0]:
                         raise CancellationReceiptConflict()
                 refund_fact['refund'] = _refund_to_customer(order, reason=REFUND_REASON, client_request_id=key,
-                    operator=request.legacy_user, operator_account=request.account, before_post=claim_receipt)
+                    operator=request.legacy_user, operator_account=request.account, before_post=claim_receipt,
+                    staff_grab_before_open=marked(order))
             else:
                 refund_fact['refund'] = _refund_to_customer(order, reason=REFUND_REASON)
             order.cancel_reason = reason or '客户取消'
@@ -2540,6 +2545,8 @@ class CancelOrderView(APIView):
                     lock_payment_refund_events()
                 locked = Order.objects.select_for_update().get(pk=order_id)
                 pre_check(locked)
+                if marked(locked) and not key:
+                    return Response({'code': 400, 'msg': '请提交原取消操作编号'}, status=400)
                 record_receipt = bool(key and locked.payment_status == Order.PaymentStatus.PAID and supports_receipt(locked))
                 from .applications import ApplicationError, _enter_assignment_scope
                 try:

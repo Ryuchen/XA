@@ -140,6 +140,7 @@ def cancel(request, order_id):
 
 def _cancel_order(order, state, *, receipt=None):
     from .services import refund_to_customer
+    from .staff_grab_funding import marked
     from .state_machine import transition
     reason = (receipt.payload.get('reason') if receipt else '') or ('客户取消' if receipt else '超时未接单自动取消')
     refund_fact = {}
@@ -156,7 +157,7 @@ def _cancel_order(order, state, *, receipt=None):
                 refund_fact['refund'] = refund_expired_locked(locked, grab_single_state=state)
         else:
             refund_fact['refund'] = refund_to_customer(locked, reason=reason,
-                                                       operator_account=receipt.actor if receipt else None)
+                operator_account=receipt.actor if receipt else None, single_grab_refund_state=state if marked(locked) else None)
         after_cancel(locked, refund_fact['refund'], zero_subsidy)
         locked.cancel_reason = reason
     cancelled = transition(order.pk, Order.Status.CANCELLED,

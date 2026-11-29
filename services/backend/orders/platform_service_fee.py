@@ -218,10 +218,11 @@ def verify_team_fee_settlement(order, payment, settled_at, *, team_period_end=No
     return True
 
 
-def _verified_selected_principal_fee(order, payment, settled_at):
+def _verified_selected_funding_fee(order, payment, settled_at):
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources
     from .precise_settlement import verify_plan
     from .precise_settlement_models import OrderPreciseSettlement
+    from .staff_grab_funding import marked
 
     if not uses_precise_funding(order) or not _supported_solo_payment(order) or order.refund_records.exists():
         return False
@@ -229,7 +230,7 @@ def _verified_selected_principal_fee(order, payment, settled_at):
     if not plan or not settled_at or order.settled_at != settled_at:
         return False
     try:
-        if verify_sources(order, payment)['PREPAID'] != -payment.amount:
+        if verify_sources(order, payment)['PREPAID'] != -payment.amount and not marked(order):
             return False
         verify_plan(order, plan, list(order.providers.order_by('pk')))
     except (SettlementError, ValidationError, ValueError):
@@ -251,7 +252,7 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
     discount = plan and plan.discount_terms is not None
     if (not store or order._state.db != current_database() or payment.reversals.exists()
             or (order.funding_terms is not None and not prior_refunds and not discount
-                and not _verified_selected_principal_fee(order, payment, settled_at))):
+                and not _verified_selected_funding_fee(order, payment, settled_at))):
         return
     if not _supported_solo_payment(order, hourly_return=hourly_return):
         if addon_settlements or not team_fee_proof_required(order, payment):

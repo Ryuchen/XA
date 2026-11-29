@@ -92,10 +92,25 @@ def record_verified_refund(order, refund, state, application, audit, actor):
 
 def verify_recorded_refund(order, audit, *, operator_cycle=None):
     """Verify money and review facts without requiring present-day staff permissions."""
+    from .staff_grab_funding import REFUND_KEY, marked, verify_posted_refund
+
     try:
+        refunds = list(order.refund_records.select_related('customer_transaction__wallet')[:2])
+        if marked(order) or any(isinstance(refund.benefit_effects, dict) and REFUND_KEY in refund.benefit_effects
+                                for refund in refunds):
+            if len(refunds) != 1:
+                raise GrabReviewReceiptReview()
+            refund = refunds[0]
+            proof = refund.benefit_effects.get(REFUND_KEY) if isinstance(refund.benefit_effects, dict) else None
+            if (not isinstance(proof, dict) or proof.get('review') is not True
+                    or not isinstance(audit.request_body, dict) or audit.request_body.get('action') != 'CANCEL'
+                    or refund.client_request_id != audit.request_body.get('client_request_id')
+                    or (operator_cycle is not None and operator_cycle != proof.get('operator_cycle'))):
+                raise GrabReviewReceiptReview()
+            verify_posted_refund(order, refund)
+            return refund
         state = latest_round_state(order.pk, seats=1) if order.required_provider_count == 1 else None
         pointer = state.ranking_snapshot.get(MARKER) if state and isinstance(state.ranking_snapshot, dict) else None
-        refunds = list(order.refund_records.select_related('customer_transaction__wallet')[:2])
         markers = [refund for refund in refunds if isinstance(refund.benefit_effects, dict) and MARKER in refund.benefit_effects]
         if not markers and pointer is None:
             return None

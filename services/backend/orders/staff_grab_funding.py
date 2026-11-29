@@ -1,0 +1,187 @@
+"""Original source and cancellation evidence for staff-funded single grabs."""
+from rest_framework.exceptions import ValidationError
+
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+VERSION_KEY = 'staff_grab_sources_version'
+REFUND_KEY = 'staff_grab_funding_refund'
+
+
+def marked(order):
+    return ((isinstance(order.funding_terms, dict) and VERSION_KEY in order.funding_terms)
+            or (order.dispatch_route == order.DispatchRoute.STAFF and isinstance(order.funding_confirmation, dict)
+                and 'client_request_id' in order.funding_confirmation))
+
+
+def required_principal(service, plan, amount):
+    from .grab_clock_contract import production_enabled
+    from .points_checkout_test import ordinary_settlement_enabled
+    from .settlement import compute_provider_income
+
+    if (not production_enabled() or not ordinary_settlement_enabled() or service.fulfillment_provider_count != 1
+            or not service.commission_override or not plan['commission_override'] or plan['commission_source'] != 'service'
+            or plan['commission_type'] != 'PERCENT' or service.commission_rate != plan['commission_rate']):
+        return None
+    return compute_provider_income(convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
+                                   commission_rate=service.commission_rate)
+
+
+def verify_payment_route(order, payment):
+    terms = order.funding_terms
+    confirmation = order.funding_confirmation
+    if (type(terms.get(VERSION_KEY)) is not int or terms[VERSION_KEY] != 1 or 'deposit_mode' in terms
+            or order.dispatch_route != order.DispatchRoute.STAFF
+            or order.required_provider_count != 1 or order.escort_mode != order.EscortMode.SINGLE
+            or order.requires_boss_selection or order.source_order_id or order.amount <= 0
+            or order.original_amount != order.amount or order.is_gift_snapshot or order.experience_kind
+            or order.inviter_id or order.inviter_account_id or order.inviter_commission or order.commission_allocation_pending
+            or order.commission_source != 'service' or order.commission_type != 'PERCENT' or not order.commission_override
+            or not isinstance(confirmation, dict) or not payment.operator_account_id
+            or payment.operator_account_id != confirmation.get('actor_account_id')
+            or not confirmation.get('method') or not confirmation.get('confirmation')
+            or confirmation.get('service_id') != order.service_id or confirmation.get('payable_amount') != order.amount):
+        raise ValidationError('客服抢单的原确认及付款规则待核对')
+
+
+def verify_sources_match_confirmation(order, rows):
+    confirmation = order.funding_confirmation
+    for kind, field in (('GIFT', 'gift_balance_amount'), ('COMPENSATION', 'compensation_balance_amount')):
+        amount = confirmation.get(field)
+        if (type(amount) is not int or amount < 0 or
+                sum(row.amount for row in rows if row.kind == kind) != convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+            raise ValidationError('客服抢单的送赔来源与老板确认不一致')
+    if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in rows):
+        raise ValidationError('客服抢单的原资金批次单位待核对')
+
+
+def eligible_winner(profile):
+    from wallet.deposit_amounts import precise_cash_deposit_ready
+    from wallet.models import Wallet
+
+    return (precise_cash_deposit_ready(profile)
+            and Wallet.objects.filter(account_id=profile.account_id, user_id=profile.user_id,
+                                       coin_units_per_coin=COIN_HUNDREDTHS, is_active=True).exists())
+
+
+def verify_checkout_receipt(actor, request_data, data):
+    from collections.abc import Mapping
+
+    from engagement.selected_funding_precision import original_paid_rows
+    from wallet.models import Transaction
+    from wallet.services import normalize_request_id
+    from .models import Order, OrderGrabPoolOpeningIntent
+
+    if not isinstance(data, Mapping) or type(data.get('id')) is not int:
+        raise ValidationError('原客服订单编号待核对')
+    request_id = normalize_request_id(request_data.get('client_request_id'))
+    matching_orders = list(Order.objects.filter(customer_account_id=request_data.get('customer_id'),
+        service_id=request_data.get('service_id'), funding_confirmation__actor_account_id=actor.pk,
+        funding_confirmation__client_request_id=request_id).values_list('pk', flat=True)[:2])
+    if matching_orders and matching_orders != [data['id']]:
+        raise ValidationError('原客服操作编号所属订单待核对')
+    order = Order.objects.filter(pk=data['id']).first()
+    if not order:
+        raise ValidationError('原客服订单待核对')
+    selected = any(request_data.get(field) not in (None, 0, '0') for field in ('gift_balance_amount', 'compensation_balance_amount'))
+    if not selected and not marked(order) and not order.funding_terms and hasattr(order, 'default_points_snapshot'):
+        return
+    payment_data = data.get('payment')
+    if (not marked(order) or not isinstance(payment_data, Mapping) or type(payment_data.get('transaction_id')) is not int
+            or str(request_data.get('customer_id')) != str(order.customer_account_id)
+            or str(request_data.get('service_id')) != str(order.service_id)):
+        raise ValidationError('原客服抢单付款归属待核对')
+    payment = Transaction.objects.select_related('wallet').filter(pk=payment_data['transaction_id'], order=order).first()
+    if (not payment or payment.operator_account_id != actor.pk
+            or payment_data != {'amount': -payment.amount, 'coin_units_per_coin': payment.coin_units_per_coin,
+                                'transaction_id': payment.pk}
+            or not OrderGrabPoolOpeningIntent.objects.filter(order=order, payment=payment, paid_amount=order.amount).exists()):
+        raise ValidationError('原客服抢单付款及开池待核对')
+    original_paid_rows(order, payment)
+    confirmation = order.funding_confirmation
+    from rest_framework.fields import IntegerField
+    if (confirmation.get('client_request_id') != request_id
+            or IntegerField(min_value=1).run_validation(request_data.get('expected_amount')) != -payment.amount):
+        raise ValidationError('原客服操作编号或确认金额待核对')
+    for field in ('gift_balance_amount', 'compensation_balance_amount'):
+        if int(request_data.get(field, 0)) != convert_coin_units(confirmation[field], LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
+            raise ValidationError('原客服选资确认待核对')
+
+
+def refund_basis(order, state, wallet, amount, *, review=False):
+    from engagement.selected_funding_precision import verify_sources
+    from .grab_round_facts import pool_exists
+    from .models import OrderGrabPoolOpeningIntent
+
+    opening = OrderGrabPoolOpeningIntent.objects.select_related('payment__wallet').filter(order=order).first()
+    if (not marked(order) or not opening or opening.paid_amount != amount or amount != order.amount
+            or order.status != order.Status.CANCELLED or order.payment_status != order.PaymentStatus.PAID
+            or order.provider_account_id or order.provider_id or order.providers.exists() or order.refund_records.exists()
+            or order.in_service_at or order.settled_at or hasattr(order, 'precise_settlement')
+            or not wallet or wallet.pk != opening.payment.wallet_id or wallet.coin_units_per_coin != COIN_HUNDREDTHS):
+        raise ValidationError('客服抢单的原付款或关池状态待核对')
+    if state is None:
+        valid_close = (opening.state in ('PENDING', 'OBSERVED') or review and opening.state == 'REVIEW') and not pool_exists(order.pk)
+    else:
+        valid_close = (opening.state == 'OBSERVED' and state.round.pool.order_id == order.pk
+                       and (state.status in ('OPEN', 'PARKED') or review and state.status == 'REVIEW') and not state.winner_id)
+    if not valid_close:
+        raise ValidationError('客服抢单的原开池状态待核对')
+    verify_sources(order, opening.payment, lock=True)
+    return {'round_id': state.round_id if state else None, 'payment_id': opening.payment_id, 'review': review}
+
+
+def verify_posted_refund(order, refund):
+    from engagement.selected_funding_precision import verify_sources
+    from wallet.models import Transaction
+    from .grab_round_facts import latest_round_state, pool_exists
+    from .models import OrderGrabPoolOpeningIntent
+
+    opening = OrderGrabPoolOpeningIntent.objects.select_related('payment__wallet').filter(order=order).first()
+    state = latest_round_state(order.pk, seats=1)
+    credit = refund.customer_transaction
+    effects = refund.benefit_effects if isinstance(refund.benefit_effects, dict) else {}
+    basis = effects.get(REFUND_KEY)
+    review = isinstance(basis, dict) and basis.get('review') is True
+    operator_cycle = basis.get('operator_cycle') if review else None
+    expected_basis = {'round_id': state.round_id if state else None,
+                      'payment_id': opening.payment_id if opening else None, 'review': review}
+    if review:
+        expected_basis['operator_cycle'] = operator_cycle
+    action = 'CANCEL' if refund.operator_account_id else 'AUTO_CANCEL'
+    if (not marked(order) or not opening or opening.paid_amount != order.amount or order.status != order.Status.CANCELLED
+            or order.payment_status != order.PaymentStatus.REFUNDED or order.provider_account_id or order.providers.exists()
+            or order.in_service_at or order.settled_at or refund.order_id != order.pk or refund.amount != order.amount
+            or ((state or review) and refund.reason != order.cancel_reason) or refund.recovered_amount or not credit or not order.refunded_at
+            or credit.order_id != order.pk or credit.wallet_id != opening.payment.wallet_id
+            or credit.coin_units_per_coin != COIN_HUNDREDTHS or credit.tx_type != Transaction.TxType.REFUND
+            or credit.status != Transaction.Status.SUCCESS or credit.amount != -opening.payment.amount
+            or credit.operator_account_id != refund.operator_account_id or credit.operator_id != refund.operator_id
+            or credit.balance_after != credit.balance_before + credit.amount or credit.reversal_of_id or credit.reversals.exists()
+            or not opening.payment.created_at <= refund.created_at <= credit.created_at <= order.refunded_at
+            or basis != expected_basis
+            or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
+            or list(order.transactions.filter(tx_type=Transaction.TxType.REFUND).values_list('pk', flat=True)) != [credit.pk]
+            or order.status_logs.filter(action=action, from_status='PENDING', to_status='CANCELLED',
+                operator_account_id=refund.operator_account_id,
+                reason__in=[refund.reason] if state or review else ['', order.cancel_reason]).count() != 1):
+        raise ValidationError('客服抢单的原关池退款凭证待核对')
+    if review:
+        from console.models import AdminAuditLog
+
+        audit_count = AdminAuditLog.objects.filter(resource='grab-review', object_id=str(order.pk), method='POST',
+            status_code=200, operator_account_id=refund.operator_account_id, operator_id=refund.operator_id,
+            request_body__client_request_id=refund.client_request_id, request_body__action='CANCEL',
+            request_body__reason=refund.reason).count()
+        if (not refund.client_request_id or refund.operator_account_id == order.customer_account_id or audit_count != 1
+                or type(operator_cycle) is not int or operator_cycle <= 0):
+            raise ValidationError('客服抢单的原核对操作待核对')
+    if state is None:
+        valid_close = (not pool_exists(order.pk) and (opening.state in ('PENDING', 'OBSERVED') or review and opening.state == 'REVIEW')
+                       and (review or refund.operator_account_id == order.customer_account_id
+                            and refund.client_request_id and refund.reason == '客户取消订单'))
+    else:
+        valid_close = opening.state == 'OBSERVED' and state.status == 'CANCELLED' and not state.winner_id
+    if not valid_close:
+        raise ValidationError('客服抢单的原关池状态待核对')
+    verify_sources(order, opening.payment, fully_refunded=True)
+    return credit

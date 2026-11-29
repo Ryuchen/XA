@@ -76,10 +76,12 @@ def original_paid_rows(order, payment, *, lock=False):
     from wallet.models import Transaction
 
     from orders.precise_discount_funding import uses_precise_allocations
+    from orders.staff_grab_funding import marked, verify_payment_route, verify_sources_match_confirmation
 
     terms = order.funding_terms
+    staff_grab = marked(order)
     if (not uses_precise_funding(order) or terms.get('payment_id') != payment.pk
-            or terms.get('deposit_mode') != 'CASH' or order.customer_account.account_type != 'BOSS'
+            or (not staff_grab and terms.get('deposit_mode') != 'CASH') or order.customer_account.account_type != 'BOSS'
             or payment.order_id != order.pk or payment.coin_units_per_coin != COIN_HUNDREDTHS
             or payment.tx_type != Transaction.TxType.PAY or payment.status != Transaction.Status.SUCCESS
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
@@ -93,6 +95,9 @@ def original_paid_rows(order, payment, *, lock=False):
     rows = source_facts(order, lock=lock)
     if fingerprint_rows(rows) != terms.get('sources') or sum(row.amount for row in rows) != -payment.amount:
         raise ValidationError('百分位原付款来源待核对')
+    if staff_grab:
+        verify_payment_route(order, payment)
+        verify_sources_match_confirmation(order, rows)
     return rows
 
 

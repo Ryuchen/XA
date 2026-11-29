@@ -158,6 +158,13 @@ def deliver(intent_id):
         if order and refund and intent.receipt_id and receipt_valid and not points:
             from orders.grab_customer_wallet_refund import verify_timed_notice
             receipt_valid = verify_timed_notice(order, refund, intent.receipt_id)
+        if order and refund and receipt_valid and not points:
+            from orders.staff_grab_funding import REFUND_KEY, marked, verify_posted_refund
+            if marked(order) or (isinstance(refund.benefit_effects, dict) and REFUND_KEY in refund.benefit_effects):
+                try:
+                    verify_posted_refund(order, refund)
+                except (ValidationError, ValueError):
+                    receipt_valid = False
         operator_id = (_review_operator_id(intent, order, refund, points)
                        if intent.review_audit_id else intent.account_id)
         log_facts = {'from_status': 'PENDING', 'to_status': 'CANCELLED', 'action': 'CANCEL',

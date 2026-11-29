@@ -132,7 +132,7 @@ def snapshot_payment_funding_terms(account_id, paid_at):
         'points_rate': rate, 'birthday_multiplier': birthday_multiplier}
 
 
-def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, store_funding_required=0):
+def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, store_funding_required=0, staff_grab=False):
     """Freeze membership terms using the actual payment event's time."""
     _in_transaction()
     if not order.funding_allocations.exists():
@@ -140,8 +140,13 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, stor
     order.funding_terms = snapshot_payment_funding_terms(order.customer_account_id, paid_at)
     if precise_payment is not None:
         from .selected_funding_precision import fingerprint_rows, source_facts
-        order.funding_terms.update(coin_units_per_coin=COIN_HUNDREDTHS, payment_id=precise_payment.pk, deposit_mode='CASH',
+        order.funding_terms.update(coin_units_per_coin=COIN_HUNDREDTHS, payment_id=precise_payment.pk,
                                     sources=fingerprint_rows(source_facts(order)))
+        if staff_grab:
+            from orders.staff_grab_funding import VERSION_KEY
+            order.funding_terms[VERSION_KEY] = 1
+        else:
+            order.funding_terms['deposit_mode'] = 'CASH'
         if store_funding_required:
             from orders.precise_discount_funding import PRESTART_RELEASE_KEY, SHORTFALL_KEY
             order.funding_terms[SHORTFALL_KEY] = store_funding_required

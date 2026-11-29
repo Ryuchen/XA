@@ -67,6 +67,9 @@ def check_candidate(pool_id, account_id, *, round_id=None, locked_profile=None):
                               lock_refund_recovery=locked_profile is not None)
     if reason:
         raise GrabAdmissionError(reason)
+    from .staff_grab_funding import eligible_winner, marked
+    if marked(order) and not eligible_winner(profile):
+        raise GrabAdmissionError('该陪玩当前押金或收款钱包不符合客服选资订单条件')
     snapshot = order.game_commission_snapshot
     if order.commission_allocation_pending or (
             isinstance(snapshot, dict) and snapshot.get('personal_rules')):

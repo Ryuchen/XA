@@ -14,6 +14,10 @@ from .grab_receipt_probe import _db_clock
 logger = logging.getLogger(__name__)
 
 
+class StaffGrabPaymentReview(ValueError):
+    pass
+
+
 def isolated_payment_hook_enabled():
     """The integration is for disposable test databases only."""
     if not getattr(settings, 'GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY', False):
@@ -137,6 +141,8 @@ def capture_isolated_payment(order, payment, pool):
 
 
 def _order_and_payment(order_id, payment_id):
+    from .staff_grab_funding import marked
+
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     payment = (Transaction.objects.select_for_update().select_related('wallet')
                .filter(pk=payment_id, order_id=order_id).first())
@@ -150,9 +156,18 @@ def _order_and_payment(order_id, payment_id):
             or payment.amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
             or payment.wallet.account_id != order.customer_account_id or not order.customer_account_id
             or payment.balance_after != payment.balance_before + payment.amount):
+        if order and marked(order):
+            raise StaffGrabPaymentReview('客服抢单的原付款待核对')
         raise ValueError('订单或付款凭据不符合待开池条件')
     if order.amount == 0:
         _verify_zero_payment(order, payment)
+    if marked(order):
+        from engagement.selected_funding_precision import verify_sources
+        from rest_framework.exceptions import ValidationError
+        try:
+            verify_sources(order, payment)
+        except ValidationError as exc:
+            raise StaffGrabPaymentReview('待开池客服订单的原资金批次待核对') from exc
     return order, payment
 
 
@@ -324,6 +339,15 @@ def open_committed_payment(order_id):
                 transaction.on_commit(lambda: enqueue_kook_dispatch(order, KookDispatchRecord.Trigger.NEW_ORDER), robust=True)
                 transaction.on_commit(lambda: enqueue_wecom_dispatch(order, KookDispatchRecord.Trigger.NEW_ORDER), robust=True)
         return _committed_pool_result(intent)
+    except StaffGrabPaymentReview as exc:
+        with transaction.atomic():
+            _, intent = _lock_pending_opening(order_id)
+            if not intent:
+                return 'NOT_PENDING'
+            if intent.state in ('PENDING', 'OBSERVED'):
+                intent.state, intent.reason = 'REVIEW', str(exc)
+                intent.save(update_fields=['state', 'reason'])
+        return 'REVIEW'
     except (DatabaseError, ValueError):
         logger.exception('已付款订单开池待重试 order_id=%s', order_id)
         return 'RETRY'
