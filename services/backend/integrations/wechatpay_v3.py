@@ -21,6 +21,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+PREPAY_ID = re.compile(r'[A-Za-z0-9_\-]{1,64}\Z')
+
 
 class WeChatPayProtocolError(ValueError):
     """The provider message or configuration cannot be authenticated."""
@@ -147,6 +149,17 @@ class WeChatPayV3:
                          f'serial_no="{self.merchant_serial}",signature="{signature}"')
         return SignedRequest(method, path_and_query, body, authorization)
 
+
+    def jsapi_parameters(self, prepay_id: str) -> dict[str, str]:
+        """Sign the original prepayment for the merchant's official-account browser."""
+        if not isinstance(prepay_id, str) or not PREPAY_ID.fullmatch(prepay_id):
+            raise WeChatPayProtocolError('Invalid prepayment identifier')
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        package = f'prepay_id={prepay_id}'
+        message = f'{self.app_id}\n{timestamp}\n{nonce}\n{package}\n'.encode('utf-8')
+        return {'appId': self.app_id, 'timeStamp': timestamp, 'nonceStr': nonce, 'package': package,
+                'signType': 'RSA', 'paySign': _sign(self._merchant_key, message)}
 
     def verify_signed_message(self, headers: Mapping[str, str], body: bytes) -> None:
         """Authenticate exact response/callback bytes using the named trusted key."""

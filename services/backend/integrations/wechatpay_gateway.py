@@ -18,14 +18,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 
-from .wechatpay_v3 import WeChatPayProtocolError, WeChatPayV3
+from .wechatpay_v3 import PREPAY_ID, WeChatPayProtocolError, WeChatPayV3
 
 
 _HOST = 'api.mch.weixin.qq.com'
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _TRADE_NO = re.compile(r'[A-Za-z0-9_|*\-]{6,32}\Z')
 _REFUND_NO = re.compile(r'[A-Za-z0-9_|*@\-]{1,64}\Z')
-_PREPAY_ID = re.compile(r'[A-Za-z0-9_\-]{1,64}\Z')
 _ERROR_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
 _TRADE_STATES = frozenset(('SUCCESS', 'REFUND', 'NOTPAY', 'CLOSED', 'REVOKED', 'USERPAYING', 'PAYERROR'))
 _REFUND_STATES = frozenset(('SUCCESS', 'CLOSED', 'PROCESSING', 'ABNORMAL'))
@@ -287,7 +286,7 @@ class WeChatPayGateway:
                 raise WeChatPayInputError('Expiration must be within the permitted payment window')
             payload['time_expire'] = expire.isoformat(timespec='seconds')
         result = self._request('POST', '/v3/pay/transactions/jsapi', payload)
-        if not isinstance(result.get('prepay_id'), str) or not _PREPAY_ID.fullmatch(result['prepay_id']):
+        if not isinstance(result.get('prepay_id'), str) or not PREPAY_ID.fullmatch(result['prepay_id']):
             raise WeChatPayOutcomeUnknown('Invalid prepayment response')
         return result
 

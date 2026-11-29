@@ -59,6 +59,20 @@ class WeChatPayProtocolTest(unittest.TestCase):
             self.client.sign_request('GET', '/v3/test', b'unexpected body')
 
 
+    def test_jsapi_browser_parameters_sign_the_original_prepayment(self):
+        parameters = self.client.jsapi_parameters('wx-prepay_123')
+        self.assertEqual(set(parameters), {'appId', 'timeStamp', 'nonceStr', 'package', 'signType', 'paySign'})
+        self.assertEqual((parameters['appId'], parameters['timeStamp'], parameters['package'], parameters['signType']),
+                         ('wx-test', '1700000000', 'prepay_id=wx-prepay_123', 'RSA'))
+        nonce = parameters['nonceStr']
+        self.assertRegex(nonce, r'^[0-9a-f]{32}$')
+        signed_message = f'wx-test\n1700000000\n{nonce}\nprepay_id=wx-prepay_123\n'.encode()
+        self.merchant.public_key().verify(base64.b64decode(parameters['paySign']), signed_message,
+                                          padding.PKCS1v15(), hashes.SHA256())
+        for invalid in ('', 'prepay_id=other', 'wx-123\nbody', 'x' * 65, None):
+            with self.subTest(invalid=invalid), self.assertRaises(WeChatPayProtocolError):
+                self.client.jsapi_parameters(invalid)
+
     def test_signed_notification_is_verified_before_decryption(self):
         payload = {'appid': 'wx-test', 'amount': {'total': 100}, 'trade_state': 'SUCCESS'}
         ciphertext = AESGCM(self.api_key).encrypt(b'123456789012', json.dumps(payload).encode(), b'data')
