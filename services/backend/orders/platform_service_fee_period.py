@@ -13,7 +13,7 @@ from console.permissions import HasConsolePerm, IsConsoleUser
 from stores.context import current_database, current_store
 from stores.db import connection
 from wallet.book_snapshot import read_wallet_book
-from wallet.models import SettlementClockEvidence, Transaction
+from wallet.models import RefundDepositDeficit, SettlementClockEvidence, Transaction
 
 from .models import (Order, OrderAddonPayment, OrderAddonRefund, OrderAddonSettlement, OrderRefund,
                      PlatformServiceFeeAccrual, PlatformServiceFeeReversal)
@@ -122,15 +122,23 @@ def _period_candidates(complete_months, start, end):
                 'payment__intent__order__precise_settlement').order_by('pk')
         team_wallet_debits = [(row.payment.intent.order_id, row.pk, row.provider_transaction_id, row.order_id) for row in wallet_refunds
                               if is_precise_team_payment(row.payment)]
+        deposit_refunds = RefundDepositDeficit.objects.filter(
+            addon_refund__payment__intent__order__required_provider_count=2,
+            source_store_transaction__created_at__gte=start, source_store_transaction__created_at__lt=end,
+        ).select_related('addon_refund__payment__intent__order__precise_settlement').order_by('pk')
+        team_deposit_debits = [(row.addon_refund.payment.intent.order_id, row.pk, row.source_store_transaction_id,
+                               row.addon_refund.order_id) for row in deposit_refunds
+                              if is_precise_team_payment(row.addon_refund.payment)]
         adjustments = list(PlatformServiceFeeReversal.objects.filter(
             Q(refund_month__in=complete_months) | Q(refunded_at__gte=start, refunded_at__lt=end)
         ).order_by('pk').values_list('accrual__order_id', 'pk', 'refund_month', 'refunded_at',
                                     'reversed_fee_coin_hundredths'))
     charge_orders = {row[0] for group in (charges, recorded, cancellations, team_addons, team_seats) for row in group}
-    refund_review_orders = {row[0] for events in (late[1], late[3], team_wallet_debits) for row in events} | set(unlinked)
+    refund_review_orders = {row[0] for events in (late[1], late[3], team_wallet_debits, team_deposit_debits)
+                            for row in events} | set(unlinked)
     returned_orders = {row[0] for events in (*late, adjustments) for row in events} | refund_review_orders
     return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, team_addons,
-        team_seats, late, adjustments, unlinked, team_wallet_debits)
+        team_seats, late, adjustments, unlinked, team_wallet_debits, team_deposit_debits)
 
 
 def _reversed_in_period(order, fees, start, end):

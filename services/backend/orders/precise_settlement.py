@@ -265,7 +265,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
     from .precise_addon import _mixed_deposit_debits, amounts_for_order, team_addons_supported, verified_credits
-    if team_period_end is not None and not team_addons_supported(order, plan):
+    team_addons = team_addons_supported(order, plan)
+    if team_period_end is not None and not team_addons:
         raise SettlementError('逐席费用须核对原双陪结算')
     addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff, team_period_end=team_period_end)
     main_deduction = addon.main_deduction if addon else 0
@@ -368,7 +369,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     from wallet.precise_earnings_deposit import verify_order_deposits
     verified_addon_debits = set()
     later_addon_debits = ()
-    if addon:
+    if addon and not team_addons:
         cash_refund_payments = [line.payment.pk for line in addon.lines
                                 if addon.store_funding_required is not None or line.payment.intent.gift or line.payment.intent.compensation]
         if cash_refund_payments:

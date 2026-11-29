@@ -314,19 +314,32 @@ def verify_original_payment(payment):
             convert_coin_units(value, LEGACY_COIN_UNITS, units) for value in (intent.principal, intent.gift, intent.compensation)):
         raise ValidationError('加购支付来源合计不一致')
     source_receipt = payment.benefit_terms.get('mixed_precise_sources')
+    from .precise_addon import _principal_intent, is_precise_team_payment, original_principal_split
+
+    team = is_precise_team_payment(payment)
+    if team and units != COIN_HUNDREDTHS:
+        raise ValidationError('双陪加购原付款须使用百分位单位')
     if units == COIN_HUNDREDTHS and (intent.gift or intent.compensation):
+        from .precise_addon import _original_provider
         from .precise_addon_store_funding import verify as verify_own_funding
+        from .settlement import SettlementError
 
         _verify_intent(intent, intent.order)
         funding = verify_own_funding(payment)
         if (bool(payment.funding_required) != bool(funding) or tx.wallet.user_id != intent.order.customer_id
+                or (team and (payment.paid_at != tx.created_at or payment.funding_required))
                 or any(row.lot.coin_units_per_coin != units for row in rows)
                 or source_receipt != _precise_source_receipt(payment, rows)):
             raise ValidationError('百分位混合加购的原扣款或资金批次待核对')
+        if team:
+            try:
+                _original_provider(intent.order, intent, intent.order.precise_settlement)
+            except SettlementError as exc:
+                raise ValidationError(str(exc)) from exc
     elif 'mixed_precise_sources' in payment.benefit_terms:
         raise ValidationError('混合加购原付款单位或来源待核对')
-    from .precise_addon import _principal_intent, is_precise_team_payment, original_principal_split
-    if original_principal_split(payment) or is_precise_team_payment(payment) or PRINCIPAL_SOURCES in payment.benefit_terms:
+    if (original_principal_split(payment) or (team and _principal_intent(intent))
+            or PRINCIPAL_SOURCES in payment.benefit_terms):
         _verify_intent(intent, intent.order)
         if (not _principal_intent(intent) or units != COIN_HUNDREDTHS or tx.wallet.user_id != intent.order.customer_id
                 or payment.paid_at != tx.created_at
@@ -516,6 +529,9 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
             raise ValidationError('加购退款流水待核对')
         people = list(refund.proposal.participants.select_related('provider_transaction__wallet'))
         deductions = list(refund.earning_deductions.select_related('payment__intent', 'segment', 'participant'))
+        deposit_deficits = refund.deposit_deficits.all()
+        if team and refund_as_of is not None:
+            deposit_deficits = deposit_deficits.filter(source_store_transaction__created_at__lt=refund_as_of)
         precise = refund.proposal.precise_pending_plan or {}
         cross = units == COIN_HUNDREDTHS and uses_raw_deductions(precise)
         mixed_cross = cross and precise['version'] == 6
@@ -545,7 +561,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
                 or sum(row.amount for row in deductions) != expected_addon_total
                 or any(row.payment.intent.order_id != intent.order_id or row.participant.proposal_id != refund.proposal_id
                        or row.segment.provider_account_id != row.participant.account_id for row in deductions)
-                or sum(refund.deposit_deficits.values_list('amount', flat=True)) != deposit_due):
+                or sum(deposit_deficits.values_list('amount', flat=True)) != deposit_due):
             raise ValidationError('加购退款收益或押金承担待核对')
         for person in people:
             provider_tx = person.provider_transaction
@@ -576,7 +592,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
                     or sum(row.amount for row in deductions if row.participant_id == person.pk) != (
                         expected_addon_total if mixed_cross else
                         convert_coin_units(person.addon_pending_deduction, LEGACY_COIN_UNITS, deduction_units))
-                    or sum(refund.deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True))
+                    or sum(deposit_deficits.filter(account_id=person.account_id).values_list('amount', flat=True))
                     != (deposit_due if refund.pk in precise_supplements else person.deposit_deduction)
                     or (not wallet_due and not person.wallet_deduction and provider_tx)
                     or (not wallet_due and person.wallet_deduction and (not provider_tx or provider_tx.tx_type != 'REFUND'

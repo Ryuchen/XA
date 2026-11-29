@@ -300,7 +300,7 @@ def team_addons_supported(order, plan):
 
 def is_precise_team_payment(payment):
     order = payment.intent.order
-    if order.required_provider_count != 2 or not _principal_intent(payment.intent):
+    if order.required_provider_count != 2:
         return False
     plan = getattr(order, 'precise_settlement', None)
     return bool(plan and team_addons_supported(order, plan))
@@ -316,7 +316,7 @@ def _original_provider(order, intent, plan, *, own_funding=False):
         shares = shares.filter(provider_account_id=intent.provider_id)
     shares = list(shares[:2])
     if ((order.required_provider_count != 1 and not team)
-            or (team and (not _principal_intent(intent) or own_funding or funded))
+            or (team and (own_funding or funded))
             or order.service_clock_version is None or plan.vip_discount_terms is not None
             or (funded and (not plan.discount_terms or _principal_intent(intent)))
             or (not funded and plan.discount_terms is not None)
@@ -408,7 +408,8 @@ def verify_mixed_refund_links(payment, *, cutoff=None, team=False):
     if cutoff is not None:
         cash_debits = cash_debits.filter(created_at__lte=cutoff)
         gaps = gaps.filter(source_store_transaction__created_at__lte=cutoff)
-    if set(cash_debits.values_list('pk', flat=True)) != set(gaps.values_list('source_store_transaction_id', flat=True)):
+    recorded_gaps = set(gaps.values_list('source_store_transaction_id', flat=True))
+    if (team and recorded_gaps) or set(cash_debits.values_list('pk', flat=True)) != recorded_gaps:
         raise ValidationError('混合加购退款的实际押金扣款待核对')
 
 
@@ -496,6 +497,7 @@ def verify_purchase(order, intent, wallet, *, lock):
     discount_funded = recorded(order)
     already_funded = any(has_funding_terms(row) for row in existing)
     had_refunds = order.addon_refunds.exists()
+    team = team_addons_supported(order, plan)
     terms = None
     try:
         if funding.additional_store_funding_units and supported_at_checkout(funding.additional_store_funding_units):
@@ -509,9 +511,11 @@ def verify_purchase(order, intent, wallet, *, lock):
             elif group_funding:
                 matching = (bool(terms or _principal_intent(intent))
                             and all(has_funding_terms(row) or principal_group_payment(row) for row in existing))
+            elif team:
+                matching = not funding.additional_store_funding_units and all(not row.funding_required for row in existing)
             else:
                 matching = _principal_intent(intent) and all(_principal_intent(row.intent) for row in existing)
-            if ((not same_segment and not team_addons_supported(order, plan))
+            if ((not same_segment and not team)
                     or not matching or (had_refunds and not already_funded)):
                 raise ValidationError('继续加购须核对同一履约段的原付款')
         share = _original_provider(order, intent, plan, own_funding=group_funding)
@@ -568,7 +572,7 @@ def verify_purchase(order, intent, wallet, *, lock):
             or not Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME,
                                          is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).exists()):
         raise ValidationError('加购陪玩押金或收款钱包待核对')
-    if team_addons_supported(order, plan):
+    if team:
         from wallet.deposit_amounts import precise_cash_deposit_ready
 
         if not precise_cash_deposit_ready(profile):
@@ -791,11 +795,15 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     mixed = bool(payment.intent.gift or payment.intent.compensation)
     posted_at = refund.created_at
     funded = funded_refund_payment(payment)
-    matured_at = payment.intent.order.settled_at if funded or (mixed and precise_plan) else None
+    order = payment.intent.order
+    team = is_precise_team_payment(payment)
+    matured_at = order.settled_at if funded or (mixed and precise_plan) else None
+    if team and mixed:
+        matured_at = order.precise_settlement.shares.filter(
+            provider_account_id=payment.intent.provider_id).values_list('posted_at', flat=True).first()
     if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
             and refund.provider_transaction.created_at >= matured_at)):
         raise ValidationError('混合加购退款晚于原收益成熟时点')
-    order = payment.intent.order
     payments = OrderAddonPayment.objects.filter(intent__order=order)
     if refund_as_of is not None:
         payments = payments.filter(addon_payment_period(end=refund_as_of))
@@ -810,7 +818,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
                                    | Q(proposal__case_opened_at__gte=opened)
                                    | ~Q(proposal__case_id=case.pk)).exists()
                 or (later_payments.filter(pk=payment.pk).exists() if funded else later_payments.exists())
-                or (not funded and (not precise_plan or not _principal_intent(payment.intent)
+                or (not funded and (not precise_plan or not (_principal_intent(payment.intent) or team)
                     or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
                     or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
                     or (precise_plan.get('version') == 2 and previous.exists())))
@@ -913,12 +921,13 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
             raise SettlementError('缺少已结算加购的原付款')
         return None
     funded = any(has_funding_terms(payment) for payment in payments)
+    team = team_addons_supported(order, plan)
     if len(payments) > 1:
         try:
             if funded:
                 funding_group(order, payments=payments)
-            elif ((len({payment.intent.segment_id for payment in payments}) != 1 and not team_addons_supported(order, plan))
-                    or not all(_principal_intent(payment.intent) for payment in payments)):
+            elif (not team and (len({payment.intent.segment_id for payment in payments}) != 1
+                    or not all(_principal_intent(payment.intent) for payment in payments))):
                 raise ValidationError('多笔百分位加购须核对同一履约段的原本金付款')
             if refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists():
                 raise ValidationError('多笔百分位加购须核对原退款付款')
@@ -929,7 +938,7 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
     parts = tuple(_payment_amounts(order, plan, payment, group_funded=funded,
                                   mixed_refund_cutoff=mixed_refund_cutoff, team_period_end=team_period_end)
                   for payment in payments)
-    if team_addons_supported(order, plan) and (funded or any(part.main_deduction for part in parts)):
+    if team and (funded or any(part.main_deduction for part in parts)):
         raise SettlementError('双陪加购须分别核对各自的原本金')
     if funded:
         from .precise_discount_funding import SHORTFALL_KEY, recorded
@@ -1036,10 +1045,15 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
     shop = original_shop - main_deduction
     if mixed or group_funded:
         # Principal and the provider's verified wallet debits back the net split.
-        sources = payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount')
+        sources = list(payment.allocations.filter(kind='PREPAID').values_list('amount', 'refunded_amount'))
         backing = sum(terms.get('wallet_or_deposit_deduction', terms.get('wallet_deduction', 0))
                       for refund in refunds if (terms := refund.proposal.precise_pending_plan))
-        shop = sum(paid - returned for paid, returned in sources) + backing - provider
+        if team_period_end is not None:
+            returned = sum(entry['amount_raw'] for refund in refunds for entry in refund.proposal.source_plan
+                           if entry['kind'] == 'PREPAID')
+        else:
+            returned = sum(refunded for _, refunded in sources)
+        shop = sum(paid for paid, _ in sources) - returned + backing - provider
     if provider < 0 or (shop < 0 and not group_funded):
         raise SettlementError('百分位加购退款后的本金分账待核对')
     return AddonAmounts(payment, provider, max(shop, 0), main_deduction, zero_main, max(-shop, 0))
