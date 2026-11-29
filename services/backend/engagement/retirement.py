@@ -1,15 +1,35 @@
 from stores.db import transaction
+from django.conf import settings
+from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
 from django.core import signing
 from django.db.models import F, Q
 from stores.context import current_store
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from orders.models import Order, Reservation, AfterSale
 from coupons.models import UserCoupon
-from wallet.services import get_wallet
-from .models import MemberTag, RewardClaim, PointFundingLot, ProviderNaming, RetirementAudit
+from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from wallet.services import WalletAddressingError, get_wallet
+from .models import MemberProfile, MemberTag, RewardClaim, PointFundingLot, ProviderNaming, RetirementAudit
 from .services import locked_profile, change_points
+
+
+class RetirementPreviewUnavailable(APIException):
+    status_code = 503
+    default_code = 'WALLET_BOOK_READ_UNAVAILABLE'
+    default_detail = '退店所需的钱包或会员记录暂不可核对，请稍后重试'
+
+
+def _require_retirement_permission(operator):
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        from console.permissions import get_account_permissions
+
+        current = ClubAccount.objects.filter(pk=operator.pk, account_type=ClubAccount.AccountType.STAFF,
+            business_cycle=operator.business_cycle).first()
+        if 'user:retire' not in get_account_permissions(current):
+            raise PermissionDenied('本店老板退店权限已变化，请重新登录核对')
 
 
 def _has_unsettled_orders(orders):
@@ -35,12 +55,14 @@ def _has_unsettled_orders(orders):
         precise_settlement__zero_completion_refund__customer_transaction__created_at__lte=F('settled_at')).exists()
 
 
-def retirement_facts(account, wallet, profile):
+def retirement_facts(account, wallet, profile, *, lock_progress=True):
     from users.models import CheckinMonthProgress
     cycle = account.business_cycle
     today = timezone.localdate()
-    progress = CheckinMonthProgress.objects.select_for_update().filter(
-        account=account, year=today.year, month=today.month).first()
+    progress_rows = CheckinMonthProgress.objects.filter(account=account, year=today.year, month=today.month)
+    if lock_progress:
+        progress_rows = progress_rows.select_for_update()
+    progress = progress_rows.first()
     coupons = list(UserCoupon.objects.filter(account=account, business_cycle=cycle, status='UNUSED')
                    .order_by('pk').values('id', 'coupon_id'))
     claims = list(RewardClaim.objects.filter(account=account, status__in=['PENDING', 'FULFILLING'])
@@ -79,16 +101,32 @@ def retirement_facts(account, wallet, profile):
 def preview_retirement(account, operator):
     if account.account_type != 'BOSS' or current_store() is None:
         raise ValidationError('无法确定本店老板账户')
-    with transaction.atomic():
-        from club_accounts.license_quota import lock_category
-        lock_category('BOSS')
-        wallet = get_wallet(account_id=account.pk, for_update=True)
-        account = ClubAccount.objects.select_for_update().get(pk=account.pk)
-        profile = locked_profile(account)
-        facts = retirement_facts(account, wallet, profile)
+    try:
+        with transaction.atomic():
+            from club_accounts.license_quota import lock_category
+
+            admit_wallet_write()
+            lock_category('BOSS')
+            wallet = get_wallet(account_id=account.pk, for_update=True)
+            account = ClubAccount.objects.select_for_update().get(pk=account.pk)
+            profile = locked_profile(account)
+            _require_retirement_permission(operator)
+            facts = retirement_facts(account, wallet, profile)
+    except WalletBookWritePaused:
+        try:
+            with read_wallet_book():
+                _require_retirement_permission(operator)
+                account = ClubAccount.objects.get(pk=account.pk, account_type=ClubAccount.AccountType.BOSS)
+                wallet = read_addressed_wallet(account=account, user=None)
+                profile = MemberProfile.objects.get(account=account)
+                facts = retirement_facts(account, wallet, profile, lock_progress=False)
+        except (DatabaseError, InterfaceError, ValueError, WalletAddressingError, ClubAccount.DoesNotExist,
+                MemberProfile.DoesNotExist) as exc:
+            raise RetirementPreviewUnavailable() from exc
     token = signing.dumps({'store': current_store().slug, 'operator': operator.pk, 'facts': facts},
                           salt='boss-retirement-v1', compress=True)
-    return {'facts': facts, 'can_retire': not facts['blocking_reasons'], 'confirmation_token': token}
+    return {'facts': facts, 'can_retire': not facts['blocking_reasons'], 'confirmation_token': token,
+            'coin_units_per_coin': wallet.coin_units_per_coin}
 
 
 @transaction.atomic
@@ -98,6 +136,10 @@ def retire(account, operator, reason, confirmation_token):
     if not isinstance(reason, str) or not 2 <= len(reason.strip()) <= 500:
         raise ValidationError('请填写2至500字退店清空说明')
     from club_accounts.license_quota import lock_category, release_locked_quota
+    try:
+        admit_wallet_write()
+    except WalletBookWritePaused:
+        raise WalletBookWritePaused('门店钱包正在切换记账单位，请保留原确认并稍后重试') from None
     quota = lock_category('BOSS')
     wallet = get_wallet(account_id=account.pk, for_update=True)
     from .vip_transition import transition_guard_enabled
@@ -108,6 +150,7 @@ def retire(account, operator, reason, confirmation_token):
         ClubOperationConfig.objects.select_for_update().get(pk=1)
     account = ClubAccount.objects.select_for_update().get(pk=account.pk)
     profile = locked_profile(account)
+    _require_retirement_permission(operator)
     try:
         evidence = signing.loads(confirmation_token, salt='boss-retirement-v1', max_age=900)
     except (signing.BadSignature, TypeError):

@@ -48,7 +48,7 @@ class AccountOpeningCutoverTests(TransactionTestCase):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
             with store_context(store):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
-                user = make_console_user(['admin:edit', 'user:retire'])
+                user = make_console_user(['admin:edit', 'user:retire', 'wallet:adjust'])
                 actor = get_or_create_account_for_legacy_user(user)
                 user.admin_membership.account = actor
                 user.admin_membership.save(update_fields=['account'])
@@ -241,3 +241,118 @@ class AccountOpeningCutoverTests(TransactionTestCase):
             self.assertEqual(account.business_cycle, cycle + 1)
             self.assertEqual(self.h5_status(left, original)['status'], 'EXPIRED')
             self.assertEqual(self.h5_status(left, legacy)['status'], 'EXPIRED')
+
+    def test_retirement_uses_read_only_preview_and_preserves_old_confirmation_across_cutover(self):
+        from engagement.models import MemberProfile, PointFundingLot, PointLedger, RetirementAudit
+        from wallet.models import Transaction
+        from wallet.services import get_wallet
+
+        def create_boss(name):
+            return ClubAccount.objects.create_account(username=name, password='isolated-test', account_type='BOSS')
+
+        def retirement_path(account):
+            return f'/api/admin/users/{account.pk}/'
+
+        def intent(preview):
+            return {'confirm': True, 'reason': '隔离测试老板主动退店',
+                    'confirmation_token': preview['confirmation_token']}
+
+        def preview(staff, account):
+            response = staff.get(retirement_path(account) + 'retire-preview/')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data['data']
+
+        _, staff, _ = self.clients[self.left.slug]
+        with store_context(self.left):
+            boss = create_boss('cutover-retiring-boss')
+            wallet = get_wallet(account=boss)
+            MemberProfile.objects.create(account=boss, points_balance=-17)
+            old = preview(staff, boss)
+            self.assertTrue(old['can_retire'])
+            self.assertEqual(wallet.coin_units_per_coin, 10)
+            missing = create_boss('cutover-unopened-boss')
+            self.assertTrue(pause_wallet_writes('boss-retirement-pause'))
+            paused = staff.post(retirement_path(boss) + 'retire/', intent(old), format='json')
+            self.assert_paused(paused)
+            self.assertEqual(preview(staff, boss)['facts'], old['facts'])
+            blocked = staff.get(retirement_path(missing) + 'retire-preview/')
+            self.assertEqual(blocked.data.get('errorCode'), 'WALLET_BOOK_READ_UNAVAILABLE')
+            self.assertFalse(Wallet.objects.filter(account=missing).exists())
+            self.assertFalse(MemberProfile.objects.filter(account=missing).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='boss-retirement-pause')['changed'])
+            self.assertEqual(preview(staff, boss)['coin_units_per_coin'], 100)
+            self.assert_paused(staff.post(retirement_path(boss) + 'retire/', intent(old), format='json'))
+            self.assertEqual(MemberProfile.objects.get(account=boss).points_balance, -17)
+            self.assertFalse(RetirementAudit.objects.filter(account=boss).exists())
+
+        with store_context(self.right):
+            _, other_staff, _ = self.clients[self.right.slug]
+            other = create_boss('cutover-retiring-boss')
+            other_preview = preview(other_staff, other)
+            self.assertEqual(other_preview['coin_units_per_coin'], 10)
+            result = other_staff.post(retirement_path(other) + 'retire/', intent(other_preview), format='json')
+            self.assertEqual(result.data['code'], 0, result.data)
+
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('boss-retirement-pause', expected_coin_units=100))
+            wallet.refresh_from_db()
+            self.assertEqual(wallet.coin_units_per_coin, 100)
+            adjustments = {'amount': 9, 'coin_units_per_coin': 100, 'balance_kind': 'GIFT',
+                           'remark': '隔离测试退店前赠送', 'client_request_id': 'retirement-tail-credit'}
+            wallet_path = f'/api/admin/wallets/{wallet.pk}/adjust/'
+            credit = staff.post(wallet_path, adjustments, format='json')
+            self.assertEqual(credit.data['code'], 0, credit.data)
+            has_tail = preview(staff, boss)
+            self.assertFalse(has_tail['can_retire'])
+            self.assertEqual(has_tail['facts']['wallet_balance'], 9)
+            changed = staff.post(retirement_path(boss) + 'retire/', intent(old), format='json')
+            self.assertEqual(changed.status_code, 400)
+            self.assertFalse(RetirementAudit.objects.filter(account=boss).exists())
+            debit = staff.post(wallet_path, {**adjustments, 'amount': -9, 'remark': '隔离测试退店前收回赠送',
+                                           'client_request_id': 'retirement-tail-debit'}, format='json')
+            self.assertEqual(debit.data['code'], 0, debit.data)
+            result = staff.post(retirement_path(boss) + 'retire/', intent(old), format='json')
+            self.assertEqual(result.data['data']['business_cycle'], boss.business_cycle + 1, result.data)
+            audit = RetirementAudit.objects.get(account=boss)
+            self.assertEqual(audit.snapshot, old['facts'])
+            self.assertEqual(PointFundingLot.objects.get(account=boss).remaining, 0)
+            rows = Transaction.objects.filter(wallet=wallet).order_by('pk').values_list('amount', 'coin_units_per_coin')
+            self.assertEqual(list(rows), [(9, 100), (-9, 100)])
+            self.assertEqual(PointLedger.objects.get(account=boss, kind='RETIREMENT').amount, 17)
+
+    def test_retirement_rechecks_the_operator_after_waiting_for_the_wallet_gate(self):
+        from engagement.models import RetirementAudit
+
+        with store_context(self.left):
+            _, staff, _ = self.clients[self.left.slug]
+            boss = ClubAccount.objects.create_account(username='retirement-stale-permission',
+                                                       password='isolated-test', account_type='BOSS')
+            operator = AdminMembership.objects.get()
+            endpoint = f'/api/admin/users/{boss.pk}/'
+            preview = staff.get(endpoint + 'retire-preview/')
+            body = {'confirm': True, 'reason': '隔离测试退店权限变化',
+                    'confirmation_token': preview.data['data']['confirmation_token']}
+
+            def submit():
+                close_old_connections()
+                try:
+                    return staff.post(endpoint + 'retire/', body, format='json')
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with transaction.atomic():
+                    lock_wallet_book_gate(exclusive=True)
+                    result = worker.submit(submit)
+                    deadline = monotonic() + 10
+                    while not mysql_locking_statements(connections[self.left.database_alias],
+                            WalletBookWriteGate._meta.db_table, include_shared=True):
+                        if result.done() or monotonic() >= deadline:
+                            self.fail('老板退店未等待本店钱包门禁')
+                        sleep(0.02)
+                    operator.roles.clear()
+                denied = result.result(timeout=10)
+            self.assertEqual(denied.status_code, 403, denied.data)
+            boss.refresh_from_db()
+            self.assertTrue(boss.license_membership_active)
+            self.assertFalse(RetirementAudit.objects.filter(account=boss).exists())

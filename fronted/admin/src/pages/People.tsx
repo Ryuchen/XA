@@ -22,7 +22,7 @@ import {
 } from "./OrderRecordVisual"
 import { coinText, coinUnit } from "@xa/shared"
 import { DataRegion, DataValue } from "@/components/page-data-state"
-import { useEffect, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { rmbToRawAmount } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -60,6 +60,7 @@ import {
 import QualificationFilters from "@/components/QualificationFilters"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
+import { parseBossRetirementPreview } from "@/lib/boss-retirement"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
 import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
@@ -275,11 +276,12 @@ export function UsersPage() {
                         </Button>
                       </>
                     )}
-                    {auth.hasPerm("user:edit") && (
+                    {auth.hasPerm("user:retire") && (
                       <Button
                         actionTone="reject"
                         size="xs"
                         variant="ghost"
+                        aria-label={`退店清空 ${row.nickname || row.username}（编号 ${row.id}）`}
                         onClick={() => setOperation({ kind: "retire", row })}
                       >
                         退店清空
@@ -308,7 +310,10 @@ export function UsersPage() {
           {operation?.kind === "deposit-topup" && (
             <CashDepositTopup row={operation.row!} onClose={() => setOperation(null)} onSaved={list.reload} />
           )}
-          {operation && operation.kind !== "edit" && (
+          {operation?.kind === "retire" && (
+            <BossRetirement row={operation.row} onClose={() => setOperation(null)} onSaved={list.reload} />
+          )}
+          {operation && !["edit", "retire"].includes(operation.kind) && (
             <AccountAction
               resource="users"
               kind={operation.kind}
@@ -406,6 +411,107 @@ function UserEditor({
     </MutationDialog>
   )
 }
+
+function BossRetirement({ row, onClose, onSaved }: { row: Row; onClose: () => void; onSaved: () => void }) {
+  const [reason, setReason] = useState("")
+  const [confirmedToken, setConfirmedToken] = useState<string | null>(null)
+  const reasonId = useId()
+  const endpoint = `/users/${row.id}`
+  const load = useLoad(async () => {
+    const { data } = await request<unknown>({ url: `${endpoint}/retire-preview/` })
+    return parseBossRetirementPreview(data, Number(row.id))
+  }, [endpoint])
+  const preview = load.loading || load.error ? null : load.data
+  const facts = preview?.facts
+  const canRetire = preview?.can_retire === true
+  const confirmed = preview !== null && confirmedToken === preview.confirmation_token
+
+  function refresh() {
+    setConfirmedToken(null)
+    void load.reload()
+  }
+
+  return (
+    <MutationDialog
+      title="退店清空业务权益"
+      description={`${row.nickname || row.display_name || row.username} · #${row.id}`}
+      onClose={onClose}
+      submitVariant="destructive"
+      submitText="确认退店清空"
+      disabled={!canRetire || !confirmed || reason.trim().length < 2}
+      onSubmit={async () => {
+        if (!preview || !canRetire || !confirmed || reason.trim().length < 2) throw new Error("请先核对退店范围并确认")
+        let result
+        try {
+          result = await request<{ business_cycle: number }>({ url: `${endpoint}/retire/`, method: "POST", data: {
+            reason: reason.trim(), confirm: true, confirmation_token: preview.confirmation_token,
+          } })
+        } catch (cause) {
+          const error = cause instanceof ApiError ? cause : null
+          if (error?.errorCode === "WALLET_BOOK_WRITE_PAUSED" || error?.errorCode === "WALLET_BOOK_GATE_UNAVAILABLE") throw cause
+          refresh()
+          if (!error || error.status === 0 || error.status >= 500) {
+            throw new Error("退店结果待核对，请查看重新读取的老板状态")
+          }
+          throw cause
+        }
+        if (result.data?.business_cycle !== preview.facts.business_cycle + 1) {
+          refresh()
+          throw new Error("退店回执待核对，请查看重新读取的老板状态")
+        }
+        toast.success("退店清空已完成")
+        onSaved()
+      }}
+    >
+      {load.loading && <p className="text-sm text-muted-foreground">正在核对退店范围…</p>}
+      <Feedback message={load.error} />
+      {load.error && <Button type="button" variant="outline" onClick={refresh}>重试</Button>}
+      {preview && facts && (
+        <>
+          <p className="text-sm">退店会清空下列权益，历史订单、资金流水和实付凭证仍可查询。</p>
+          <Details data={{
+            cycle: facts.business_cycle,
+            balance: `${amountToXaCoin(facts.wallet_balance, preview.coin_units_per_coin)} ${coinUnit()}`,
+            frozen: `${amountToXaCoin(facts.wallet_frozen, preview.coin_units_per_coin)} ${coinUnit()}`,
+            points: `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(facts.points / 100)} 分`,
+            tier: facts.boss_type_id == null ? "无" : row.boss_type === facts.boss_type_id && row.boss_type_name
+              ? row.boss_type_name : `编号 ${facts.boss_type_id}`,
+            coupons: `${facts.unused_coupons.length} 张`, makeup: `${facts.unused_makeup_cards.count} 张`,
+            claims: facts.undelivered_claims.map(({ name_snapshot }) => name_snapshot).join("、") || "无",
+            tags: facts.active_tags.map(({ title }) => title).join("、") || "无",
+            selected: `${facts.selected_tags.length} 项`,
+            namings: facts.active_namings.map(({ title }) => title).join("、") || "无",
+          }} fields={[["cycle", "当前在店周期"], ["balance", "钱包余额"], ["frozen", "冻结资金"], ["points", "将清零的积分余额"],
+            ["tier", "将清空的老板分级"], ["coupons", "未使用券"], ["makeup", "本月未使用补签卡"],
+            ["claims", "未交付权益"], ["tags", "有效标签"], ["selected", "已选标签"], ["namings", "生效冠名"]]} />
+          {facts.blocking_reasons.length > 0 && (
+            <div className="space-y-2">
+              <ul className="list-disc space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 py-3 pl-8 pr-4 text-sm">
+                {facts.blocking_reasons.map(message => <li key={message}>{message}</li>)}
+              </ul>
+              <Button type="button" variant="outline" onClick={refresh}>重新核对</Button>
+            </div>
+          )}
+        </>
+      )}
+      {canRetire && (
+        <>
+          <div className="space-y-2">
+            <Label htmlFor={reasonId}>退店原因</Label>
+            <Textarea id={reasonId} value={reason} minLength={2} maxLength={500} required
+              onChange={event => setReason(event.target.value)} />
+          </div>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1 size-4 accent-blue-600" checked={confirmed} required
+              onChange={event => setConfirmedToken(event.target.checked ? preview?.confirmation_token ?? null : null)} />
+            已核对目标账号和清空范围，并向账号持有人说明
+          </label>
+        </>
+      )}
+    </MutationDialog>
+  )
+}
+
 function AccountAction({
   resource,
   kind,
@@ -482,15 +588,11 @@ function AccountAction({
   const title =
     kind === "ban"
       ? "封禁账号"
-      : kind === "unban"
-        ? "解除封禁"
-        : "退店清空业务权益"
+      : "解除封禁"
   return (
     <MutationDialog
       title={title}
-      submitVariant={
-        kind === "ban" || kind === "retire" ? "destructive" : "default"
-      }
+      submitVariant={kind === "ban" ? "destructive" : "default"}
       description={`${row.nickname || row.display_name || row.username} · ${row.username} · #${row.id}`}
       onClose={onClose}
       disabled={!reason.trim() || !confirmed}
@@ -518,9 +620,7 @@ function AccountAction({
       }}
     >
       <p className="rounded-lg border bg-muted/40 p-4 text-sm leading-6">
-        {kind === "retire"
-          ? "将重置当前业务权益，历史订单和财务记录保留。请先核对余额与权益，并向账号持有人说明。"
-          : kind === "ban"
+        {kind === "ban"
             ? resource === "escorts"
               ? "有在途订单的陪玩不能直接封禁，请先跟进履约和转单。"
               : "封禁老板不会自动处理其在途订单，请同时安排客服跟进。"
@@ -532,7 +632,7 @@ function AccountAction({
           id="ban-reason"
           value={reason}
           onChange={(event) => setReason(event.target.value)}
-          maxLength={kind === "retire" ? 500 : 255}
+          maxLength={255}
           required
         />
       </div>
