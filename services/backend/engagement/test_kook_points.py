@@ -235,7 +235,7 @@ class KookCertificateTests(TestCase):
         from django.db import connections
         from console.models import AdminAuditLog
         from engagement.kook_license_review import resolve_locked
-        from engagement.models import KookOnlineCursor, KookOnlineRuleVersion
+        from engagement.models import KookOnlineCursor, KookOnlineInterval, KookOnlineRuleVersion
         from stores.context import store_context
         from stores.db import transaction
 
@@ -257,6 +257,11 @@ class KookCertificateTests(TestCase):
             review = resolve_locked(event.pk, **kwargs)
             self.assertEqual((review.credited_milliseconds, review.awarded_points), (20000, 300))
             self.assertEqual(resolve_locked(event.pk, **kwargs).pk, review.pk)
+            with transaction.atomic():
+                KookOnlineInterval.objects.filter(decision_source=event).update(decision_source=None)
+                with self.assertRaisesMessage(ValidationError, '缺少原在线审核区间'):
+                    resolve_locked(event.pk, **kwargs)
+                transaction.set_rollback(True)
             self.binding.refresh_from_db()
             cursor = KookOnlineCursor.objects.get(account=self.account)
             self.assertEqual((self.binding.online_milliseconds, self.binding.awarded_points, cursor.remainder_ms),
@@ -299,9 +304,10 @@ class KookCertificateTests(TestCase):
                 checkpoint(self.binding.accounted_at + timedelta(milliseconds=1001))
             event = AdminAuditLog.objects.get(resource='kook-license-points')
             interval = KookOnlineInterval.objects.get(decision_source=event)
-            review = resolve_locked(event.pk, request_id=uuid4(), actor_id=self.owner.pk, outcome='ALLOW',
-                reason='核对原在线毫秒和证照')
+            kwargs = dict(request_id=uuid4(), actor_id=self.owner.pk, outcome='ALLOW', reason='核对原在线毫秒和证照')
+            review = resolve_locked(event.pk, **kwargs)
             self.assertEqual((review.credited_milliseconds, review.awarded_points), (interval.elapsed_ms, 0))
+            self.assertEqual(resolve_locked(event.pk, **kwargs).pk, review.pk)
             self.assertFalse(PointLedger.objects.exists())
 
     def test_manual_queue_rejects_interval_with_an_ineligible_replacement_in_the_middle(self):

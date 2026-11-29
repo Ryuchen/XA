@@ -1237,6 +1237,150 @@ class LicensePointsReviewMySQLTests(TransactionTestCase):
             for store, host in ((self.first, 'sl.esports.club'), (self.second, 'xa.esports.club')):
                 StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
 
+    def _recover_kook_audit_during_pause(self, path, body, action, pause_id, expected):
+        from stores.models import PlatformAuditEvent
+        from wallet.precision_upgrade import pause_wallet_writes
+
+        with patch('stores.models.PlatformAuditEvent.objects.create', side_effect=DatabaseError('isolated audit failure')):
+            interrupted = self.platform.post(path, body, format='json')
+        self.assertEqual(interrupted.status_code, 503, interrupted.data)
+        audits = PlatformAuditEvent.objects.using('default').filter(action=action, target_store_slug=self.second.slug)
+        self.assertFalse(audits.exists())
+        original_actor, expected_id = expected()
+        self.assertTrue(pause_wallet_writes(pause_id))
+        replacement = PlatformAccount.objects.using('default').create(username='isolated-kook-audit-recovery',
+                                                                    phone='13800001119', is_phone_verified=True)
+        PlatformRoleGrant.objects.using('default').create(account=replacement, role='SUPER_ADMIN', scope_slug='*')
+        token, _ = issue_tokens(replacement, 'SMS', replacement.phone)
+        client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+        replay = client.post(path, body, format='json')
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data['data']['id'], expected_id)
+        self.assertEqual(audits.get().account_id, original_actor)
+        self.assertEqual(client.post(path, {**body, 'reason': '其他核对依据'}, format='json').status_code, 409)
+        self.assertEqual(client.post(path, body, format='json').data, replay.data)
+        return client
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    @override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True)
+    def test_kook_license_denial_pauses_queue_writes_and_recovers_original_audit(self):
+        from uuid import uuid4
+        from club_accounts.provider_lifecycle import lock_provider_operation
+        from console.models import AdminAuditLog
+        from engagement.kook_points import checkpoint
+        from engagement.models import KookBinding, KookLicensePointsReview, KookOnlineInterval, KookOnlineRuleVersion, KookPointsConfig
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        with store_context(self.second):
+            start = timezone.now()
+            KookOnlineRuleVersion.objects.get_or_create(pk=0, defaults={'window_ms': 7200000, 'points': 1})
+            KookOnlineRuleVersion.objects.create(revision=1, window_ms=20000, points=3,
+                                                effective_at=start - timedelta(seconds=1))
+            KookPointsConfig.objects.create(enabled=True, guild_id='isolated', checkin_channel_id='hall',
+                                            voice_channel_ids=['voice'], started_at=start)
+            binding = KookBinding.objects.create(account=self.provider, business_cycle=self.provider.business_cycle,
+                user_id='isolated-online-provider', channel_id='voice', accounted_at=start)
+            with patch('stores.license_benefits.check_license_benefits', return_value=('UNKNOWN', {'status': 'CONTROL_UNAVAILABLE'})):
+                checkpoint(start + timedelta(seconds=20))
+            source = AdminAuditLog.objects.get(resource='kook-license-points')
+            checkpoint(start + timedelta(seconds=40))
+            intervals = KookOnlineInterval.objects.filter(binding=binding)
+            self.assertEqual(list(intervals.order_by('started_at').values_list('interval_outcome', 'processing_status')),
+                             [('UNKNOWN', 'WAITING'), ('ALLOW', 'WAITING')])
+            path = f'/api/admin/platform/store-management/{self.second.pk}/license-kook-review/{source.pk}/resolve'
+            body = {'request_id': str(uuid4()), 'outcome': 'DENY', 'reason': '首个在线区间授权待核'}
+
+            def posted():
+                review = KookLicensePointsReview.objects.get(source=source)
+                self.assertEqual((review.awarded_points, review.credited_milliseconds), (0, 0))
+                return review.platform_actor_id, review.pk
+
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('kook-license-new'))
+                blocked = self.platform.post(path, body, format='json')
+                self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+                self.assertFalse(KookLicensePointsReview.objects.filter(source=source).exists())
+                self.assertEqual(intervals.filter(processing_status='WAITING').count(), 2)
+                self.assertFalse(PointLedger.objects.filter(account=self.provider).exists())
+                self.assertTrue(resume_wallet_writes('kook-license-new', expected_coin_units=self.wallet.coin_units_per_coin))
+                with patch('club_accounts.provider_lifecycle.lock_provider_operation', wraps=lock_provider_operation) as locked:
+                    client = self._recover_kook_audit_during_pause(path, body, 'license.kook_points_reviewed',
+                                                                  'kook-license-replay', posted)
+                locked.assert_called_once()
+                self.assertEqual(list(PointLedger.objects.filter(account=self.provider).values_list('kind', 'amount')),
+                                 [('KOOK_ONLINE', 300)])
+                self.assertEqual(intervals.filter(processing_status='DONE').count(), 2)
+                with transaction.atomic():
+                    KookLicensePointsReview.objects.filter(source=source).update(credited_milliseconds=1)
+                    self.assertEqual(client.post(path, body, format='json').status_code, 409)
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    intervals.filter(decision_source=source).update(rule_points=2)
+                    self.assertEqual(client.post(path, body, format='json').status_code, 409)
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    intervals.filter(decision_source=source).update(rule_version=None)
+                    self.assertEqual(client.post(path, body, format='json').status_code, 409)
+                    transaction.set_rollback(True)
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    def test_manual_kook_review_pauses_point_awards_and_recovers_original_audit(self):
+        from uuid import uuid4
+        from engagement.models import ClubOperationConfig, KookManualOnlineReview, KookOnlineRuleVersion
+        from engagement.services import record_external_points
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        with store_context(self.second):
+            KookOnlineRuleVersion.objects.get_or_create(pk=0, defaults={'window_ms': 7200000, 'points': 1})
+            end = timezone.now() - timedelta(seconds=1)
+            recent = end - timedelta(minutes=1)
+            earlier = recent - timedelta(hours=2)
+            ClubOperationConfig.objects.filter(pk=1).update(updated_at=earlier - timedelta(seconds=1))
+
+            def record(source, start, stop):
+                return record_external_points(self.account, kind='KOOK_ONLINE', source_id=source,
+                    day=timezone.localtime(start).date(), units=int((stop - start).total_seconds()),
+                    operator=self.staff, observed_start=start, observed_end=stop)
+
+            record('recent-isolated-interval', recent, end)
+            row = record('earlier-isolated-interval', earlier, recent)
+            self.assertEqual(row.status, 'PENDING_REVIEW')
+            path = f'/api/admin/platform/store-management/{self.second.pk}/kook-manual-review/{row.pk}/resolve'
+            body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'points': 1, 'allocations': [], 'reason': '核对原在线时段'}
+
+            def posted():
+                saved = KookManualOnlineReview.objects.get(pk=row.pk)
+                self.assertEqual((saved.status, saved.points_ledger.amount), ('COMPLETED', 100))
+                return saved.platform_actor_id, saved.pk
+
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('kook-manual-new'))
+                blocked = self.platform.post(path, body, format='json')
+                self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+                row.refresh_from_db()
+                self.assertEqual(row.status, 'PENDING_REVIEW')
+                self.assertTrue(resume_wallet_writes('kook-manual-new', expected_coin_units=self.wallet.coin_units_per_coin))
+                unsupported = self.platform.post(path, {**body, 'allocations': [
+                    {'rule_revision': 0, 'points': 1, 'reason': '不得覆盖原规则计算'},
+                ]}, format='json')
+                self.assertEqual(unsupported.status_code, 409, unsupported.data)
+                row.refresh_from_db()
+                self.assertEqual(row.status, 'PENDING_REVIEW')
+                client = self._recover_kook_audit_during_pause(path, body, 'license.kook_manual_online_reviewed',
+                                                              'kook-manual-replay', posted)
+                award = PointLedger.objects.filter(event_key=f'kook-manual-review:{row.pk}')
+                self.assertEqual(list(award.values_list('kind', 'amount')), [('KOOK_ONLINE', 100)])
+                with transaction.atomic():
+                    award.update(amount=99)
+                    self.assertEqual(client.post(path, body, format='json').status_code, 409)
+                    transaction.set_rollback(True)
+
     @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
     def test_manual_gift_vip_review_recovers_original_audit_during_wallet_pause(self):
         from uuid import uuid4

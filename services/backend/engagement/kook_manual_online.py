@@ -207,6 +207,55 @@ def resolve_versioned_historical(row, account, binding, cursor, *, request_id, a
     return row
 
 
+def verify_resolution_receipt(row, *, request_id, outcome, reason, points, allocations=None):
+    if (row.resolution_request_id != request_id or row.resolution_outcome != outcome
+            or row.resolution_reason != reason or row.resolution_points != points):
+        raise ValidationError('该来源已裁决，请使用原请求查看')
+    ledger = row.points_ledger
+    if (row.account_id != row.cursor.account_id or row.business_cycle != row.cursor.business_cycle
+            or row.account.account_type != 'BOSS' or not row.resolved_at or not row.platform_actor_id
+            or (row.ended_at - row.started_at).total_seconds() != row.online_seconds or row.online_seconds <= 0
+            or row.status != ('COMPLETED' if outcome == 'ALLOW' else 'REJECTED')
+            or (outcome == 'DENY' and points)
+            or (points > 0 and (not ledger or ledger.account_id != row.account_id or ledger.kind != 'KOOK_ONLINE'
+                or ledger.event_key != f'kook-manual-review:{row.pk}' or ledger.amount != points * 100
+                or ledger.order_id is not None or ledger.created_at > row.resolved_at))
+            or (points == 0 and ledger is not None)):
+        raise ValidationError('人工核对与积分流水不一致')
+    if outcome == 'ALLOW':
+        verify_segments(row)
+    stored = (list(ledger.kook_rule_allocations.order_by('rule_version_id').values(
+        'rule_version_id', 'points', 'review_reason', 'cursor_id')) if ledger else [])
+    if (sum(item['points'] for item in stored) != points
+            or any(item['cursor_id'] != row.cursor_id or item['points'] <= 0 for item in stored)):
+        raise ValidationError('原人工核对逐规则发放记录待核对')
+    if not allocations:
+        if any(item['review_reason'] for item in stored):
+            raise ValidationError('请使用原逐规则核对依据重试')
+    else:
+        expected = sorted([{'rule_version_id': item.get('rule_revision'), 'points': item.get('points'),
+                            'review_reason': item.get('reason', '').strip(), 'cursor_id': row.cursor_id}
+                           for item in allocations], key=lambda item: item['rule_version_id'])
+        if stored != expected:
+            raise ValidationError('请使用原逐规则核对依据重试')
+    return row
+
+
+def resolve_with_wallet_gate(review_id, *, request_id, actor_id, **terms):
+    from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+
+    try:
+        admit_wallet_write()
+    except WalletBookWritePaused:
+        original = KookManualOnlineReview.objects.filter(pk=review_id, resolution_request_id__isnull=False).first()
+        if original is None:
+            if KookManualOnlineReview.objects.filter(resolution_request_id=request_id).exists():
+                raise ValidationError('请求编号已用于其他人工来源')
+            raise
+        return verify_resolution_receipt(original, request_id=request_id, **terms)
+    return resolve_locked(review_id, request_id=request_id, actor_id=actor_id, **terms)
+
+
 def resolve_locked(review_id, *, request_id, actor_id, outcome, reason, points, allocations=None):
     """Resolve one manual source under the caller's tenant transaction."""
     from club_accounts.models import ClubAccount
@@ -224,27 +273,14 @@ def resolve_locked(review_id, *, request_id, actor_id, outcome, reason, points, 
     cursor = KookOnlineCursor.objects.select_for_update().get(pk=row_head['cursor_id'])
     row = KookManualOnlineReview.objects.select_for_update().get(pk=review_id)
     if row.resolution_request_id:
-        if (row.resolution_request_id != request_id or row.resolution_outcome != outcome
-                or row.resolution_reason != reason or row.resolution_points != points):
-            raise ValidationError('该来源已裁决，请使用原请求查看')
-        ledger = row.points_ledger
-        if ((points > 0 and (not ledger or ledger.account_id != row.account_id
-                or ledger.event_key != f'kook-manual-review:{row.pk}' or ledger.amount != points * 100))
-                or (points == 0 and ledger is not None)):
-            raise ValidationError('人工核对与积分流水不一致')
-        if allocations is not None:
-            stored = list(ledger.kook_rule_allocations.order_by('rule_version_id').values(
-                'rule_version_id', 'points', 'review_reason')) if ledger else []
-            expected = sorted([{'rule_version_id': item.get('rule_revision'), 'points': item.get('points'),
-                'review_reason': item.get('reason', '').strip()} for item in allocations], key=lambda item: item['rule_version_id'])
-            if stored != expected:
-                raise ValidationError('请使用原逐规则核对依据重试')
-        return row
+        return verify_resolution_receipt(row, request_id=request_id, outcome=outcome, reason=reason,
+                                        points=points, allocations=allocations)
     if KookManualOnlineReview.objects.filter(resolution_request_id=request_id).exists():
         raise ValidationError('请求编号已用于其他人工来源')
     if row.status != 'PENDING_REVIEW' or outcome not in ('ALLOW', 'DENY'):
         raise ValidationError('该人工来源不再待处理')
-    if row.account_id != cursor.account_id or row.business_cycle != cursor.business_cycle:
+    if (not account or account.account_type != 'BOSS'
+            or row.account_id != cursor.account_id or row.business_cycle != cursor.business_cycle):
         raise ValidationError('人工来源与业务周期不一致')
     same_cycle = bool(account and account.license_membership_active and account.business_cycle == row.business_cycle)
     ledger = None
@@ -271,15 +307,16 @@ def resolve_locked(review_id, *, request_id, actor_id, outcome, reason, points, 
             raise ValidationError('原时段积分开关无法证明，请继续核对')
         if (row.ended_at - row.started_at).total_seconds() != row.online_seconds:
             raise ValidationError('原在线秒数与起止时间不一致')
-        if cursor.rule_version_id != 0 or row.rule_segments.exclude(rule_version_id=0).exists():
-            if cursor.last_ended_at and row.started_at < cursor.last_ended_at:
-                return resolve_versioned_historical(row, account, binding, cursor, request_id=request_id,
-                    actor_id=actor_id, reason=reason, points=points, allocations=allocations)
+        versioned = cursor.rule_version_id != 0 or row.rule_segments.exclude(rule_version_id=0).exists()
+        if versioned and cursor.last_ended_at and row.started_at < cursor.last_ended_at:
+            return resolve_versioned_historical(row, account, binding, cursor, request_id=request_id,
+                actor_id=actor_id, reason=reason, points=points, allocations=allocations)
+        if allocations:
+            raise ValidationError('该在线来源按原规则顺序核算，请清除手工分配')
+        if versioned:
             return resolve_versioned_chronological(row, account, binding, cursor, request_id=request_id,
                 actor_id=actor_id, reason=reason, points=points)
         rule = initial_rule()
-        if cursor.rule_version_id != 0:
-            raise ValidationError('原规则版本尚不能核验')
         from .kook_online_balances import verify as verify_balance
         verify_balance(cursor)
         if binding and binding.pk == cursor.binding_id and binding.business_cycle == row.business_cycle:
@@ -326,8 +363,8 @@ def resolve_locked(review_id, *, request_id, actor_id, outcome, reason, points, 
             raise ValidationError('原绑定与周期不一致，不能补发')
         if cursor.last_ended_at is None or row.ended_at > cursor.last_ended_at:
             cursor.last_ended_at = row.ended_at
-    elif points != 0:
-        raise ValidationError('不发放时积分差额须为零')
+    elif points != 0 or allocations:
+        raise ValidationError('不发放时积分差额须为零且无逐规则分配')
     row.status = 'COMPLETED' if outcome == 'ALLOW' else 'REJECTED'
     row.resolution_request_id, row.resolution_outcome = request_id, outcome
     row.resolution_points = points

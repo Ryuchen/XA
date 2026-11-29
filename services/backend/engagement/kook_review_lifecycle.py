@@ -8,8 +8,8 @@ from rest_framework.exceptions import ValidationError
 _provider = ContextVar('kook_license_review_provider', default=None)
 
 
-def capture(source_id, outcome):
-    if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False) or outcome != 'ALLOW':
+def capture(source_id):
+    if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
         return None
     from console.models import AdminAuditLog
     from club_accounts.models import ClubAccount

@@ -7,8 +7,10 @@ from rest_framework.exceptions import ValidationError
 
 from console.models import AdminAuditLog
 from console.pagination import ConsolePagination
+from engagement.license_review_gate import resolve_with_wallet_gate
+from engagement.models import KookLicensePointsReview
 from .context import store_context
-from .models import PlatformAuditEvent, Store
+from .models import PlatformAccount, PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_license_views import _PlatformLicenseBase, _response
 
@@ -19,6 +21,22 @@ def _audit_detail(review):
             'awarded_points_hundredths': review.awarded_points, 'credited_milliseconds': review.credited_milliseconds,
             'skip_reason': review.skip_reason, 'review_id': review.pk,
             'original_actor_id': str(review.platform_actor_id)}
+
+
+def _record_review_audit(store, action, target_type, source_id, actor_id, detail):
+    target = f'{store.pk}:{source_id}'
+    audits = PlatformAuditEvent.objects.filter(action=action, target_store_slug=store.slug,
+                                                target_type=target_type, target_id=target)
+    existing = list(audits.values_list('account_id', 'detail')[:2])
+    if existing:
+        if existing != [(actor_id, detail)]:
+            raise ValidationError('平台 KOOK 核对审计记录不一致')
+        return
+    original = PlatformAccount.objects.filter(pk=actor_id).first()
+    if not original:
+        raise ValidationError('原平台操作人不可核验')
+    PlatformAuditEvent.objects.create(account=original, action=action, target_store_slug=store.slug,
+                                      target_type=target_type, target_id=target, detail=detail)
 
 
 class PlatformKookLicenseReviewView(_PlatformLicenseBase):
@@ -35,6 +53,7 @@ class PlatformKookLicenseReviewView(_PlatformLicenseBase):
             from .dynamic_database import store_connection_ready
             if not store_connection_ready(store):
                 return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
+            from engagement.kook_license_review import verify_review_receipt
             with store_context(store):
                 rows = AdminAuditLog.objects.filter(resource='kook-license-points', method='SYSTEM',
                     request_body__outcome='UNKNOWN', kook_license_review__isnull=kind == 'PENDING'
@@ -49,10 +68,16 @@ class PlatformKookLicenseReviewView(_PlatformLicenseBase):
                         review = row.kook_license_review
                         audits = PlatformAuditEvent.objects.using('default').filter(action='license.kook_points_reviewed',
                             target_store_slug=store.slug, target_type='kook_license_review', target_id=f'{store.pk}:{row.pk}')
-                        matches = list(audits.values_list('detail', flat=True)[:2])
-                        item.update({'review': _audit_detail(review), 'reviewed_at': review.reviewed_at.isoformat(),
-                            'audit_status': 'PENDING' if not matches else
-                            'RECORDED' if len(matches) == 1 and matches[0] == _audit_detail(review) else 'REVIEW'})
+                        detail = _audit_detail(review)
+                        matches = list(audits.values_list('account_id', 'detail')[:2])
+                        try:
+                            verify_review_receipt(review)
+                        except ValidationError:
+                            audit_status = 'REVIEW'
+                        else:
+                            audit_status = ('PENDING' if not matches else 'RECORDED'
+                                if matches == [(review.platform_actor_id, detail)] else 'REVIEW')
+                        item.update(review=detail, reviewed_at=review.reviewed_at.isoformat(), audit_status=audit_status)
                     data.append(item)
                 response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
@@ -75,7 +100,7 @@ class PlatformKookLicenseResolutionView(_PlatformLicenseBase):
         except (ValueError, TypeError, AttributeError):
             return _response({'code': 400, 'msg': '请求编号无效'}, 400)
         from .db import transaction as tenant_transaction
-        from engagement.kook_license_review import resolve_locked
+        from engagement.kook_license_review import resolve_locked, verify_review_receipt
         from engagement.kook_review_lifecycle import capture, locked
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         try:
@@ -88,22 +113,22 @@ class PlatformKookLicenseResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store):
-                    provider = capture(source_id, request.data['outcome'])
-                    with tenant_transaction.atomic(), locked(provider):
-                        review = resolve_locked(source_id, request_id=request_id, actor_id=actor.pk,
+                    provider = capture(source_id)
+
+                    def resolve_with_lifecycle(event_id, **terms):
+                        with locked(provider):
+                            return resolve_locked(event_id, **terms)
+
+                    with tenant_transaction.atomic():
+                        reviews = KookLicensePointsReview.objects.filter(source_id=source_id)
+                        review = resolve_with_wallet_gate(resolve_with_lifecycle, source_id, reviews, verify_review_receipt,
+                            request_id=request_id, actor_id=actor.pk,
                             outcome=request.data['outcome'], reason=request.data['reason'].strip())
-                        result = {'id': review.pk, 'source_id': source_id, **_audit_detail(review),
+                        detail = _audit_detail(review)
+                        result = {'id': review.pk, 'source_id': source_id, **detail,
                                   'reviewed_at': review.reviewed_at.isoformat()}
-                target = f'{store.pk}:{source_id}'
-                detail = _audit_detail(review)
-                audits = PlatformAuditEvent.objects.filter(action='license.kook_points_reviewed',
-                    target_store_slug=store.slug, target_type='kook_license_review', target_id=target)
-                previous = audits.first()
-                if previous and (audits.count() != 1 or previous.detail != detail):
-                    raise ValidationError('平台 KOOK 授权核对审计记录不一致')
-                if not previous:
-                    PlatformAuditEvent.objects.create(account=actor, action='license.kook_points_reviewed',
-                        target_store_slug=store.slug, target_type='kook_license_review', target_id=target, detail=detail)
+                _record_review_audit(store, 'license.kook_points_reviewed', 'kook_license_review', source_id,
+                                     review.platform_actor_id, detail)
             return _response({'code': 0, 'data': result})
         except AccountChangeError as exc:
             return _response({'code': exc.status, 'msg': str(exc)}, exc.status)
@@ -171,7 +196,7 @@ class PlatformKookManualResolutionView(_PlatformLicenseBase):
             return _response({'code': 400, 'msg': '请求编号无效'}, 400)
         from .db import transaction as tenant_transaction
         from .dynamic_database import store_connection_ready
-        from engagement.kook_manual_online import resolve_locked
+        from engagement.kook_manual_online import resolve_with_wallet_gate as resolve_manual_review
         try:
             with control_transaction.atomic(using='default'):
                 actor = _locked_actor(request.auth)
@@ -181,7 +206,7 @@ class PlatformKookManualResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
-                    row = resolve_locked(review_id, request_id=request_id, actor_id=actor.pk,
+                    row = resolve_manual_review(review_id, request_id=request_id, actor_id=actor.pk,
                         outcome=data['outcome'], reason=data['reason'].strip(), points=data['points'],
                         allocations=allocations)
                     allocations_record = (list(row.points_ledger.kook_rule_allocations.order_by('rule_version_id')
@@ -193,15 +218,8 @@ class PlatformKookManualResolutionView(_PlatformLicenseBase):
                         'ended_at': row.ended_at.isoformat(), 'online_seconds': row.online_seconds,
                         'original_actor_id': str(row.platform_actor_id), 'ledger_id': row.points_ledger_id,
                         'rule_allocations': allocations_record}
-                target = f'{store.pk}:{row.pk}'
-                audits = PlatformAuditEvent.objects.filter(action='license.kook_manual_online_reviewed',
-                    target_store_slug=store.slug, target_type='kook_manual_online_review', target_id=target)
-                previous = audits.first()
-                if previous and (audits.count() != 1 or previous.detail != detail):
-                    raise ValidationError('平台人工在线核对审计记录不一致')
-                if not previous:
-                    PlatformAuditEvent.objects.create(account=actor, action='license.kook_manual_online_reviewed',
-                        target_store_slug=store.slug, target_type='kook_manual_online_review', target_id=target, detail=detail)
+                _record_review_audit(store, 'license.kook_manual_online_reviewed', 'kook_manual_online_review', row.pk,
+                                     row.platform_actor_id, detail)
             return _response({'code': 0, 'data': {'id': row.pk, 'status': row.status, **detail}})
         except AccountChangeError as exc:
             return _response({'code': exc.status, 'msg': str(exc)}, exc.status)

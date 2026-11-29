@@ -183,6 +183,54 @@ def _resolve_versioned_interval(source, facts, evidence_digest, context, *, requ
     return review
 
 
+def verify_review_receipt(review):
+    from .models import KookOnlineInterval, KookOnlineProcessing
+
+    source = review.source
+    facts = _facts(source)
+    ledger = review.points_ledger
+    if (review.evidence_digest != _digest(facts) or review.outcome not in ('ALLOW', 'DENY')
+            or ((review.outcome == 'DENY' or review.skip_reason) and (review.awarded_points or review.credited_milliseconds))
+            or (review.awarded_points and (not ledger or ledger.account_id != facts.get('account_id')
+                or ledger.event_key != f'kook-license-review:{source.pk}' or ledger.kind != 'KOOK_LICENSE_REVIEW'
+                or ledger.amount != review.awarded_points or ledger.order_id is not None))
+            or (not review.awarded_points and ledger is not None)):
+        raise ValidationError('积分流水与核对记录不一致')
+    intervals = list(KookOnlineInterval.objects.filter(decision_source=source).order_by('pk')[:2])
+    if len(intervals) > 1:
+        raise ValidationError('原在线审核区间待核对')
+    requires_interval = ((review.outcome == 'ALLOW'
+                          and (facts.get('stage') != 'AWARD' or facts.get('eligible_interval_ms') != 0))
+                         or (facts.get('stage') == 'INTERVAL' and facts.get('rule_revision', 0) != 0))
+    if requires_interval and not intervals:
+        raise ValidationError('缺少原在线审核区间')
+    if intervals:
+        interval = intervals[0]
+        posted = KookOnlineProcessing.objects.filter(interval=interval).first()
+        stated_rule = (facts.get('rule_revision', 0), facts.get('rule_window_ms', WINDOW), facts.get('rule_points', 1))
+        rule = interval.rule_version
+        if facts.get('stage') == 'INTERVAL':
+            timing_matches = (interval.started_at, interval.ended_at, interval.elapsed_ms) == (
+                _time(facts.get('from')), _time(facts.get('to')), facts.get('elapsed_ms'))
+        else:
+            timing_matches = (facts.get('stage') == 'AWARD' and interval.ended_at == _time(facts.get('checkpoint_at'))
+                              and interval.elapsed_ms == facts.get('eligible_interval_ms'))
+        elapsed_ms = int((interval.ended_at - interval.started_at).total_seconds() * 1000)
+        if (interval.account_id != facts.get('account_id') or interval.binding_id != int(source.object_id)
+                or interval.account_cycle != facts.get('business_cycle') or interval.binding_cycle != facts.get('binding_cycle')
+                or interval.award_outcome != 'UNKNOWN' or not timing_matches
+                or interval.elapsed_ms != elapsed_ms
+                or not 0 <= review.credited_milliseconds <= interval.elapsed_ms
+                or stated_rule != (interval.rule_revision, interval.rule_window_ms, interval.rule_points)
+                or rule is None or stated_rule != (rule.revision, rule.window_ms, rule.points)
+                or (posted is not None and (interval.processing_status != 'DONE'
+                    or posted.online_after - posted.online_before != review.credited_milliseconds
+                    or posted.points_ledger_id != review.points_ledger_id))
+                or (posted is None and (interval.processing_status == 'DONE' or review.credited_milliseconds))):
+            raise ValidationError('原在线区间与审核入账待核对')
+    return review
+
+
 def resolve_locked(source_id, *, request_id, actor_id, outcome, reason):
     source = AdminAuditLog.objects.select_for_update().filter(pk=source_id).first()
     if source is None:
@@ -191,16 +239,9 @@ def resolve_locked(source_id, *, request_id, actor_id, outcome, reason):
     evidence_digest = _digest(facts)
     existing = KookLicensePointsReview.objects.select_for_update().filter(source=source).first()
     if existing:
-        if (existing.request_id != request_id or existing.outcome != outcome or existing.reason != reason
-                or existing.evidence_digest != evidence_digest):
+        if existing.request_id != request_id or existing.outcome != outcome or existing.reason != reason:
             raise ValidationError('该事件已核对，请使用原请求查询结果')
-        ledger = existing.points_ledger
-        if ((existing.awarded_points and (not ledger or ledger.account_id != facts.get('account_id')
-                or ledger.event_key != f'kook-license-review:{source.pk}'
-                or ledger.kind != 'KOOK_LICENSE_REVIEW' or ledger.amount != existing.awarded_points))
-                or (not existing.awarded_points and ledger is not None)):
-            raise ValidationError('积分流水与核对记录不一致')
-        return existing
+        return verify_review_receipt(existing)
     if KookLicensePointsReview.objects.filter(request_id=request_id).exists():
         raise ValidationError('请求编号已用于其他事件')
     points, milliseconds, ledger, skip = 0, 0, None, ''
@@ -225,6 +266,8 @@ def resolve_locked(source_id, *, request_id, actor_id, outcome, reason):
         if (account_for_queue and binding_for_queue and account_for_queue.license_membership_active
                 and account_for_queue.business_cycle == source_interval.account_cycle
                 and binding_for_queue.business_cycle == source_interval.binding_cycle == source_interval.account_cycle):
+            from .kook_review_lifecycle import require as require_provider_lifecycle
+            require_provider_lifecycle(account_for_queue)
             binding_for_queue.account = account_for_queue
             from .kook_online_queue import lock_cursor, verify_cursor
             cursor = lock_cursor(binding_for_queue)
