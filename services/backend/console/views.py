@@ -1676,10 +1676,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
                              'msg': '该老板的钱包归属待核对'}, status=409)
         if units != LEGACY_COIN_UNITS:
-            for field in ('amount', 'original_amount', 'boss_discount', 'promo_discount', 'coupon_discount'):
+            from orders.amount_contract import DISCOUNT_AMOUNTS, project_discount_option
+            for field in DISCOUNT_AMOUNTS:
                 data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
-                if recommended:
-                    recommended[field] = convert_coin_units(recommended[field], LEGACY_COIN_UNITS, units)
+            data['discount_options'] = [project_discount_option(option, units) for option in options]
+            data['recommended_discount'] = project_discount_option(recommended, units)
             data['coin_units_per_coin'] = units
         return Response({'code': 0, 'data': data})
 

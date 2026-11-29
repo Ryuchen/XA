@@ -103,7 +103,7 @@ export function CheckoutPage() {
     [fundingEnabled, setFundingEnabled] = useState(false),
     [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(COIN_UNIT),
     [discountState, setDiscountState] = useState<"loading" | "legacy" | "ready" | "error">("loading"),
-    [discountOptions, setDiscountOptions] = useState<Row[]>([]),
+    [discountPreview, setDiscountPreview] = useState<{ options: Row[]; units: CoinUnitsPerCoin }>({ options: [], units: COIN_UNIT }),
     [discountKey, setDiscountKey] = useState(""),
     [discountError, setDiscountError] = useState(""),
     [quoteError, setQuoteError] = useState(""),
@@ -116,6 +116,7 @@ export function CheckoutPage() {
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
   const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
+  const discountOptions = discountPreview.options
   const load = useLoad(async () => {
     if (!serviceId) throw new Error("请先在服务目录选择套餐")
     const [service, me, coupons, contacts, traffic, providers] =
@@ -255,7 +256,7 @@ export function CheckoutPage() {
   useEffect(() => {
     if (!service || !serviceId) return
     const seq = ++discountSeq.current
-    setDiscountState("loading"); setDiscountError(""); setDiscountOptions([]); setDiscountKey("")
+    setDiscountState("loading"); setDiscountError(""); setDiscountPreview({ options: [], units: COIN_UNIT }); setDiscountKey("")
     if (service.experience_kind || service.service_type === "EXPERIENCE") {
       setDiscountState("legacy")
       return
@@ -266,7 +267,9 @@ export function CheckoutPage() {
         if (!result.applicable || !result.payment_selection_enabled) { setDiscountState("legacy"); return }
         if (!Array.isArray(result.options) || !result.options.some((item:Row) => item.key === result.recommended_key && item.selection_token))
           throw new Error("优惠组合无法确认，请重新进入页面")
-        setDiscountOptions(result.options); setDiscountKey(result.recommended_key); setDiscountState("ready")
+        const units = result.coin_units_per_coin ?? COIN_UNIT
+        if (units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT) throw new Error("优惠组合金额单位无法确认，请重试")
+        setDiscountPreview({ options: result.options, units }); setDiscountKey(result.recommended_key); setDiscountState("ready")
       })
       .catch((error: any) => {
         if (seq !== discountSeq.current) return
@@ -637,7 +640,7 @@ export function CheckoutPage() {
                     label="优惠组合"
                     value={discountKey}
                     onChange={(value) => {setQuote(null); setDiscountKey(String(value))}}
-                    options={discountOptions.map(item => ({value:item.key, label:`${item.label} · 实付 ${money(item.amount)} ${coinUnit()}${item.key === discountOptions[0]?.key ? "（推荐）" : ""}`}))}
+                    options={discountOptions.map(item => ({value:item.key, label:`${item.label} · 实付 ${money(item.amount, discountPreview.units)} ${coinUnit()}${item.key === discountOptions[0]?.key ? "（推荐）" : ""}`}))}
                   /> : <Choice
                     label="优惠券"
                     value={form.coupon}

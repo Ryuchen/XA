@@ -16,6 +16,7 @@ REFUND_PREVIEW_AMOUNTS = (
     'original_amount', 'refunded_amount', 'remaining_amount', 'refund_amount', 'remaining_after_refund',
     'recovery_total', 'referral_store_funding',
 )
+DISCOUNT_AMOUNTS = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
 
 
 def _project_fields(data, fields):
@@ -37,6 +38,14 @@ def order_amount_units(context=None):
     if '_order_amount_units' not in context:
         context['_order_amount_units'] = _store_order_amount_units()
     return context['_order_amount_units']
+
+
+def project_discount_option(option, units):
+    if option is None or units == LEGACY_COIN_UNITS:
+        return option
+    projected = option.copy()
+    _project_fields(projected, DISCOUNT_AMOUNTS)
+    return projected
 
 
 def _project_refund_summary(data):

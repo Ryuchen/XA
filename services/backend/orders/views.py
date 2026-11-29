@@ -21,6 +21,7 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from club_accounts.permissions import IsClubAccountAuthenticated, resolve_club_account
 from console.permissions import HasConsolePerm, get_account_permissions
 from users.models import EscortProfile, EscortSchedule
+from wallet.book_snapshot import wallet_book_read
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.receipts import fingerprint_for, fund_success, recover_fund_result
@@ -1384,6 +1385,10 @@ class OrderDiscountOptionsPreviewView(APIView):
                              'errorCode': 'DISCOUNT_PREVIEW_DISABLED'}, status=404)
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅老板本人可查看优惠组合'}, status=403)
+        return self._preview(request, payment_enabled)
+
+    @wallet_book_read
+    def _preview(self, request, payment_enabled):
         try:
             service_id = rest_serializers.IntegerField(min_value=1).run_validation(request.data.get('service_id'))
             units = rest_serializers.IntegerField(min_value=1, max_value=999).run_validation(request.data.get('game_rounds', 1))
@@ -1398,11 +1403,15 @@ class OrderDiscountOptionsPreviewView(APIView):
             return Response({'code': 0, 'data': {'applicable': False, 'options': [],
                 'payment_selection_enabled': False, 'preview_only': True}})
         from dataclasses import asdict
+        from .amount_contract import order_amount_units, project_discount_option
         from .discount_recommendation import service_discount_options
         from .discount_selection import signed_option
         options = service_discount_options(request.account, service, units)
+        coin_units = order_amount_units()
         return Response({'code': 0, 'data': {'applicable': True, 'options': [
-            {**asdict(item), 'selection_token': signed_option(request.account, service, units, item)} for item in options],
+            project_discount_option({**asdict(item), 'selection_token': signed_option(request.account, service, units, item)},
+                                    coin_units) for item in options],
+            **({'coin_units_per_coin': coin_units} if coin_units != LEGACY_COIN_UNITS else {}),
             'recommended_key': options[0].key, 'preview_only': not payment_enabled,
             'payment_selection_enabled': payment_enabled}})
 
@@ -1541,11 +1550,9 @@ class OrderQuoteView(APIView):
             from dataclasses import asdict
             from .discount_recommendation import service_discount_options
             recommended = asdict(service_discount_options(request.account, service, data['game_rounds'])[0])
-        amount_fields = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
-        quoted_amounts = {key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in amount_fields}
-        if recommended and units != LEGACY_COIN_UNITS:
-            recommended.update({key: convert_coin_units(recommended[key], LEGACY_COIN_UNITS, units)
-                                for key in amount_fields})
+        from .amount_contract import DISCOUNT_AMOUNTS, project_discount_option
+        quoted_amounts = {key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in DISCOUNT_AMOUNTS}
+        recommended = project_discount_option(recommended, units)
         if points_preview and points_preview.get('applicable') and units == COIN_HUNDREDTHS:
             for key in ('discount_units', 'estimated_payable_units'):
                 points_preview[key] = convert_coin_units(points_preview[key], LEGACY_COIN_UNITS, units)

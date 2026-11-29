@@ -19,12 +19,12 @@ from coupons.models import Coupon, UserCoupon, VipMonthlyCouponGrant
 from engagement.models import MemberProfile, VipTier
 from orders.discount_recommendation import service_discount_options
 from orders.discount_selection import preview_selected_discount, signed_option
-from orders.tests.factories import make_boss_type, make_console_user, make_service
+from orders.tests.factories import make_boss_type, make_console_user, make_promotion, make_service
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import StoreDomain
 from wallet.book_write_gate import lock_wallet_book_gate
-from wallet.models import Wallet, WalletBookWriteGate
+from wallet.models import Transaction, Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
 
@@ -67,6 +67,52 @@ class CouponWalletCutoverTests(TransactionTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['code'], 0, response.data)
         return response.data['data']
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True)
+    def test_independent_discount_options_follow_the_store_unit_and_preserve_original_signatures(self):
+        from django.core import signing
+
+        from engagement.services import config
+        from orders.discount_selection import SALT
+
+        def prepare(store):
+            owner, owned, client = self.owner(store)
+            with store_context(store):
+                config()
+                service = make_service(price=10000)
+                make_promotion(title='隔离优惠活动', discount_rate=85)
+                owned.coupon.discount_type = 'DIRECT'
+                owned.coupon.amount = 3000
+                owned.coupon.threshold = 0
+                owned.coupon.save(update_fields=['discount_type', 'amount', 'threshold'])
+            return owner, owned, service, client
+
+        def preview(client, service):
+            response = client.post('/api/orders/discount-options-preview/', {'service_id': service.pk}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data['data']
+
+        owner, owned, service, client = prepare(self.left)
+        _, _, right_service, right_client = prepare(self.right)
+        with store_context(self.left):
+            old = preview(client, service)['options'][0]
+            self.assertEqual((old['amount'], old['coupon_id']), (5500, owned.pk))
+            self.assertTrue(pause_wallet_writes('discount-preview-cutover'))
+            self.assertTrue(convert_live_wallets(pause_request_id='discount-preview-cutover')['changed'])
+            current = preview(client, service)
+            self.assertEqual(current.get('coin_units_per_coin'), 100)
+            option = current['options'][0]
+            self.assertEqual([option[key] for key in ('original_amount', 'promo_discount', 'coupon_discount', 'amount')],
+                             [100000, 15000, 30000, 55000])
+            self.assertEqual(signing.loads(option['selection_token'], salt=SALT), signing.loads(old['selection_token'], salt=SALT))
+            selected, _, coupon = preview_selected_discount(owner, service, 1, old['selection_token'])
+            self.assertEqual((selected.amount, coupon.pk), (5500, owned.pk))
+            self.assertFalse(Wallet.objects.filter(account=owner).exists())
+            self.assertFalse(Transaction.objects.exists())
+            owned.refresh_from_db()
+            self.assertEqual(owned.status, 'UNUSED')
+        other = preview(right_client, right_service)
+        self.assertEqual((other.get('coin_units_per_coin', 10), other['options'][0]['amount']), (10, 5500))
 
     def staff_for(self, store):
         user = make_console_user(['coupon:view', 'coupon:edit'])

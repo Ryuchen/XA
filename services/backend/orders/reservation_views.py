@@ -910,12 +910,9 @@ class ReservationQuoteView(APIView):
             from .reservation_expiration import expire_reservation
             expire_reservation(reservation.pk)
         require_before(clock_probe)
-        amount_fields = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
-        if precise:
-            for item in [*options, *([recommended] if recommended else [])]:
-                item.update({key: convert_coin_units(item[key], LEGACY_COIN_UNITS, units) for key in amount_fields})
+        from .amount_contract import DISCOUNT_AMOUNTS, project_discount_option
         return Response({'code': 0, 'data': {
-            **{key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in amount_fields},
+            **{key: convert_coin_units(data[key], LEGACY_COIN_UNITS, units) for key in DISCOUNT_AMOUNTS},
             **({'coin_units_per_coin': units} if precise else {}),
             'payable_amount': convert_coin_units(funding_amount, LEGACY_COIN_UNITS, units), 'wallet_balance': balance,
             **funding,
@@ -923,8 +920,8 @@ class ReservationQuoteView(APIView):
             'discount_selection_enabled': discount_enabled,
             'discount_selection_token': token if discount_enabled else None,
             'discount_option_key': data.get('discount_option_key'),
-            'discount_options': options,
-            'recommended_discount': recommended,
+            'discount_options': [project_discount_option(option, units) for option in options],
+            'recommended_discount': project_discount_option(recommended, units),
             'user_coupon_id': data['user_coupon'].pk if data.get('user_coupon') else None,
             **({'points_preview': points_preview} if points_preview is not None else {}),
         }})
