@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
+from console.deposit_refund import deposit_refund_eligibility
 from orders.tests.factories import make_console_user, make_provider
 from stores.context import store_context
 from stores.db import transaction
@@ -143,7 +144,13 @@ class DepositRefundCutoverTest(TransactionTestCase):
             self.assertFalse(Transaction.objects.filter(tx_type='DEPOSIT', amount__gt=0).exists())
             legacy_wallet.refresh_from_db()
             self.assertEqual((legacy_wallet.account_id, legacy_wallet.balance), (None, 0))
-            posted = staff.post(path, legacy, format='json')
+
+            def check_bound_history(owner, wallet):
+                self.assertEqual(Wallet.objects.get(pk=wallet.pk).account_id, owner.account_id)
+                return deposit_refund_eligibility(owner, wallet)
+
+            with patch('console.deposit_refund.deposit_refund_eligibility', check_bound_history):
+                posted = staff.post(path, legacy, format='json')
             self.assertEqual(posted.data['code'], 0, posted.data)
             legacy_wallet.refresh_from_db()
             self.assertEqual((legacy_wallet.account_id, legacy_wallet.balance), (profile.account_id, 1))

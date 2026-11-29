@@ -345,10 +345,14 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         try:
             escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True,
                                        create=False, bind_missing=record_receipt is None)
+            if record_receipt is not None:
+                if not _direct_refund_allowed(request):
+                    return 403, '本店退押金权限已变化，请重新登录核对', None
+                if escort_wallet and (escort_wallet.account_id is None or (profile.user_id and not escort_wallet.user_id)):
+                    escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id,
+                                               for_update=True, create=False)
         except WalletAddressingError:
             return 409, '钱包归属存在冲突，请先核对', None
-        if record_receipt is not None and not _direct_refund_allowed(request):
-            return 403, '本店退押金权限已变化，请重新登录核对', None
         units = escort_wallet.coin_units_per_coin if escort_wallet else LEGACY_COIN_UNITS
         if requested_units > units or (not application_id and requested_units != units):
             return 409, '钱包记账单位已变化，请刷新后重新确认', None
@@ -360,8 +364,7 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         eligibility = deposit_refund_eligibility(profile, escort_wallet)
         if not eligibility['can_refund']:
             return 409, '；'.join(eligibility['reasons']) + '，暂不能退还押金', eligibility
-        if escort_wallet is None or (record_receipt is not None and (
-                escort_wallet.account_id is None or (profile.user_id and escort_wallet.user_id is None))):
+        if escort_wallet is None:
             escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True)
         wallet_amount = convert_coin_units(amount, requested_units, units)
         if escort_wallet.balance + wallet_amount > coin_amount_limit(units):
