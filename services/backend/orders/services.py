@@ -449,6 +449,7 @@ def _credit_wallet(
     log_after_commit=False,
     coin_units_per_coin=None,
     allow_legacy_wallet_conversion=False,
+    posting_clock=None,
     operator=None,
     operator_account=None,
 ):
@@ -466,6 +467,7 @@ def _credit_wallet(
         log_after_commit: 事务提交后才写入资金日志，回滚时不记录成功入账。
         coin_units_per_coin: 结算凭证的单位。历史调用默认十分位。
         allow_legacy_wallet_conversion: 仅已核对的原十分位主单可按收款钱包当前单位实际入账。
+        posting_clock: 使用本次店库结算时钟保存新入账流水时间。
 
     Returns:
         Transaction | None: 金额为 0 时不落流水，返回 None。
@@ -503,6 +505,12 @@ def _credit_wallet(
         operator=operator,
         operator_account=operator_account,
     )
+    if posting_clock is not None:
+        from wallet.settlement_clocks import require_clock
+
+        # The new row is still private to the posting transaction.
+        tx.created_at = require_clock(posting_clock).at
+        Transaction.objects.filter(pk=tx.pk).update(created_at=tx.created_at)
     log_values = dict(
         account_id=account_id,
         user_id=user_id,
@@ -1454,6 +1462,11 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     from engagement.services import config
     config()
     vip_operation = ClubOperationConfig.objects.select_for_update().get(pk=1)
+    from .precise_discount import requires_proof, verify_terms
+
+    precise_plan = getattr(order, 'precise_settlement', None)
+    discount_terms = (verify_terms(order, precise_plan, list(order.providers.order_by('pk')), lock_coupon=True)
+                      if requires_proof(order, precise_plan) else None)
     refund = OrderRefund.objects.create(order=order,amount=amount,reason=reason,operator=operator,operator_account=operator_account,
         client_request_id=client_request_id or None,request_fingerprint=request_fingerprint(amount,reason,intent),
         negotiated_allocation=allocation or [])
@@ -1493,7 +1506,14 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if order.funding_terms is None and (not amount or order.is_gift_snapshot):
         release_order_allocations(order, refund=refund if amount else None, wallet_units=units if precise_gift else None)
     coupon_results = []
-    if full:
+    if full and discount_terms:
+        from coupons.benefits import restore_order_coupons
+        from .points_coupon_payment import refund_effects
+        coupon = discount_terms['coupon']
+        if coupon and coupon['restore_on_refund'] and restore_order_coupons(order, user_coupon_id=coupon['user_coupon_id']) != 1:
+            raise SettlementError('百分位优惠订单的原券返还待核对')
+        coupon_results = refund_effects(coupon)
+    elif full:
         from coupons.benefits import restore_order_coupons
         from coupons.models import UserCoupon
         # Capture the outcome before restoration removes the order link.
@@ -1521,7 +1541,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     if legacy_return:
         from .legacy_funding_refunds import evidence_key
         refund.benefit_effects[evidence_key(legacy_return)] = legacy_return
-    if coupon_results:
+    if coupon_results or discount_terms:
         refund.benefit_effects['order_coupon_results'] = coupon_results
     refund.save(update_fields=['benefit_effects','recovered_amount','plan_fingerprint'])
     if settled:

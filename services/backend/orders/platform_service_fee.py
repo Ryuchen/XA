@@ -212,8 +212,10 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
 
     store = current_store()
     hourly_return = bool(prior_refund and is_hourly_refund(prior_refund))
+    plan = getattr(order, 'precise_settlement', None)
+    discount = plan and plan.discount_terms is not None
     if (not store or order._state.db != current_database() or payment.reversals.exists()
-            or (order.funding_terms is not None and prior_refund is None)):
+            or (order.funding_terms is not None and prior_refund is None and not discount)):
         return
     if not _supported_solo_payment(order, hourly_return=hourly_return) and (
             prior_refund or addon_settlements or not verify_team_fee_settlement(order, payment, settled_at)):
@@ -230,12 +232,12 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
 
     original = _original_order_basis(order)
     net = original
-    if prior_refund is not None:
+    if prior_refund is not None or discount:
         from .platform_service_fee_refunds import primary_cash_basis
 
         if original is not None:
             try:
-                net = primary_cash_basis(payment, settled_at, original, [prior_refund])
+                net = primary_cash_basis(payment, settled_at, original, [prior_refund] if prior_refund else [])
             except (SettlementError, ValidationError, ValueError):
                 net = None
     _accrue(store, order, payment, settled_at, original=original, net_original=net)

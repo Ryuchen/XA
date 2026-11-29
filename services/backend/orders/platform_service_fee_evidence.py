@@ -143,7 +143,7 @@ def accrued_amount(fee):
                 plan = getattr(order, 'precise_settlement', None)
                 if not plan or plan.finalized_at != fee.settled_at or plan.payment_id != payment.pk:
                     return None
-                if order.required_provider_count != 2 and plan.vip_discount_terms is None:
+                if order.required_provider_count != 2 and plan.vip_discount_terms is None and plan.discount_terms is None:
                     verify_plan(order, plan, list(order.providers.order_by('pk')))
             elif not _legacy_settlement_matches(fee):
                 return None

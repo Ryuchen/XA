@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -33,15 +34,18 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         with store_context(self.store):
             fixture.ProviderAfterSaleStatusTest.setUp(self)
 
-    def settle(self, order_id):
+    def settle(self, order_id, *, host_lag=None):
         from common.mysql_test_support import mysql_settlement_time
         from stores.db import transaction
 
         mature_at = timezone.now() + timedelta(hours=73)
         with store_context(self.store):
-            clock = (mysql_settlement_time(mature_at) if transaction.get_connection().vendor == 'mysql'
+            mysql = transaction.get_connection().vendor == 'mysql'
+            clock = (mysql_settlement_time(mature_at) if mysql
                      else patch('django.utils.timezone.now', return_value=mature_at))
-            with clock:
+            host = (patch('django.utils.timezone.now', return_value=mature_at - host_lag)
+                    if mysql and host_lag else nullcontext())
+            with clock, host:
                 self.assertTrue(process_order(order_id))
 
     def authorize_store(self, *, renewal_offset=None, renewal_duration=None):
@@ -118,6 +122,130 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.assertEqual((fee.status, fee.review_reason), ('REVIEW', 'LICENSE_UNCONFIRMED'))
         self.assertEqual(fee.original_coin_hundredths, 101000)
         self.assertIsNone(fee.fee_coin_hundredths)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_activity_and_coupon_keep_the_provider_original_share(self):
+        self.exercise_precise_activity_and_coupon()
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_selected_principal_discount_keeps_the_provider_original_share_and_fee(self):
+        self.exercise_precise_activity_and_coupon(selected=True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False)
+    def test_precise_discount_is_refunded_at_actual_paid_price_and_restores_the_coupon(self):
+        self.exercise_precise_activity_and_coupon(cancel=True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
+    def test_selected_principal_discount_can_refund_the_original_lot_and_coupon(self):
+        self.exercise_precise_activity_and_coupon(selected=True, cancel=True)
+
+    def exercise_precise_activity_and_coupon(self, *, selected=False, cancel=False):
+        from coupons.models import Coupon, UserCoupon
+        from engagement.services import config
+        from orders.tests.factories import make_promotion
+        from wallet.models import get_platform_wallet
+        from wallet.services import get_wallet
+
+        grant = self.authorize_store()
+        config()
+        buyer = self.accounts[self.boss.pk]
+        provider = self.accounts[self.provider.pk]
+        profile = self.provider.escort_profile
+        profile.deposit_mode = 'CASH'
+        profile.deposit_paid = profile.effective_deposit_required
+        profile.save(update_fields=['deposit_mode', 'deposit_paid'])
+        self.service.price = 550
+        self.service.commission_override = True
+        self.service.commission_rate = 7
+        self.service.save(update_fields=['price', 'commission_override', 'commission_rate'])
+        provider_wallet = get_wallet(account=provider, user=self.provider)
+        shop = get_platform_wallet()
+        Wallet.objects.filter(pk__in=[shop.pk, provider_wallet.pk]).update(coin_units_per_coin=100)
+        Wallet.objects.filter(user=self.boss).update(balance=500000, coin_units_per_coin=100)
+        promotion = make_promotion(discount_rate=95)
+        template = Coupon.objects.create(name='满53减1', discount_type='THRESHOLD', threshold=530, amount=10)
+        coupon = UserCoupon.objects.create(account=buyer, coupon=template)
+        self.login(self.boss)
+        quote = self.ok(self.client.post('/api/orders/discount-options-preview/', {'service_id': self.service.pk},
+                                        format='json'))
+        choice = next(item for item in quote['options'] if item['coupon_id'] == coupon.pk and
+                      item['promotion_id'] == promotion.pk)
+        order_id, _ = self.prepare(discount_selection_token=choice['selection_token'], expected_amount=5200,
+                                   coin_units_per_coin=100, client_request_id='precise-activity-coupon', fulfill=not cancel)
+        order = Order.objects.get(pk=order_id)
+        self.assertEqual((order.original_amount, order.amount, order.promo_discount, order.coupon_discount),
+                         (550, 520, 20, 10))
+        coupon.refresh_from_db()
+        self.assertEqual((coupon.order_id, coupon.status), (order_id, UserCoupon.Status.USED))
+        self.assertEqual(bool(order.funding_terms), selected)
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'order:platform_fee_view', 'order:refund']
+        role.save(update_fields=['permissions'])
+        if cancel:
+            self.login(self.staff)
+            path = f'/api/admin/orders/{order_id}/refund/'
+            payload = {'reason': '开工前按原支付退款', 'client_request_id': 'precise-activity-coupon-refund'}
+            if selected:
+                preview = self.ok(self.client.get(f'/api/admin/orders/{order_id}/refund-preview/',
+                                                  {'coin_units_per_coin': 100, 'refund_amount': 5200}))
+                self.assertTrue(preview['eligible'], preview)
+                payload.update(coin_units_per_coin=100, plan_token=preview['plan_token'])
+            self.ok(self.client.post(path, payload, format='json'))
+            self.ok(self.client.post(path, payload, format='json'))
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -5200, 100), ('REFUND', 5200, 100)])
+            coupon.refresh_from_db()
+            self.assertEqual((coupon.order_id, coupon.status), (None, UserCoupon.Status.UNUSED))
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.status, fee.original_coin_hundredths, fee.fee_coin_hundredths), ('NOT_DUE', 5500, 0))
+            detail = self.ok(self.client.get(f'/api/admin/orders/{order_id}/platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('NOT_DUE', 0), detail)
+            plan = order.precise_settlement
+            type(plan).objects.filter(pk=plan.pk).update(discount_terms=None)
+            self.assertNotEqual(self.client.post(path, payload, format='json').data['code'], 0)
+            self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order_id}/platform-service-fee/'))['status'],
+                             'REVIEW')
+            self.assertEqual(order.refund_records.count(), 1)
+            return
+        Coupon.objects.filter(pk=template.pk).update(amount=20, is_active=False)
+        type(promotion).objects.filter(pk=promotion.pk).update(discount_rate=80, is_active=False)
+        type(self.service).objects.filter(pk=self.service.pk).update(commission_rate=25)
+        self.settle(order_id, host_lag=timedelta(seconds=30))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -5200, 100), ('INCOME', 5115, 100), ('SHOP_INCOME', 85, 100)])
+        fee = order.platform_service_fees.get()
+        self.assertEqual(list(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME'])
+                              .order_by('pk').values_list('created_at', flat=True)), [fee.settled_at, fee.settled_at])
+        self.assertEqual((fee.status, fee.original_coin_hundredths, fee.fee_coin_hundredths, fee.license_reference),
+                         ('ACCRUED', 5500, 55, str(grant.pk)))
+        self.login(self.staff)
+        path = f'/api/admin/orders/{order_id}/platform-service-fee/'
+        from common.mysql_test_support import mysql_settlement_time
+        from stores.db import transaction
+        display_at = fee.settled_at + timedelta(seconds=5)
+        clock = (mysql_settlement_time(display_at) if transaction.get_connection().vendor == 'mysql'
+                 else patch('django.utils.timezone.now', return_value=display_at))
+        with clock:
+            display = self.ok(self.client.get(path))
+            self.assertEqual((display['status'], display['fee_coins']), ('ACCRUED', 0), display)
+            plan = order.precise_settlement
+            for malformed in (None, {**plan.discount_terms, 'signature': 'invalid'}):
+                with transaction.atomic():
+                    type(plan).objects.filter(pk=plan.pk).update(discount_terms=malformed)
+                    self.assertEqual(self.ok(self.client.get(path))['status'], 'REVIEW')
+                    transaction.set_rollback(True)
+            with transaction.atomic():
+                order.transactions.filter(tx_type='INCOME').update(created_at=fee.payment.created_at - timedelta(seconds=1))
+                self.assertEqual(self.ok(self.client.get(path))['status'], 'REVIEW')
+                transaction.set_rollback(True)
 
     def test_continuously_renewed_authority_records_both_grants(self):
         self.assert_fee_uses_payment_grant(timedelta())

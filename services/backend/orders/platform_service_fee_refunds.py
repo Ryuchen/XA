@@ -60,12 +60,22 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
             or payment.balance_after != payment.balance_before + payment.amount):
         raise ValueError('主单原付款待核对')
     from .platform_service_fee import team_fee_proof_required, verify_team_fee_settlement
+    from .precise_discount import requires_proof as discount_proof_required
     from .precise_vip_discount import fee_proof_required as vip_fee_proof_required, verify_fee_settlement
 
     if team_fee_proof_required(order, payment) and not verify_team_fee_settlement(order, payment, settled_at):
         raise ValueError('双陪原分账待核对')
-    vip = vip_fee_proof_required(order, payment)
+    plan = getattr(order, 'precise_settlement', None)
+    discount = discount_proof_required(order, plan)
+    vip = not discount and vip_fee_proof_required(order, payment)
     refunds = list(refunds)
+    if discount:
+        from .precise_settlement import verify_plan
+
+        if (refunds or not plan or plan.discount_terms is None or plan.payment_id != payment.pk
+                or plan.finalized_at != settled_at):
+            raise ValueError('百分位优惠订单的原分账或返款待核对')
+        verify_plan(order, plan, list(order.providers.order_by('pk')))
     if vip and not refunds:
         verify_fee_settlement(order, payment, settled_at)
     returned = 0
@@ -171,10 +181,12 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
         before = [refund for refund in refunds if refund.created_at <= fee.settled_at
                   and refund.customer_transaction.created_at <= fee.settled_at]
         from .platform_service_fee import team_fee_proof_required
+        from .precise_discount import requires_proof as discount_proof_required
         from .precise_vip_discount import fee_proof_required as vip_fee_proof_required
 
         team = team_fee_proof_required(fee.order, fee.payment)
-        if (team or before or vip_fee_proof_required(fee.order, fee.payment)
+        plan = getattr(fee.order, 'precise_settlement', None)
+        if (team or before or discount_proof_required(fee.order, plan) or vip_fee_proof_required(fee.order, fee.payment)
                 or fee.net_original_coin_hundredths != fee.original_coin_hundredths):
             from .platform_service_fee import POLICY_VERSION, RATE_BPS, _original_order_basis, fee_hundredths
 

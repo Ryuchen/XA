@@ -749,6 +749,12 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         verify_cash_deposit_balance(profile, wallet, platform)
     application = RefundDepositIncomeApplication.objects.create(source_transaction=source, profile=profile,
         account_id=profile.account_id, available_amount=source.amount)
+    posting_at = None
+    if (deficits and units == COIN_HUNDREDTHS and now is not None
+            and application.created_at < source.created_at and require_clock(now).at == source.created_at):
+        posting_at = source.created_at
+        application.created_at = posting_at
+        RefundDepositIncomeApplication.objects.filter(pk=application.pk).update(created_at=posting_at)
     remaining = source.amount
     for deficit in deficits:
         if not remaining:
@@ -779,8 +785,11 @@ def apply_released_income(*, source, profile, wallet, hold=None, now=None):
         profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(paid_after, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
         profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths', 'deposit_business_cycle'])
         clock = _set_remaining(deficit, remaining_hundredths - exact, units, clock or now)
-        RefundDepositRepayment.objects.create(application=application, deficit=deficit, amount=amount,
+        repayment = RefundDepositRepayment.objects.create(application=application, deficit=deficit, amount=amount,
             provider_transaction=provider_tx, store_transaction=store_tx)
+        if posting_at is not None:
+            Transaction.objects.filter(pk__in=(provider_tx.pk, store_tx.pk)).update(created_at=posting_at)
+            RefundDepositRepayment.objects.filter(pk=repayment.pk).update(created_at=posting_at)
         remaining -= amount
     application.applied_amount = source.amount - remaining
     application.save(update_fields=['applied_amount'])

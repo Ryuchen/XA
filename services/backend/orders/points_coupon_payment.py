@@ -24,11 +24,15 @@ def capture(order, coupon):
 
 
 def verify(order, *, refund=None, lock=False):
+    return verify_facts(order, order.funding_terms.get(MARKER), refund=refund, lock=lock,
+                        required=MARKER in order.funding_terms)
+
+
+def verify_facts(order, facts, *, refund=None, lock=False, required=False):
     if refund is not None and not isinstance(refund.benefit_effects, dict):
         raise ValidationError('原优惠券退款凭证待核对')
-    facts = order.funding_terms.get(MARKER)
     if facts is None:
-        if (order.coupon_discount or MARKER in order.funding_terms
+        if (order.coupon_discount or required
                 or (refund is None and order.used_coupons.exists())
                 or (refund is not None and refund.benefit_effects.get('order_coupon_results') != [])):
             raise ValidationError('原优惠券核销凭证缺失')

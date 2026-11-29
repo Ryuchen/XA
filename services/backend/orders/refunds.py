@@ -47,6 +47,7 @@ def posted_settlement(order):
                 or order.providers.filter(settled_at__isnull=False,provider_income__gt=0).exists())
 
 def reject_precise_settlement_refund(order):
+    from .precise_discount import requires_proof
     from .precise_settlement_models import OrderPreciseSettlementShare
     from .precise_negotiation import uses_precise_vip_payment
     if order.is_gift_snapshot:
@@ -58,10 +59,13 @@ def reject_precise_settlement_refund(order):
             tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists()
             or OrderPreciseSettlementShare.objects.filter(settlement__order=order, commission_type='FIXED').exists())
     vip_renewal = uses_precise_vip_payment(order) and hasattr(order, 'continuation_claim')
-    if fixed or vip_renewal:
+    discount = requires_proof(order, getattr(order, 'precise_settlement', None))
+    if fixed or vip_renewal or discount:
         if (order.in_service_at or Order.objects.filter(pk=order.pk, status__in=['IN_SERVICE', 'COMPLETED']).exists()
                 or order.status_logs.filter(action='START', to_status='IN_SERVICE').exists()
                 or order.work_stints.filter(started_at__isnull=False).exists()):
+            if discount:
+                raise RefundError('已开工的百分位优惠订单须核对原分账和本次承担', code='REFUND_LEDGER_INCOMPLETE')
             raise RefundError('已开工的百分位会员折扣续单须通过协商核对原分账和本次承担' if vip_renewal
                               else '已开工的百分位固定抽成订单须核对原陪玩待结和本次承担',
                               code='REFUND_LEDGER_INCOMPLETE')
@@ -213,6 +217,11 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
                 verify_staff_prestart_refund(existing, order, include_legacy=verify_legacy_prestart)
             except ValidationError as exc:
                 raise RefundError('开工前原退款凭证待核对', code='REFUND_RECEIPT_REVIEW') from exc
+        from .precise_discount import verify_prestart_return
+        try:
+            verify_prestart_return(order, existing)
+        except SettlementError as exc:
+            raise RefundError(str(exc), code='REFUND_RECEIPT_REVIEW') from exc
     return existing
 
 def is_partially_settled_transfer(order):

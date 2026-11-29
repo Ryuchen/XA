@@ -64,12 +64,14 @@ class ProviderAfterSaleStatusTest(APITransactionTestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         return response.data.get('data')
 
-    def prepare(self):
+    def prepare(self, *, fulfill=True, **checkout):
         self.login(self.boss)
         order_id = self.ok(self.client.post('/api/orders/create/', {
             'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
-            'client_request_id': str(uuid4()),
+            'client_request_id': str(uuid4()), **checkout,
         }, format='json'))['id']
+        if not fulfill:
+            return order_id, None
         self.login(self.provider)
         self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': image()}, format='multipart'))
         self.ok(self.client.post(f'/api/orders/orders/{order_id}/complete/', {'completion_image': image()}, format='multipart'))

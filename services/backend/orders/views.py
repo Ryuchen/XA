@@ -993,6 +993,10 @@ class CreateOrderView(APIView):
                                      'msg': '安全箱补贴的收款钱包待核对'}, status=409)
             precise_provider = None
             fixed_rule = None
+            precise_discount = (units == COIN_HUNDREDTHS and 0 < amount < original_amount
+                and not points_quote and not native_subsidy and (
+                    data.get('discount_selection_token') or funding_allocated or promo_discount
+                    or coupon_discount or user_coupon or promotion))
             fixed_precise = units == COIN_HUNDREDTHS and data['commission_spec'].get('commission_type') == 'FIXED'
             profiles = []
             if units == COIN_HUNDREDTHS and len(provider_accounts) == 1 and not (points_quote or native_subsidy):
@@ -1003,7 +1007,22 @@ class CreateOrderView(APIView):
                         fixed_rule = lock_rule(data, locked_service, profiles[0])
                     except SettlementError as exc:
                         return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
-            if units != LEGACY_COIN_UNITS and (funding_allocated or fixed_precise) and not points_quote:
+            if precise_discount:
+                from .precise_discount import checkout_entitlement
+
+                if expected_amount is None or submitted_units != units:
+                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                                     'msg': '请按当前钱包记账单位确认优惠订单金额'}, status=409)
+                try:
+                    entitlement = checkout_entitlement(data, profiles)
+                    principal = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+                    if gift_balance_amount or compensation_balance_amount or principal < entitlement:
+                        raise SettlementError('本单须有足以覆盖原陪玩收益的本金')
+                except SettlementError as exc:
+                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE', 'msg': str(exc)}, status=409)
+                if funding_allocated:
+                    precise_provider = entitlement
+            elif units != LEGACY_COIN_UNITS and (funding_allocated or fixed_precise) and not points_quote:
                 from engagement.selected_funding_precision import provider_entitlement
                 from .fixed_wallet_commission import entitlement as fixed_entitlement
                 checkout_entitlement = None
@@ -1060,6 +1079,13 @@ class CreateOrderView(APIView):
                      expected.promo_discount, expected.coupon_discount, expected.amount)
                         or getattr(locked_promotion, 'pk', None) != getattr(promotion, 'pk', None)):
                     raise rest_serializers.ValidationError('优惠条件已变化，请重新报价')
+                if precise_discount:
+                    from .precise_discount import verify_commission
+
+                    try:
+                        verify_commission(data, locked_service, profiles[0], locked_promotion)
+                    except SettlementError as exc:
+                        return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
             else:
                 locked_coupon = lock_purchase(request.account, service, game_rounds,
                     user_coupon, serializer.validated_data['pricing'], expected_promotion=promotion)
@@ -1302,14 +1328,16 @@ class CreateOrderView(APIView):
                     raise rest_serializers.ValidationError(str(exc)) from exc
             elif units != LEGACY_COIN_UNITS and not points_quote:
                 from .precise_settlement import capture_selected_service
-                vip_discount = bool(not funding_allocated and len(provider_accounts) == 1 and not fixed_precise
+                vip_discount = bool(not precise_discount and not funding_allocated
+                    and len(provider_accounts) == 1 and not fixed_precise
                     and order.boss_discount and not (order.promo_discount or order.coupon_discount or locked_coupon
                                                       or order.promotion_id))
                 try:
-                    plan = capture_selected_service(order, payment, fixed_rule=fixed_rule, vip_discount=vip_discount)
+                    plan = capture_selected_service(order, payment, fixed_rule=fixed_rule, vip_discount=vip_discount,
+                        discount_quote=discount_token if precise_discount else None, coupon=locked_coupon)
                 except SettlementError as exc:
                     raise rest_serializers.ValidationError(str(exc)) from exc
-                if (precise_provider is not None or fixed_precise or vip_discount) and plan is None:
+                if (precise_provider is not None or fixed_precise or vip_discount or precise_discount) and plan is None:
                     raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
             if units != LEGACY_COIN_UNITS:

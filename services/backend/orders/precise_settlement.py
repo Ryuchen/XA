@@ -15,10 +15,11 @@ from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettl
 from .settlement import SettlementError, compute_provider_income
 
 
-def _ordinary_service(order, *, vip_discount=False):
+def _ordinary_service(order, *, original_price_discount=False):
     expected_mode = {1: order.EscortMode.SINGLE, 2: order.EscortMode.DOUBLE}.get(order.required_provider_count)
     return bool(expected_mode and order.escort_mode == expected_mode and order.amount > 0
-        and (order.amount == order.original_amount or vip_discount) and not order.experience_kind and not order.is_gift_snapshot
+        and (order.amount == order.original_amount or original_price_discount)
+        and not order.experience_kind and not order.is_gift_snapshot
         and not order.inviter_id and not order.inviter_account_id and not order.inviter_commission
         and not order.source_order_id and (order.funding_terms is None or uses_precise_funding(order)))
 
@@ -45,10 +46,11 @@ def legacy_wallet_conversion_supported(order, assignments):
         or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists())
 
 
-def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=False):
+def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=False, discount_quote=None, coupon=None):
     """The order, owner payment and selected assignments share one transaction."""
     count = order.required_provider_count
-    if payment.coin_units_per_coin != COIN_HUNDREDTHS or not _ordinary_service(order, vip_discount=vip_discount):
+    if (payment.coin_units_per_coin != COIN_HUNDREDTHS
+            or not _ordinary_service(order, original_price_discount=vip_discount or bool(discount_quote))):
         return
     assignments = list(order.providers.select_related('provider_account').order_by('pk'))
     mode = 'FIXED' if fixed_rule else 'PERCENT'
@@ -58,17 +60,26 @@ def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=Fa
         return
     units = payment.coin_units_per_coin
     vip_terms = None
+    discount_terms = None
     if vip_discount:
         from .precise_vip_discount import capture_terms
 
         if count != 1 or fixed_rule:
             raise SettlementError('会员折扣百分位分账须使用原单陪比例抽成')
         vip_terms = capture_terms(order, payment, assignments[0])
+    elif discount_quote:
+        from .precise_discount import capture_terms
+
+        if count != 1 or fixed_rule:
+            raise SettlementError('百分位优惠分账须核对原指定陪玩与比例抽成')
+        discount_terms = capture_terms(order, payment, assignments[0], discount_quote, coupon)
     shares = []
     for row in assignments:
-        base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
+        base = (discount_terms['original_coin_hundredths'] if discount_terms else
+                convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units))
         fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if fixed_rule else 0
-        income = (vip_terms['provider_coin_hundredths'] if vip_terms else
+        price_terms = discount_terms or vip_terms
+        income = (price_terms['provider_coin_hundredths'] if price_terms else
                   compute_provider_income(base, mode, row.commission_rate, fixed))
         share = OrderPreciseSettlementShare(assignment=row, provider_id=row.provider_id,
             provider_account_id=row.provider_account_id, provider_business_cycle=row.provider_business_cycle,
@@ -89,7 +100,7 @@ def capture_selected_service(order, payment, *, fixed_rule=None, vip_discount=Fa
     if shop_income < 0:
         raise SettlementError('百分位原本金不足以覆盖陪玩收益')
     plan = OrderPreciseSettlement.objects.create(order=order, payment=payment, paid_amount=paid,
-        shop_income=shop_income, coin_units_per_coin=units, vip_discount_terms=vip_terms)
+        shop_income=shop_income, coin_units_per_coin=units, vip_discount_terms=vip_terms, discount_terms=discount_terms)
     for share in shares:
         share.settlement = plan
     OrderPreciseSettlementShare.objects.bulk_create(shares)
@@ -203,8 +214,10 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     commissioned_completion = bool(completion and completion[0].assignment.commission_rate)
     commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
     vip_discount = plan.vip_discount_terms is not None
+    discounted = plan.discount_terms is not None
     if (plan.order_id != order.pk or plan.paid_amount != paid or units != COIN_HUNDREDTHS
-            or not _ordinary_service(order, vip_discount=vip_discount)
+            or not _ordinary_service(order, original_price_discount=vip_discount or discounted)
+            or (discounted and (vip_discount or completion or plan.finalized_handoff_id))
             or (not completion and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
@@ -213,11 +226,15 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if not completion and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
             Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
-    vip_terms = None
+    price_terms = None
     if vip_discount:
         from .precise_vip_discount import verify_terms
 
-        vip_terms = verify_terms(order, plan, assignments)
+        price_terms = verify_terms(order, plan, assignments)
+    elif discounted:
+        from .precise_discount import verify_terms
+
+        price_terms = verify_terms(order, plan, assignments)
     from .precise_prestart_handoff import verified_versions
     all_shares = list(plan.shares.select_related('income_transaction__wallet', 'provider_account', 'handoff',
                                                 'transfer_event').order_by('assignment_id', 'version'))
@@ -258,9 +275,10 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     fixed_order = any(share.commission_type == 'FIXED' for share in shares.values())
     for row in assignments:
         share = shares[row.pk]
-        base = convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units)
+        base = (price_terms['original_coin_hundredths'] if discounted else
+                convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units))
         fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if row.commission_type == 'FIXED' else 0
-        provider_income = (vip_terms['provider_coin_hundredths'] if vip_terms else
+        provider_income = (price_terms['provider_coin_hundredths'] if price_terms else
                            compute_provider_income(base, share.commission_type, share.commission_rate, fixed))
         if (row.released_at or row.commission_type != share.commission_type or row.settlement_base * count != order.amount
                 or (row.provider_id, row.provider_account_id, row.provider_business_cycle, row.commission_rate, base)
@@ -299,8 +317,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
             income_cycles[tx.pk] = share.provider_business_cycle
-            if commissioned_completion and tx.created_at < share.posted_at:
-                raise SettlementError('预约小时单陪玩到账早于成熟时点')
+            if (commissioned_completion or discounted) and tx.created_at < share.posted_at:
+                raise SettlementError('陪玩收益实际到账早于成熟时点')
             if fixed_order:
                 from wallet.models import PreciseEarningsDeposit, RefundDepositIncomeApplication
                 if (tx.created_at < share.posted_at
@@ -349,7 +367,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if plan.finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                or ((fixed_order or commissioned_completion) and tx.created_at < plan.finalized_at)):
+                or ((fixed_order or commissioned_completion or discounted) and tx.created_at < plan.finalized_at)):
             raise SettlementError('已入账门店收益流水待核对')
         credits.add(tx.pk)
     elif tx:

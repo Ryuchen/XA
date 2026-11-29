@@ -59,6 +59,7 @@ def _original_terms(order, plan, share):
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or DirectPaymentIntent.objects.filter(order=order).exists()
             or plan.finalized_at or plan.shop_transaction_id or plan.vip_discount_terms is not None
+            or plan.discount_terms is not None
             or units != COIN_HUNDREDTHS or plan.paid_amount != paid
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or payment.wallet.user_id != order.customer_id or payment.wallet.account_id != order.customer_account_id

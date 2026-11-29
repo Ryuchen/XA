@@ -17,7 +17,10 @@ CANCELLATION_MARKER = 'platform_fee_cancellation'
 
 def _marker(order, refund):
     credit = refund.customer_transaction
-    return {'version': 1, 'sources': original_source_rows(order), 'credit': None if not credit else {
+    sources = original_source_rows(order)
+    if order.funding_terms is not None:
+        sources = order.funding_terms.get('sources')
+    return {'version': 1, 'sources': sources, 'credit': None if not credit else {
         'id': credit.pk, 'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
         'created_at': credit.created_at.isoformat(),
     }}
@@ -25,13 +28,17 @@ def _marker(order, refund):
 
 def _supported_order(order):
     snapshot = getattr(order, 'default_points_snapshot', None)
+    plan = getattr(order, 'precise_settlement', None)
+    default_principal = (order.funding_terms is None and snapshot and snapshot.sources.exists()
+                         and not snapshot.sources.exclude(kind='PREPAID').exists())
+    from engagement.selected_funding_precision import uses_precise_funding
+    selected_discount = plan and plan.discount_terms is not None and uses_precise_funding(order)
     return (order.status == order.Status.CANCELLED and order.payment_status == order.PaymentStatus.REFUNDED
             and not order.in_service_at and not order.settled_at and order.amount > 0
             and not order.is_gift_snapshot and not order.experience_kind and not order.source_order_id
             and not hasattr(order, 'reservation') and not hasattr(order, 'direct_payment')
             and not hasattr(order, 'platform_subsidy') and not hasattr(order, 'points_redemption')
-            and order.funding_terms is None and snapshot and snapshot.sources.exists()
-            and not snapshot.sources.exclude(kind='PREPAID').exists()
+            and (default_principal or selected_discount)
             and not order.addon_intents.filter(payment__isnull=False).exists())
 
 
@@ -39,7 +46,12 @@ def _verify_return(order, refund):
     if not _supported_order(order) or not refund.operator_account_id:
         raise ValidationError('未履约全额返款凭证待核对')
     actor = refund.operator_account
+    from .precise_discount import verify_prestart_return
+    verify_prestart_return(order, refund)
     if actor.account_type == 'STAFF':
+        if order.funding_terms is not None:
+            from .legacy_funding_refunds import verify_posted
+            return verify_posted(refund)
         return verify_staff_prestart_refund(refund, order, include_legacy=True)
     if (actor.account_type != 'BOSS' or actor.pk != order.customer_account_id or not refund.client_request_id
             or order.status_logs.filter(action='START').exists() or order.work_stints.filter(started_at__isnull=False).exists()):
@@ -76,7 +88,7 @@ def record_full_cancellation(order):
     original = _original_order_basis(order)
     try:
         _verify_return(order, refund)
-    except (ValidationError, CancellationReceiptUnavailable, ValueError):
+    except (ValidationError, CancellationReceiptUnavailable, SettlementError, ValueError):
         net = None
     else:
         net = 0 if original is not None else None
@@ -94,7 +106,7 @@ def accrued_cancellation_amount(fee):
         return None
     try:
         credit = _verify_return(order, refund)
-    except (ValidationError, CancellationReceiptUnavailable, ValueError):
+    except (ValidationError, CancellationReceiptUnavailable, SettlementError, ValueError):
         return None
     if (credit.created_at != fee.settled_at or set(order.transactions.filter(
             tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS).values_list('pk', flat=True)) != {fee.payment_id}):

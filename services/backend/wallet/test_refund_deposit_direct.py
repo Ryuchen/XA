@@ -1,11 +1,13 @@
 """Direct deposit liability used by a refund; all business data are isolated."""
 import os
+from datetime import timedelta
 from unittest.mock import patch
 from unittest import skipUnless
 
 from django.conf import settings
 from django.test import override_settings
-from django.test import TestCase
+from django.test import TestCase, skipUnlessDBFeature
+from django.utils import timezone
 from rest_framework.test import APITestCase
 from stores.db import transaction
 
@@ -80,6 +82,38 @@ class DirectRefundDepositTest(APITestCase):
                                              operator=self.operator, operator_account=self.operator_account)
         self.profile.refresh_from_db()
         self.assertEqual((another.remaining, self.profile.deposit_paid), (100, 9900))
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_repayment_uses_the_store_time_when_the_application_clock_is_behind(self):
+        from common.mysql_test_support import mysql_settlement_time
+        from orders.services import _credit_wallet
+        from wallet.models import RefundDepositIncomeApplication
+        from wallet.settlement_clocks import sample
+
+        with transaction.atomic():
+            deficit = self.charge()
+        for wallet in (self.wallet, get_platform_wallet()):
+            wallet.refresh_from_db()
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        posted_at = timezone.now() + timedelta(minutes=1)
+        with transaction.atomic(), mysql_settlement_time(posted_at):
+            clock = sample()
+            with patch('django.utils.timezone.now', return_value=posted_at - timedelta(seconds=30)):
+                income = _credit_wallet(order=self.order, amount=3005, tx_type=Transaction.TxType.INCOME,
+                    remark=f'订单收入：{self.order.order_no}', event='order.settle.provider', trace_id='deposit-clock',
+                    account_id=self.account.pk, user_id=self.provider.pk, log_after_commit=True,
+                    coin_units_per_coin=100, posting_clock=clock)
+                profile = type(self.profile).objects.select_for_update().get(pk=self.profile.pk)
+                self.assertEqual(apply_released_income(source=income, profile=profile, wallet=income.wallet, now=clock), 2000)
+        application = RefundDepositIncomeApplication.objects.get(source_transaction=income)
+        repayment = application.repayments.get()
+        self.assertEqual(income.created_at, clock.at)
+        self.assertEqual((application.created_at, repayment.created_at, repayment.provider_transaction.created_at,
+                          repayment.store_transaction.created_at), (clock.at,) * 4)
+        deficit.refresh_from_db()
+        self.assertEqual((deficit.remaining, deficit.closed_at), (0, clock.at))
 
     def test_unverified_historical_deposit_and_store_shortage_are_rejected(self):
         self.profile.deposit_paid = 10001; self.profile.save(update_fields=['deposit_paid'])

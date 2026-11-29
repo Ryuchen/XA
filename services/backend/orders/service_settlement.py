@@ -317,6 +317,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                     and profile.deposit_paid < profile.effective_deposit_required)):
                 raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
+    discount_clock = clock if precision and precision.discount_terms is not None else None
     completion_refund = order.refund_records.get() if completion_return else None
     zero_completion = completion_refund and order.payment_status == order.PaymentStatus.REFUNDED
     for row, user_id, account_id, amount in eligible:
@@ -328,13 +329,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         income = _credit_wallet(order=order, amount=posted_amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no}', event='order.settle.provider', trace_id=trace_id,
             user_id=user_id, account_id=account_id, coin_units_per_coin=units, log_after_commit=bool(precision),
-            allow_legacy_wallet_conversion=allow_conversion)
+            allow_legacy_wallet_conversion=allow_conversion, posting_clock=discount_clock)
         if share and share.commission_type == 'FIXED':
             if income:
                 transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet), robust=True)
         else:
             hold_provider_income(income, profile=profile, hold_hours=0,
-                deposit_percent=order.service_deposit_percent, apply_without_hold=True,
+                deposit_percent=order.service_deposit_percent, apply_without_hold=True, now=discount_clock,
                 allow_precise_earnings_deposit=share is not None and not completion_return,
                 allow_precise_refund_deposit=account_id in recovery_accounts)
         if share:
@@ -381,7 +382,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         shop = _credit_wallet(order=order, amount=current_shop + main_deduction if precision else current_shop,
             tx_type=Transaction.TxType.SHOP_INCOME, remark=f'平台收入：{order.order_no}',
             event='order.settle.platform', trace_id=trace_id, platform=True, coin_units_per_coin=units,
-            log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion)
+            log_after_commit=bool(precision), allow_legacy_wallet_conversion=legacy_wallet_conversion,
+            posting_clock=discount_clock)
         if precision:
             record_clock(order, 'PRECISE_ORDER', precision.pk, 'FINALIZE', clock)
             precision.shop_transaction = shop
@@ -402,11 +404,11 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                                                     multiple=len(addon.lines) > 1))
         order.settled_at = now
         order.save(update_fields=['settled_at'])
+        if precision and (discount_clock or any(share.commission_type == 'FIXED' for share in precise_shares.values())):
+            verify_plan(order, precision, rows, clock=clock)
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
                              prior_refund=completion_refund)
-        if precision and any(share.commission_type == 'FIXED' for share in precise_shares.values()):
-            verify_plan(order, precision, rows, clock=clock)
         from engagement.services import award_order_points
         award_order_points(order)
         log_values = dict(account_id=getattr(operator_account, 'pk', None),
