@@ -365,6 +365,7 @@ def verify_execution(execution):
     burden_units = terms_unit(proposal.precise_basis)
     exact = exact_terms(proposal.precise_basis)
     from .precise_team_negotiation import covers_both_seats
+    from .precise_team_recovery import needs_team_recovery
     exact_person = exact if not covers_both_seats(proposal.precise_basis) else None
     if [row.account_id for row in rows] != sorted(terms):
         raise ValidationError('协商退款陪玩承担记录不完整')
@@ -402,7 +403,7 @@ def verify_execution(execution):
             from wallet.models import get_platform_wallet
             from wallet.refund_deposit import _verify_direct_deficit
             try:
-                if mixed_full:
+                if mixed_full or needs_team_recovery(proposal.precise_basis):
                     # Deposit replenishment holds the system wallet before the deficit.
                     _verify_direct_deficit(deficit, deficit.source_store_transaction.wallet,
                                            lock=False, mixed_origin_already_verified=True)
@@ -526,6 +527,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
+    from .precise_team_recovery import WALLET_EVIDENCE, capture_wallets, needs_team_recovery
+    team_recovery = needs_team_recovery(proposal.precise_basis)
     full_wallet_key = full_refund_wallet_key(proposal.precise_basis)
     selected_principal = precise and proposal.precise_basis.get('selected_principal')
     discount = precise and proposal.precise_basis.get('ordinary_discount')
@@ -588,7 +591,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             'retained':term['retained_units'] if term else income,
             'settled':bool(assignment.settled_at),
             **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
-    if book_enabled or full_wallet_key or discount:
+    if book_enabled or full_wallet_key or discount or team_recovery:
         operator = current_refund_staff(operator)
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, capture_refund_funding, verify_refund_source_allocations
     if discount and SHORTFALL_KEY in discount:
@@ -685,6 +688,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     execution = NegotiationExecution.objects.create(proposal=proposal, refund=refund, customer_transaction=customer_tx,
         operator=operator, terms_hash=proposal.terms_hash, allocation_hash=_allocation_hash(allocations), accepted_at=proposal.accepted_at,
         rounding_to_store_units=plan['calculation']['rounding_to_store_units'])
+    if team_recovery:
+        refund.benefit_effects[WALLET_EVIDENCE] = capture_wallets(execution, plan['providers'])
     if transfer_snapshot:
         from .negotiation_transfer_evidence import persist_locked
         persist_locked(execution, transfer_snapshot)

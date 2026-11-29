@@ -120,7 +120,7 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
 
             verify_precise_refund_report(order, assignment, report, clock)
             wallet = get_wallet(account_id=account_id, user_id=user_id, for_update=True, create=False, bind_missing=False)
-            if (not wallet or not wallet.is_active or not precise_cash_deposit_ready(profile)
+            if (not wallet or not wallet.is_active or share.retained_income and not precise_cash_deposit_ready(profile)
                     or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (account_id, user_id, units)
                     or assignment.provider_business_cycle != assignment.provider_account.business_cycle):
                 raise SettlementError('追加协商的百分位钱包、押金或账号周期待核对')

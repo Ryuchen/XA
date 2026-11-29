@@ -58,6 +58,12 @@ def releases_funding_after_partial_refund(basis):
 
 
 def cash_deposit_recovery_allowed(order, basis):
+    from .precise_team_recovery import needs_team_recovery
+
+    if needs_team_recovery(basis):
+        from .staff_grab_funding import marked
+
+        return order.required_provider_count == 2 and marked(order)
     full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
     if not full:
         return False
@@ -387,7 +393,7 @@ def _exact_credit(tx, order, kind, amount, earliest):
                 and not tx.reversal_of_id and not tx.reversals.exists())
 
 
-def _verify_full_wallet(execution, share, recovery, evidence):
+def _verify_full_wallet(execution, share, recovery, evidence, *, verify_deficit_set=True):
     from wallet.models import Wallet
 
     if not isinstance(evidence, dict) or type(evidence.get('wallet_id')) is not int:
@@ -403,7 +409,7 @@ def _verify_full_wallet(execution, share, recovery, evidence):
             or share.deposit_deduction != recovery - share.wallet_deduction
             or debit and (debit.wallet_id != wallet.pk or debit.balance_before != before
                           or debit.balance_after != before - share.wallet_deduction)
-            or set(execution.refund.deposit_deficits.values_list('pk', flat=True))
+            or verify_deficit_set and set(execution.refund.deposit_deficits.values_list('pk', flat=True))
                 != ({share.deposit_deficit_id} if share.deposit_deduction else set())):
         raise ValidationError('优惠订单全退的可用余额或押金承担待核对')
 
@@ -412,7 +418,8 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
-    from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats, verify_team_funding_posted
+    from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats, staff_team_basis, verify_team_funding_posted
+    from .precise_team_recovery import WALLET_EVIDENCE, verify_recovery
     exact = exact_terms(proposal.precise_basis)
     team = proposal.precise_basis.get('team') if isinstance(proposal.precise_basis, dict) else None
     link = None
@@ -458,9 +465,12 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
             or (effects.get(ORDINARY_DISCOUNT_REFUND_VERSION) != discount['version'] if discount
                 else ORDINARY_DISCOUNT_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
+    if WALLET_EVIDENCE in effects and not staff_team_basis(basis):
+        raise ValidationError('原退款存在未核对的双陪承担凭证')
     if link:
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
-                or any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
+                or CASH_DEPOSIT_RECOVERY_VERSION in effects and not staff_team_basis(basis)
+                or any(key in effects for key in (REFUND_FUNDING_KEY,
                                                    VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
                                                    STAFF_GRAB_FULL_WALLET_EVIDENCE))):
             raise ValidationError('双陪第二次退款的资金状态待核对')
@@ -469,9 +479,9 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
         return tx
     if covers_both_seats(basis):
         from .precise_team_negotiation import verify_both_seats_money
-        if any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
-                                          VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
-                                          STAFF_GRAB_FULL_WALLET_EVIDENCE)):
+        if (CASH_DEPOSIT_RECOVERY_VERSION in effects and not staff_team_basis(basis)
+                or any(key in effects for key in (REFUND_FUNDING_KEY, VIP_RENEWAL_FULL_WALLET_EVIDENCE,
+                                                  ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE, STAFF_GRAB_FULL_WALLET_EVIDENCE))):
             raise ValidationError('双陪同单退款的资金范围待核对')
         verify_both_seats_money(order, execution, basis)
         verify_team_funding_posted(order, execution)
@@ -479,6 +489,8 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
     if team:
         settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
         verify_team_funding_posted(order, execution)
+        if staff_team_basis(basis):
+            verify_recovery(execution, shares)
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     wallet_key = full_refund_wallet_key(basis)
     wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
@@ -633,10 +645,19 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
 def verify_mixed_full_deposit_origin(deficit):
     from .models import NegotiationExecution
     from .precise_discount_funding import recorded
+    from .staff_grab_funding import marked as paid_by_staff
 
     refund = deficit.refund
     execution = NegotiationExecution.objects.filter(refund=refund).select_related(
         'proposal__case', 'customer_transaction__wallet').first()
+    from .precise_team_recovery import WALLET_EVIDENCE, needs_team_recovery, verify_deposit_origin
+    if ((refund.order.required_provider_count == 2 and paid_by_staff(refund.order))
+            or (isinstance(refund.benefit_effects, dict) and WALLET_EVIDENCE in refund.benefit_effects)
+            or (execution and needs_team_recovery(execution.proposal.precise_basis))):
+        if not execution or not needs_team_recovery(execution.proposal.precise_basis):
+            raise ValidationError('双陪原押金承担缺少执行记录')
+        verify_deposit_origin(execution, deficit)
+        return
     marked = (isinstance(refund.benefit_effects, dict)
               and refund.benefit_effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) == 3)
     signed = execution and is_mixed_full_refund(execution.proposal.precise_basis)

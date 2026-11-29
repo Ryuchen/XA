@@ -210,10 +210,11 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         provider_terms = []
         for seat in sorted(seats, key=lambda row: row['account_id']):
             charge = convert_coin_units(burden.amounts[seat['assignment_id']], LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-            if charge > seat['income']:
+            if not staff and charge > seat['income']:
                 raise ValidationError('双陪退款须由两席各自的原待结收益承担')
             provider_terms.append({'account_id': seat['account_id'], 'original_income_units': seat['income'],
-                'retained_units': seat['income'] - charge, 'additional_units': 0, 'burden_units': charge})
+                'retained_units': max(0, seat['income'] - charge),
+                'additional_units': max(0, charge - seat['income']), 'burden_units': charge})
         return {**common, 'scope': list(scope),
             'team': {'version': 3, 'seats': seats, 'customer_business_cycle': order.business_cycle,
                 'provider_terms': provider_terms, 'rounding_to_store_units': burden.rounding_to_store_units, **staff_terms},
@@ -221,7 +222,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 'retained_income': sum(row['retained_units'] for row in provider_terms),
                 'refund_hundredths': returned, **revision}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
-    if not affected or returned > affected['income']:
+    if not affected or not staff and returned > affected['income']:
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     if staff:
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
@@ -234,7 +235,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     return {**common, 'share_id': affected['share_id'], 'scope': scope[0],
             'team': team,
             'partial_refund': {'commission_rate': affected['rate'], 'provider_income': affected['income'],
-                'shop_income': plan.shop_income, 'retained_income': affected['income'] - returned,
+                'shop_income': plan.shop_income, 'retained_income': max(0, affected['income'] - returned),
                 'refund_hundredths': returned, **revision}}
 
 
@@ -295,10 +296,13 @@ def projected_ledger(order, previous, execution):
     baseline = {'coin_units_per_coin': COIN_HUNDREDTHS, 'previous': round_facts(previous),
                 'current': round_facts(execution), 'previous_retained_units': first['retained_income'],
                 'current_retained_units': second['retained_income'], 'store_income_units': second['shop_income']}
+    recovered = sum(item['additional_units'] for receipt in (previous, execution) for item in receipt.proposal.provider_terms)
     if (first['shop_income'] != second['shop_income'] or
-            max(0, paid - first['refund_hundredths'] - second['refund_hundredths']) + required !=
+            max(0, paid - first['refund_hundredths'] - second['refund_hundredths']) + required + recovered !=
             baseline['previous_retained_units'] + baseline['current_retained_units'] + baseline['store_income_units']):
         raise ValidationError('双陪两次协商后的净额待核对')
+    if recovered:
+        baseline['recovered_hundredths'] = recovered
     baseline['inviter_income_units'] = 0
     return baseline
 
@@ -360,6 +364,7 @@ def verify_linked_money(order, link):
     from wallet.settlement_clocks import receipt, require_clock, verify
     from .negotiation_settlement import _verify_settled_assignment
     from .precise_negotiation import _exact_credit
+    from .precise_team_recovery import verify_recovery
 
     first, second = link.previous, link.execution
     if (first.finalized_at or first.shop_transaction_id or second.finalized_at != order.settled_at
@@ -367,7 +372,7 @@ def verify_linked_money(order, link):
             or order.consumption_confirmed_at and not second.finalized_at):
         raise ValidationError('双陪两次协商的整单结算状态待核对')
     expected_transactions = {second.proposal.precise_basis.get('payment_id')}
-    last = second.customer_transaction
+    last_id = second.customer_transaction_id
     for this in (first, second):
         tx, refund = this.customer_transaction, this.refund
         basis = this.proposal.precise_basis
@@ -381,10 +386,15 @@ def verify_linked_money(order, link):
                    (refund.customer_transaction_id, basis.get('wallet_id'), this.operator_id, refund.operator_id)
                 or not share or share.account_id != basis['scope'] or this.shares.count() != 1
                 or this.unaffected_report_evidence or this.inviter_transaction_id or this.rounding_transaction_id
-                or this.rounding_to_store_units or refund.recovered_amount or share.wallet_deduction or share.deposit_deduction
+                or this.rounding_to_store_units
+                or not staff_team_basis(basis) and (refund.recovered_amount or share.wallet_deduction or share.deposit_deduction)
                 or refund.recovered_coin_units_per_coin != COIN_HUNDREDTHS):
             raise ValidationError('双陪两轮实际返款或陪玩承担待核对')
         expected_transactions.add(tx.pk)
+        if staff_team_basis(basis):
+            debits = verify_recovery(this, [share])
+            expected_transactions.update(debits)
+            last_id = max(last_id, *debits) if debits else last_id
         if share.settled_at:
             if (not second.termination_processed_at or share.settled_at < second.termination_processed_at
                     or second.finalized_at and share.settled_at > second.finalized_at):
@@ -392,8 +402,7 @@ def verify_linked_money(order, link):
             _verify_settled_assignment(order, this, share.assignment, share, share.settled_report)
             if share.income_transaction_id:
                 expected_transactions.add(share.income_transaction_id)
-                if share.income_transaction.pk > last.pk:
-                    last = share.income_transaction
+                last_id = max(last_id, share.income_transaction_id)
         elif second.finalized_at or share.income_transaction_id or share.assignment.settled_at:
             raise ValidationError('双陪两轮的逐席成熟状态待核对')
     if second.finalized_at:
@@ -401,7 +410,7 @@ def verify_linked_money(order, link):
         amount = link.projected_ledger['store_income_units']
         if (bool(shop) != bool(amount) or shop and (
                 not _exact_credit(shop, order, Transaction.TxType.SHOP_INCOME, amount, second.finalized_at)
-                or shop.pk <= last.pk or shop.wallet.account_id or not shop.wallet.user_id
+                or shop.pk <= last_id or shop.wallet.account_id or not shop.wallet.user_id
                 or shop.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME)):
             raise ValidationError('双陪两轮的门店结算流水待核对')
         verify(order, 'PRECISE_REFUND', second.pk, 'FINALIZE', second.finalized_at, require_clock())
@@ -529,6 +538,7 @@ def verify_both_seats_money(order, execution, basis):
     from django.conf import settings
     from wallet.settlement_clocks import receipt, require_clock, verify
     from .precise_negotiation import _exact_credit
+    from .precise_team_recovery import verify_recovery
 
     refund, tx = execution.refund, execution.customer_transaction
     team = basis['team']
@@ -537,7 +547,7 @@ def verify_both_seats_money(order, execution, basis):
     shares = list(execution.shares.select_related('assignment').order_by('account_id'))
     if (len(shares) != 2 or execution.proposal.provider_terms != terms
             or execution.rounding_to_store_units != team['rounding_to_store_units']
-            or refund.recovered_amount or refund.deposit_deficits.exists()
+            or not staff_team_basis(basis) and (refund.recovered_amount or refund.deposit_deficits.exists())
             or refund.recovered_coin_units_per_coin != COIN_HUNDREDTHS or execution.inviter_transaction_id
             or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
             or execution.finalized_at != order.settled_at or (order.consumption_confirmed_at and not execution.finalized_at)
@@ -552,11 +562,13 @@ def verify_both_seats_money(order, execution, basis):
         if (share.account_id != seat['account_id'] or share.assignment_id != seat['assignment_id']
                 or share.coin_units_per_coin != COIN_HUNDREDTHS or share.original_income != seat['income']
                 or share.retained_income != term['retained_units']
-                or share.burden != term['burden_units'] or share.pending_deduction != share.burden
-                or share.wallet_deduction or share.wallet_transaction_id or share.deposit_deduction or share.deposit_deficit_id):
+                or share.burden != term['burden_units']
+                or not staff_team_basis(basis) and (share.pending_deduction != share.burden or share.wallet_deduction
+                    or share.wallet_transaction_id or share.deposit_deduction or share.deposit_deficit_id)):
             raise ValidationError('双陪同单逐席退款承担待核对')
     income_ids = verified_posted_ids(order, execution, shares)
-    ledger_ids = {basis['payment_id'], tx.pk, *income_ids}
+    recovery_ids = verify_recovery(execution, shares) if staff_team_basis(basis) else set()
+    ledger_ids = {basis['payment_id'], tx.pk, *income_ids, *recovery_ids}
     if execution.finalized_at:
         rounding = convert_coin_units(execution.rounding_to_store_units, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         store_entries = ((execution.shop_transaction, basis['partial_refund']['shop_income'], f'平台收入：{order.order_no}'),
@@ -564,7 +576,7 @@ def verify_both_seats_money(order, execution, basis):
         for credit, amount, remark in store_entries:
             if (bool(credit) != bool(amount) or credit and (not _exact_credit(
                     credit, order, Transaction.TxType.SHOP_INCOME, amount, execution.finalized_at)
-                    or credit.pk <= max({tx.pk, *income_ids}) or credit.remark != remark
+                    or credit.pk <= max({tx.pk, *income_ids, *recovery_ids}) or credit.remark != remark
                     or credit.wallet.account_id or not credit.wallet.user_id
                     or credit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME)):
                 raise ValidationError('双陪门店抽成或独立取整流水待核对')
