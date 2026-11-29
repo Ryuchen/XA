@@ -79,10 +79,24 @@ def guard_main_settlement(order):
         raise SettlementError('加购资金尚未纳入整单结算，请先核对')
 
 
-def verify_order_debit_links(order, *, table_exists, lock=False):
+def addon_payment_period(*, end, start=None):
+    scope = Q(paid_at__lt=end) | Q(buyer_transaction__created_at__lt=end)
+    if start is not None:
+        scope = (Q(paid_at__gte=start, paid_at__lt=end)
+                 | Q(buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end))
+    return scope
+
+
+def verify_order_debit_links(order, *, table_exists, lock=False, before=None):
     """Do not describe an orphaned successful debit as an unpaid intent."""
     debits_query = _debit_evidence(order)
     receipts_query = OrderAddonPayment.objects.filter(intent__order=order) if table_exists else None
+    if before is not None:
+        debits_query = debits_query.filter(created_at__lt=before)
+        if receipts_query is not None:
+            receipts_query = receipts_query.filter(addon_payment_period(end=before))
+            if receipts_query.filter(paid_at__gte=before).exists():
+                raise ValidationError('加购原付款与实际扣款跨经营截止时间')
     if lock:
         if not transaction.get_connection().in_atomic_block:
             raise RuntimeError('加购付款核对必须在订单事务中进行')
@@ -93,6 +107,22 @@ def verify_order_debit_links(order, *, table_exists, lock=False):
     receipts = set(receipts_query.values_list('buyer_transaction_id', flat=True)) if receipts_query is not None else set()
     if debits != receipts:
         raise ValidationError('加购支付流水与凭证不一致，请联系门店核对')
+
+
+def unlinked_addon_debit_orders(start, end):
+    prefix, suffix = '订单 ', ' 加购支付'
+    debits = Transaction.objects.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+        order__isnull=True, amount__lt=0, reversal_of__isnull=True, created_at__gte=start, created_at__lt=end,
+        remark__startswith=prefix, remark__endswith=suffix).exclude(
+            pk__in=OrderAddonPayment.objects.values('buyer_transaction_id'))
+    owners = defaultdict(set)
+    for remark, account, user in debits.values_list('remark', 'wallet__account_id', 'wallet__user_id'):
+        owners[remark.removeprefix(prefix).removesuffix(suffix)].add((account, user))
+    orders = Order.objects.filter(order_no__in=owners, direct_payment__isnull=True).values_list(
+        'pk', 'order_no', 'customer_account_id', 'customer_id')
+    return {pk for pk, number, account, user in orders if any(
+        (wallet_account == account if account else wallet_user == user)
+        for wallet_account, wallet_user in owners[number])}
 
 
 def _authorization(actor, intent):
@@ -447,7 +477,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, re
                 if (following.case_id != refund.proposal.case_id or not next_opened_at or next_opened_at <= refund.created_at
                         or following.case_request_id == refund.proposal.case_request_id):
                     raise ValidationError('百分位加购退款的售后轮次待核对')
-            verify_refund_episode(payment, refund, next_opened_at=next_opened_at)
+            verify_refund_episode(payment, refund, next_opened_at=next_opened_at, refund_as_of=refund_as_of)
             original = _source_plan(payment, refund.amount, original_allocations=rows, returned=refunded_actual)
             if refund.proposal.source_plan != original:
                 raise ValidationError('百分位加购退款的原本金批次待核对')

@@ -22,25 +22,25 @@ def applies_to_run(run):
             or (isinstance(run.ordinary_refund_snapshot, dict) and run.ordinary_refund_snapshot.get('kind') == KIND))
 
 
-def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=False):
+def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=None, payments=None, write=False):
     from stores.platform_pass_repayment import RepaymentError
     from .addon_payment import verify_order_debit_links, verify_receipt
-    from .precise_addon import _hundredths, mixed_refund_movements
+    from .precise_addon import _hundredths, mixed_refund_movements, verify_multi_refund_links
     from .precise_discount_funding_release import verified_original_allocation
     from .points_addon_receipt_usage import digest
 
-    order = payment.intent.order
-    payments = funding_group(order)
+    if payments is None:
+        payments = funding_group(order)
     if refund_as_of is not None:
         cutoff = refund_as_of - timedelta(microseconds=1)
-    if payment.pk not in {row.pk for row in payments}:
+    if payment_id is not None and payment_id not in {row.pk for row in payments}:
         raise ValidationError('缺少原混合加购补资凭证')
-    verify_order_debit_links(order, table_exists=True)
+    verify_order_debit_links(order, table_exists=True, before=refund_as_of)
     terms = {}
     for paid in payments:
         verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of)
         terms[paid.pk] = group_share(paid)
-    main_terms = next(terms[row.pk] for row in payments if has_funding_terms(row))
+    main_terms = next((terms[row.pk] for row in payments if has_funding_terms(row)), None)
     sources = {row.pk: row.benefit_terms[TERMS if has_funding_terms(row) else PRINCIPAL_SOURCES] for row in payments}
     purchases_digest = digest([[row.pk, sources[row.pk]] for row in payments]) if len(payments) > 1 else None
     refunds = order.addon_refunds.select_related('payment', 'proposal', 'buyer_transaction').order_by('buyer_transaction_id')
@@ -54,6 +54,12 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
     if not refunds and through is None and refund_as_of is None:
         return 0, None
     allocations = list(order.service_funding_allocations.order_by('pk').select_related('receipt'))
+    if main_terms is None:
+        verify_multi_refund_links(order, cutoff=cutoff)
+        if refunds or any(row.created_at < refund_as_of for row in allocations):
+            raise ValidationError('经营截止前的补资或退款缺少原混合加购付款')
+        _verify_period_usage(order, allocations, (), before=refund_as_of)
+        return 0, None
     prior = {row.pk: 0 for row in allocations}
     checked = None
     checked_runs = []
@@ -116,20 +122,39 @@ def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=Fal
 
 
 def released_amount(payment, *, cutoff=None):
-    return _history(payment, cutoff=cutoff)[0]
+    return _history(payment.intent.order, payment_id=payment.pk, cutoff=cutoff)[0]
 
 
 def verify_run(run, *, cutoff=None):
     if not run.refund_id:
         raise ValidationError('加购补资释放缺少原退款')
-    _, checked = _history(run.refund.payment, through=run.refund, cutoff=cutoff)
+    _, checked = _history(run.refund.order, payment_id=run.refund.payment_id, through=run.refund, cutoff=cutoff)
     if checked.pk != run.pk:
         raise ValidationError('加购补资释放与原退款不一致')
     return checked
 
 
-def verify_reporting_history(payment, *, before):
-    _history(payment, refund_as_of=before)
+def verify_reporting_history(order, *, before, plan=None):
+    from .precise_addon import _original_provider
+    from .precise_addon_store_funding import verify_main_payment
+    from .precise_settlement_models import OrderPreciseSettlement
+
+    if plan is None:
+        plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
+    if plan is None:
+        raise ValidationError('混合加购缺少原百分位主单付款')
+    payments = funding_group(order, before=before)
+    try:
+        verify_main_payment(order, plan)
+        for paid in payments:
+            if (paid.buyer_transaction.wallet_id != plan.payment.wallet_id
+                    or paid.buyer_transaction.created_at < plan.payment.created_at):
+                raise SettlementError('加购原付款与主单钱包或时点不符')
+            _original_provider(order, paid.intent, plan, own_funding=True)
+    except SettlementError as exc:
+        raise ValidationError(str(exc)) from exc
+    _history(order, refund_as_of=before, payments=payments)
+    return payments
 
 
 def _verify_period_usage(order, allocations, runs, *, before):
@@ -193,7 +218,7 @@ def release_facts(row):
 def record(refund):
     from users.receipt_usage_ledger import append_locked
 
-    _, run = _history(refund.payment, through=refund, write=True)
+    _, run = _history(refund.order, payment_id=refund.payment_id, through=refund, write=True)
     try:
         for row in run.releases.select_related('allocation').order_by('allocation__receipt_id', 'pk'):
             kind, key, request, amount, digest = release_facts(row)

@@ -48,13 +48,17 @@ def funded_refund_payment(payment):
     return has_funding_terms(payment) or funded_principal_payment(payment)
 
 
-def funding_group(order, *, payments=None):
+def funding_group(order, *, payments=None, before=None):
     if payments is None:
-        payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
-            'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
-    if (not any(has_funding_terms(row) for row in payments)
+        query = OrderAddonPayment.objects.filter(intent__order=order)
+        if before is not None:
+            from .addon_payment import addon_payment_period
+
+            query = query.filter(addon_payment_period(end=before))
+        payments = list(query.select_related('intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
+    if ((before is None and not any(has_funding_terms(row) for row in payments))
             or any(not has_funding_terms(row) and not principal_group_payment(row) for row in payments)
-            or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1):
+            or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) > 1):
         raise ValidationError('整单的混合加购原付款范围待核对')
     return payments
 
@@ -107,14 +111,33 @@ def sign(payment, terms):
     return signing.dumps(_facts(payment, terms), salt=SALT)
 
 
+def verify_main_payment(order, plan):
+    from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
+    from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
+    from .precise_settlement import _valid_credit
+
+    payment = plan.payment
+    if (plan.order_id != order.pk or plan.coin_units_per_coin != COIN_HUNDREDTHS
+            or plan.paid_amount != convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or (payment.wallet.account_id, payment.wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or not _valid_credit(payment, order_id=order.pk, amount=-plan.paid_amount,
+                                 kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
+            or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()):
+        raise SettlementError('混合加购的原主单付款待核对')
+    if uses_precise_funding(order):
+        if verify_selected_sources(order, payment)['PREPAID'] != plan.paid_amount:
+            raise SettlementError('混合加购的原主单本金来源待核对')
+    else:
+        snapshot = verify_default_principal_posting(order, payment.wallet)
+        if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
+            raise SettlementError('混合加购的原主单本金来源待核对')
+
+
 def verify(payment):
     if not isinstance(payment.benefit_terms, dict):
         raise ValidationError('加购原付款凭证待核对')
     if TERMS not in payment.benefit_terms:
         return None
-    from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
-    from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
-    from .precise_settlement import _valid_credit
     from .precise_settlement_models import OrderPreciseSettlement
 
     order = payment.intent.order
@@ -124,18 +147,9 @@ def verify(payment):
         signed = signing.loads(payment.benefit_terms[TERMS], salt=SALT)
         tx = payment.buyer_transaction
         if (not terms or signed != _facts(payment, terms) or tx.created_at != payment.paid_at
-                or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at
-                or not _valid_credit(plan.payment, order_id=order.pk, amount=-plan.paid_amount,
-                                     kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
-                or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=plan.payment_id).exists()):
+                or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at):
             raise SettlementError('混合加购的原付款或分账与补资凭证不一致')
-        if uses_precise_funding(order):
-            if verify_selected_sources(order, plan.payment)['PREPAID'] != plan.paid_amount:
-                raise SettlementError('混合加购的原主单本金来源待核对')
-        else:
-            snapshot = verify_default_principal_posting(order, plan.payment.wallet)
-            if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
-                raise SettlementError('混合加购的原主单本金来源待核对')
+        verify_main_payment(order, plan)
     except (SettlementError, ValidationError, signing.BadSignature, KeyError, TypeError, ValueError) as exc:
         raise ValidationError('混合加购的原补资凭证待核对') from exc
     return terms

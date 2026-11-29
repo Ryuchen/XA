@@ -601,7 +601,7 @@ def _mixed_pending(payment, amount, refunded_before, *, before):
     remaining = raw - addon - main
     if funded and remaining:
         supporting = []
-        for sibling in funding_group(intent.order):
+        for sibling in funding_group(intent.order, before=before):
             if sibling.pk == payment.pk:
                 continue
             verify_original_payment(sibling)
@@ -702,8 +702,9 @@ def timely_case_opening(order, opened_at):
     return bool(deadline and opened_at < deadline)
 
 
-def verify_refund_episode(payment, refund, *, next_opened_at=None):
+def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=None):
     from .addon_refund import case_opening_records
+    from .addon_payment import addon_payment_period
     from .points_service_payment import uses_native_payment
     from .precise_addon_store_funding import funded_refund_payment
 
@@ -722,10 +723,12 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None):
     if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
             and refund.provider_transaction.created_at >= matured_at)):
         raise ValidationError('混合加购退款晚于原收益成熟时点')
-    multiple = has_other_paid_addons(payment)
+    order = payment.intent.order
+    payments = OrderAddonPayment.objects.filter(intent__order=order)
+    if refund_as_of is not None:
+        payments = payments.filter(addon_payment_period(end=refund_as_of))
+    multiple = payments.exclude(pk=payment.pk).exists()
     if multiple:
-        order = payment.intent.order
-        payments = OrderAddonPayment.objects.filter(intent__order=order)
         previous = order.addon_refunds.exclude(pk=refund.pk).filter(
             Q(proposal__case_opened_at__lt=opened) | Q(created_at__lte=refund.created_at)
             | Q(buyer_transaction__created_at__lte=refund.created_at))
