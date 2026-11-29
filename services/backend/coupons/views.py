@@ -5,7 +5,10 @@ from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from wallet.book_snapshot import wallet_book_read
+from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from .models import Coupon, UserCoupon
 from .serializers import CouponSerializer, UserCouponSerializer
 
@@ -50,8 +53,21 @@ class MyCouponListView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def get(self, request):
-        from .benefits import try_grant_periodic, applies_to
-        try_grant_periodic(request.account)
+        from .benefits import try_grant_periodic
+
+        if request.account.account_type == ClubAccount.AccountType.BOSS:
+            try:
+                with transaction.atomic():
+                    admit_wallet_write()
+                    try_grant_periodic(request.account)
+            except WalletBookWritePaused:
+                pass
+        return self._list(request)
+
+    @wallet_book_read
+    def _list(self, request):
+        from .benefits import applies_to
+
         qs = UserCoupon.objects.filter(account=request.account, business_cycle=request.account.business_cycle).select_related('coupon', 'account')
 
         usable = request.query_params.get('usable')
