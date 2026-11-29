@@ -342,9 +342,10 @@ def period_revenue(start, end):
     # A refund period may not include the original add-on payment. Verify
     # that original receipt as well before recognizing its refund as revenue.
     from rest_framework.exceptions import ValidationError
-    from orders.addon_payment import requires_mixed_precise_receipt, verify_original_payment
+    from orders.addon_payment import requires_mixed_precise_receipt, verify_original_payment, verify_receipt
     from orders.addon_refund import _execution_receipt
     from orders.points_native_addon_refund import credited_amount
+    from orders.precise_addon import is_precise_team_payment
     from orders.precise_addon_funding_release import verify_reporting_history
     from orders.precise_settlement import _ordinary_service
     related_addons = {row.pk: row for row in addons}
@@ -380,6 +381,7 @@ def period_revenue(start, end):
                 or tx.status != 'SUCCESS' or not row.matches_buyer_debit_amount()
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.intent.order_id)
+    checked_team_payments = set()
     for row in addon_refunds:
         tx = row.buyer_transaction
         if (row.payment.intent.order_id != row.order_id or row.payment.buyer_transaction.created_at > row.created_at or tx.order_id is not None
@@ -388,7 +390,16 @@ def period_revenue(start, end):
                 or not (start <= tx.created_at < end)
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.order_id)
-        elif (requires_mixed_precise_receipt(row.payment) and row.order_id not in grouped_orders
+            continue
+        if row.order_id in grouped_orders or row.payment_id in checked_team_payments:
+            continue
+        if is_precise_team_payment(row.payment):
+            try:
+                verify_receipt(row.payment, refund_as_of=end)
+            except ValidationError:
+                invalid.add(row.order_id)
+            checked_team_payments.add(row.payment_id)
+        elif (requires_mixed_precise_receipt(row.payment)
               and not _execution_receipt(row.proposal, row, mixed_refund_cutoff=end - timedelta(microseconds=1))):
             invalid.add(row.order_id)
     points_orders = set(OrderPointsRedemption.objects.filter(order_id__in=ids).values_list('order_id', flat=True))

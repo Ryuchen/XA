@@ -92,7 +92,7 @@ def _cross_pending_lines(payment, amount, *, before):
         'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
     payments.sort(key=lambda row: (row.pk != payment.pk, row.pk))
     if len(payments) < 2 or any(
-            (not _principal_intent(row.intent) and not (team and row.pk == payment.pk))
+            (not team and not _principal_intent(row.intent))
             or row.coin_units_per_coin != COIN_HUNDREDTHS or (team and row.funding_required)
             or row.intent.segment_id != payment.intent.segment_id or row.intent.provider_id != payment.intent.provider_id
             or row.handovers.exists() or (before is not None and max(row.paid_at, row.buyer_transaction.created_at) >= before)
@@ -177,6 +177,7 @@ def _funded_pending_used(payment, deductions):
 
 def refund_share_income_projection(payment, deductions):
     """Project the exact balance for the refund form's legacy share fields."""
+    from .addon_payment import verify_original_payment
     from .precise_addon_store_funding import verify as verify_own_funding
 
     if funding := verify_own_funding(payment):
@@ -185,7 +186,9 @@ def refund_share_income_projection(payment, deductions):
             raise ValidationError('混合加购原待结收益不足')
         return retained // COIN_HUNDREDTHS_PER_LEGACY_UNIT
     if not _principal_intent(payment.intent):
-        raise ValidationError('百分位跨加购须沿原本金和履约段核对')
+        if not is_precise_team_payment(payment) or payment.funding_required:
+            raise ValidationError('百分位跨加购须沿原本金和履约段核对')
+        verify_original_payment(payment)
     split = original_principal_split(payment)
     original = split['provider_income'] if split else _hundredths(payment.provider_income)
     used = 0
@@ -208,8 +211,9 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
         return _mixed_pending_plan(payment, amount, refunded_before, before=before, allow_cash_deposit=allow_cash_deposit)
     split = original_principal_split(payment)
     team = is_precise_team_payment(payment)
-    team_full_refund = team and not payment.funding_required and amount == payment.intent.amount
-    multiple = (_principal_intent(payment.intent) or team_full_refund) and has_other_paid_addons(payment)
+    principal = _principal_intent(payment.intent)
+    team_pending = team and not payment.funding_required
+    multiple = (principal or team_pending) and has_other_paid_addons(payment)
     if split is None:
         if not (multiple or team):
             if (payment.coin_units_per_coin != COIN_HUNDREDTHS
@@ -250,7 +254,8 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
     if contribution and addon == raw:
         plan.update(version=3, prior_cross_deduction_id=contribution.pk,
                     addon_deductions=[[payment.pk, payment.intent.segment_id, raw]])
-    elif multiple and not contribution and addon < raw and not previously_refunded:
+    elif (multiple and not contribution and addon < raw and not previously_refunded
+          and (principal or amount == payment.intent.amount)):
         lines = _cross_pending_lines(payment, raw, before=before)
         if lines:
             plan.update(version=2, addon_pending_deduction=raw, main_pending_deduction=0, addon_deductions=lines)

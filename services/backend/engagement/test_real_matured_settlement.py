@@ -1151,11 +1151,18 @@ class MaturedSettlementRealTest(APITestCase):
         self.exercise_precise_team_addon(both_buy=True, late_returned=3000, share_pending=True,
                                         mixed_teammate=True, followup_returned=2500)
 
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_team_mixed_supporting_addon_can_refund_its_remaining_pending_income(self):
+        self.exercise_precise_team_addon(both_buy=True, late_returned=3000, share_pending=True,
+                                        mixed_teammate=True, mixed_supporting=True,
+                                        intermediate_returned=1900, followup_returned=2500)
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
     def exercise_precise_team_addon(self, *, returned=0, other_already_paid=False, both_buy=False, late_returned=0,
-                                   mixed_teammate=False, share_pending=False, followup_returned=0):
+                                   mixed_teammate=False, share_pending=False, mixed_supporting=False,
+                                   intermediate_returned=0, followup_returned=0):
         from console.payroll_calculation import month_bounds
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.platform_service_fee_period import fee_period
@@ -1193,7 +1200,7 @@ class MaturedSettlementRealTest(APITestCase):
             self.login(self.admin)
             for kind in ('GIFT', 'COMPENSATION'):
                 self.ok(self.client.post(f'/api/admin/wallets/{buyer.pk}/adjust/', {
-                    'amount': 100, 'coin_units_per_coin': 100, 'balance_kind': kind,
+                    'amount': 200 if mixed_supporting else 100, 'coin_units_per_coin': 100, 'balance_kind': kind,
                     'remark': '隔离双陪加购资金', 'client_request_id': f'team-addon-{kind.lower()}',
                 }, format='json'))
 
@@ -1203,7 +1210,7 @@ class MaturedSettlementRealTest(APITestCase):
                 self.ok(self.client.post(path + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
 
         def buy(account, *, suffix='first'):
-            mixed = mixed_teammate and account.pk != provider.pk and suffix == 'first'
+            mixed = account.pk != provider.pk and (mixed_supporting if suffix == 'second' else mixed_teammate)
             gift, compensation = (100, 100) if mixed else (0, 0)
             self.login(self.boss)
             payload = {
@@ -1214,7 +1221,8 @@ class MaturedSettlementRealTest(APITestCase):
             }
             if mixed:
                 draft = self.ok(self.client.post(path + 'addons/intents/', {
-                    **payload, 'request_id': 'isolated-team-addon-short-principal', 'gift_balance_amount': gift + 100,
+                    **payload, 'request_id': f'isolated-team-addon-short-principal-{suffix}',
+                    'gift_balance_amount': gift + 100,
                 }, format='json'))
                 self.assertFalse(draft['payment_available'], draft)
                 before = Wallet.objects.get(pk=buyer.pk).balance
@@ -1252,8 +1260,9 @@ class MaturedSettlementRealTest(APITestCase):
         def apply_refund(amount):
             self.login(self.admin)
             proposal_path = f'/api/admin/orders/{order.pk}/addons/payments/{refund_payment.pk}/refund-proposals/'
+            prior_returned = refund_payment.funding_amount(sum(refund_payment.refund_records.values_list('amount', flat=True)))
             terms = {'case_id': case['id'], 'case_request_id': opening['client_request_id'], 'create_only': True,
-                     'request_id': 'isolated-team-addon-plan', 'amount_raw': amount, 'coin_units_per_coin': 100,
+                     'request_id': opening['client_request_id'] + '-plan', 'amount_raw': amount, 'coin_units_per_coin': 100,
                      'explanation': '由该席本笔加购待结承担'}
             if not share_pending:
                 refused = self.client.post(proposal_path, {**terms, 'amount_raw': amount_raw}, format='json')
@@ -1272,7 +1281,7 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual(refund['wallet_amount'], amount)
             self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], refund)
             executions.append((execute, refund))
-            returned_sources = {'PREPAID': amount}
+            returned_sources = {'PREPAID': amount + prior_returned}
             if mixed_teammate and refund_payment == teammate_payment and amount == amount_raw:
                 returned_sources = {'PREPAID': amount - 200, 'GIFT': 100, 'COMPENSATION': 100}
             self.assertEqual(dict(refund_payment.allocations.filter(refunded_amount__gt=0)
@@ -1281,15 +1290,15 @@ class MaturedSettlementRealTest(APITestCase):
                 original_refund = refund_payment.refund_records.get()
                 self.assertEqual(dict(original_refund.earning_deductions.values_list('payment_id', 'amount')),
                                  {refund_payment.pk: addon_income, supporting_payment.pk: addon_shop})
-                self.assertEqual(supporting_payment.allocations.get().refunded_amount, 0)
+                self.assertFalse(supporting_payment.allocations.filter(refunded_amount__gt=0).exists())
                 self.assertFalse(paid.refund_earning_deductions.exists())
                 self.assertFalse(original_refund.provider_transaction_id or original_refund.deposit_deficits.exists())
             elif share_pending:
-                own_refund = refund_payment.refund_records.get()
-                prior_deduction = refund_payment.refund_earning_deductions.exclude(refund=own_refund).get()
+                own_refund = refund_payment.refund_records.get(pk=refund['refund_id'])
+                prior_deduction = refund_payment.refund_earning_deductions.get(refund__payment=teammate_payment)
                 plan = own_refund.proposal.precise_pending_plan
                 self.assertEqual((plan['version'], plan['prior_cross_deduction_id'], plan['provider_income_before']),
-                                 (3, prior_deduction.pk, addon_income - addon_shop))
+                                 (3, prior_deduction.pk, addon_income - addon_shop - prior_returned))
                 self.assertEqual(list(own_refund.earning_deductions.values_list('payment_id', 'amount')),
                                  [(supporting_payment.pk, amount)])
             self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原付款退回'}, format='json'))
@@ -1305,6 +1314,10 @@ class MaturedSettlementRealTest(APITestCase):
                 self.enterContext(self._fee_test_clock(boundary - timedelta(minutes=25)))
                 refund_payment = supporting_payment
                 opening, case = open_for(refund_payment, 'followup')
+                if intermediate_returned:
+                    apply_refund(intermediate_returned)
+                    self.enterContext(self._fee_test_clock(boundary - timedelta(minutes=20)))
+                    opening, case = open_for(refund_payment, 'final')
             if other_already_paid:
                 self.enterContext(self._fee_test_clock(boundary - timedelta(minutes=20)))
                 complete()
@@ -1370,7 +1383,7 @@ class MaturedSettlementRealTest(APITestCase):
 
         self.enterContext(self._fee_test_clock(boundary + timedelta(minutes=15)))
         if late_returned:
-            apply_refund(followup_returned or late_returned)
+            apply_refund((followup_returned or late_returned) - intermediate_returned)
             self.enterContext(self._fee_test_clock(boundary + timedelta(minutes=30)))
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()
@@ -1415,15 +1428,15 @@ class MaturedSettlementRealTest(APITestCase):
                 initial_start, _ = month_bounds(initial_month)
                 _, following_end = month_bounds(following_month)
                 early_sales = 300 + amount_raw * (2 + int(share_pending)) // 10
-                early_refund = late_returned if followup_returned else 0
-                later_refund = followup_returned or late_returned
+                early_refund = (late_returned if followup_returned else 0) + intermediate_returned
+                later_refund = (followup_returned or late_returned) - intermediate_returned
                 self.assertEqual(period_revenue(initial_start, boundary)['net_units'], early_sales - early_refund // 10)
                 self.assertEqual(period_revenue(boundary, following_end)['net_units'], -(later_refund // 10))
                 early_cost = service_payment_cost(order, initial_start, boundary)
                 later_cost = service_payment_cost(order, boundary, following_end)
                 self.assertEqual((early_cost['provider'], early_cost['gift_compensation']),
                                  (2790 + addon_income * (2 + int(share_pending)) - early_refund,
-                                  0 if followup_returned else 20))
+                                  20 * (int(mixed_supporting) + int(not followup_returned))))
                 self.assertEqual((later_cost['provider'], later_cost['gift_compensation']),
                                  (-later_refund, -20 if share_pending and not followup_returned else 0))
         self.assertEqual({fee.payment_id: fee.fee_coin_hundredths for fee in order.platform_service_fees.all()}, expected_fees)
@@ -1437,25 +1450,25 @@ class MaturedSettlementRealTest(APITestCase):
                          (1395 + addon_income * (1 + int(share_pending)) - late_returned - followup_returned if both_buy else 1395,
                           1395 + addon_income - returned,
                           210 + addon_shop * (1 + int(both_buy) + int(share_pending))
-                          - (200 if mixed_teammate and not share_pending else 0)))
+                          - 200 * (int(mixed_teammate and not share_pending) + int(mixed_supporting))))
         if mixed_teammate and share_pending:
             principal_lots = [lot for payment in (paid, teammate_payment, supporting_payment)
                               for lot in payment.allocations.filter(kind='PREPAID')]
             retained_principal = 3000 + sum(lot.amount - lot.refunded_amount for lot in principal_lots)
-            self.assertEqual(retained_principal, 9000 - followup_returned)
+            self.assertEqual(retained_principal, 9000 - followup_returned - 200 * int(mixed_supporting))
             self.assertEqual(sum(posted_balances), retained_principal)
         if late_returned:
-            refund = refund_payment.refund_records.get()
+            refund = refund_payment.refund_records.get(pk=executions[-1][1]['refund_id'])
             credit = refund.buyer_transaction
             if share_pending:
                 from console.roi_period import service_payment_cost
 
                 initial_start, _ = month_bounds(initial_month)
                 _, following_end = month_bounds(following_month)
-                early_cost = 2790 + 3 * addon_income - (late_returned if followup_returned else 0)
+                early_cost = 2790 + 3 * addon_income - (late_returned if followup_returned else 0) - intermediate_returned
+                later_cost = -((followup_returned or late_returned) - intermediate_returned)
                 self.assertEqual(service_payment_cost(order, initial_start, boundary)['provider'], early_cost)
-                self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'],
-                                 -(followup_returned or late_returned))
+                self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'], later_cost)
                 with transaction.atomic():
                     deduction = refund.earning_deductions.order_by('pk').first()
                     type(deduction).objects.filter(pk=deduction.pk).update(amount=deduction.amount + 1)
@@ -1463,6 +1476,9 @@ class MaturedSettlementRealTest(APITestCase):
                     self.assertEqual(service_payment_cost(order, initial_start, boundary)['provider'], early_cost)
                     self.assertEqual(fee_period(following_month)['pending_accrual_order_ids'], [order.pk])
                     self.assertIsNone(service_payment_cost(order, boundary, following_end))
+                    if intermediate_returned:
+                        self.assertEqual(period_revenue(initial_start, boundary)['net_units'], 710)
+                        self.assertIsNone(period_revenue(boundary, following_end)['net_units'])
                     transaction.set_rollback(True)
                 if followup_returned:
                     with self.subTest(evidence='later refund debit after a verified followup'), transaction.atomic():
@@ -1471,7 +1487,7 @@ class MaturedSettlementRealTest(APITestCase):
                             remark=f'订单 {order.order_no} 加购退款承担')
                         Transaction.objects.filter(pk=debit.pk).update(created_at=following_end)
                         self.assertEqual(fee_period(following_month)['net_coin_hundredths'], next_fee)
-                        self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'], -followup_returned)
+                        self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'], later_cost)
                         transaction.set_rollback(True)
                     with self.subTest(evidence='later unlinked purchase debit'), transaction.atomic():
                         debit = Transaction.objects.create(wallet=paid.buyer_transaction.wallet, amount=-1,
@@ -1484,7 +1500,7 @@ class MaturedSettlementRealTest(APITestCase):
                             self.assertTrue(has_later_unlinked_precise_addon_debit(order, boundary))
                             self.assertEqual(service_payment_cost(order, initial_start, boundary)['provider'], early_cost)
                             self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'],
-                                             -followup_returned)
+                                             later_cost)
                             self.assertIsNone(service_payment_cost(order, following_end, following_end + timedelta(days=31)))
                         transaction.set_rollback(True)
             with transaction.atomic():
