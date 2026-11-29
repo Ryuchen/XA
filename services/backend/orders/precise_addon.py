@@ -799,6 +799,31 @@ def timely_case_opening(order, opened_at):
     return bool(deadline and opened_at < deadline)
 
 
+def _team_refund_maturity(payment, cutoff):
+    from wallet.settlement_clocks import receipt, validate_receipt
+
+    intent = payment.intent
+    order = intent.order
+    share = order.precise_settlement.shares.select_related('assignment').filter(
+        provider_account_id=intent.provider_id, assignment__provider_account_id=intent.provider_id,
+        assignment__order=order, version=0).first()
+    if share is None:
+        raise ValidationError('双陪加购的原席位待核对')
+    clock = receipt(order, 'PRECISE_SHARE', share.pk, 'PERSON')
+    posted_at = share.posted_at
+    observations = (posted_at, share.assignment.settled_at, clock.observed_at if clock else None)
+    if not any(at is not None and (cutoff is None or at < cutoff) for at in observations):
+        return None
+    try:
+        if (not posted_at or share.assignment.settled_at != posted_at or not clock
+                or clock.observed_at != posted_at or clock.deadline_at is not None):
+            raise SettlementError('原席位和实际入账时点不一致')
+        validate_receipt(clock.clock_evidence, posted_at, None)
+    except SettlementError as exc:
+        raise ValidationError('双陪加购的逐席入账时钟待核对') from exc
+    return posted_at
+
+
 def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=None):
     from .addon_refund import case_opening_records
     from .addon_payment import addon_payment_period
@@ -819,12 +844,11 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     order = payment.intent.order
     team = is_precise_team_payment(payment)
     matured_at = order.settled_at if funded or (mixed and precise_plan) else None
-    if team and (mixed or uses_raw_deductions(precise_plan)):
-        matured_at = order.precise_settlement.shares.filter(
-            provider_account_id=payment.intent.provider_id).values_list('posted_at', flat=True).first()
+    if team:
+        matured_at = _team_refund_maturity(payment, refund_as_of)
     if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
             and refund.provider_transaction.created_at >= matured_at)):
-        raise ValidationError('混合加购退款晚于原收益成熟时点')
+        raise ValidationError('加购退款晚于原收益成熟时点')
     payments = OrderAddonPayment.objects.filter(intent__order=order)
     if refund_as_of is not None:
         payments = payments.filter(addon_payment_period(end=refund_as_of))
@@ -1098,7 +1122,8 @@ def refundable(order, payment, *, case=None):
     if uses_native_payment(order):
         from .points_native_addon import refundable as native_refundable
         return native_refundable(order, payment, case=case)
-    if order.required_provider_count == 2 and (not is_precise_team_payment(payment)
+    team = is_precise_team_payment(payment)
+    if order.required_provider_count == 2 and (not team
             or not pending_refund_deductions(payment, LEGACY_COIN_UNITS)):
         return False
     if has_other_paid_addons(payment):
@@ -1108,7 +1133,7 @@ def refundable(order, payment, *, case=None):
                 or OrderAddonPayment.objects.filter(intent__order=order).filter(
                 Q(paid_at__gt=cutoff) | Q(buyer_transaction__created_at__gt=cutoff)).exists()):
             return False
-        if _pending_scope_refunds(payment, order.addon_refunds.filter(proposal__precise_pending_plan__version=2)).exists():
+        if not team and order.addon_refunds.filter(proposal__precise_pending_plan__version=2).exists():
             try:
                 if not prior_cross_contribution(payment, before=cutoff):
                     return False
@@ -1122,7 +1147,7 @@ def refundable(order, payment, *, case=None):
         shares = verify_plan(order, plan, list(order.providers.order_by('pk')))
     except SettlementError:
         return False
-    if is_precise_team_payment(payment):
+    if team:
         own = [row for row in shares.values() if row.provider_account_id == payment.intent.provider_id]
         return len(own) == 1 and not own[0].posted_at
     return bool(shares and all(not row.posted_at for row in shares.values()))
