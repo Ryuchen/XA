@@ -531,16 +531,16 @@ test("precise escort disposal recovers only the original amount and operation", 
   }
 })
 
-test("precise store top-up recovers the original verified receipt", async () => {
+for (const units of [10, 100] as const) test(`store top-up recovers the original verified receipt at ${units} units`, async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
   persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 47 } })
   const path = "/admin/wallets/platform-topup/"
-  const original = { amount: 10, coin_units_per_coin: 100, reference: "isolated-receipt",
+  const original = { amount: 10, coin_units_per_coin: units, reference: "isolated-receipt",
     client_request_id: "precise-shop-topup" }
   const receipt = { wallet_id: 90, transaction_id: 194, balance: 213, amount: 10, reference: original.reference,
-    coin_units_per_coin: 100 }
+    coin_units_per_coin: units }
   const seen: unknown[] = []
   const fetchBefore = globalThis.fetch
   try {

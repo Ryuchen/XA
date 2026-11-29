@@ -1012,6 +1012,19 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         with store_context(right):
             wallet = get_platform_wallet()
             self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (20, 10))
+            self.assertTrue(pause_wallet_writes('isolation-book-legacy-shop-replay'))
+        self.assertEqual(clients[right.slug].post(path, receipt, format='json').data, other.data)
+        with override_settings(VIP_SAFE_BOX_SUBSIDY_ENABLED=False):
+            legacy = clients[right.slug].post(path, receipt, format='json')
+            self.assertEqual(legacy.data, other.data)
+        with store_context(right):
+            self.assertTrue(convert_live_wallets(pause_request_id='isolation-book-legacy-shop-replay')['changed'])
+            self.assertTrue(resume_wallet_writes('isolation-book-legacy-shop-replay', expected_coin_units=100))
+        self.assertEqual(clients[right.slug].post(path, receipt, format='json').data, other.data)
+        with store_context(right):
+            wallet.refresh_from_db()
+            self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (200, 100))
+            self.assertEqual(list(wallet.transactions.values_list('amount', 'coin_units_per_coin')), [(20, 10)])
 
     def test_order_payment_and_request_resolution_respect_store_book_pause(self):
         from tempfile import TemporaryDirectory

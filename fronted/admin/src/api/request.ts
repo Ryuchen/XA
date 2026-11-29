@@ -84,6 +84,7 @@ export function reviewedFundRequest<T = any>(
   const run = () => fundRequest<T>("admin", path, payload, recovery ? {
     acceptsResult: data => {
       const receipt = data as Record<string, unknown> | null
+      const units = payload.coin_units_per_coin ?? COIN_UNIT
       if (path === dispatchPath) {
         if (!receipt || !Number.isSafeInteger(receipt.id) || Number(receipt.id) <= 0 ||
             receipt.customer !== Number(payload.customer_id) || receipt.service_item !== Number(payload.service_id))
@@ -108,7 +109,8 @@ export function reviewedFundRequest<T = any>(
           Number.isSafeInteger(record.transaction_id) && Number(record.transaction_id) > 0 && Number.isSafeInteger(receipt.balance_after)
       }
       if (platformTopup) {
-        return !!receipt && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT && receipt.amount === payload.amount &&
+        return !!receipt && (units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT) &&
+          receipt.coin_units_per_coin === units && receipt.amount === payload.amount &&
           receipt.reference === payload.reference && Number.isSafeInteger(receipt.wallet_id) && Number(receipt.wallet_id) > 0 &&
           Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0 && Number.isSafeInteger(receipt.balance)
       }
@@ -147,7 +149,6 @@ export function reviewedFundRequest<T = any>(
           Number.isSafeInteger(handoff.id) && Number(handoff.id) > 0 &&
           Number.isSafeInteger(handoff.payment_id) && Number(handoff.payment_id) > 0
       }
-      const units = payload.coin_units_per_coin ?? COIN_UNIT
       return !!receipt && !!walletId && (units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT) &&
         receipt.id === walletId && receipt.coin_units_per_coin === units && Number.isSafeInteger(receipt.balance) &&
         Number.isSafeInteger(receipt.transaction_id) && Number(receipt.transaction_id) > 0
@@ -156,7 +157,7 @@ export function reviewedFundRequest<T = any>(
   if (!descriptor) return run()
   const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
   const reviewed = trackReview(path, descriptor, requestId, run,
-    recovery ? { originalPayload: payload, resume: recovery === "resume", blockLegacy: !!walletId } : undefined)
+    recovery ? { originalPayload: payload, resume: recovery === "resume", blockLegacy: !!walletId || platformTopup } : undefined)
   const resolvesKnownRefusal = disposeProfileId ||
     (recovery && (path === dispatchPath || walletId || depositProfileId || platformTopup || reservationId || handoffOrderId || transferOrderId || cancelOrderId))
   if (!resolvesKnownRefusal || !requestId) return reviewed

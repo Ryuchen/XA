@@ -3986,12 +3986,10 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='platform-topup')
     def platform_topup(self, request):
-        if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
-            return Response({'code': 400, 'msg': '平台补贴功能尚未开放'})
         from rest_framework import serializers
         from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.models import IdempotencyKey
-        from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, submitted_coin_units
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, submitted_coin_units
         from wallet.services import normalize_request_id
         try:
             units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
@@ -4010,17 +4008,16 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
             return Response({'code': 400, 'msg': '缺少入账操作凭证'})
         scope = 'admin.platform_topup'
-        precise = units == COIN_HUNDREDTHS
-        fingerprint = f'{units}:{amount}:{reference}' if precise else f'{amount}:{reference}'
+        fingerprint = f'{units}:{amount}:{reference}'
 
         def replay(*, lock=False):
-            if not precise:
-                return None
             query = IdempotencyKey.objects.filter(account=request.account, request_id=normalize_request_id(request_id))
             prior = (query.select_for_update() if lock else query).first()
             if not prior:
                 return None
             result = prior.response
+            if prior.scope == scope and result is None:
+                return Response({'code': 409, 'msg': '原补入未保存可核对回执，请核查线下凭据和流水'}, status=409)
             if prior.scope != scope or prior.request_fingerprint != fingerprint:
                 return Response({'code': 409, 'msg': '该请求编号已使用或原补入内容不同'}, status=409)
             if (not isinstance(result, dict) or result.get('coin_units_per_coin') != units
@@ -4031,7 +4028,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             credit = Transaction.objects.filter(pk=result['transaction_id'], wallet_id=result['wallet_id'],
                 wallet__user__username=settings.PLATFORM_SYSTEM_USERNAME, external_tx_id=reference,
                 coin_units_per_coin=units, operator_account=request.account, amount=amount, reversal_of__isnull=True,
-                order__isnull=True,
+                order__isnull=True, remark=f'平台线下补入：{reference}',
                 tx_type=Transaction.TxType.ADJUST, status=Transaction.Status.SUCCESS).first()
             if (not credit or credit.balance_after != result['balance'] or credit.reversals.exists()
                     or credit.balance_before + credit.amount != credit.balance_after):
@@ -4041,6 +4038,8 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         restored = replay()
         if restored is not None:
             return restored
+        if not getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
+            return Response({'code': 400, 'msg': '平台补贴功能尚未开放'})
         with transaction.atomic():
             try:
                 admit_wallet_write()
@@ -4058,9 +4057,6 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             if wallet.coin_units_per_coin != units:
                 return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                     'msg': '店币金额单位已变化，请刷新平台资金'}, status=409)
-            replayed, reason = peek_fund_write(account=request.account, request_id=request_id)
-            if replayed:
-                return Response({'code': 409, 'msg': reason}, status=409)
             if Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.ADJUST,
                                           external_tx_id=reference, status=Transaction.Status.SUCCESS).exists():
                 return Response({'code': 409, 'msg': '该线下凭据已登记，请核对平台流水'}, status=409)
@@ -4076,13 +4072,12 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             tx = Transaction.objects.create(wallet=wallet, amount=amount, coin_units_per_coin=units, tx_type=Transaction.TxType.ADJUST,
                 balance_before=before, balance_after=wallet.balance, external_tx_id=reference,
                 remark=f'平台线下补入：{reference}', operator=request.legacy_user, operator_account=request.account)
-            result = {'wallet_id': wallet.pk, 'transaction_id': tx.pk, 'balance': wallet.balance}
-            if precise:
-                result.update(coin_units_per_coin=units, amount=amount, reference=reference)
-                changed = IdempotencyKey.objects.filter(account=request.account, request_id=normalize_request_id(request_id),
-                    scope=scope, response__isnull=True).update(request_fingerprint=fingerprint, response=result)
-                if changed != 1:
-                    raise serializers.ValidationError('补入请求和入账回执待核对')
+            result = {'wallet_id': wallet.pk, 'transaction_id': tx.pk, 'balance': wallet.balance,
+                      'coin_units_per_coin': units, 'amount': amount, 'reference': reference}
+            changed = IdempotencyKey.objects.filter(account=request.account, request_id=normalize_request_id(request_id),
+                scope=scope, response__isnull=True).update(request_fingerprint=fingerprint, response=result)
+            if changed != 1:
+                raise serializers.ValidationError('补入请求和入账回执待核对')
             from wallet.notifier import notify_wallet_update
             transaction.on_commit(lambda: notify_wallet_update(wallet))
         return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
