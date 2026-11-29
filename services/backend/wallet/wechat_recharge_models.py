@@ -21,3 +21,16 @@ class WeChatRechargeIntent(models.Model):
             models.UniqueConstraint(fields=['buyer', 'client_request_id'], name='wx_recharge_buyer_request_unique'),
             models.CheckConstraint(condition=models.Q(amount_fen__gt=0), name='wx_recharge_positive_fen'),
         ]
+
+
+class WeChatRechargeReceipt(models.Model):
+    """Verified channel evidence, before any wallet posting by store staff."""
+
+    intent = models.OneToOneField(WeChatRechargeIntent, on_delete=models.PROTECT, related_name='channel_receipt')
+    transaction_id = models.CharField(max_length=32, unique=True)
+    paid_at = models.DateTimeField()
+    notification_id = models.CharField(max_length=36, unique=True, null=True, blank=True)
+    evidence_signature = models.TextField()
+    recharge = models.OneToOneField('wallet.RechargeRecord', on_delete=models.PROTECT, related_name='wechat_receipt',
+                                    null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

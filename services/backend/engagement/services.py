@@ -1283,7 +1283,7 @@ def process_claim(claim_id, status, note, operator, expected_details=None, expec
     return claim
 
 
-def record_recharge(record):
+def record_recharge(record, *, points_rate=None):
     if not record.account_id or record.account.account_type != 'BOSS':
         return
     account = record.account
@@ -1298,7 +1298,9 @@ def record_recharge(record):
             PointFundingLot.objects.get_or_create(source_key=f'recharge:{record.pk}:prior-balance',
                 defaults={'account': account, 'remaining': legacy_balance, 'points_rate': 100, 'coin_units_per_coin': units})
     cash_units = convert_coin_units(record.amount, units, LEGACY_COIN_UNITS)
-    package = RechargePackage.objects.filter(active=True, amount__lte=cash_units).order_by('-amount').first()
+    if points_rate is None:
+        package = RechargePackage.objects.filter(active=True, amount__lte=cash_units).order_by('-amount').first()
+        points_rate = package.points_rate if package else 100
     # Deferred gift is a distinct lot when approval resolves; the principal
     # lot must not be reclassified using the later record.gift_amount.
     from wallet.models import RechargeGiftApproval
@@ -1308,7 +1310,7 @@ def record_recharge(record):
         'coin_units_per_coin': units,
         'kind': PointFundingLot.Kind.PREPAID if delayed_gift else PointFundingLot.Kind.RECHARGE,
         'gift_remaining': None if delayed_gift else record.gift_amount,
-        'points_rate': package.points_rate if package else 100,
+        'points_rate': points_rate,
     })
     broadcast('RECHARGE', f'recharge:{record.pk}', account=account)
 

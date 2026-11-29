@@ -20,6 +20,7 @@ from wallet.models import (
 )
 from wallet.money import LEGACY_COIN_UNITS
 from wallet.refund_deposit_models import RefundDepositDeficit, RefundDepositRecoveryPermit
+from wallet.wechat_recharge_models import WeChatRechargeReceipt
 
 from .context import current_database, current_store
 
@@ -191,10 +192,15 @@ def _read_other_rights(store):
         {'id': pk, 'type': 'member_benefit_grant', 'kind': kind, 'quantity': quantity}
         for pk, kind, quantity in rows
     ]
+    unposted_recharges = list(WeChatRechargeReceipt.objects.using(store.database_alias).filter(
+        recharge__isnull=True).order_by('pk').values_list('pk', 'intent__amount_fen'))
+    facts.extend({'id': pk, 'type': 'wechat_recharge_receipt', 'amount_fen': fen}
+                 for pk, fen in unposted_recharges)
+    blockers = [_store_blocker(store, 'OTHER_RIGHTS_UNVERIFIABLE', 'other_rights')]
+    blockers.extend(_record_blocker('WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', pk)
+                    for pk, _fen in unposted_recharges)
     return (
-        None, facts,
-        [_store_blocker(store, 'OTHER_RIGHTS_UNVERIFIABLE', 'other_rights')],
-        'UNVERIFIABLE',
+        None, facts, blockers, 'UNVERIFIABLE',
     )
 
 

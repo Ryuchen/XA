@@ -4462,43 +4462,9 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             except IntegrityError:
                 transaction.set_rollback(True)
                 return Response({'code': 409, 'msg': '该收款流水已入账，请勿重复充值'})
-            balance_before = wallet.balance
-            recharge_tx = Transaction.objects.create(
-                wallet=wallet,
-                amount=amount,
-                coin_units_per_coin=units,
-                tx_type=Transaction.TxType.TOPUP,
-                balance_before=balance_before,
-                balance_after=balance_before + amount,
-                remark=remark or f'企微客服充值兑换{current_currency_name()}',
-                operator=request.legacy_user,
-                operator_account=request.account,
-            )
-            wallet.balance += amount
-            wallet.total_recharge += amount
-
-            gift_tx = None
-            if gift_amount > 0:
-                gift_before = wallet.balance
-                gift_tx = Transaction.objects.create(
-                    wallet=wallet,
-                    amount=gift_amount,
-                    coin_units_per_coin=units,
-                    tx_type=Transaction.TxType.GIFT,
-                    balance_before=gift_before,
-                    balance_after=gift_before + gift_amount,
-                    remark=remark or f'客服赠送{current_currency_name()}',
-                    operator=request.legacy_user,
-                    operator_account=request.account,
-                )
-                wallet.balance += gift_amount
-                wallet.total_gift += gift_amount
-
-            wallet.save(update_fields=['balance', 'total_recharge', 'total_gift'])
-
-            record.recharge_tx = recharge_tx
-            record.gift_tx = gift_tx
-            record.save(update_fields=['recharge_tx', 'gift_tx'])
+            from wallet.recharge_posting import post_recharge_assets
+            post_recharge_assets(record, wallet, default_topup_remark=f'企微客服充值兑换{current_currency_name()}',
+                                 default_gift_remark=f'客服赠送{current_currency_name()}')
             if pending_gift:
                 from wallet.models import RechargeGiftApproval
                 RechargeGiftApproval.objects.create(recharge=record, standard_amount=bonus['gift_amount'],
