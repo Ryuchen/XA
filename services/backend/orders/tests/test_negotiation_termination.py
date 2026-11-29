@@ -373,6 +373,12 @@ class NegotiationTerminationTests(APITestCase):
         self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
         self.assertEqual(client.post(url, payload, format='json').data['data']['execution_id'],
                          result.data['data']['execution_id'])
+        with patch('wallet.models.get_platform_wallet', side_effect=AssertionError('回执核对不得初始化系统钱包')):
+            replay = client.get(url, payload)
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertEqual(replay.data['data']['execution_id'], result.data['data']['execution_id'])
+        with override_settings(PLATFORM_SYSTEM_USERNAME='missing-refund-verification-wallet'):
+            self.assertEqual(client.get(url, payload).status_code, 400)
         boss_wallet.refresh_from_db(); wallet.refresh_from_db(); profile.refresh_from_db(); platform.refresh_from_db()
         self.assertEqual((boss_wallet.balance, wallet.balance, profile.deposit_paid), (before + 5000, 0, 100))
         deficit = RefundDepositDeficit.objects.get(refund__order=self.order, account=self.a_account)

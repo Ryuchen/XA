@@ -400,7 +400,6 @@ def verify_execution(execution):
                     or deficit.amount != row.deposit_deduction or deficit.coin_units_per_coin != burden_units
                     or deficit.source_kind != 'DIRECT'):
                 raise ValidationError('陪玩押金扣款凭证异常')
-            from wallet.models import get_platform_wallet
             from wallet.refund_deposit import _verify_direct_deficit
             try:
                 if mixed_full or needs_team_recovery(proposal.precise_basis):
@@ -408,7 +407,11 @@ def verify_execution(execution):
                     _verify_direct_deficit(deficit, deficit.source_store_transaction.wallet,
                                            lock=False, mixed_origin_already_verified=True)
                 else:
-                    _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
+                    platform = Wallet.objects.select_for_update().filter(
+                        user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
+                    if platform is None:
+                        raise ValidationError('原门店系统钱包待核对')
+                    _verify_direct_deficit(deficit, platform)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
         elif deficit:

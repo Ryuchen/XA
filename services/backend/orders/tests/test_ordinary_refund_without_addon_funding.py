@@ -517,7 +517,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 handover_addon_refund=False, pending_other_addon_refund=False,
                                 achievement_vip_disabled=False, concurrent_refund=False, expect_rejected=False,
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
-                                principal_only=False):
+                                principal_only=False, verify_completion_cutover=None, funding_finance=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -944,6 +944,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                 from rest_framework.test import APIClient
                 from club_accounts.tokens import issue_account_tokens
                 tenant_for_threads = current_store() or resolve_store()
+                host = self.client.defaults.get('HTTP_HOST', 'sl.esports.club')
                 with store_context(tenant_for_threads):
                     token = issue_account_tokens(self.accounts[self.provider.pk])[0]
                 barrier = Barrier(2)
@@ -952,7 +953,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     close_old_connections()
                     try:
                         with store_context(tenant_for_threads):
-                            client = APIClient(HTTP_HOST='sl.esports.club')
+                            client = APIClient(HTTP_HOST=host)
                             barrier.wait(timeout=20)
                             response = client.post(decision_url, {'accepted': True}, format='json',
                                                    HTTP_AUTHORIZATION='Bearer ' + token)
@@ -967,6 +968,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             else:
                 self.assertEqual(self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))['status'], 'ACCEPTED')
             self.assertEqual(self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))['status'], 'ACCEPTED')
+            completion_receipt = (staff_url, payload, decision_url, item['id'])
             from stores.db import transaction
             from orders.models import OrderAddonCompletion
             with store_context(current_store() or resolve_store()), transaction.atomic():
@@ -1344,12 +1346,14 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             self.assertEqual(get_wallet(user=self.provider, account=account).balance, 0)
             self.assertIsNone(Order.objects.get(pk=order_id).consumption_confirmed_at)
 
-        finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
-        if tenant.slug == 'xinan':
-            with patch('stores.test_platform_pass_repayment.xinan_store', return_value=tenant):
+        finance = funding_finance
+        if finance is None:
+            finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
+            if tenant.slug == 'xinan':
+                with patch('stores.test_platform_pass_repayment.xinan_store', return_value=tenant):
+                    finance.setUp()
+            else:
                 finance.setUp()
-        else:
-            finance.setUp()
         slug = tenant.slug
         queue_url = f'/api/admin/platform/points-funding/{slug}/orders'
         queue = finance.client.get(queue_url, HTTP_AUTHORIZATION='Bearer ' + finance.token)
@@ -1421,6 +1425,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             self.assertEqual(get_wallet(user=inviter_user, account=inviter).balance, expected_referral)
             with patch('django.utils.timezone.now', return_value=later + timedelta(hours=4)):
                 self.assertTrue(verify_order_funding(order_id, allow_finalized=True).fully_funded)
+            if verify_completion_cutover is not None:
+                verify_completion_cutover(*completion_receipt)
 
 
 @override_settings(**OrdinaryRefundWithoutAddonFundingTest._overridden_settings)

@@ -1711,6 +1711,97 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
+    def test_ordinary_addon_completion_replays_under_the_wallet_gate_in_two_stores(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        from django.db import transaction
+        from rest_framework.test import APIClient
+
+        from console.models import AdminAuditLog
+        from orders.models import OrderAddonCompletion
+        from orders.tests.test_ordinary_addon_production_refund import OrdinaryAddonProductionRefundMySQLRaceTest
+        from orders.tests.test_ordinary_refund_without_addon_funding import OrdinaryRefundWithoutAddonFundingTest
+        from stores.models import StoreDomain
+        from stores.test_platform_pass_repayment import PlatformPassRepaymentTests
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        scenario = {**OrdinaryRefundWithoutAddonFundingTest._overridden_settings,
+            'ORDINARY_SERVICE_FUNDING_ENABLED': True, 'SERVICE_POINTS_CHECKOUT_TESTING': False,
+            'SERVICE_ORDINARY_FUNDING_TESTING': False, 'SERVICE_POINTS_FUNDING_TESTING': False,
+            'ADDON_PAYMENT_INTERNAL_TESTING': False, 'ADDON_ORDER_FUNDING_INTERNAL_TESTING': False,
+            'ADDON_SETTLEMENT_INTERNAL_TESTING': False, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING': False,
+            'ADDON_HANDOVER_INTERNAL_TESTING': False, 'ADDON_COMPLETION_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_FUNDING_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_NO_ADDON_FUNDING_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_SETTLEMENT_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_PERSON_POSTING_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING': False,
+            'ORDINARY_REFUNDED_ADDON_COMPLETION_INTERNAL_TESTING': False,
+            'STORE_DOMAIN_INDEX_DIR': self.enterContext(TemporaryDirectory()),
+            'ALLOWED_HOSTS': ['sl.esports.club', 'xa.esports.club', 'admin.esports.club'],
+            'WALLET_HUNDREDTHS_API_ENABLED': True, 'WALLET_BOOK_WRITE_GATE_ENABLED': False}
+        self.enterContext(override_settings(**scenario))
+        self.enterContext(patch('engagement.confirmation.notify_order_update'))
+
+        def reject_writes(execute, sql, params, many, context):
+            self.assertNotIn(sql.lstrip().split(maxsplit=1)[0].upper(), ('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+            return execute(sql, params, many, context)
+
+        def replay(staff_path, body, decision_path, completion_id):
+            record = OrderAddonCompletion.objects.get(pk=completion_id)
+            order = record.payment.intent.order
+            entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+            self.assertIsNotNone(order.settled_at)
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                pause = f'ordinary-completion-cutover-{record.pk}'
+                self.assertTrue(pause_wallet_writes(pause))
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                with (connections[store.database_alias].execute_wrapper(reject_writes),
+                      connections['default'].execute_wrapper(reject_writes)):
+                    fixture.login(fixture.admin)
+                    original = fixture.ok(fixture.client.post(staff_path, body, format='json'))
+                    self.assertEqual((original['id'], original['status'], original['completed_basis_raw'],
+                                      original['coin_units_per_coin']), (record.pk, 'ACCEPTED', 1000, 10))
+                    for actor in (fixture.boss, fixture.provider):
+                        fixture.login(actor)
+                        self.assertEqual(fixture.ok(fixture.client.post(decision_path, {'accepted': True}, format='json')), original)
+                self.assertEqual(fixture.client.post(decision_path, {'accepted': False}, format='json').status_code, 400)
+                with transaction.atomic(using=store.database_alias):
+                    order.transactions.filter(tx_type='PAY').update(coin_units_per_coin=100)
+                    self.assertEqual(fixture.client.post(decision_path, {'accepted': True}, format='json').status_code, 400)
+                    transaction.set_rollback(True, using=store.database_alias)
+                fixture.login(fixture.admin)
+                changed = fixture.client.post(staff_path, {**body, 'completed_work': '变更原确认'}, format='json')
+                self.assertEqual(changed.status_code, 400)
+                new = fixture.client.post(staff_path, {**body, 'request_id': 'different-completion'}, format='json')
+                self.assertEqual((new.status_code, new.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), new.data)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin')), entries)
+                self.assertEqual(record.payment.completion_requests.count(), 1)
+                self.assertEqual(AdminAuditLog.objects.filter(resource='addon-completion', object_id=str(record.pk)).count(), 1)
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+                print(f'{store.slug} order={order.pk} addon={record.payment_id} completion={record.pk}', flush=True)
+
+        hosts = ('sl.esports.club', 'xa.esports.club')
+        for store, host in zip(self.stores, hosts, strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+        finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
+        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=self.stores[1]):
+            finance.setUp()
+        for store, host in zip(self.stores, hosts, strict=True):
+            with self.subTest(store=store.slug), store_context(store):
+                finance.data.update(request_id=str(uuid4()), external_reference=f'ORD-PROOF-{uuid4()}')
+                fixture = OrdinaryAddonProductionRefundMySQLRaceTest(methodName='test_concurrent_single_addon_completion_confirmation')
+                fixture.client = APIClient(HTTP_HOST=host)
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                fixture.exercise_refund_funding(addon=True, addon_on_affected=True, completion=True,
+                    concurrent_completion=True, verify_completion_cutover=replay, funding_finance=finance)
+
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
         from tempfile import TemporaryDirectory
 

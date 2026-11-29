@@ -2,6 +2,7 @@
 import hashlib
 import json
 from collections.abc import Mapping
+from contextlib import contextmanager
 from functools import wraps
 
 from django.conf import settings
@@ -316,13 +317,17 @@ def _verify_completion_replay(item, order):
     from .addon_payment import _verify_legacy_points_payment
 
     payment = item.payment
-    _verify_legacy_points_payment(payment)
-    posting, snapshot = _snapshot(order, payment)
-    if (item.points_posting_id != posting.pk or item.snapshot != snapshot
+    if item.points_posting_id:
+        _verify_legacy_points_payment(payment)
+    else:
+        _verify_ordinary_completion_origin(item, order)
+    execution, snapshot = _snapshot(order, payment)
+    origin_key = 'points_posting_id' if item.points_posting_id else 'execution_id'
+    if (getattr(item, origin_key) != execution.pk or item.snapshot != snapshot
             or item.snapshot_hash != _digest(snapshot, item.completed_work)
             or (item.segment_id, item.provider_id, item.buyer_id) != (
                 snapshot['segment_id'], snapshot['provider_id'], snapshot['buyer_id'])
-            or item.created_at < posting.termination_processed_at
+            or item.created_at < execution.termination_processed_at
             or payment.refund_records.filter(created_at__gte=item.created_at).exists()
             or payment.handovers.filter(status='ACCEPTED', accepted_at__gte=item.created_at).exists()):
         raise ValidationError('原加购完成确认责任或时序待核对')
@@ -341,21 +346,75 @@ def _verify_completion_replay(item, order):
     _verify_creation_audit(item, order, payment)
 
 
+def _verify_ordinary_completion_origin(item, order):
+    from .addon_funding_release import addon_release_totals, verify_run
+    from .addon_payment import _verify_intent, verify_order_debit_links
+    from .models import OrderAddonFundingReleaseRun
+    from .points_funding_evidence import _verified_allocations_for_locked_order
+
+    payment, execution = item.payment, item.execution
+    credit = execution.customer_transaction
+    debits = list(order.transactions.filter(tx_type='PAY').select_related('wallet')[:2])
+    if len(debits) != 1 or not credit or not isinstance(execution.refund.benefit_effects, dict):
+        raise ValidationError('原主单扣款或退款凭证缺失')
+    debit = debits[0]
+    addon_debit = payment.buyer_transaction
+    if (execution.refund.order_id != order.pk or not execution.termination_processed_at
+            or any(tx.coin_units_per_coin != LEGACY_COIN_UNITS for tx in (debit, credit, addon_debit))
+            or not (debit.wallet_id == credit.wallet_id == addon_debit.wallet_id)
+            or (debit.wallet.account_id, debit.wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or debit.status != 'SUCCESS' or debit.amount != -order.amount
+            or debit.balance_after != debit.balance_before + debit.amount or debit.reversal_of_id or debit.reversals.exists()
+            or not debit.created_at < payment.paid_at == addon_debit.created_at < credit.created_at <= item.created_at):
+        raise ValidationError('原主单及加购扣退资金待核对')
+    _verify_intent(payment.intent, order)
+    verify_order_debit_links(order, table_exists=True, lock=True)
+    allocations = _verified_allocations_for_locked_order(order)
+    release = OrderAddonFundingReleaseRun.objects.filter(negotiation=execution).first()
+    if bool(release) != any(row.created_at <= execution.created_at for row in allocations):
+        raise ValidationError('原主单退款的补资释放凭证待核对')
+    if release:
+        verify_run(release)
+    addon_release_totals(allocations)
+
+
+@contextmanager
+def _completion_replay_scope(order_id, *, points):
+    from .financial_lock import lock_existing_order_money
+    from .models import Order
+    from .ordinary_addon_production import eligible
+    from .points_transfer_refund_access import after_transfer, verification_scope
+
+    if points:
+        with after_transfer(order_id, phase='report', read_only=True) as order, verification_scope(order):
+            yield order
+        return
+    order = Order.objects.select_for_update().filter(pk=order_id).first()
+    if (not order or order.refund_records.count() != 1
+            or order.addon_intents.filter(payment__isnull=False).count() != 1 or not eligible(order)):
+        yield None
+        return
+    lock_existing_order_money()
+    yield order
+
+
 def _recover_completion(request, order_id, payment_id, *, decision, completion_id):
     from .models import OrderRefund
-    from .points_transfer_refund_access import after_transfer, verification_scope
     from .settlement import SettlementError
 
-    if (not settings.SERVICE_POINTS_MYSQL_ENABLED or transaction.get_connection().vendor != 'mysql'
+    if (transaction.get_connection().vendor != 'mysql'
             or decision and completion_id is None):
         return None
-    other_main_refund = OrderRefund.objects.filter(order_id=order_id).exclude(
-        pk=OuterRef('points_posting__points_refund__refund_id'))
-    receipts = OrderAddonCompletion.objects.filter(~Exists(other_main_refund),
+    refunds = OrderRefund.objects.filter(order_id=order_id)
+    origins = (Q(execution__refund_id__isnull=False, execution__proposal__precise_basis__isnull=True)
+               & ~Exists(refunds.exclude(pk=OuterRef('execution__refund_id'))))
+    if settings.SERVICE_POINTS_MYSQL_ENABLED:
+        origins |= (Q(points_posting__isnull=False)
+                    & ~Exists(refunds.exclude(pk=OuterRef('points_posting__points_refund__refund_id'))))
+    receipts = OrderAddonCompletion.objects.filter(origins,
         Q(payment__intent__confirmation_coin_units_per_coin=LEGACY_COIN_UNITS)
         | Q(payment__intent__confirmation_coin_units_per_coin__isnull=True),
         payment_id=payment_id, payment__intent__order_id=order_id,
-        points_posting__isnull=False,
         status__in=('PENDING', 'REJECTED', 'ACCEPTED'))
     if decision:
         accepted = _decision_value(request.data)
@@ -365,16 +424,16 @@ def _recover_completion(request, order_id, payment_id, *, decision, completion_i
         key, work = _creation_inputs(request.data)
         receipts = receipts.filter(request_id=key, created_by_id=request.account.pk)
     try:
-        if not receipts.exists():
+        hint = receipts.values_list('pk', 'points_posting_id').first()
+        if hint is None:
             return None
-        with transaction.atomic(), after_transfer(order_id, phase='report', read_only=True) as order:
-            if order.refund_records.count() != 1:
+        with transaction.atomic(), _completion_replay_scope(order_id, points=bool(hint[1])) as order:
+            if order is None or order.refund_records.count() != 1:
                 return None
-            item = receipts.select_for_update().first()
+            item = receipts.select_for_update().filter(pk=hint[0], points_posting_id=hint[1]).first()
             if item is None:
                 return None
-            with verification_scope(order):
-                _verify_completion_replay(item, order)
+            _verify_completion_replay(item, order)
             if decision:
                 account = _current_completion_account(request)
                 buyer = item.buyer_id == account.pk
@@ -427,7 +486,7 @@ def _data(item):
             'completed_work': item.completed_work, 'completed_basis_raw': item.snapshot.get('basis'), 'status': item.status,
             'buyer_accepted': item.buyer_accepted, 'provider_accepted': item.provider_accepted,
             'created_at': item.created_at, 'accepted_at': item.accepted_at}
-    if item.points_posting_id and item.payment.coin_units_per_coin == LEGACY_COIN_UNITS:
+    if item.payment.coin_units_per_coin == LEGACY_COIN_UNITS:
         data['coin_units_per_coin'] = LEGACY_COIN_UNITS
     return data
 
