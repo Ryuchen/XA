@@ -236,7 +236,8 @@ class PlatformClosureReturnTests(TransactionTestCase):
             legacy_lots = PointFundingLot.objects.filter(account=wallet.account).exclude(pk=source.pk)
             total = remaining + sum(10 * lot.remaining for lot in legacy_lots)
             Wallet.objects.filter(pk=wallet.pk).update(
-                balance=total, total_recharge=old_balance, coin_units_per_coin=100,
+                balance=total, total_recharge=wallet.total_recharge * 10,
+                total_gift=wallet.total_gift * 10, coin_units_per_coin=100,
             )
             PointFundingLot.objects.filter(pk=source.pk).update(
                 remaining=remaining, coin_units_per_coin=100,
@@ -249,17 +250,24 @@ class PlatformClosureReturnTests(TransactionTestCase):
             Wallet.objects.filter(pk=shop.pk).update(coin_units_per_coin=100)
             return shop.pk
 
-    def test_hundredth_principal_records_cash_and_credits_tail_once(self):
+    def test_hundredth_mixed_balance_records_principal_cash_and_credits_tail_once(self):
         store = self.first
         with store_context(store):
-            self.verified_recharge(store, self.accounts[store.slug], self.wallets[store.slug], 1)
+            self.verified_recharge(store, self.accounts[store.slug], self.wallets[store.slug], 1, gift=80)
         shop_id = self.hundredth_balance(store, 99_999)
         self.enter_settlement(store)
-        body = dict(expected_wallet_units=100_009, expected_principal_units=100_009, coin_units_per_coin=100)
+        _, ready = self.listed(store, self.accounts[store.slug].pk)
+        self.assertEqual((ready['status'], ready['wallet_units'], ready['principal_units'], ready['gift_units'],
+                          ready['refund_fen'], ready['tail_hundredths']),
+                         ('READY_TO_PREPARE', 100_809, 100_009, 800, 10_000, 9))
+        body = dict(expected_wallet_units=100_809, expected_principal_units=100_009, coin_units_per_coin=100)
         prepared = self.prepare(store, **body)
         self.assertEqual(prepared.status_code, 201, prepared.content)
         row = prepared.data['data']
         self.assertEqual((row['principal_units'], row['refund_fen'], row['tail_hundredths']), (100_009, 10_000, 9))
+        self.assertEqual((row['wallet_units'], row['wallet_balance'], row['gift_units'], row['wallet_frozen_units']),
+                         (800, 800, 800, 100_009))
+        self.assertEqual(self.prepare(store, **body).data['data'], {**row, 'replayed': True})
         case_id = row['case_id']
         failed = self.payment(store, case_id, amount_fen=10_001, request_id='wrong-hundredth-payment')
         self.assertEqual(failed.status_code, 409, failed.content)
@@ -269,7 +277,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
         with store_context(store):
             case = ClosureReturnCase.objects.get(pk=case_id)
             case.wallet.refresh_from_db()
-            self.assertEqual((case.paid_fen, case.wallet.balance, case.wallet.frozen_amount), (10_000, 0, 0))
+            self.assertEqual((case.paid_fen, case.wallet.balance, case.wallet.frozen_amount), (10_000, 800, 0))
             self.assertEqual((case.tail_transaction.wallet_id, case.tail_transaction.amount), (shop_id, 9))
             self.assertEqual(Wallet.objects.get(pk=shop_id).balance, 9)
             self.assertEqual(Transaction.objects.filter(tx_type='CLOSURE_TAIL').count(), 1)

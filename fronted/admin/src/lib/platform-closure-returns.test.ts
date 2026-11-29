@@ -181,7 +181,7 @@ test("分页清单保留五态、账号周期和 summary.complete，null 金额�
   assert.throws(() => parseClosureReturnList(list([ready, { ...ready }])), /重复账号周期/)
 })
 
-test("五态只允许规定动作，部分退、非纯本金和 PAID／RELEASED 写入均无入口", () => {
+test("仅允许各状态规定的动作，拒绝分类不平、部分实付和已结清写入", () => {
   assert.deepEqual(closureReturnAllowedActions(ready, true), ["prepare"])
   assert.deepEqual(closureReturnAllowedActions(review, true), [])
   assert.deepEqual(closureReturnAllowedActions(frozen, true), ["record-payment", "release"])
@@ -197,11 +197,54 @@ test("五态只允许规定动作，部分退、非纯本金和 PAID／RELEASED 
   for (const changed of [
     row("READY_TO_PREPARE", { gift_units: 1 }),
     row("READY_TO_PREPARE", { compensation_units: 1 }),
+    row("READY_TO_PREPARE", { gift_units: null }),
     row("READY_TO_PREPARE", { principal_units: null }),
     row("READY_TO_PREPARE", { wallet_units: 12499 }),
   ]) assert.deepEqual(closureReturnAllowedActions(changed, true), [])
   assert.throws(() => paymentIntent("partial-payment", 12499), /必须等于原可退本金/)
   assert.throws(() => createClosureReturnReleaseIntent(context, paid, "试图解除已付", "paid-release"), /仅未实付冻结单/)
+})
+
+test("混合余额只按已核本金冻结，百分位和旧十分位请求均按原号恢复", async () => {
+  const mixed = row("READY_TO_PREPARE", {
+    wallet_units: 10809, principal_units: 10009, gift_units: 500, compensation_units: 300,
+    refund_fen: 1000, coin_units_per_coin: 100, tail_hundredths: 9,
+  })
+  assert.deepEqual(closureReturnAllowedActions(mixed, true), ["prepare"])
+  assert.deepEqual(closureReturnAllowedActions({ ...mixed, refund_fen: 1080 }, true), [])
+  assert.deepEqual(closureReturnAllowedActions({ ...mixed, tail_hundredths: 0 }, true), [])
+  const intent = prepareIntent("mixed-prepare", mixed)
+  assert.deepEqual(intent.payload, {
+    account_id: 7, business_cycle: 3, expected_wallet_units: 10809,
+    expected_principal_units: 10009, client_request_id: "mixed-prepare", coin_units_per_coin: 100,
+  })
+  assert.deepEqual(parseClosureReturnIntent(JSON.stringify(intent), context), intent)
+  assert.throws(() => parseClosureReturnIntent(JSON.stringify({
+    ...intent, payload: { ...intent.payload, expected_principal_units: 10810 },
+  }), context), /无法解析/)
+
+  const held = row("FROZEN", { ...mixed, status: "FROZEN", case_id: "case-frozen-1",
+    wallet_units: 800, frozen_units: 10009, version: 1 })
+  const receipt = { ...held, replayed: true, wallet_balance: 800, wallet_frozen_units: 10009 }
+  assert.deepEqual(parseClosureReturnPrepareResult(receipt, intent).row, held)
+  assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, wallet_balance: 0 }, intent), /回执/)
+  assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, gift_units: 0 }, intent), /回执/)
+  assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, paid_fen: 1 }, intent), /回执/)
+  assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, frozen_units: 10809 }, intent), /回执/)
+  assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, tail_hundredths: 0 }, intent), /回执/)
+  const event = recoveryEvent(intent, { tail_hundredths: 9, wallet_after: 800, frozen_before: 0, frozen_after: 10009 })
+  const recover = (proof: Record<string, unknown>) => recoverClosureReturnWrite(intent, {
+    findCase: async () => detail(held, [proof]), readCase: unusedRead,
+  })
+  assert.equal((await recover(event)).status, "FOUND")
+  assert.equal((await recover(recoveryEvent(intent, { tail_hundredths: 0 }))).status, "CONFLICT")
+  assert.equal((await recover(recoveryEvent(intent, { tail_hundredths: 9, wallet_after: 0 }))).status, "CONFLICT")
+
+  const legacy = prepareIntent("mixed-legacy", row("READY_TO_PREPARE", {
+    wallet_units: 12600, gift_units: 100,
+  }))
+  assert.equal(legacy.payload.coin_units_per_coin, undefined)
+  assert.deepEqual(parseClosureReturnIntent(JSON.stringify(legacy), context), legacy)
 })
 
 test("prepare 请求严格包含账号周期、预期钱包和本金及原请求号", () => {
@@ -661,7 +704,7 @@ test("真实旧 PAID 详情保留 12500 历史实付和当前 100 新余额，�
   assert.equal(history.events[0].kind, "PAYMENT_RECORDED")
   assert.deepEqual(closureReturnAllowedActions(history.row, true), [])
   assert.equal(closureReturnStatusPresentation(history.row.status).readOnly, "只读，不可解除")
-  assert.throws(() => createClosureReturnPrepareIntent(context, history.row, "prepare-from-paid-history"), /仅全部余额/)
+  assert.throws(() => createClosureReturnPrepareIntent(context, history.row, "prepare-from-paid-history"), /重新核对本金/)
   assert.throws(() => createClosureReturnPaymentIntent(context, history.row, {
     amountFen: 12500,
     externalReference: "OFFLINE-RETURN-0001",

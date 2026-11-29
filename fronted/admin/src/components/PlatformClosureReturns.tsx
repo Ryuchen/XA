@@ -275,7 +275,7 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
   if (!access.view) return <Feedback message="当前平台账号没有本店 closure:view 权限；未读取余额返还数据。" />
   return <section className="space-y-4" aria-busy={loading || busy || undefined}>
     <div className="flex flex-wrap items-start justify-between gap-3">
-      <div><h3 className="font-semibold">逐户余额返还</h3><p className="text-xs text-muted-foreground">账号以 account_id + business_cycle 定位。单位字段保持原值；可退与已付人民币使用分。仅纯本金账户可建立全额冻结单。</p></div>
+      <div><h3 className="font-semibold">逐户余额返还</h3><p className="text-xs text-muted-foreground">准备返还时只冻结已核实的本金，赠送和赔付余额留在账户。应付及已付人民币按分记账。</p></div>
       <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading || busy || denied}>刷新清单</Button>
     </div>
     {!canManage && <ReadOnlyNotice canEdit={false} subject="逐户余额返还" />}
@@ -323,7 +323,7 @@ type EditorProps = {
 }
 function PrepareEditor({ context, row, onClose, onSubmit }: EditorProps) {
   const [reviewed, setReviewed] = useState(false)
-  return <MutationDialog title="准备全额本金冻结" description="服务端将在锁内重验闭店状态、账号周期、钱包和全部本金批次；预期值不一致会返回 409。本操作不登记实付。" onClose={onClose} submitText="确认准备全额冻结" confirmDiscard disabled={!reviewed} onSubmit={async () => {
+  return <MutationDialog title="准备全额本金冻结" description="服务端会重新核对闭店状态、账户余额及本金来源。金额有变化时，请刷新清单后重新核对。实际付款后另行登记凭证。" onClose={onClose} submitText="确认冻结已核本金" confirmDiscard disabled={!reviewed} onSubmit={async () => {
     const intent = createClosureReturnPrepareIntent(context, row, randomUuid())
     try { await onSubmit(intent) } catch (cause) { editorCatch(cause, onClose); throw cause }
   }}><dl className="grid gap-3 rounded-lg bg-muted/20 p-4 text-sm md:grid-cols-2"><div><dt className="text-muted-foreground">账号 / 业务周期</dt><dd className="font-mono">{row.account_id} / {row.business_cycle}</dd></div><div><dt className="text-muted-foreground">账户</dt><dd>{row.account_label}</dd></div><div><dt className="text-muted-foreground">预期钱包</dt><dd>{closureReturnUnits(row.wallet_units, row.coin_units_per_coin)}</dd></div><div><dt className="text-muted-foreground">预期本金</dt><dd>{closureReturnUnits(row.principal_units, row.coin_units_per_coin)}</dd></div><div><dt className="text-muted-foreground">全额可退（人民币）</dt><dd>{money(row.refund_fen)}</dd></div><div><dt className="text-muted-foreground">赠送 / 赔付 / 已冻结</dt><dd>{closureReturnUnits(row.gift_units, row.coin_units_per_coin)} / {closureReturnUnits(row.compensation_units, row.coin_units_per_coin)} / {closureReturnUnits(row.frozen_units, row.coin_units_per_coin)}</dd></div></dl><label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} className="mt-1 size-4 accent-primary" />已明确核对 account_id={row.account_id}、business_cycle={row.business_cycle}、预期钱包 {closureReturnUnits(row.wallet_units, row.coin_units_per_coin)} 和本金 {closureReturnUnits(row.principal_units, row.coin_units_per_coin)}；仅建立全额本金冻结</label></MutationDialog>

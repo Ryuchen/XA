@@ -56,6 +56,7 @@ export type ClosureReturnWriteResult = {
 export type ClosureReturnContext = PlatformWriteContext & { scopeSignature: string }
 type ReturnTarget = Pick<ClosureReturnRow, "case_id" | "account_id" | "business_cycle" | "status" | "refund_fen"
   | "coin_units_per_coin" | "tail_hundredths">
+type ReturnIdentity = Pick<ReturnTarget, "case_id" | "account_id" | "business_cycle">
 type PrepareTarget = ReturnTarget & Pick<ClosureReturnRow,
   "wallet_units" | "principal_units" | "gift_units" | "compensation_units" | "frozen_units" | "paid_fen" | "blocking_reasons">
 export type ClosureReturnPreparePayload = {
@@ -255,7 +256,7 @@ export function closureReturnsAccess(profile: PlatformProfile, storeSlug: string
   return { view: access.closureView, manage: access.closureManage, scopeSignature: access.scopeSignature }
 }
 
-function baseIntent(context: ClosureReturnContext, target: ReturnTarget, id: string) {
+function baseIntent(context: ClosureReturnContext, target: ReturnIdentity, id: string) {
   if (!integer(context.storeId, true) || !STORE_SLUG.test(context.storeSlug) || !context.actorId ||
       !context.sessionId || context.sessionId.length > 128 || !context.scopeSignature ||
       !integer(target.account_id, true) || !integer(target.business_cycle, true) || !requestId(id) ||
@@ -268,25 +269,35 @@ function baseIntent(context: ClosureReturnContext, target: ReturnTarget, id: str
     accountId: target.account_id, businessCycle: target.business_cycle, client_request_id: id,
   }
 }
-function purePrincipalReady(row: PrepareTarget) {
-  const perFen = row.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? 10 : 1
-  return row.status === "READY_TO_PREPARE" && row.blocking_reasons.length === 0 &&
-    integer(row.wallet_units, true) && row.wallet_units === row.principal_units &&
-    row.refund_fen === Math.floor(row.wallet_units / perFen)
-    && (row.coin_units_per_coin !== HUNDREDTH_COIN_UNIT || row.tail_hundredths === row.wallet_units % perFen)
-    && row.gift_units === 0 && row.compensation_units === 0 &&
-    row.frozen_units === 0 && row.paid_fen === 0
+function principalCash(principal: number, units?: 100) {
+  return units === HUNDREDTH_COIN_UNIT
+    ? { refundFen: Math.floor(principal / 10), tailHundredths: principal % 10 }
+    : { refundFen: principal, tailHundredths: undefined }
 }
 
-export function createClosureReturnPrepareIntent(context: ClosureReturnContext, row: PrepareTarget, id: string): ClosureReturnIntent {
-  if (!purePrincipalReady(row)) invalid("仅全部余额均为可核验本金且无赠送、赔付或冻结的账户可准备返还")
+function principalReady(row: PrepareTarget): row is PrepareTarget & { wallet_units: number; principal_units: number } {
+  if (row.status !== "READY_TO_PREPARE" || row.blocking_reasons.length || row.frozen_units !== 0 || row.paid_fen !== 0 ||
+      !integer(row.wallet_units, true) || !integer(row.principal_units, true) || row.principal_units > row.wallet_units ||
+      !integer(row.gift_units) || !integer(row.compensation_units) ||
+      row.gift_units !== row.wallet_units - row.principal_units - row.compensation_units) return false
+  const cash = principalCash(row.principal_units, row.coin_units_per_coin)
+  return row.refund_fen === cash.refundFen && row.tail_hundredths === cash.tailHundredths
+}
+
+function prepareIntent(context: ClosureReturnContext, target: ReturnIdentity, id: string,
+  wallet: number, principal: number, units?: 100): Extract<ClosureReturnIntent, { operation: "prepare" }> {
   return {
-    ...baseIntent(context, { ...row, case_id: null }, id), operation: "prepare", payload: {
-      account_id: row.account_id, business_cycle: row.business_cycle,
-      expected_wallet_units: row.wallet_units!, expected_principal_units: row.principal_units!, client_request_id: id,
-      ...(row.coin_units_per_coin ? { coin_units_per_coin: row.coin_units_per_coin } : {}),
+    ...baseIntent(context, { ...target, case_id: null }, id), operation: "prepare", payload: {
+      account_id: target.account_id, business_cycle: target.business_cycle,
+      expected_wallet_units: wallet, expected_principal_units: principal, client_request_id: id,
+      ...(units === HUNDREDTH_COIN_UNIT ? { coin_units_per_coin: units } : {}),
     },
   }
+}
+
+export function createClosureReturnPrepareIntent(context: ClosureReturnContext, row: PrepareTarget, id: string) {
+  if (!principalReady(row)) invalid("请重新核对本金、赠送、赔付及冻结余额，再准备本金返还")
+  return prepareIntent(context, row, id, row.wallet_units, row.principal_units, row.coin_units_per_coin)
 }
 
 export function createClosureReturnPaymentIntent(context: ClosureReturnContext, row: ReturnTarget, form: {
@@ -335,24 +346,19 @@ export function parseClosureReturnIntent(raw: string | null, context: ClosureRet
         value.scopeSignature !== context.scopeSignature || !record(value.payload) ||
         typeof value.client_request_id !== "string" || !integer(value.accountId, true) ||
         !integer(value.businessCycle, true) || !(value.caseId === null || caseId(value.caseId))) invalid("invalid")
-    const precise = value.payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT
-    const originalPrincipal = value.payload.expected_principal_units as number
     const target: ReturnTarget = {
       case_id: value.caseId, account_id: value.accountId, business_cycle: value.businessCycle,
-      status: value.operation === "prepare" ? "READY_TO_PREPARE" : "FROZEN",
-      refund_fen: value.operation === "prepare" ? Math.floor(originalPrincipal / (precise ? 10 : 1))
-        : value.operation === "record-payment" ? value.payload.amount_fen as number
-          : value.operation === "settle-tail" ? 0 : 1,
-      ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT, tail_hundredths: originalPrincipal % 10 } : {}),
+      status: "FROZEN",
+      refund_fen: value.operation === "record-payment" ? value.payload.amount_fen as number
+        : value.operation === "settle-tail" ? 0 : 1,
     }
     let parsed: ClosureReturnIntent
     if (value.operation === "prepare") {
       const p = value.payload
-      parsed = createClosureReturnPrepareIntent(context, {
-        ...target, case_id: null, wallet_units: p.expected_wallet_units as number,
-        principal_units: p.expected_principal_units as number, gift_units: 0, compensation_units: 0,
-        frozen_units: 0, paid_fen: 0, blocking_reasons: [],
-      }, value.client_request_id)
+      const wallet = p.expected_wallet_units, principal = p.expected_principal_units
+      if (!integer(wallet, true) || !integer(principal, true) || principal > wallet) invalid("invalid")
+      parsed = prepareIntent(context, target, value.client_request_id, wallet, principal,
+        p.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? HUNDREDTH_COIN_UNIT : undefined)
     } else if (value.operation === "record-payment") {
       const p = value.payload
       parsed = createClosureReturnPaymentIntent(context, target, {
@@ -394,9 +400,18 @@ export function parseClosureReturnPrepareResult(value: unknown, intent: Extract<
     row: rowFromReceipt(receipt), replayed: receipt.replayed as boolean,
     wallet_balance: receipt.wallet_balance as number, wallet_frozen_units: receipt.wallet_frozen_units as number,
   }
-  if (result.row.status !== "FROZEN" || result.row.case_id === null ||
-      result.row.principal_units !== intent.payload.expected_principal_units ||
-      result.row.coin_units_per_coin !== intent.payload.coin_units_per_coin) invalid("准备冻结回执未形成匹配的全额本金冻结单")
+  const principal = intent.payload.expected_principal_units
+  const remaining = intent.payload.expected_wallet_units - principal
+  const cash = principalCash(principal, intent.payload.coin_units_per_coin)
+  const { gift_units: gift, compensation_units: compensation } = result.row
+  if (result.row.status !== "FROZEN" || result.row.case_id === null || result.row.principal_units !== principal ||
+      result.row.coin_units_per_coin !== intent.payload.coin_units_per_coin ||
+      result.row.refund_fen !== cash.refundFen || result.row.tail_hundredths !== cash.tailHundredths ||
+      result.row.frozen_units !== principal || result.wallet_frozen_units !== principal ||
+      result.row.wallet_units !== remaining || result.wallet_balance !== remaining || result.row.paid_fen !== 0 ||
+      !integer(gift) || !integer(compensation) || gift !== remaining - compensation) {
+    invalid("准备冻结回执与原本金、钱包余款或冻结金额不一致")
+  }
   return verifyReceiptIdentity(result, intent)
 }
 export function parseClosureReturnPaymentResult(value: unknown, intent: Extract<ClosureReturnIntent, { operation: "record-payment" | "settle-tail" }>) {
@@ -425,7 +440,7 @@ export function parseClosureReturnReleaseResult(value: unknown, intent: Extract<
 
 export function closureReturnAllowedActions(row: ClosureReturnRow, canManage: boolean, blocked = false): Array<ClosureReturnIntent["operation"]> {
   if (!canManage || blocked) return []
-  if (purePrincipalReady(row)) return ["prepare"]
+  if (principalReady(row)) return ["prepare"]
   if (row.status === "FROZEN" && row.case_id !== null && integer(row.refund_fen, true)) return ["record-payment", "release"]
   if (row.status === "FROZEN" && row.case_id !== null && row.refund_fen === 0
       && row.coin_units_per_coin === HUNDREDTH_COIN_UNIT && integer(row.tail_hundredths, true)) return ["settle-tail", "release"]
@@ -444,14 +459,19 @@ function compareEvent(intent: ClosureReturnIntent, event: ClosureReturnEvent): "
   if (event.platform_actor_id !== intent.actorId) return "CONFLICT"
   const source = event.detail
   if (intent.operation === "prepare") {
+    const principal = intent.payload.expected_principal_units, wallet = intent.payload.expected_wallet_units
     const keys = ["account_id", "business_cycle", "principal_units", "refund_fen", "wallet_before"]
+    const cash = principalCash(principal, intent.payload.coin_units_per_coin)
+    if (cash.tailHundredths !== undefined) keys.push("coin_units_per_coin", "tail_hundredths")
     if (!keys.every(key => Object.hasOwn(source, key))) return "UNKNOWN"
+    const balances = { wallet_after: wallet - principal, frozen_before: 0, frozen_after: principal }
+    if (Object.entries(balances).some(([key, amount]) => Object.hasOwn(source, key) && source[key] !== amount)) return "CONFLICT"
     return source.account_id === intent.payload.account_id &&
       source.business_cycle === intent.payload.business_cycle &&
-      source.principal_units === intent.payload.expected_principal_units &&
+      source.principal_units === principal &&
       source.coin_units_per_coin === intent.payload.coin_units_per_coin &&
-      source.refund_fen === Math.floor(intent.payload.expected_principal_units / (intent.payload.coin_units_per_coin ? 10 : 1)) &&
-      source.wallet_before === intent.payload.expected_wallet_units ? "MATCH" : "CONFLICT"
+      source.refund_fen === cash.refundFen && source.tail_hundredths === cash.tailHundredths &&
+      source.wallet_before === wallet ? "MATCH" : "CONFLICT"
   }
   if (intent.operation === "record-payment") {
     const keys = ["amount_fen", "external_reference_sha256", "proof_sha256", "occurred_at"]
