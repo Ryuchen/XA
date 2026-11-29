@@ -59,6 +59,13 @@ def _receipt_reply(intent):
         notice = StoreClosureNotice.objects.filter(store=current_store()).first()
         if verified_closure_refund(receipt, notice):
             return _reply(intent, 'REFUNDED')
+    if receipt.external_refunds.exists():
+        from stores.context import current_store
+        from stores.models import StoreClosureNotice
+        from .wechat_recharge_external_refunds import external_refund_completed
+
+        notice = StoreClosureNotice.objects.filter(store=current_store()).first()
+        return _reply(intent, 'REFUNDED' if external_refund_completed(receipt, notice) else 'PENDING')
     if verified_refund_observation(intent):
         return _reply(intent, 'PENDING')
     return _reply(intent, 'AWAITING_STAFF')

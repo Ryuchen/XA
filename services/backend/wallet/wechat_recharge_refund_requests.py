@@ -18,7 +18,9 @@ from stores.models import StoreClosureNotice
 from . import wechat_recharge_gateway
 from .services import DERIVED_KEY_PREFIX
 from .wechat_recharge import RechargeIntentConflict
-from .wechat_recharge_closure import REFUND_PERMISSION, _late_payment_notice, register_closure_refund, verified_closure_refund
+from .wechat_recharge_closure import (
+    REFUND_PERMISSION, _late_payment_notice, is_late_payment, register_closure_refund, verified_closure_refund,
+)
 from .wechat_recharge_models import WeChatRechargeReceipt, WeChatRechargeRefundRequest
 from .wechat_recharge_posting import register_verified_receipt
 
@@ -106,8 +108,20 @@ def _check_predecessor(expected, previous):
         raise RechargeIntentConflict('原退款申请已变化，请重新核对')
 
 
+def _uses_operating_refunds(receipt, notice):
+    intent = receipt.intent
+    return (receipt.external_refunds.exists()
+            or ((intent.refund_observation or intent.refund_transaction_id)
+                and not is_late_payment(intent, receipt.paid_at, notice)))
+
+
 def refund_progress(receipt, request=None):
-    notice = _late_payment_notice(receipt, _notice())
+    notice = _notice()
+    if request is None and _uses_operating_refunds(receipt, notice):
+        from .wechat_recharge_external_refunds import external_refund_progress
+
+        return external_refund_progress(receipt, notice)
+    notice = _late_payment_notice(receipt, notice)
     completed = verified_closure_refund(receipt, notice)
     if getattr(receipt, 'closure_refund', None) and not completed:
         raise RechargeIntentConflict('原路退款的结清凭证待核对')
@@ -191,13 +205,14 @@ def _claim_send(request, authorize, *, trade_refunding):
         return True
 
 
-def _match_evidence(receipt, number, bundle):
+def _match_evidence(receipt, number, bundle, *, require_full=True):
     intent = receipt.intent
     evidence = bundle.verified_refund
     if ((evidence.mchid, bundle.appid, evidence.merchant_order_no, evidence.transaction_id, evidence.merchant_refund_no)
             != (intent.mchid, intent.appid, intent.merchant_order_no, receipt.transaction_id, number)
             or evidence.currency != 'CNY' or bundle.channel != 'ORIGINAL'
-            or (evidence.amount_fen, evidence.total_fen, bundle.payer_total_fen) != (intent.amount_fen,) * 3):
+            or (evidence.total_fen, bundle.payer_total_fen) != (intent.amount_fen,) * 2
+            or (require_full and evidence.amount_fen != intent.amount_fen)):
         raise RechargeIntentConflict('渠道查询结果与原退款申请不一致')
 
 
@@ -271,7 +286,12 @@ def process_refund(request, *, submit, authorize):
 
 
 def verify_external_refund(receipt, number, *, authorize):
-    notice = _late_payment_notice(receipt, _notice())
+    notice = _notice()
+    if _uses_operating_refunds(receipt, notice):
+        from .wechat_recharge_external_refunds import verify_operating_refund
+
+        return verify_operating_refund(receipt, number, authorize=authorize)
+    notice = _late_payment_notice(receipt, notice)
     require_refund_number(receipt, notice, number)
     if completed := verified_closure_refund(receipt, notice):
         if completed.merchant_refund_no != number:

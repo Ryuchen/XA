@@ -242,7 +242,7 @@ def post_verified_recharge(intent_id, *, actor):
             if records:
                 record = _verify_posted(records[0], receipt)
             else:
-                if intent.refund_observation or intent.refund_transaction_id:
+                if intent.refund_observation or intent.refund_transaction_id or receipt.external_refunds.exists():
                     raise RechargeIntentConflict('该微信交易已转入退款，须核对渠道结果后处理')
                 try:
                     assert_new_activity_allowed(current_store())

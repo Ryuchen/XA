@@ -57,6 +57,23 @@ class WeChatRechargeClosureRefund(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class WeChatRechargeExternalRefund(models.Model):
+    """One independently verified cash return for an unposted recharge."""
+
+    receipt = models.ForeignKey(WeChatRechargeReceipt, on_delete=models.PROTECT, related_name='external_refunds')
+    merchant_refund_no = models.CharField(max_length=64, unique=True)
+    channel_refund_id = models.CharField(max_length=32, unique=True)
+    amount_fen = models.PositiveIntegerField()
+    refunded_at = models.DateTimeField()
+    finance_account_id = models.UUIDField()
+    evidence_signature = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(amount_fen__gt=0),
+                                              name='wechat_external_refund_positive')]
+
+
 class WeChatRechargeRefundRequest(models.Model):
     """A finance instruction and its original merchant refund number."""
 

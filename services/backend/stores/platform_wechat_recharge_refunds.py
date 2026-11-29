@@ -1,5 +1,6 @@
-"""Store-scoped finance access to a late recharge's original WeChat refund."""
+"""Store-scoped finance access to original WeChat recharge refunds."""
 from django.db import DatabaseError, IntegrityError
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
@@ -22,13 +23,17 @@ from .platform_permissions import platform_stores_for
 from .platform_views import admin_origin, fail
 
 
-def _list_original_receipts(store, page):
+def _list_original_receipts(store, page, scope):
     notice = StoreClosureNotice.objects.filter(store=store).first()
-    if not notice:
-        return {'page': page, 'total': 0, 'results': []}
-    rows = WeChatRechargeReceipt.objects.filter(intent__created_at__lt=notice.started_at,
-        paid_at__gt=notice.started_at, recharge__isnull=True).select_related(
-            'intent__buyer', 'closure_refund').order_by('-pk')
+    late = (Q(intent__created_at__lt=notice.started_at, paid_at__gt=notice.started_at)
+            if notice else Q(pk__in=[]))
+    rows = WeChatRechargeReceipt.objects.filter(recharge__isnull=True)
+    if scope == 'OPERATING':
+        observed = ~Q(intent__refund_observation='') | Q(intent__refund_transaction_id__isnull=False)
+        rows = rows.filter((observed & ~late) | Q(external_refunds__isnull=False)).distinct()
+    else:
+        rows = rows.filter(late)
+    rows = rows.select_related('intent__buyer', 'closure_refund').order_by('-pk')
     results = []
     for receipt in rows[(page - 1) * 30:page * 30]:
         try:
@@ -71,7 +76,9 @@ class PlatformWeChatRechargeRefundView(APIView):
                 if pk is None:
                     page = serializers.IntegerField(min_value=1, max_value=100000).run_validation(
                         request.query_params.get('page', 1))
-                    data = _list_original_receipts(store, page)
+                    scope = serializers.ChoiceField(choices=('CLOSURE', 'OPERATING')).run_validation(
+                        request.query_params.get('scope', 'CLOSURE'))
+                    data = _list_original_receipts(store, page, scope)
                     authorize(REFUND_PERMISSION)
                     return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'no-store'})
                 receipt = get_object_or_404(WeChatRechargeReceipt, pk=pk)

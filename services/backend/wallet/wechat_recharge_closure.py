@@ -17,7 +17,7 @@ from stores.platform_permissions import platform_may
 from .models import RechargeRecord
 from .recharge_receipts import receipt_key
 from .wechat_recharge import RechargeIntentConflict
-from .wechat_recharge_models import WeChatRechargeClosureRefund, WeChatRechargeReceipt
+from .wechat_recharge_models import WeChatRechargeClosureRefund, WeChatRechargeExternalRefund, WeChatRechargeReceipt
 from .wechat_recharge_posting import _verify_receipt
 
 
@@ -30,7 +30,7 @@ def is_late_payment(intent, paid_at, notice):
 
 
 def _late_payment_notice(receipt, notice):
-    if receipt.recharge_id or not is_late_payment(receipt.intent, receipt.paid_at, notice):
+    if receipt.recharge_id or not is_late_payment(receipt.intent, receipt.paid_at, notice) or receipt.external_refunds.exists():
         raise RechargeIntentConflict('原收款不符合闭店后实收且未入账的条件')
     _verify_receipt(receipt, require_created_at=True)
     key = receipt_key(receipt.transaction_id)
@@ -80,6 +80,9 @@ def register_closure_refund(receipt_id, bundle, *, actor):
             intent = receipt.intent
             from .wechat_recharge_refund_requests import require_refund_number
             require_refund_number(receipt, notice, refund.merchant_refund_no, evidence=refund)
+            if WeChatRechargeExternalRefund.objects.filter(Q(merchant_refund_no=refund.merchant_refund_no)
+                                                          | Q(channel_refund_id=refund.channel_refund_id)).exists():
+                raise RechargeIntentConflict('该微信退款号已用于另一笔收款')
             if (refund.status != 'SUCCESS' or bundle.channel != 'ORIGINAL' or refund.currency != 'CNY'
                     or bundle.appid != intent.appid
                     or (refund.mchid, refund.merchant_order_no, refund.transaction_id)

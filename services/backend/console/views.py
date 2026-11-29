@@ -4450,7 +4450,8 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             from wallet.wechat_recharge_models import WeChatRechargeIntent
             if trade_no and WeChatRechargeIntent.objects.filter(
                 Q(refund_transaction_id__iexact=trade_no)
-                | (Q(channel_receipt__transaction_id__iexact=trade_no) & ~Q(refund_observation=''))
+                | (Q(channel_receipt__transaction_id__iexact=trade_no)
+                   & (~Q(refund_observation='') | Q(channel_receipt__external_refunds__isnull=False)))
             ).exists():
                 return Response({'code': 409, 'errorCode': 'WECHAT_RECHARGE_REFUND_REVIEW',
                                  'msg': '该微信交易已转入退款，须核对渠道结果后处理'}, status=409)

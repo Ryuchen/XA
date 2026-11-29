@@ -181,7 +181,9 @@ def _read_orders(store):
 
 
 def _read_other_rights(store):
+    from wallet.wechat_recharge import RechargeIntentConflict
     from wallet.wechat_recharge_closure import verified_closure_refund
+    from wallet.wechat_recharge_external_refunds import external_refund_completed
     from .models import StoreClosureNotice
 
     # MemberBenefitGrant has a claim time but no fulfillment/consumption state.
@@ -207,6 +209,11 @@ def _read_other_rights(store):
         if receipt:
             if verified_closure_refund(receipt, notice):
                 continue
+            try:
+                if external_refund_completed(receipt, notice):
+                    continue
+            except RechargeIntentConflict:
+                pass
             code, resource, pk = 'WECHAT_RECHARGE_PENDING', 'wechat_recharge_receipt', receipt.pk
         else:
             code, resource, pk = 'WECHAT_RECHARGE_ORDER_UNRESOLVED', 'wechat_recharge_intent', order.pk

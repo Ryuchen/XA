@@ -1,13 +1,19 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
+from unittest import skipUnless
 from unittest.mock import patch
 
+from django.db import close_old_connections, connection
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 
 from club_accounts.models import WechatIdentity
 from club_accounts.services import get_or_create_account_for_legacy_user
+from club_accounts.tokens import issue_account_tokens
+from common.mysql_test_support import require_disposable_mysql
 from integrations.wechatpay_gateway import TransportResponse
 from integrations.wechatpay_payment_evidence import query_payment_evidence
 from orders.tests.factories import make_user
@@ -19,13 +25,13 @@ from stores.platform_auth import issue_tokens
 
 from .models import RechargeRecord, Transaction
 from .wechat_recharge import prepare_recharge
-from .wechat_recharge_posting import register_verified_receipt
-from .wechat_recharge_models import WeChatRechargeRefundRequest
+from .wechat_recharge_posting import record_authenticated_refund, register_verified_receipt
+from .wechat_recharge_models import WeChatRechargeExternalRefund, WeChatRechargeRefundRequest
 
 
-@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
-class ClosureRechargeRefundRequestTest(APITestCase):
+class RechargeRefundFixture:
     submission = {'action': 'SUBMIT', 'client_request_id': 'closure-refund-request-01', 'reason': '闭店原路退回'}
+    closes_store = True
 
     def setUp(self):
         from integrations.test_wechatpay_payment_evidence import PaymentEvidenceTest
@@ -41,10 +47,12 @@ class ClosureRechargeRefundRequestTest(APITestCase):
             phone='13800009885', is_phone_verified=True)
         self.grant = PlatformRoleGrant.objects.create(account=self.finance, role='FINANCE', scope_slug=self.store.slug)
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_tokens(self.finance, 'SMS', self.finance.phone)[0])
-        StoreClosureNotice.objects.create(store=self.store, applicant=self.finance, reason_category='OPERATOR_REQUEST',
+        self.notice = StoreClosureNotice(store=self.store, applicant=self.finance, reason_category='OPERATOR_REQUEST',
             reason='隔离退款申请', started_at=now, notice_policy_version=NOTICE_POLICY_VERSION, notice_days=30,
             earliest_settlement_at=now + timedelta(days=30), client_request_id='start-closure-refund-request',
             request_fingerprint='a' * 64, clock_source='ISOLATED', clock_identity='ISOLATED')
+        if self.closes_store:
+            self.notice.save()
         PaymentEvidenceTest.setUpClass()
         self.channel = PaymentEvidenceTest()
         self.channel.setUp()
@@ -79,10 +87,140 @@ class ClosureRechargeRefundRequestTest(APITestCase):
         return patch('wallet.wechat_recharge_gateway.load_merchant',
             return_value=(self.channel.protocol, False, 'https://sl.esports.club/api/wallet/wechat-recharges/notify/'))
 
+    def observe_operating_refund(self):
+        self.channel.set_response({**self.paid, 'trade_state': 'REFUND'})
+        record_authenticated_refund(self.intent.pk, self.channel.gateway.query_order(self.intent.merchant_order_no))
+
+
+@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
+class OperatingRechargeRefundTest(RechargeRefundFixture, APITestCase):
+    closes_store = False
+
+    def test_unknown_refund_number_cannot_inherit_concurrent_full_reconciliation(self):
+        self.observe_operating_refund()
+        known = 'operating-confirmed-original'
+        unknown = 'operating-unconfirmed-other'
+        confirmed = self.response(self.refund_payload(known))
+
+        def send(method, path, *args, **kwargs):
+            if path.endswith('/' + known):
+                return confirmed
+            verified = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': known})
+            self.assertEqual(verified.status_code, 200, verified.content)
+            raise TimeoutError
+
+        with self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=send):
+            result = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': unknown})
+        self.assertEqual(result.status_code, 409, result.content)
+        self.assertEqual(list(WeChatRechargeExternalRefund.objects.values_list('merchant_refund_no', flat=True)), [known])
+
+    def test_operating_external_refunds_reconcile_each_cash_return_and_close_only_at_full_total(self):
+        self.observe_operating_refund()
+        buyer = APIClient(HTTP_HOST='sl.esports.club',
+                          HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.intent.buyer)[0])
+        status_url = f'/api/wallet/wechat-recharges/{self.intent.pk}/status/'
+        first = self.refund_payload('operating-partial-a')
+        first['amount'].update(refund=50, payer_refund=50, settlement_refund=50)
+        second = self.refund_payload('operating-partial-b')
+        second['refund_id'] = 'wechat-operating-partial-b'
+        second['amount'].update(refund=73, payer_refund=73, settlement_refund=73)
+
+        def lookup(payload):
+            return {'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': payload['out_refund_no']}
+
+        with self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send') as send:
+            list_url = self.url.rsplit('/', 1)[0]
+            self.assertEqual(self.client.get(list_url, HTTP_HOST='admin.esports.club').data['data']['results'], [])
+            listing = self.client.get(list_url, {'scope': 'OPERATING'}, HTTP_HOST='admin.esports.club')
+            self.assertEqual(listing.status_code, 200, listing.content)
+            self.assertEqual([row['receipt_id'] for row in listing.data['data']['results']], [self.receipt.pk])
+            self.assertEqual(self.post().status_code, 409)
+            send.assert_not_called()
+            send.return_value = self.response(first)
+            partial = self.post(lookup(first))
+            self.assertEqual(partial.status_code, 202, partial.content)
+            self.assertIs(partial.data['data']['can_submit'], False)
+            self.assertEqual((partial.data['data']['refunded_fen'], partial.data['data']['remaining_fen']), (50, 73))
+            self.assertEqual(buyer.post(status_url).data['data']['status'], 'PENDING')
+            self.assertEqual(self.post(lookup(first)).json(), partial.json())
+            send.assert_called_once()
+            send.return_value = self.response({**second, 'channel': 'BALANCE'})
+            self.assertEqual(self.post(lookup(second)).status_code, 409)
+            too_much = {**second, 'amount': {**second['amount'], 'refund': 74, 'payer_refund': 74, 'settlement_refund': 74}}
+            send.return_value = self.response(too_much)
+            self.assertEqual(self.post(lookup(second)).status_code, 409)
+            send.return_value = self.response(second)
+            full = self.post(lookup(second))
+            self.assertEqual(full.status_code, 200, full.content)
+            self.assertEqual((full.data['data']['status'], full.data['data']['refunded_fen'], full.data['data']['remaining_fen']),
+                             ('SUCCESS', 123, 0))
+            self.assertEqual(buyer.post(status_url).data['data']['status'], 'REFUNDED')
+            send.reset_mock()
+            self.assertEqual(self.post(lookup(second)).json(), full.json())
+            self.assertEqual(self.post(lookup(first)).data['data']['refunded_fen'], 123)
+            send.assert_not_called()
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        self.notice.started_at = timezone.now()
+        self.notice.earliest_settlement_at = self.notice.started_at + timedelta(days=30)
+        self.notice.save(force_insert=True)
+        self.assertEqual(self.client.get(self.url, HTTP_HOST='admin.esports.club').data['data']['refunded_fen'], 123)
+        self.assertNotIn('WECHAT_RECHARGE_PENDING',
+                         {row['code'] for row in closure_obligation_readiness(self.store)['blockers']})
+        WeChatRechargeExternalRefund.objects.filter(merchant_refund_no=first['out_refund_no']).update(
+            evidence_signature='invalid')
+        self.assertEqual(self.client.get(self.url, HTTP_HOST='admin.esports.club').status_code, 409)
+        self.assertEqual(buyer.post(status_url).status_code, 409)
+        self.assertIn('WECHAT_RECHARGE_PENDING',
+                      {row['code'] for row in closure_obligation_readiness(self.store)['blockers']})
+
+
+@skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
+@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
+class OperatingRechargeRefundMySQLTest(RechargeRefundFixture, APITransactionTestCase):
+    closes_store = False
+
+    def test_concurrent_verified_refunds_cannot_exceed_the_original_cash(self):
+        require_disposable_mysql(connection)
+        self.observe_operating_refund()
+        token = issue_tokens(self.finance, 'SMS', self.finance.phone)[0]
+        signed = {}
+        for number in ('operating-race-a', 'operating-race-b'):
+            payload = self.refund_payload(number)
+            payload['refund_id'] = f'wx-{number}'
+            payload['amount'].update(refund=74, payer_refund=74, settlement_refund=74)
+            signed[number] = self.response(payload)
+        channel_barrier = Barrier(2, timeout=8)
+
+        def send(method, path, *args, **kwargs):
+            channel_barrier.wait()
+            return signed[path.rsplit('/', 1)[-1]]
+
+        def post(number):
+            close_old_connections()
+            try:
+                client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+                return client.post(self.url, {'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': number}, format='json')
+            finally:
+                close_old_connections()
+
+        with self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=send):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(post, signed))
+        self.assertCountEqual([r.status_code for r in results], [202, 409], [r.content for r in results])
+        self.assertEqual(list(WeChatRechargeExternalRefund.objects.values_list('amount_fen', flat=True)), [74])
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+
+
+@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
+class ClosureRechargeRefundRequestTest(RechargeRefundFixture, APITestCase):
     def test_finance_finds_original_receipt_during_closure_notice_without_calling_wechat(self):
         listing = self.url.rsplit('/', 1)[0]
         with patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send') as send:
             response = self.client.get(listing, HTTP_HOST='admin.esports.club')
+            operating = self.client.get(listing, {'scope': 'OPERATING'}, HTTP_HOST='admin.esports.club')
+        self.assertEqual(operating.data['data']['results'], [])
         self.assertEqual(response.status_code, 200, response.content)
         page = response.data['data']
         self.assertEqual(page['total'], 1)
@@ -95,8 +233,8 @@ class ClosureRechargeRefundRequestTest(APITestCase):
     def test_finance_revoked_during_list_read_cannot_receive_snapshot(self):
         from stores.platform_wechat_recharge_refunds import _list_original_receipts
 
-        def revoke(store, page):
-            result = _list_original_receipts(store, page)
+        def revoke(store, page, scope):
+            result = _list_original_receipts(store, page, scope)
             self.grant.is_active = False
             self.grant.save(update_fields=['is_active'])
             return result
