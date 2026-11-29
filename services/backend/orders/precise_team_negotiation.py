@@ -19,6 +19,11 @@ def covers_both_seats(basis):
     return isinstance(team, dict) and team.get('version') == 3
 
 
+def staff_team_basis(basis):
+    team = basis.get('team') if isinstance(basis, dict) else None
+    return isinstance(team, dict) and isinstance(team.get('staff_grab'), dict)
+
+
 def requires_both_seats_refund_proof(refund):
     effects = refund.benefit_effects
     if isinstance(effects, dict) and BOTH_SEATS_REFUND_VERSION in effects:
@@ -28,7 +33,10 @@ def requires_both_seats_refund_proof(refund):
 
 
 def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None):
-    if (not _ordinary_service(order) or order.funding_terms is not None or not order.requires_boss_selection
+    from .staff_grab_funding import marked, team_agreement_basis, verified_shortfall
+
+    staff = marked(order)
+    if (not _ordinary_service(order) or (order.funding_terms is not None and not staff) or not order.requires_boss_selection
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
             or not order.in_service_at or not order.business_cycle or len(scope) not in (1, 2) or len(assignments) != 2
@@ -40,7 +48,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
-            or not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
+            or not staff and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
                 operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
                 to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()):
         raise ValidationError('当前双陪百分位订单的原指定席位或资金待核对')
@@ -59,21 +67,43 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             or (payment.wallet.account_id, payment.wallet.user_id, payment.wallet.coin_units_per_coin)
                 != (order.customer_account_id, order.customer_id, COIN_HUNDREDTHS)):
         raise ValidationError('双陪原付款及钱包待核对')
-    snapshot = verify_default_principal_posting(order, payment.wallet)
-    sources = verified_sources(order, snapshot, lock=lock)
     returned = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     if returned_total is None:
         returned_total = previous.refund.amount if previous else 0
     remaining = convert_coin_units(returned_total, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    if snapshot.coin_units_per_coin != COIN_HUNDREDTHS or not sources:
-        raise ValidationError('双陪原本金来源待核对')
-    for source in sources:
-        expected = min(source.amount, remaining)
-        if source.kind != 'PREPAID' or source.refunded_amount != expected:
-            raise ValidationError('双陪退款原本金回款待核对')
-        remaining -= expected
-    if remaining:
-        raise ValidationError('双陪退款超过原本金')
+    principal = paid
+    if staff:
+        from engagement.models import PointLedger
+        from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
+
+        if (order.service_funding_allocations.exists()
+                or not refund and (order.funding_benefits_resolved_at
+                                   or PointLedger.objects.filter(event_key=f'order:{order.pk}:points').exists())):
+            raise ValidationError('客服双陪须核对原本金分账')
+        sources = verify_principal_for_negotiation(order, payment, returned=remaining, lock=lock, allow_mixed=True)
+        amounts = {kind: sum(row.amount for row in sources if row.kind == kind)
+                   for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
+        principal = amounts['PREPAID']
+        if principal >= paid or returned + (remaining if not refund else 0) > principal:
+            raise ValidationError('客服双陪须由原混合付款内的剩余本金返还')
+        source_basis = {'sources': fingerprint_rows(sources), 'selected_principal': {
+            'version': 2, 'customer_business_cycle': order.business_cycle, 'principal_hundredths': principal,
+            'gift_hundredths': amounts['GIFT'], 'compensation_hundredths': amounts['COMPENSATION'],
+        }}
+    else:
+        snapshot = verify_default_principal_posting(order, payment.wallet)
+        sources = verified_sources(order, snapshot, lock=lock)
+        if snapshot.coin_units_per_coin != COIN_HUNDREDTHS or not sources:
+            raise ValidationError('双陪原本金来源待核对')
+        for source in sources:
+            expected = min(source.amount, remaining)
+            if source.kind != 'PREPAID' or source.refunded_amount != expected:
+                raise ValidationError('双陪退款原本金回款待核对')
+            remaining -= expected
+        if remaining:
+            raise ValidationError('双陪退款超过原本金')
+        source_basis = {'snapshot_id': snapshot.pk,
+                        'sources': [[s.pk, s.allocation_id, s.allocation.lot_id, s.amount] for s in sources]}
 
     shares = list(plan.shares.order_by('assignment_id'))
     work = list(OrderWorkStint.objects.filter(order=order).order_by('account_id'))
@@ -105,10 +135,20 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                       'started_at': started[share.provider_account_id]})
     if (len({seat['account_id'] for seat in seats}) != 2
             or len({seat['user_id'] for seat in seats}) != 2
-            or paid != plan.shop_income + sum(seat['income'] for seat in seats)
+            or principal != plan.shop_income + sum(seat['income'] for seat in seats)
             or not refund and (order.provider_account_id, order.provider_id) not in {
                 (seat['account_id'], seat['user_id']) for seat in seats}):
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
+    staff_terms = {}
+    if staff:
+        try:
+            if verified_shortfall(order, plan, shares=shares, principal=principal):
+                raise SettlementError('客服双陪存在原补资缺口')
+        except SettlementError as exc:
+            raise ValidationError('客服双陪的原补资证据待核对') from exc
+        staff_terms['staff_grab'] = team_agreement_basis(order, plan, assignments, work, lock=lock)
+    common = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'payment_id': payment.pk,
+              'wallet_id': payment.wallet_id, 'started_at': order.in_service_at.isoformat(), **source_basis}
     if len(scope) == 2:
         from .refund_math import provider_refund_burden
 
@@ -123,26 +163,23 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 raise ValidationError('双陪退款须由两席各自的原待结收益承担')
             provider_terms.append({'account_id': seat['account_id'], 'original_income_units': seat['income'],
                 'retained_units': seat['income'] - charge, 'additional_units': 0, 'burden_units': charge})
-        return {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'scope': list(scope),
-            'payment_id': payment.pk, 'wallet_id': payment.wallet_id, 'started_at': order.in_service_at.isoformat(),
-            'snapshot_id': snapshot.pk, 'sources': [[s.pk, s.allocation_id, s.allocation.lot_id, s.amount] for s in sources],
+        return {**common, 'scope': list(scope),
             'team': {'version': 3, 'seats': seats, 'customer_business_cycle': order.business_cycle,
-                'provider_terms': provider_terms, 'rounding_to_store_units': burden.rounding_to_store_units},
+                'provider_terms': provider_terms, 'rounding_to_store_units': burden.rounding_to_store_units, **staff_terms},
             'partial_refund': {'provider_income': sum(seat['income'] for seat in seats), 'shop_income': plan.shop_income,
                 'retained_income': sum(row['retained_units'] for row in provider_terms), 'refund_hundredths': returned}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
     if not affected or returned > affected['income']:
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
+    if staff:
+        source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
-            'provider_business_cycle': affected['cycle']}
+            'provider_business_cycle': affected['cycle'], **staff_terms}
     if previous:
         if previous.proposal.affected_accounts == list(scope) or previous.refund.amount + requested >= order.amount:
             raise ValidationError('双陪第二次协商须核对原终止席位及剩余可退额')
         team.update(version=2, previous=round_facts(previous))
-    return {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'share_id': affected['share_id'],
-            'scope': scope[0], 'payment_id': payment.pk, 'wallet_id': payment.wallet_id,
-            'started_at': order.in_service_at.isoformat(), 'snapshot_id': snapshot.pk,
-            'sources': [[s.pk, s.allocation_id, s.allocation.lot_id, s.amount] for s in sources],
+    return {**common, 'share_id': affected['share_id'], 'scope': scope[0],
             'team': team,
             'partial_refund': {'commission_rate': affected['rate'], 'provider_income': affected['income'],
                 'shop_income': plan.shop_income, 'retained_income': affected['income'] - returned,
@@ -150,10 +187,14 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
 
 
 def is_followup_order(order):
-    if (order.required_provider_count != 2 or order.funding_terms is not None
-            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
+    from .staff_grab_funding import marked
+
+    if order.required_provider_count != 2 or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED:
         return False
-    return order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1).exists()
+    receipts = order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1)
+    if marked(order):
+        return receipts.filter(negotiation_execution__proposal__precise_basis__team__staff_grab__isnull=False).exists()
+    return order.funding_terms is None and receipts.exists()
 
 
 def previous_for_case(order, case):
@@ -188,6 +229,16 @@ def projected_ledger(order, previous, execution):
             for key in ('retained_income', 'shop_income', 'refund_hundredths')) for terms in (first, second)):
         raise ValidationError('双陪两次退款的原金额凭证待核对')
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    original_sources = previous.proposal.precise_basis.get('selected_principal')
+    final_sources = execution.proposal.precise_basis.get('selected_principal')
+    if original_sources or final_sources:
+        principal = original_sources.get('principal_hundredths') if isinstance(original_sources, dict) else None
+        if (type(principal) is not int or not 0 < principal < paid or not isinstance(final_sources, dict)
+                or principal != final_sources.get('principal_hundredths')
+                or not previous.proposal.precise_basis['team'].get('staff_grab')
+                or not execution.proposal.precise_basis['team'].get('staff_grab')):
+            raise ValidationError('客服双陪两次退款的原本金凭证待核对')
+        paid = principal
     baseline = {'coin_units_per_coin': COIN_HUNDREDTHS, 'previous': round_facts(previous),
                 'current': round_facts(execution), 'previous_retained_units': first['retained_income'],
                 'current_retained_units': second['retained_income'], 'store_income_units': second['shop_income']}
@@ -236,6 +287,7 @@ def linked_rounds(execution):
     if (not isinstance(before, dict) or not isinstance(after, dict) or before.get('version') != 1 or after.get('version') != 2
             or after.get('previous') != round_facts(link.previous) or first.case_id != second.case_id
             or first.affected_accounts == second.affected_accounts or before.get('seats') != after.get('seats')
+            or before.get('staff_grab') != after.get('staff_grab')
             or any(first_basis.get(key) != second_basis.get(key) for key in ('plan_id', 'payment_id', 'wallet_id', 'sources'))
             or first.affected_accounts != [first_basis.get('scope')] or second.affected_accounts != [second_basis.get('scope')]
             or not link.previous.termination_processed_at

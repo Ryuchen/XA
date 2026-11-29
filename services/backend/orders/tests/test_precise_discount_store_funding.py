@@ -2337,6 +2337,21 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_completed_grab_without_original_gap_keeps_timely_buyer_case(self):
         self._exercise_staff_grab_funding(seats=1, sufficient=True, completed_case=True)
 
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_staff_mixed_team_refunds_only_the_affected_seat(self):
+        self._exercise_staff_grab_funding(seats=2, sufficient=True, team_refund='one')
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_staff_mixed_team_refund_records_each_burden_and_rounding(self):
+        self._exercise_staff_grab_funding(seats=2, sufficient=True, team_refund='both')
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_mixed_team_refund_reconciles_two_original_seats_in_separate_rounds(self):
+        self._exercise_staff_grab_funding(seats=2, sufficient=True, team_refund='rounds')
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
@@ -2344,7 +2359,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False,
                                      damaged_pending=False, refund_before_work=False, first_seat_started=False,
                                      refund_after_start=False, full_refund=False, reserve_funding=False, reserved_amount=None,
-                                     completed_case=False):
+                                     completed_case=False, team_refund=None):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2574,6 +2589,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self._refund_staff_winners_before_work(order_id, paid_amount, gift, providers,
                     starting_player=player if first_seat_started else None)
                 return
+            if team_refund:
+                self._refund_staff_team(order_id, path, players, [account.pk for _, account in providers], reviewer,
+                                        both=team_refund == 'both', rounds=team_refund == 'rounds')
+                return
             if refund_after_start or completed_case:
                 self.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
                 if reserve_funding or (completed_case and shortfall):
@@ -2777,6 +2796,171 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         body = {'proposal_id': proposal['id'], 'client_request_id': str(uuid4())}
         execute = path + 'negotiation-execution/'
         return execute, body
+
+    def _refund_staff_team(self, order_id, order_path, players, accounts, reviewer, *, both, rounds):
+        from console.deposit_clearance import _verified_ordinary_negotiated_person
+        from orders.grab_original_facts import original_amount_facts
+        from orders.grab_round_facts import latest_round_state
+        from orders.platform_service_fee_period import fee_period
+
+        role = self.staff.admin_membership.roles.get()
+        role.permissions += ['support:edit', 'order:settle']
+        role.save(update_fields=['permissions'])
+        for player in players:
+            self.ok(player.post(order_path + 'start/', {'entry_image': screenshot()}, format='multipart'))
+        order = Order.objects.get(pk=order_id)
+        self.assertEqual(order.status, order.Status.IN_SERVICE)
+        affected = accounts if both else accounts[:1]
+        case = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order_id, 'affected_provider_account_ids': affected,
+            'reason': '双陪按原席位确认退款', 'client_request_id': str(uuid4()),
+        }, format='json'))
+        path = f'/api/admin/aftersales/{case["id"]}/'
+        terms = {'refund_units': 500, 'coin_units_per_coin': 100}
+        preview = self.ok(self.admin.get(path + 'negotiation-preview/', terms))
+        burden = 300 if both else 500
+        self.assertEqual({row['account_id']: (row['original_income_units'], row['burden_units'], row['additional_units'])
+                          for row in preview['provider_terms']}, {account: (1349, burden, 0) for account in affected})
+        proposal = self.ok(self.admin.post(path + 'negotiation-proposal/', {
+            **terms, 'request_id': str(uuid4()), 'expected_version': 0, 'explanation': '逐席按本单待结承担',
+            'provider_terms': [{'account_id': account, 'retained_units': 1349 - burden} for account in affected],
+        }, format='json'))
+        decision = {'proposal_id': proposal['id'], 'accepted': True}
+        if not both:
+            rejected = players[1].post(order_path + 'negotiation-proposal/', decision, format='json')
+            self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+        for participant in (self.boss, *(players if both else players[:1])):
+            self.ok(participant.post(order_path + 'negotiation-proposal/', decision, format='json'))
+        execute = path + 'negotiation-execution/'
+        body = {'proposal_id': proposal['id'], 'client_request_id': str(uuid4())}
+        winner = latest_round_state(order_id, seats=2)
+        if not both and not rounds:
+            with transaction.atomic():
+                type(winner).objects.filter(pk=winner.pk).update(status='REVIEW')
+                rejected = self.admin.post(execute, body, format='json')
+                self.assertNotEqual(rejected.data['code'], 0)
+                self.assertFalse(order.refund_records.exists())
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                PointLedger.objects.create(account=self.account, order=order, event_key=f'order:{order.pk}:points',
+                    kind='EARN', amount=100, balance_after=100, remark='隔离异常消费积分凭证')
+                rejected = self.admin.post(execute, body, format='json')
+                self.assertNotEqual(rejected.data['code'], 0)
+                self.assertFalse(order.refund_records.exists())
+                transaction.set_rollback(True)
+        result = self.ok(self.admin.post(execute, body, format='json'))
+        self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+        order.refresh_from_db()
+        self.assertEqual(order.status, order.Status.COMPLETED if both else order.Status.IN_SERVICE)
+        if not both:
+            self.assertEqual(order.provider_account_id, accounts[1])
+            if not rounds:
+                self.ok(players[1].post(order_path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+        gross_refund = 500
+        burdens = {account: burden if account in affected else 0 for account in accounts}
+        if rounds:
+            second = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
+                'order_id': order_id, 'affected_provider_account_ids': accounts[1:],
+                'reason': '第二席按原付款追加退四店币', 'client_request_id': str(uuid4()),
+            }, format='json'))
+            self.assertEqual(second['id'], case['id'])
+            amendment = self.ok(self.admin.post(path + 'negotiation-proposal/', {
+                **terms, 'refund_units': 400, 'request_id': str(uuid4()), 'expected_version': 1,
+                'explanation': '第二轮由另一原席承担',
+                'provider_terms': [{'account_id': accounts[1], 'retained_units': 949}],
+            }, format='json'))
+            for participant in (self.boss, players[1]):
+                self.ok(participant.post(order_path + 'negotiation-proposal/',
+                    {'proposal_id': amendment['id'], 'accepted': True}, format='json'))
+            second_body = {'proposal_id': amendment['id'], 'client_request_id': str(uuid4())}
+            second_result = self.ok(self.admin.post(execute, second_body, format='json'))
+            self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+            self.assertEqual(self.ok(self.admin.post(execute, second_body, format='json')), second_result)
+            order.refresh_from_db()
+            self.assertEqual(order.status, order.Status.COMPLETED)
+            self.assertEqual(list(order.refund_records.order_by('pk').values_list('amount', flat=True)), [50, 40])
+            gross_refund = 900
+            affected = accounts
+            burdens[accounts[1]] = 400
+        with ExitStack() as settlement:
+            if rounds:
+                from engagement.license_refund_vip_review import record_locked
+
+                def record_during_outage(*args, **kwargs):
+                    with patch('stores.license_snapshot.business_status', side_effect=DatabaseError('isolated VIP outage')):
+                        return record_locked(*args, **kwargs)
+
+                settlement.enter_context(self.settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True))
+                settlement.enter_context(patch('engagement.license_refund_vip_review.record_locked',
+                                              side_effect=record_during_outage))
+            for player, account in zip(players, accounts, strict=True):
+                report = order.provider_reports.get(provider_account_id=account)
+                report_url = f'/api/wallet/reports/{report.pk}/'
+                for kind in (('COMPLETION', 'RESULT') if account in affected else ('RESULT',)):
+                    self.ok(player.post(report_url + 'images/', {'kind': kind, 'image': screenshot()}, format='multipart'))
+                self.ok(player.post(report_url + 'submit/', {}, format='json'))
+                self.ok(reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            process_order(order_id)
+        self.assertEqual(dict(order.funding_allocations.values_list('kind', 'refunded_amount')),
+                         {'PREPAID': gross_refund, 'GIFT': 0, 'COMPENSATION': 0})
+        self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
+                         {account: 1349 - burdens[account] for account in accounts})
+        self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').order_by('pk').values_list('amount', flat=True)),
+                         [2, 100] if both else [2])
+        fee = order.platform_service_fees.get()
+        net = 2900 - gross_refund
+        self.assertEqual((fee.net_original_coin_hundredths, fee.fee_coin_hundredths), (net, net // 100))
+        period = fee_period(timezone.localdate(fee.settled_at).replace(day=1))
+        self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', net // 100))
+        self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+        facts = original_amount_facts(accounts, as_of=timezone.now())
+        self.assertEqual({account: facts[account].amount for account in accounts},
+                         {account: 150 - burdens[account] // 10 for account in accounts})
+        for assignment in order.providers.all():
+            verified, person = _verified_ordinary_negotiated_person(order, assignment)
+            self.assertTrue(verified)
+            self.assertEqual(person.income_transaction.amount if person else None,
+                             1349 - burdens[assignment.provider_account_id])
+        if rounds:
+            self.assertEqual(self.ok(self.admin.post(execute, second_body, format='json')), second_result)
+            with transaction.atomic():
+                order.funding_allocations.filter(kind='PREPAID').update(refunded_amount=gross_refund - 1)
+                for request in (body, second_body):
+                    rejected = self.admin.get(execute, request)
+                    self.assertNotEqual(rejected.data['code'], 0, rejected.data)
+                self.assertEqual(fee_period(timezone.localdate(fee.settled_at).replace(day=1))['status'], 'REVIEW')
+                self.assertEqual(order.refund_records.count(), 2)
+                self.assertEqual(_verified_ordinary_negotiated_person(order, order.providers.get(
+                    provider_account_id=accounts[0])), (True, None))
+                transaction.set_rollback(True)
+            self._review_staff_team_benefits(order)
+
+    def _review_staff_team_benefits(self, order):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from engagement.license_points_review import resolve_locked as resolve_points
+        from engagement.license_refund_vip_review import resolve_locked as resolve_vip
+        from engagement.models import LicenseConsumptionPointsDecision, LicenseRefundVipDecision
+
+        order.refresh_from_db()
+        refunds = list(order.refund_records.order_by('pk'))
+        self.assertEqual([verify_refund_wallet_event(refund).amount for refund in refunds], [500, 400])
+        vip = LicenseRefundVipDecision.objects.get(order=order)
+        points = LicenseConsumptionPointsDecision.objects.get(order=order)
+        self.assertEqual((vip.outcome, vip.refunded_units, order.funding_award_refunded_principal), ('UNKNOWN', 90, 900))
+        self.assertEqual((points.outcome, points.points_amount), ('UNKNOWN', 270))
+        actor = PlatformAccount.objects.get(username=f'service-fee-owner-{self.second.slug}')
+        reason = '按两个原退款凭证复核授权'
+        with transaction.atomic():
+            reviewed = resolve_vip(vip.pk, request_id=uuid4(), actor_id=actor.pk, outcome='ALLOW', reason=reason)
+            self.assertTrue(reviewed.vip_applied)
+            request_id = uuid4()
+            receipt = resolve_points(points.pk, request_id=request_id, actor_id=actor.pk, outcome='ALLOW', reason=reason)
+            self.assertEqual(resolve_points(points.pk, request_id=request_id, actor_id=actor.pk,
+                                            outcome='ALLOW', reason=reason).pk, receipt.pk)
+        ledger = PointLedger.objects.get(order=order, kind='LICENSE_REVIEW_AWARD')
+        self.assertEqual((receipt.points_ledger_id, ledger.amount, ledger.event_key),
+                         (ledger.pk, 270, f'license-review:{points.pk}:award'))
+        self.assertFalse(PointLedger.objects.filter(order=order, event_key=points.event_key).exists())
 
     def _assert_completed_staff_case(self, order_id, order_path, player, shortfall):
         from orders.platform_service_fee_period import fee_period

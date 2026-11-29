@@ -613,9 +613,14 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         if selected_principal['version'] == 3:
             refund_locked_order_funding(order, customer, refund.amount, verified_precise_wallet=True)
         else:
+            team = proposal.precise_basis.get('team') or {}
+            prior_selected_refund = None
+            if team.get('version') == 2 and team.get('staff_grab'):
+                prior_selected_refund = OrderRefund.objects.get(pk=team['previous'][2], order=order)
             refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment,
                                         allow_mixed_principal_refund=selected_principal['version'] in (2, 4),
-                                        allow_nonprincipal_return=selected_principal['version'] == 4)
+                                        allow_nonprincipal_return=selected_principal['version'] == 4,
+                                        prior_selected_refund=prior_selected_refund)
         refund.customer_transaction = customer_tx
     elif precise:
         from engagement.default_funding_refunds import refund_default_sources

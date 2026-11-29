@@ -74,8 +74,8 @@ def cash_deposit_recovery_allowed(order, basis):
 
 
 def agreement_cycles(basis):
-    return (basis.get('selected_principal') or basis.get('fixed_commission')
-            or basis.get('vip_renewal') or basis.get('ordinary_discount') or basis.get('team')) if isinstance(basis, dict) else None
+    return (basis.get('team') or basis.get('selected_principal') or basis.get('fixed_commission')
+            or basis.get('vip_renewal') or basis.get('ordinary_discount')) if isinstance(basis, dict) else None
 
 
 def full_refund_wallet_key(basis):
@@ -778,7 +778,19 @@ def verified_precise_refund_credit(refund, *, basis_key, money_locked=False):
             raise ValidationError('原百分位退款凭证待核对') from exc
     else:
         share = settled_refund_evidence(refund.order)
+    if share and share.execution.refund_id != refund.pk:
+        share = getattr(share, '_verified_previous_share', None)
     if (not share or share.execution.refund_id != refund.pk
             or not share.execution.proposal.precise_basis.get(basis_key)):
         raise ValidationError('原百分位协议、实退和承担流水待核对')
     return share.execution.customer_transaction
+
+
+def verify_selected_refunds_locked(order, refunds):
+    from .precise_team_negotiation import is_followup_order
+    from .staff_grab_funding import marked
+
+    if len(refunds) != 1 and not (len(refunds) == 2 and marked(order) and is_followup_order(order)):
+        raise ValidationError('选择式本金原退款凭证待核对')
+    for refund in refunds:
+        verified_precise_refund_credit(refund, basis_key='selected_principal', money_locked=True)

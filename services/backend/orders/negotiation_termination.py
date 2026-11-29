@@ -277,12 +277,13 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     is_followup = (order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED)
                    or marked_execution_id(order) is not None)
     already_executed = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id).exists()
+    team_second = False
     if is_followup and not already_executed:
         from .precise_team_negotiation import is_followup_order
         team_second = is_followup_order(order) and NegotiationProposal.objects.filter(pk=proposal_id, case_id=case_id,
             precise_basis__team__version=2).exists()
         from .points_checkout_test import ordinary_production_enabled
-        if ordinary_production_enabled() and order.funding_allocations.exists():
+        if not team_second and ordinary_production_enabled() and order.funding_allocations.exists():
             raise ValidationError('普通订单的追加协商资金尚未接通')
         if not followup_enabled():
             raise ValidationError('追加协商处理暂未开放')
@@ -311,7 +312,7 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     existing = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id).exists()
     if not existing:
         from .points_checkout_test import ordinary_production_enabled
-        if ordinary_production_enabled() and order.funding_allocations.exists():
+        if not team_second and ordinary_production_enabled() and order.funding_allocations.exists():
             from .models import OrderPrestartHandoff, OrderPlatformSubsidy, OrderStatusLog
             from .ordinary_transfer_capability import permits as ordinary_transfer_permits
             proposal = NegotiationProposal.objects.filter(pk=proposal_id, case_id=case_id).first()

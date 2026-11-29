@@ -249,7 +249,7 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
 
 def refund_locked_order_funding(order, wallet, amount, *, verified_precise_wallet=False, selected_principal_payment=None,
                                 allow_mixed_principal_refund=False, allow_nonprincipal_return=False,
-                                legacy_signed_principal=False, native_points_partial=False):
+                                legacy_signed_principal=False, native_points_partial=False, prior_selected_refund=None):
     """Restore this order's original source lots; caller credits the wallet."""
     _in_transaction()
     with transaction.atomic():
@@ -266,10 +266,18 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
         if native_points_partial and (not native_points or wallet.coin_units_per_coin != COIN_HUNDREDTHS
                 or not 0 < amount < order.amount or list(order.refund_records.values_list('amount', flat=True)) != [amount]):
             raise ValidationError('百分位积分单的首笔部分退款待核对')
-        if principal_negotiation and (source_units != COIN_HUNDREDTHS or wallet.coin_units_per_coin != COIN_HUNDREDTHS
-                or selected_principal_payment.wallet_id != wallet.pk or order.refund_records.count() != 1
-                or not order.refund_records.filter(amount=amount).exists()):
-            raise ValidationError('选择式本金协商的原付款与退款待核对')
+        returned_before = 0
+        if principal_negotiation:
+            refunds = list(order.refund_records.order_by('pk').values_list('pk', 'amount'))
+            expected = [amount]
+            if prior_selected_refund is not None:
+                returned_before = prior_selected_refund.amount
+                expected.insert(0, returned_before)
+                if prior_selected_refund.order_id != order.pk or not refunds or refunds[0][0] != prior_selected_refund.pk:
+                    raise ValidationError('选择式本金协商的前轮退款凭证待核对')
+            if (source_units != COIN_HUNDREDTHS or wallet.coin_units_per_coin != COIN_HUNDREDTHS
+                    or selected_principal_payment.wallet_id != wallet.pk or [units for _, units in refunds] != expected):
+                raise ValidationError('选择式本金协商的原付款与退款待核对')
         if (wallet.coin_units_per_coin != LEGACY_COIN_UNITS and not (
                 verified_precise_wallet and wallet.coin_units_per_coin == COIN_HUNDREDTHS
                 and amount == order.amount) and not (principal_negotiation or legacy_signed_principal or native_points_partial)):
@@ -277,6 +285,7 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
         if source_units > wallet.coin_units_per_coin:
             raise ValidationError('原付款单位高于当前钱包，请先核对')
         rows = (verify_principal_for_negotiation(order, selected_principal_payment, lock=True,
+                                                returned=convert_coin_units(returned_before, LEGACY_COIN_UNITS, source_units),
                                                 allow_mixed=allow_mixed_principal_refund)
                 if principal_negotiation else list(order.funding_allocations.select_for_update().order_by('id')))
         if native_points:

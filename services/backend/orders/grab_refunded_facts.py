@@ -47,12 +47,13 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
         from .negotiation_execution import _allocation_hash
         from .negotiation_proposals import _decisions, _verified
         from .negotiation_termination import verify_termination_evidence
-        from .precise_team_negotiation import requires_both_seats_refund_proof
+        from .precise_team_negotiation import requires_both_seats_refund_proof, staff_team_basis
         proposal = execution.proposal
         episode = copy(proposal.case)
         episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
         shares = list(execution.shares.all())
-        precise = requires_both_seats_refund_proof(execution.refund) or bool((proposal.precise_basis or {}).get('staff_grab'))
+        precise = (requires_both_seats_refund_proof(execution.refund) or staff_team_basis(proposal.precise_basis)
+                   or bool((proposal.precise_basis or {}).get('staff_grab')))
         try:
             _verified(episode, proposal)
             _decisions(episode, proposal)

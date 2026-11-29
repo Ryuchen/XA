@@ -130,12 +130,11 @@ def _verify_award_sources(order):
             source_units = COIN_HUNDREDTHS
         elif uses_precise_funding(order):
             source_units = COIN_HUNDREDTHS
-            refunds = list(order.refund_records.all()[:2])
+            refunds = list(order.refund_records.order_by('pk')[:3])
             if refunds:
-                from orders.precise_negotiation import verified_precise_refund_credit
-                if len(refunds) != 1:
-                    raise ValidationError('选择式本金原退款凭证待核对')
-                verified_precise_refund_credit(refunds[0], basis_key='selected_principal', money_locked=True)
+                from orders.precise_negotiation import verify_selected_refunds_locked
+
+                verify_selected_refunds_locked(order, refunds)
             else:
                 verify_selected_sources(order, payments[0])
     elif order.is_gift_snapshot:

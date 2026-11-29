@@ -254,7 +254,7 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 or order.funding_benefits_resolved_at != decision.decided_at
                 or order.funding_terms.get('vip_enabled') != decision.payment_vip_enabled):
             raise ValidationError('百分位订单会员授权凭证待核对')
-        refunds = list(order.refund_records.all()[:2])
+        refunds = list(order.refund_records.order_by('pk')[:3])
         if requires_transfer_proof(order):
             from .ordinary_transfer_vip_evidence import verify_locked
             if refunds or decision.refunded_units or order.funding_award_refunded_principal != 0:
@@ -265,11 +265,11 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
                 raise ValidationError('百分位转单的原分账凭证待核对') from exc
         elif refunds:
             from django.db.models import Sum
-            from orders.precise_negotiation import verified_precise_refund_credit
+            from orders.precise_negotiation import verify_selected_refunds_locked
 
-            if len(refunds) != 1 or decision.refunded_units != refunds[0].amount:
+            if decision.refunded_units != sum(refund.amount for refund in refunds):
                 raise ValidationError('原选择式退款及会员净额待核对')
-            verified_precise_refund_credit(refunds[0], basis_key='selected_principal', money_locked=True)
+            verify_selected_refunds_locked(order, refunds)
             returned_principal = order.funding_allocations.filter(kind='PREPAID').aggregate(
                 value=Sum('refunded_amount'))['value']
             if order.funding_award_refunded_principal != (returned_principal or 0):

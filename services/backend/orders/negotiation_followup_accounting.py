@@ -26,9 +26,15 @@ def marked_followup_id(order):
     from .models import Order
     terms = Order.objects.filter(pk=order.pk).values_list('funding_terms', flat=True).first()
     if not isinstance(terms, dict) or FOLLOWUP_MARKER not in terms:
-        if terms is None and order.required_provider_count == 2 and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
-            return NegotiationFollowupLink.objects.filter(order=order,
-                execution__proposal__precise_basis__team__version=2).values_list('pk', flat=True).first()
+        from .staff_grab_funding import marked
+
+        if order.required_provider_count == 2 and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
+            links = NegotiationFollowupLink.objects.filter(order=order, execution__proposal__precise_basis__team__version=2)
+            if terms is None:
+                return links.values_list('pk', flat=True).first()
+            if marked(order):
+                return links.filter(execution__proposal__precise_basis__team__staff_grab__isnull=False).values_list(
+                    'pk', flat=True).first()
         return None
     marker = terms[FOLLOWUP_MARKER]
     if (not isinstance(marker, dict) or set(marker) != {'link_id'}

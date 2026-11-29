@@ -40,7 +40,7 @@ def _verified_refund_execution(refund):
     from orders.models import NegotiationExecution
     from orders.negotiation_execution import _allocation_hash
     from orders.negotiation_proposals import _decisions, _verified
-    from orders.precise_team_negotiation import covers_both_seats
+    from orders.precise_team_negotiation import covers_both_seats, staff_team_basis
     from orders.refunds import request_fingerprint
     from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
@@ -49,7 +49,8 @@ def _verified_refund_execution(refund):
     if not execution or not execution.customer_transaction_id:
         return None
     proposal, tx = execution.proposal, execution.customer_transaction
-    precise = covers_both_seats(proposal.precise_basis) or bool((proposal.precise_basis or {}).get('staff_grab'))
+    precise = (covers_both_seats(proposal.precise_basis) or staff_team_basis(proposal.precise_basis)
+               or bool((proposal.precise_basis or {}).get('staff_grab')))
     amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if precise else refund.amount
     case = proposal.case
     episode = copy(case)
@@ -88,6 +89,40 @@ def _verified_unaffected_refund(refund, account_id):
     return verified_unaffected_points_refund(refund, account_id)
 
 
+def _verified_staff_team_person(order, assignment, refunds):
+    from types import SimpleNamespace
+    from rest_framework.exceptions import ValidationError
+    from orders.negotiation_termination import verify_termination_evidence
+    from orders.precise_negotiation import verify_refund
+    from orders.precise_team_negotiation import staff_team_basis
+    from orders.settlement import SettlementError
+    from wallet.models import Transaction
+
+    if not assignment.settled_at or order.refund_records.count() != len(refunds) or len(refunds) not in (1, 2):
+        return None
+    executions = [_verified_refund_execution(refund) for refund in refunds]
+    if any(not execution or not staff_team_basis(execution.proposal.precise_basis) for execution in executions):
+        return None
+    try:
+        for execution in executions:
+            verify_refund(execution, lock_sources=False)
+            verify_termination_evidence(execution)
+    except (SettlementError, ValidationError, ValueError):
+        return None
+    shares = [share for execution in executions for share in execution.shares.filter(
+        assignment=assignment, account_id=assignment.provider_account_id, settled_at=assignment.settled_at)]
+    if len(shares) == 1:
+        return shares[0]
+    if not shares and len(executions) == 1:
+        evidence = executions[0].unaffected_report_evidence.get(str(assignment.pk))
+        if evidence:
+            income_id = evidence['income_transaction_id']
+            income = Transaction.objects.filter(pk=income_id, order=order).first() if income_id else None
+            if not income_id or income:
+                return SimpleNamespace(settled_at=assignment.settled_at, income_transaction=income)
+    return None
+
+
 def _verified_ordinary_negotiated_person(order, assignment):
     """Read a directly agreed, settled refund share without acquiring locks."""
     from rest_framework.exceptions import ValidationError
@@ -103,6 +138,10 @@ def _verified_ordinary_negotiated_person(order, assignment):
                and row.benefit_effects.get('negotiation_execution_version') == 1]
     if not refunds:
         return False, None
+    from orders.staff_grab_funding import marked
+
+    if order.required_provider_count == 2 and marked(order):
+        return True, _verified_staff_team_person(order, assignment, refunds)
     if all(_verified_unaffected_refund(refund, assignment.provider_account_id)
            for refund in order.refund_records.all()):
         return False, None

@@ -251,19 +251,71 @@ def verify_pending_commission(order):
         raise ValidationError('待开池客服订单的原抽成规则待核对')
 
 
-def verify_winning_team(order):
+def verify_winning_team(order, *, original_assignments=None, lock=False):
     from site_messages.grab_cycle import team_cycle
     from .grab_round_facts import latest_round_state
 
-    state = latest_round_state(order.pk, seats=2)
+    state = latest_round_state(order.pk, seats=2, lock=lock)
     winner = state.winner if state and state.status == 'ASSIGNED' else None
-    if (not winner or winner.round_id != state.round_id or winner.captain_id != order.provider_account_id
+    if (not winner or winner.round_id != state.round_id
+            or original_assignments is None and winner.captain_id != order.provider_account_id
             or not order.requires_boss_selection):
         raise ValidationError('客服双陪的原胜出队伍待核对')
     expected = {(account, team_cycle(winner, account)) for account in (winner.captain_id, winner.partner_id)}
-    seats = set(order.providers.filter(released_at__isnull=True).values_list('provider_account_id', 'provider_business_cycle'))
+    if original_assignments is None:
+        seats = set(order.providers.filter(released_at__isnull=True).values_list('provider_account_id', 'provider_business_cycle'))
+    else:
+        seats = {(row.provider_account_id, row.provider_business_cycle) for row in original_assignments}
     if len(seats) != 2 or any(cycle is None for _, cycle in expected) or seats != expected:
         raise ValidationError('客服双陪的原席位或业务周期待核对')
+    return state
+
+
+def team_agreement_basis(order, plan, assignments, work, *, lock):
+    """Use both original seats even after a scoped refund changes the primary player."""
+    from .models import OrderGrabPoolOpeningIntent, OrderParticipationSegment
+    from .original_share_rules import initial_shares
+    from .settlement import SettlementError
+    from .staff_grab_level_commission import applies as uses_levels, verify_shares as verify_levels
+
+    try:
+        state = verify_winning_team(order, original_assignments=assignments, lock=lock)
+        opening = OrderGrabPoolOpeningIntent.objects.get(order=order, payment=plan.payment, state='OBSERVED',
+                                                       paid_amount=order.amount)
+        captain = next(row for row in assignments if row.provider_account_id == state.winner.captain_id)
+        action = order.status_logs.get(action='GRAB', from_status='PENDING', to_status='GRABBED',
+            operator_id=captain.provider_id, operator_account_id=captain.provider_account_id)
+        original = initial_shares(order.original_amount, [row.provider_account_id for row in assignments])
+        if personal_commission(order):
+            verify_personal_shares(order, assignments)
+        if uses_levels(order):
+            verify_levels(order, assignments)
+    except (ValueError, SettlementError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+        raise ValidationError('客服双陪的原胜出轮次或分账证据待核对') from exc
+    attribution = getattr(order, 'original_attribution', None)
+    segments = list(OrderParticipationSegment.objects.filter(attribution__order=order).select_related(
+        'financial_snapshot').order_by('slot'))
+    work_by_account = {item.account_id: item for item in work}
+    if (not order.grabbed_at or not plan.payment.created_at <= order.grabbed_at <= action.created_at
+            or not attribution or (attribution.original_amount, attribution.rounding_surplus) != (
+                order.original_amount, original.rounding_surplus)
+            or len(segments) != len(assignments)):
+        raise ValidationError('客服双陪的原席位或开工证据待核对')
+    for slot, (segment, row, (_, original_share)) in enumerate(zip(segments, assignments, original.shares, strict=True), 1):
+        stint = work_by_account[row.provider_account_id]
+        snapshot = getattr(segment, 'financial_snapshot', None)
+        if ((segment.slot, segment.provider_account_id, segment.provider_business_cycle, segment.original_share)
+                != (slot, row.provider_account_id, row.provider_business_cycle, original_share)
+                or not action.created_at <= stint.started_at == segment.started_at
+                or segment.released_at != row.released_at or stint.released_at != row.released_at
+                or not snapshot or (snapshot.incoming_basis, snapshot.commission_type, snapshot.commission_rate,
+                                     snapshot.income_at_entry, snapshot.game_commission_snapshot)
+                   != (row.settlement_base, row.commission_type, row.commission_rate,
+                       row.provider_income, row.game_commission_snapshot)):
+            raise ValidationError('客服双陪的原履约或抽成证据待核对')
+    return {'opening_id': opening.pk, 'round_id': state.round_id, 'winner_id': state.winner_id,
+            'grab_action_id': action.pk, 'segments': [segment.pk for segment in segments],
+            'stints': [work_by_account[row.provider_account_id].pk for row in assignments]}
 
 
 def verify_payment_route(order, payment):

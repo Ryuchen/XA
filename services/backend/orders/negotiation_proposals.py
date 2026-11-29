@@ -269,12 +269,12 @@ def _decisions(case, proposal, *, lock=False):
             or (proposal.status == 'REJECTED' and not any(state is False for state in states))):
         raise ValidationError('方案确认状态不一致，请联系管理员')
     from .precise_negotiation import full_refund_wallet_key
-    from .precise_team_negotiation import covers_both_seats
+    from .precise_team_negotiation import covers_both_seats, staff_team_basis
     both_seats = covers_both_seats(proposal.precise_basis)
-    if both_seats or full_refund_wallet_key(proposal.precise_basis):
+    if both_seats or staff_team_basis(proposal.precise_basis) or full_refund_wallet_key(proposal.precise_basis):
         now = timezone.now()
         if any(row.decided_at and not proposal.created_at <= row.decided_at <= now for row in decisions):
-            raise ValidationError('双陪同单退款的三方确认时点待核对' if both_seats else '优惠订单全退的双方确认时点待核对')
+            raise ValidationError('百分位退款的参与方确认时点待核对')
     return decisions
 
 

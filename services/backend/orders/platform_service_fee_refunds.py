@@ -51,8 +51,10 @@ def _primary_credit(refund, payment, *, basis_key=None, settled_at=None):
 
 def _verified_team_refund_credits(order, payment, settled_at, refunds):
     from .precise_negotiation import settled_refund_evidence
+    from .staff_grab_funding import marked
 
-    if (order.required_provider_count != 2 or order.funding_terms is not None or not settled_at
+    staff = marked(order)
+    if (order.required_provider_count != 2 or (order.funding_terms is not None and not staff) or not settled_at
             or payment.coin_units_per_coin != COIN_HUNDREDTHS or settled_at != order.settled_at
             or order.addon_intents.filter(payment__isnull=False).exists()):
         raise ValueError('双陪原付款或结算待核对')
@@ -67,7 +69,7 @@ def _verified_team_refund_credits(order, payment, settled_at, refunds):
     for item in executions:
         basis = item.proposal.precise_basis
         credit = item.customer_transaction
-        if (not basis.get('team') or basis.get('payment_id') != payment.pk
+        if (not basis.get('team') or (staff and not basis['team'].get('staff_grab')) or basis.get('payment_id') != payment.pk
                 or credit.wallet_id != payment.wallet_id or credit.created_at < payment.created_at):
             raise ValueError('双陪返款与原付款待核对')
         credits[item.refund_id] = credit
