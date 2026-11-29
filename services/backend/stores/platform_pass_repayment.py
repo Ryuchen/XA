@@ -18,8 +18,9 @@ from rest_framework_simplejwt.exceptions import TokenError
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from users.pass_repayment import allocate, register_receipt, verify_receipt, verify_refund_funding
-from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocation,
+from users.models import (PassReceiptUsageState, PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
+from wallet.book_write_gate import admit_wallet_write
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation, Store)
@@ -233,15 +234,19 @@ def _checked_action(operation, receipt, kind, refund_id, amount, action=None, *,
         row = action.allocation
         expected = {'receipt_id': receipt.pk, 'allocation_id': row.pk if row else None,
                     'refund_id': refund_id, 'amount': amount}
-        valid = bool(row and row.receipt_id == receipt.pk and row.refund_id == refund_id and row.amount == amount
+        valid = bool(receipt.verified_at and receipt.verified_by and row
+                     and row.receipt_id == receipt.pk and row.refund_id == refund_id and row.amount == amount
                      and row.request_key == f'platform:{operation.pk.hex}' and row.allocated_by == str(operation.actor_id)
-                     and action.result == expected)
+                     and receipt.verified_at <= row.created_at <= action.created_at and action.result == expected)
         if valid:
             try:
                 verify_refund_funding(row.refund)
             except ValidationError as exc:
                 raise RepaymentError('退款出资流水待核对', 409, 'REPAYMENT_REVIEW') from exc
-        if receipt.usage_version is not None:
+        if receipt.usage_version is None:
+            if PassReceiptUsageState.objects.filter(receipt=receipt).exists():
+                raise RepaymentError('到账用途账本版本待核对', 409, 'REPAYMENT_REVIEW')
+        else:
             from users.receipt_usage_guard import isolated_allocation_state_locked
             try:
                 isolated_allocation_state_locked(receipt)
@@ -287,6 +292,9 @@ def act(token, slug, claim_id, kind, data):
                 if operation.voided_at:
                     raise RepaymentError('该待确认操作已作废，请使用新请求', 409, 'REPAYMENT_VOIDED')
             else:
+                if kind == 'ALLOCATE':
+                    with store_context(store), tenant_transaction.atomic():
+                        admit_wallet_write()
                 if _has_pending(store):
                     raise RepaymentError('本店有待确认的补款操作，请先核对', 409, 'REPAYMENT_BUSY')
                 operation = PlatformPassRepaymentOperation.objects.create(request_id=request_id, claim=claim,
@@ -301,6 +309,7 @@ def act(token, slug, claim_id, kind, data):
                 raise RepaymentError(operation.rejection_message, 409, 'REPAYMENT_REJECTED')
             if operation.voided_at:
                 raise RepaymentError('该待确认操作已作废，请使用新请求', 409, 'REPAYMENT_VOIDED')
+            request_key = f'platform:{operation.pk.hex}'
             with store_context(store), tenant_transaction.atomic():
                 receipt = _claimed_receipt(operation.claim, slug)
                 action = _checked_action(operation, receipt, kind, refund_id, amount)
@@ -314,14 +323,17 @@ def act(token, slug, claim_id, kind, data):
                                   'verified_at': receipt.verified_at.isoformat()}
                         allocation = None
                     else:
+                        if PassRefundRepaymentAllocation.objects.filter(request_key=request_key).exists():
+                            raise RepaymentError('核销缺少原操作记录，请联系平台核对', 409, 'REPAYMENT_REVIEW')
+                        admit_wallet_write()
                         try:
-                            allocation = allocate(actor=str(actor.pk), request_key=f'platform:{operation.pk.hex}',
+                            allocation = allocate(actor=str(actor.pk), request_key=request_key,
                                 receipt_id=receipt.pk, refund_id=refund_id, amount=amount)
                         except ProviderPassRefund.DoesNotExist:
                             raise ValidationError('退款记录不存在') from None
                         result = {'receipt_id': receipt.pk, 'allocation_id': allocation.pk,
                                   'refund_id': refund_id, 'amount': amount}
-                    action = PassRefundRepaymentAction.objects.create(request_key=f'platform:{operation.pk.hex}',
+                    action = PassRefundRepaymentAction.objects.create(request_key=request_key,
                         kind=kind, receipt=receipt, allocation=allocation, actor=str(actor.pk), result=result)
             if operation.tenant_action_id is None:
                 operation.tenant_action_id, operation.completed_at = action.pk, timezone.now()

@@ -195,6 +195,166 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(get_platform_wallet().balance, 1800)
             self.assertTrue(resume_wallet_writes('pass-book-replay', expected_coin_units=100))
 
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       RECEIPT_USAGE_LEDGER_ENABLED=True)
+    def test_pass_shortfall_allocation_respects_wallet_book_pause(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        from django.db import DatabaseError
+        from rest_framework.test import APIClient
+
+        from stores import platform_pass_repayment
+        from stores.db import transaction as tenant_transaction
+        from stores.models import (PlatformAccount, PlatformAuditEvent, PlatformPassRepaymentOperation,
+                                  PlatformRoleGrant)
+        from stores.platform_auth import issue_tokens
+        from users.models import (PassReceiptUsageEvent, PassRefundRepaymentAction, PassRefundRepaymentAllocation,
+                                  PassRefundRepaymentReceipt, ProviderPassPurchase, ProviderPassRefund)
+        from users.receipt_usage_guard import used_allocation_units_locked
+        from wallet.models import get_platform_wallet
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        left, right = self.stores
+        owners = self._pass_book_providers(('queued',))
+        finance = PlatformAccount(username='pass-cutover-finance', phone='13800001112', is_phone_verified=True)
+        finance.set_password('test-only')
+        finance.save()
+        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug='*')
+        token, _ = issue_tokens(finance, 'SMS', finance.phone)
+        self.enterContext(override_settings(ALLOWED_HOSTS=[*settings.ALLOWED_HOSTS, 'admin.esports.club']))
+        client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
+        endpoints = {}
+        for store in self.stores:
+            owner = owners[store.slug]['queued']
+            path = '/api/users/provider-pass/'
+            quote = owner.client.post(f'{path}points-quote/', {'tier': 'BRONZE',
+                                     'selected_point_hundredths': 20000}, format='json')
+            self.assertEqual(quote.status_code, 200, quote.data)
+            paid = owner.client.post(path, {'tier': 'BRONZE', 'days': 1, 'expected_daily_price': 200,
+                                     'coin_units_per_coin': 10, 'client_request_id': 'recoverable-pass',
+                                     'points_quote_token': quote.data['data']['quote_token']}, format='json')
+            self.assertEqual(paid.data['code'], 0, paid.data)
+            with store_context(store):
+                purchase = ProviderPassPurchase.objects.get(account=owner.account)
+                start = timezone.now() + timedelta(hours=2)
+                purchase.starts_at, purchase.expires_at = start, start + timedelta(days=1)
+                purchase.save(update_fields=['starts_at', 'expires_at'])
+                owner.profile.pass_expires_at = purchase.expires_at
+                owner.profile.save(update_fields=['pass_expires_at'])
+                self.assertTrue(pause_wallet_writes('convert-pass-funding'))
+                self.assertTrue(convert_live_wallets(pause_request_id='convert-pass-funding')['changed'])
+                self.assertTrue(resume_wallet_writes('convert-pass-funding', expected_coin_units=100))
+                # Start the refund with only part of the merchant's proceeds available.
+                shop = get_platform_wallet()
+                shop.balance = 1001
+                shop.save(update_fields=['balance'])
+            refunded = owner.client.post(f'{path}{purchase.pk}/refund/',
+                                         {'client_request_id': 'pass-with-shop-shortfall'}, format='json')
+            self.assertEqual(refunded.data['code'], 0, refunded.data)
+            with store_context(store):
+                refund = ProviderPassRefund.objects.get(purchase=purchase)
+                self.assertEqual((refund.funded_amount, refund.funded_tail_hundredths, refund.shortfall_amount,
+                                  refund.provider_transaction.amount, refund.shop_transaction.amount),
+                                 (100, 1, 79, 1800, -1001))
+            base = f'/api/admin/platform/pass-refund-repayments/{store.slug}/'
+            received = client.post(base + 'register', {'request_id': str(uuid4()),
+                                   'external_reference': f'pass-shortfall-{store.slug}', 'amount': 80,
+                                   'received_at': timezone.now().isoformat(), 'evidence': '隔离到账凭证'}, format='json')
+            self.assertEqual(received.status_code, 200, received.data)
+            claim = base + received.data['data']['claim_id']
+            verified = client.post(claim + '/verify', {'request_id': str(uuid4())}, format='json')
+            self.assertEqual(verified.status_code, 200, verified.data)
+            endpoints[store.slug] = (claim + '/allocate', base + 'reconciliation',
+                                     {'request_id': str(uuid4()), 'refund_id': refund.pk, 'amount': 79})
+
+        route, reconciliation, body = endpoints[left.slug]
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('pass-allocation-paused'))
+        blocked = client.post(route, body, format='json')
+        self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        self.assertFalse(PlatformPassRepaymentOperation.objects.filter(request_id=body['request_id']).exists())
+        with store_context(left), tenant_transaction.atomic():
+            self.assertFalse(PassRefundRepaymentAllocation.objects.exists())
+            self.assertFalse(PassRefundRepaymentAction.objects.filter(kind='ALLOCATE').exists())
+            receipt = PassRefundRepaymentReceipt.objects.select_for_update().get()
+            self.assertEqual(used_allocation_units_locked(receipt), (0, 0))
+        other_route, _, other_body = endpoints[right.slug]
+        other = client.post(other_route, other_body, format='json')
+        self.assertEqual(other.status_code, 200, other.data)
+        with store_context(left):
+            self.assertTrue(resume_wallet_writes('pass-allocation-paused', expected_coin_units=100))
+
+        lock_finance = platform_pass_repayment._locked_finance
+        phase = 0
+
+        def pause_before_tenant_write(token, slug):
+            nonlocal phase
+            phase += 1
+            if phase == 2:
+                with store_context(left):
+                    self.assertTrue(pause_wallet_writes('pass-allocation-in-flight'))
+            return lock_finance(token, slug)
+
+        with patch('stores.platform_pass_repayment._locked_finance', side_effect=pause_before_tenant_write):
+            in_flight = client.post(route, body, format='json')
+        self.assertEqual((in_flight.status_code, in_flight.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), in_flight.data)
+        operation = PlatformPassRepaymentOperation.objects.get(request_id=body['request_id'])
+        self.assertIsNone(operation.tenant_action_id)
+        self.assertIsNone(operation.rejected_at)
+        with store_context(left):
+            self.assertFalse(PassRefundRepaymentAllocation.objects.exists())
+            self.assertTrue(resume_wallet_writes('pass-allocation-in-flight', expected_coin_units=100))
+
+        create_audit = PlatformAuditEvent.objects.create
+
+        def lose_control_completion(**fields):
+            if fields['action'] == 'pass_repayment.allocate_completed':
+                raise DatabaseError('isolated control completion failure')
+            return create_audit(**fields)
+
+        with patch('stores.platform_pass_repayment.PlatformAuditEvent.objects.create', side_effect=lose_control_completion):
+            uncertain = client.post(route, body, format='json')
+        self.assertEqual((uncertain.status_code, uncertain.data.get('errorCode')),
+                         (503, 'REPAYMENT_RESULT_UNCERTAIN'), uncertain.data)
+        operation.refresh_from_db()
+        self.assertIsNone(operation.tenant_action_id)
+        with store_context(left):
+            self.assertTrue(pause_wallet_writes('pass-allocation-replay'))
+        replay = client.post(route, body, format='json')
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data['data']['operation_id'], str(operation.pk))
+        self.assertEqual(client.post(route, body, format='json').data, replay.data)
+        self.assertEqual(client.post(route, {**body, 'amount': 78}, format='json').data['errorCode'], 'REQUEST_CONFLICT')
+        with store_context(left):
+            receipt = PassRefundRepaymentReceipt.objects.get()
+        for field, value in (('usage_version', None), ('verified_at', timezone.now() + timedelta(hours=1))):
+            with store_context(left):
+                PassRefundRepaymentReceipt.objects.filter(pk=receipt.pk).update(**{field: value})
+            try:
+                damaged = client.post(route, body, format='json')
+                self.assertEqual((damaged.status_code, damaged.data.get('errorCode')),
+                                 (409, 'REPAYMENT_REVIEW'), damaged.data)
+            finally:
+                with store_context(left):
+                    PassRefundRepaymentReceipt.objects.filter(pk=receipt.pk).update(**{field: getattr(receipt, field)})
+        summary = client.get(reconciliation).data['data']
+        self.assertEqual(summary['status'], 'OK')
+        self.assertEqual(summary['refunds'][0]['remaining_coin_hundredths'], 9)
+        self.assertEqual(summary['claims'][0]['receipt']['unallocated_amount'], 1)
+        operation.refresh_from_db()
+        with store_context(left):
+            allocation = PassRefundRepaymentAllocation.objects.get()
+            action = PassRefundRepaymentAction.objects.get(kind='ALLOCATE')
+            self.assertEqual((allocation.amount, allocation.pk, action.allocation_id, action.pk),
+                             (79, replay.data['data']['allocation_id'], allocation.pk, operation.tenant_action_id))
+            self.assertEqual(list(PassReceiptUsageEvent.objects.values_list('kind', 'allocation_key', 'amount')),
+                             [('PASS', f'pass:{allocation.pk}', 79)])
+            self.assertTrue(resume_wallet_writes('pass-allocation-replay', expected_coin_units=100))
+
     def test_pass_reads_keep_one_snapshot_and_do_not_bind_the_wallet(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event

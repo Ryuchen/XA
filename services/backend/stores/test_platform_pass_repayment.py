@@ -179,6 +179,37 @@ class PlatformPassRepaymentTests(TestCase):
         with store_context(self.second):
             self.assertEqual(PassRefundRepaymentAllocation.objects.count(), 1)
 
+    def test_paused_wallet_does_not_reserve_a_new_allocation(self):
+        refund_id, _ = self.setup_refunds()
+        claim_id = self.post('xinan').data['data']['claim_id']
+        self.assertEqual(self.action(claim_id, 'verify', {'request_id': str(uuid4())}).status_code, 200)
+        data = {'request_id': str(uuid4()), 'refund_id': refund_id, 'amount': 200}
+        with (self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+              patch('wallet.book_write_gate.lock_wallet_book_gate', return_value=(True, 'test-pause'))):
+            result = self.action(claim_id, 'allocate', data)
+        self.assertEqual((result.status_code, result.data.get('errorCode')),
+                         (503, 'WALLET_BOOK_WRITE_PAUSED'), result.data)
+        self.assertFalse(PlatformPassRepaymentOperation.objects.filter(request_id=data['request_id']).exists())
+        with store_context(self.second):
+            self.assertFalse(PassRefundRepaymentAllocation.objects.exists())
+
+    def test_allocation_missing_original_tenant_action_requires_review(self):
+        refund_id, _ = self.setup_refunds()
+        claim_id = self.post('xinan').data['data']['claim_id']
+        self.assertEqual(self.action(claim_id, 'verify', {'request_id': str(uuid4())}).status_code, 200)
+        data = {'request_id': str(uuid4()), 'refund_id': refund_id, 'amount': 200}
+        applied = self.action(claim_id, 'allocate', data)
+        self.assertEqual(applied.status_code, 200, applied.data)
+        operation = PlatformPassRepaymentOperation.objects.get(request_id=data['request_id'])
+        with store_context(self.second):
+            PassRefundRepaymentAction.objects.get(pk=operation.tenant_action_id).delete()
+        PlatformPassRepaymentOperation.objects.filter(pk=operation.pk).update(tenant_action_id=None, completed_at=None)
+        result = self.action(claim_id, 'allocate', data)
+        self.assertEqual((result.status_code, result.data.get('errorCode')), (409, 'REPAYMENT_REVIEW'), result.data)
+        with store_context(self.second):
+            self.assertFalse(PassRefundRepaymentAction.objects.filter(kind='ALLOCATE').exists())
+            self.assertEqual(PassRefundRepaymentAllocation.objects.get().pk, applied.data['data']['allocation_id'])
+
     def test_mutated_receipt_blocks_verification_and_unavailable_actions(self):
         claim_id = self.post('xinan').data['data']['claim_id']
         with store_context(self.second): PassRefundRepaymentReceipt.objects.update(amount=400)
