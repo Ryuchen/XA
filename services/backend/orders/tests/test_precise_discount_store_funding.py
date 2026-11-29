@@ -2291,11 +2291,23 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_ordinary_staff_single_grab_uses_the_level_at_assignment(self):
         self._exercise_staff_grab_funding(seats=1, graded=True)
 
+    def test_staff_single_winner_can_be_refunded_before_work_with_zero_fee(self):
+        self._exercise_staff_grab_funding(seats=1, refund_before_work=True)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, GAME_COMMISSION_PAYMENT_ENABLED=True)
+    def test_staff_team_winners_can_be_refunded_before_work_with_zero_fee(self):
+        self._exercise_staff_grab_funding(seats=2, graded=True, refund_before_work=True)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True)
+    def test_staff_team_first_entry_blocks_prestart_refund_even_before_the_second_seat(self):
+        self._exercise_staff_grab_funding(seats=2, refund_before_work=True, first_seat_started=True)
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
-    def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False, damaged_pending=False):
+    def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False,
+                                     damaged_pending=False, refund_before_work=False, first_seat_started=False):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2517,6 +2529,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertEqual(order.funding_terms[SHORTFALL_KEY]['amount'], shortfall)
                 retry = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
                 self.assertEqual(retry.data['fundResult']['data']['id'], order_id)
+            if refund_before_work:
+                self._refund_staff_winners_before_work(order_id, paid_amount, gift, providers,
+                    starting_player=player if first_seat_started else None)
+                return
             for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
                 for client in players:
                     self.ok(client.post(path + action + '/', {field: screenshot()}, format='multipart'))
@@ -2622,6 +2638,104 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertFalse(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
         with store_context(self.first):
             self.assertFalse(OrderPointsFundingAllocation.objects.exists())
+
+    def _refund_staff_winners_before_work(self, order_id, paid_amount, gift, providers, *, starting_player=None):
+        from orders.platform_service_fee_cancellation import accrued_cancellation_amount
+        from orders.platform_service_fee_period import fee_period
+        from orders.grab_round_facts import latest_round_state
+        from orders.legacy_funding_refunds import PRECISE_EVIDENCE_KEY
+        from orders.staff_assigned_refund import KEY as STAFF_WINNER
+
+        order = Order.objects.get(pk=order_id)
+        path = f'/api/admin/orders/{order_id}/'
+        preview = self.ok(self.admin.get(path + 'refund-preview/', {
+            'coin_units_per_coin': 100, 'refund_amount': paid_amount}))
+        self.assertTrue(preview['eligible'], preview)
+        self.assertEqual(preview['wallet_credit_amount'], paid_amount)
+        request = {'coin_units_per_coin': 100, 'refund_amount': paid_amount, 'plan_token': preview['plan_token'],
+                   'reason': '客服协调开工前取消', 'client_request_id': str(uuid4())}
+        if starting_player:
+            player_path = f'/api/orders/orders/{order_id}/start/'
+            self.ok(starting_player.post(player_path, {'entry_image': screenshot()}, format='multipart'))
+            order.refresh_from_db()
+            self.assertEqual(order.status, 'GRABBED')
+            self.assertTrue(order.work_stints.filter(started_at__isnull=False).exists())
+            preview = self.admin.get(path + 'refund-preview/', {'coin_units_per_coin': 100, 'refund_amount': paid_amount})
+            self.assertEqual(preview.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            denied = self.admin.post(path + 'refund/', request, format='json')
+            self.assertEqual(denied.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            self.wallet.refresh_from_db()
+            self.assertEqual(self.wallet.balance, 17000 - paid_amount)
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(order.platform_service_fees.exists())
+            return
+
+        state = latest_round_state(order_id, seats=len(providers))
+        self.assertEqual(state.status, 'ASSIGNED')
+        first = order.providers.order_by('pk').first()
+        order.providers.filter(pk=first.pk).update(provider_business_cycle=first.provider_business_cycle + 1)
+        denied = self.admin.post(path + 'refund/', request, format='json')
+        self.assertEqual(denied.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+        self.assertFalse(order.refund_records.exists())
+        order.providers.filter(pk=first.pk).update(provider_business_cycle=first.provider_business_cycle)
+        segment = order.original_attribution.segments.order_by('pk').first()
+        order.original_attribution.segments.filter(pk=segment.pk).update(
+            provider_business_cycle=segment.provider_business_cycle + 1)
+        denied = self.admin.post(path + 'refund/', request, format='json')
+        self.assertEqual(denied.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+        self.assertFalse(order.refund_records.exists())
+        order.original_attribution.segments.filter(pk=segment.pk).update(
+            provider_business_cycle=segment.provider_business_cycle)
+        for damage in ({'original_share': segment.original_share + 1}, {'slot': len(providers) + 1},
+                       {'released_at': timezone.now()}):
+            order.original_attribution.segments.filter(pk=segment.pk).update(**damage)
+            denied = self.admin.get(path + 'refund-preview/', {'coin_units_per_coin': 100, 'refund_amount': paid_amount})
+            self.assertEqual(denied.data.get('errorCode'), 'REFUND_LEDGER_INCOMPLETE')
+            order.original_attribution.segments.filter(pk=segment.pk).update(
+                original_share=segment.original_share, slot=segment.slot, released_at=segment.released_at)
+        if len(providers) == 2:
+            retired_user, retired = providers[-1]
+            type(retired).objects.filter(pk=retired.pk).update(
+                license_membership_active=False, business_cycle=F('business_cycle') + 1)
+            retired_user.escort_profile.refresh_from_db()
+            retirement_status = retired_user.escort_profile.status
+        self.ok(self.admin.post(path + 'refund/', request, format='json'))
+        if len(providers) == 2:
+            retired_user.escort_profile.refresh_from_db()
+            self.assertEqual(retired_user.escort_profile.status, retirement_status)
+        self.ok(self.admin.post(path + 'refund/', request, format='json'))
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertTrue(pause_wallet_writes('staff-winner-refund-replay'))
+            self.ok(self.admin.post(path + 'refund/', request, format='json'))
+            self.assertTrue(resume_wallet_writes('staff-winner-refund-replay', expected_coin_units=10))
+        order.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status, self.wallet.balance), ('CANCELLED', 'REFUNDED', 17000))
+        self.assertEqual(dict(order.funding_allocations.values_list('kind', 'refunded_amount')),
+                         {'PREPAID': paid_amount - gift - 100, 'GIFT': gift, 'COMPENSATION': 100})
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -paid_amount, 100), ('REFUND', paid_amount, 100)])
+        refund = order.refund_records.get()
+        fee = order.platform_service_fees.get(cancellation_refund=refund)
+        self.assertEqual((fee.status, accrued_cancellation_amount(fee)), ('NOT_DUE', 0))
+        month = timezone.localdate(refund.customer_transaction.created_at).replace(day=1)
+        self.assertEqual(fee_period(month)['status'], 'VERIFIED')
+        if len(providers) == 1:
+            sources = refund.benefit_effects[PRECISE_EVIDENCE_KEY]
+            historical = {**refund.benefit_effects, PRECISE_EVIDENCE_KEY: {
+                key: value for key, value in sources.items() if key != STAFF_WINNER}}
+            OrderRefund.objects.filter(pk=refund.pk).update(benefit_effects=historical)
+            lost = self.admin.post(path + 'refund/', request, format='json')
+            self.assertEqual(lost.data.get('errorCode'), 'REFUND_RECEIPT_REVIEW')
+            OrderRefund.objects.filter(pk=refund.pk).update(plan_fingerprint='')
+            self.ok(self.admin.post(path + 'refund/', request, format='json'))
+            self.assertEqual(fee_period(month)['status'], 'REVIEW')
+            OrderRefund.objects.filter(pk=refund.pk).update(
+                benefit_effects=refund.benefit_effects, plan_fingerprint=refund.plan_fingerprint)
+            self.assertEqual(fee_period(month)['status'], 'VERIFIED')
+        self.assertEqual(latest_round_state(order_id, seats=len(providers)).winner_id, state.winner_id)
+        self.assertFalse(order.service_funding_allocations.exists())
 
     def test_funding_requires_verified_shared_receipt_before_exact_settlement(self):
         self.store = self.second

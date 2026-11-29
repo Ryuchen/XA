@@ -1465,6 +1465,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         from .legacy_funding_refunds import basis_for, verify_confirmed_plan
         legacy_return = basis_for(order, customer_wallet, amount, lock=True)
         verify_confirmed_plan(order, amount, legacy_return, plan_token)
+    from .staff_assigned_refund import applies as staff_winner
+    if staff_winner(order) and not order.in_service_at and not legacy_return:
+        raise RefundError('客服抢单开工前须按原付款单位及批次核对全退', code='REFUND_LEDGER_INCOMPLETE')
     if not precise_gift and not (legacy_return or staff_grab_return) and units != LEGACY_COIN_UNITS and (
             settled or order.is_gift_snapshot or order.funding_terms is not None):
         raise SettlementError('该退款方式的钱包记账单位待核对')
@@ -1565,7 +1568,11 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         refund.benefit_effects[GIFT_REFUND_CUTOVER] = refund._gift_cutover
     if legacy_return:
         from .legacy_funding_refunds import evidence_key
+        from .staff_assigned_refund import KEY as STAFF_WINNER, fingerprint
+
         refund.benefit_effects[evidence_key(legacy_return)] = legacy_return
+        if STAFF_WINNER in legacy_return:
+            refund.plan_fingerprint = fingerprint(legacy_return)
     if staff_grab_return:
         from .staff_grab_funding import REFUND_KEY
         refund.benefit_effects[REFUND_KEY] = staff_grab_return

@@ -1012,8 +1012,16 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
             post_locked(order, refund)
         from .platform_service_fee_cancellation import record_full_cancellation
         record_full_cancellation(order)
-        refresh_escort_status(provider_ids=[order.provider_id,*order.providers.values_list('provider_id',flat=True)],
-            account_ids=[order.provider_account_id,*order.providers.values_list('provider_account_id',flat=True)],exclude_order_ids=[order.pk])
+        from .staff_assigned_refund import KEY as STAFF_WINNER
+        from .legacy_funding_refunds import PRECISE_EVIDENCE_KEY
+        if refund and STAFF_WINNER in refund.benefit_effects.get(PRECISE_EVIDENCE_KEY, {}):
+            seats = dict(order.providers.values_list('provider_account_id', 'provider_business_cycle'))
+            current = ClubAccount.objects.filter(pk__in=seats, is_active=True, can_login=True,
+                license_membership_active=True).values_list('pk', 'business_cycle')
+            refresh_escort_status(account_ids=[pk for pk, cycle in current if cycle == seats[pk]], exclude_order_ids=[order.pk])
+        else:
+            refresh_escort_status(provider_ids=[order.provider_id,*order.providers.values_list('provider_id',flat=True)],
+                account_ids=[order.provider_account_id,*order.providers.values_list('provider_account_id',flat=True)],exclude_order_ids=[order.pk])
     if gift_case_id is None:
         if order.is_gift_snapshot and client_request_id:
             from .gift_wallet_evidence import GIFT_REFUND_CUTOVER

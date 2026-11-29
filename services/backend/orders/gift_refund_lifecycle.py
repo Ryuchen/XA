@@ -74,9 +74,11 @@ def protect_gift_refund(kind, *, protect_book=False):
                 return method(self, request, *args, **kwargs)
             from club_accounts.models import ClubAccount
             from club_accounts.provider_lifecycle import ProviderLifecycleError
-            from engagement.settlement_lifecycle import capture, lock, verify
+            from engagement.settlement_lifecycle import capture, lock, provider_ids, verify
             from .gift_wallet_evidence import gift_refund_uses_hundredths, legacy_immediate_referral_gift
+            from .staff_assigned_refund import before_service
             preserve_referral = legacy_immediate_referral_gift(order) and gift_refund_uses_hundredths(order)
+            historical_winners = kind == 'order' and before_service(order)
             if lifecycle_enabled and not existing:
                 try:
                     accounts = capture(order_id, include_inviter=False) if preserve_referral else capture(order_id)
@@ -99,6 +101,15 @@ def protect_gift_refund(kind, *, protect_book=False):
                         from console.payroll_event_barrier import lock_payment_refund_events
                         lock_payment_refund_events()
                     locked = Order.objects.select_for_update().get(pk=order_id)
+                    if historical_winners:
+                        if original_exists():
+                            return method(self, request, *args, **kwargs)
+                        if (not before_service(locked)
+                                or provider_ids(order_id, lock=True) != {account.pk for account in accounts}):
+                            raise ValueError('退款原胜出席位或履约状态已变化')
+                        # The return writes only the buyer's wallet. Proof uses the
+                        # winners' original cycles, while lifecycle locks serialize their status changes.
+                        return method(self, request, *args, **kwargs)
                     if preserve_referral:
                         if not legacy_immediate_referral_gift(locked) or not gift_refund_uses_hundredths(locked):
                             raise ValueError('礼物退款原记账方式已变化')

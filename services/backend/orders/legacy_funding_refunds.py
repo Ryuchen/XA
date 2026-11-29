@@ -29,13 +29,20 @@ def requires_proof(refund, order=None):
 
 
 def basis_for(order, wallet, amount, *, lock=False, refund=None):
-    """Verify the first full refund of an unstarted, funded single-provider order."""
+    """Verify the first full refund of an unstarted order and its original sources."""
     from .models import OrderPlatformSubsidy, OrderPointsFundingAllocation, OrderPrestartHandoff
     from .precise_discount_funding import recorded
     from .refunds import RefundError, posted_settlement
+    from .staff_assigned_refund import KEY as STAFF_WINNER, applies as staff_winner, basis as winner_basis
+
+    assigned_staff_grab = staff_winner(order)
+    previous_proof = refund.benefit_effects.get(PRECISE_EVIDENCE_KEY) if refund else None
+    legacy_staff_refund = (assigned_staff_grab and refund and not refund.plan_fingerprint
+                           and isinstance(previous_proof, dict) and STAFF_WINNER not in previous_proof)
 
     if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or order.funding_terms is None
-            or order.amount <= 0 or amount != order.amount or order.required_provider_count != 1
+            or order.amount <= 0 or amount != order.amount
+            or (order.required_provider_count != 1 and (not assigned_staff_grab or legacy_staff_refund))
             or order.is_gift_snapshot or order.experience_kind or order.in_service_at or order.source_order_id
             or not order.provider_account_id or order.inviter_id or order.inviter_account_id or order.inviter_commission
             or order.consumption_confirmed_at or posted_settlement(order)
@@ -71,8 +78,11 @@ def basis_for(order, wallet, amount, *, lock=False, refund=None):
     payment = payments[0]
     if refund and (payment.created_at > refund.created_at or payment.created_at > refund.customer_transaction.created_at):
         raise RefundError('原付款与退款的发生次序待核对', code='REFUND_RECEIPT_REVIEW')
-    return {'payment_id': payment.pk, 'wallet_id': wallet.pk, 'coin_units_per_coin': units,
-            'sources': [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
+    proof = {'payment_id': payment.pk, 'wallet_id': wallet.pk, 'coin_units_per_coin': units,
+             'sources': [[row.pk, row.lot_id, row.kind, row.amount] for row in rows]}
+    if assigned_staff_grab and not legacy_staff_refund:
+        proof[STAFF_WINNER] = winner_basis(order, payment, lock=lock, refund=refund)
+    return proof
 
 
 def verify_confirmed_plan(order, amount, basis, token):
@@ -89,10 +99,11 @@ def verify_confirmed_plan(order, amount, basis, token):
         raise RefundError('退款试算已变化或过期，请重新试算确认', code='REFUND_PLAN_CHANGED')
 
 
-def verify_posted(refund):
+def verify_posted(refund, *, require_assigned_proof=False):
     from .models import Order
     from .refunds import RefundError
     from .staff_grab_funding import REFUND_KEY, verify_posted_refund
+    from .staff_assigned_refund import KEY as STAFF_WINNER, fingerprint
 
     order = Order.objects.get(pk=refund.order_id)
     if isinstance(refund.benefit_effects, dict) and REFUND_KEY in refund.benefit_effects:
@@ -120,4 +131,7 @@ def verify_posted(refund):
         raise RefundError('原混合资金退款批次待核对', code='REFUND_RECEIPT_REVIEW') from exc
     if refund.benefit_effects.get(evidence_key(basis)) != basis:
         raise RefundError('原混合资金退款批次待核对', code='REFUND_RECEIPT_REVIEW')
+    if ((require_assigned_proof and STAFF_WINNER not in basis)
+            or (STAFF_WINNER in basis and refund.plan_fingerprint != fingerprint(basis))):
+        raise RefundError('原胜出后开工前退款凭证待核对', code='REFUND_RECEIPT_REVIEW')
     return tx

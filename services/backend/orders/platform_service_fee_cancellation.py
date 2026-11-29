@@ -47,6 +47,11 @@ def _verify_return(order, refund):
     if not _supported_order(order):
         raise ValidationError('未履约全额返款凭证待核对')
     if marked(order):
+        from .staff_assigned_refund import applies as staff_winner
+        if staff_winner(order):
+            from .legacy_funding_refunds import verify_posted
+
+            return verify_posted(refund, require_assigned_proof=True)
         return verify_posted_refund(order, refund)
     if not refund.operator_account_id:
         raise ValidationError('未履约全额返款凭证待核对')
