@@ -71,11 +71,18 @@ def uses_native_payment(order):
     return isinstance(terms, dict) and NATIVE_WALLET_MARKER in terms
 
 
-def _native_split(order, receipt, assignment):
+def _native_split(order, receipt, assignment, *, original_segment=None):
     from .settlement import compute_provider_income
 
-    if (assignment.order_id != order.pk or assignment.released_at or not assignment.provider_business_cycle
-            or (assignment.provider_id, assignment.provider_account_id) != (order.provider_id, order.provider_account_id)
+    if original_segment:
+        recorded = (original_segment.attribution.order_id == order.pk and original_segment.started_at
+                    and original_segment.released_at and assignment.released_at == original_segment.released_at
+                    and (assignment.provider_account_id, assignment.provider_business_cycle) ==
+                        (original_segment.provider_account_id, original_segment.provider_business_cycle))
+    else:
+        recorded = (not assignment.released_at and (assignment.provider_id, assignment.provider_account_id) ==
+                    (order.provider_id, order.provider_account_id))
+    if (assignment.order_id != order.pk or not recorded or not assignment.provider_business_cycle
             or assignment.commission_type != 'PERCENT' or assignment.commission_fixed
             or type(assignment.commission_rate) is not int or not 0 <= assignment.commission_rate <= 100
             or receipt.order_id != order.pk
@@ -111,10 +118,10 @@ def record_native_split(order, assignment, expected_provider, *, coupon=None):
     order.save(update_fields=['funding_terms'])
 
 
-def verify_native_split(order, receipt, assignment, legacy_income):
+def verify_native_split(order, receipt, assignment, legacy_income, *, original_segment=None):
     from .points_coupon_payment import verify as verify_coupon
     verify_coupon(order)
-    split = _native_split(order, receipt, assignment)
+    split = _native_split(order, receipt, assignment, original_segment=original_segment)
     if NATIVE_SPLIT_MARKER not in order.funding_terms:
         if (receipt.deal_units != order.original_amount
                 or split['provider_income'] != convert_coin_units(legacy_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):

@@ -695,7 +695,8 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     candidates = {row.pk: row for row in rows}
     from orders.gift_refund_rounding import ROUNDING, STORE_REMARK
     from orders.gift_wallet_evidence import GIFT_REFUND_CUTOVER
-    from orders.models import OrderAddonPayment, OrderPointsRedemption, OrderRefund
+    from orders.models import OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsRedemption, OrderRefund
+    from orders.points_service_payment import NATIVE_WALLET_MARKER
 
     period_transactions = Transaction.objects.filter(created_at__gte=start, created_at__lt=end)
     shop_transactions = period_transactions.filter(
@@ -708,7 +709,14 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     pending_shop_credits = dict(period_transactions.filter(
         Q(remark__startswith=STORE_REMARK) | Q(Exists(rounding_receipt))
     ).values_list('pk', 'order_id'))
-    related_ids = revenue['refund_order_ids'] | revenue['addon_order_ids'] | set(pending_shop_credits.values())
+    points_transfer_ids = set(OrderOriginalShareTransfer.objects.filter(
+        created_at__gte=start, created_at__lt=end,
+    ).filter(Q(previous_segment__attribution__order__points_redemption__payment__coin_units_per_coin=COIN_HUNDREDTHS)
+             | Q(previous_segment__attribution__order__funding_terms__has_key=NATIVE_WALLET_MARKER)
+             | Q(native_wallet_proof__funding__has_key='points_payment'))
+        .values_list('previous_segment__attribution__order_id', flat=True))
+    related_ids = (revenue['refund_order_ids'] | revenue['addon_order_ids']
+                   | set(pending_shop_credits.values()) | points_transfer_ids)
     for order in Order.objects.filter(pk__in=related_ids - set(candidates)).prefetch_related('providers'):
         candidates[order.pk] = order
     event_costs = {}

@@ -963,7 +963,7 @@ def _verify_finalized(order, manifest):
                 or manifest.voluntary_payment_revisions.exists() or manifest.paid_handover_revisions.exists()
                 or manifest.paid_completion_revisions.exists() or manifest.ordinary_followup_revisions.exists()):
             raise SettlementError('逐段钱包切换的原清单存在未核对版本')
-    if precise_manifest and not needs_integrated_processing(order):
+    if precise_manifest and ('native_wallet_transfer' in manifest.plan or not needs_integrated_processing(order)):
         plan = build_segment_settlement_plan(order, allow_recorded=True)
         terms = _terms(order, plan)
     elif needs_integrated_processing(order):

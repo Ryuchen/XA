@@ -2330,15 +2330,20 @@ class CompleteOrderView(APIView):
             # 顺序很关键：先把结单截图落库，再结算。
             # settle_order 里的凭证闸门查的就是这张报单，若先结算后存图，
             # 陪玩每次点「完成」都会因为「缺结单截图」被自己刚上传的图卡住。
-            from .points_service_payment import needs_integrated_processing
+            from .points_service_payment import needs_integrated_processing, uses_native_payment
             from .models import OrderOriginalShareTransfer
             if needs_integrated_processing(order) and OrderOriginalShareTransfer.objects.filter(
                     previous_segment__attribution__order=order).exists():
                 from .points_transfer_funding import plan_points_transfer
                 from .points_funding_plan import PointsFundingPlanError
+                from .segment_settlement_plan import build_segment_settlement_plan
+                from .settlement import SettlementError
                 try:
-                    plan_points_transfer(order.pk)
-                except PointsFundingPlanError as exc:
+                    if uses_native_payment(order):
+                        build_segment_settlement_plan(order)
+                    else:
+                        plan_points_transfer(order.pk)
+                except (PointsFundingPlanError, SettlementError) as exc:
                     raise IllegalTransitionError('积分转单履约和资金凭证待核对') from exc
                 if completion_image:
                     from .original_attribution import completion_evidence

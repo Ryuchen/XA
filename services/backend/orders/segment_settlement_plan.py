@@ -122,7 +122,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     now = clock.at
     attribution = OrderOriginalAttribution.objects.filter(order=order, status='ACTIVE').first()
     coverage = OrderSegmentFinancialCoverage.objects.filter(attribution=attribution).first() if attribution else None
-    points_internal = False
+    from .points_service_payment import uses_native_payment
+    native_points = bool(coverage and coverage.source == 'WALLET_POINTS' and uses_native_payment(order))
+    points_internal = native_points
     subsidy_internal = False
     if _allow_points and coverage and coverage.source == 'WALLET_POINTS':
         from .points_transfer_capture import enabled as points_enabled
@@ -368,6 +370,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
         _fail('推荐佣金比例快照无效')
     inviter = order.amount * rate // 100 if order.inviter_account_id or order.inviter_id else 0
     paid_amount = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+    if native_points and (not native or sum(line.income for line in lines) + native['transfer']['remaining_principal'] != paid_amount):
+        _fail('百分位积分转单的原本金与逐段收益不守恒')
     return SegmentSettlementPlan(deal_amount, tuple(lines), tuple(people), inviter,
                                  max(paid_amount - sum(line.income for line in lines) - inviter, 0),
                                  convert_coin_units(shortfall, LEGACY_COIN_UNITS, units), native)
@@ -398,6 +402,7 @@ class SegmentSettlementPlanView(APIView):
                         from .addon_settlement import has_paid_addons
                         from .points_transfer_funding import plan_points_transfer
                         from .points_transfer_refund_access import after_transfer
+                        from .points_service_payment import uses_native_payment
                         refunds = order.refund_records.count()
                         if (refunds > 1 or has_paid_addons(order)
                                 or (not refunds and order.payment_status != Order.PaymentStatus.PAID)):
@@ -406,6 +411,8 @@ class SegmentSettlementPlanView(APIView):
                             if refunds:
                                 from .points_transfer_refunded_plan import preview_first_main_refund
                                 plan = preview_first_main_refund(locked)
+                            elif uses_native_payment(locked):
+                                plan = build_segment_settlement_plan(locked, allow_recorded=True)
                             else:
                                 plan = plan_points_transfer(order.pk, read_only=True).segments
                     elif not supports(order):

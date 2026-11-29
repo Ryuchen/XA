@@ -504,6 +504,123 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.create_paid_order(commission_rate=7, wallet_cutover=True, native_price=150, native_point_value=10)
         self.assert_native_settlement(basis=150, paid=1400, provider=1395, shop=5)
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       SEGMENT_STANDARD_TRANSFER_ENABLED=True, SEGMENT_REPORT_ENABLED=True,
+                       SEGMENT_SETTLEMENT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
+    def test_native_points_transfer_rechecks_principal_and_settles_both_segments(self):
+        from datetime import timedelta
+        from tempfile import TemporaryDirectory
+
+        from django.utils import timezone
+        from common.mysql_test_support import mysql_settlement_time
+        from console.payroll_calculation import operating_roi
+        from console.roi_period import service_payment_cost
+        from engagement.confirmation import process_order
+        from orders.models import (OrderOriginalShareTransfer, OrderSegmentReportSubmission,
+                                   OrderSegmentSettlementManifest, OrderTransferSeatEvent)
+        from orders.tests.test_release_flow import screenshot
+        from stores.db import transaction
+        from wallet.models import IdempotencyKey
+
+        self.create_paid_order(commission_rate=13, wallet_cutover=True, native_price=150, native_point_value=10)
+        with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            order = self.order
+            assignment = order.providers.get()
+            replacement = make_provider(deposit_mode='EARNINGS')
+            new_account = get_or_create_account_for_legacy_user(replacement)
+            replacement.escort_profile.account = new_account
+            replacement.escort_profile.save(update_fields=['account'])
+            get_wallet(account=new_account, user=replacement)
+            old = APIClient(HTTP_HOST=self.admin_host,
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(assignment.provider_account)[0])
+            new = APIClient(HTTP_HOST=self.admin_host,
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(new_account)[0])
+            staff = self.native_points_staff('order:view', 'order:dispatch', 'report:view', 'report:audit')
+            order_path = f'/api/orders/orders/{order.pk}/'
+            admin_path = f'/api/admin/orders/{order.pk}/'
+            def ok(response):
+                self.assertEqual(response.data['code'], 0, response.data)
+                return response.data['data']
+            ok(old.post(order_path + 'start/', {'entry_image': screenshot()}, format='multipart'))
+            proof = order.funding_terms
+            order.refresh_from_db()
+            self.assertEqual(order.funding_terms, proof)
+            body = {'native_wallet_transfer': True, 'reason': '客服协调更换陪玩', 'client_request_id': 'native-points-transfer',
+                    'penalty_coin_units_per_coin': 100, 'transfers': [{
+                        'old_provider_id': assignment.provider_account_id, 'new_provider_id': new_account.pk,
+                        'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
+                        'original_share': {'retained': 50, 'transferred': 100, 'agreement': '双方确认原价份额'}}]}
+            self.service.commission_rate = 0
+            self.service.save(update_fields=['commission_rate'])
+            refused = staff.post(admin_path + 'transfer/', body, format='json')
+            self.assertIn('实付本金不足', refused.data['msg'])
+            self.assertFalse(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists())
+            self.assertFalse(OrderTransferSeatEvent.objects.filter(seat__order=order).exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=body['client_request_id']).exists())
+            self.assertFalse(order.status_logs.filter(action='TRANSFER').exists())
+            self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -1400)])
+            self.service.commission_rate = 7
+            self.service.save(update_fields=['commission_rate'])
+            self.assertTrue(ok(staff.get(admin_path))['native_wallet_transfer'])
+            result = ok(staff.post(admin_path + 'transfer/', body, format='json'))['native_transfer_receipt']
+            self.assertEqual(ok(staff.post(admin_path + 'transfer/', body, format='json'))['native_transfer_receipt'], result)
+            event = OrderOriginalShareTransfer.objects.get(pk=result['event_id'])
+            conflicting = staff.post(admin_path + 'transfer/', {**body, 'reason': '异内容复用原号'}, format='json')
+            self.assertEqual(conflicting.status_code, 409, conflicting.data)
+            with transaction.atomic():
+                lot = order.funding_allocations.get().lot
+                type(lot).objects.filter(pk=lot.pk).update(coin_units_per_coin=10)
+                damaged = staff.post(admin_path + 'transfer/', body, format='json')
+                self.assertEqual(damaged.data['errorCode'], 'SERVICE_TRANSFER_RECEIPT_REVIEW', damaged.data)
+                transaction.set_rollback(True)
+            ok(old.post(order_path + 'participation-evidence/', {'segment_id': event.previous_segment_id,
+                'completion_image': screenshot()}, format='multipart'))
+            ok(new.post(order_path + 'participation-start/', {'segment_id': event.next_segment_id,
+                'entry_image': screenshot()}, format='multipart'))
+            ok(new.post(order_path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+            for player, segment in ((old, event.previous_segment_id), (new, event.next_segment_id)):
+                for action, fields, request_format in (
+                    ('open', {}, 'json'), ('upload', {'image': screenshot()}, 'multipart'), ('submit', {'version': 0}, 'json')
+                ):
+                    ok(player.post(order_path + 'segment-report/', {'segment_id': segment, 'action': action,
+                        'client_request_id': f'points-segment-{segment}-{action}', **fields}, format=request_format))
+                ok(staff.post(admin_path + f'segments/{segment}/report-review/', {'action': 'approve', 'version': 1}, format='json'))
+            preview = ok(staff.get(admin_path + 'segment-settlement-plan/'))
+            self.assertEqual((preview['coin_units_per_coin'], preview['store_income']), (100, 35))
+            reports = OrderSegmentReportSubmission.objects.filter(report__segment__attribution__order=order)
+            due = max(reports.values_list('submitted_at', flat=True)) + timedelta(hours=order.service_freeze_hours)
+            with mysql_settlement_time(due):
+                process_order(order.pk)
+                process_order(order.pk)
+                self.assertEqual(ok(staff.post(admin_path + 'transfer/', body, format='json'))['native_transfer_receipt'], result)
+                self.assertEqual(ok(staff.get(admin_path))['precise_income'],
+                    {'coin_units_per_coin': 100, 'provider_income': 1365, 'shop_income': 35})
+                self.assertEqual(ok(self.client.get(order_path))['settlement_status'], 'SETTLED')
+                for client, income in ((old, 435), (new, 930)):
+                    result = ok(client.get(order_path + 'settlement-breakdown/'))
+                    self.assertEqual((result['coin_units_per_coin'], result['totals']['posted_income_raw']), (100, income), result)
+                payment_at = order.points_redemption.payment.created_at
+                self.assertEqual(service_payment_cost(order, payment_at, event.created_at)['provider'], 1305)
+                self.assertEqual(service_payment_cost(order, event.created_at, due + timedelta(seconds=1))['provider'], 60)
+                self.assertEqual(service_payment_cost(order, payment_at, due + timedelta(seconds=1))['provider'], 1365)
+            self.assertTrue(OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False).exists())
+            ledger = order.transactions.order_by('amount').values_list('tx_type', 'amount', 'coin_units_per_coin')
+            self.assertEqual(list(ledger.filter(tx_type__in=['PAY', 'INCOME', 'SHOP_INCOME'])),
+                             [('PAY', -1400, 100), ('SHOP_INCOME', 35, 100), ('INCOME', 435, 100), ('INCOME', 930, 100)])
+            self.assertEqual(list(ledger.filter(tx_type__in=['DEPOSIT', 'DEPOSIT_INCOME'])),
+                             [('DEPOSIT', -558, 100), ('DEPOSIT', -261, 100), ('DEPOSIT_INCOME', 261, 100),
+                              ('DEPOSIT_INCOME', 558, 100)])
+            order.refresh_from_db()
+            self.assertEqual(order.funding_terms, proof)
+            with transaction.atomic():
+                # A damaged transfer is the only event in the queried day.
+                later = event.created_at + timedelta(days=1)
+                OrderOriginalShareTransfer.objects.filter(pk=event.pk).update(created_at=later)
+                Transaction.objects.filter(pk=order.points_redemption.payment_id).update(coin_units_per_coin=10)
+                day = timezone.localdate(later)
+                self.assertIsNone(operating_roi(day, day)['operating']['provider_cost_fen'])
+                transaction.set_rollback(True)
+
     def test_new_selected_points_order_pays_original_share_after_coupon_discount(self):
         self.create_paid_order(commission_rate=20, wallet_cutover=True, native_price=150, native_point_value=10,
                                native_coupon_discount=10)

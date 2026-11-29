@@ -919,7 +919,7 @@ def _supported_addon(order, transfers, *, verify=False, allow_handover=False, pe
 
 
 @contextmanager
-def transfer_capture(order_id, *, addon_handover=False, pending_payment_id=None, outgoing_accounts=()):
+def transfer_capture(order_id, *, addon_handover=False, pending_payment_id=None, outgoing_accounts=(), native_command=False):
     """Lock this order, the money mutex and its existing funding receipts.
 
     Outer endpoint authorization, transfer proposal/acceptance, payment
@@ -940,7 +940,17 @@ def transfer_capture(order_id, *, addon_handover=False, pending_payment_id=None,
         raise ValidationError('积分转单订单不存在')
     from .points_service_payment import uses_native_payment
     if uses_native_payment(order):
-        raise ValidationError('该积分订单的百分位转单分账尚未接通')
+        from .points_native_transfer import eligible
+        if (not native_command or addon_handover or pending_payment_id or not eligible(order)
+                or order.status != Order.Status.IN_SERVICE or order.settled_at
+                or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+            raise ValidationError('该积分订单的百分位转单分账尚未接通')
+        lock_order_money()
+        from .points_business_access import _bind
+        with _bind(phase='transfer', kind='transfer', order_id=order.pk,
+                   account_id=order.customer_account_id, service_id=order.service_id):
+            yield order
+        return
     lock_order_money()
     from users.models import PassRefundRepaymentReceipt
     from users.receipt_usage_guard import isolated_allocation_state_locked
@@ -1077,6 +1087,22 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
             raise ValidationError(str(exc)) from exc
     else:
         lock_order_money()
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from .points_business_access import _bind
+        from .segment_native_wallet import verify
+        from .settlement import SettlementError
+        if (phase not in ('report', 'settlement') or pending_payment_id or pending_intent_id
+                or extra_receipt_id or order.status not in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)):
+            raise ValidationError('该百分位积分转单的售后或补资范围待核对')
+        try:
+            verify(order)
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
+        with _bind(phase=phase, kind='transfer', order_id=order.pk,
+                   account_id=order.customer_account_id, service_id=order.service_id):
+            yield order
+        return
     transfers = list(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order)
                      .select_related('previous_segment').order_by('pk'))
     counts = {}

@@ -354,6 +354,20 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             raise PointsFundingPlanError('订单不存在')
         if not (allow_finalized and finalized_read_active(order)):
             require_order_funding_access(order)
+        from .points_service_payment import uses_native_payment
+        from .segment_native_wallet import requires_transfer_proof, verify as verify_transfer
+        if uses_native_payment(order) and requires_transfer_proof(order):
+            from .financial_lock import lock_existing_order_money
+            from .settlement import SettlementError
+            lock_existing_order_money()
+            try:
+                if (order.settled_at and not allow_finalized) or not verify_transfer(order):
+                    raise PointsFundingPlanError('百分位积分转单的原资金待核对')
+            except SettlementError as exc:
+                raise PointsFundingPlanError('百分位积分转单的原资金待核对') from exc
+            if include_net_allocations:
+                return VerifiedOrderFundingWithAllocations(0, 0, 0, True, ())
+            return VerifiedOrderFunding(0, 0, 0, True)
         from .precise_discount_funding import funding_status_locked, recorded, uses_precise_allocations
         if uses_precise_allocations(order):
             from .precise_discount_funding_release import cancelled, negotiated_release, verify_complete_release

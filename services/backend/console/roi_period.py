@@ -753,6 +753,10 @@ def _precise_service_payment_cost(order_id, start, end):
             order = Order.objects.select_for_update().get(pk=order_id)
             lock_order_money()
             if uses_native_payment(order):
+                from orders.segment_native_wallet import requires_transfer_proof
+                if requires_transfer_proof(order):
+                    from orders.points_native_transfer import provider_cost
+                    return provider_cost(order, start, end)
                 funding = plan_verified_order(order.pk, allow_finalized=True)
                 if order.settled_at and verified_order_settlement_display(order) != 'SETTLED':
                     return None
@@ -820,6 +824,11 @@ def service_payment_cost(order, start, end):
     from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
     from orders.referral_evidence import ReferralEvidenceError, paid_referral_credits
     from orders.settlement import SettlementError
+    from orders.points_service_payment import uses_native_payment
+    from orders.segment_native_wallet import requires_transfer_proof
+
+    if uses_native_payment(order) and requires_transfer_proof(order):
+        return _precise_service_payment_cost(order.pk, start, end)
 
     addons = list(OrderAddonPayment.objects.filter(intent__order=order)
                   .select_related('intent', 'buyer_transaction__wallet'))

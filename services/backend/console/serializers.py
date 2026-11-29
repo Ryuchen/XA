@@ -601,6 +601,11 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
     def get_native_wallet_transfer(self, obj):
         if obj.status != Order.Status.IN_SERVICE or getattr(self.context.get('view'), 'action', None) != 'retrieve':
             return False
+        from orders.points_native_transfer import eligible
+        from orders.segment_native_wallet import requires_transfer_proof
+        if (getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False)
+                and getattr(settings, 'WALLET_HUNDREDTHS_API_ENABLED', False) and eligible(obj)):
+            return not requires_transfer_proof(obj)
         from orders.precise_settlement_models import OrderPreciseSettlement
         from wallet.money import COIN_HUNDREDTHS
         return OrderPreciseSettlement.objects.filter(order=obj, coin_units_per_coin=COIN_HUNDREDTHS).exists()

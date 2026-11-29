@@ -50,6 +50,10 @@ def _costs(order_id, start, end, *, points_addon_refund=False):
             lock_order_money()
             if _ordinary_transfer_refund(order):
                 return None
+            from orders.points_service_payment import uses_native_payment
+            if uses_native_payment(order):
+                from orders.points_native_transfer import provider_cost
+                return provider_cost(order, start, end)
             manifest = OrderSegmentSettlementManifest.objects.select_for_update().filter(order=order).first()
             if not manifest:
                 return None

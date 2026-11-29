@@ -37,6 +37,15 @@ def locked_deal(order, coverage=None, *, allow_existing_allocations=False, allow
     from .points_service_payment import MARKER
     from .points_service_refund import _plan
     from wallet.models import Transaction
+    from .points_service_payment import uses_native_payment
+    if uses_native_payment(order):
+        from .points_native_transfer import eligible
+        if not permits(order, phase='transfer') or not eligible(order):
+            raise ValidationError('积分订单的原生百分位转单尚未开放')
+        receipt, _, _ = _plan(order, None, None, history_only=True)
+        if coverage and coverage.deal_amount != receipt.deal_units:
+            raise ValidationError('积分订单转单的原成交基数待核对')
+        return receipt.deal_units
     receipt = OrderPointsRedemption.objects.select_for_update().filter(order=order).first()
     if (not receipt or not isinstance(order.funding_terms, dict)
             or order.funding_terms.get(MARKER) != {'receipt_id': receipt.pk}

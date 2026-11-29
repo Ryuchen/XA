@@ -140,11 +140,21 @@ def prepare(order, plan, assignments, commands, profiles, *, penalty_units):
         from .transfer_penalties import TransferPenaltyUnitChanged
         raise TransferPenaltyUnitChanged('转单罚款须按当前钱包百分位重新确认')
     try:
-        shares = verify_plan(order, plan, assignments)
-        terms = _original_terms(order, plan, shares[assignment.pk])
         incoming = cmd.get('_segment_commission_plan')
         if not incoming or incoming['commission_type'] not in ('FIXED', 'PERCENT'):
             raise SettlementError('接替陪玩的原抽成待核对')
+        if plan is None:
+            from .original_share_rules import agreed_transfer
+            from .points_native_transfer import original_terms, remaining_principal
+            if incoming['commission_type'] != 'PERCENT' or cmd['penalty']:
+                raise SettlementError('积分转单的固定抽成或罚款待核对')
+            terms = original_terms(order, assignment)
+            retained, transferred = (cmd['original_share'].get(field) for field in ('retained', 'transferred'))
+            agreed_transfer(order.original_amount, ((1, retained), (2, transferred)))
+            remaining_principal(terms, retained, transferred, incoming['commission_rate'])
+        else:
+            shares = verify_plan(order, plan, assignments)
+            terms = _original_terms(order, plan, shares[assignment.pk])
         incoming_fixed = incoming['commission_type'] == 'FIXED'
         if incoming_fixed:
             rule = incoming.get('entry_fixed_rule')
@@ -170,7 +180,7 @@ def prepare(order, plan, assignments, commands, profiles, *, penalty_units):
                 account__isnull=True, is_active=True, coin_units_per_coin=COIN_HUNDREDTHS).exists():
             raise SettlementError('转单门店钱包归属或单位待核对')
         return terms
-    except (SettlementError, WalletAddressingError) as exc:
+    except (SettlementError, WalletAddressingError, ValueError) as exc:
         raise IllegalTransitionError(str(exc)) from exc
 
 
@@ -250,6 +260,13 @@ def _event_terms(order, event, old, new, seat, log, funding):
                              (event.next_segment, new, event.transferred_share))]}
     if fixed:
         terms['fixed_commission'] = fixed
+    if 'points_payment' in funding:
+        from .points_native_transfer import remaining_principal
+        if (fixed or old.commission_rate != funding['original_split']['commission_rate']
+                or legacy_coin_units_to_hundredths(event.original_share_before) != funding['original_split']['original_share']):
+            raise SettlementError('积分转单的原比例和份额待核对')
+        terms['remaining_principal'] = remaining_principal(funding, event.retained_share, event.transferred_share,
+                                                           new.commission_rate)
     return terms
 
 
@@ -291,21 +308,36 @@ def _verify_penalty(order, penalty, event, seat, log, provider_id):
 
 
 def verify(order, events=None):
+    from .points_service_payment import uses_native_payment
+
     if events is None:
         events = list(_order_events(order).select_related('previous_segment__financial_snapshot',
                                                          'next_segment__financial_snapshot')[:2])
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
-    if not plan:
+    points = uses_native_payment(order)
+    if not plan and not points:
         if any(event.native_wallet_proof is not None for event in events):
             raise SettlementError('百分位转单的原付款分账缺失')
         return None
     if len(events) != 1:
         raise SettlementError('百分位转单的原履约事件待核对')
     event = events[0]
-    shares = list(plan.shares.all()[:2])
+    if points:
+        if plan:
+            raise SettlementError('积分转单存在多余原付款分账')
+        shares = list(order.providers.filter(provider_account_id=event.previous_segment.provider_account_id)[:2])
+    else:
+        shares = list(plan.shares.all()[:2])
     if len(shares) != 1:
         raise SettlementError('百分位转单的原分账席位待核对')
     share = shares[0]
+    if points:
+        from .points_native_transfer import original_terms
+        funding = original_terms(order, share, original_segment=event.previous_segment)
+        payment_at = order.points_redemption.payment.created_at
+    else:
+        funding = _original_terms(order, plan, share)
+        payment_at = plan.payment.created_at
     try:
         old, new = event.previous_segment.financial_snapshot, event.next_segment.financial_snapshot
     except AttributeError as exc:
@@ -315,7 +347,7 @@ def verify(order, events=None):
     if (not isinstance(saved_event, dict)
             or event.previous_segment.provider_account_id != share.provider_account_id
             or event.previous_segment.provider_business_cycle != share.provider_business_cycle
-            or not event.previous_segment.started_at or plan.payment.created_at > event.previous_segment.started_at
+            or not event.previous_segment.started_at or payment_at > event.previous_segment.started_at
             or old.commission_rate != share.commission_rate
             or order.provider_account_id != event.next_segment.provider_account_id):
         raise SettlementError('百分位转单的原陪玩或抽成待核对')
@@ -326,7 +358,6 @@ def verify(order, events=None):
                                         to_status=order.Status.IN_SERVICE).first()
     if not seat or not log:
         raise SettlementError('百分位转单的席位或操作审计待核对')
-    funding = _original_terms(order, plan, share)
     transfer = _event_terms(order, event, old, new, seat, log, funding)
     penalty = saved_event.get('penalty')
     _verify_penalty(order, penalty, event, seat, log, share.provider_id)

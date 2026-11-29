@@ -1946,7 +1946,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 # The formal points scope already locks the order and store funds.
                 lock_transfer_lifecycle(lifecycle)
                 scopes.enter_context(revision_scope(order.pk,
-                    outgoing_accounts={cmd['old_provider_account_id'] for cmd in parsed}))
+                    outgoing_accounts={cmd['old_provider_account_id'] for cmd in parsed}, native_command=requested_native))
                 lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
                                     if lifecycle is not None else None)
                 locked_order = Order.objects.select_for_update().get(pk=order.pk)
@@ -1961,9 +1961,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from orders.financial_lock import lock_order_money
                 lock_order_money()
                 precise_plan = OrderPreciseSettlement.objects.select_for_update().filter(order=locked_order).first()
-                if requested_native and precise_plan is None:
+                from orders.points_service_payment import uses_native_payment
+                native_points = requested_native and uses_native_payment(locked_order)
+                if requested_native and precise_plan is None and not native_points:
                     raise IllegalTransitionError('原百分位付款或分账已变化，请刷新订单')
-                if precise_plan is None and locked_order.transactions.filter(
+                if precise_plan is None and not native_points and locked_order.transactions.filter(
                         tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists():
                     raise IllegalTransitionError('百分位转单的原付款分账待核对')
                 incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
@@ -2040,7 +2042,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         raise IllegalTransitionError('安全箱原补贴及抽成快照待核对') from exc
                 from orders.points_service_payment import needs_integrated_processing
                 third_transfer_capture = None
-                if needs_integrated_processing(locked_order):
+                if needs_integrated_processing(locked_order) and not native_points:
                     from django.db import DatabaseError
                     from orders.points_transfer_capture import enabled as points_transfer_capture_enabled, locked_deal
                     if not points_transfer_capture_enabled():
@@ -2223,7 +2225,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         for cmd in parsed:
                             cmd['_segment_commission_plan'] = plans[cmd['new_provider_account'].pk]
                 native_transfer = None
-                if precise_plan:
+                if precise_plan or native_points:
                     from orders.segment_native_wallet import prepare
                     if not request_key(original_id):
                         raise IllegalTransitionError('百分位转单须提供原操作编号')
@@ -2505,7 +2507,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         sync_transfer_shares(locked_order)
                     except SettlementError as exc:
                         raise IllegalTransitionError('安全箱逐段补贴待核对') from exc
-                if needs_integrated_processing(locked_order) and funding_revision_active(locked_order):
+                if needs_integrated_processing(locked_order) and funding_revision_active(locked_order) and not native_points:
                     try:
                         if locked_order.refund_records.exists():
                             from orders.models import OrderOriginalShareTransfer
