@@ -1338,6 +1338,93 @@ class LicensePointsReviewMySQLTests(TransactionTestCase):
                 self.assertEqual(PointLedger.objects.filter(order_id=decision.order_id, kind='LICENSE_REVIEW_AWARD').count(), 1)
 
     @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
+                       SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
+    def test_achievement_review_checks_the_original_grants_during_wallet_pause(self):
+        from uuid import uuid4
+        from django.db import transaction as control_transaction
+        from engagement.confirmation import process_order
+        from engagement.models import AchievementLicenseEvent, AchievementLicenseReview, EarnedAchievement
+        from orders.tests.test_release_flow import screenshot
+        from stores.license_benefits import check_new_benefits
+        from stores.models import PlatformAuditEvent
+        from stores.platform_license_achievement import ACTION
+        from users.models import Achievement
+        from wallet.models import ProviderReport, SystemConfig, WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+        from wallet.settlement_clocks import CONFIG_KEY
+
+        def ok(response):
+            self.assertEqual((response.status_code, response.data.get('code')), (200, 0), response.data)
+            return response.data['data']
+
+        def achievement_outage(feature=None):
+            if feature == 'ACHIEVEMENTS_RANKINGS':
+                return 'UNKNOWN', {'status': 'CONTROL_UNAVAILABLE'}
+            return check_new_benefits(feature)
+
+        with store_context(self.second), TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):
+            self.admin.defaults['HTTP_HOST'] = 'admin.esports.club'
+            role = self.staff.admin_membership.roles.get()
+            role.permissions += ['report:audit', 'report:view']
+            role.save(update_fields=['permissions'])
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours":0,"income_freeze_hours":0,"version":1}',
+            })
+            rule = Achievement.objects.create(code='manual-review-cutover', title='首单实销核对', target=1)
+            order_id = ok(self.boss.post('/api/orders/create/', self.payload(), format='json'))['id']
+            player = APIClient(HTTP_HOST='xa.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            order_url = f'/api/orders/orders/{order_id}/'
+            ok(player.post(order_url + 'start/', {'entry_image': screenshot()}, format='multipart'))
+            ok(player.post(order_url + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+            report = ProviderReport.objects.get(order_id=order_id)
+            report_url = f'/api/wallet/reports/{report.pk}/'
+            ok(player.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+            ok(player.post(report_url + 'submit/'))
+            ok(self.admin.post(f'/api/admin/reports/{report.pk}/approve/'))
+            with patch('stores.license_benefits.check_new_benefits', side_effect=achievement_outage):
+                process_order(order_id)
+            event = AchievementLicenseEvent.objects.get(order_id=order_id, outcome='UNKNOWN')
+            listing = f'/api/admin/platform/store-management/{self.second.pk}/license-achievement-review'
+            path = f'{listing}/{event.pk}/resolve'
+            body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'reason': '核对原订单实销与成就'}
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('achievement-review-new'))
+                blocked = self.platform.post(path, body, format='json')
+                self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+                self.assertFalse(AchievementLicenseReview.objects.filter(event=event).exists())
+                self.assertFalse(EarnedAchievement.objects.filter(source_event=event).exists())
+                self.assertTrue(resume_wallet_writes('achievement-review-new', expected_coin_units=self.wallet.coin_units_per_coin))
+                with transaction.atomic():
+                    EarnedAchievement.objects.create(account=event.account, business_cycle=event.business_cycle,
+                        achievement=rule, source_event=event)
+                    contradiction = self.platform.post(path, {**body, 'outcome': 'DENY'}, format='json')
+                    self.assertEqual(contradiction.status_code, 409, contradiction.data)
+                    self.assertFalse(AchievementLicenseReview.objects.filter(event=event).exists())
+                    transaction.set_rollback(True)
+                approved = ok(self.platform.post(path, body, format='json'))
+                self.assertEqual(approved['granted_ids'], [rule.pk])
+                self.assertTrue(pause_wallet_writes('achievement-review-replay'))
+                self.assertEqual(ok(self.platform.post(path, body, format='json')), approved)
+                self.assertEqual(ok(self.platform.get(listing, {'kind': 'REVIEWED'}))['list'][0]['audit_status'], 'RECORDED')
+                with control_transaction.atomic(using='default'):
+                    other = PlatformAccount.objects.using('default').create(username='isolated-wrong-achievement-auditor')
+                    PlatformAuditEvent.objects.using('default').filter(action=ACTION, target_store_slug=self.second.slug,
+                        target_id=f'{self.second.pk}:{event.pk}').update(account=other)
+                    items = ok(self.platform.get(listing, {'kind': 'REVIEWED'}))['list']
+                    self.assertEqual(items[0]['audit_status'], 'REVIEW')
+                    self.assertEqual(self.platform.post(path, body, format='json').status_code, 409)
+                    control_transaction.set_rollback(True, using='default')
+                with transaction.atomic():
+                    AchievementLicenseReview.objects.filter(pk=approved['id']).update(granted_ids=[])
+                    unknown = self.platform.post(path, body, format='json')
+                    self.assertEqual(unknown.status_code, 409, unknown.data)
+                    transaction.set_rollback(True)
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
     def test_deferred_vip_respects_wallet_pause_before_and_between_transactions(self):
         from uuid import uuid4
         from engagement import tasks

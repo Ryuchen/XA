@@ -4,6 +4,33 @@ from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
 
+def verify_review_receipt(review):
+    from orders.models import OrderAddonConsumption
+    from .models import EarnedAchievement
+
+    event = review.event
+    order = event.order
+    if (event.outcome != 'UNKNOWN' or order.is_gift_snapshot or event.account_id != order.customer_account_id
+            or event.business_cycle != order.business_cycle or review.outcome not in ('ALLOW', 'DENY')):
+        raise ValidationError('原成就核对归属待核对')
+    if event.event_key != f'order:{order.pk}:achievement':
+        source = event.event_key.removeprefix('addon:').removesuffix(':achievement')
+        if (not source.isascii() or not source.isdigit() or event.event_key != f'addon:{int(source)}:achievement'
+                or not OrderAddonConsumption.objects.filter(pk=int(source), payment__intent__order=order,
+                    account_id=event.account_id, business_cycle=event.business_cycle).exists()):
+            raise ValidationError('原加购成就核对来源待核对')
+    ids = review.granted_ids
+    if (not isinstance(ids, list) or any(type(pk) is not int or pk <= 0 for pk in ids)
+            or (review.outcome == 'DENY' and ids) or not isinstance(event.eligible, list)
+            or any(not isinstance(row, dict) or type(row.get('id')) is not int for row in event.eligible)
+            or not set(ids) <= {row['id'] for row in event.eligible}):
+        raise ValidationError('原成就核对或发放范围待核对')
+    grants = list(EarnedAchievement.objects.filter(source_event=event).order_by('achievement_id')
+                  .values_list('achievement_id', 'account_id', 'business_cycle'))
+    if grants != [(pk, event.account_id, event.business_cycle) for pk in sorted(ids)]:
+        raise ValidationError('原成就发放记录待核对')
+    return review
+
 
 def _resolve_addon_locked(order, event, *, request_id, actor_id, outcome, reason):
     """Resolve an add-on event from its own paid and confirmed source."""
@@ -153,9 +180,11 @@ def resolve_locked(event_id, *, request_id, actor_id, outcome, reason):
     if review:
         if review.request_id != request_id or review.outcome != outcome or review.reason != reason:
             raise ValidationError('该事件已核对，请查看原结果')
-        return review
+        return verify_review_receipt(review)
     if AchievementLicenseReview.objects.filter(request_id=request_id).exists():
         raise ValidationError('请求编号已用于其他成就核对')
+    if EarnedAchievement.objects.filter(source_event=event).exists():
+        raise ValidationError('原成就尚未核对但已有发放记录')
     if outcome == 'ALLOW':
         from stores.certificate_admission import require_original_certificate
         require_original_certificate(event.license_evidence)

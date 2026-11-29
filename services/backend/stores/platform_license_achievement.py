@@ -4,6 +4,8 @@ from uuid import UUID
 from django.db import DatabaseError, transaction as control_transaction
 from rest_framework.exceptions import ValidationError
 from console.pagination import ConsolePagination
+from engagement.license_review_gate import resolve_with_wallet_gate
+from engagement.models import AchievementLicenseReview
 from .context import store_context
 from .models import PlatformAccount, PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -33,6 +35,7 @@ class PlatformAchievementReviewView(_PlatformLicenseBase):
             from .dynamic_database import store_connection_ready
             if not store_connection_ready(store):
                 return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
+            from engagement.license_achievement_review import verify_review_receipt
             from engagement.models import AchievementLicenseEvent
             with store_context(store):
                 rows = AchievementLicenseEvent.objects.filter(outcome='UNKNOWN',
@@ -46,11 +49,18 @@ class PlatformAchievementReviewView(_PlatformLicenseBase):
                         'business_cycle': row.business_cycle, 'decided_at': row.decided_at.isoformat(),
                         'license_evidence': row.license_evidence, 'metrics': row.metrics, 'eligible': row.eligible}
                     if kind == 'REVIEWED':
-                        detail = _detail(row.review)
+                        review = row.review
+                        detail = _detail(review)
                         audits = list(PlatformAuditEvent.objects.filter(action=ACTION, target_store_slug=store.slug,
-                            target_type=TARGET, target_id=f'{store.pk}:{row.pk}').values_list('detail', flat=True)[:2])
-                        item.update(review=detail, audit_status='PENDING' if not audits else
-                            'RECORDED' if len(audits) == 1 and audits[0] == detail else 'REVIEW')
+                            target_type=TARGET, target_id=f'{store.pk}:{row.pk}').values_list('account_id', 'detail')[:2])
+                        try:
+                            verify_review_receipt(review)
+                        except ValidationError:
+                            audit_status = 'REVIEW'
+                        else:
+                            audit_status = ('PENDING' if not audits else 'RECORDED'
+                                if audits == [(review.platform_actor_id, detail)] else 'REVIEW')
+                        item.update(review=detail, audit_status=audit_status)
                     data.append(item)
                 response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
@@ -73,7 +83,7 @@ class PlatformAchievementResolutionView(_PlatformLicenseBase):
         except (ValueError, TypeError, AttributeError):
             return _response({'code': 400, 'msg': '请求编号无效'}, 400)
         from .db import transaction as tenant_transaction
-        from engagement.license_achievement_review import resolve_locked
+        from engagement.license_achievement_review import resolve_locked, verify_review_receipt
         try:
             with control_transaction.atomic(using='default'):
                 actor = _locked_actor(request.auth)
@@ -84,7 +94,9 @@ class PlatformAchievementResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
-                    review = resolve_locked(event_id, request_id=request_id, actor_id=actor.pk,
+                    reviews = AchievementLicenseReview.objects.filter(event_id=event_id)
+                    review = resolve_with_wallet_gate(resolve_locked, event_id, reviews, verify_review_receipt,
+                        request_id=request_id, actor_id=actor.pk,
                         outcome=data['outcome'], reason=data['reason'].strip())
                     result = {'id': review.pk, 'event_id': event_id, **_detail(review)}
                 audits = PlatformAuditEvent.objects.filter(action=ACTION, target_store_slug=store.slug,
