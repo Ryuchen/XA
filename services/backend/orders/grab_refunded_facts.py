@@ -16,6 +16,7 @@ from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .direct_payment_models import DirectPaymentIntent
 from .models import OrderRefund
 from .points_service_payment import needs_integrated_processing
+from .settlement import SettlementError
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
         episode = copy(proposal.case)
         episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
         shares = list(execution.shares.all())
-        both_seats = requires_both_seats_refund_proof(execution.refund)
+        precise = requires_both_seats_refund_proof(execution.refund) or bool((proposal.precise_basis or {}).get('staff_grab'))
         try:
             _verified(episode, proposal)
             _decisions(episode, proposal)
@@ -59,12 +60,12 @@ def negotiated_provider_burdens(order, refund_ids, provider_ids, *, as_of):
                 if execution.termination_processed_at > as_of:
                     return None
                 verify_termination_evidence(execution)
-            if both_seats:
+            if precise:
                 from .precise_negotiation import verify_refund
                 verify_refund(execution, lock_sources=False)
             burdens = {share.account_id: (convert_coin_units(share.burden, share.coin_units_per_coin, LEGACY_COIN_UNITS)
-                                          if both_seats else share.burden) for share in shares}
-        except (ValidationError, ValueError, TypeError):
+                                          if precise else share.burden) for share in shares}
+        except (ValidationError, SettlementError, ValueError, TypeError):
             return None
         terms = {item['account_id']: item for item in proposal.provider_terms}
         if (execution.refund.order_id != order.pk or not shares or proposal.status != 'ACCEPTED'

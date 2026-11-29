@@ -19,6 +19,7 @@ VIP_RENEWAL_REFUND_VERSION = 'precise_vip_renewal_refund_version'
 VIP_RENEWAL_FULL_WALLET_EVIDENCE = 'precise_vip_renewal_full_wallet'
 ORDINARY_DISCOUNT_REFUND_VERSION = 'precise_ordinary_discount_refund_version'
 ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE = 'precise_ordinary_discount_full_wallet'
+STAFF_GRAB_FULL_WALLET_EVIDENCE = 'precise_staff_grab_full_wallet'
 
 
 def applies(order):
@@ -65,9 +66,10 @@ def cash_deposit_recovery_allowed(order, basis):
     discount = basis.get('ordinary_discount')
     selected_discount = discount and isinstance(selected, dict) and (
         selected.get('version') == 1 or is_mixed_full_refund(basis))
+    staff_grab = basis.get('staff_grab') and is_mixed_full_refund(basis)
     return bool(isinstance(full, dict) and type(full.get('commission_rate')) is int and full['commission_rate'] > 0
         and not basis.get('partial_refund') and not basis.get('fixed_commission')
-        and (default_principal or selected_discount)
+        and (default_principal or selected_discount or staff_grab)
         and order.required_provider_count == 1 and not hasattr(order, 'reservation'))
 
 
@@ -76,13 +78,15 @@ def agreement_cycles(basis):
             or basis.get('vip_renewal') or basis.get('ordinary_discount') or basis.get('team')) if isinstance(basis, dict) else None
 
 
-def discounted_full_wallet_key(basis):
+def full_refund_wallet_key(basis):
     if not isinstance(basis, dict) or not basis.get('commissioned_full_refund'):
         return None
     if basis.get('vip_renewal'):
         return VIP_RENEWAL_FULL_WALLET_EVIDENCE
     if basis.get('ordinary_discount'):
         return ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE
+    if basis.get('staff_grab') and is_mixed_full_refund(basis):
+        return STAFF_GRAB_FULL_WALLET_EVIDENCE
     return None
 
 
@@ -176,8 +180,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     vip = plan.vip_discount_terms is not None
     discounted = requires_proof(order, plan)
     staff_grab = staff_grab_order(order)
-    if staff_grab and (not partial or not selected or fixed or vip or discounted):
-        raise ValidationError('客服混合抢单当前须按原本金办理首次部分退款')
+    if staff_grab and (not selected or fixed or vip or discounted):
+        raise ValidationError('客服混合抢单的原付款或抽成待核对')
     if not staff_grab and (partial or selected or vip or discounted) and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
             operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
             to_status=order.Status.GRABBED, reason='老板指定陪玩').exists():
@@ -204,13 +208,15 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
-        if discounted and requested == order.amount:
+        if (discounted or staff_grab) and not partial:
             sources = verified_source_rows(order, plan.payment, lock=lock, fully_refunded=refund is not None)
             if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in sources):
                 raise ValidationError('已实扣的原资金批次记账单位待核对')
             full_mixed = any(row.kind != 'PREPAID' for row in sources)
+            if staff_grab and not full_mixed:
+                raise ValidationError('当前客服全退须核对原混合资金')
         else:
-            funded_partial = discounted and partial and recorded(order)
+            funded_partial = partial and (staff_grab or discounted and recorded(order))
             sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
                                                        allow_mixed=partial and not fixed,
                                                        allow_nonprincipal_return=funded_partial)
@@ -251,9 +257,18 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     staff_basis = staff_agreement_basis(order, plan, assignment, share, principal, lock=lock) if staff_grab and share else None
     if staff_basis:
         shortfall = staff_basis['shortfall']
-        if (shortfall and retained != principal - requested_hundredths + shortfall
-                or not refund and order.service_funding_allocations.exists()):
-            raise ValidationError('客服抢单退款的原本金或补资状态待核对')
+        original_allocations = order.service_funding_allocations.order_by('pk')
+        if refund:
+            original_allocations = original_allocations.filter(created_at__lte=refund.created_at)
+        reserved = [[pk, amount] for pk, amount in original_allocations.values_list('pk', 'amount')]
+        total_reserved = sum(amount for _, amount in reserved)
+        if total_reserved > shortfall:
+            raise ValidationError('客服抢单的原补资超出原缺口')
+        if reserved:
+            staff_basis['reserved'] = reserved
+        required_after_refund = 0 if full_mixed else shortfall if not release_partial else max(retained, 0)
+        if full_mixed or total_reserved > required_after_refund:
+            staff_basis['release'] = True
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
             or plan.shop_income != principal + shortfall - provider_amount or plan.shop_transaction_id or plan.finalized_at
             or plan.paid_amount != paid
@@ -393,7 +408,7 @@ def _verify_full_wallet(execution, share, recovery, evidence):
         raise ValidationError('优惠订单全退的可用余额或押金承担待核对')
 
 
-def verify_refund(execution, *, lock_sources=True):
+def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
@@ -446,22 +461,25 @@ def verify_refund(execution, *, lock_sources=True):
     if link:
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
                 or any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
-                                                   VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE))):
+                                                   VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
+                                                   STAFF_GRAB_FULL_WALLET_EVIDENCE))):
             raise ValidationError('双陪第二次退款的资金状态待核对')
         verify_linked_money(order, link)
         return tx
     if covers_both_seats(basis):
         from .precise_team_negotiation import verify_both_seats_money
         if any(key in effects for key in (REFUND_FUNDING_KEY, CASH_DEPOSIT_RECOVERY_VERSION,
-                                          VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE)):
+                                          VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
+                                          STAFF_GRAB_FULL_WALLET_EVIDENCE)):
             raise ValidationError('双陪同单退款的资金范围待核对')
         verify_both_seats_money(order, execution, basis)
         return tx
     if team:
         settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
     recovery = max(0, paid - exact['provider_income']) if exact else 0
-    wallet_key = discounted_full_wallet_key(basis)
-    wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE} & effects.keys()
+    wallet_key = full_refund_wallet_key(basis)
+    wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,
+                   STAFF_GRAB_FULL_WALLET_EVIDENCE} & effects.keys()
     if wallet_keys != ({wallet_key} if wallet_key else set()):
         raise ValidationError('优惠订单全退的可用钱包凭证范围不符')
     if wallet_key:
@@ -577,17 +595,35 @@ def verify_refund(execution, *, lock_sources=True):
                               verify_allocations=lock_sources)
     elif REFUND_FUNDING_KEY in effects:
         raise ValidationError('协商退款存在未核对的补资凭证')
-    if basis.get('staff_grab') and execution.finalized_at:
-        from .precise_discount_funding import verified_capacity_locked
+    staff_basis = basis.get('staff_grab')
+    if staff_basis and verify_staff_funding:
+        from .precise_discount_funding import verified_capacity_locked, verify_refund_source_allocations
+        from .precise_discount_funding_release import (
+            verify_complete_release, verify_complete_release_for_read, verify_staff_retained_for_read,
+        )
         from .points_funding_plan import PointsFundingPlanError
 
-        if not lock_sources:
-            raise ValidationError('已结算的客服抢单补资须在原订单资金锁内核对')
         try:
-            if not verified_capacity_locked(order, cutoff=share.settled_at, staff_agreement=execution).fully_funded:
+            if staff_basis.get('release'):
+                if not execution.termination_processed_at:
+                    if not lock_sources or execution.finalized_at:
+                        raise ValidationError('客服抢单的已退补资缺少原结案凭证')
+                elif lock_sources:
+                    verify_complete_release(order, refund)
+                else:
+                    verify_complete_release_for_read(order, refund, tx)
+            elif not lock_sources:
+                if not execution.finalized_at:
+                    raise ValidationError('客服抢单补资须在原订单资金锁内核对')
+                verify_staff_retained_for_read(order, execution, cutoff=share.settled_at)
+            elif staff_basis.get('reserved') and execution.termination_processed_at and not execution.finalized_at:
+                verify_refund_source_allocations(order, require_confirmed=True,
+                    allocation_ids=[pk for pk, _ in staff_basis['reserved']])
+            elif execution.finalized_at and not verified_capacity_locked(
+                    order, cutoff=share.settled_at, staff_agreement=execution).fully_funded:
                 raise ValidationError('已结算的客服抢单缺少足额补资')
-        except PointsFundingPlanError as exc:
-            raise ValidationError('已结算的客服抢单补资待核对') from exc
+        except (PointsFundingPlanError, SettlementError) as exc:
+            raise ValidationError('客服抢单的原补资或释放待核对') from exc
     return tx
 
 
@@ -601,7 +637,7 @@ def verify_mixed_full_deposit_origin(deficit):
     marked = (isinstance(refund.benefit_effects, dict)
               and refund.benefit_effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) == 3)
     signed = execution and is_mixed_full_refund(execution.proposal.precise_basis)
-    funded = recorded(refund.order)
+    funded = recorded(refund.order) or (execution and (execution.proposal.precise_basis or {}).get('staff_grab', {}).get('release'))
     if not marked and not signed and not funded:
         return
     if (not marked or not signed or not execution.customer_transaction_id
@@ -634,7 +670,8 @@ def verify_mixed_negotiation_origin(execution):
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
     _verified(episode, proposal)
     _decisions(episode, proposal)
-    verify_refund(execution, lock_sources=False)
+    # Receipt reconstruction already verifies the allocated and released amounts.
+    verify_refund(execution, lock_sources=False, verify_staff_funding=False)
     verify_termination_evidence(execution)
     return tx
 

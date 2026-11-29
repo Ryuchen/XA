@@ -188,7 +188,7 @@ def verify_refund_funding(execution, *, cutoff=None, verify_allocations=True):
 
 
 def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
-    """Verify original shared receipt usage and completed directory actions."""
+    """Verify original receipt usage, including a previously checked staff agreement."""
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
@@ -199,10 +199,15 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     original_discount = recorded(order)
     own_addon = recorded_payment(order)
     if staff_agreement:
-        basis = staff_agreement.proposal.precise_basis['staff_grab']
-        required = basis['shortfall']
+        from .models import OrderPreciseFundingRelease
+        from .precise_discount_funding_release import SNAPSHOT_KEY
+
+        basis = staff_agreement.proposal.precise_basis
+        required = basis['partial_refund'].get('required_after_refund', basis['staff_grab']['shortfall'])
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
+                or SNAPSHOT_KEY in staff_agreement.refund.benefit_effects
+                or OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()
                 or own_addon or original_discount or type(required) is not int or required < 0):
             raise PointsFundingPlanError('客服抢单的退款后补资凭证待核对')
     elif needs_shortfall_evidence(order):
@@ -234,8 +239,10 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     if any(row.service_order_id != order.pk or row.redemption_id
             or row.coin_units_per_coin != COIN_HUNDREDTHS for row in allocations):
         raise PointsFundingPlanError('原补资对象待核对')
-    if staff_agreement and any(row.created_at < staff_agreement.termination_processed_at for row in allocations):
-        raise PointsFundingPlanError('客服抢单的补资分配早于原协商结案')
+    if staff_agreement:
+        reserved = {pk for pk, _ in basis['staff_grab'].get('reserved', ())}
+        if any(row.pk not in reserved and row.created_at < staff_agreement.termination_processed_at for row in allocations):
+            raise PointsFundingPlanError('客服抢单的补资分配缺少原保留凭证或早于协商结案')
     total = sum(row.amount for row in allocations)
     if own_addon:
         from .precise_addon_funding_release import released_amount
@@ -274,7 +281,7 @@ def require_verified_posting(order, *, cutoff):
 
 
 def funding_status_locked(order, *, allow_finalized):
-    from .precise_discount_funding_release import negotiated_release
+    from .precise_discount_funding_release import negotiated_release, verify_complete_release
     from .precise_settlement import verify_plan
     from .precise_settlement_models import OrderPreciseSettlement
     from .points_checkout_test import matches_simple_ordinary_funding_order
@@ -297,6 +304,13 @@ def funding_status_locked(order, *, allow_finalized):
         if not allow_finalized:
             raise PointsFundingPlanError('已付加购的主单补资按原已到账分配核对')
         return verified_capacity_locked(order)
+    if not recorded(order) and uses_precise_allocations(order) and negotiated_release(order):
+        if not allow_finalized:
+            raise PointsFundingPlanError('退款后保留的补资已分配，不能继续新增')
+        try:
+            return verify_complete_release(order, order.refund_records.get())
+        except (SettlementError, ValidationError) as exc:
+            raise PointsFundingPlanError('客服抢单的原补资释放待核对') from exc
     if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
         if negotiated_release(order):
             raise PointsFundingPlanError('退款后保留的补资已分配，不能继续新增')
@@ -353,13 +367,24 @@ def allocate_precise_locked(order, *, actor, request_key, receipt_id, amount):
     return allocation
 
 
+def staff_can_reserve_during_service(order):
+    from .staff_grab_funding import marked, recorded_shortfall
+
+    return (order.status == order.Status.IN_SERVICE and order.in_service_at and not order.settled_at
+            and order.payment_status == order.PaymentStatus.PAID and order.required_provider_count == 1
+            and marked(order) and recorded_shortfall(order)
+            and not order.aftersales.filter(status='OPEN').exists()
+            and order.work_stints.filter(account_id=order.provider_account_id, started_at=order.in_service_at,
+                                         released_at__isnull=True).exists())
+
+
 def check_allocation_ready(order):
     from engagement.confirmation import aftersale_wait_elapsed, service_reports_mature
     from wallet.settlement_clocks import require_clock
     from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
     from .precise_addon_store_funding import recorded_payment
 
-    if (order.status == order.Status.IN_SERVICE and order.in_service_at
+    if staff_can_reserve_during_service(order) or (order.status == order.Status.IN_SERVICE and order.in_service_at
             and not order.settled_at and not order.aftersales.filter(status='OPEN').exists()
             and recorded_payment(order)):
         # Reserving verified funds during service does not mature either payment.

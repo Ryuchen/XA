@@ -368,10 +368,10 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             if include_net_allocations:
                 return VerifiedOrderFundingWithAllocations(0, 0, 0, True, ())
             return VerifiedOrderFunding(0, 0, 0, True)
-        from .precise_discount_funding import funding_status_locked, recorded, uses_precise_allocations
+        from .precise_discount_funding import funding_status_locked, uses_precise_allocations
         if uses_precise_allocations(order):
             from .precise_discount_funding_release import cancelled, negotiated_release, verify_complete_release
-            if recorded(order) and include_prestart_cancelled and (cancelled(order) or negotiated_release(order)):
+            if include_prestart_cancelled and (cancelled(order) or negotiated_release(order)):
                 from .settlement import SettlementError
                 try:
                     return verify_complete_release(order, order.refund_records.get())

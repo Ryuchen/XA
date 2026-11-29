@@ -49,8 +49,8 @@ def _verified_refund_execution(refund):
     if not execution or not execution.customer_transaction_id:
         return None
     proposal, tx = execution.proposal, execution.customer_transaction
-    both_seats = covers_both_seats(proposal.precise_basis)
-    amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if both_seats else refund.amount
+    precise = covers_both_seats(proposal.precise_basis) or bool((proposal.precise_basis or {}).get('staff_grab'))
+    amount = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if precise else refund.amount
     case = proposal.case
     episode = copy(case)
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
@@ -70,7 +70,7 @@ def _verified_refund_execution(refund):
             or not isinstance(refund.negotiated_allocation, list)
             or execution.allocation_hash != _allocation_hash(refund.negotiated_allocation)
             or tx.order_id != refund.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
-            or tx.amount != amount or (both_seats and tx.coin_units_per_coin != COIN_HUNDREDTHS)
+            or tx.amount != amount or (precise and tx.coin_units_per_coin != COIN_HUNDREDTHS)
             or tx.wallet.account_id != case.account_id
             or tx.wallet.user_id != case.order.customer_id or tx.operator_account_id != execution.operator_id
             or tx.operator_id != refund.operator_id or tx.reversal_of_id or tx.reversals.exists()
@@ -113,7 +113,7 @@ def _verified_ordinary_negotiated_person(order, assignment):
     execution = _verified_refund_execution(refund)
     if not execution or not execution.termination_processed_at:
         return True, None
-    if requires_both_seats_refund_proof(refund):
+    if requires_both_seats_refund_proof(refund) or (execution.proposal.precise_basis or {}).get('staff_grab'):
         from orders.negotiation_termination import verify_termination_evidence
         from orders.precise_negotiation import verify_refund
         from orders.settlement import SettlementError

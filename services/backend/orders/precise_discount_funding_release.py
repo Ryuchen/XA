@@ -1,4 +1,4 @@
-"""Release discounted orders' excess receipt capacity after verified refunds."""
+"""Release excess receipt capacity after verified precise refunds."""
 from uuid import UUID
 
 from django.core import signing
@@ -9,7 +9,7 @@ from stores.context import current_store
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS
 
-from .models import NegotiationExecution, Order, OrderPointsFundingAction, OrderPreciseFundingRelease
+from .models import NegotiationExecution, Order, OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPreciseFundingRelease
 from .points_funding_plan import PointsFundingPlanError
 from .precise_discount import prestart_return_credit
 from .precise_discount_funding import PreciseDiscountFunding, SHORTFALL_KEY, prestart_release_version, recorded
@@ -26,8 +26,13 @@ def cancelled(order):
 
 
 def negotiated_release(order):
-    if not recorded(order) or order.status != Order.Status.COMPLETED or not order.in_service_at:
+    if order.status != Order.Status.COMPLETED or not order.in_service_at:
         return False
+    if not recorded(order):
+        from .staff_grab_funding import marked
+
+        return marked(order) and order.refund_records.filter(
+            negotiation_execution__proposal__precise_basis__staff_grab__release=True).exists()
     return (order.payment_status == Order.PaymentStatus.REFUNDED
             or order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED and order.refund_records.filter(
                 negotiation_execution__proposal__precise_basis__selected_principal__version=4).exists())
@@ -79,7 +84,12 @@ def _original_allocations(order):
     except (PointsFundingPlanError, DjangoValidationError, ValidationError) as exc:
         raise SettlementError('原订单补资分配待核对') from exc
     required = order.funding_terms.get(SHORTFALL_KEY)
-    if (type(required) is not int or required <= 0
+    if not recorded(order) and negotiated_release(order):
+        from .staff_grab_funding import SHORTFALL_KEY as STAFF_SHORTFALL_KEY
+
+        original = order.funding_terms.get(STAFF_SHORTFALL_KEY, {})
+        required = original.get('amount', 0) if isinstance(original, dict) else None
+    if (type(required) is not int or required < 0 or (recorded(order) and not required)
             or any(row.service_order_id != order.pk or row.redemption_id
                    or row.coin_units_per_coin != COIN_HUNDREDTHS for row in rows)
             or sum(row.amount for row in rows) > required):
@@ -131,7 +141,8 @@ def _verify_release_set(order, refund, credit):
     releases = list(OrderPreciseFundingRelease.objects.filter(allocation__service_order=order)
                     .order_by('allocation_id', 'pk').values_list('allocation_id', 'allocation__receipt_id', 'amount', 'refund_id'))
     saved = refund.benefit_effects.get(SNAPSHOT_KEY)
-    if not prestart_release_version(order) and saved is None and not allocations and not releases:
+    release_authorized = prestart_release_version(order) or (not recorded(order) and negotiated_release(order))
+    if not release_authorized and saved is None and not allocations and not releases:
         if order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED:
             return 0
     try:
@@ -140,7 +151,7 @@ def _verify_release_set(order, refund, credit):
         raise SettlementError('原退款补资释放清单签名待核对') from exc
     required, released = _release_amounts(order, refund, allocations)
     expected = _snapshot(order, refund, credit, allocations, required=required, released=released)
-    if (not prestart_release_version(order) or signed != expected
+    if (not release_authorized or signed != expected
             or releases != [(*row, refund.pk) for row in released]):
         raise SettlementError('原退款补资释放凭证不完整')
     return required
@@ -154,7 +165,7 @@ def post_locked(order, refund):
     allocations = _original_allocations(order)
     rows = [(row.pk, row.receipt_id, row.amount) for row in allocations]
     required, released = _release_amounts(order, refund, rows)
-    if prestart_release_version(order):
+    if prestart_release_version(order) or (not recorded(order) and negotiated_release(order)):
         snapshot = _snapshot(order, refund, credit, rows, required=required, released=released)
         refund.benefit_effects[SNAPSHOT_KEY] = signing.dumps(snapshot, salt=SALT)
         refund.save(update_fields=['benefit_effects'])
@@ -196,6 +207,35 @@ def verify_complete_release_for_read(order, refund, credit):
             verify_allocations_for_read(receipt)
     except (SettlementError, DjangoValidationError) as exc:
         raise ValidationError('原退款补资释放待核对') from exc
+
+
+def verify_staff_retained_for_read(order, execution, *, cutoff):
+    from django.db.models import Q
+    from stores.models import PlatformPointsFundingOperation
+    from stores.platform_pass_repayment import RepaymentError
+    from users.receipt_usage_sources import verify_allocations_for_read
+
+    basis = execution.proposal.precise_basis
+    staff = basis['staff_grab']
+    required = basis['partial_refund'].get('required_after_refund', staff['shortfall'])
+    reserved = {pk for pk, _ in staff.get('reserved', ())}
+    rows = list(OrderPointsFundingAllocation.objects.filter(
+        Q(service_order=order) | Q(redemption__order=order)).select_related('receipt').order_by('pk'))
+    if (not execution.termination_processed_at or SNAPSHOT_KEY in execution.refund.benefit_effects
+            or sum(row.amount for row in rows) != required
+            or any(row.pk not in reserved and row.created_at < execution.termination_processed_at for row in rows)
+            or OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()):
+        raise ValidationError('客服抢单的原保留补资待核对')
+    try:
+        receipts = {}
+        for row in rows:
+            receipt = verified_original_allocation(row, order, cutoff=cutoff)
+            receipts[receipt.pk] = receipt
+        for receipt in receipts.values():
+            verify_allocations_for_read(receipt)
+    except (DjangoValidationError, RepaymentError, ValueError, OrderPointsFundingAction.DoesNotExist,
+            PlatformPointsFundingOperation.DoesNotExist) as exc:
+        raise ValidationError('客服抢单的原保留补资待核对') from exc
 
 
 def verified_original_allocation(allocation, order, *, cutoff=None):

@@ -359,7 +359,8 @@ def precise_order_income(order):
         if terms and 'required_after_refund' in terms:
             data['settlement_store_funding'] = terms['required_after_refund'] if refunded.settled_at else None
         elif staff_grab := basis.get('staff_grab'):
-            data['settlement_store_funding'] = staff_grab['shortfall'] if refunded.execution.finalized_at else None
+            required = staff_grab['shortfall'] if basis.get('partial_refund') else 0
+            data['settlement_store_funding'] = required if refunded.execution.finalized_at else None
         return data
     cutover = _cutover_refund_evidence(order)
     if cutover is not None:

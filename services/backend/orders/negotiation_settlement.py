@@ -609,10 +609,10 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         clock = require_clock()
     from .precise_discount_funding_release import negotiated_release
     staff_agreement = execution if (basis or {}).get('staff_grab') else None
-    if recorded(order) and negotiated_release(order):
+    if (recorded(order) or staff_agreement) and negotiated_release(order):
         if selected_principal and selected_principal['version'] == 4:
             net_funding += execution.proposal.precise_basis['partial_refund']['required_after_refund']
-    elif recorded(order) or staff_agreement:
+    elif recorded(order) or (staff_agreement and basis.get('partial_refund')):
         from .points_funding_plan import PointsFundingPlanError
         discount = (execution.proposal.precise_basis or {}).get('ordinary_discount') or {}
         if not clock or (not staff_agreement and discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]):

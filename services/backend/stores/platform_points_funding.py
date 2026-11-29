@@ -67,17 +67,20 @@ def allocation_result(allocation):
 
 
 @contextmanager
-def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
+def _addon_funding_scope(order_id, receipt_id, *, request_key=None, allow_staff_reservation=False):
     from orders.models import Order, OrderOriginalShareTransfer
-    from orders.precise_discount_funding import prelock_receipts, uses_precise_allocations
+    from orders.precise_discount_funding import prelock_receipts, staff_can_reserve_during_service, uses_precise_allocations
 
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if order and uses_precise_allocations(order):
-        from orders.financial_lock import lock_existing_order_money
+        from orders.financial_lock import lock_existing_order_money, lock_order_money
         from orders.settlement import SettlementError
 
         try:
-            lock_existing_order_money()
+            if allow_staff_reservation and staff_can_reserve_during_service(order):
+                lock_order_money()
+            else:
+                lock_existing_order_money()
         except SettlementError as exc:
             raise RepaymentError(str(exc), 409, 'POINTS_FUNDING_REVIEW') from exc
         prelock_receipts(order, extra_receipt_id=receipt_id)
@@ -115,7 +118,7 @@ def _allocation_scope(store, order_id, receipt_id, operation):
                       or _tenant_allocation_recorded(request_key)))
         if not replay:
             admit_wallet_write()
-        with _addon_funding_scope(order_id, receipt_id, request_key=request_key):
+        with _addon_funding_scope(order_id, receipt_id, request_key=request_key, allow_staff_reservation=not replay):
             yield replay
 
 

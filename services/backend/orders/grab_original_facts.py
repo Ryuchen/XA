@@ -114,6 +114,7 @@ def original_amount_facts(account_ids, *, as_of, since=None, loaded_profiles=Non
     from .grab_refunded_facts import negotiated_provider_burdens, verified_coin_refund, zero_refund_terminations
     zero_ended = zero_refund_terminations(order_ids, as_of=as_of)
     from .models import OrderOriginalShareTransfer
+    from .staff_grab_funding import marked as staff_grab_order
     from .team_rules import required_team_size
     counts = dict(OrderParticipationSegment.objects.filter(attribution__order_id__in=refunded, started_at__isnull=False)
                   .values('attribution__order_id').annotate(total=Count('pk'))
@@ -183,8 +184,8 @@ def original_amount_facts(account_ids, *, as_of, since=None, loaded_profiles=Non
                 allocation = negotiated_provider_burdens(order, fact.refund_ids, members, as_of=as_of)
             if allocation is not None:
                 player_burdens[order_id], terminated[order_id] = allocation
-        if fact and (fact.is_full or (simple_single and order_id not in transferred)
-                     or order_id in player_burdens):
+        if fact and (order_id in player_burdens or not staff_grab_order(order)
+                     and (fact.is_full or (simple_single and order_id not in transferred))):
             verified_refunds[order_id] = fact
     for segment in segments:
         account_id, attribution = segment.provider_account_id, segment.attribution

@@ -18,7 +18,7 @@ from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VE
                                   SELECTED_PRINCIPAL_REFUND_VERSION,
                                   VIP_RENEWAL_REFUND_VERSION,
                                   agreement_cycles, cash_deposit_recovery_allowed, exact_terms,
-                                  discounted_full_wallet_key, full_wallet_evidence, is_mixed_full_refund,
+                                  full_refund_wallet_key, full_wallet_evidence, is_mixed_full_refund,
                                   releases_funding_after_partial_refund, terms_unit)
 from .refunds import authorized_refund, current_refund_staff
 
@@ -526,7 +526,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
-    full_wallet_key = discounted_full_wallet_key(proposal.precise_basis)
+    full_wallet_key = full_refund_wallet_key(proposal.precise_basis)
     selected_principal = precise and proposal.precise_basis.get('selected_principal')
     discount = precise and proposal.precise_basis.get('ordinary_discount')
     burden_units = terms_unit(proposal.precise_basis)
@@ -594,6 +594,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if discount and SHORTFALL_KEY in discount:
         verify_refund_source_allocations(order, require_confirmed=(is_mixed_full_refund(proposal.precise_basis)
             or releases_funding_after_partial_refund(proposal.precise_basis)))
+    if precise and proposal.precise_basis.get('staff_grab', {}).get('reserved'):
+        verify_refund_source_allocations(order, require_confirmed=True)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,
