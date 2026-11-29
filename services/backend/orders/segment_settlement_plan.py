@@ -193,6 +193,8 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
         native = {**native, 'refund': {'posting_id': posting.pk, 'refund_id': native_refund.pk,
             'segment_id': refund_segment, 'credit_id': native_refund.customer_transaction_id,
             'pending_deduction': pending_deduction}}
+        if native_refund.amount == 0:
+            native['refund']['points_ledger_id'] = posting.points_refund.points_ledger_id
     units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     by_id = {s.pk: s for s in segments}
     outgoing = {e.previous_segment_id: e for e in events}

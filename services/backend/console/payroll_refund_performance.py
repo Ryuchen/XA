@@ -1,7 +1,7 @@
 """Payment and refund events for period-correct payroll accounting."""
 from collections import defaultdict
 from datetime import timedelta
-from django.db.models import F
+from django.db.models import Case, F, When
 from django.db.models.functions import Coalesce
 
 from rest_framework.exceptions import ValidationError
@@ -14,13 +14,15 @@ from .payroll_calculation import month_bounds, raw_to_fen, round_ratio
 from .payroll_models import PayrollLock, PayrollRefundPerformanceAdjustment, PayrollRun, SalaryActivity
 
 
-def refund_event_queryset(query, *, addon=False):
+def refund_event_queryset(query, *, addon=False, points_only=None):
     """Select candidates by the actual linked customer credit, then verify it."""
     if addon:
         return query.annotate(payroll_refund_time=F('buyer_transaction__created_at'))
-    return query.annotate(payroll_refund_time=Coalesce(
-        'customer_transaction__created_at', 'points_refund__coin_transaction__created_at',
-        'negotiation_execution__customer_transaction__created_at', 'created_at'))
+    credit_times = ('customer_transaction__created_at', 'points_refund__coin_transaction__created_at',
+                    'negotiation_execution__customer_transaction__created_at')
+    if points_only is not None:
+        credit_times += (Case(When(points_only, then=F('points_refund__points_ledger__created_at'))),)
+    return query.annotate(payroll_refund_time=Coalesce(*credit_times, 'created_at'))
 
 
 def refund_event_time(refund):

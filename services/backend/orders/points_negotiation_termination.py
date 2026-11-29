@@ -222,8 +222,12 @@ def execution_response(posting):
             'refund_coin_units': proof.coin_units, 'refund_points_hundredths': proof.points_hundredths,
             'processed_at': posting.termination_processed_at, 'client_request_id': refund.client_request_id}
     if MARKER in (refund.benefit_effects or {}):
-        data.update(customer_transaction_id=proof.coin_transaction_id, wallet_refund_amount=proof.coin_transaction.amount,
-                    wallet_coin_units_per_coin=proof.coin_transaction.coin_units_per_coin)
+        if proof.coin_transaction_id:
+            data.update(customer_transaction_id=proof.coin_transaction_id, wallet_refund_amount=proof.coin_transaction.amount,
+                        wallet_coin_units_per_coin=proof.coin_transaction.coin_units_per_coin)
+        else:
+            data.update(customer_transaction_id=None, wallet_refund_amount=0, wallet_coin_units_per_coin=COIN_HUNDREDTHS,
+                        points_ledger_id=proof.points_ledger_id)
     from .points_native_transfer_refund import signed
     if signed(posting.proposal):
         from .precise_negotiation import project_amounts

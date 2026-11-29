@@ -1,5 +1,6 @@
 """Exact first partial refunds of a native points transfer."""
 from django.core import signing
+from django.db.models import Q
 from rest_framework.exceptions import APIException, ValidationError
 
 from stores.context import current_store
@@ -71,15 +72,19 @@ def signed(proposal):
 
 
 def executable(calculation):
-    return (not calculation['is_final'] and calculation['coin_units'] > 0
+    return (not calculation['is_final'] and (calculation['coin_units'] > 0 or calculation['points_hundredths'] > 0)
             and calculation['estimated_sufficient'])
+
+
+def refund_evidence_query():
+    from .points_transfer_wallet_refund import MARKER
+    return (Q(benefit_effects__has_key=MARKER) |
+            Q(points_refund__negotiation_posting__proposal__precise_basis__has_key=KEY))
 
 
 def recorded(order):
     """Identify the native posting independently of the mutable order state."""
-    from .points_transfer_wallet_refund import MARKER
-    rows = order.refund_records.filter(benefit_effects__has_key=MARKER)
-    return rows.first() if applies(order) else None
+    return order.refund_records.filter(refund_evidence_query()).first() if applies(order) else None
 
 
 def verify_original_locked(order):

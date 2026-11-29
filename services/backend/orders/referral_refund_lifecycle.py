@@ -119,7 +119,7 @@ def _recover_points_transfer(case_id, proposal_id, request_id, request):
         termination_processed_at__isnull=False).filter(
             Q(proposal_id=proposal_id) | Q(proposal__precise_basis__has_key=KEY,
                                           points_refund__refund__client_request_id=request_id)).filter(
-            Q(points_refund__refund__benefit_effects__has_key=MARKER)
+            Q(proposal__precise_basis__has_key=KEY) | Q(points_refund__refund__benefit_effects__has_key=MARKER)
             | Q(points_refund__coin_transaction__coin_units_per_coin=COIN_HUNDREDTHS))
     try:
         order_id = receipts.values_list('proposal__case__order_id', flat=True).first()

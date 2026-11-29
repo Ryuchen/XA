@@ -100,7 +100,7 @@ def provider_cost(order, start, end):
     cost = original_income if start <= parse_datetime(original['payment_at']) < end else 0
     if start <= parse_datetime(transfer['transferred_at']) < end:
         cost += original['paid_amount'] - transfer['remaining_principal'] - original_income
-    if returned:
+    if returned and returned.coin_units:
         credit = returned.coin_transaction
         if start <= credit.created_at < end:
             cost -= credit.amount

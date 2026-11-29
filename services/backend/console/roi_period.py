@@ -1,6 +1,7 @@
 """Actual customer payment and refund events for operating periods."""
 from collections import Counter, defaultdict
 from datetime import timedelta
+from fractions import Fraction
 
 from django.db.models import F, Q
 from django.utils import timezone
@@ -159,8 +160,15 @@ def period_revenue(start, end):
         status='SUCCESS', reversal_of__isnull=True, amount__lt=0, created_at__gte=start, created_at__lt=end)
         .select_related('order', 'wallet'))
     from .payroll_refund_performance import refund_event_queryset
-    refunds = list(refund_event_queryset(OrderRefund.objects.filter(order__direct_payment__isnull=True))
-        .filter(payroll_refund_time__gte=start, payroll_refund_time__lt=end).select_related('order'))
+    from orders.points_native_transfer_refund import applies as native_points_transfer, refund_evidence_query
+    points_only = Q(amount=0) & refund_evidence_query()
+    # The original record anchors the integrity check even if the points
+    # ledger was removed or given an impossible timestamp outside this period.
+    refund_candidates = list(refund_event_queryset(
+        OrderRefund.objects.filter(order__direct_payment__isnull=True), points_only=points_only).filter(
+            Q(payroll_refund_time__gte=start, payroll_refund_time__lt=end)
+            | (points_only & Q(created_at__gte=start, created_at__lt=end))).select_related('order'))
+    refunds = [row for row in refund_candidates if start <= row.payroll_refund_time < end]
     refund_transactions = list(Transaction.objects.filter(order__isnull=False, order__direct_payment__isnull=True,
         wallet__account_id=F('order__customer_account_id'), tx_type='REFUND', status='SUCCESS', amount__gt=0,
         created_at__gte=start, created_at__lt=end).values_list('order_id', flat=True))
@@ -184,16 +192,24 @@ def period_revenue(start, end):
     points_refunds = list(OrderPointsRefund.objects.filter(refund__order__direct_payment__isnull=True,
         points_ledger__created_at__gte=start, points_ledger__created_at__lt=end)
         .select_related('redemption__order', 'refund', 'points_ledger'))
-    ids = ({row.order_id for row in payments} | {row.order_id for row in refunds}
+    from engagement.models import PointLedger
+    from orders.models import OrderOriginalShareTransfer
+    from orders.points_service_payment import NATIVE_WALLET_MARKER
+    transfer_orders = OrderOriginalShareTransfer.objects.values('previous_segment__attribution__order_id')
+    unlinked_points = set(PointLedger.objects.filter(order_id__in=transfer_orders,
+        order__direct_payment__isnull=True, order__funding_terms__has_key=NATIVE_WALLET_MARKER,
+        kind='ORDER_POINTS_RETURN', service_points_refund__isnull=True,
+        created_at__gte=start, created_at__lt=end).order_by().values_list('order_id', flat=True))
+    ids = ({row.order_id for row in payments} | {row.order_id for row in refund_candidates}
            | set(refund_transactions) | {row.intent.order_id for row in addons}
-           | {row.order_id for row in addon_refunds} | unlinked_addons
+           | {row.order_id for row in addon_refunds} | unlinked_addons | unlinked_points
            | {row.refund.order_id for row in points_refunds})
     original = defaultdict(list)
     for row in Transaction.objects.filter(payment_kind, order_id__in=ids, status='SUCCESS',
                                           reversal_of__isnull=True, amount__lt=0).select_related('order', 'wallet'):
         original[row.order_id].append(row)
     expected, expected_period = defaultdict(Counter), defaultdict(Counter)
-    invalid = set(unlinked_addons)
+    invalid = unlinked_addons | unlinked_points
     from orders.legacy_funding_refunds import requires_proof, verify_posted as verify_mixed_return
     from orders.refunds import RefundError
     from orders.subsidy_prestart_cancel import verify_native_cancellation
@@ -209,7 +225,7 @@ def period_revenue(start, end):
                 invalid.add(row.order_id)
             else:
                 zero_cancellation_ids.add(row.pk)
-    originals_with_refund = OrderRefund.objects.filter(order_id__in=ids, amount__gt=0).select_related(
+    originals_with_refund = OrderRefund.objects.filter(Q(amount__gt=0) | points_only, order_id__in=ids).select_related(
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
@@ -223,9 +239,11 @@ def period_revenue(start, end):
     from orders.points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
     from orders.settlement import SettlementError
     from stores.db import transaction
-    historical_refunds = list(refund_event_queryset(originals_with_refund).filter(payroll_refund_time__lt=end))
+    historical_refunds = list(refund_event_queryset(originals_with_refund, points_only=points_only).filter(
+        Q(payroll_refund_time__lt=end) | (points_only & Q(created_at__lt=end))))
     cutover_points_ids = points_cutover_refund_ids(historical_refunds)
-    bad_cutover_points = set()
+    bad_cutover_points = set(unlinked_points)
+    verified_points_refunds = set()
     for row in historical_refunds:
         if not row.order.in_service_at:
             try:
@@ -235,7 +253,8 @@ def period_revenue(start, end):
         if row.pk in cutover_points_ids:
             try:
                 with transaction.atomic():
-                    verify_refund_history_locked(row.pk)
+                    returned = verify_refund_history_locked(row.pk)
+                    verified_points_refunds.add(returned.pk)
             except ValidationError:
                 invalid.add(row.order_id)
                 bad_cutover_points.add(row.order_id)
@@ -279,9 +298,10 @@ def period_revenue(start, end):
                 verify_mixed_return(row)
             except RefundError:
                 invalid.add(row.order_id)
-        expected[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
-        if row.payroll_refund_time >= start:
-            expected_period[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
+        if row.amount:
+            expected[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
+            if row.payroll_refund_time >= start:
+                expected_period[row.order_id][(row.amount, row.operator_id, row.operator_account_id)] += 1
     actual, actual_period = defaultdict(Counter), defaultdict(Counter)
     for row in Transaction.objects.filter(order_id__in=ids, tx_type='REFUND', status='SUCCESS', amount__gt=0,
                                           created_at__lt=end).select_related('wallet', 'order'):
@@ -326,6 +346,8 @@ def period_revenue(start, end):
                         invalid.add(order_id)
             except (ValidationError, SettlementError):
                 invalid.add(order_id)
+                if native_points_transfer(order):
+                    bad_cutover_points.add(order_id)
         elif rows and not expected[order_id] and needs_precise_source_proof(order, rows[0]):
             try:
                 if requires_transfer_proof(order):
@@ -408,16 +430,26 @@ def period_revenue(start, end):
     invalid_points = {row.order_id for row in refunds
                       if row.order_id in points_orders and row.pk not in recorded_points_refunds} | bad_cutover_points
     invalid_points.update(row.refund.order_id for row in refund_points if row.points_hundredths and not row.points_ledger_id)
+    points_value = 0
     for row in points_refunds:
         order, ledger = row.redemption.order, row.points_ledger
+        native = native_points_transfer(order)
         if (row.refund.order_id != order.pk or row.refund.amount != row.coin_units
                 or row.equivalent_units < row.coin_units
+                or (native and row.pk not in verified_points_refunds)
                 or (row.points_hundredths and (not ledger or ledger.order_id != order.pk
                     or ledger.account_id != order.customer_account_id or ledger.kind != 'ORDER_POINTS_RETURN'
                     or not (start <= ledger.created_at < end)
                     or ledger.event_key != f'order:{order.pk}:points-return:{row.refund_id}'
                     or ledger.amount != row.points_hundredths or ledger.operator_id != row.refund.operator_account_id))):
             invalid_points.add(order.pk)
+        elif native:
+            # Value only the actual points. Coin rounding can leave part of
+            # the requested equivalent amount unreturned.
+            points_value += Fraction(row.points_hundredths * row.redemption.group_coin_units,
+                                     row.redemption.group_points_hundredths)
+        else:
+            points_value += row.equivalent_units - row.coin_units
     paid = sum(row.order.amount for row in payments) + sum(row.intent.amount for row in addons)
     refunded = sum(row.amount for row in refunds) + sum(row.amount for row in addon_refunds)
     return {'paid_units': None if invalid else paid, 'refunded_units': None if invalid else refunded,
@@ -429,7 +461,7 @@ def period_revenue(start, end):
                 | unlinked_addons,
             'invalid_order_ids': sorted(invalid),
             'refunded_points_hundredths': None if invalid_points else sum(row.points_hundredths for row in points_refunds),
-            'refunded_points_value_units': None if invalid_points else sum(row.equivalent_units - row.coin_units for row in points_refunds),
+            'refunded_points_value_units': None if invalid_points else int(points_value),
             'invalid_points_order_ids': sorted(invalid_points)}
 
 

@@ -1187,8 +1187,13 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             except ValidationError:
                 item.update(wallet_credit=None, points_return_hundredths=None)
             else:
-                item.update(wallet_credit={'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
-                                           'transaction_id': credit.pk}, points_return_hundredths=posted.points_hundredths)
+                item['points_return_hundredths'] = posted.points_hundredths
+                if credit:
+                    item['wallet_credit'] = {'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                                             'transaction_id': credit.pk}
+                else:
+                    item.pop('wallet_credit', None)
+                    item['points_ledger_id'] = posted.points_ledger_id
         from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
         if (detailed or customer_owner) and requires_staff_prestart_proof(row, order):
             from rest_framework.exceptions import ValidationError
