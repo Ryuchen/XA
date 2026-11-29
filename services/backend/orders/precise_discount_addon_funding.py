@@ -36,12 +36,15 @@ def applies_to_run(run):
                 or (isinstance(snapshot, dict) and snapshot.get('kind') == KIND))
 
 
-def _original_allocations(order, *, cutoff=None):
+def _original_allocations(order, *, cutoff=None, before_addon=False):
     from stores.platform_pass_repayment import RepaymentError
     from .precise_discount_funding_release import verified_original_allocation
 
     required = order.funding_terms[SHORTFALL_KEY]
-    allocations = list(order.service_funding_allocations.order_by('pk').select_related('receipt'))
+    rows = order.service_funding_allocations.order_by('pk').select_related('receipt')
+    if before_addon:
+        rows = rows.filter(created_at__lte=cutoff)
+    allocations = list(rows)
     if type(required) is not int or required <= 0 or sum(row.amount for row in allocations) != required:
         raise ValidationError('加购付款前的主单补资待核对')
     try:
@@ -64,9 +67,10 @@ def _verify_receipt_usage(order):
         raise ValidationError('加购的原到账用途待核对') from exc
 
 
-def verify_purchase_funding(order):
-    _original_allocations(order)
-    _verify_receipt_usage(order)
+def verify_purchase_funding(order, *, paid_at=None):
+    _original_allocations(order, cutoff=paid_at, before_addon=paid_at is not None)
+    if paid_at is None:
+        _verify_receipt_usage(order)
 
 
 def _history(order, payment, *, until=None, cutoff=None, write=False):

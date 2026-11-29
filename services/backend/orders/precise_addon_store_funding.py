@@ -78,6 +78,7 @@ def group_share(payment):
 
 def quote(order, intent, plan):
     from .precise_addon import _original_provider
+    from .precise_discount_funding import SHORTFALL_KEY, recorded
 
     snapshot = intent.commission_snapshot
     rate = snapshot.get('rate') if isinstance(snapshot, dict) and snapshot.get('type') == 'PERCENT' else None
@@ -88,17 +89,26 @@ def quote(order, intent, plan):
     income = compute_provider_income(price, commission_rate=rate)
     if principal >= income:
         return None
-    if (order.source_order_id or order.inviter_id or order.inviter_account_id or plan.discount_terms is not None
+    discount_funded = recorded(order)
+    if (order.source_order_id or order.inviter_id or order.inviter_account_id
+            or (plan.discount_terms is not None and not discount_funded)
             or plan.vip_discount_terms is not None or plan.coin_units_per_coin != COIN_HUNDREDTHS
             or order.payment_status != order.PaymentStatus.PAID):
-        raise SettlementError('混合加购补资须核对原价全本金主单')
+        raise SettlementError('混合加购补资须核对原主单付款')
     share = _original_provider(order, intent, plan, own_funding=True)
-    if (share.version or share.handoff_id or share.transfer_event_id or plan.paid_amount != share.provider_income + plan.shop_income):
+    if (share.version or share.handoff_id or share.transfer_event_id
+            or (not discount_funded and plan.paid_amount != share.provider_income + plan.shop_income)):
         raise SettlementError('混合加购补资须核对原主单实际分账')
-    return {'store': current_store().slug, 'order': order.pk, 'main_payment': plan.payment_id,
+    terms = {'store': current_store().slug, 'order': order.pk, 'main_payment': plan.payment_id,
             'main_share': share.pk, 'main_income': share.provider_income, 'main_shop': plan.shop_income,
             'intent': intent.pk, 'segment': intent.segment_id, 'provider': intent.provider_id,
             'cycle': share.provider_business_cycle, 'price': price, 'principal': principal, 'income': income}
+    if discount_funded:
+        shortfall = order.funding_terms[SHORTFALL_KEY]
+        if type(shortfall) is not int or shortfall <= 0 or plan.shop_income or shortfall >= share.provider_income:
+            raise SettlementError('优惠主单的原补资缺口待核对')
+        terms['main_shortfall'] = shortfall
+    return terms
 
 
 def _facts(payment, terms):
@@ -114,6 +124,7 @@ def sign(payment, terms):
 def verify_main_payment(order, plan):
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
+    from .precise_discount_funding import recorded
     from .precise_settlement import _valid_credit
 
     payment = plan.payment
@@ -124,7 +135,11 @@ def verify_main_payment(order, plan):
                                  kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()):
         raise SettlementError('混合加购的原主单付款待核对')
-    if uses_precise_funding(order):
+    if recorded(order):
+        from .precise_discount import verify_terms
+
+        verify_terms(order, plan, list(order.providers.order_by('pk')))
+    elif uses_precise_funding(order):
         if verify_selected_sources(order, payment)['PREPAID'] != plan.paid_amount:
             raise SettlementError('混合加购的原主单本金来源待核对')
     else:
@@ -141,6 +156,7 @@ def verify(payment):
     if TERMS not in payment.benefit_terms:
         return None
     from .precise_settlement_models import OrderPreciseSettlement
+    from .precise_discount_addon_funding import verify_purchase_funding
 
     order = payment.intent.order
     plan = OrderPreciseSettlement.objects.filter(order=order).first()
@@ -152,6 +168,8 @@ def verify(payment):
                 or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at):
             raise SettlementError('混合加购的原付款或分账与补资凭证不一致')
         verify_main_payment(order, plan)
+        if 'main_shortfall' in terms:
+            verify_purchase_funding(order, paid_at=payment.paid_at)
     except (SettlementError, ValidationError, signing.BadSignature, KeyError, TypeError, ValueError) as exc:
         raise ValidationError('混合加购的原补资凭证待核对') from exc
     return terms

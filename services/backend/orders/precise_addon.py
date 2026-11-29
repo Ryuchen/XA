@@ -580,6 +580,7 @@ class AddonTotals:
     funding_released: int = 0
     store_funding_required: int | None = None
     main_shop_used: int = 0
+    main_shortfall_reduced: int = 0
 
     @property
     def provider(self):
@@ -595,7 +596,7 @@ class AddonTotals:
 
     @property
     def main_shop_credit(self):
-        return self.main_deduction - self.funding_released - self.main_shop_used
+        return self.main_deduction - self.funding_released - self.main_shop_used - self.main_shortfall_reduced
 
     @property
     def zero_main_refund_id(self):
@@ -915,15 +916,21 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
     if team_addons_supported(order, plan) and (funded or any(part.main_deduction for part in parts)):
         raise SettlementError('双陪加购须分别核对各自的原本金')
     if funded:
+        from .precise_discount_funding import SHORTFALL_KEY, recorded
+
+        main_shortfall = order.funding_terms[SHORTFALL_KEY] if recorded(order) else 0
+        main_deduction = sum(line.main_deduction for line in parts)
+        main_shortfall_reduced = min(main_shortfall, main_deduction)
         deficit = sum(line.cash_deficit for line in parts)
-        main_used = min(plan.shop_income + sum(line.main_deduction for line in parts), deficit)
+        main_used = min(plan.shop_income + main_deduction - main_shortfall_reduced, deficit)
         remaining = deficit - main_used
         net = []
         for line in parts:
             used = min(remaining, line.shop)
             net.append(replace(line, shop=line.shop - used))
             remaining -= used
-        return AddonTotals(tuple(net), store_funding_required=remaining, main_shop_used=main_used)
+        return AddonTotals(tuple(net), store_funding_required=remaining + main_shortfall - main_shortfall_reduced,
+                          main_shop_used=main_used, main_shortfall_reduced=main_shortfall_reduced)
     from .precise_discount_funding import recorded
     if not recorded(order):
         return AddonTotals(parts)

@@ -26,6 +26,7 @@ def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=
     from stores.platform_pass_repayment import RepaymentError
     from .addon_payment import verify_order_debit_links, verify_receipt
     from .precise_addon import _hundredths, mixed_refund_movements, verify_multi_refund_links
+    from .precise_discount_funding import SHORTFALL_KEY, recorded
     from .precise_discount_funding_release import verified_original_allocation
     from .points_addon_receipt_usage import digest
 
@@ -56,14 +57,17 @@ def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=
     allocations = list(order.service_funding_allocations.order_by('pk').select_related('receipt'))
     if main_terms is None:
         verify_multi_refund_links(order, cutoff=cutoff)
-        if refunds or any(row.created_at < refund_as_of for row in allocations):
+        initial_shortfall = order.funding_terms[SHORTFALL_KEY] if recorded(order) else 0
+        if (refunds or refund_as_of is None
+                or sum(row.amount for row in allocations if row.created_at < refund_as_of) > initial_shortfall):
             raise ValidationError('经营截止前的补资或退款缺少原混合加购付款')
         _verify_period_usage(order, allocations, (), before=refund_as_of)
         return 0, None
     prior = {row.pk: 0 for row in allocations}
     checked = None
     checked_runs = []
-    margin = main_terms['main_shop'] + sum(row['principal'] - row['income'] for row in terms.values())
+    margin = main_terms['main_shop'] - main_terms.get('main_shortfall', 0)
+    margin += sum(row['principal'] - row['income'] for row in terms.values())
     for refund in refunds:
         if refund.payment_id not in terms:
             raise ValidationError('退款与原混合加购凭证不一致')

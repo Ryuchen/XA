@@ -110,9 +110,10 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
                 for key, amount in expected.items():
                     returned[key] += amount
                 if start <= refund_at < end:
+                    pending = refund.proposal.precise_pending_plan
                     burden = (refund.addon_pending_deduction + refund.main_pending_deduction
                               + refund.wallet_deduction + refund.deposit_deduction)
-                    result['provider'] -= (refund.proposal.precise_pending_plan['amount'] if precise else
+                    result['provider'] -= (pending['amount'] if pending and (precise or funding) else
                                            convert_coin_units(burden, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                     result['gift_compensation'] -= addon.business_amount(sum(
                         item['amount_raw'] for item in expected_plan if item['kind'] in ('GIFT', 'COMPENSATION')))
@@ -669,12 +670,16 @@ def points_negotiation_cost(order, start, end):
 
 
 def _funded_addon_payment_cost(order, plan, start, end):
+    from engagement.selected_funding_precision import verify_sources as verify_selected_sources
     from orders.precise_addon_funding_release import verify_reporting_history
+    from orders.precise_discount_funding import recorded
     from orders.precise_settlement import _ordinary_service
     from orders.settlement import compute_provider_income
 
-    if (not _ordinary_service(order) or order.required_provider_count != 1 or order.payment_status != order.PaymentStatus.PAID
-            or plan.discount_terms is not None or plan.vip_discount_terms is not None or plan.finalized_handoff_id
+    discount_funded = recorded(order)
+    if (not _ordinary_service(order, original_price_discount=discount_funded) or order.required_provider_count != 1
+            or order.payment_status != order.PaymentStatus.PAID
+            or (plan.discount_terms is not None) != discount_funded or plan.vip_discount_terms is not None or plan.finalized_handoff_id
             or order.transactions.filter(status='SUCCESS', created_at__lt=end).filter(
                 Q(tx_type__in=('REFUND', 'INCOME', 'SHOP_INCOME')) | Q(reversal_of__isnull=False)).exists()):
         return None
@@ -683,6 +688,7 @@ def _funded_addon_payment_cost(order, plan, start, end):
         return None
     share = shares[0]
     seat = share.assignment
+    settled_base = order.original_amount if discount_funded else order.amount
     if (share.version or share.handoff_id or share.transfer_event_id or share.commission_type != 'PERCENT'
             or seat.order_id != order.pk or seat.released_at or order.providers.count() != 1
             or (seat.provider_id, seat.provider_account_id) != (order.provider_id, order.provider_account_id)
@@ -690,16 +696,23 @@ def _funded_addon_payment_cost(order, plan, start, end):
                 seat.commission_rate) != (share.provider_id, share.provider_account_id, share.provider_business_cycle,
                                          share.commission_type, share.commission_rate)
             or seat.settlement_base != order.amount
-            or share.settlement_base != convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-            or plan.paid_amount != share.settlement_base or share.commission_fixed
-            or plan.paid_amount != share.provider_income + plan.shop_income
+            or share.settlement_base != convert_coin_units(settled_base, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or share.commission_fixed
+            or (not discount_funded and (plan.paid_amount != share.settlement_base
+                                        or plan.paid_amount != share.provider_income + plan.shop_income))
             or share.provider_income != compute_provider_income(share.settlement_base, commission_rate=share.commission_rate)):
         return None
     addons = verify_reporting_history(order, before=end, plan=plan)
     costs = _verified_addon_costs(addons, start, end, provider_units=COIN_HUNDREDTHS, funded_as_of=True)
     if costs is None:
         return None
-    main = share.provider_income if start <= plan.payment.created_at < end else 0
+    main = 0
+    if start <= plan.payment.created_at < end:
+        main = share.provider_income
+        if discount_funded:
+            sources = verify_selected_sources(order, plan.payment)
+            costs['gift_compensation'] += convert_coin_units(sources['GIFT'] + sources['COMPENSATION'],
+                                                           COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
     return {**costs, 'provider': main + costs['provider'], 'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0}
 
 
