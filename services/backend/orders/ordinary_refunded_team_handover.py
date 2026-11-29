@@ -29,6 +29,33 @@ def is_posting_refund(refund):
     return _posting_refund.get() == (refund.pk, refund.order_id)
 
 
+def verify_legacy_vote(order, payment, handover, refund_id):
+    """Verify an accepted ordinary handover against its original refund and funding."""
+    from wallet.money import LEGACY_COIN_UNITS
+    from .models import NegotiationExecution, OrderAddonFundingReleaseRun
+    from .negotiation_execution import verify_execution
+    from .ordinary_refund_addon_payment_release import HANDOVER_KIND, verify as verify_run
+    from .ordinary_refund_receipt_evidence import verify_legacy_addon_refund_origin
+
+    execution = NegotiationExecution.objects.filter(refund_id=refund_id, refund__order=order,
+        proposal__precise_basis__isnull=True).first()
+    if not execution or payment.coin_units_per_coin != LEGACY_COIN_UNITS or not handover.accepted_at:
+        raise ValidationError('原普通加购接替的主退或金额单位待核对')
+    allocations = verify_legacy_addon_refund_origin(order, payment, execution, before=handover.created_at)
+    verify_execution(execution)
+    verify(handover)
+    before_handover = any(row.created_at <= handover.accepted_at for row in allocations)
+    run = OrderAddonFundingReleaseRun.objects.filter(handover=handover).first()
+    if bool(run) != before_handover:
+        raise ValidationError('原普通加购接替的补资记录待核对')
+    if run:
+        snapshot = run.ordinary_refund_snapshot
+        if (not isinstance(snapshot, dict) or snapshot.get('kind') != HANDOVER_KIND
+                or run.created_at <= handover.accepted_at):
+            raise ValidationError('原普通加购接替的资金版本待核对')
+        verify_run(run)
+
+
 def verify(handover):
     if handover.previous_id:
         from .ordinary_team_later_handover import verify as verify_later

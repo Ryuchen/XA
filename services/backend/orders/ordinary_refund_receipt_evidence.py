@@ -7,6 +7,39 @@ from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 
+def verify_legacy_addon_refund_origin(order, payment, execution, *, before):
+    """Verify the old debit, actual main refund and allocated receipts under the order money lock."""
+    from wallet.money import LEGACY_COIN_UNITS
+    from .addon_funding_release import addon_release_totals, verify_run
+    from .addon_payment import _verify_intent, verify_order_debit_links
+    from .models import OrderAddonFundingReleaseRun
+    from .points_funding_evidence import _verified_allocations_for_locked_order
+
+    credit = execution.customer_transaction
+    debits = list(order.transactions.filter(tx_type='PAY').select_related('wallet')[:2])
+    if len(debits) != 1 or not credit or not isinstance(execution.refund.benefit_effects, dict):
+        raise ValidationError('原主单扣款或退款凭证缺失')
+    debit, addon_debit = debits[0], payment.buyer_transaction
+    if (execution.refund.order_id != order.pk or not execution.termination_processed_at
+            or any(tx.coin_units_per_coin != LEGACY_COIN_UNITS for tx in (debit, credit, addon_debit))
+            or not (debit.wallet_id == credit.wallet_id == addon_debit.wallet_id)
+            or (debit.wallet.account_id, debit.wallet.user_id) != (order.customer_account_id, order.customer_id)
+            or debit.status != 'SUCCESS' or debit.amount != -order.amount
+            or debit.balance_after != debit.balance_before + debit.amount or debit.reversal_of_id or debit.reversals.exists()
+            or not debit.created_at < payment.paid_at == addon_debit.created_at < credit.created_at <= before):
+        raise ValidationError('原主单及加购扣退资金待核对')
+    _verify_intent(payment.intent, order)
+    verify_order_debit_links(order, table_exists=True, lock=True)
+    allocations = _verified_allocations_for_locked_order(order)
+    release = OrderAddonFundingReleaseRun.objects.filter(negotiation=execution).first()
+    if bool(release) != any(row.created_at <= execution.created_at for row in allocations):
+        raise ValidationError('原主单退款的补资释放凭证待核对')
+    if release:
+        verify_run(release)
+    addon_release_totals(allocations)
+    return allocations
+
+
 def _verify_direct_deposit(deficit, *, refund, account_id, user_id, amount, addon):
     """Verify the original debit and cycle; later repayments are separate events."""
     tx = deficit.source_store_transaction

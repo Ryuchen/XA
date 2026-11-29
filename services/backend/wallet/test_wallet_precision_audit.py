@@ -1712,6 +1712,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
     def test_ordinary_addon_completion_replays_under_the_wallet_gate_in_two_stores(self):
+        self._exercise_ordinary_addon_cutover()
+
+    def test_ordinary_handover_after_main_refund_replays_under_the_wallet_gate_in_two_stores(self):
+        self._exercise_ordinary_addon_cutover(handover=True)
+
+    def _exercise_ordinary_addon_cutover(self, *, handover=False):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
         from uuid import uuid4
@@ -1720,7 +1726,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from rest_framework.test import APIClient
 
         from console.models import AdminAuditLog
-        from orders.models import OrderAddonCompletion
+        from orders.models import OrderAddonCompletion, OrderAddonHandover, OrderAddonFundingReleaseRun
         from orders.tests.test_ordinary_addon_production_refund import OrdinaryAddonProductionRefundMySQLRaceTest
         from orders.tests.test_ordinary_refund_without_addon_funding import OrdinaryRefundWithoutAddonFundingTest
         from stores.models import StoreDomain
@@ -1730,6 +1736,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
         scenario = {**OrdinaryRefundWithoutAddonFundingTest._overridden_settings,
             'ORDINARY_SERVICE_FUNDING_ENABLED': True, 'SERVICE_POINTS_CHECKOUT_TESTING': False,
+            'ORDINARY_FOLLOWUP_MYSQL_ENABLED': True, 'NEGOTIATION_FOLLOWUP_ENABLED': True,
             'SERVICE_ORDINARY_FUNDING_TESTING': False, 'SERVICE_POINTS_FUNDING_TESTING': False,
             'ADDON_PAYMENT_INTERNAL_TESTING': False, 'ADDON_ORDER_FUNDING_INTERNAL_TESTING': False,
             'ADDON_SETTLEMENT_INTERNAL_TESTING': False, 'ADDON_REFUND_EXECUTION_INTERNAL_TESTING': False,
@@ -1744,6 +1751,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             'STORE_DOMAIN_INDEX_DIR': self.enterContext(TemporaryDirectory()),
             'ALLOWED_HOSTS': ['sl.esports.club', 'xa.esports.club', 'admin.esports.club'],
             'WALLET_HUNDREDTHS_API_ENABLED': True, 'WALLET_BOOK_WRITE_GATE_ENABLED': False}
+        if handover:
+            scenario['RECEIPT_USAGE_LEDGER_ENABLED'] = True
         self.enterContext(override_settings(**scenario))
         self.enterContext(patch('engagement.confirmation.notify_order_update'))
 
@@ -1786,6 +1795,37 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
                 print(f'{store.slug} order={order.pk} addon={record.payment_id} completion={record.pk}', flush=True)
 
+        def replay_handover(handover_id, actors):
+            record = OrderAddonHandover.objects.get(pk=handover_id)
+            order = record.payment.intent.order
+            run = OrderAddonFundingReleaseRun.objects.get(handover=record)
+            path = (f'/api/orders/orders/{order.pk}/addons/payments/{record.payment_id}/'
+                    f'handovers/{record.pk}/decision/')
+            self.assertIsNotNone(order.settled_at)
+            self.assertLess(order.refund_records.get().created_at, record.created_at)
+            entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                pause = f'ordinary-handover-cutover-{record.pk}'
+                self.assertTrue(pause_wallet_writes(pause))
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                with (connections[store.database_alias].execute_wrapper(reject_writes),
+                      connections['default'].execute_wrapper(reject_writes)):
+                    for actor in actors:
+                        fixture.login(actor)
+                        result = fixture.ok(fixture.client.post(path, {'accepted': True}, format='json'))
+                        self.assertEqual((result['id'], result['status'], result['coin_units_per_coin'],
+                                          result['accepted_at']), (record.pk, 'ACCEPTED', 10, record.accepted_at))
+                self.assertEqual(fixture.client.post(path, {'accepted': False}, format='json').status_code, 400)
+                with transaction.atomic(using=store.database_alias):
+                    OrderAddonFundingReleaseRun.objects.filter(pk=run.pk).update(ordinary_refund_hash='0' * 64)
+                    self.assertEqual(fixture.client.post(path, {'accepted': True}, format='json').status_code, 400)
+                    transaction.set_rollback(True, using=store.database_alias)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin')), entries)
+                self.assertEqual(OrderAddonFundingReleaseRun.objects.filter(handover=record).count(), 1)
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+                print(f'{store.slug} order={order.pk} addon={record.payment_id} handover={record.pk} release={run.pk}', flush=True)
+
         hosts = ('sl.esports.club', 'xa.esports.club')
         for store, host in zip(self.stores, hosts, strict=True):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
@@ -1799,8 +1839,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 fixture.client = APIClient(HTTP_HOST=host)
                 self.addCleanup(fixture.doCleanups)
                 fixture.setUp()
-                fixture.exercise_refund_funding(addon=True, addon_on_affected=True, completion=True,
-                    concurrent_completion=True, verify_completion_cutover=replay, funding_finance=finance)
+                fixture.exercise_refund_funding(double=handover, addon=True, addon_on_affected=True, handover=handover,
+                    preallocated=handover, refund_preallocated=handover, completion=not handover,
+                    concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
+                    verify_handover_cutover=replay_handover if handover else None, funding_finance=finance)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
         from tempfile import TemporaryDirectory

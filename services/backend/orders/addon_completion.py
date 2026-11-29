@@ -320,7 +320,8 @@ def _verify_completion_replay(item, order):
     if item.points_posting_id:
         _verify_legacy_points_payment(payment)
     else:
-        _verify_ordinary_completion_origin(item, order)
+        from .ordinary_refund_receipt_evidence import verify_legacy_addon_refund_origin
+        verify_legacy_addon_refund_origin(order, payment, item.execution, before=item.created_at)
     execution, snapshot = _snapshot(order, payment)
     origin_key = 'points_posting_id' if item.points_posting_id else 'execution_id'
     if (getattr(item, origin_key) != execution.pk or item.snapshot != snapshot
@@ -344,38 +345,6 @@ def _verify_completion_replay(item, order):
             or (rejected_at and rejected_at != [max(times)])):
         raise ValidationError('原加购完成确认签字状态待核对')
     _verify_creation_audit(item, order, payment)
-
-
-def _verify_ordinary_completion_origin(item, order):
-    from .addon_funding_release import addon_release_totals, verify_run
-    from .addon_payment import _verify_intent, verify_order_debit_links
-    from .models import OrderAddonFundingReleaseRun
-    from .points_funding_evidence import _verified_allocations_for_locked_order
-
-    payment, execution = item.payment, item.execution
-    credit = execution.customer_transaction
-    debits = list(order.transactions.filter(tx_type='PAY').select_related('wallet')[:2])
-    if len(debits) != 1 or not credit or not isinstance(execution.refund.benefit_effects, dict):
-        raise ValidationError('原主单扣款或退款凭证缺失')
-    debit = debits[0]
-    addon_debit = payment.buyer_transaction
-    if (execution.refund.order_id != order.pk or not execution.termination_processed_at
-            or any(tx.coin_units_per_coin != LEGACY_COIN_UNITS for tx in (debit, credit, addon_debit))
-            or not (debit.wallet_id == credit.wallet_id == addon_debit.wallet_id)
-            or (debit.wallet.account_id, debit.wallet.user_id) != (order.customer_account_id, order.customer_id)
-            or debit.status != 'SUCCESS' or debit.amount != -order.amount
-            or debit.balance_after != debit.balance_before + debit.amount or debit.reversal_of_id or debit.reversals.exists()
-            or not debit.created_at < payment.paid_at == addon_debit.created_at < credit.created_at <= item.created_at):
-        raise ValidationError('原主单及加购扣退资金待核对')
-    _verify_intent(payment.intent, order)
-    verify_order_debit_links(order, table_exists=True, lock=True)
-    allocations = _verified_allocations_for_locked_order(order)
-    release = OrderAddonFundingReleaseRun.objects.filter(negotiation=execution).first()
-    if bool(release) != any(row.created_at <= execution.created_at for row in allocations):
-        raise ValidationError('原主单退款的补资释放凭证待核对')
-    if release:
-        verify_run(release)
-    addon_release_totals(allocations)
 
 
 @contextmanager

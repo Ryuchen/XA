@@ -158,8 +158,6 @@ def record_locked(order, execution):
     run.save(update_fields=['ordinary_refund_snapshot', 'ordinary_refund_hash'])
     OrderAddonFundingRelease.objects.bulk_create([
         OrderAddonFundingRelease(run=run, allocation_id=part.allocation_id, amount=part.amount) for part in parts])
-    from .addon_funding_release import verify_run
-    verified = verify_run(run)
     if getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True:
         from users.receipt_usage_sources import record_first_addon_release_locked, verify_allocations_locked
         receipts = {row.receipt_id for row in allocations}
@@ -169,4 +167,5 @@ def record_locked(order, execution):
         for receipt_id in sorted(receipts):
             verify_allocations_locked(receipt_id)
             verified_release(run, receipt_id)
-    return verified
+    from .addon_funding_release import verify_run
+    return verify_run(run)

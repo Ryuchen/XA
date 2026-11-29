@@ -294,6 +294,7 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
     from .addon_payment import _verify_intent, _verify_legacy_points_payment, verify_receipt
     from .financial_lock import lock_existing_order_money
     from .models import OrderOriginalShareTransfer, OrderPointsFundingAllocation
+    from .ordinary_followup_capability import production_enabled as ordinary_followup_enabled
     from .points_funding_evidence import verified_order_allocations_locked
     from .points_funding_plan import PointsFundingPlanError
     from .points_service_payment import needs_integrated_processing
@@ -301,7 +302,7 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
     from .points_transfer_refund_access import after_transfer
     from .settlement import SettlementError
 
-    if not settings.SERVICE_POINTS_MYSQL_ENABLED or transaction.get_connection().vendor != 'mysql':
+    if transaction.get_connection().vendor != 'mysql':
         return None
     votes = OrderAddonHandoverDecision.objects.filter(handover_id=handover_id, handover__payment_id=payment_id,
         handover__payment__intent__order_id=order_id, account_id=request.account.pk, accepted__isnull=False,
@@ -311,13 +312,20 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
             return None
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=order_id).first()
-            if (not order or not needs_integrated_processing(order)
-                    or not OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+            if not order:
                 return None
-            main_refunds = list(order.refund_records.values_list('created_at', flat=True)[:2])
+            points = needs_integrated_processing(order)
+            transferred = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
+            if points:
+                if not settings.SERVICE_POINTS_MYSQL_ENABLED or not transferred:
+                    return None
+            elif (not ordinary_followup_enabled() or transferred or order.required_provider_count != 2
+                  or order.is_gift_snapshot or order.source_order_id):
+                return None
+            main_refunds = list(order.refund_records.values_list('pk', 'created_at')[:2])
             if len(main_refunds) > 1:
                 return None
-            main_refund_at = main_refunds[0] if main_refunds else None
+            main_refund_id, main_refund_at = main_refunds[0] if main_refunds else (None, None)
             lock_existing_order_money()
             vote = votes.select_related('handover__source_segment', 'handover__target_segment',
                                        'handover__payment__intent').first()
@@ -325,15 +333,23 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 raise ValidationError('原加购接替确认状态已变化，请先核对')
             proposal = vote.handover
             payment = proposal.payment
-            if main_refund_at and (proposal.status != 'ACCEPTED'
-                    or (proposal.accepted_at and proposal.accepted_at >= main_refund_at)):
+            if points:
+                if main_refund_at and (proposal.status != 'ACCEPTED'
+                        or (proposal.accepted_at and proposal.accepted_at >= main_refund_at)):
+                    return None
+            elif (not main_refund_at or proposal.created_at <= main_refund_at or proposal.status != 'ACCEPTED'
+                  or proposal.previous_id or order.addon_intents.filter(payment__isnull=False).count() != 1):
                 return None
             _verify_vote_account(vote, order, proposal, request)
             if vote.accepted != request.data['accepted']:
                 raise ValidationError('确认已记录，请联系客服修改方案')
-            _verify_intent(payment.intent, order)
-            _verify_legacy_points_payment(payment)
-            if proposal.status == 'ACCEPTED':
+            if points:
+                _verify_intent(payment.intent, order)
+                _verify_legacy_points_payment(payment)
+            if not points:
+                from .ordinary_refunded_team_handover import verify_legacy_vote
+                verify_legacy_vote(order, payment, proposal, main_refund_id)
+            elif proposal.status == 'ACCEPTED':
                 # A recorded main refund verifies the full original funding chain in report scope.
                 pending_payment_id = None if main_refund_at else payment_id
                 with after_transfer(order_id, phase='report', pending_payment_id=pending_payment_id, read_only=True) as locked:
@@ -349,10 +365,10 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
             _verify_vote_account(vote, order, proposal, request)
             data = _data(proposal, account=request.account)
             data['coin_units_per_coin'] = LEGACY_COIN_UNITS
-    except (DatabaseError, ValueError) as exc:
-        raise WalletBookGateUnavailable() from exc
     except (DjangoValidationError, PointsFundingPlanError, SettlementError) as exc:
         raise ValidationError('原加购接替资金或签字凭证待核对') from exc
+    except (DatabaseError, ValueError) as exc:
+        raise WalletBookGateUnavailable() from exc
     return Response({'code': 0, 'data': data})
 
 

@@ -517,7 +517,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 handover_addon_refund=False, pending_other_addon_refund=False,
                                 achievement_vip_disabled=False, concurrent_refund=False, expect_rejected=False,
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
-                                principal_only=False, verify_completion_cutover=None, funding_finance=None):
+                                principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
+                                funding_finance=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -603,12 +604,14 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                 second_payment = self.ok(self.client.post(path + str(second_intent['id']) + '/pay/', {}, format='json'))['payment_id']
             if preallocated or refund_preallocated:
                 tenant = current_store() or resolve_store()
-                finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
-                if tenant.slug == 'xinan':
-                    with patch('stores.test_platform_pass_repayment.xinan_store', return_value=tenant):
+                finance = funding_finance
+                if finance is None:
+                    finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
+                    if tenant.slug == 'xinan':
+                        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=tenant):
+                            finance.setUp()
+                    else:
                         finance.setUp()
-                else:
-                    finance.setUp()
                 slug = tenant.slug
                 receipt = finance.post(slug, {**finance.data, 'amount': 2000 if addon_after_main or handover_addon_refund or pending_other_addon_refund else 1000})
                 self.assertEqual(receipt.status_code, 200, receipt.data)
@@ -1249,6 +1252,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                             from engagement.achievement_metrics import confirmed_service_metrics
                             self.assertEqual(confirmed_service_metrics(boss), {'amount': 1000, 'count': 1})
                             transaction.set_rollback(True)
+                if verify_handover_cutover is not None:
+                    verify_handover_cutover(change['id'], (self.boss, self.provider, second))
                 return
             if preallocated:
                 from orders.addon_funding_release import verify_run
