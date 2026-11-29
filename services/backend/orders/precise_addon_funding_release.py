@@ -43,7 +43,6 @@ def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=
         terms[paid.pk] = group_share(paid)
     main_terms = next((terms[row.pk] for row in payments if has_funding_terms(row)), None)
     sources = {row.pk: row.benefit_terms[TERMS if has_funding_terms(row) else PRINCIPAL_SOURCES] for row in payments}
-    purchases_digest = digest([[row.pk, sources[row.pk]] for row in payments]) if len(payments) > 1 else None
     refunds = order.addon_refunds.select_related('payment', 'proposal', 'buyer_transaction').order_by('buyer_transaction_id')
     if through is not None:
         refunds = refunds.filter(buyer_transaction_id__lte=through.buyer_transaction_id)
@@ -66,16 +65,23 @@ def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=
     prior = {row.pk: 0 for row in allocations}
     checked = None
     checked_runs = []
-    margin = main_terms['main_shop'] - main_terms.get('main_shortfall', 0)
-    margin += sum(row['principal'] - row['income'] for row in terms.values())
+    main_margin = main_terms['main_shop'] - main_terms.get('main_shortfall', 0)
+    total_refund_movement = 0
     for refund in refunds:
-        if refund.payment_id not in terms:
+        opened = refund.proposal.case_opened_at
+        paid_before = [row for row in payments if opened and row.paid_at <= opened
+                       and row.buyer_transaction_id < refund.buyer_transaction_id]
+        if (refund.payment_id not in {row.pk for row in paid_before}
+                or not any(has_funding_terms(row) for row in paid_before)):
             raise ValidationError('退款与原混合加购凭证不一致')
         pending = refund.proposal.precise_pending_plan or {}
-        margin += (pending.get('addon_pending_deduction', _hundredths(refund.addon_pending_deduction))
-                   + pending.get('main_pending_deduction', _hundredths(refund.main_pending_deduction))
-                   + pending.get('wallet_or_deposit_deduction', pending.get('wallet_deduction', 0))
-                   - sum(row['amount_raw'] for row in refund.proposal.source_plan if row['kind'] == 'PREPAID'))
+        refunded_principal = sum(row['amount_raw'] for row in refund.proposal.source_plan if row['kind'] == 'PREPAID')
+        total_refund_movement += (pending.get('addon_pending_deduction', _hundredths(refund.addon_pending_deduction))
+                                  + pending.get('main_pending_deduction', _hundredths(refund.main_pending_deduction))
+                                  + pending.get('wallet_or_deposit_deduction', pending.get('wallet_deduction', 0))
+                                  - refunded_principal)
+        addon_margin = sum(terms[row.pk]['principal'] - terms[row.pk]['income'] for row in paid_before)
+        margin = main_margin + addon_margin + total_refund_movement
         before = [row for row in allocations if row.created_at <= refund.buyer_transaction.created_at]
         snapshot = [[row.pk, row.receipt_id, row.amount, prior[row.pk]] for row in before]
         try:
@@ -90,8 +96,8 @@ def _history(order, *, payment_id=None, through=None, cutoff=None, refund_as_of=
                  'credit': refund.buyer_transaction_id, 'proposal': refund.proposal_id,
                  'allocated_before': plan.allocated_before, 'required': plan.required,
                  'allocations': snapshot, 'releases': parts}
-        if purchases_digest:
-            facts['purchases_digest'] = purchases_digest
+        if len(paid_before) > 1:
+            facts['purchases_digest'] = digest([[row.pk, sources[row.pk]] for row in paid_before])
         run = OrderAddonFundingReleaseRun.objects.filter(refund=refund).first()
         released = sum(amount for _, amount in parts)
         if run is None and write and through is not None and refund.pk == through.pk:

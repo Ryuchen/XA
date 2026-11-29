@@ -495,6 +495,7 @@ def verify_purchase(order, intent, wallet, *, lock):
     fee, funding = _commission_plan(intent, 0)
     discount_funded = recorded(order)
     already_funded = any(has_funding_terms(row) for row in existing)
+    had_refunds = order.addon_refunds.exists()
     terms = None
     try:
         if funding.additional_store_funding_units and supported_at_checkout(funding.additional_store_funding_units):
@@ -511,7 +512,7 @@ def verify_purchase(order, intent, wallet, *, lock):
             else:
                 matching = _principal_intent(intent) and all(_principal_intent(row.intent) for row in existing)
             if ((not same_segment and not team_addons_supported(order, plan))
-                    or not matching or order.addon_refunds.exists()):
+                    or not matching or (had_refunds and not already_funded)):
                 raise ValidationError('继续加购须核对同一履约段的原付款')
         share = _original_provider(order, intent, plan, own_funding=group_funding)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
@@ -519,24 +520,27 @@ def verify_purchase(order, intent, wallet, *, lock):
             if plan.payment.wallet_id != wallet.pk:
                 raise ValidationError('主单原本金来源待核对')
             sources = verify_selected_sources(order, plan.payment, lock=lock)
-            if discount_funded:
+            if discount_funded and not already_funded:
                 if lock:
                     capacity = verified_capacity_locked(order)
-                    if not already_funded and not capacity.fully_funded:
+                    if not capacity.fully_funded:
                         raise ValidationError('请先核对主单足额到账补资')
-                elif already_funded:
-                    from .precise_addon_funding_release import verify_reporting_history
-
-                    verify_reporting_history(order, before=timezone.now(), plan=plan)
                 else:
                     verify_purchase_funding(order)
-            elif sources['PREPAID'] != -plan.payment.amount:
+            elif not discount_funded and sources['PREPAID'] != -plan.payment.amount:
                 raise ValidationError('主单原本金来源待核对')
         else:
             snapshot = verify_default_principal_posting(order, wallet)
             sources = verified_sources(order, snapshot, lock=lock)
             if any(item.kind != 'PREPAID' or item.refunded_amount for item in sources):
                 raise ValidationError('主单原本金来源待核对')
+        if already_funded and (discount_funded or had_refunds):
+            if lock:
+                verified_capacity_locked(order)
+            else:
+                from .precise_addon_funding_release import verify_reporting_history
+
+                verify_reporting_history(order, before=timezone.now(), plan=plan)
     except (SettlementError, PointsFundingPlanError) as exc:
         raise ValidationError(str(exc)) from exc
     if funding.additional_store_funding_units and terms is None:
@@ -795,6 +799,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     payments = OrderAddonPayment.objects.filter(intent__order=order)
     if refund_as_of is not None:
         payments = payments.filter(addon_payment_period(end=refund_as_of))
+    later_payments = payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened))
     multiple = payments.exclude(pk=payment.pk).exists()
     if multiple:
         previous = order.addon_refunds.exclude(pk=refund.pk).filter(
@@ -804,7 +809,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
                 or previous.filter(Q(created_at__gte=opened) | Q(buyer_transaction__created_at__gte=opened)
                                    | Q(proposal__case_opened_at__gte=opened)
                                    | ~Q(proposal__case_id=case.pk)).exists()
-                or payments.filter(Q(paid_at__gt=opened) | Q(buyer_transaction__created_at__gt=opened)).exists()
+                or (later_payments.filter(pk=payment.pk).exists() if funded else later_payments.exists())
                 or (not funded and (not precise_plan or not _principal_intent(payment.intent)
                     or refund.amount != refund.addon_pending_deduction or refund.main_pending_deduction
                     or refund.wallet_deduction or refund.deposit_deduction or refund.rounding_surplus
@@ -851,7 +856,7 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     if next_opened_at is None and case.created_at != opened:
         next_opened_at = case.created_at
     if next_opened_at is None and case.status == 'OPEN':
-        if matured_at:
+        if matured_at or (funded and later_payments.exists()):
             raise ValidationError('混合加购原售后尚未结案，收益成熟待核对')
         return
     end_index = len(case.history)
@@ -873,10 +878,13 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     except (TypeError, ValueError) as exc:
         raise ValidationError('百分位加购上轮结案时间待核对') from exc
     if (not resolved or timezone.is_naive(resolved) or resolved < posted_at
+            or (funded and resolved > timezone.now())
             or not closure.get('operator_id')
             or closure.get('affected_segment_ids') != entries[0].get('affected_segment_ids')
             or closure.get('affected_provider_account_ids') != entries[0].get('affected_provider_account_ids')
             or (next_opened_at is not None and resolved >= next_opened_at)
+            or (funded and later_payments.filter(Q(paid_at__lte=resolved)
+                                                | Q(buyer_transaction__created_at__lte=resolved)).exists())
             or (matured_at is not None and resolved > matured_at)
             or (next_opened_at is None and (case.status != 'RESOLVED' or resolved != case.resolved_at
                                           or closure.get('operator_id') != case.operator_id))):
