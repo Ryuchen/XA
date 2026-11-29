@@ -19,6 +19,7 @@ from orders.points_checkout_test import (ordinary_production_enabled, require_is
 from orders.points_funding_write import allocate, pending_handover_for_allocation_replay
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
+from wallet.book_write_gate import admit_wallet_write
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
@@ -100,6 +101,23 @@ def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
         scope = service_order(order_id, phase='funding', addon=order.addon_intents.exists(), extra_receipt_id=receipt_id)
     with scope:
         yield
+
+
+@contextmanager
+def _allocation_scope(store, order_id, receipt_id, operation):
+    request_key = f'points:{operation.pk.hex}' if operation else None
+    with store_context(store), tenant_transaction.atomic():
+        replay = bool(operation and (operation.tenant_action_id is not None
+                      or _tenant_allocation_recorded(request_key)))
+        if not replay:
+            admit_wallet_write()
+        with _addon_funding_scope(order_id, receipt_id, request_key=request_key):
+            yield replay
+
+
+def _tenant_allocation_recorded(request_key):
+    return (OrderPointsFundingAction.objects.filter(request_key=request_key).exists()
+            or OrderPointsFundingAllocation.objects.filter(request_key=request_key).exists())
 
 
 def _require_order(order_id):
@@ -239,9 +257,7 @@ def act(token, slug, claim_id, data):
                     raise RepaymentError(operation.rejection_message, 409, 'POINTS_FUNDING_REJECTED')
                 if operation.voided_at:
                     raise RepaymentError('该操作已作废，请使用新请求', 409, 'POINTS_FUNDING_VOIDED')
-            request_key = f'points:{operation.pk.hex}' if operation else None
-            with store_context(store), tenant_transaction.atomic(), _addon_funding_scope(
-                    order_id, claim.tenant_receipt_id, request_key=request_key):
+            with _allocation_scope(store, order_id, claim.tenant_receipt_id, operation):
                 _require_order(order_id)
                 receipt = _claimed_receipt(claim, slug)
                 _verified_receipt(claim, receipt)
@@ -261,15 +277,20 @@ def act(token, slug, claim_id, data):
             if operation.voided_at:
                 raise RepaymentError('该操作已作废，请使用新请求', 409, 'POINTS_FUNDING_VOIDED')
             request_key = f'points:{operation.pk.hex}'
-            with store_context(store), tenant_transaction.atomic(), _addon_funding_scope(
-                    order_id, operation.claim.tenant_receipt_id, request_key=request_key):
+            with _allocation_scope(store, order_id, operation.claim.tenant_receipt_id, operation) as replay:
                 receipt = _claimed_receipt(operation.claim, slug)
                 _verified_receipt(operation.claim, receipt)
                 action = _checked_points_action(operation, receipt, order_id, amount, unit=unit)
-                if operation.tenant_action_id is not None and (not action or action.pk != operation.tenant_action_id):
+                if ((replay and not action) or (operation.tenant_action_id is not None
+                        and action.pk != operation.tenant_action_id)):
                     raise RepaymentError('订单补资结果缺失，请先核对', 409, 'POINTS_FUNDING_REVIEW')
-                allocation = allocate(actor=str(actor.pk), request_key=request_key,
-                                      receipt_id=receipt.pk, order_id=order_id, amount=amount, unit=unit)
+                try:
+                    allocation = allocate(actor=str(actor.pk), request_key=request_key,
+                                          receipt_id=receipt.pk, order_id=order_id, amount=amount, unit=unit)
+                except ValidationError as exc:
+                    if replay:
+                        raise RepaymentError('订单补资凭证待核对', 409, 'POINTS_FUNDING_REVIEW') from exc
+                    raise
                 if not action:
                     action = OrderPointsFundingAction.objects.create(request_key=request_key,
                         allocation=allocation, actor=str(actor.pk), result=allocation_result(allocation))
@@ -289,8 +310,9 @@ def act(token, slug, claim_id, data):
             with transaction.atomic(using='default'):
                 actor, store = _locked_finance(token, slug)
                 operation = PlatformPointsFundingOperation.objects.select_for_update().get(pk=operation_id)
-                if operation.tenant_action_id is not None:
-                    raise RepaymentError('操作结果待核对，请使用原请求重试', 409, 'POINTS_FUNDING_REVIEW')
+                with store_context(store):
+                    if operation.tenant_action_id is not None or _tenant_allocation_recorded(f'points:{operation.pk.hex}'):
+                        raise RepaymentError('操作结果待核对，请使用原请求重试', 409, 'POINTS_FUNDING_REVIEW')
                 if operation.voided_at:
                     raise RepaymentError('该操作已作废，请使用新请求', 409, 'POINTS_FUNDING_VOIDED')
                 if not operation.rejected_at:

@@ -37,7 +37,8 @@ from stores.platform_auth import issue_tokens
 from stores import platform_points_funding, test_platform_pass_refunds, test_platform_pass_repayment
 from users.models import PassRefundRepaymentReceipt
 from users import receipt_usage_ledger
-from wallet.models import ProviderReport, SystemConfig, Transaction, Wallet, get_platform_wallet
+from wallet.models import ProviderReport, SystemConfig, Transaction, Wallet, WalletBookWriteGate, get_platform_wallet
+from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
 from wallet.services import get_wallet
 from wallet.settlement_clocks import CONFIG_KEY
 from wallet import test_wallet_precision_audit
@@ -645,3 +646,85 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertEqual(order.transactions.filter(tx_type='INCOME').count(), 1)
             with store_context(self.first):
                 self.assertFalse(OrderPointsFundingAllocation.objects.exists())
+
+    def test_platform_funding_waits_for_wallet_book_and_preserves_both_commit_boundaries(self):
+        self.store = self.second
+        self.authorize_store()
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 7}))['claim_id']
+        self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
+        url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        with store_context(self.second):
+            self.prepare_discount()
+            order_id = self.create_discount_order()
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+        data = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': 65, 'coin_units_per_coin': 100}
+        operations = PlatformPointsFundingOperation.objects.filter(request_id=data['request_id'])
+
+        with self.settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            with store_context(self.second):
+                self.assertTrue(pause_wallet_writes('funding-before-intent'))
+            blocked = self.client.post(url, data, format='json', **auth)
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+            self.assertFalse(operations.exists())
+            with store_context(self.second):
+                self.assertFalse(OrderPointsFundingAllocation.objects.exists())
+                self.assertTrue(resume_wallet_writes('funding-before-intent', expected_coin_units=10))
+
+            finance = platform_points_funding._locked_finance
+            checks = 0
+
+            def pause_between_commits(*args):
+                nonlocal checks
+                authorized = finance(*args)
+                checks += 1
+                if checks == 2:
+                    with store_context(self.second):
+                        self.assertTrue(pause_wallet_writes('funding-between-commits'))
+                return authorized
+
+            with patch.object(platform_points_funding, '_locked_finance', side_effect=pause_between_commits):
+                blocked = self.client.post(url, data, format='json', **auth)
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+            operation = operations.get()
+            self.assertIsNone(operation.rejected_at)
+            self.assertIsNone(operation.tenant_action_id)
+            with store_context(self.second):
+                self.assertFalse(OrderPointsFundingAllocation.objects.exists())
+                self.assertTrue(resume_wallet_writes('funding-between-commits', expected_coin_units=10))
+
+            create_audit = PlatformAuditEvent.objects.create
+
+            def fail_completion(**fields):
+                if fields['action'] == 'points_funding.allocate_completed':
+                    raise DatabaseError('隔离控制库回执未提交')
+                return create_audit(**fields)
+
+            with patch('stores.platform_points_funding.PlatformAuditEvent.objects.create', side_effect=fail_completion):
+                uncertain = self.client.post(url, data, format='json', **auth)
+            self.assertEqual(uncertain.data['errorCode'], 'POINTS_FUNDING_UNCERTAIN')
+            with store_context(self.second):
+                self.assertTrue(pause_wallet_writes('funding-after-posting'))
+                action = OrderPointsFundingAction.objects.get()
+                action_row = OrderPointsFundingAction.objects.filter(pk=action.pk)
+                action_row.delete()
+            try:
+                missing = self.client.post(url, data, format='json', **auth)
+                self.assertEqual((missing.status_code, missing.data.get('errorCode')),
+                                 (409, 'POINTS_FUNDING_REVIEW'), missing.data)
+                operation.refresh_from_db()
+                self.assertIsNone(operation.tenant_action_id)
+            finally:
+                with store_context(self.second):
+                    OrderPointsFundingAction.objects.create(pk=action.pk, allocation_id=action.allocation_id,
+                        request_key=action.request_key, actor=action.actor, result=action.result)
+                    action_row.update(created_at=action.created_at)
+            result = self.ok(self.client.post(url, data, format='json', **auth))
+            self.assertEqual((result['operation_id'], result['amount'], result['coin_units_per_coin']),
+                             (str(operation.pk), 65, 100))
+            self.assertEqual(self.ok(self.client.post(url, data, format='json', **auth)), result)
+            with store_context(self.second):
+                self.assertEqual(OrderPointsFundingAllocation.objects.count(), 1)
+                self.assertEqual(OrderPointsFundingAction.objects.count(), 1)
