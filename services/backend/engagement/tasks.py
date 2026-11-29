@@ -253,10 +253,11 @@ def confirm_due_consumption():
                         refund_records__negotiation_execution__proposal__precise_basis__selected_principal__isnull=False)
     # Report approval can settle a fully refunded VIP renewal before this
     # worker records the final benefits decision. Rediscover that receipt.
-    from orders.precise_negotiation import VIP_RENEWAL_FULL_WALLET_EVIDENCE
+    from orders.precise_negotiation import ORDINARY_DISCOUNT_REFUND_VERSION, VIP_RENEWAL_FULL_WALLET_EVIDENCE
     payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=False,
                         funding_benefits_resolved_at__isnull=True,
-                        refund_records__benefit_effects__has_key=VIP_RENEWAL_FULL_WALLET_EVIDENCE)
+                        refund_records__benefit_effects__has_any_keys=[
+                            VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_REFUND_VERSION])
     pending_addon = OrderAddonPayment.objects.filter(intent__order_id=OuterRef('pk'), consumption__isnull=True)
     payment_filter |= Q(payment_status='REFUNDED', settled_at__isnull=False, _pending_addon=True)
     # A final benefits decision can leave consumption unconfirmed. Only

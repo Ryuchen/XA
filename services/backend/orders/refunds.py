@@ -1084,6 +1084,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
+    from .precise_negotiation import requires_discount_refund_proof
     from .models import NegotiationExecution
     exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
         Q(proposal__precise_basis__commissioned_full_refund__isnull=False)
@@ -1101,7 +1102,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
         effects = row.benefit_effects if isinstance(row.benefit_effects, dict) else {}
         allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
-        commissioned = row.pk in exact_refund_ids or row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
+        discount_refund = requires_discount_refund_proof(row)
+        commissioned = discount_refund or row.pk in exact_refund_ids or row.recovered_coin_units_per_coin == COIN_HUNDREDTHS or any(
             isinstance(allocation, dict) and allocation.get('coin_units_per_coin') == COIN_HUNDREDTHS
             for allocation in allocations)
         exact = None
@@ -1160,7 +1162,10 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         if include_coupon_results or (account and account.account_type == 'BOSS' and (account.pk == order.customer_account_id or customer_owner)):
             # Only events explicitly recorded at refund time are exposed;
             # old refunds have no reliable coupon-to-order link after restoration.
-            if 'order_coupon_results' in effects:
+            if discount_refund:
+                verified_discount = exact and exact.execution.proposal.precise_basis.get('ordinary_discount')
+                item['coupon_results'] = effects.get('order_coupon_results') if verified_discount else None
+            elif 'order_coupon_results' in effects:
                 item['coupon_results'] = effects['order_coupon_results']
             if effects.get('subsidy_negotiated'):
                 item['safety_box_replenishment'] = 'SETTLED' if order.settled_at else 'WAITING_SETTLEMENT'

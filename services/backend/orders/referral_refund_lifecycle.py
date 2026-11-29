@@ -24,7 +24,8 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
 
     receipts = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case_id=case_id,
         refund_id__isnull=False, termination_processed_at__isnull=False).filter(
-            Q(proposal__precise_basis__isnull=True) | Q(proposal__precise_basis__vip_renewal__version=1))
+            Q(proposal__precise_basis__isnull=True) | Q(proposal__precise_basis__vip_renewal__version=1)
+            | Q(proposal__precise_basis__ordinary_discount__version=1))
     try:
         if not receipts.exists():
             return None

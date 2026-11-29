@@ -14,10 +14,11 @@ from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
-from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, SELECTED_PRINCIPAL_REFUND_VERSION,
-                                  VIP_RENEWAL_FULL_WALLET_EVIDENCE, VIP_RENEWAL_REFUND_VERSION,
+from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VERSION, ORDINARY_DISCOUNT_REFUND_VERSION,
+                                  SELECTED_PRINCIPAL_REFUND_VERSION,
+                                  VIP_RENEWAL_REFUND_VERSION,
                                   agreement_cycles, cash_deposit_recovery_allowed, exact_terms,
-                                  is_vip_renewal_full_refund, terms_unit, vip_full_wallet_evidence)
+                                  discounted_full_wallet_key, full_wallet_evidence, terms_unit)
 from .refunds import authorized_refund, current_refund_staff
 
 
@@ -489,8 +490,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if OrderPlatformSubsidy.objects.filter(order=order).exists():
         raise ValidationError('平台补贴订单的协商退款尚未接通')
     precise = proposal.precise_basis is not None
-    vip_full = is_vip_renewal_full_refund(proposal.precise_basis)
+    full_wallet_key = discounted_full_wallet_key(proposal.precise_basis)
     selected_principal = precise and proposal.precise_basis.get('selected_principal')
+    discount = precise and proposal.precise_basis.get('ordinary_discount')
     burden_units = terms_unit(proposal.precise_basis)
     if order.funding_terms is None and order.point_allocations.exists() and not precise:
         raise ValidationError('历史付款来源须先核对，暂不能自动退款')
@@ -524,6 +526,16 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         raise ValidationError('老板钱包余额超过系统范围')
     from engagement.refunds import lock_refund_vip_operation
     vip_operation = lock_refund_vip_operation()
+    discount_coupon = None
+    if discount:
+        from .precise_discount import verify_terms
+        from .settlement import SettlementError
+
+        try:
+            discount_coupon = verify_terms(order, order.precise_settlement, list(order.providers.order_by('pk')),
+                                           lock_coupon=True)['coupon']
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
 
     affected = {item['account_id']: item for item in proposal.provider_terms}
     from .addon_main_deduction import deductions_at
@@ -539,7 +551,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             'retained':term['retained_units'] if term else income,
             'settled':bool(assignment.settled_at),
             **({'coin_units_per_coin': burden_units} if burden_units != LEGACY_COIN_UNITS else {})})
-    if book_enabled or vip_full:
+    if book_enabled or full_wallet_key or discount:
         operator = current_refund_staff(operator)
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
@@ -587,9 +599,20 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             refund.benefit_effects[SELECTED_PRINCIPAL_REFUND_VERSION] = selected_principal['version']
         if proposal.precise_basis.get('vip_renewal'):
             refund.benefit_effects[VIP_RENEWAL_REFUND_VERSION] = proposal.precise_basis['vip_renewal']['version']
+        if discount:
+            refund.benefit_effects[ORDINARY_DISCOUNT_REFUND_VERSION] = discount['version']
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
-    if proposal.refund_units == order.amount:
+    if discount:
+        from coupons.benefits import restore_order_coupons
+        from .precise_discount import coupon_outcome
+
+        full = proposal.refund_units == order.amount
+        if full and discount_coupon and discount_coupon['restore_on_refund'] and restore_order_coupons(
+                order, user_coupon_id=discount_coupon['user_coupon_id']) != 1:
+            raise ValidationError('百分位优惠订单的原券返还待核对')
+        refund.benefit_effects['order_coupon_results'] = coupon_outcome(discount_coupon, full=full)
+    elif proposal.refund_units == order.amount:
         from coupons.benefits import restore_order_coupons
         from coupons.models import UserCoupon
         coupons = list(UserCoupon.objects.select_for_update().filter(
@@ -607,8 +630,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         persist_locked(execution, transfer_snapshot)
     for item in plan['providers']:
         wallet, wallet_tx, deficit = item['wallet'], None, None
-        if vip_full:
-            refund.benefit_effects[VIP_RENEWAL_FULL_WALLET_EVIDENCE] = vip_full_wallet_evidence(
+        if full_wallet_key:
+            refund.benefit_effects[full_wallet_key] = full_wallet_evidence(
                 wallet, item['assignment'], execution.created_at)
         if item['wallet_units']:
             before = wallet.balance; wallet.balance -= item['wallet_units']; wallet.save(update_fields=['balance'])

@@ -307,7 +307,7 @@ def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INC
 
 
 def _credit(order, *, amount, kind, remark, event, trace_id, account_id=None, user_id=None, platform=False,
-            units=LEGACY_COIN_UNITS):
+            units=LEGACY_COIN_UNITS, posting_clock=None):
     if not amount:
         return None
     wallet = get_platform_wallet(for_update=True) if platform else get_wallet(
@@ -317,7 +317,7 @@ def _credit(order, *, amount, kind, remark, event, trace_id, account_id=None, us
     from .services import _credit_wallet
     return _credit_wallet(order=order, amount=amount, tx_type=kind, remark=remark, event=event,
                           trace_id=trace_id, user_id=user_id, account_id=account_id, platform=platform,
-                          coin_units_per_coin=units, log_after_commit=units == COIN_HUNDREDTHS)
+                          coin_units_per_coin=units, log_after_commit=units == COIN_HUNDREDTHS, posting_clock=posting_clock)
 
 
 def negotiated_aftersale_start(order, execution, assignment, share):
@@ -593,6 +593,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     if burden_units == COIN_HUNDREDTHS:
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
+    discount_clock = clock if (execution.proposal.precise_basis or {}).get('ordinary_discount') else None
     now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:
         return []
@@ -642,7 +643,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                 raise SettlementError('陪玩百分位收益、押金或钱包归属待核对')
         income = _credit(order, amount=convert_coin_units(amount, burden_units, wallet_units), kind='INCOME',
             remark=f'订单收入：{order.order_no}', event='order.settle.negotiated', trace_id=trace_id,
-            account_id=account_id, user_id=user_id, units=wallet_units)
+            account_id=account_id, user_id=user_id, units=wallet_units, posting_clock=discount_clock)
         if wallet_units == COIN_HUNDREDTHS:
             if income:
                 from wallet.notifier import notify_wallet_update
@@ -700,7 +701,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
                         remaining=net_inviter_commission)
             execution.shop_transaction = _credit(order, amount=wallet_store_income,
                 kind='SHOP_INCOME', remark=f'平台收入：{order.order_no}', event='order.settle.platform',
-                trace_id=trace_id, platform=True, units=wallet_units)
+                trace_id=trace_id, platform=True, units=wallet_units, posting_clock=discount_clock)
             execution.rounding_transaction = _credit(order, amount=execution.rounding_to_store_units,
                 kind='SHOP_INCOME', remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding',
                 trace_id=trace_id, platform=True)

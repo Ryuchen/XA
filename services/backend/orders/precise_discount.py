@@ -4,7 +4,7 @@ from django.core import signing
 from rest_framework.exceptions import ValidationError
 
 from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
-from engagement.selected_funding_precision import fingerprint_rows, source_facts, verify_sources
+from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 from stores.context import current_store
 from wallet.deposit_amounts import precise_cash_deposit_ready
 from wallet.models import Transaction, Wallet, get_platform_wallet
@@ -12,7 +12,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, 
 from wallet.services import WalletAddressingError, get_wallet
 
 from .discount_selection import SALT as OPTION_SALT
-from .points_coupon_payment import capture as capture_coupon, verify_facts as verify_coupon
+from .points_coupon_payment import capture as capture_coupon, refund_effects, verify_facts as verify_coupon
 from .purchase_benefits import is_experience
 from .settlement import SettlementError, compute_provider_income
 
@@ -71,7 +71,7 @@ def verify_commission(data, service, profile, promotion):
         raise SettlementError('抽成规则已变化，请刷新后重新确认')
 
 
-def _facts(order, payment, assignment, token, coupon_facts, *, refunded=False):
+def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, released_at=None):
     from .models import OrderStatusLog
 
     if not isinstance(token, str):
@@ -100,7 +100,7 @@ def _facts(order, payment, assignment, token, coupon_facts, *, refunded=False):
             or not 0 < order.amount < order.original_amount
             or order.original_amount - order.boss_discount - order.promo_discount - order.coupon_discount != order.amount
             or order.required_provider_count != 1 or assignment.order_id != order.pk
-            or assignment.commission_type != 'PERCENT' or assignment.released_at
+            or assignment.commission_type != 'PERCENT' or assignment.released_at != released_at
             or (order.provider_id, order.provider_account_id) != (assignment.provider_id, assignment.provider_account_id)
             or not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN, from_status=order.Status.PENDING,
                     to_status=order.Status.GRABBED, operator_account_id=order.customer_account_id,
@@ -108,17 +108,20 @@ def _facts(order, payment, assignment, token, coupon_facts, *, refunded=False):
         raise SettlementError('百分位优惠订单的原价格或原陪玩待核对')
     try:
         if order.funding_terms is not None:
-            selected = verify_sources(order, payment, fully_refunded=refunded)
-            if selected['PREPAID'] != -payment.amount:
-                raise ValidationError('原付款须全部来自本金')
-            original_sources = fingerprint_rows(source_facts(order))
+            original_sources = fingerprint_rows(verify_principal_for_negotiation(order, payment, returned=returned))
         else:
             snapshot = verify_default_principal_posting(order, payment.wallet)
             sources = verified_sources(order, snapshot, lock=False)
-            if (snapshot.coin_units_per_coin != COIN_HUNDREDTHS
-                    or any(row.kind != 'PREPAID' or row.refunded_amount != (row.amount if refunded else 0)
-                           for row in sources)):
+            if snapshot.coin_units_per_coin != COIN_HUNDREDTHS or any(row.kind != 'PREPAID' for row in sources):
                 raise ValidationError('原付款须全部来自本金')
+            remaining = returned
+            for row in sources:
+                expected = min(row.amount, remaining)
+                if row.refunded_amount != expected:
+                    raise ValidationError('原本金的逐批退回顺序或金额待核对')
+                remaining -= expected
+            if remaining:
+                raise ValidationError('实际退回超过原本金')
             original_sources = [[row.pk, row.allocation_id, row.allocation.lot_id, row.kind, row.amount]
                                 for row in sources]
     except ValidationError as exc:
@@ -159,17 +162,33 @@ def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False):
     saved = plan.discount_terms if plan else None
     if len(assignments) != 1 or not isinstance(saved, dict) or not isinstance(saved.get('signature'), str):
         raise SettlementError('百分位优惠订单的原分账待核对')
+    full = refund is not None and refund.amount == order.amount
+    coupon = saved.get('coupon')
     try:
         signed = signing.loads(saved['signature'], salt=SALT)
-        verify_coupon(order, saved.get('coupon'), refund=refund, lock=lock_coupon)
+        verify_coupon(order, coupon, refund=refund if full else None, lock=lock_coupon)
     except (signing.BadSignature, ValidationError) as exc:
         raise SettlementError('百分位优惠订单的原分账或核销待核对') from exc
-    facts = _facts(order, plan.payment, assignments[0], saved.get('quote'), saved.get('coupon'),
-                   refunded=refund is not None)
+    if (refund is not None and not full and (not isinstance(refund.benefit_effects, dict)
+            or refund.benefit_effects.get('order_coupon_results') != coupon_outcome(coupon, full=False))):
+        raise SettlementError('百分位优惠订单的原券部分退款凭证待核对')
+    returned = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if refund else 0
+    execution = getattr(refund, 'negotiation_execution', None) if refund else None
+    released_at = (execution.accepted_at if execution and execution.termination_processed_at
+                   and execution.completed_by_negotiation else None)
+    facts = _facts(order, plan.payment, assignments[0], saved.get('quote'), coupon,
+                   returned=returned, released_at=released_at)
     if (signed != facts or saved != {**facts, 'signature': saved['signature']}
             or plan.shop_income != facts['paid_coin_hundredths'] - facts['provider_coin_hundredths']):
         raise SettlementError('百分位优惠订单的原分账或核销待核对')
     return facts
+
+
+def coupon_outcome(coupon, *, full):
+    rows = refund_effects(coupon)
+    if rows and not full:
+        rows[0]['outcome'] = 'NOT_RETURNED'
+    return rows
 
 
 def verify_prestart_return(order, refund):

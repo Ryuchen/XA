@@ -17,6 +17,8 @@ SELECTED_PRINCIPAL_REFUND_VERSION = 'precise_selected_principal_refund_version'
 CASH_DEPOSIT_RECOVERY_VERSION = 'precise_cash_deposit_recovery_version'
 VIP_RENEWAL_REFUND_VERSION = 'precise_vip_renewal_refund_version'
 VIP_RENEWAL_FULL_WALLET_EVIDENCE = 'precise_vip_renewal_full_wallet'
+ORDINARY_DISCOUNT_REFUND_VERSION = 'precise_ordinary_discount_refund_version'
+ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE = 'precise_ordinary_discount_full_wallet'
 
 
 def applies(order):
@@ -45,22 +47,33 @@ def terms_unit(basis):
 
 def cash_deposit_recovery_allowed(order, basis):
     full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
+    if not full:
+        return False
+    selected = basis.get('selected_principal')
+    default_principal = not selected and order.funding_terms is None
+    selected_discount = basis.get('ordinary_discount') and selected and selected.get('version') == 1
     return bool(isinstance(full, dict) and type(full.get('commission_rate')) is int and full['commission_rate'] > 0
         and not basis.get('partial_refund') and not basis.get('fixed_commission')
-        and not basis.get('selected_principal') and order.funding_terms is None
+        and (default_principal or selected_discount)
         and order.required_provider_count == 1 and not hasattr(order, 'reservation'))
 
 
 def agreement_cycles(basis):
     return (basis.get('selected_principal') or basis.get('fixed_commission')
-            or basis.get('vip_renewal')) if isinstance(basis, dict) else None
+            or basis.get('vip_renewal') or basis.get('ordinary_discount')) if isinstance(basis, dict) else None
 
 
-def is_vip_renewal_full_refund(basis):
-    return bool(isinstance(basis, dict) and basis.get('vip_renewal') and basis.get('commissioned_full_refund'))
+def discounted_full_wallet_key(basis):
+    if not isinstance(basis, dict) or not basis.get('commissioned_full_refund'):
+        return None
+    if basis.get('vip_renewal'):
+        return VIP_RENEWAL_FULL_WALLET_EVIDENCE
+    if basis.get('ordinary_discount'):
+        return ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE
+    return None
 
 
-def vip_full_wallet_evidence(wallet, assignment, observed_at):
+def full_wallet_evidence(wallet, assignment, observed_at):
     return {'wallet_id': wallet.pk, 'account_id': assignment.provider_account_id,
             'provider_business_cycle': assignment.provider_business_cycle, 'available_before': wallet.balance,
             'coin_units_per_coin': wallet.coin_units_per_coin, 'observed_at': observed_at.isoformat()}
@@ -110,6 +123,7 @@ def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_fiel
 def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
+    from .precise_discount import requires_proof, verify_terms as verify_discount
     from .precise_settlement import verify_plan
     from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 
@@ -136,7 +150,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         requested = order.amount
     partial = requested < order.amount
     vip = plan.vip_discount_terms is not None
-    if (partial or selected or vip) and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
+    discounted = requires_proof(order, plan)
+    if (partial or selected or vip or discounted) and not order.status_logs.filter(action=OrderStatusLog.Action.ASSIGN,
             operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
             to_status=order.Status.GRABBED, reason='老板指定陪玩').exists():
         raise ValidationError('当前百分位部分退款须核对原老板指定席位')
@@ -145,10 +160,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             or not 0 <= rate < 100 or not assignment.provider_business_cycle
             or assignment.provider_income != compute_provider_income(order.amount, mode, rate, legacy_deduction)
             or order.provider_income != assignment.provider_income or order.shop_income != order.amount - order.provider_income
-            or ((rate or partial or fixed or selected or vip) and
-                ((order.original_amount != order.amount and not vip)
+            or ((rate or partial or fixed or selected or vip or discounted) and
+                ((order.original_amount != order.amount and not (vip or discounted))
                  or order.inviter_account_id or order.inviter_id))
-            or (vip and (fixed or selected))):
+            or (vip and (fixed or selected or discounted)) or (discounted and fixed)):
         raise ValidationError('陪玩原收益与百分位协商承担不一致')
     requested_hundredths = convert_coin_units(requested, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     to_reconcile = requested_hundredths if refund else 0
@@ -161,7 +176,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
         sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
-                                                   allow_mixed=partial and not fixed)
+                                                   allow_mixed=partial and not (fixed or discounted))
         principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
         if requested_hundredths > principal:
             raise ValidationError('百分位协商实退金额超过原本金')
@@ -173,7 +188,17 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     fixed_deduction = convert_coin_units(legacy_deduction, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     vip_terms, vip_basis = (_vip_renewal_basis(order, plan, assignment, returned=to_reconcile,
                                             verified_before=proposal_at or timezone.now()) if vip else (None, None))
-    provider_amount = (vip_terms['provider_coin_hundredths'] if vip_terms
+    discount_terms = None
+    if discounted:
+        if plan.payment.created_at > order.in_service_at or (refund and plan.payment.created_at > refund.created_at):
+            raise ValidationError('百分位优惠订单的原付款或开工时点待核对')
+        try:
+            discount_terms = verify_discount(order, plan, assignments, refund=refund)
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
+    price_terms = discount_terms or vip_terms
+    original_share_base = discount_terms['original_coin_hundredths'] if discount_terms else paid
+    provider_amount = (price_terms['provider_coin_hundredths'] if price_terms
                        else compute_provider_income(paid, mode, rate, fixed_deduction))
     retained = provider_amount - requested_hundredths
     if partial and retained < 0:
@@ -182,7 +207,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
             or plan.shop_income != principal - provider_amount or plan.shop_transaction_id or plan.finalized_at
             or plan.paid_amount != paid
-            or share.posted_at or share.income_transaction_id or share.settlement_base != paid
+            or share.posted_at or share.income_transaction_id or share.settlement_base != original_share_base
             or share.commission_type != mode or share.commission_fixed != fixed_deduction
             or share.commission_rate != rate or share.provider_income != provider_amount
             or (share.provider_id, share.provider_account_id, share.provider_business_cycle) != (
@@ -207,6 +232,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             'started_at': order.in_service_at.isoformat()}
     if vip_basis:
         result['vip_renewal'] = vip_basis
+    if discount_terms:
+        result['ordinary_discount'] = {'version': 1, 'discount_signature': plan.discount_terms['signature'],
+            'paid_at': payment.created_at.isoformat(), 'customer_business_cycle': order.business_cycle,
+            'provider_business_cycle': share.provider_business_cycle}
     if fixed or selected:
         if not order.business_cycle:
             raise ValidationError('原付款缺少老板业务周期')
@@ -237,7 +266,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     if partial:
         result['partial_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
             'shop_income': plan.shop_income, 'retained_income': retained, 'refund_hundredths': requested_hundredths}
-    elif rate or fixed or selected:
+    elif rate or fixed or selected or discounted:
         result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
                                                'shop_income': plan.shop_income}
     return result
@@ -280,17 +309,17 @@ def _exact_credit(tx, order, kind, amount, earliest):
                 and not tx.reversal_of_id and not tx.reversals.exists())
 
 
-def _verify_vip_full_wallet(execution, share, recovery, evidence):
+def _verify_full_wallet(execution, share, recovery, evidence):
     from wallet.models import Wallet
 
     if not isinstance(evidence, dict) or type(evidence.get('wallet_id')) is not int:
-        raise ValidationError('会员折扣续单全退缺少原可用钱包凭证')
+        raise ValidationError('优惠订单全退缺少原可用钱包凭证')
     wallet = Wallet.objects.filter(pk=evidence['wallet_id']).first()
     before, debit = evidence.get('available_before'), share.wallet_transaction
     if (not wallet or (wallet.account_id, wallet.user_id, wallet.coin_units_per_coin) != (
             share.account_id, share.assignment.provider_id, COIN_HUNDREDTHS)
             or type(before) is not int or before < 0
-            or evidence != {**vip_full_wallet_evidence(wallet, share.assignment, execution.created_at),
+            or evidence != {**full_wallet_evidence(wallet, share.assignment, execution.created_at),
                             'available_before': before}
             or share.wallet_deduction != min(before, recovery)
             or share.deposit_deduction != recovery - share.wallet_deduction
@@ -298,7 +327,7 @@ def _verify_vip_full_wallet(execution, share, recovery, evidence):
                           or debit.balance_after != before - share.wallet_deduction)
             or set(execution.refund.deposit_deficits.values_list('pk', flat=True))
                 != ({share.deposit_deficit_id} if share.deposit_deduction else set())):
-        raise ValidationError('会员折扣续单全退的可用余额或押金承担待核对')
+        raise ValidationError('优惠订单全退的可用余额或押金承担待核对')
 
 
 def verify_refund(execution):
@@ -319,18 +348,23 @@ def verify_refund(execution):
     fixed = bool(basis.get('fixed_commission'))
     selected = basis.get('selected_principal')
     vip = basis.get('vip_renewal')
+    discount = basis.get('ordinary_discount')
     effects = refund.benefit_effects
     if (basis != proposal.precise_basis or not isinstance(effects, dict)
             or (effects.get(FIXED_REFUND_VERSION) != 1 if fixed else FIXED_REFUND_VERSION in effects)
             or (effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) != selected['version'] if selected
                 else SELECTED_PRINCIPAL_REFUND_VERSION in effects)
-            or (effects.get(VIP_RENEWAL_REFUND_VERSION) != vip['version'] if vip else VIP_RENEWAL_REFUND_VERSION in effects)):
+            or (effects.get(VIP_RENEWAL_REFUND_VERSION) != vip['version'] if vip else VIP_RENEWAL_REFUND_VERSION in effects)
+            or (effects.get(ORDINARY_DISCOUNT_REFUND_VERSION) != discount['version'] if discount
+                else ORDINARY_DISCOUNT_REFUND_VERSION in effects)):
         raise ValidationError('百分位协商原确认凭证待核对')
     recovery = max(0, paid - exact['provider_income']) if exact else 0
-    if is_vip_renewal_full_refund(basis):
-        _verify_vip_full_wallet(execution, share, recovery, effects.get(VIP_RENEWAL_FULL_WALLET_EVIDENCE))
-    elif VIP_RENEWAL_FULL_WALLET_EVIDENCE in effects:
-        raise ValidationError('会员折扣续单全退的可用钱包凭证范围不符')
+    wallet_key = discounted_full_wallet_key(basis)
+    wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE} & effects.keys()
+    if wallet_keys != ({wallet_key} if wallet_key else set()):
+        raise ValidationError('优惠订单全退的可用钱包凭证范围不符')
+    if wallet_key:
+        _verify_full_wallet(execution, share, recovery, effects[wallet_key])
     expected_refund_ids = {tx.pk}
     deposit_ids = set()
     if exact:
@@ -355,7 +389,7 @@ def verify_refund(execution):
                         share.account_id, share.assignment.provider_business_cycle)
                     or deficit.amount != share.deposit_deduction or deficit.coin_units_per_coin != COIN_HUNDREDTHS
                     or deposit.pk <= last_money.pk or deposit.created_at < max(execution.created_at, last_money.created_at)
-                    or (vip and (deposit.balance_after < 0 or deposit.created_at > deficit.created_at
+                    or (wallet_key and (deposit.balance_after < 0 or deposit.created_at > deficit.created_at
                                  or share.settled_at and deficit.created_at > share.settled_at))
                     or deposit.wallet.account_id or not deposit.wallet.user
                     or deposit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME):
@@ -407,7 +441,7 @@ def verify_refund(execution):
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
         elif shop or share.income_transaction_id or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
             raise ValidationError('百分位协商未成熟时出现门店流水')
-        if (basis.get('partial_refund') or fixed or selected or deposit or vip) and order.transactions.exclude(
+        if (basis.get('partial_refund') or fixed or selected or deposit or vip or discount) and order.transactions.exclude(
                 pk__in={basis['payment_id'], *expected_refund_ids, *deposit_ids, *settlement_transactions}).exists():
             raise ValidationError('百分位协商退款存在未核对的资金流水')
     expected_status = order.PaymentStatus.REFUNDED if refund.amount == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
@@ -489,6 +523,14 @@ def requires_vip_renewal_refund_proof(refund):
     effects = refund.benefit_effects
     return (isinstance(effects, dict) and VIP_RENEWAL_REFUND_VERSION in effects
             or refund.order.in_service_at and uses_precise_vip_payment(refund.order))
+
+
+def requires_discount_refund_proof(refund):
+    from .precise_discount import requires_proof
+
+    effects = refund.benefit_effects
+    return bool((isinstance(effects, dict) and ORDINARY_DISCOUNT_REFUND_VERSION in effects)
+                or refund.order.in_service_at and requires_proof(refund.order, getattr(refund.order, 'precise_settlement', None)))
 
 
 def uses_precise_vip_payment(order):

@@ -14,7 +14,7 @@ def _hundredths(amount, units):
     return convert_coin_units(amount, units, COIN_HUNDREDTHS)
 
 
-def _primary_credit(refund, payment, *, vip_settled_at=None):
+def _primary_credit(refund, payment, *, basis_key=None, settled_at=None):
     from console.payroll_refund_performance import verify_refund_wallet_event
     from .early_completion_returns import is_completion_refund
 
@@ -27,13 +27,13 @@ def _primary_credit(refund, payment, *, vip_settled_at=None):
         share = settled_refund_evidence(refund.order)
         if not share or share.execution.refund_id != refund.pk:
             raise ValueError('原协商返款凭证待核对')
-        if vip_settled_at and (not share.execution.proposal.precise_basis.get('vip_renewal')
-                              or share.execution.finalized_at != vip_settled_at):
-            raise ValueError('会员折扣续单的原协商结算待核对')
+        if basis_key and (not share.execution.proposal.precise_basis.get(basis_key)
+                          or share.execution.finalized_at != settled_at):
+            raise ValueError('优惠订单的原协商结算待核对')
         credit = share.execution.customer_transaction
     else:
-        if vip_settled_at:
-            raise ValueError('会员折扣续单缺少原协商结算')
+        if basis_key:
+            raise ValueError('优惠订单缺少原协商结算')
         credit = verify_refund_wallet_event(refund)
         if is_completion_refund(refund):
             from .precise_settlement import verify_plan
@@ -72,15 +72,18 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
     if discount:
         from .precise_settlement import verify_plan
 
-        if (refunds or not plan or plan.discount_terms is None or plan.payment_id != payment.pk
-                or plan.finalized_at != settled_at):
+        if not plan or plan.discount_terms is None or plan.payment_id != payment.pk:
             raise ValueError('百分位优惠订单的原分账或返款待核对')
-        verify_plan(order, plan, list(order.providers.order_by('pk')))
+        if not refunds:
+            if plan.finalized_at != settled_at:
+                raise ValueError('百分位优惠订单的原分账时点待核对')
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
     if vip and not refunds:
         verify_fee_settlement(order, payment, settled_at)
     returned = 0
+    basis_key = 'ordinary_discount' if discount else 'vip_renewal' if vip else None
     for refund in refunds:
-        credit = _primary_credit(refund, payment, vip_settled_at=settled_at if vip else None)
+        credit = _primary_credit(refund, payment, basis_key=basis_key, settled_at=settled_at)
         if refund.created_at > settled_at or credit.created_at > settled_at:
             raise ValueError('原返款晚于结算')
         returned += _hundredths(credit.amount, credit.coin_units_per_coin)

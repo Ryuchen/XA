@@ -59,7 +59,7 @@ def verify_refund_wallet_event(refund):
     from orders.refunds import RefundError
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.precise_negotiation import (
-        requires_fixed_refund_proof, requires_selected_principal_refund_proof,
+        requires_discount_refund_proof, requires_fixed_refund_proof, requires_selected_principal_refund_proof,
         requires_vip_renewal_refund_proof, verified_precise_refund_credit,
     )
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
@@ -70,6 +70,8 @@ def verify_refund_wallet_event(refund):
             return verify_refund(refund.order, refund)
         except SettlementError as exc:
             raise ValidationError('提前完成退款流水待核对，不能核算工资') from exc
+    if requires_discount_refund_proof(refund):
+        return verified_precise_refund_credit(refund, basis_key='ordinary_discount')
     if requires_selected_principal_refund_proof(refund):
         return verified_precise_refund_credit(refund, basis_key='selected_principal')
     if requires_fixed_refund_proof(refund):
