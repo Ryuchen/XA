@@ -1016,9 +1016,10 @@ function OrderDetail({
                     title="售后记录"
                     note="处理完成只结束售后，不会自动退款"
                   >
-                    {auth.hasPerm("support:edit") && row.status === "IN_SERVICE" &&
-                      (row.payment_status === "PAID" || row.negotiation_continuation_supported === true &&
-                        ["PARTIALLY_REFUNDED", "REFUNDED"].includes(row.payment_status)) &&
+                    {auth.hasPerm("support:edit") &&
+                      (row.can_open_completed_negotiation === true || (row.status === "IN_SERVICE" &&
+                        (row.payment_status === "PAID" || row.negotiation_continuation_supported === true &&
+                          ["PARTIALLY_REFUNDED", "REFUNDED"].includes(row.payment_status)))) &&
                       !row.is_gift_snapshot && !(row.aftersales || []).some((ticket: Row) => ticket.status === "OPEN") &&
                       <Button size="sm" variant="outline" onClick={() => onOperation("negotiation-case", row)}>登记协商售后</Button>}
                     <div className="admin-order-aftersales">

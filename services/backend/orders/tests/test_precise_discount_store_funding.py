@@ -144,6 +144,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                           'amount': 65, 'coin_units_per_coin': 100}
             self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
             order_url = f'/api/orders/orders/{order_id}/'
+            staff_detail = f'/api/admin/orders/{order_id}/'
             staff_open = '/api/admin/aftersales/open-negotiation/'
             opening = {'reason': '原服务尚需核对', 'client_request_id': str(uuid4())}
             staff_scope = {'order_id': order_id, 'affected_provider_account_ids': [self.provider.pk]}
@@ -154,9 +155,16 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             approved_at = report.audited_at
             deadline = order.completed_at + timedelta(hours=1)
             self.assertTrue(self.ok(self.boss.get(order_url))['can_aftersale'])
+            self.assertTrue(self.ok(self.admin.get(staff_detail))['can_open_completed_negotiation'])
+            role.permissions.remove('support:edit')
+            role.save(update_fields=['permissions'])
+            self.assertFalse(self.ok(self.admin.get(staff_detail))['can_open_completed_negotiation'])
+            role.permissions.append('support:edit')
+            role.save(update_fields=['permissions'])
             with mysql_settlement_time(deadline), patch('django.utils.timezone.now',
                                                        return_value=deadline - timedelta(seconds=1)):
                 self.assertFalse(self.ok(self.boss.get(order_url))['can_aftersale'])
+                self.assertFalse(self.ok(self.admin.get(staff_detail))['can_open_completed_negotiation'])
                 rejected = self.boss.post(order_url + 'aftersale/', opening, format='json')
                 self.assertEqual(rejected.status_code, 400, rejected.data)
                 rejected = self.admin.post(staff_open, {**opening, **staff_scope}, format='json')
@@ -170,6 +178,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                                  ('EXPIRED', None))
             self.assertFalse(order.aftersales.exists())
             own = self.ok(self.boss.post(order_url + 'aftersale/', opening, format='json'))
+            self.assertFalse(self.ok(self.admin.get(staff_detail))['can_open_completed_negotiation'])
             self.assertEqual(own['affected_provider_account_ids'], [self.provider.pk])
             self.assertTrue(own['completed_followup_supported'])
             self.assertNotIn(OPENING_KEY, own['history'][-1])

@@ -1300,8 +1300,13 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         return super().get_serializer_class()
 
     def retrieve(self, request, *args, **kwargs):
+        from orders.precise_discount_aftersale import applies as supports_completed_negotiation
+
         order = self.get_object()
         data = self.get_serializer(order).data
+        data['can_open_completed_negotiation'] = bool(
+            data['can_aftersale'] and supports_completed_negotiation(order) and not order.is_gift_snapshot
+            and 'support:edit' in get_account_permissions(request.account))
         if (settings.WALLET_BOOK_WRITE_GATE_ENABLED and 'order:cancel' in get_account_permissions(request.account)
                 and order.status == Order.Status.PENDING and order.payment_status == Order.PaymentStatus.PAID):
             from orders.customer_wallet_cancellation import supports_receipt
