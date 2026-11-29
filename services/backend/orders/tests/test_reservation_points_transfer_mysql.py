@@ -77,6 +77,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
     same_seat_paid_addon = False
     gift_returned_addon = False
     main_refund_after_addon = False
+    replay_handover_after_main_refund = False
     defer_funding = False
     room_service = False
     room_confirmation_minutes = 30
@@ -380,6 +381,12 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.team_returned_addon = True
         self.same_seat_paid_addon = True
         self.main_refund_after_addon = True
+        self.run_in_stores(self.exercise_returned_addon_consultation)
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_original_addon_votes_replay_after_main_refund_and_wallet_cutover(self):
+        self.team_returned_addon = self.same_seat_paid_addon = self.main_refund_after_addon = True
+        self.replay_handover_after_main_refund = True
         self.run_in_stores(self.exercise_returned_addon_consultation)
 
     def test_team_returned_addon_refund_preserves_unfunded_snapshot_after_allocation(self):
@@ -1601,7 +1608,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         if self.main_refund_after_addon:
             self.exercise_main_refund_after_addon(staff, buyer, original, teammate_client, teammate_segment,
                 transfer_out, transfer_back, case_payload, execute_url, receipt, refund, same_seat_payment,
-                version_fields, version, funding_url, usage, ledger)
+                version_fields, version, funding_url, usage, ledger, handover_replays)
             return
 
         reporting = [
@@ -1756,7 +1763,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
 
     def exercise_main_refund_after_addon(self, staff, buyer, original, teammate, teammate_segment,
             transfer_out, transfer_back, case_payload, addon_url, addon_receipt, addon_refund, other_payment,
-            version_fields, version, funding_url, usage, ledger):
+            version_fields, version, funding_url, usage, ledger, handover_replays):
         case_url = '/api/admin/aftersales/open-negotiation/'
         main_payload = {key: value for key, value in case_payload.items() if key != 'addon_payment_id'}
         main_payload.update({'reason': '另行协商留队席未完成的主服务', 'client_request_id': 'main-case-after-addon',
@@ -1807,8 +1814,11 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         events = list(usage.values_list('pk', 'kind', 'amount'))
         self.assertEqual(events[:-1], ledger)
         self.assertEqual(events[-1][1:], ('RELEASE', 400))
-        self.assertEqual(self.ok(staff.post(main_url, payload, format='json'))['execution_id'], posting.pk)
-        self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
+        if self.replay_handover_after_main_refund:
+            self.assert_handover_votes_across_main_refund(posting, handover_replays[-1:], convert=False)
+        else:
+            self.assertEqual(self.ok(staff.post(main_url, payload, format='json'))['execution_id'], posting.pk)
+            self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
         self.assertEqual(OrderAddonFundingReleaseRun.objects.filter(refund=addon_refund).values(*version_fields).get(), version)
         order = Order.objects.get(pk=self.order_id)
         self.assertEqual((order.status, order.payment_status), (Order.Status.IN_SERVICE, Order.PaymentStatus.PARTIALLY_REFUNDED))
@@ -1836,20 +1846,21 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         reports = [self.approve_report(account, segment, verify_detail=index == 0)
                    for index, (account, segment) in enumerate(reporting)]
         due = max(report.submitted_at for report in reports) + timedelta(hours=order.service_freeze_hours)
-        with patch('django.utils.timezone.now', return_value=due):
-            funding = self.ok(self.finance_client.get(funding_url))
-            self.assertEqual((funding['required_units'], funding['allocated_units']), (780, 780))
-            runs = OrderAddonFundingReleaseRun.objects.filter(refund=addon_refund)
-            runs.update(points_addon_hash='0' * 64)
-            try:
-                blocked = self.finance_client.get(funding_url)
-                self.assertEqual((blocked.status_code, blocked.data['errorCode']), (409, 'POINTS_FUNDING_REVIEW'))
-                self.assertEqual(staff.post(addon_url, {}, format='json').status_code, 400)
-                with self.assertLogs('engagement.tasks', level='ERROR'):
-                    self.assertEqual(confirm_due_consumption.run(), 0)
-                self.assertFalse(order.transactions.filter(tx_type=Transaction.TxType.INCOME).exists())
-            finally:
-                runs.update(points_addon_hash=version['points_addon_hash'])
+        with mysql_settlement_time(due):
+            if not self.replay_handover_after_main_refund:
+                funding = self.ok(self.finance_client.get(funding_url))
+                self.assertEqual((funding['required_units'], funding['allocated_units']), (780, 780))
+                runs = OrderAddonFundingReleaseRun.objects.filter(refund=addon_refund)
+                runs.update(points_addon_hash='0' * 64)
+                try:
+                    blocked = self.finance_client.get(funding_url)
+                    self.assertEqual((blocked.status_code, blocked.data['errorCode']), (409, 'POINTS_FUNDING_REVIEW'))
+                    self.assertEqual(staff.post(addon_url, {}, format='json').status_code, 400)
+                    with self.assertLogs('engagement.tasks', level='ERROR'):
+                        self.assertEqual(confirm_due_consumption.run(), 0)
+                    self.assertFalse(order.transactions.filter(tx_type=Transaction.TxType.INCOME).exists())
+                finally:
+                    runs.update(points_addon_hash=version['points_addon_hash'])
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
         order.refresh_from_db()
@@ -1869,14 +1880,60 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             .order_by('payment_id').values_list('payment_id', 'paid_units', 'refunded_units', 'refunded_principal_units')),
             [(other_payment.pk, 1000, 0, 0), (addon_refund.payment_id, 1000, 100, 100)])
         self.assertFalse(other_payment.refund_records.exists())
-        self.assertEqual(self.ok(staff.post(main_url, payload, format='json'))['execution_id'], posting.pk)
-        self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
+        if self.replay_handover_after_main_refund:
+            # Check both payments in each store, across both original handover versions.
+            selection = handover_replays[::3] if self.store.slug == 'shenglang' else handover_replays[1:3]
+            self.assert_handover_votes_across_main_refund(posting, selection, convert=True)
+        else:
+            self.assertEqual(self.ok(staff.post(main_url, payload, format='json'))['execution_id'], posting.pk)
+            self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
         self.assertEqual(OrderAddonRefund.objects.filter(order=order).count(), 1)
         self.assertEqual(order.refund_records.count(), 1)
         self.assertEqual(list(usage.values_list('pk', 'kind', 'amount')), events)
         print(f'{self.store.slug} order={order.pk} addon_refund={addon_refund.pk} main_posting={posting.pk} '
               f'main_refund={main.refund_id} main_credit={main.coin_transaction_id} points={main.points_ledger_id} '
               f'funding=780 release={events[-1][0]} unchanged_payment={other_payment.pk}', flush=True)
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+    def assert_handover_votes_across_main_refund(self, posting, handovers, *, convert):
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        WalletBookWriteGate.objects.get_or_create(pk=1)
+        events = PassReceiptUsageEvent.objects.filter(state__receipt=self.funding_receipt).order_by('version')
+        before = list(events.values_list('pk', 'kind', 'amount'))
+        pause = f'addon-votes-after-main-{posting.pk}-{convert}'
+        self.assertTrue(pause_wallet_writes(pause))
+        if convert:
+            self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+        for handover, client in handovers:
+            path = (f'/api/orders/orders/{self.order_id}/addons/payments/{handover.payment_id}/'
+                    f'handovers/{handover.pk}/decision/')
+            votes = list(handover.decisions.order_by('pk').values('account_id', 'role', 'accepted', 'decided_at'))
+            with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                  connections['default'].execute_wrapper(self.reject_detail_writes)):
+                recovered = self.ok(client.post(path, {'accepted': True}, format='json'))
+            self.assertEqual((recovered['id'], recovered['status'], recovered['coin_units_per_coin'],
+                              recovered['accepted_at'], recovered['decisions']),
+                             (handover.pk, 'ACCEPTED', 10, handover.accepted_at, votes))
+        if convert:
+            self.assertEqual(client.post(path, {'accepted': False}, format='json').status_code, 400)
+            credit = posting.points_refund.coin_transaction
+            credits = Transaction.objects.filter(pk=credit.pk)
+            credits.update(balance_after=credit.balance_after + 1)
+            try:
+                self.assertEqual(client.post(path, {'accepted': True}, format='json').status_code, 400)
+            finally:
+                credits.update(balance_after=credit.balance_after)
+            run = handover.funding_release_run
+            runs = OrderAddonFundingReleaseRun.objects.filter(pk=run.pk)
+            runs.update(created_at=posting.points_refund.refund.created_at)
+            try:
+                self.assertEqual(client.post(path, {'accepted': True}, format='json').status_code, 400)
+            finally:
+                runs.update(created_at=run.created_at)
+        self.assertEqual(list(events.values_list('pk', 'kind', 'amount')), before)
+        self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100 if convert else 10))
 
     def assert_main_refund_completion_actions(self, detail_path, continuing, terminated):
         listing = '/api/orders/orders/?status=in_progress&role=provider&page=1&page_size=20'

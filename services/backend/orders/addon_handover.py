@@ -311,9 +311,13 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
             return None
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=order_id).first()
-            if (not order or not needs_integrated_processing(order) or order.refund_records.exists()
+            if (not order or not needs_integrated_processing(order)
                     or not OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
                 return None
+            main_refunds = list(order.refund_records.values_list('created_at', flat=True)[:2])
+            if len(main_refunds) > 1:
+                return None
+            main_refund_at = main_refunds[0] if main_refunds else None
             lock_existing_order_money()
             vote = votes.select_related('handover__source_segment', 'handover__target_segment',
                                        'handover__payment__intent').first()
@@ -321,14 +325,19 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 raise ValidationError('原加购接替确认状态已变化，请先核对')
             proposal = vote.handover
             payment = proposal.payment
+            if main_refund_at and (proposal.status != 'ACCEPTED'
+                    or (proposal.accepted_at and proposal.accepted_at >= main_refund_at)):
+                return None
             _verify_vote_account(vote, order, proposal, request)
             if vote.accepted != request.data['accepted']:
                 raise ValidationError('确认已记录，请联系客服修改方案')
             _verify_intent(payment.intent, order)
             _verify_legacy_points_payment(payment)
             if proposal.status == 'ACCEPTED':
-                with after_transfer(order_id, phase='report', pending_payment_id=payment_id, read_only=True) as locked:
-                    verify_transferred_handover_funding(locked, payment, proposal)
+                # A recorded main refund verifies the full original funding chain in report scope.
+                pending_payment_id = None if main_refund_at else payment_id
+                with after_transfer(order_id, phase='report', pending_payment_id=pending_payment_id, read_only=True) as locked:
+                    verify_transferred_handover_funding(locked, payment, proposal, before=main_refund_at)
                     allocation_ids = set(OrderPointsFundingAllocation.objects.filter(redemption__order=locked,
                         created_at__lte=proposal.accepted_at).values_list('pk', flat=True))
                     if allocation_ids:
