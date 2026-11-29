@@ -289,7 +289,7 @@ export default function ReservationsPage() {
                     <div>
                       <p>创建时估价 · {item.game_rounds ?? "—"} 份</p>
                       <strong>
-                        {amountToXaCoin(item.estimated_amount)} {coinUnit()}
+                        {amountToXaCoin(item.estimated_amount, item.estimated_amount_coin_units_per_coin)} {coinUnit()}
                       </strong>
                     </div>
                     <div>
@@ -385,7 +385,7 @@ export default function ReservationsPage() {
                     </section>
                     {row.status === "CONFIRMED" && (
                       <RecordNotice title="转单前重新计价">
-                        创建时估价 {amountToXaCoin(row.estimated_amount)}{" "}
+                        创建时估价 {amountToXaCoin(row.estimated_amount, row.estimated_amount_coin_units_per_coin)}{" "}
                         {coinUnit()}仅供对比，实际扣款以本次实时报价为准。
                       </RecordNotice>
                     )}
@@ -579,7 +579,7 @@ export default function ReservationsPage() {
                       value={giftBalance} onChange={value => {setGiftBalance(value); setFundingDirty(true); setReviewed(false)}} />
                     <Field field={{key:"reservation-compensation-balance", label:`使用赔付（${coinUnit()}）`, type:"number", min:0, step:1}}
                       value={compensationBalance} onChange={value => {setCompensationBalance(value); setFundingDirty(true); setReviewed(false)}} />
-                    <p className="col-span-2 text-xs text-muted-foreground">本金余额 {amountToXaCoin(quote.prepaid_balance)} · 赠送余额 {amountToXaCoin(quote.gift_balance)} · 赔付余额 {amountToXaCoin(quote.compensation_balance)} {coinUnit()}</p>
+                    <p className="col-span-2 text-xs text-muted-foreground">本金余额 {amountToXaCoin(quote.prepaid_balance, quote.coin_units_per_coin)} · 赠送余额 {amountToXaCoin(quote.gift_balance, quote.coin_units_per_coin)} · 赔付余额 {amountToXaCoin(quote.compensation_balance, quote.coin_units_per_coin)} {coinUnit()}</p>
                   </div>}
                   {(quote.funding_selection_enabled || quote.discount_selection_enabled) && <>
                     <Button type="button" variant="outline" disabled={quoteLoading || !fundingDirty} onClick={() => void refreshFundingQuote().catch(cause => setError(cause.message))}>重新核对报价</Button>

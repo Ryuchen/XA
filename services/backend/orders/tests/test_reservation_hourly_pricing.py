@@ -9,7 +9,7 @@ from coupons.models import Coupon, UserCoupon
 from orders.models import Order, Reservation
 from orders.tests.factories import make_boss_type, make_promotion
 from orders.tests.test_reservation_api import LIST_URL, ReservationApiTestBase, iso, prepare_reservation_payment, slot
-from wallet.models import Transaction, Wallet
+from wallet.models import SystemConfig, Transaction, Wallet, WALLET_COIN_UNITS_KEY
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
@@ -65,16 +65,28 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         self.assertEqual((order.original_amount, order.amount), (10100, 10100))
         self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 89900)
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_precise_hourly_quote_and_payment_replay_keep_original_service_terms(self):
         from engagement.default_funding_refunds import verified_sources
         from engagement.models import DefaultPaymentPointsSnapshot
 
-        _, path = self.create_and_confirm(60)
+        reservation, path = self.create_and_confirm(60)
+        self.assertEqual(reservation['estimated_amount'], 10100)
         old_quote = self.boss_client.get(path + 'quote/').data['data']
         self.assertEqual(old_quote['amount'], 10100)
         wallet = Wallet.objects.get(account=self.boss_account)
         wallet.coin_units_per_coin, wallet.balance = 100, 1000000
         wallet.save(update_fields=['coin_units_per_coin', 'balance'])
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        staff_client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.staff_account)[0])
+        for client in (self.boss_client, self.provider_client, staff_client):
+            for response in (client.get(path), client.get(LIST_URL)):
+                self.assertEqual(response.data['code'], 0, response.data)
+                data = response.data['data']
+                detail = data['items'][0] if 'items' in data else data
+                self.assertEqual((detail['estimated_amount'], detail.get('estimated_amount_coin_units_per_coin')),
+                                 (101000, 100))
+        self.assertEqual(Reservation.objects.get(pk=reservation['id']).estimated_amount, 10100)
         response = self.boss_client.get(path + 'quote/')
         self.assertEqual(response.data['code'], 0, response.data)
         quote = response.data['data']
@@ -97,6 +109,8 @@ class ReservationHourlyPricingTest(ReservationApiTestBase):
         paid = self.boss_client.post(path + 'convert/', payload, format='json')
         self.assertEqual(paid.data['code'], 0, paid.data)
         data = paid.data['data']
+        self.assertEqual((data['reservation']['estimated_amount'],
+                          data['reservation']['estimated_amount_coin_units_per_coin']), (101000, 100))
         order = Order.objects.get(pk=data['order']['id'])
         debit = order.transactions.get(tx_type='PAY')
         self.assertEqual((order.amount, debit.amount, debit.coin_units_per_coin, debit.balance_before, debit.balance_after),

@@ -9,7 +9,9 @@ from rest_framework import serializers
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 
 from club_accounts.models import ClubAccount
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
+from .amount_contract import order_amount_units
 from .models import Reservation, ServiceItem
 from .reservation_services import (
     ReservationWindowError,
@@ -289,6 +291,10 @@ class ReservationSerializer(EntityNumberModelSerializer):
                        'updated_at', 'viewer_business_cycle_status',
                        'viewer_participation_status', 'allowed_actions'}
             return {key: value for key, value in result.items() if key in allowed}
+        units = order_amount_units(self.context)
+        if units != LEGACY_COIN_UNITS:
+            result['estimated_amount'] = convert_coin_units(result['estimated_amount'], LEGACY_COIN_UNITS, units)
+            result['estimated_amount_coin_units_per_coin'] = units
         return result
 
     def get_viewer_participation_status(self, obj):
