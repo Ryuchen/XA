@@ -346,7 +346,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
 
         if not settings.ISOLATED_CONTROL_PLANE:
             self.skipTest('闭店资金停写需要物理隔离的门店 MySQL')
-        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True))
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True))
         for store in (self.first, self.second):
             with store_context(store):
                 if connection.vendor != 'mysql':

@@ -83,7 +83,7 @@ def pause_wallet_writes(request_id):
 
 
 def resume_wallet_writes(request_id, *, expected_coin_units):
-    """Resume the original pause only in the expected committed book unit."""
+    """Resume in the expected committed book unit and active amount contract."""
     _require_disposable_wallet_store()
     _require_pause_request(request_id)
     expected_coin_units = submitted_coin_units(expected_coin_units)
@@ -100,10 +100,14 @@ def resume_wallet_writes(request_id, *, expected_coin_units):
             raise ValueError('原停写回执与当前门禁不一致')
         if new_wallet_coin_units() != expected_coin_units:
             raise ValueError('门店实际记账单位与恢复预期不一致')
-        if expected_coin_units == COIN_HUNDREDTHS and any(
-                model.objects.exclude(coin_units_per_coin=expected_coin_units).exists()
-                for model in (Wallet, PointFundingLot)):
-            raise ValueError('部分钱包或资金批次的实际单位待核对')
+        if expected_coin_units == COIN_HUNDREDTHS:
+            from orders.amount_contract import order_amount_units
+
+            if order_amount_units() != expected_coin_units:
+                raise ValueError('三端金额契约尚未切换到百分位，门店继续停写')
+            if any(model.objects.exclude(coin_units_per_coin=expected_coin_units).exists()
+                   for model in (Wallet, PointFundingLot)):
+                raise ValueError('部分钱包或资金批次的实际单位待核对')
         WalletBookWriteGate.objects.filter(pk=1).update(paused=False)
         receipt.resumed_at = timezone.now()
         receipt.resumed_coin_units = expected_coin_units

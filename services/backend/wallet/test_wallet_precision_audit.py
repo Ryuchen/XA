@@ -5,7 +5,7 @@ from unittest import skipUnless
 from django.conf import settings
 from django.core.management import CommandError, call_command
 from django.db import connections
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
@@ -19,6 +19,7 @@ from wallet.models import IncomeHold, Transaction, Wallet, WithdrawRequest
 
 @skipUnless('store_b' in settings.DATABASES and connections['store_b'].vendor == 'mysql',
             'Requires two disposable MySQL stores')
+@override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
 class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
@@ -816,12 +817,15 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
     def test_pause_preserves_original_recharge_and_defers_new_receipt_and_gift(self):
         from tempfile import TemporaryDirectory
+        from urllib.parse import urlsplit
 
+        from django.core import signing
         from django.test import override_settings
         from rest_framework.test import APIClient
 
         from club_accounts.services import get_or_create_account_for_legacy_user
         from club_accounts.tokens import issue_account_tokens
+        from common.private_media import MAX_AGE, SALT
         from console.payroll_models import PayrollEventBarrier
         from engagement.models import RechargePackage
         from orders.tests.factories import make_console_user
@@ -899,7 +903,20 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(self.audit(left)['balances_verified'])
             self.assertTrue(pause_wallet_writes('isolated-book-recharge-replay-pause'))
         replayed_gift = managers[left.slug].post(gift_path, decision, format='json')
-        self.assertEqual(replayed_gift.data, decided.data)
+
+        def verified_response(response):
+            # The download ticket is minted on each authorized read. Compare its verified grant.
+            record = dict(response.data['data'])
+            proof = urlsplit(record['proof_image_url'])
+            self.assertTrue(proof.path.startswith('/api/media/private/'))
+            ticket = proof.path.removeprefix('/api/media/private/').removesuffix('/')
+            grant = signing.loads(ticket, salt=SALT, max_age=MAX_AGE)
+            self.assertEqual((grant['model'], grant['pk'], grant['field'], grant['store_slug']),
+                             ('wallet.rechargerecord', old.pk, 'proof_image', left.slug))
+            record['proof_image_url'] = (proof.scheme, proof.netloc, proof.query, grant)
+            return {**response.data, 'data': record}
+
+        self.assertEqual(verified_response(replayed_gift), verified_response(decided))
         with store_context(left):
             self.assertTrue(resume_wallet_writes('isolated-book-recharge-replay-pause', expected_coin_units=100))
         with store_context(right):
@@ -993,7 +1010,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         from orders.tests.factories import make_console_user, make_provider, make_service, make_user
         from stores.models import StoreDomain
         from support.models import SupportContactCard
-        from wallet.models import IdempotencyKey, WalletBookWriteGate
+        from wallet.models import IdempotencyKey, WalletBookPause, WalletBookWriteGate
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
         left, right = self.stores
@@ -1002,7 +1019,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False, REQUIRE_RECHARGE_PROOF=False,
             BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=True,
             KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False))
-        clients, buyers, checkout = {}, {}, {}
+        clients, readers, buyers, checkout = {}, {}, {}, {}
         create_path = '/api/orders/create/'
         for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
             StoreDomain.objects.update_or_create(hostname=hostname, defaults={'store': store, 'active': True})
@@ -1010,14 +1027,14 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
                 boss = get_or_create_account_for_legacy_user(make_user())
                 buyers[store.slug] = boss
-                staff_user = make_console_user(['wallet:recharge'])
+                staff_user = make_console_user(['wallet:recharge', 'order:view'])
                 staff = get_or_create_account_for_legacy_user(staff_user)
                 staff_user.admin_membership.account = staff
                 staff_user.admin_membership.save(update_fields=['account'])
                 card = SupportContactCard.objects.create(name='隔离钱包客服', staff_account=staff,
                     wecom_corp_id='wwtest', wecom_service_url='https://work.weixin.qq.com/kfid/kf-test')
                 service = make_service(price=150, commission_rate=7)
-                choices = []
+                choices, provider_tokens = [], []
                 for _ in range(2):
                     provider = make_provider(deposit_mode='CASH', deposit_paid=40000, wechat_avatar_legacy_exempt=True)
                     account = get_or_create_account_for_legacy_user(provider)
@@ -1026,6 +1043,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     profile.save(update_fields=['account'])
                     choices.append({'service_id': service.pk, 'support_contact_id': card.pk, 'provider_id': account.pk,
                                     'client_request_id': f'book-order-payment-{len(choices)}'})
+                    provider_tokens.append(issue_account_tokens(account)[0])
                 checkout[store.slug] = choices
                 staff_token, _ = issue_account_tokens(staff)
                 buyer_token, _ = issue_account_tokens(boss)
@@ -1034,6 +1052,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 'gift_amount': 0, 'trade_no': 'book-order-initial-recharge', 'client_request_id': 'book-order-recharge'}, format='json')
             self.assertEqual(charged.data['code'], 0, charged.data)
             clients[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {buyer_token}')
+            provider_token = provider_tokens[0 if store == left else 1]
+            provider_client = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {provider_token}')
+            readers[store.slug] = ((clients[store.slug], '/api/orders/orders/'),
+                                   (provider_client, '/api/orders/orders/'), (operator, '/api/admin/orders/'))
 
         original, fresh = checkout[left.slug]
         owner = clients[left.slug]
@@ -1069,7 +1091,30 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[left.slug]), (850, 10))
             self.assertTrue(convert_live_wallets(pause_request_id='book-order-cutover')['changed'])
             self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[left.slug]), (8500, 100))
+        with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+            with store_context(left):
+                with self.assertRaisesMessage(ValueError, '三端金额契约尚未切换'):
+                    resume_wallet_writes('book-order-cutover', expected_coin_units=100)
+                self.assertTrue(WalletBookWriteGate.objects.get(pk=1).paused)
+                self.assertIsNone(WalletBookPause.objects.get(pk='book-order-cutover').resumed_at)
+            with store_context(right):
+                self.assertTrue(pause_wallet_writes('legacy-book-recovery'))
+                self.assertTrue(resume_wallet_writes('legacy-book-recovery', expected_coin_units=10))
+            denied = owner.post(create_path, fresh, format='json')
+            self.assertEqual((denied.status_code, denied.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), denied.data)
+            replay = owner.post(create_path, original, format='json')
+            self.assertEqual(replay.data.get('fundResult'), old.data)
+        for store, order_response, expected in ((left, old, (1500, 100)), (right, other, (150, 10))):
+            order_id = order_response.data['data']['id']
+            for reader, route in readers[store.slug]:
+                loaded = reader.get(f'{route}{order_id}/')
+                self.assertEqual(loaded.data['code'], 0, loaded.data)
+                detail = loaded.data['data']
+                self.assertEqual((detail['amount'], detail.get('coin_units_per_coin', 10)), expected)
+        with store_context(left):
             self.assertTrue(resume_wallet_writes('book-order-cutover', expected_coin_units=100))
+            with override_settings(WALLET_HUNDREDTHS_API_ENABLED=False):
+                self.assertFalse(resume_wallet_writes('book-order-cutover', expected_coin_units=100))
         current = owner.post(create_path, {**fresh, 'expected_amount': 1500, 'coin_units_per_coin': 100}, format='json')
         self.assertEqual(current.data['code'], 0, current.data)
         for store, expected, ending in ((left, [(-150, 10), (-1500, 100)], (7000, 100)),
