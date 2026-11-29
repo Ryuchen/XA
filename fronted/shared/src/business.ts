@@ -7,6 +7,7 @@ import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin, formatRmbFen } from "@xa/
 
 export type BusinessRecord = Record<string, any>;
 export function couponPresentation(coupon: BusinessRecord) {
+  const units = coupon.coin_units_per_coin ?? COIN_UNIT;
   return {
     claimable:
       !!coupon.claimable &&
@@ -21,8 +22,11 @@ export function couponPresentation(coupon: BusinessRecord) {
           ? "领取优惠券"
           : coupon.unavailable_reason || "暂不可领取",
     thresholdText: coupon.threshold
-      ? `会员优惠后满 ${formatXaCoin(Number(coupon.threshold))} ${coinUnit()}`
+      ? `${coupon.discount_type === "RATE" ? "原价满" : "比例优惠后满"} ${formatXaCoin(Number(coupon.threshold), units)} ${coinUnit()}`
       : "无门槛",
+    maxDiscountText: coupon.max_discount
+      ? `${formatXaCoin(Number(coupon.max_discount), units)} ${coinUnit()}`
+      : undefined,
     benefitText:
       coupon.discount_type === "QUALIFICATION"
         ? "套餐资格券"
@@ -30,7 +34,7 @@ export function couponPresentation(coupon: BusinessRecord) {
           ? coupon.discount_rate === 0
             ? "赠送服务券"
             : coupon.discount_rate / 10 + " 折"
-          : formatXaCoin(Number(coupon.amount || 0)) + coinText(" 浪花"),
+          : formatXaCoin(Number(coupon.amount || 0), units) + coinText(" 浪花"),
     rateNotice:
       coupon.discount_type === "RATE" && coupon.scope === "ALL"
         ? "与 VIP 折扣取优，不叠加。"

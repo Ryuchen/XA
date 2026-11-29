@@ -9,6 +9,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from wallet.book_snapshot import wallet_book_read
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from wallet.money import LEGACY_COIN_UNITS
 from .models import Coupon, UserCoupon
 from .serializers import CouponSerializer, UserCouponSerializer
 
@@ -17,6 +18,7 @@ class CouponListView(APIView):
     """可领取的优惠券列表（带当前用户是否已领标记）。"""
     permission_classes = [IsClubAccountAuthenticated]
 
+    @wallet_book_read
     def get(self, request):
         from django.db.models import Q
         from .claims import claimed_coupon_ids, used_qualification_ids
@@ -49,7 +51,7 @@ class CouponClaimView(APIView):
 
 
 class MyCouponListView(APIView):
-    """我的优惠券。?usable=1&amount=<分> 仅返回可用于该金额的券。"""
+    """我的优惠券。amount 使用本店当前 API 店币单位，按金额预筛门槛。"""
     permission_classes = [IsClubAccountAuthenticated]
 
     def get(self, request):
@@ -66,8 +68,11 @@ class MyCouponListView(APIView):
 
     @wallet_book_read
     def _list(self, request):
+        from orders.amount_contract import order_amount_units
         from .benefits import applies_to
 
+        context = {}
+        units = order_amount_units(context)
         qs = UserCoupon.objects.filter(account=request.account, business_cycle=request.account.business_cycle).select_related('coupon', 'account')
 
         usable = request.query_params.get('usable')
@@ -77,7 +82,7 @@ class MyCouponListView(APIView):
             amount = request.query_params.get('amount')
             if amount is not None:
                 try:
-                    amount_value = int(amount)
+                    amount_value = int(amount) * LEGACY_COIN_UNITS // units
                     qs = qs.filter(coupon__threshold__lte=amount_value)
                 except (TypeError, ValueError):
                     pass
@@ -87,5 +92,5 @@ class MyCouponListView(APIView):
             from orders.models import ServiceItem
             service = ServiceItem.objects.filter(pk=int(service_id)).select_related('service_category','required_level').first()
             qs = [row for row in qs if service and applies_to(row.coupon, service)]
-        serializer = UserCouponSerializer(qs, many=True)
+        serializer = UserCouponSerializer(qs, many=True, context=context)
         return Response({'code': 0, 'data': serializer.data})

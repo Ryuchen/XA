@@ -1,6 +1,6 @@
 import { AdminFilters } from "@/components/AdminFilters"
 import { DataValue, PageDataContext, ReadErrorNotice, TablePlaceholder, usePageDataState } from "@/components/page-data-state"
-import { coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
 import {
   AdminPageSkeleton,
   resourceSkeleton,
@@ -98,6 +98,7 @@ import { request } from "@/api/request"
 import QualificationFilters from "@/components/QualificationFilters"
 import RichTextEditor from "@/components/RichTextEditor"
 import { useAdminAuth } from "@/lib/auth"
+import { couponAmountDraft, couponAmountFields, couponAmountPayload } from "@/lib/coupon-amounts"
 import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
 
 export interface ResourceField extends FormField {
@@ -996,7 +997,15 @@ export function ResourcePage({
           ? spec.fields.filter((field) => field.key === "kind")
           : []
   function open(row: Row = {}) {
-    const initial = spec.resource === "boss-types" && row.id != null ? { ...row } : { ...spec.defaults, ...row }
+    let initial = spec.resource === "boss-types" && row.id != null ? { ...row } : { ...spec.defaults, ...row }
+    if (spec.resource === "coupons") {
+      try {
+        initial = couponAmountDraft(initial, list.data?.coin_units_per_coin)
+      } catch (cause) {
+        toast.error(cause instanceof Error ? cause.message : "优惠券金额待核对，请刷新列表")
+        return
+      }
+    }
     for (const key of spec.money || [])
       initial[key] = amountToCoinNumber(initial[key])
     for (const field of spec.fields)
@@ -1041,7 +1050,9 @@ export function ResourcePage({
   const presentation = directoryPresentation[spec.resource]
   const directoryIcon = presentation?.icon || (spec.resource === "boss-types" ? Percent : Boxes)
   const review = useSourceReviewState(`/admin/${spec.resource}/`)
-  const locked = list.loading || !!list.error || review.locked
+  const couponUnits = list.data?.coin_units_per_coin
+  const locked = list.loading || !!list.error || review.locked ||
+    (spec.resource === "coupons" && couponUnits !== COIN_UNIT && couponUnits !== HUNDREDTH_COIN_UNIT)
   const hasAppliedFilters = Boolean(query.keyword?.trim()) || (query.is_active != null && query.is_active !== "")
   const emptyBossTypes = spec.resource === "boss-types" && list.data?.total === 0
   const clearFilters = () => {
@@ -1624,6 +1635,7 @@ export function ResourceEditor({
 }) {
   const [form, setForm] = useState<Row>({ ...initial })
   const [initialDraft] = useState(() => JSON.stringify(form))
+  const [editedCouponAmounts, setEditedCouponAmounts] = useState<ReadonlySet<string>>(() => new Set())
   const [entryTab, setEntryTab] = useState("entry")
   const [unlimitedStock, setUnlimitedStock] = useState(
     initial.stock == null || initial.stock === ""
@@ -1717,7 +1729,7 @@ export function ResourceEditor({
   ]
   return (
     <MutationDialog
-      dirty={JSON.stringify(form) !== initialDraft}
+      dirty={JSON.stringify(form) !== initialDraft || editedCouponAmounts.size > 0}
       confirmDiscard
       contentClassName={
         spec.resource === "escort-levels"
@@ -1778,7 +1790,8 @@ export function ResourceEditor({
         }
         for (const key of spec.money || [])
           data[key] = xaCoinToAmount(data[key])
-        const payload = spec.transform ? spec.transform(data, form) : data
+        const submitted = spec.resource === "coupons" ? couponAmountPayload(data, initial, editedCouponAmounts) : data
+        const payload = spec.transform ? spec.transform(submitted, form) : submitted
         let body: Row | FormData = payload
         if (Object.keys(files).length) {
           const multipart = new FormData()
@@ -2012,9 +2025,12 @@ export function ResourceEditor({
                           <Field
                             field={field}
                             value={form[field.key]}
-                            onChange={(value) =>
+                            onChange={(value) => {
+                              if (spec.resource === "coupons" && couponAmountFields.some(key => key === field.key)) {
+                                setEditedCouponAmounts(old => new Set(old).add(field.key))
+                              }
                               setForm((old) => ({ ...old, [field.key]: value }))
-                            }
+                            }}
                           />
                         )}
                         {field.upload && (
@@ -3919,7 +3935,6 @@ export function CouponsPage() {
       sort_order: 0,
       is_active: true,
     },
-    money: ["threshold", "amount", "max_discount"],
     fields: [
       { key: "name", label: "券名称", required: true },
       {
@@ -3937,15 +3952,17 @@ export function CouponsPage() {
         key: "threshold",
         label: coinText("使用门槛（浪花）"),
         type: "number",
+        required: true,
         min: 0,
-        step: 0.1,
+        step: 1,
       },
       {
         key: "amount",
         label: coinText("面额（浪花）"),
         type: "number",
+        required: true,
         min: 0,
-        step: 0.1,
+        step: 1,
       },
       {
         key: "discount_rate",
@@ -3958,8 +3975,9 @@ export function CouponsPage() {
         key: "max_discount",
         label: coinText("优惠上限（浪花）"),
         type: "number",
+        required: true,
         min: 0,
-        step: 0.1,
+        step: 1,
       },
       {
         key: "service_ids",
@@ -4025,7 +4043,7 @@ export function CouponsPage() {
         align: "right",
         key: "threshold",
         label: "使用门槛",
-        render: (row) => `${amountToXaCoin(row.threshold)} ${coinUnit()}`,
+        render: (row) => `${amountToXaCoin(row.threshold, row.coin_units_per_coin)} ${coinUnit()}`,
       },
       {
         key: "amount",
@@ -4035,7 +4053,7 @@ export function CouponsPage() {
             ? `${row.discount_rate}%`
             : row.discount_type === "QUALIFICATION"
               ? "套餐资格"
-              : `${amountToXaCoin(row.amount)} ${coinUnit()}`,
+              : `${amountToXaCoin(row.amount, row.coin_units_per_coin)} ${coinUnit()}`,
       },
       {
         key: "claimed_qty",
@@ -4056,7 +4074,6 @@ export function CouponsPage() {
       ...(data.discount_type === "QUALIFICATION"
         ? { threshold: 0, amount: 0, discount_rate: 100, limit_units: 1 }
         : {}),
-      ...(data.discount_type === "DIRECT" ? { threshold: 0 } : {}),
     }),
   }
   return (

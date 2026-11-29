@@ -163,7 +163,7 @@ test("coupon rendering uses authoritative sold-out state and the existing thresh
     claim_status: "AVAILABLE",
   });
   assert.equal(available.benefitText, "100 浪花");
-  assert.equal(available.thresholdText, "会员优惠后满 1,000 浪花");
+  assert.equal(available.thresholdText, "比例优惠后满 1,000 浪花");
   assert.equal(available.claimable, true);
   const sold = couponPresentation({
     claimable: false,
@@ -183,6 +183,12 @@ test("coupon rendering uses authoritative sold-out state and the existing thresh
   assert.equal(rate.benefitText, "8 折");
   assert.equal(rate.thresholdText, "无门槛");
   assert.equal(rate.rateNotice, "与 VIP 折扣取优，不叠加。");
+  const converted = couponPresentation({
+    discount_type: "RATE", discount_rate: 80, threshold: 95_090, max_discount: 1_999, coin_units_per_coin: 100,
+  });
+  assert.equal(converted.thresholdText, "原价满 950 浪花");
+  assert.equal(converted.maxDiscountText, "19 浪花");
+  assert.equal(couponPresentation({ amount: 9_099, coin_units_per_coin: 100 }).benefitText, "90 浪花");
   assert.equal(
     couponPresentation({ is_claimed: true, claimable: true }).claimable,
     false,

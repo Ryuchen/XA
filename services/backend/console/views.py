@@ -5624,7 +5624,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
 
 # ---------------- 优惠券 ----------------
-class CouponViewSet(EnvelopeViewSetMixin, ModelViewSet):
+class CouponViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     serializer_class = AdminCouponSerializer
     default_perm = 'coupon:view'
     required_perms = {
@@ -5635,6 +5635,21 @@ class CouponViewSet(EnvelopeViewSetMixin, ModelViewSet):
         'service_options': 'coupon:edit',
     }
 
+    def get_serializer_context(self):
+        from orders.amount_contract import order_amount_units
+
+        context = super().get_serializer_context()
+        if not hasattr(self, '_coupon_amount_units'):
+            self._coupon_amount_units = order_amount_units()
+        context['_order_amount_units'] = self._coupon_amount_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._coupon_amount_units
+        return response
+
     def get_queryset(self):
         qs = Coupon.objects.all().order_by('sort_order', '-created_at')
         if self.action in ('update', 'partial_update', 'destroy'):
@@ -5644,12 +5659,30 @@ class CouponViewSet(EnvelopeViewSetMixin, ModelViewSet):
             qs = qs.filter(is_active=_truthy(is_active))
         return qs
 
+    def _admit_coupon_write(self, request):
+        from rest_framework.exceptions import PermissionDenied
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                business_cycle=request.account.business_cycle).first()
+            if self.required_perms[self.action] not in get_account_permissions(actor):
+                raise PermissionDenied('本店优惠券配置权限已变化，请重新登录核对')
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        self._admit_coupon_write(request)
+        return super().create(request, *args, **kwargs)
+
     @transaction.atomic
     def update(self, request, *args, **kwargs):
+        self._admit_coupon_write(request)
         return super().update(request, *args, **kwargs)
 
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
+        self._admit_coupon_write(request)
         return super().destroy(request, *args, **kwargs)
 
     def perform_create(self, serializer):

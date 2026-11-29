@@ -1,4 +1,4 @@
-import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, matchesReservationPayment, requestId as sharedRequestId } from "@xa/shared"
+import { ApiError, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT, matchesReservationPayment, requestId as sharedRequestId, type CoinUnitsPerCoin } from "@xa/shared"
 import { clearReview, reviewDescriptor, storeReviewKey, trackReview } from "../lib/reviews"
 import { matchesStaffWalletCancellation } from "../lib/order-cancellation"
 
@@ -12,6 +12,7 @@ export interface PageResult<T = any> {
   total: number
   page: number
   page_size: number
+  coin_units_per_coin?: CoinUnitsPerCoin
 }
 export interface RequestConfig {
   url: string

@@ -657,7 +657,7 @@ export function CheckoutPage() {
                           ]),
                       ...(load.data?.coupons || []).map((item) => ({
                         value: item.id,
-                        label: `${item.name}${item.discount_type === "QUALIFICATION" ? " · 套餐资格券" : item.discount_type === "RATE" ? ` · ${item.discount_rate / 10}折` : ` · 减${money(item.amount)}${coinUnit()}`}`,
+                        label: `${item.name}${item.discount_type === "QUALIFICATION" ? " · 套餐资格券" : item.discount_type === "RATE" ? ` · ${item.discount_rate / 10}折` : ` · 减${money(item.amount, item.coin_units_per_coin)}${coinUnit()}`}`,
                       })),
                     ]}
                   />}

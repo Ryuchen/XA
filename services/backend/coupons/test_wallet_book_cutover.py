@@ -1,19 +1,26 @@
+from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest import skipUnless
 
 from django.conf import settings
-from django.db import connections
+from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from club_accounts.models import ClubAccount
+from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import require_disposable_mysql
+from common.mysql_test_support import mysql_locking_statements, require_disposable_mysql
 from coupons.models import Coupon, UserCoupon, VipMonthlyCouponGrant
 from engagement.models import MemberProfile, VipTier
-from orders.tests.factories import make_boss_type
+from orders.discount_recommendation import service_discount_options
+from orders.discount_selection import preview_selected_discount, signed_option
+from orders.tests.factories import make_boss_type, make_console_user, make_service
 from stores.context import store_context
+from stores.db import transaction
 from stores.models import StoreDomain
+from wallet.book_write_gate import lock_wallet_book_gate
 from wallet.models import Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
@@ -58,6 +65,15 @@ class CouponWalletCutoverTests(TransactionTestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         return response.data['data']
 
+    def staff_for(self, store):
+        user = make_console_user(['coupon:view', 'coupon:edit'])
+        operator = get_or_create_account_for_legacy_user(user)
+        membership = user.admin_membership
+        membership.account = operator
+        membership.save(update_fields=['account'])
+        token, _ = issue_account_tokens(operator)
+        return membership, APIClient(HTTP_HOST=self.hosts[store.slug], HTTP_AUTHORIZATION=f'Bearer {token}')
+
     def test_coupon_list_reads_existing_rights_while_paused_and_issues_once_after_cutover(self):
         owner, original, client = self.owner(self.left)
         other, right_original, right_client = self.owner(self.right)
@@ -86,3 +102,86 @@ class CouponWalletCutoverTests(TransactionTestCase):
             self.assertEqual({row['id'] for row in self.mine(client)}, set(new))
             self.assertEqual(VipMonthlyCouponGrant.objects.get(account=owner).issued_count, 2)
             self.assertEqual(Wallet.objects.get(account=owner).coin_units_per_coin, 100)
+
+    def test_public_owned_and_admin_coupon_amounts_follow_the_store_contract(self):
+        owner, owned, client = self.owner(self.left)
+        _, right_owned, right_client = self.owner(self.right)
+        with store_context(self.left):
+            owned.coupon.is_public = True
+            owned.coupon.max_discount = 19
+            owned.coupon.save(update_fields=['is_public', 'max_discount'])
+            _, staff = self.staff_for(self.left)
+            path = f'/api/admin/coupons/{owned.coupon_id}/'
+            self.assertEqual(staff.get(path).data['data']['threshold'], 57)
+            self.assertNotIn(owned.pk, {row['id'] for row in self.mine(client, usable=1, amount=56)})
+            self.assertIn(owned.pk, {row['id'] for row in self.mine(client, usable=1, amount=57)})
+            service = make_service(price=10000)
+            option = next(row for row in service_discount_options(owner, service, 1) if row.coupon_id == owned.pk)
+            signed = signed_option(owner, service, 1, option)
+            self.assertTrue(pause_wallet_writes('coupon-contract'))
+            self.assertTrue(convert_live_wallets(pause_request_id='coupon-contract')['changed'])
+            published = next(row for row in client.get('/api/coupons/').data['data'] if row['id'] == owned.coupon_id)
+            mine = next(row for row in self.mine(client) if row['id'] == owned.pk)
+            for row in (published, mine, staff.get(path).data['data']):
+                self.assertEqual((row['coin_units_per_coin'], row['threshold'], row['max_discount'], row['amount']),
+                                 (100, 570, 190, 0))
+            empty = staff.get('/api/admin/coupons/', {'is_active': 'false'}).data['data']
+            self.assertEqual((empty['list'], empty['coin_units_per_coin']), ([], 100))
+            self.assertNotIn(owned.pk, {row['id'] for row in self.mine(client, usable=1, amount=569)})
+            self.assertIn(owned.pk, {row['id'] for row in self.mine(client, usable=1, amount=570)})
+            verified, _, signed_coupon = preview_selected_discount(owner, service, 1, signed)
+            self.assertEqual((verified, signed_coupon.pk), (option, owned.pk))
+            blocked = staff.patch(path, {'threshold': 660, 'coin_units_per_coin': 100}, format='json')
+            self.assertEqual((blocked.status_code, blocked.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            self.assertTrue(resume_wallet_writes('coupon-contract', expected_coin_units=100))
+
+            stale = staff.patch(path, {'threshold': 66}, format='json')
+            self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+            invalid = staff.patch(path, {'threshold': 661, 'coin_units_per_coin': 100}, format='json')
+            self.assertEqual(invalid.status_code, 400)
+            renamed = staff.patch(path, {'name': '原券更新名称'}, format='json')
+            self.assertEqual(renamed.data['data']['threshold'], 570)
+            owned.coupon.refresh_from_db()
+            self.assertEqual((owned.coupon.threshold, owned.coupon.max_discount), (57, 19))
+            updated = staff.patch(path, {'threshold': 660, 'coin_units_per_coin': 100}, format='json')
+            self.assertEqual(updated.data['data']['threshold'], 660)
+            owned.coupon.refresh_from_db()
+            self.assertEqual(owned.coupon.threshold, 66)
+            added = staff.post('/api/admin/coupons/', {'name': '切换后发券', 'discount_type': 'THRESHOLD',
+                'threshold': 12000, 'amount': 900, 'max_discount': 1500, 'coin_units_per_coin': 100}, format='json')
+            self.assertEqual(added.status_code, 201, added.data)
+            row = Coupon.objects.get(pk=added.data['data']['id'])
+            self.assertEqual((row.threshold, row.amount, row.max_discount), (1200, 90, 150))
+
+        with store_context(self.right):
+            unchanged = next(row for row in self.mine(right_client) if row['id'] == right_owned.pk)
+            self.assertEqual((unchanged.get('coin_units_per_coin', 10), unchanged['threshold']), (10, 57))
+
+    def test_coupon_amount_change_rechecks_permission_after_waiting_for_the_gate(self):
+        _, owned, _ = self.owner(self.left)
+        with store_context(self.left):
+            membership, staff = self.staff_for(self.left)
+            path = f'/api/admin/coupons/{owned.coupon_id}/'
+
+            def request_edit():
+                close_old_connections()
+                try:
+                    return staff.patch(path, {'threshold': 87, 'coin_units_per_coin': 10}, format='json')
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with transaction.atomic():
+                    lock_wallet_book_gate(exclusive=True)
+                    pending = worker.submit(request_edit)
+                    deadline = monotonic() + 10
+                    while not mysql_locking_statements(connections[self.left.database_alias],
+                            WalletBookWriteGate._meta.db_table, include_shared=True):
+                        if pending.done() or monotonic() >= deadline:
+                            self.fail('修改优惠券未等待本店钱包门禁')
+                        sleep(0.02)
+                    membership.roles.clear()
+                denied = pending.result(timeout=10)
+            self.assertEqual(denied.status_code, 403, denied.data)
+            owned.coupon.refresh_from_db()
+            self.assertEqual(owned.coupon.threshold, 57)

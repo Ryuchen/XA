@@ -23,6 +23,7 @@ from banners.models import (
 )
 from chat.models import ChatMessage, ChatSession
 from coupons.models import Coupon, UserCoupon
+from coupons.serializers import EditableCouponAmountsMixin
 from orders.models import (
     Evaluation,
     GameCategory,
@@ -1634,7 +1635,7 @@ class AdminChatSessionSerializer(EntityNumberModelSerializer):
 
 
 # ---------------- 优惠券 ----------------
-class AdminCouponSerializer(EntityNumberModelSerializer):
+class AdminCouponSerializer(EditableCouponAmountsMixin, EntityNumberModelSerializer):
     discount_type_display = serializers.CharField(source='get_discount_type_display', read_only=True)
     is_claimable = serializers.BooleanField(read_only=True)
     amount = serializers.IntegerField(required=False, min_value=0)

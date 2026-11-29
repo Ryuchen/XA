@@ -497,9 +497,7 @@ export function CouponsPage() {
                   ],
                   [
                     "最高优惠",
-                    item.max_discount
-                      ? "¥" + formatRmb(item.max_discount)
-                      : undefined,
+                    couponPresentation(item).maxDiscountText,
                   ],
                   [
                     "平台",
