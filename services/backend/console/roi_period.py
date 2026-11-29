@@ -59,7 +59,7 @@ def _valid_assignments(order, assignments):
                     for row in assignments))
 
 
-def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNITS):
+def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNITS, funded_as_of=False):
     from rest_framework.exceptions import ValidationError
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     from orders.addon_payment import verify_receipt
@@ -68,8 +68,13 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
 
     result = {'provider': 0, 'gift_compensation': 0}
     try:
+        if funded_as_of:
+            from orders.precise_addon_funding_release import verify_reporting_history
+
+            verify_reporting_history(addons[0], before=end)
         for addon in addons:
-            verify_receipt(addon, mixed_refund_cutoff=end - timedelta(microseconds=1))
+            if not funded_as_of:
+                verify_receipt(addon, mixed_refund_cutoff=end - timedelta(microseconds=1))
             precise = original_principal_split(addon)
             funding = verify_own_funding(addon)
             allocations = list(addon.allocations.order_by('pk'))
@@ -81,7 +86,10 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
                 result['provider'] += (funding['income'] if funding else precise['provider_income'] if precise else
                                        convert_coin_units(addon.provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                 result['gift_compensation'] += addon.intent.gift + addon.intent.compensation
-            for refund in addon.refund_records.select_related('proposal', 'buyer_transaction').order_by('created_at', 'pk'):
+            refunds = addon.refund_records.select_related('proposal', 'buyer_transaction').order_by('created_at', 'pk')
+            if funded_as_of:
+                refunds = refunds.filter(buyer_transaction__created_at__lt=end)
+            for refund in refunds:
                 if refund.created_at < paid_at:
                     return None
                 tx = refund.buyer_transaction
@@ -111,7 +119,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
                                            convert_coin_units(burden, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                     result['gift_compensation'] -= addon.business_amount(sum(
                         item['amount_raw'] for item in expected_plan if item['kind'] in ('GIFT', 'COMPENSATION')))
-            if any(row.refunded_amount != returned[row.pk] for row in allocations):
+            if not funded_as_of and any(row.refunded_amount != returned[row.pk] for row in allocations):
                 return None
     except (ValidationError, FundingPlanError):
         return None
@@ -160,8 +168,14 @@ def period_revenue(start, end):
         created_at__gte=start, created_at__lt=end).values_list('order_id', flat=True))
     addons = list(OrderAddonPayment.objects.filter(intent__order__direct_payment__isnull=True,
         buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('intent__order', 'buyer_transaction__wallet'))
-    addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True,
-        buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
+    from orders.precise_addon import mixed_refund_movements
+    from orders.precise_addon_store_funding import PAYMENT_SCOPE, TERMS
+
+    funded_payments = OrderAddonPayment.objects.filter(PAYMENT_SCOPE).values('pk')
+    addon_refunds = list(OrderAddonRefund.objects.filter(order__direct_payment__isnull=True).filter(
+        Q(buyer_transaction__created_at__gte=start, buyer_transaction__created_at__lt=end)
+        | (Q(payment_id__in=funded_payments) & mixed_refund_movements(start=start, end=end))
+    ).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction__wallet'))
     unlinked_addons = _unlinked_native_addon_refund_orders(start, end, {row.buyer_transaction_id for row in addon_refunds})
     from orders.precise_addon import unlinked_mixed_refund_orders
     unlinked_addons.update(unlinked_mixed_refund_orders(start, end))
@@ -329,8 +343,10 @@ def period_revenue(start, end):
     from orders.addon_payment import requires_mixed_precise_receipt, verify_original_payment
     from orders.addon_refund import _execution_receipt
     from orders.points_native_addon_refund import credited_amount
+    from orders.precise_addon_funding_release import verify_reporting_history
     related_addons = {row.pk: row for row in addons}
     related_addons.update({row.payment_id: row.payment for row in addon_refunds})
+    checked_funded = set()
     for row in related_addons.values():
         tx = row.buyer_transaction
         native_addon = uses_native_payment(row.intent.order)
@@ -339,6 +355,9 @@ def period_revenue(start, end):
                 verify_original_payment(row)
                 if native_addon:
                     credited_amount(row)
+                if TERMS in (row.benefit_terms or {}) and row.intent.order_id not in checked_funded:
+                    verify_reporting_history(row, before=end)
+                    checked_funded.add(row.intent.order_id)
             except ValidationError:
                 invalid.add(row.intent.order_id)
                 continue
@@ -354,7 +373,7 @@ def period_revenue(start, end):
                 or not (start <= tx.created_at < end)
                 or tx.balance_after != tx.balance_before + tx.amount or tx.reversal_of_id or tx.reversals.exists()):
             invalid.add(row.order_id)
-        elif (requires_mixed_precise_receipt(row.payment)
+        elif (requires_mixed_precise_receipt(row.payment) and row.order_id not in checked_funded
               and not _execution_receipt(row.proposal, row, mixed_refund_cutoff=end - timedelta(microseconds=1))):
             invalid.add(row.order_id)
     points_orders = set(OrderPointsRedemption.objects.filter(order_id__in=ids).values_list('order_id', flat=True))
@@ -635,6 +654,33 @@ def points_negotiation_cost(order, start, end):
     }
 
 
+def _funded_addon_payment_cost(order, plan, funded, start, end):
+    from orders.precise_addon_store_funding import funding_group, verify
+    from orders.settlement import compute_provider_income
+
+    terms = verify(funded)
+    if not terms or order.transactions.filter(status='SUCCESS', created_at__lt=end).filter(
+            Q(tx_type__in=('REFUND', 'INCOME', 'SHOP_INCOME')) | Q(reversal_of__isnull=False)).exists():
+        return None
+    share = plan.shares.select_related('assignment').get(pk=terms['main_share'])
+    seat = share.assignment
+    if (seat.order_id != order.pk or seat.released_at or order.providers.count() != 1
+            or (seat.provider_id, seat.provider_account_id) != (order.provider_id, order.provider_account_id)
+            or (seat.provider_id, seat.provider_account_id, seat.provider_business_cycle, seat.commission_type,
+                seat.commission_rate) != (share.provider_id, share.provider_account_id, share.provider_business_cycle,
+                                         share.commission_type, share.commission_rate)
+            or seat.settlement_base != order.amount
+            or share.settlement_base != convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or plan.paid_amount != share.settlement_base or share.commission_fixed
+            or share.provider_income != compute_provider_income(share.settlement_base, commission_rate=share.commission_rate)):
+        return None
+    costs = _verified_addon_costs(funding_group(order), start, end, provider_units=COIN_HUNDREDTHS, funded_as_of=True)
+    if costs is None:
+        return None
+    main = terms['main_income'] if start <= plan.payment.created_at < end else 0
+    return {**costs, 'provider': main + costs['provider'], 'coin_units_per_coin': COIN_HUNDREDTHS, 'referral': 0}
+
+
 def _precise_service_payment_cost(order_id, start, end):
     from django.conf import settings
     from rest_framework.exceptions import ValidationError
@@ -645,6 +691,7 @@ def _precise_service_payment_cost(order_id, start, end):
     from orders.points_native_addon import verified_purchases
     from orders.points_service_payment import uses_native_payment
     from orders.points_settlement_test import verified_order_settlement_display
+    from orders.precise_addon_store_funding import recorded_payments
     from orders.precise_settlement import verify_plan
     from orders.precise_settlement_models import OrderPreciseSettlement
     from orders.settlement import SettlementError
@@ -672,6 +719,9 @@ def _precise_service_payment_cost(order_id, start, end):
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None
+            funded = recorded_payments(order).first() if not order.settled_at or order.settled_at >= end else None
+            if funded is not None:
+                return _funded_addon_payment_cost(order, plan, funded, start, end)
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')),
                                  mixed_refund_cutoff=end - timedelta(microseconds=1))
             returned = sum(share.settlement_base - share.current_settlement_base for share in shares.values())

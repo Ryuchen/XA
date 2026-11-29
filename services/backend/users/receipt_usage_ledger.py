@@ -70,13 +70,16 @@ def _digest(receipt, version, key, kind, allocation_key, amount, source_digest, 
     return hashlib.sha256(json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def _validate_state(receipt, state, *, lock):
+def _validate_state(receipt, state, *, lock, before=None):
+    """Validate the full state or only the events before a reporting boundary."""
     totals = dict.fromkeys(KINDS, 0)
     allocated, released, pass_keys = {}, {}, set()
     referral_allocated, referral_released = {}, set()
     previous = ZERO_HASH
     def event_pages():
         events = state.events.select_for_update() if lock else state.events.all()
+        if before is not None:
+            events = events.filter(created_at__lt=before)
         last = 0
         while True:
             page = list(events.filter(version__gt=last).order_by('version')[:256])
@@ -122,6 +125,8 @@ def _validate_state(receipt, state, *, lock):
                 or _used_coin_hundredths(totals) > receipt.amount * HUNDREDTHS_PER_RECEIPT_UNIT):
             raise ValidationError('到账用途事件金额不守恒')
         previous = row.event_hash
+    if before is not None:
+        return
     if (receipt.usage_version != state.version or (state.version, state.chain_hash) != (count, previous)
             or _totals(state) != totals):
         raise ValidationError('到账用途汇总与事件不一致，请先核对')

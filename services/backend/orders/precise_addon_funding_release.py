@@ -1,4 +1,7 @@
 """Certify the change to an add-on's own order-level funding after each refund."""
+from collections import defaultdict
+from datetime import timedelta
+
 from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist, ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
@@ -18,15 +21,17 @@ def applies_to_run(run):
             or (isinstance(run.ordinary_refund_snapshot, dict) and run.ordinary_refund_snapshot.get('kind') == KIND))
 
 
-def _history(payment, *, through=None, cutoff=None, write=False):
+def _history(payment, *, through=None, cutoff=None, refund_as_of=None, write=False):
     from stores.platform_pass_repayment import RepaymentError
     from .addon_payment import verify_order_debit_links, verify_receipt
-    from .precise_addon import _hundredths
+    from .precise_addon import _hundredths, mixed_refund_movements
     from .precise_discount_funding_release import verified_original_allocation
     from .points_addon_receipt_usage import digest
 
     order = payment.intent.order
     payments = funding_group(order)
+    if refund_as_of is not None:
+        cutoff = refund_as_of - timedelta(microseconds=1)
     if payment.pk not in {row.pk for row in payments}:
         raise ValidationError('缺少原混合加购补资凭证')
     verify_order_debit_links(order, table_exists=True)
@@ -35,20 +40,23 @@ def _history(payment, *, through=None, cutoff=None, write=False):
         terms[paid.pk] = verify(paid)
         if not terms[paid.pk]:
             raise ValidationError('缺少原混合加购补资凭证')
-        verify_receipt(paid, mixed_refund_cutoff=cutoff)
+        verify_receipt(paid, mixed_refund_cutoff=cutoff, refund_as_of=refund_as_of)
     purchases_digest = (digest([[row.pk, row.benefit_terms[TERMS]] for row in payments])
                         if len(payments) > 1 else None)
     refunds = order.addon_refunds.select_related('payment', 'proposal', 'buyer_transaction').order_by('buyer_transaction_id')
     if through is not None:
         refunds = refunds.filter(buyer_transaction_id__lte=through.buyer_transaction_id)
-    if cutoff is not None:
+    if refund_as_of is not None:
+        refunds = refunds.filter(mixed_refund_movements(end=refund_as_of))
+    elif cutoff is not None:
         refunds = refunds.filter(buyer_transaction__created_at__lte=cutoff)
     refunds = list(refunds)
-    if not refunds and through is None:
+    if not refunds and through is None and refund_as_of is None:
         return 0, None
     allocations = list(order.service_funding_allocations.order_by('pk').select_related('receipt'))
     prior = {row.pk: 0 for row in allocations}
     checked = None
+    checked_runs = []
     margin = terms[payments[0].pk]['main_shop'] + sum(row['principal'] - row['income'] for row in terms.values())
     for refund in refunds:
         if refund.payment_id not in terms:
@@ -98,8 +106,12 @@ def _history(payment, *, through=None, cutoff=None, write=False):
         for pk, amount in parts:
             prior[pk] += amount
         checked = run
+        if refund_as_of is not None:
+            checked_runs.append(run)
     if through is not None and (checked is None or checked.refund_id != through.pk):
         raise ValidationError('缺少该笔加购退款的补资释放凭证')
+    if refund_as_of is not None:
+        _verify_period_usage(order, allocations, checked_runs, before=refund_as_of)
     return sum(prior.values()), checked
 
 
@@ -116,18 +128,66 @@ def verify_run(run, *, cutoff=None):
     return checked
 
 
-def release_facts(row):
+def verify_reporting_history(payment, *, before):
+    _history(payment, refund_as_of=before)
+
+
+def _verify_period_usage(order, allocations, runs, *, before):
+    from stores.platform_pass_repayment import RepaymentError
+    from users.models import PassReceiptUsageEvent, PassReceiptUsageState
+    from users.receipt_usage_ledger import _validate_state
+    from users.receipt_usage_sources import order_facts
+    from .models import OrderPointsFundingAction
+    from .precise_discount_funding_release import verified_original_allocation
+
+    allocations_before = [row for row in allocations if row.created_at < before]
+    actions = OrderPointsFundingAction.objects.filter(created_at__lt=before, result__order_id=order.pk)
+    if set(actions.values_list('allocation_id', flat=True)) != {row.pk for row in allocations_before}:
+        raise ValidationError('混合加购经营期间的原到账分配待核对')
+    keys = {f'order:{row.pk}': row.receipt_id for row in allocations}
+    scoped = defaultdict(list)
+    expected = defaultdict(set)
+    try:
+        for allocation in allocations_before:
+            verified_original_allocation(allocation, order, cutoff=before - timedelta(microseconds=1))
+            expected[allocation.receipt_id].add(order_facts(allocation))
+        for run in runs:
+            for row in run.releases.select_related('allocation'):
+                expected[row.allocation.receipt_id].add(_release_event(row, run))
+        events = PassReceiptUsageEvent.objects.filter(created_at__lt=before, allocation_key__in=keys).values_list(
+            'state_id', 'kind', 'allocation_key', 'request_key', 'amount', 'source_digest')
+        for state_id, kind, key, request_key, amount, source_digest in events:
+            if state_id != keys[key]:
+                raise DjangoValidationError('经营期间的原到账与用途错配')
+            scoped[state_id].append((kind, key, request_key, amount, source_digest))
+        relevant = expected.keys() | scoped.keys()
+        states = PassReceiptUsageState.objects.filter(receipt_id__in=relevant).select_related('receipt').in_bulk()
+        if states.keys() != relevant:
+            raise DjangoValidationError('原到账用途账本缺失')
+        for receipt_id, state in states.items():
+            _validate_state(state.receipt, state, lock=False, before=before)
+            if set(scoped[receipt_id]) != expected[receipt_id]:
+                raise DjangoValidationError('原到账分配或释放与期间用途不符')
+    except (DjangoValidationError, ObjectDoesNotExist, RepaymentError, ValueError) as exc:
+        raise ValidationError('混合加购的经营期间原到账用途待核对') from exc
+
+
+def _release_event(row, run):
     from users.receipt_usage_sources import _digest
 
+    return ('RELEASE_100', f'order:{row.allocation_id}', f'precise-mixed-addon-release:{row.pk}', row.amount,
+            _digest([KIND, row.pk, row.allocation_id, row.allocation.receipt_id, run.pk, run.refund_id,
+                     row.amount, run.ordinary_refund_snapshot['signature']]))
+
+
+def release_facts(row):
     try:
         run = verify_run(row.run, cutoff=row.run.created_at)
     except (ValidationError, SettlementError) as exc:
         raise DjangoValidationError('混合加购补资释放待核对') from exc
     if not run.releases.filter(pk=row.pk, allocation=row.allocation, amount=row.amount).exists():
         raise DjangoValidationError('原加购补资释放行待核对')
-    return ('RELEASE_100', f'order:{row.allocation_id}', f'precise-mixed-addon-release:{row.pk}', row.amount,
-            _digest([KIND, row.pk, row.allocation_id, row.allocation.receipt_id, run.pk, run.refund_id,
-                     row.amount, run.ordinary_refund_snapshot['signature']]))
+    return _release_event(row, run)
 
 
 def record(refund):

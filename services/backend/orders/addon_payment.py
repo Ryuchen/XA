@@ -4,10 +4,12 @@ Payment records funding sources; provider income is released by settlement.
 """
 
 from collections import defaultdict
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import DatabaseError
 from django.db.migrations.recorder import MigrationRecorder
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
@@ -292,8 +294,7 @@ def verify_original_payment(payment):
     return rows
 
 
-def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
-    from django.db.models import Q
+def _verify_ordinary_main_deductions(payment, refunds, *, mixed, refund_as_of=None):
     from .precise_addon_store_funding import TERMS
     from .precise_settlement_models import OrderPreciseSettlementShare
 
@@ -305,6 +306,10 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
     share = shares[0]
     if not share.posted_at:
         return
+    if refund_as_of is not None and share.posted_at >= refund_as_of:
+        if share.income_transaction_id and share.income_transaction.created_at < refund_as_of:
+            raise ValidationError('原主单收益早于成熟时点')
+        return
     if share.income_transaction_id:
         if any(refund.created_at > share.posted_at or refund.buyer_transaction_id >= share.income_transaction_id
                for refund in refunds):
@@ -313,9 +318,12 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
     if not mixed or not share.zero_addon_refund_id:
         raise ValidationError('加购退款的主单零收益缺少原承担')
     if TERMS in payment.benefit_terms:
-        refunds = list(intent.order.addon_refunds.filter(Q(main_pending_deduction__gt=0)
+        refunds = intent.order.addon_refunds.filter(Q(main_pending_deduction__gt=0)
             | Q(proposal__precise_pending_plan__main_pending_deduction__gt=0))
-            .select_related('proposal', 'buyer_transaction', 'provider_transaction').order_by('buyer_transaction_id'))
+        if refund_as_of is not None:
+            refunds = refunds.filter(Q(created_at__lt=refund_as_of) | Q(buyer_transaction__created_at__lt=refund_as_of))
+        refunds = list(refunds.select_related('proposal', 'buyer_transaction', 'provider_transaction')
+                       .order_by('buyer_transaction_id'))
     exhaustion = []
     main_total = 0
     for refund in refunds:
@@ -347,18 +355,31 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
         raise ValidationError('加购退款的主单零收益时钟待核对') from exc
 
 
-def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
+def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, refund_as_of=None):
     """Reconcile a posted debit and refund history from their original terms."""
-    from .precise_addon import uses_cash_deposit, uses_raw_deductions, verify_mixed_refund_links
+    from .precise_addon import mixed_refund_movements, uses_cash_deposit, uses_raw_deductions, verify_mixed_refund_links
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     mixed = requires_mixed_precise_receipt(payment)
+    if refund_as_of is not None:
+        from .precise_addon_store_funding import TERMS
+
+        if not mixed or TERMS not in payment.benefit_terms or through_refund is not None:
+            raise ValidationError('经营期间的混合加购原付款待核对')
+        mixed_refund_cutoff = refund_as_of - timedelta(microseconds=1)
     if mixed:
         verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
     later_refunds = False
+    if refund_as_of is not None:
+        in_scope = mixed_refund_movements(end=refund_as_of)
+        later_refunds = refunds.exclude(in_scope).exists()
+        refunds = refunds.filter(in_scope)
+        if refunds.filter(Q(created_at__gte=refund_as_of) | Q(buyer_transaction__created_at__gte=refund_as_of)
+                          | Q(provider_transaction__created_at__gte=refund_as_of)).exists():
+            raise ValidationError('混合加购实退和原凭证跨经营截止时间')
     if through_refund is not None:
         from .points_service_payment import uses_native_payment
 
@@ -396,6 +417,9 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
                 wallet_due, _, _, gap = verify_cash_deposit_supplement(
                     refund, person, precise['wallet_or_deposit_deduction'])
                 deposit_due = gap.amount if gap else 0
+                if (gap and refund_as_of is not None
+                        and max(gap.created_at, gap.source_store_transaction.created_at) >= refund_as_of):
+                    raise ValidationError('混合加购实缴押金扣款跨经营截止时间')
             if wallet_due or deposit_due:
                 precise_supplements[refund.pk] = (wallet_due, deposit_due)
             expected_supplement = (legacy_supplement(refund.amount, deductions, wallet_due, deposit_due)
@@ -438,7 +462,7 @@ def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None):
 
             verify_main_deduction_history(intent.order, intent, main_usage)
         elif main_usage:
-            _verify_ordinary_main_deductions(payment, main_usage, mixed=mixed)
+            _verify_ordinary_main_deductions(payment, main_usage, mixed=mixed, refund_as_of=refund_as_of)
     for refund in refunds:
         customer_tx = refund.buyer_transaction
         if (refund.order_id != intent.order_id or refund.proposal.payment_id != payment.pk

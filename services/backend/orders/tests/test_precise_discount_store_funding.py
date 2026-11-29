@@ -174,13 +174,17 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_mixed_addon_after_contributing_earnings_can_complete_its_own_refund_from_wallet(self):
         self._exercise_two_mixed_addons(full=True, cross_pending='wallet')
 
+    def test_mixed_addon_roi_keeps_earlier_verified_refunds_when_later_evidence_fails(self):
+        self._exercise_two_mixed_addons(full=True, cross_pending='period')
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False)
     def _exercise_two_mixed_addons(self, *, full, cross_pending=None):
-        from console.roi_period import service_payment_cost
-        from orders.models import (GameCategory, OrderAddonPayment, OrderAddonRefundEarningDeduction,
+        from console.roi_period import period_revenue, service_payment_cost
+        from orders.models import (GameCategory, OrderAddonPayment, OrderAddonRefund, OrderAddonRefundEarningDeduction,
                                    OrderAddonRefundProposal, ServiceAddonConfiguration, ServiceAddonPriceOption)
         from orders.platform_service_fee_period import fee_period
         from orders.tests.factories import make_service
+        from users.models import PassReceiptUsageEvent
         from users.receipt_usage_sources import verify_allocations_for_read
 
         cash_tail = cross_pending == 'cash'
@@ -275,6 +279,24 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 rounds = rounds[:1]
             self.ok(self.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
                 'amount': rounds[0][2] if cross_pending else 195 if full else 450, 'coin_units_per_coin': 100}, format='json', **auth))
+            if cross_pending == 'period':
+                early_start = order.created_at - timedelta(seconds=1)
+                allocation = order.service_funding_allocations.get()
+                usage = PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id,
+                    allocation_key=f'order:{allocation.pk}', kind='ORDER_100')
+                with transaction.atomic():
+                    self.assertEqual(usage.update(source_digest='0' * 64), 1)
+                    before_first_refund = timezone.now()
+                    self.assertIn(order_id, period_revenue(early_start, before_first_refund)['invalid_order_ids'])
+                    self.assertIsNone(service_payment_cost(order, early_start, before_first_refund))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    unrelated = Order.objects.create(service=self.service, amount=0, customer_id=order.customer_id,
+                                                     customer_account_id=order.customer_account_id)
+                    OrderPointsFundingAllocation.objects.filter(pk=allocation.pk).update(service_order=unrelated)
+                    self.assertIn(order_id, period_revenue(early_start, before_first_refund)['invalid_order_ids'])
+                    self.assertIsNone(service_payment_cost(order, early_start, before_first_refund))
+                    transaction.set_rollback(True)
             for payment, amount, before, retained in rounds:
                 if follow_wallet and payment == first:
                     self.ok(self.admin.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
@@ -340,6 +362,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     self.assertEqual(released, [195, 205] if payment == first else [20])
                 self.ok(self.admin.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原单退款'}, format='json'))
                 replays.append((execute, result))
+                if cross_pending == 'period' and payment == second:
+                    early_end = timezone.now()
+                    self.assertEqual(period_revenue(early_start, early_end)['net_units'], 110)
+                    self.assertEqual(service_payment_cost(order, early_start, early_end)['provider'], 918)
             for execute, result in replays:
                 self.assertEqual(self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt'], result)
             receipt = order.service_funding_allocations.first().receipt
@@ -371,6 +397,61 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 costs = service_payment_cost(order, order.created_at - timedelta(seconds=1), order.settled_at + timedelta(seconds=1))
                 self.assertEqual((costs['provider'], costs['coin_units_per_coin']),
                                  (-12 if cash_tail else -82 if follow_wallet else 918 if inbound_only else 18, 100))
+            if cross_pending == 'period':
+                late_end = order.settled_at + timedelta(seconds=1)
+                self.assertEqual(period_revenue(early_start, early_end)['net_units'], 110)
+                self.assertEqual(service_payment_cost(order, early_start, early_end)['provider'], 918)
+                self.assertEqual(period_revenue(early_end, late_end)['net_units'], -90)
+                self.assertEqual(service_payment_cost(order, early_end, late_end)['provider'], -900)
+                with transaction.atomic():
+                    OrderAddonRefundProposal.objects.filter(pk=refund.proposal_id).update(source_plan=[])
+                    self.assertEqual(period_revenue(early_start, early_end)['net_units'], 110)
+                    self.assertEqual(service_payment_cost(order, early_start, early_end)['provider'], 918)
+                    self.assertIn(order_id, period_revenue(early_end, late_end)['invalid_order_ids'])
+                    self.assertIsNone(service_payment_cost(order, early_end, late_end))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    late_release = refund.funding_release_run.releases.get()
+                    usage = PassReceiptUsageEvent.objects.filter(state_id=late_release.allocation.receipt_id,
+                        request_key=f'precise-mixed-addon-release:{late_release.pk}')
+                    self.assertEqual(usage.update(source_digest='0' * 64), 1)
+                    self.assertEqual(period_revenue(early_start, early_end)['net_units'], 110)
+                    self.assertEqual(service_payment_cost(order, early_start, early_end)['provider'], 918)
+                    self.assertIn(order_id, period_revenue(early_end, late_end)['invalid_order_ids'])
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=refund.buyer_transaction_id).update(
+                        created_at=early_end - timedelta(microseconds=1))
+                    self.assertIn(order_id, period_revenue(early_start, early_end)['invalid_order_ids'])
+                    self.assertIsNone(service_payment_cost(order, early_start, early_end))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    seat = order.providers.get()
+                    order.providers.update(provider_business_cycle=seat.provider_business_cycle + 1)
+                    self.assertIsNone(service_payment_cost(order, early_start, early_end))
+                    transaction.set_rollback(True)
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=first.settlements.get().income_transaction_id).update(
+                        created_at=early_end - timedelta(microseconds=1))
+                    self.assertIsNone(service_payment_cost(order, early_start, early_end))
+                    transaction.set_rollback(True)
+            if cash_tail:
+                gap = refund.deposit_deficits.get()
+                movement_start = min(refund.provider_transaction.created_at, gap.source_store_transaction.created_at)
+                movement_end = refund.funding_release_run.created_at + timedelta(microseconds=1)
+                with transaction.atomic():
+                    shifted = order.settled_at + timedelta(seconds=1)
+                    OrderAddonRefund.objects.filter(pk=refund.pk).update(created_at=shifted)
+                    Transaction.objects.filter(pk=refund.buyer_transaction_id).update(created_at=shifted)
+                    self.assertIn(order_id, period_revenue(movement_start, movement_end)['invalid_order_ids'])
+                    self.assertIsNone(service_payment_cost(order, movement_start, movement_end))
+                    Transaction.objects.filter(pk=refund.provider_transaction_id).update(created_at=shifted)
+                    from orders.precise_addon_store_funding import TERMS
+
+                    OrderAddonPayment.objects.filter(pk=payment.pk).update(
+                        benefit_terms={key: value for key, value in payment.benefit_terms.items() if key != TERMS})
+                    self.assertIn(order_id, period_revenue(movement_start, movement_end)['invalid_order_ids'])
+                    transaction.set_rollback(True)
             if inbound_only:
                 with transaction.atomic():
                     Transaction.objects.filter(pk=first.settlements.get().income_transaction_id).update(

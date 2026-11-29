@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
@@ -313,6 +313,22 @@ def _principal_intent(intent):
 
 def has_other_paid_addons(payment):
     return OrderAddonPayment.objects.filter(intent__order_id=payment.intent.order_id).exclude(pk=payment.pk).exists()
+
+
+def mixed_refund_movements(*, end, start=None):
+    """A recorded refund or any of its actual movements makes it a report candidate."""
+    from wallet.models import RefundDepositDeficit
+
+    def in_period(field):
+        dates = {f'{field}__lt': end}
+        if start is not None:
+            dates[f'{field}__gte'] = start
+        return Q(**dates)
+
+    deposits = RefundDepositDeficit.objects.filter(addon_refund_id=OuterRef('pk'), source_kind='DIRECT').filter(
+        in_period('created_at') | in_period('source_store_transaction__created_at'))
+    return (in_period('created_at') | in_period('buyer_transaction__created_at')
+            | in_period('provider_transaction__created_at') | Q(Exists(deposits)))
 
 
 def verify_multi_refund_links(order, *, cutoff=None):
