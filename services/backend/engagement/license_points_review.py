@@ -29,6 +29,28 @@ def _verify_review(review):
     return review
 
 
+def _vip_prerequisite(decision, outcome):
+    evidence = decision.license_evidence
+    if outcome == 'ALLOW' and isinstance(evidence, dict) and evidence.get('reason') == 'VIP_GROWTH_UNKNOWN':
+        from .models import LicenseRefundVipReview
+
+        review = LicenseRefundVipReview.objects.filter(decision_id=evidence.get('vip_decision_id'),
+            decision__order_id=decision.order_id, decision__account_id=decision.account_id,
+            decision__business_cycle=decision.order.business_cycle, outcome='ALLOW').first()
+        if not review:
+            raise ValidationError('请先核对该笔消费的会员成长授权')
+        return review
+
+
+def verify_review_receipt(review):
+    decision = review.decision
+    if (decision.account_id != decision.order.customer_account_id
+            or decision.event_key != f'order:{decision.order_id}:points'):
+        raise ValidationError('原积分核对归属待核对')
+    _vip_prerequisite(decision, review.outcome)
+    return _verify_review(review)
+
+
 def _principal(order, decision):
     """Return paid, refunded and payment-time points factor from order evidence."""
     if order.funding_terms is not None:
@@ -215,15 +237,7 @@ def resolve_locked(decision_id, *, request_id, actor_id, outcome, reason):
         raise ValidationError('待核对记录不存在')
     order = Order.objects.select_for_update().get(pk=decision.order_id)
     decision = LicenseConsumptionPointsDecision.objects.select_for_update().get(pk=decision_id)
-    vip_review = None
-    if (outcome == 'ALLOW' and isinstance(decision.license_evidence, dict)
-            and decision.license_evidence.get('reason') == 'VIP_GROWTH_UNKNOWN'):
-        from .models import LicenseRefundVipReview
-        vip_review = LicenseRefundVipReview.objects.filter(
-                decision_id=decision.license_evidence.get('vip_decision_id'), decision__order=order,
-                outcome='ALLOW').first()
-        if not vip_review:
-            raise ValidationError('请先核对该笔消费的会员成长授权')
+    vip_review = _vip_prerequisite(decision, outcome)
     existing = LicenseConsumptionPointsReview.objects.select_for_update().filter(decision=decision).first()
     if existing:
         if (existing.request_id != request_id or existing.outcome != outcome or existing.reason != reason):

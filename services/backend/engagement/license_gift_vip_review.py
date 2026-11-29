@@ -6,6 +6,24 @@ from stores.db import transaction
 from .models import ConsumptionConfirmation, LicenseGiftVipDecision, LicenseGiftVipReview
 
 
+def verify_review_receipt(review):
+    from .license_review_gate import verify_vip_review_scope
+
+    decision = verify_vip_review_scope(review)
+    order = decision.order
+    refunded_at_review = (order.refund_records.filter(created_at__lte=review.reviewed_at)
+                          .aggregate(total=Sum('amount'))['total'] or 0)
+    if (not order.is_gift_snapshot or decision.paid_units != order.amount
+            or not 0 <= review.refunded_units == refunded_at_review <= decision.paid_units):
+        raise ValidationError('原礼物会员核对凭证待核对')
+    if review.vip_applied and (review.refunded_units == decision.paid_units
+            or not ConsumptionConfirmation.objects.filter(order_id=decision.order_id, account_id=decision.account_id,
+                business_cycle=decision.business_cycle, amount=decision.paid_units,
+                confirmed_at=decision.decided_at).exists()):
+        raise ValidationError('礼物原会员成长入账待核对')
+    return review
+
+
 def resolve_locked(decision_id, *, request_id, actor_id, outcome, reason):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('礼物会员核对须在门店事务内执行')

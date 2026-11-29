@@ -8,7 +8,8 @@ from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from console.pagination import ConsolePagination
-from engagement.models import LicenseConsumptionPointsDecision
+from engagement.license_review_gate import resolve_with_wallet_gate
+from engagement.models import LicenseAddonBenefitsReview, LicenseConsumptionPointsDecision, LicenseConsumptionPointsReview
 from .context import store_context
 from .models import Store
 from .platform_license_views import _PlatformLicenseBase, _response
@@ -149,7 +150,7 @@ class PlatformLicenseAddonResolutionView(_PlatformLicenseBase):
         from .platform_accounts import AccountChangeError, _locked_actor
         from .models import PlatformAuditEvent
         from .db import transaction as tenant_transaction
-        from engagement.license_addon_review import resolve_locked
+        from engagement.license_addon_review import resolve_locked, verify_review_receipt
         try:
             with control_transaction.atomic(using='default'):
                 actor = _locked_actor(request.auth)
@@ -160,8 +161,10 @@ class PlatformLicenseAddonResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
-                    review = resolve_locked(consumption_id, request_id=request_id, actor_id=actor.pk,
-                        vip_outcome=request.data['vip_outcome'], points_outcome=request.data['points_outcome'],
+                    reviews = LicenseAddonBenefitsReview.objects.filter(consumption_id=consumption_id)
+                    review = resolve_with_wallet_gate(resolve_locked, consumption_id, reviews, verify_review_receipt,
+                        request_id=request_id, actor_id=actor.pk,
+                        vip_outcome=request.data['vip_outcome'] or '', points_outcome=request.data['points_outcome'] or '',
                         reason=request.data['reason'].strip())
                     result = {'id': review.pk, 'consumption_id': review.consumption_id,
                         'vip_outcome': review.vip_outcome or None, 'points_outcome': review.points_outcome or None,
@@ -204,7 +207,7 @@ class PlatformLicensePointsResolutionView(_PlatformLicenseBase):
         from .platform_accounts import AccountChangeError, _locked_actor
         from .models import PlatformAuditEvent
         from .db import transaction as tenant_transaction
-        from engagement.license_points_review import resolve_locked
+        from engagement.license_points_review import resolve_locked, verify_review_receipt
         try:
             with control_transaction.atomic(using='default'):
                 actor = _locked_actor(request.auth)
@@ -215,7 +218,9 @@ class PlatformLicensePointsResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
-                    review = resolve_locked(decision_id, request_id=request_id, actor_id=actor.pk,
+                    reviews = LicenseConsumptionPointsReview.objects.filter(decision_id=decision_id)
+                    review = resolve_with_wallet_gate(resolve_locked, decision_id, reviews, verify_review_receipt,
+                        request_id=request_id, actor_id=actor.pk,
                         outcome=request.data['outcome'], reason=request.data['reason'].strip())
                     result = {'id': review.pk, 'decision_id': review.decision_id, 'order_id': review.decision.order_id,
                               'outcome': review.outcome, 'awarded_points_hundredths': review.awarded_points,

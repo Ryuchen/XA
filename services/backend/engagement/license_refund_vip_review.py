@@ -50,6 +50,17 @@ def record_deferred_points(order, decision, *, principal, terms, points_enabled,
                           'points_evidence': evidence, 'vip_decision_id': decision.pk})
 
 
+def verify_review_receipt(review):
+    from .license_review_gate import verify_vip_review_scope
+
+    decision = verify_vip_review_scope(review)
+    if (decision.outcome != 'UNKNOWN' or not 0 <= decision.refunded_units <= decision.paid_units
+            or (review.vip_applied and (not decision.payment_vip_enabled or not decision.confirmation_vip_enabled
+                                        or decision.refunded_units == decision.paid_units))):
+        raise ValidationError('原主单会员核对凭证待核对')
+    return review
+
+
 def resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batch_verify=False):
     """Record a platform review; original UNKNOWN evidence remains immutable."""
     if not transaction.get_connection().in_atomic_block:

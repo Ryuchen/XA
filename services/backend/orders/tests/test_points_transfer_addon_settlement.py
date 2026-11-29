@@ -1332,11 +1332,20 @@ class PointsTransferAddonSettlementTest(TestCase):
                     self.assertEqual(audit.detail['original_actor_id'], str(supervisor.pk))
                 if defer_vip:
                     from django.db.models import QuerySet
+                    from wallet.book_write_gate import WalletBookWritePaused
                     from wallet.services import get_wallet
 
+                    with patch('engagement.license_review_gate.admit_wallet_write', side_effect=WalletBookWritePaused()):
+                        paused = self.client.post(resolve_url, body, format='json', HTTP_AUTHORIZATION='Bearer ' + supervisor_token)
+                    self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
                     with patch('stores.license_benefits.check_new_benefits', return_value=('DENY', {'status': 'EXPIRED'})):
                         response = self.client.post(resolve_url, body, format='json', HTTP_AUTHORIZATION='Bearer ' + supervisor_token)
                         self.assertTrue(response.data['data']['vip_recalculation_pending'])
+                        with (patch('engagement.license_review_gate.admit_wallet_write', side_effect=WalletBookWritePaused()),
+                              patch('wallet.services.get_wallet', side_effect=AssertionError('paused replay may not touch the wallet'))):
+                            replay = self.client.post(resolve_url, body, format='json', HTTP_AUTHORIZATION='Bearer ' + supervisor_token)
+                        self.assertEqual(replay.data, response.data)
                         select_for_update = QuerySet.select_for_update
 
                         def check_lock_order(rows, *args, **kwargs):

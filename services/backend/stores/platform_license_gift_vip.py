@@ -4,6 +4,8 @@ from uuid import UUID
 from django.db import DatabaseError, transaction as control_transaction
 from rest_framework.exceptions import ValidationError
 from console.pagination import ConsolePagination
+from engagement.license_review_gate import resolve_with_wallet_gate
+from engagement.models import LicenseGiftVipReview
 from .context import store_context
 from .models import PlatformAccount, PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -75,7 +77,7 @@ class PlatformGiftVipResolutionView(_PlatformLicenseBase):
         except (ValueError, TypeError, AttributeError):
             return _response({'code': 400, 'msg': '请求编号无效'}, 400)
         from .db import transaction as tenant_transaction
-        from engagement.license_gift_vip_review import resolve_locked
+        from engagement.license_gift_vip_review import resolve_locked, verify_review_receipt
         try:
             with control_transaction.atomic(using='default'):
                 actor = _locked_actor(request.auth)
@@ -86,8 +88,9 @@ class PlatformGiftVipResolutionView(_PlatformLicenseBase):
                 if not store_connection_ready(store):
                     return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
-                    review = resolve_locked(decision_id, request_id=request_id, actor_id=actor.pk,
-                                            outcome=data['outcome'], reason=data['reason'].strip())
+                    reviews = LicenseGiftVipReview.objects.filter(decision_id=decision_id)
+                    review = resolve_with_wallet_gate(resolve_locked, decision_id, reviews, verify_review_receipt,
+                        request_id=request_id, actor_id=actor.pk, outcome=data['outcome'], reason=data['reason'].strip())
                     result = {'id': review.pk, 'decision_id': decision_id, 'order_id': review.decision.order_id,
                               **_detail(review), 'vip_recalculation_pending': review.vip_recalculation_pending}
                 target = f'{store.pk}:{decision_id}'

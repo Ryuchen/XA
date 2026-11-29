@@ -684,14 +684,22 @@ class LicenseConsumptionPointsTests(TestCase):
     def _assert_pending_vip_review_lock_order(self, decision, model, endpoint):
         from django.db.models import QuerySet
         from uuid import uuid4
+        from wallet.book_write_gate import WalletBookWritePaused
         from wallet.services import get_wallet
 
         url = f'/api/admin/platform/store-management/{self.second.pk}/{endpoint}/{decision.pk}/resolve'
         body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'reason': '按原时点核对 VIP 权限'}
+        with patch('engagement.license_review_gate.admit_wallet_write', side_effect=WalletBookWritePaused()):
+            paused = self.platform.post(url, body, format='json')
+        self.assertEqual((paused.status_code, paused.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
         with patch('stores.license_benefits.check_new_benefits', return_value=('DENY', {'status': 'EXPIRED'})):
             first = self.platform.post(url, body, format='json')
         self.assertEqual(first.status_code, 200, first.data)
         self.assertTrue(first.data['data']['vip_recalculation_pending'])
+        with (patch('engagement.license_review_gate.admit_wallet_write', side_effect=WalletBookWritePaused()),
+              patch('wallet.services.get_wallet', side_effect=AssertionError('paused replay may not touch the wallet'))):
+            replay = self.platform.post(url, body, format='json')
+        self.assertEqual(replay.data, first.data)
         select_for_update = QuerySet.select_for_update
         locked_reviews = []
 
@@ -1228,6 +1236,106 @@ class LicensePointsReviewMySQLTests(TransactionTestCase):
             from stores.models import StoreDomain
             for store, host in ((self.first, 'sl.esports.club'), (self.second, 'xa.esports.club')):
                 StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    def test_manual_gift_vip_review_recovers_original_audit_during_wallet_pause(self):
+        from uuid import uuid4
+        from engagement.models import LicenseGiftVipReview
+        from stores.models import PlatformAuditEvent
+        from stores.platform_license_gift_vip import ACTION
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        decision = self._create_gift_vip_outage_decision()
+        path = f'/api/admin/platform/store-management/{self.second.pk}/license-gift-vip-review/{decision.pk}/resolve'
+        body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'reason': '按原礼物时点核对'}
+        audits = PlatformAuditEvent.objects.using('default').filter(action=ACTION, target_store_slug=self.second.slug)
+        with store_context(self.second), override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.assertTrue(pause_wallet_writes('manual-gift-review-new'))
+            blocked = self.platform.post(path, body, format='json')
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+            self.assertFalse(LicenseGiftVipReview.objects.filter(decision=decision).exists())
+            self.assertFalse(ConsumptionConfirmation.objects.filter(order_id=decision.order_id).exists())
+            self.assertFalse(audits.exists())
+            self.assertTrue(resume_wallet_writes('manual-gift-review-new', expected_coin_units=self.wallet.coin_units_per_coin))
+
+            with (patch('stores.license_benefits.check_new_benefits', return_value=('DENY', {'status': 'EXPIRED'})),
+                  patch('stores.models.PlatformAuditEvent.objects.create', side_effect=DatabaseError('isolated audit failure'))):
+                unconfirmed = self.platform.post(path, body, format='json')
+            self.assertEqual(unconfirmed.status_code, 503, unconfirmed.data)
+            review = LicenseGiftVipReview.objects.get(decision=decision)
+            self.assertTrue(review.vip_recalculation_pending)
+            self.assertFalse(audits.exists())
+
+            self.assertTrue(pause_wallet_writes('manual-gift-review-replay'))
+            with transaction.atomic():
+                LicenseGiftVipReview.objects.filter(pk=review.pk).update(refunded_units=1)
+                unknown = self.platform.post(path, body, format='json')
+                self.assertEqual(unknown.status_code, 409, unknown.data)
+                self.assertFalse(audits.exists())
+                transaction.set_rollback(True)
+            with patch('wallet.services.get_wallet', side_effect=AssertionError('paused replay may not touch the wallet')):
+                replay = self.platform.post(path, body, format='json')
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertEqual(replay.data['data']['id'], review.pk)
+            self.assertTrue(replay.data['data']['vip_recalculation_pending'])
+            audit = audits.get()
+            self.assertEqual(audit.detail['original_actor_id'], str(review.platform_actor_id))
+            conflict = self.platform.post(path, {**body, 'reason': '不同依据'}, format='json')
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+            self.assertTrue(resume_wallet_writes('manual-gift-review-replay', expected_coin_units=self.wallet.coin_units_per_coin))
+            resumed = self.platform.post(path, body, format='json')
+            self.assertEqual(resumed.status_code, 200, resumed.data)
+            self.assertEqual(resumed.data['data']['id'], review.pk)
+            self.assertFalse(resumed.data['data']['vip_recalculation_pending'])
+            self.assertEqual(audits.count(), 1)
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    def test_manual_points_review_checks_original_award_during_wallet_pause(self):
+        from uuid import uuid4
+        from engagement.models import LicenseConsumptionPointsReview
+        from orders.models import ServiceCategory
+        from orders.tests.factories import make_service
+        from stores.license_benefits import check_new_benefits
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+
+        def points_outage(feature=None):
+            return ('UNKNOWN', {'status': 'CONTROL_UNAVAILABLE'}) if feature is None else check_new_benefits(feature)
+
+        with store_context(self.second):
+            category = ServiceCategory.objects.create(name='消费积分核对礼物', is_gift=True)
+            gift = make_service(price=100, service_category=category)
+            with patch('stores.license_benefits.check_new_benefits', side_effect=points_outage):
+                paid = self.boss.post('/api/orders/gifts/send/', {'gift_service_id': gift.pk,
+                    'provider_id': self.provider.pk, 'quantity': 1, 'expected_amount': 100,
+                    'client_request_id': str(uuid4())}, format='json')
+            self.assertEqual(paid.status_code, 200, paid.data)
+            decision = LicenseConsumptionPointsDecision.objects.get(order_id=paid.data['data']['id'], outcome='UNKNOWN')
+            path = f'/api/admin/platform/store-management/{self.second.pk}/license-points-review/{decision.pk}/resolve'
+            body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'reason': '核对已实付礼物积分'}
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('manual-points-review-new'))
+                blocked = self.platform.post(path, body, format='json')
+                self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
+                                 (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+                self.assertFalse(LicenseConsumptionPointsReview.objects.filter(decision=decision).exists())
+                self.assertTrue(resume_wallet_writes('manual-points-review-new', expected_coin_units=self.wallet.coin_units_per_coin))
+                approved = self.platform.post(path, body, format='json')
+                self.assertEqual(approved.status_code, 200, approved.data)
+                self.assertEqual(approved.data['data']['awarded_points_hundredths'], decision.points_amount)
+                review = LicenseConsumptionPointsReview.objects.get(decision=decision)
+                self.assertTrue(pause_wallet_writes('manual-points-review-replay'))
+                self.assertEqual(self.platform.post(path, body, format='json').data, approved.data)
+                with transaction.atomic():
+                    PointLedger.objects.filter(pk=review.points_ledger_id).update(amount=decision.points_amount + 1)
+                    unknown = self.platform.post(path, body, format='json')
+                    self.assertEqual(unknown.status_code, 409, unknown.data)
+                    transaction.set_rollback(True)
+                self.assertEqual(PointLedger.objects.filter(order_id=decision.order_id, kind='LICENSE_REVIEW_AWARD').count(), 1)
 
     @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
     def test_deferred_vip_respects_wallet_pause_before_and_between_transactions(self):

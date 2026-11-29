@@ -21,6 +21,16 @@ def _verify(review):
     return review
 
 
+def verify_review_receipt(review):
+    consumption = review.consumption
+    intent = consumption.payment.intent
+    if (consumption.account_id != intent.buyer_id or intent.buyer_id != intent.order.customer_account_id
+            or consumption.business_cycle != intent.order.business_cycle
+            or (review.vip_recalculation_pending and not review.vip_applied)):
+        raise ValidationError('加购权益核对归属或重算记录待核对')
+    return _verify(review)
+
+
 def _facts(consumption):
     payment, terms = consumption.payment, consumption.payment.benefit_terms
     decisions = consumption.license_decisions
