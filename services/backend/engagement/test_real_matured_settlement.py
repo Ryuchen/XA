@@ -1415,7 +1415,9 @@ class MaturedSettlementRealTest(APITestCase):
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
             'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
         })
-        self.service.price, self.service.commission_rate = (550 if signed_discount else 300), 7
+        signed_mixed = signed_discount and not pure_principal
+        self.service.price = 550 if signed_discount else 300
+        self.service.commission_rate = 17 if signed_mixed else 7
         if fixed_commission is not None:
             self.service.commission_type = 'FIXED'
             self.service.commission_override = True
@@ -1429,8 +1431,13 @@ class MaturedSettlementRealTest(APITestCase):
         buyer = get_wallet(account=account, user=self.boss)
         original_balance = 6200 if signed_discount else 4000 if pure_principal else 3100
         Wallet.objects.filter(pk=buyer.pk).update(coin_units_per_coin=100, balance=original_balance)
-        lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', original_balance - 1 if pure_principal else 2799)]
-        if not pure_principal:
+        if signed_mixed:
+            lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', 5499), ('gift', 'GIFT', 400),
+                    ('compensation', 'COMPENSATION', 300)]
+        elif pure_principal:
+            lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', original_balance - 1)]
+        else:
+            lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', 2799)]
             lots.extend([('gift', 'GIFT', 200), ('compensation', 'COMPENSATION', 100)])
         for source, kind, amount in lots:
             PointFundingLot.objects.create(account=account, source_key=f'mixed-precise-{source}',
@@ -1463,6 +1470,22 @@ class MaturedSettlementRealTest(APITestCase):
             option = next(item for item in options if (item['coupon_id'], item['promotion_id']) == (coupon.pk, promotion.pk))
             payload.update(discount_selection_token=option['selection_token'], expected_amount=5200,
                            client_request_id='precise-discount-negotiation-payment')
+            if signed_mixed:
+                payload.update(gift_balance_amount=300, compensation_balance_amount=200)
+                quote = self.ok(self.client.post('/api/orders/quote/', payload, format='json'))
+                self.assertEqual((quote['amount'], quote['coin_units_per_coin'], quote['balance_sufficient']),
+                                 (5200, 100, True))
+                shortfall = {**payload, 'gift_balance_amount': 400, 'compensation_balance_amount': 300}
+                blocked_quote = self.ok(self.client.post('/api/orders/quote/', shortfall, format='json'))
+                self.assertFalse(blocked_quote['balance_sufficient'])
+                self.assertIn('本金不足', blocked_quote['funding_error'])
+                rejected = self.client.post('/api/orders/create/', shortfall, format='json')
+                self.assertEqual((rejected.status_code, rejected.data['errorCode']), (409, 'WALLET_PAYMENT_UNAVAILABLE'))
+                self.assertFalse(Order.objects.exists())
+                coupon.refresh_from_db()
+                self.assertEqual((coupon.status, coupon.order_id), ('UNUSED', None))
+                buyer.refresh_from_db()
+                self.assertEqual(buyer.balance, 6200)
             result = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
             return Order.objects.get(pk=result['id']), buyer, provider, shop
         quote = self.ok(self.client.post('/api/orders/quote/', payload, format='json'))
@@ -1489,6 +1512,102 @@ class MaturedSettlementRealTest(APITestCase):
         repeated = self.client.post('/api/orders/create/', payload, format='json')
         self.assertEqual(repeated.data['fundResult']['data'], result)
         return order, buyer, provider, shop
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_signed_mixed_discount_settles_from_original_principal_and_accrues_on_original_price(self):
+        from engagement.models import PointLedger
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, buyer, provider, shop = self._buy_precise_mixed_service(signed_discount=True)
+        rows = order.funding_allocations.order_by('pk')
+        self.assertEqual(list(rows.values_list('kind', 'amount')),
+                         [('PREPAID', 1), ('PREPAID', 4699), ('GIFT', 300), ('COMPENSATION', 200)])
+        self.finish(order)
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        for wallet in (buyer, provider, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((buyer.balance, provider.balance, shop.balance), (1000, 4565, 135))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -5200, 100), ('INCOME', 4565, 100), ('SHOP_INCOME', 135, 100)])
+        self.assertEqual(PointLedger.objects.get(event_key=f'order:{order.pk}:points').amount, 470)
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 55)
+        with transaction.atomic():
+            rows.filter(kind='GIFT').update(refunded_amount=1)
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            transaction.set_rollback(True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_signed_mixed_discount_full_prestart_refund_restores_every_lot_and_coupon(self):
+        from console.payroll_refund_performance import verify_refund_wallet_event
+        from console.roi_period import period_revenue
+        from coupons.models import UserCoupon
+        from engagement.models import PointLedger
+        from orders.legacy_funding_refunds import PRECISE_EVIDENCE_KEY
+        from rest_framework.exceptions import ValidationError
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, buyer, provider, shop = self._buy_precise_mixed_service(signed_discount=True)
+        coupon = order.used_coupons.get()
+        self.login(self.admin)
+        path = f'/api/admin/orders/{order.pk}'
+        preview = self.ok(self.client.get(f'{path}/refund-preview/'))
+        self.assertEqual((preview['wallet_credit_amount'], preview['wallet_coin_units_per_coin']), (5200, 100))
+        payload = {'reason': '隔离混合优惠全退', 'plan_token': preview['plan_token'],
+                   'client_request_id': 'precise-mixed-discount-full-refund'}
+        initial = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        replay = self.ok(self.client.post(f'{path}/refund/', payload, format='json'))
+        self.assertEqual(initial['refund_summary'], replay['refund_summary'])
+        self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('refunded_amount', 'lot__remaining')),
+                         [(1, 1), (4699, 5499), (300, 400), (200, 300)])
+        for wallet in (buyer, provider, shop):
+            wallet.refresh_from_db()
+        self.assertEqual((buyer.balance, provider.balance, shop.balance), (6200, 0, 0))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                         [('PAY', -5200, 100), ('REFUND', 5200, 100)])
+        coupon.refresh_from_db()
+        self.assertEqual((coupon.order_id, coupon.status), (None, UserCoupon.Status.UNUSED))
+        self.assertFalse(PointLedger.objects.filter(order=order).exists())
+        fee = self._platform_service_fee_detail(order)
+        self.assertEqual((fee['status'], fee['fee_coin_hundredths']), ('NOT_DUE', 0))
+        order.refresh_from_db()
+        refund = order.refund_records.get()
+        credit = verify_refund_wallet_event(refund)
+        self.assertEqual(credit.pk, refund.customer_transaction_id)
+        effects = refund.benefit_effects
+        for corrupt in ({**effects, 'order_coupon_results': []},
+                        {key: value for key, value in effects.items() if key != PRECISE_EVIDENCE_KEY}):
+            with transaction.atomic():
+                type(refund).objects.filter(pk=refund.pk).update(benefit_effects=corrupt)
+                refund.refresh_from_db()
+                with self.assertRaises(ValidationError):
+                    verify_refund_wallet_event(refund)
+                period = period_revenue(credit.created_at, credit.created_at + timedelta(seconds=1))
+                self.assertIn(order.pk, period['invalid_order_ids'])
+                self.login(self.boss)
+                record = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))['refund_summary']['records'][0]
+                self.assertIsNone(record['wallet_credit'])
+                self.assertIsNone(record['coupon_results'])
+                transaction.set_rollback(True)
+
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_signed_mixed_discount_first_negotiation_refunds_only_original_principal(self):
+        self.exercise_precise_discount_refund(selected=True, mixed=True)
 
     @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
                        PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
@@ -1536,7 +1655,7 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_signed_discount_full_selected_refund_uses_verified_cash_deposit(self):
         self.exercise_precise_discount_refund(selected=True, full=True, cash=True)
 
-    def exercise_precise_discount_refund(self, *, selected=False, full=False, cash=False):
+    def exercise_precise_discount_refund(self, *, selected=False, full=False, cash=False, mixed=False):
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import period_revenue
         from coupons.models import UserCoupon
@@ -1555,7 +1674,7 @@ class MaturedSettlementRealTest(APITestCase):
                 'amount': profile.effective_deposit_required, 'reason': '隔离测试线下押金', 'reference': 'DISCOUNT-FULL-DEP',
                 'client_request_id': 'discount-full-deposit-receipt',
             }, format='json'))
-        order, buyer, provider_wallet, _ = self._buy_precise_mixed_service(pure_principal=True, signed_discount=True)
+        order, buyer, provider_wallet, _ = self._buy_precise_mixed_service(pure_principal=not mixed, signed_discount=True)
         self.assertEqual(order.funding_terms is not None, selected)
         coupon = order.used_coupons.get()
         path = f'/api/orders/orders/{order.pk}/'
@@ -1569,11 +1688,18 @@ class MaturedSettlementRealTest(APITestCase):
         }, format='json'))
         case_path = f'/api/admin/aftersales/{case["id"]}/'
         refund_amount = 5200 if full else 500
-        retained = 0 if full else 4615
+        original_provider_income = 4565 if mixed else 5115
+        shop_income = 135 if mixed else 85
+        retained = 0 if full else original_provider_income - refund_amount
+        if mixed:
+            unavailable = self.client.get(case_path + 'negotiation-preview/',
+                                          {'refund_units': 5200, 'coin_units_per_coin': 100})
+            self.assertEqual(unavailable.status_code, 400, unavailable.data)
+            self.assertFalse(order.refund_records.exists())
         query = {'refund_units': refund_amount, 'coin_units_per_coin': 100}
         preview = self.ok(self.client.get(case_path + 'negotiation-preview/', query))
         self.assertEqual((preview['provider_terms'][0]['original_income_units'],
-                          preview['provider_terms'][0]['retained_units']), (5115, retained))
+                          preview['provider_terms'][0]['retained_units']), (original_provider_income, retained))
         proposal = self.ok(self.client.post(case_path + 'negotiation-proposal/', {
             **query, 'request_id': 'propose-signed-discount', 'expected_version': 0, 'explanation': '按实退店币承担',
             'provider_terms': [{'account_id': provider_id, 'retained_units': retained}],
@@ -1611,7 +1737,9 @@ class MaturedSettlementRealTest(APITestCase):
         buyer.refresh_from_db()
         self.assertEqual(buyer.balance, 1000 + refund_amount)
         sources = order.funding_allocations.order_by('pk') if selected else order.default_points_snapshot.sources.order_by('pk')
-        self.assertEqual(list(sources.values_list('amount', 'refunded_amount')), [(1, 1), (5199, refund_amount - 1)])
+        expected_sources = ([(1, 1), (4699, refund_amount - 1), (300, 0), (200, 0)]
+                            if mixed else [(1, 1), (5199, refund_amount - 1)])
+        self.assertEqual(list(sources.values_list('amount', 'refunded_amount')), expected_sources)
         coupon.refresh_from_db()
         self.assertEqual((coupon.status, coupon.order_id), (UserCoupon.Status.UNUSED, None) if full
                          else (UserCoupon.Status.USED, order.pk))
@@ -1631,7 +1759,17 @@ class MaturedSettlementRealTest(APITestCase):
             profile.refresh_from_db()
             self.assertEqual(profile.deposit_paid_hundredths, profile.effective_deposit_required * 10 - 51)
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
-                         [('PAY', -5200, 100), ('REFUND', refund_amount, 100), *expected_provider, ('SHOP_INCOME', 85, 100)])
+                         [('PAY', -5200, 100), ('REFUND', refund_amount, 100), *expected_provider,
+                          ('SHOP_INCOME', shop_income, 100)])
+        if mixed:
+            from console.roi_period import ordinary_negotiation_cost
+            from engagement.models import PointLedger
+
+            self.assertEqual(PointLedger.objects.get(event_key=f'order:{order.pk}:points').amount, 420)
+            paid_at = order.precise_settlement.payment.created_at
+            credit_at = refund.customer_transaction.created_at
+            payment_cost = ordinary_negotiation_cost(order, paid_at, credit_at)
+            self.assertEqual((payment_cost['provider'], payment_cost['gift_compensation']), (4565, 50))
         fee = order.platform_service_fees.get()
         fee_amount = 0 if full else 50
         self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths, fee.status),
@@ -1649,6 +1787,17 @@ class MaturedSettlementRealTest(APITestCase):
                 'orders.referral_refund_lifecycle.admit_wallet_write') as admit:
             self.assertEqual(self.ok(self.client.post(execution_path, body, format='json')), reply)
             admit.assert_not_called()
+            if mixed:
+                from orders.models import NegotiationProposal
+
+                with transaction.atomic():
+                    original = NegotiationProposal.objects.get(pk=proposal['id'])
+                    NegotiationProposal.objects.filter(pk=original.pk).update(
+                        precise_basis={**original.precise_basis, 'selected_principal': [2]})
+                    unavailable = self.client.post(execution_path, body, format='json')
+                    self.assertEqual(unavailable.status_code, 400, unavailable.data)
+                    admit.assert_not_called()
+                    transaction.set_rollback(True)
         with transaction.atomic():
             plan = order.precise_settlement
             type(plan).objects.filter(pk=plan.pk).update(discount_terms=None)

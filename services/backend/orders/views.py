@@ -1015,8 +1015,11 @@ class CreateOrderView(APIView):
                                      'msg': '请按当前钱包记账单位确认优惠订单金额'}, status=409)
                 try:
                     entitlement = checkout_entitlement(data, profiles)
-                    principal = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
-                    if gift_balance_amount or compensation_balance_amount or principal < entitlement:
+                    if (gift_balance_amount or compensation_balance_amount) and not (funding_allocated and not mixed_unavailable):
+                        raise SettlementError('本单的赠送和赔付资金来源待核对')
+                    principal = convert_coin_units(amount - gift_balance_amount - compensation_balance_amount,
+                                                   LEGACY_COIN_UNITS, units)
+                    if principal < entitlement:
                         raise SettlementError('本单须有足以覆盖原陪玩收益的本金')
                 except SettlementError as exc:
                     return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE', 'msg': str(exc)}, status=409)

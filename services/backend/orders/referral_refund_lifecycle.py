@@ -31,13 +31,19 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
             return None
         with transaction.atomic():
             order, case = _lock_case(case_id)
-            if (case.addon_payment_id or NegotiationFollowupLink.objects.filter(order=order).exists()
-                    or order.funding_allocations.exclude(kind='PREPAID').exists()):
+            if case.addon_payment_id or NegotiationFollowupLink.objects.filter(order=order).exists():
                 return None
             lock_existing_order_money()
             receipt = receipts.select_for_update().first()
             if not receipt:
                 return None
+            basis = receipt.proposal.precise_basis
+            if order.funding_allocations.exclude(kind='PREPAID').exists():
+                if not isinstance(basis, dict) or not basis.get('ordinary_discount'):
+                    return None
+                selected = basis.get('selected_principal')
+                if not basis.get('partial_refund') or not isinstance(selected, dict) or selected.get('version') != 2:
+                    raise ValidationError('原混合资金优惠协商退款凭证待核对')
             legacy = receipt.proposal.precise_basis is None
             if legacy and not supports_original_order(order):
                 return None

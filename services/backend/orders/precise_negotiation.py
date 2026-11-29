@@ -176,7 +176,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
         sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
-                                                   allow_mixed=partial and not (fixed or discounted))
+                                                   allow_mixed=partial and not fixed)
         principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
         if requested_hundredths > principal:
             raise ValidationError('百分位协商实退金额超过原本金')

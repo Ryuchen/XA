@@ -195,6 +195,7 @@ def period_revenue(start, end):
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
+    from orders.precise_discount import verify_prestart_return
     from orders.precise_negotiation import (
         requires_discount_refund_proof, requires_fixed_refund_proof, requires_selected_principal_refund_proof,
         requires_vip_renewal_refund_proof, verified_precise_refund_credit,
@@ -208,6 +209,11 @@ def period_revenue(start, end):
     cutover_points_ids = points_cutover_refund_ids(historical_refunds)
     bad_cutover_points = set()
     for row in historical_refunds:
+        if not row.order.in_service_at:
+            try:
+                verify_prestart_return(row.order, row)
+            except SettlementError:
+                invalid.add(row.order_id)
         if row.pk in cutover_points_ids:
             try:
                 with transaction.atomic():

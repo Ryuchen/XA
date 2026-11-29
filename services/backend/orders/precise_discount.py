@@ -4,7 +4,7 @@ from django.core import signing
 from rest_framework.exceptions import ValidationError
 
 from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
-from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
+from engagement.selected_funding_precision import fingerprint_rows, verified_source_rows, verify_principal_for_negotiation
 from stores.context import current_store
 from wallet.deposit_amounts import precise_cash_deposit_ready
 from wallet.models import Transaction, Wallet, get_platform_wallet
@@ -19,6 +19,11 @@ from .settlement import SettlementError, compute_provider_income
 
 SALT = 'orders.precise-discount.v1'
 PRICE_FIELDS = ('original_amount', 'boss_discount', 'promo_discount', 'coupon_discount', 'amount')
+
+
+def _original_principal(sources):
+    # Default and explicit source snapshots both end with the kind and amount.
+    return sum(row[-1] for row in sources if row[-2] == 'PREPAID')
 
 
 def requires_proof(order, plan):
@@ -71,7 +76,7 @@ def verify_commission(data, service, profile, promotion):
         raise SettlementError('抽成规则已变化，请刷新后重新确认')
 
 
-def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, released_at=None):
+def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=False, released_at=None):
     from .models import OrderStatusLog
 
     if not isinstance(token, str):
@@ -108,7 +113,13 @@ def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, relea
         raise SettlementError('百分位优惠订单的原价格或原陪玩待核对')
     try:
         if order.funding_terms is not None:
-            original_sources = fingerprint_rows(verify_principal_for_negotiation(order, payment, returned=returned))
+            if full:
+                rows = verified_source_rows(order, payment, fully_refunded=True)
+                if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in rows):
+                    raise ValidationError('百分位原付款批次单位待核对')
+            else:
+                rows = verify_principal_for_negotiation(order, payment, returned=returned, allow_mixed=True)
+            original_sources = fingerprint_rows(rows)
         else:
             snapshot = verify_default_principal_posting(order, payment.wallet)
             sources = verified_sources(order, snapshot, lock=False)
@@ -128,7 +139,7 @@ def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, relea
         raise SettlementError('百分位优惠订单的原本金待核对') from exc
     base = convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     income = compute_provider_income(base, commission_rate=assignment.commission_rate)
-    if income > -payment.amount:
+    if income > _original_principal(original_sources):
         raise SettlementError('折扣超过原门店抽成，原本金不足以覆盖陪玩收益')
     return {'version': 1, 'store': store.slug, 'payment_id': payment.pk, 'buyer_account_id': order.customer_account_id,
             'buyer_cycle': order.business_cycle, 'quote': token, 'coupon': coupon_facts, 'assignment_id': assignment.pk,
@@ -153,7 +164,7 @@ def capture_terms(order, payment, assignment, token, coupon):
     income = facts['provider_coin_hundredths']
     if any(not wallet or not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS
            or wallet.balance + credit > coin_amount_limit(COIN_HUNDREDTHS)
-           for wallet, credit in ((recipient, income), (shop, facts['paid_coin_hundredths'] - income))):
+           for wallet, credit in ((recipient, income), (shop, _original_principal(facts['sources']) - income))):
         raise SettlementError('百分位优惠订单的收款钱包金额或单位待核对')
     return {**facts, 'signature': signing.dumps(facts, salt=SALT, compress=True)}
 
@@ -177,9 +188,9 @@ def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False):
     released_at = (execution.accepted_at if execution and execution.termination_processed_at
                    and execution.completed_by_negotiation else None)
     facts = _facts(order, plan.payment, assignments[0], saved.get('quote'), coupon,
-                   returned=returned, released_at=released_at)
+                   returned=returned, full=full, released_at=released_at)
     if (signed != facts or saved != {**facts, 'signature': saved['signature']}
-            or plan.shop_income != facts['paid_coin_hundredths'] - facts['provider_coin_hundredths']):
+            or plan.shop_income != _original_principal(facts['sources']) - facts['provider_coin_hundredths']):
         raise SettlementError('百分位优惠订单的原分账或核销待核对')
     return facts
 
@@ -206,6 +217,16 @@ def verify_prestart_return(order, refund):
             or credit.tx_type != Transaction.TxType.REFUND or credit.status != Transaction.Status.SUCCESS
             or credit.balance_after != credit.balance_before + credit.amount
             or credit.reversal_of_id or credit.reversals.exists()
-            or not plan.payment.created_at <= refund.created_at <= credit.created_at):
+            or (credit.operator_id, credit.operator_account_id) != (refund.operator_id, refund.operator_account_id)
+            or not order.refunded_at or not plan.payment.created_at <= refund.created_at <= credit.created_at <= order.refunded_at
+            or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
+            or set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
+                != {plan.payment_id, credit.pk}):
         raise SettlementError('百分位优惠订单的原全额返款待核对')
     verify_terms(order, plan, list(order.providers.order_by('pk')), refund=refund)
+    if order.funding_terms is not None:
+        from .legacy_funding_refunds import verify_posted
+
+        if verify_posted(refund).pk != credit.pk:
+            raise SettlementError('百分位优惠订单的原资金或返款待核对')
+    return credit

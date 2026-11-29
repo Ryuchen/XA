@@ -62,6 +62,7 @@ def verify_refund_wallet_event(refund):
         requires_discount_refund_proof, requires_fixed_refund_proof, requires_selected_principal_refund_proof,
         requires_vip_renewal_refund_proof, verified_precise_refund_credit,
     )
+    from orders.precise_discount import verify_prestart_return
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from orders.settlement import SettlementError
 
@@ -78,6 +79,11 @@ def verify_refund_wallet_event(refund):
         return verified_precise_refund_credit(refund, basis_key='fixed_commission')
     if requires_vip_renewal_refund_proof(refund):
         return verified_precise_refund_credit(refund, basis_key='vip_renewal')
+    if not refund.order.in_service_at:
+        try:
+            verify_prestart_return(refund.order, refund)
+        except SettlementError as exc:
+            raise ValidationError('原优惠订单返款或退券待核对，不能核算工资') from exc
     if requires_staff_prestart_proof(refund):
         return verify_staff_prestart_refund(refund)
     if requires_cutover_proof(refund):

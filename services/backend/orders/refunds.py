@@ -1084,6 +1084,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
+    from .precise_discount import requires_proof as requires_discount_proof, verify_prestart_return
     from .precise_negotiation import requires_discount_refund_proof
     from .models import NegotiationExecution
     exact_refund_ids = set(NegotiationExecution.objects.filter(refund_id__in=[row.pk for row in rows]).filter(
@@ -1094,6 +1095,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     cutover_points_ids = points_cutover_refund_ids(rows) if detailed or customer_owner else set()
     precise_recovery = False
     gift_history_unavailable = precise_gift and gift_proof is None
+    prestart_discount = not order.in_service_at and requires_discount_proof(order, getattr(order, 'precise_settlement', None))
     for row in rows:
         rounding = (gift_proof.rounding if gift_proof and gift_proof.rounding
                     and gift_proof.rounding.refund_id == row.pk else None)
@@ -1159,12 +1161,23 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             credit = gift_credits.get(row.pk)
             item['wallet_credit'] = ({'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                       'transaction_id': credit.pk} if credit else None)
+        prestart_discount_verified = False
+        if prestart_discount and (detailed or customer_owner or include_coupon_results):
+            try:
+                verify_prestart_return(order, row)
+            except SettlementError:
+                if detailed or customer_owner:
+                    item['wallet_credit'] = None
+            else:
+                prestart_discount_verified = True
         if include_coupon_results or (account and account.account_type == 'BOSS' and (account.pk == order.customer_account_id or customer_owner)):
             # Only events explicitly recorded at refund time are exposed;
             # old refunds have no reliable coupon-to-order link after restoration.
             if discount_refund:
                 verified_discount = exact and exact.execution.proposal.precise_basis.get('ordinary_discount')
                 item['coupon_results'] = effects.get('order_coupon_results') if verified_discount else None
+            elif prestart_discount:
+                item['coupon_results'] = effects.get('order_coupon_results') if prestart_discount_verified else None
             elif 'order_coupon_results' in effects:
                 item['coupon_results'] = effects['order_coupon_results']
             if effects.get('subsidy_negotiated'):

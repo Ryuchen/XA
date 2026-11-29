@@ -47,11 +47,12 @@ def _verify_return(order, refund):
         raise ValidationError('未履约全额返款凭证待核对')
     actor = refund.operator_account
     from .precise_discount import verify_prestart_return
-    verify_prestart_return(order, refund)
+    precise_credit = verify_prestart_return(order, refund)
     if actor.account_type == 'STAFF':
         if order.funding_terms is not None:
-            from .legacy_funding_refunds import verify_posted
-            return verify_posted(refund)
+            if not precise_credit:
+                raise ValidationError('原百分位优惠返款待核对')
+            return precise_credit
         return verify_staff_prestart_refund(refund, order, include_legacy=True)
     if (actor.account_type != 'BOSS' or actor.pk != order.customer_account_id or not refund.client_request_id
             or order.status_logs.filter(action='START').exists() or order.work_stints.filter(started_at__isnull=False).exists()):

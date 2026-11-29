@@ -29,6 +29,15 @@ def provider_entitlement(data, *, payer, profiles=None):
         from orders.fixed_wallet_commission import entitlement
         return entitlement(data, payer, profiles) if ordinary_settlement_enabled() else None
     amount = data['amount']
+    if (payer.account_type == 'BOSS' and ordinary_settlement_enabled()
+            and data.get('discount_selection_token') and 0 < amount < data['original_amount']):
+        from orders.precise_discount import checkout_entitlement
+        from orders.settlement import SettlementError
+
+        try:
+            return checkout_entitlement(data, profiles)
+        except SettlementError:
+            return None
     if (payer.account_type != 'BOSS' or not ordinary_settlement_enabled()
             or getattr(settings, 'ORDER_SETTLEMENT_MODE', None) != 'REPORT_APPROVAL'
             or not data.get('provider') or data['required_provider_count'] != 1 or len(profiles) != 1
@@ -84,10 +93,15 @@ def _paid_rows(order, payment, *, lock):
     return rows
 
 
-def verify_sources(order, payment, *, lock=False, fully_refunded=False):
+def verified_source_rows(order, payment, *, lock=False, fully_refunded=False):
     rows = _paid_rows(order, payment, lock=lock)
     if any(row.refunded_amount != (row.amount if fully_refunded else 0) for row in rows):
         raise ValidationError('百分位原付款来源或已退金额待核对')
+    return rows
+
+
+def verify_sources(order, payment, *, lock=False, fully_refunded=False):
+    rows = verified_source_rows(order, payment, lock=lock, fully_refunded=fully_refunded)
     return {kind: sum(row.amount for row in rows if row.kind == kind) for kind in ('PREPAID', 'GIFT', 'COMPENSATION')}
 
 
