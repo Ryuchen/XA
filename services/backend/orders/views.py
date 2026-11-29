@@ -1097,6 +1097,8 @@ class CreateOrderView(APIView):
             from support.assignment import selected_card
             support_contact = selected_card(support_contact.pk, lock=True,
                 expected_staff_id=support_contact.staff_account_id) if support_contact else None
+            from coupons.pricing_terms import persist_checkout_coupon
+            persist_checkout_coupon(locked_coupon)
             balance_before = wallet.balance
 
             order = Order.objects.create(

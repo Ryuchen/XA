@@ -220,8 +220,8 @@ def lock_purchase(account, service, units, coupon, expected, reservation_minutes
     if (result != expected or (coupon is not None and (current is None or current.pk != coupon.pk))):
         raise ValidationError('资格或报价已变化，请刷新后重新确认')
     if operation and current:
-        from coupons.pricing_terms import materialize_effective_coupon
-        materialize_effective_coupon(account, current, vip_enabled=operation.vip_enabled)
+        from coupons.pricing_terms import effective_coupon
+        current._checkout_terms = effective_coupon(account, current, vip_enabled=operation.vip_enabled, locked=True)
     return current
 
 

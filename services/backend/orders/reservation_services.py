@@ -1045,6 +1045,8 @@ def convert_reservation_to_order(
 
         from support.assignment import selected_card
         support_contact = selected_card(request.data.get('support_contact_id'), lock=True)
+        from coupons.pricing_terms import persist_checkout_coupon
+        persist_checkout_coupon(locked_coupon)
         order = Order.objects.create(
             customer=buyer_user,
             customer_account=buyer_account,

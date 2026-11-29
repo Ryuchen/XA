@@ -199,6 +199,5 @@ def lock_selected_discount(account, service, units, token, reservation_minutes=N
                 or voucher.get('effective_service_ids') != effective.service_ids
                 or voucher.get('effective_valid_to') != _date(effective.valid_to)):
             raise ValidationError('优惠券生效条款已变化，请重新报价')
-        from coupons.pricing_terms import materialize_effective_coupon
-        materialize_effective_coupon(account, owned, vip_enabled=operation.vip_enabled)
+        owned._checkout_terms = effective
     return selected, locked_promotion, owned

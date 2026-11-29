@@ -63,11 +63,22 @@ def effective_coupon(account, owned, *, vip_enabled, locked=False):
 
 def materialize_effective_coupon(account, owned, *, vip_enabled):
     """Persist the terms actually used while the caller holds the coupon locks."""
+    effective = effective_coupon(account, owned, vip_enabled=vip_enabled, locked=True)
+    return _save_coupon_terms(owned, effective)
+
+
+def persist_checkout_coupon(owned):
+    """Apply the locked price only after the payment request is accepted."""
+    effective = getattr(owned, '_checkout_terms', None)
+    if effective is not None:
+        _save_coupon_terms(owned, effective)
+
+
+def _save_coupon_terms(owned, effective):
     from stores.db import transaction
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('优惠券付款条款必须在本店事务中保存')
     coupon = owned.coupon
-    effective = effective_coupon(account, owned, vip_enabled=vip_enabled, locked=True)
     fields = ('discount_rate', 'max_discount', 'service_ids', 'valid_to')
     changed = [field for field in fields if getattr(coupon, field) != getattr(effective, field)]
     if changed:
@@ -75,5 +86,5 @@ def materialize_effective_coupon(account, owned, *, vip_enabled):
             setattr(coupon, field, getattr(effective, field))
         coupon.save(update_fields=changed)
         from .notifier import notify_owner_coupon_changed
-        transaction.on_commit(lambda: notify_owner_coupon_changed(account.pk))
+        transaction.on_commit(lambda: notify_owner_coupon_changed(owned.account_id))
     return coupon

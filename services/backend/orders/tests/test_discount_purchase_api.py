@@ -5,7 +5,7 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from coupons.models import Coupon, UserCoupon
-from engagement.models import PointFundingLot
+from engagement.models import PointFundingLot, VipTier
 from engagement.services import config
 from orders.models import Order
 from orders.tests.factories import make_boss_type, make_promotion, make_service, make_user
@@ -97,3 +97,35 @@ class DiscountPurchaseApiTest(APITestCase):
         response = self.submit(selected)
         self.assertNotEqual(response.data.get('code', 400), 0)
         self.assertFalse(Order.objects.exists())
+
+    def test_rejected_request_number_does_not_rewrite_effective_coupon_terms(self):
+        original_service = make_service(benefit_kind='SAFEBOX_33', platform='PC')
+        self.service.benefit_kind = 'SAFEBOX_33'
+        self.service.platform = 'PC'
+        self.service.save(update_fields=['benefit_kind', 'platform'])
+        VipTier.objects.create(level=6, boss_type=self.account.boss_type, recharge_threshold=1,
+            season_discount=50, safe_box_service_ids=[self.service.pk])
+        template = Coupon.objects.create(name='隔离原安全箱券', discount_type='RATE', amount=0, discount_rate=80,
+            scope='SAFE_BOX', limit_units=1, service_ids=[original_service.pk], is_public=False,
+            grant_key=f'vip-safe:{self.account.pk}:{self.account.business_cycle}:checkout')
+        owned = UserCoupon.objects.create(account=self.account, coupon=template)
+        selected = next(option for option in self.options() if option['coupon_id'] == owned.pk)
+        self.assertEqual(selected['amount'], 5000)
+
+        with patch('orders.views.claim_fund_write', return_value=(False, '该操作编号已被占用')):
+            denied = self.submit(selected, request_id='discount-rejected-before-debit')
+        self.assertEqual(denied.data['code'], 409, denied.data)
+        template.refresh_from_db()
+        owned.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((template.discount_rate, template.service_ids, owned.status, self.wallet.balance),
+                         (80, [original_service.pk], 'UNUSED', 20000))
+        self.assertFalse(Order.objects.exists())
+
+        paid = self.submit(selected, request_id='discount-accepted-for-debit')
+        self.assertEqual(paid.data['code'], 0, paid.data)
+        template.refresh_from_db()
+        owned.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((template.discount_rate, template.service_ids, owned.status, self.wallet.balance),
+                         (50, [self.service.pk], 'USED', 15000))
