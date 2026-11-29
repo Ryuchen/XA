@@ -76,13 +76,14 @@ def _cross_pending_lines(payment, amount, *, before):
     from .addon_payment import addon_payment_period, verify_original_payment
 
     order = payment.intent.order
+    team = is_precise_team_payment(payment)
     refunds = _pending_scope_refunds(payment, order.addon_refunds.all())
     if before is not None:
         refunds = refunds.filter(Q(created_at__lt=before) | Q(buyer_transaction__created_at__lt=before))
     if refunds.exists():
         return []
     payments = OrderAddonPayment.objects.filter(intent__order=order)
-    if is_precise_team_payment(payment):
+    if team:
         payments = payments.filter(intent__provider_id=payment.intent.provider_id,
                                    intent__segment_id=payment.intent.segment_id)
         if before is not None:
@@ -91,7 +92,8 @@ def _cross_pending_lines(payment, amount, *, before):
         'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
     payments.sort(key=lambda row: (row.pk != payment.pk, row.pk))
     if len(payments) < 2 or any(
-            not _principal_intent(row.intent) or row.coin_units_per_coin != COIN_HUNDREDTHS
+            (not _principal_intent(row.intent) and not (team and row.pk == payment.pk))
+            or row.coin_units_per_coin != COIN_HUNDREDTHS or (team and row.funding_required)
             or row.intent.segment_id != payment.intent.segment_id or row.intent.provider_id != payment.intent.provider_id
             or row.handovers.exists() or (before is not None and max(row.paid_at, row.buyer_transaction.created_at) >= before)
             for row in payments):
@@ -206,7 +208,8 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
         return _mixed_pending_plan(payment, amount, refunded_before, before=before, allow_cash_deposit=allow_cash_deposit)
     split = original_principal_split(payment)
     team = is_precise_team_payment(payment)
-    multiple = _principal_intent(payment.intent) and has_other_paid_addons(payment)
+    team_full_refund = team and not payment.funding_required and amount == payment.intent.amount
+    multiple = (_principal_intent(payment.intent) or team_full_refund) and has_other_paid_addons(payment)
     if split is None:
         if not (multiple or team):
             if (payment.coin_units_per_coin != COIN_HUNDREDTHS
@@ -1008,6 +1011,7 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
         refund_rows = refund_rows.filter(mixed_refund_movements(end=team_period_end))
         deductions = deductions.filter(refund__buyer_transaction__created_at__lt=team_period_end)
     refunds = list(refund_rows)
+    mixed = bool(payment.intent.gift or payment.intent.compensation)
     exact = list(deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).select_related('refund__proposal', 'refund__payment'))
     if exact and not group_funded:
         deduction = sum(row.amount for row in exact)
@@ -1021,12 +1025,15 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
                     verify_receipt(row.refund.payment, refund_as_of=team_period_end)
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
+        if mixed:
+            # The full refund is borne by this seat. Restored gifts and compensation free the same amount of principal.
+            original_shop += sum(entry['amount_raw'] for refund in refunds for entry in refund.proposal.source_plan
+                                 if entry['kind'] in ('GIFT', 'COMPENSATION'))
         return AddonAmounts(payment, original_provider - deduction, original_shop, 0)
     if not refunds and not group_funded:
         return AddonAmounts(payment, original_provider, original_shop, 0)
     from .addon_refund import _execution_receipt
     from .addon_refund_share_allocation import verify as verify_share_allocations
-    mixed = bool(payment.intent.gift or payment.intent.compensation)
     main_deduction = sum(refund.proposal.precise_pending_plan['main_pending_deduction'] if
                          (split or ((mixed or group_funded) and refund.proposal.precise_pending_plan))
                          else _hundredths(refund.main_pending_deduction) for refund in refunds)

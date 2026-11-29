@@ -1142,6 +1142,15 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_team_supporting_addon_can_refund_its_own_remaining_pending_income(self):
         self.exercise_precise_team_addon(both_buy=True, late_returned=1100, share_pending=True, followup_returned=900)
 
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_team_mixed_addon_can_refund_all_sources_using_same_seat_pending_income(self):
+        self.exercise_precise_team_addon(both_buy=True, late_returned=3000, share_pending=True, mixed_teammate=True)
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_team_supporting_addon_can_refund_after_funding_a_mixed_addon_refund(self):
+        self.exercise_precise_team_addon(both_buy=True, late_returned=3000, share_pending=True,
+                                        mixed_teammate=True, followup_returned=2500)
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
@@ -1194,7 +1203,7 @@ class MaturedSettlementRealTest(APITestCase):
                 self.ok(self.client.post(path + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
 
         def buy(account, *, suffix='first'):
-            mixed = mixed_teammate and account.pk != provider.pk
+            mixed = mixed_teammate and account.pk != provider.pk and suffix == 'first'
             gift, compensation = (100, 100) if mixed else (0, 0)
             self.login(self.boss)
             payload = {
@@ -1263,12 +1272,15 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual(refund['wallet_amount'], amount)
             self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], refund)
             executions.append((execute, refund))
-            self.assertEqual(refund_payment.allocations.get(kind='PREPAID').refunded_amount, amount)
-            self.assertFalse(refund_payment.allocations.exclude(kind='PREPAID').filter(refunded_amount__gt=0).exists())
+            returned_sources = {'PREPAID': amount}
+            if mixed_teammate and refund_payment == teammate_payment and amount == amount_raw:
+                returned_sources = {'PREPAID': amount - 200, 'GIFT': 100, 'COMPENSATION': 100}
+            self.assertEqual(dict(refund_payment.allocations.filter(refunded_amount__gt=0)
+                                  .values_list('kind', 'refunded_amount')), returned_sources)
             if share_pending and refund_payment == teammate_payment:
                 original_refund = refund_payment.refund_records.get()
                 self.assertEqual(dict(original_refund.earning_deductions.values_list('payment_id', 'amount')),
-                                 {refund_payment.pk: 1023, supporting_payment.pk: 77})
+                                 {refund_payment.pk: addon_income, supporting_payment.pk: addon_shop})
                 self.assertEqual(supporting_payment.allocations.get().refunded_amount, 0)
                 self.assertFalse(paid.refund_earning_deductions.exists())
                 self.assertFalse(original_refund.provider_transaction_id or original_refund.deposit_deficits.exists())
@@ -1277,7 +1289,7 @@ class MaturedSettlementRealTest(APITestCase):
                 prior_deduction = refund_payment.refund_earning_deductions.exclude(refund=own_refund).get()
                 plan = own_refund.proposal.precise_pending_plan
                 self.assertEqual((plan['version'], plan['prior_cross_deduction_id'], plan['provider_income_before']),
-                                 (3, prior_deduction.pk, 946))
+                                 (3, prior_deduction.pk, addon_income - addon_shop))
                 self.assertEqual(list(own_refund.earning_deductions.values_list('payment_id', 'amount')),
                                  [(supporting_payment.pk, amount)])
             self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原付款退回'}, format='json'))
@@ -1382,40 +1394,56 @@ class MaturedSettlementRealTest(APITestCase):
                 self.assertIsNone(teammate_settlement.income_transaction_id)
                 supporting = supporting_payment.settlements.get()
                 self.assertEqual((supporting.amount, supporting.income_transaction.wallet.user_id),
-                                 (946 - followup_returned, self.provider.pk))
+                                 (addon_income - addon_shop - followup_returned, self.provider.pk))
                 donor_fee = (amount_raw - followup_returned) // 100
                 expected_fees[supporting_payment.buyer_transaction_id] = donor_fee
                 teammate_fee += donor_fee
             else:
                 self.assertEqual(teammate_settlement.income_transaction.wallet.user_id, self.provider.pk)
             if mixed_teammate:
+                mixed_shop = addon_shop if share_pending else addon_shop - 200
                 self.assertEqual((teammate_settlement.amount, teammate_settlement.shop_income_transaction.amount),
-                                 (addon_income - late_returned, addon_shop - 200))
+                                 (max(addon_income - late_returned, 0), mixed_shop))
                 refund = teammate_payment.refund_records.get()
                 self.assertIsNone(refund.provider_transaction_id)
                 self.assertFalse(refund.deposit_deficits.exists())
-                self.assertEqual(list(refund.earning_deductions.values_list('payment_id', flat=True)),
-                                 [teammate_payment.pk])
+                if not share_pending:
+                    self.assertEqual(list(refund.earning_deductions.values_list('payment_id', flat=True)),
+                                     [teammate_payment.pk])
                 from console.roi_period import period_revenue, service_payment_cost
 
                 initial_start, _ = month_bounds(initial_month)
                 _, following_end = month_bounds(following_month)
-                self.assertEqual(period_revenue(initial_start, boundary)['net_units'], 900)
-                self.assertEqual(period_revenue(boundary, following_end)['net_units'], -40)
+                early_sales = 300 + amount_raw * (2 + int(share_pending)) // 10
+                early_refund = late_returned if followup_returned else 0
+                later_refund = followup_returned or late_returned
+                self.assertEqual(period_revenue(initial_start, boundary)['net_units'], early_sales - early_refund // 10)
+                self.assertEqual(period_revenue(boundary, following_end)['net_units'], -(later_refund // 10))
                 early_cost = service_payment_cost(order, initial_start, boundary)
                 later_cost = service_payment_cost(order, boundary, following_end)
-                self.assertEqual((early_cost['provider'], early_cost['gift_compensation']), (8370, 20))
-                self.assertEqual((later_cost['provider'], later_cost['gift_compensation']), (-400, 0))
+                self.assertEqual((early_cost['provider'], early_cost['gift_compensation']),
+                                 (2790 + addon_income * (2 + int(share_pending)) - early_refund,
+                                  0 if followup_returned else 20))
+                self.assertEqual((later_cost['provider'], later_cost['gift_compensation']),
+                                 (-later_refund, -20 if share_pending and not followup_returned else 0))
         self.assertEqual({fee.payment_id: fee.fee_coin_hundredths for fee in order.platform_service_fees.all()}, expected_fees)
         next_fee = 30 + teammate_fee
         self.assertEqual((fee_period(initial_month)['net_coin_hundredths'], fee_period(following_month)['net_coin_hundredths']),
                          (addon_fee, next_fee))
         self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], next_fee + addon_fee)
-        self.assertEqual((Wallet.objects.get(user=self.provider).balance, Wallet.objects.get(user=second).balance,
-                          Wallet.objects.get(pk=shop.pk).balance),
+        posted_balances = (Wallet.objects.get(user=self.provider).balance, Wallet.objects.get(user=second).balance,
+                           Wallet.objects.get(pk=shop.pk).balance)
+        self.assertEqual(posted_balances,
                          (1395 + addon_income * (1 + int(share_pending)) - late_returned - followup_returned if both_buy else 1395,
                           1395 + addon_income - returned,
-                          210 + addon_shop * (1 + int(both_buy) + int(share_pending)) - (200 if mixed_teammate else 0)))
+                          210 + addon_shop * (1 + int(both_buy) + int(share_pending))
+                          - (200 if mixed_teammate and not share_pending else 0)))
+        if mixed_teammate and share_pending:
+            principal_lots = [lot for payment in (paid, teammate_payment, supporting_payment)
+                              for lot in payment.allocations.filter(kind='PREPAID')]
+            retained_principal = 3000 + sum(lot.amount - lot.refunded_amount for lot in principal_lots)
+            self.assertEqual(retained_principal, 9000 - followup_returned)
+            self.assertEqual(sum(posted_balances), retained_principal)
         if late_returned:
             refund = refund_payment.refund_records.get()
             credit = refund.buyer_transaction
@@ -1424,7 +1452,7 @@ class MaturedSettlementRealTest(APITestCase):
 
                 initial_start, _ = month_bounds(initial_month)
                 _, following_end = month_bounds(following_month)
-                early_cost = 5859 - (late_returned if followup_returned else 0)
+                early_cost = 2790 + 3 * addon_income - (late_returned if followup_returned else 0)
                 self.assertEqual(service_payment_cost(order, initial_start, boundary)['provider'], early_cost)
                 self.assertEqual(service_payment_cost(order, boundary, following_end)['provider'],
                                  -(followup_returned or late_returned))
