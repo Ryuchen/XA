@@ -18,7 +18,7 @@ from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VE
                                   SELECTED_PRINCIPAL_REFUND_VERSION,
                                   VIP_RENEWAL_REFUND_VERSION,
                                   agreement_cycles, cash_deposit_recovery_allowed, exact_terms,
-                                  discounted_full_wallet_key, full_wallet_evidence, terms_unit)
+                                  discounted_full_wallet_key, full_wallet_evidence, is_mixed_full_refund, terms_unit)
 from .refunds import authorized_refund, current_refund_staff
 
 
@@ -329,8 +329,11 @@ def verify_execution(execution):
             raise ValidationError('协商退款的原资金来源记录异常') from exc
         if any(row.refunded_amount < expected[row.pk] for row in allocations):
             raise ValidationError('协商退款的原资金来源记录异常')
-    rows = list(execution.shares.select_for_update().select_related(
-        'assignment', 'wallet_transaction__wallet', 'deposit_deficit').order_by('account_id'))
+    mixed_full = is_mixed_full_refund(proposal.precise_basis)
+    shares = execution.shares.select_for_update().order_by('account_id')
+    if not mixed_full:
+        shares = shares.select_related('assignment', 'wallet_transaction__wallet', 'deposit_deficit')
+    rows = list(shares)
     transfer_evidence = None
     if refund.benefit_effects.get('ordinary_transfer_negotiation_version') == 1:
         from .negotiation_transfer_evidence import verify_locked
@@ -393,13 +396,11 @@ def verify_execution(execution):
                 raise ValidationError('陪玩押金扣款凭证异常')
             from wallet.models import get_platform_wallet
             from wallet.refund_deposit import _verify_direct_deficit
-            from .precise_negotiation import is_mixed_full_refund
-
             try:
-                if is_mixed_full_refund(proposal.precise_basis):
-                    # The original precise refund above already checked this system wallet.
-                    platform = Wallet.objects.select_for_update().get(pk=deficit.source_store_transaction.wallet_id)
-                    _verify_direct_deficit(deficit, platform, mixed_origin_already_verified=True)
+                if mixed_full:
+                    # Deposit replenishment holds the system wallet before the deficit.
+                    _verify_direct_deficit(deficit, deficit.source_store_transaction.wallet,
+                                           lock=False, mixed_origin_already_verified=True)
                 else:
                     _verify_direct_deficit(deficit, get_platform_wallet(for_update=True))
             except ValueError as exc:
@@ -574,8 +575,6 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         operator = current_refund_staff(operator)
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, capture_refund_funding, verify_refund_source_allocations
     if discount and SHORTFALL_KEY in discount:
-        from .precise_negotiation import is_mixed_full_refund
-
         verify_refund_source_allocations(order, require_confirmed=is_mixed_full_refund(proposal.precise_basis))
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,

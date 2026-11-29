@@ -51,8 +51,6 @@ def is_mixed_full_refund(basis):
 
 
 def cash_deposit_recovery_allowed(order, basis):
-    from .precise_discount_funding import recorded
-
     full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
     if not full:
         return False
@@ -60,7 +58,7 @@ def cash_deposit_recovery_allowed(order, basis):
     default_principal = not selected and order.funding_terms is None
     discount = basis.get('ordinary_discount')
     selected_discount = discount and isinstance(selected, dict) and (
-        selected.get('version') == 1 or is_mixed_full_refund(basis) and not recorded(order))
+        selected.get('version') == 1 or is_mixed_full_refund(basis))
     return bool(isinstance(full, dict) and type(full.get('commission_rate')) is int and full['commission_rate'] > 0
         and not basis.get('partial_refund') and not basis.get('fixed_commission')
         and (default_principal or selected_discount)
@@ -514,6 +512,7 @@ def verify_refund(execution, *, lock_sources=True):
 
 def verify_mixed_full_deposit_origin(deficit):
     from .models import NegotiationExecution
+    from .precise_discount_funding import recorded
 
     refund = deficit.refund
     execution = NegotiationExecution.objects.filter(refund=refund).select_related(
@@ -521,13 +520,18 @@ def verify_mixed_full_deposit_origin(deficit):
     marked = (isinstance(refund.benefit_effects, dict)
               and refund.benefit_effects.get(SELECTED_PRINCIPAL_REFUND_VERSION) == 3)
     signed = execution and is_mixed_full_refund(execution.proposal.precise_basis)
-    if not marked and not signed:
+    funded = recorded(refund.order)
+    if not marked and not signed and not funded:
         return
     if (not marked or not signed or not execution.customer_transaction_id
             or not execution.shares.filter(deposit_deficit=deficit, account_id=deficit.account_id,
                                            deposit_deduction=deficit.amount).exists()):
         raise ValidationError('混合退款的原押金承担待核对')
-    verify_mixed_full_origin(execution)
+    credit = verify_mixed_full_origin(execution)
+    if funded:
+        from .precise_discount_funding_release import verify_complete_release_for_read
+
+        verify_complete_release_for_read(refund.order, refund, credit)
 
 
 def verify_mixed_full_origin(execution):

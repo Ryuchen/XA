@@ -156,6 +156,20 @@ def verify_complete_release(order, refund):
     return PreciseDiscountFunding(0, 0, 0, True)
 
 
+def verify_complete_release_for_read(order, refund, credit):
+    """Verify the release while a deposit caller already holds the wallet locks."""
+    from users.models import PassRefundRepaymentReceipt
+    from users.receipt_usage_sources import verify_allocations_for_read
+
+    try:
+        _verify_release_set(order, refund, credit)
+        for receipt in PassRefundRepaymentReceipt.objects.filter(
+                pk__in=order.service_funding_allocations.values('receipt_id')).order_by('pk'):
+            verify_allocations_for_read(receipt)
+    except (SettlementError, DjangoValidationError) as exc:
+        raise ValidationError('原退款补资释放待核对') from exc
+
+
 def release_facts(release):
     """Check a source while the receipt scanner owns its lock, without relocking its order."""
     from stores.models import PlatformPointsFundingOperation
