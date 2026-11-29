@@ -884,27 +884,32 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
         if request.method == 'GET':
             from .deposit_refund import preview_deposit_refund
             return Response({'code': 0, 'data': preview_deposit_refund(profile)})
-        from wallet.money import COIN_HUNDREDTHS
-        if request.data.get('coin_units_per_coin') in (COIN_HUNDREDTHS, str(COIN_HUNDREDTHS)):
-            return self._precise_deposit_refund(request, profile)
-        return self._post_deposit_refund(request, profile)
+        return self._deposit_refund_with_receipt(request, profile)
 
-    def _precise_deposit_refund(self, request, profile):
+    def _deposit_refund_with_receipt(self, request, profile):
         from django.db import DatabaseError
-        from .deposit_refund import verify_precise_return_receipt
+        from wallet.money import COIN_HUNDREDTHS
+        from .deposit_refund import verify_return_receipt
 
-        response = self._recover_precise_deposit_refund(request, profile)
+        if request.data.get('coin_units_per_coin') in (COIN_HUNDREDTHS, str(COIN_HUNDREDTHS)):
+            response = self._recover_precise_deposit_refund(request, profile)
+        else:
+            response = self._recover_legacy_deposit_refund(request, profile)
         if response.data.get('errorCode') == 'FUND_ALREADY_PROCESSED':
             original = response.data['fundResult']
             data = original.get('data') if isinstance(original, dict) else None
             try:
-                verify_precise_return_receipt(profile, request, data)
+                verify_return_receipt(profile, request, data)
             except ValueError as exc:
                 return Response({'code': 409, 'errorCode': 'DEPOSIT_REFUND_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
             except DatabaseError:
                 return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
                                  'msg': '原押金退还暂不可核对，可按原号重试'}, status=503)
         return response
+
+    @recover_fund_result('deposit_refund')
+    def _recover_legacy_deposit_refund(self, request, profile):
+        return self._post_deposit_refund(request, profile)
 
     @recover_fund_result('deposit_refund.precise')
     def _recover_precise_deposit_refund(self, request, profile):
@@ -916,6 +921,11 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
     def _post_deposit_refund(self, request, profile):
         from .deposit_refund import refund_deposit
         from wallet.money import LEGACY_COIN_UNITS
+        from wallet.receipts import fund_success
+
+        def record_receipt(scope, data):
+            fund_success(request, scope, data=data, msg='押金退还成功')
+
         code, msg, data = refund_deposit(
             request,
             profile_id=profile.pk,
@@ -923,6 +933,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             reason=request.data.get('reason', ''),
             client_request_id=request.data.get('client_request_id'),
             coin_units_per_coin=request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS),
+            record_receipt=record_receipt,
         )
         if code != 0:
             return Response({'code': code, 'msg': msg, 'data': data})

@@ -1,10 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
-from django.db import connections
+from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -13,6 +15,7 @@ from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
 from orders.tests.factories import make_console_user, make_provider
 from stores.context import store_context
+from stores.db import transaction
 from stores.models import StoreDomain
 from wallet.models import (CashDepositTopup, DepositRefundApplication, IdempotencyKey, Transaction, Wallet,
                            WalletBookWriteGate, get_platform_wallet)
@@ -35,7 +38,7 @@ class DepositRefundCutoverTest(TransactionTestCase):
         left, right = WalletPrecisionAuditTests.make_stores(self)
         self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
                                            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club']))
-        operators, profiles, due = {}, {}, {}
+        operators, memberships, profiles, due = {}, {}, {}, {}
         for store, host, count in ((left, 'sl.esports.club', 2), (right, 'xa.esports.club', 1)):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
             with store_context(store):
@@ -47,6 +50,7 @@ class DepositRefundCutoverTest(TransactionTestCase):
                 token, _ = issue_account_tokens(account)
                 operator = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {token}')
                 operators[store.slug] = operator
+                memberships[store.slug] = staff.admin_membership
                 profiles[store.slug] = []
                 for index in range(count):
                     user = make_provider(pk=62001 + index, deposit_mode='CASH', deposit_paid=0)
@@ -95,9 +99,95 @@ class DepositRefundCutoverTest(TransactionTestCase):
         with store_context(right), mysql_settlement_time(due[right.slug]):
             profile = profiles[right.slug][0]
             path = f'/api/admin/escorts/{profile.pk}/deposit-refund/'
-            posted = operators[right.slug].post(path, {**direct, 'amount': 1, 'coin_units_per_coin': 10}, format='json')
+            staff = operators[right.slug]
+            legacy = {**direct, 'amount': 1}
+            legacy.pop('coin_units_per_coin')
+            revoke_id = 'deposit-cutover-legacy-revoked'
+            caught_up = Event()
+            membership = memberships[right.slug]
+            original_role_ids = list(membership.roles.values_list('pk', flat=True))
+            legacy_wallet = Wallet.objects.get(account=profile.account)
+            Wallet.objects.filter(pk=legacy_wallet.pk).update(account=None)
+
+            def watch_wallet_lock(*args, **kwargs):
+                if kwargs.get('for_update'):
+                    caught_up.set()
+                return get_wallet(*args, **kwargs)
+
+            def submit_during_revocation():
+                close_old_connections()
+                try:
+                    with store_context(right), mysql_settlement_time(due[right.slug]):
+                        return APIClient(**staff.defaults).post(path, {**legacy, 'client_request_id': revoke_id}, format='json')
+                finally:
+                    close_old_connections()
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool, patch('console.deposit_refund.get_wallet', watch_wallet_lock):
+                    with transaction.atomic():
+                        Wallet.objects.select_for_update().get(pk=legacy_wallet.pk)
+                        pending = pool.submit(submit_during_revocation)
+                        self.assertTrue(caught_up.wait(timeout=10))
+                        membership.roles.clear()
+                    denied = pending.result(timeout=15)
+            finally:
+                membership.roles.set(original_role_ids)
+            self.assertEqual(denied.data['code'], 403, denied.data)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=revoke_id).exists())
+            legacy_wallet.refresh_from_db()
+            self.assertIsNone(legacy_wallet.account_id)
+            with patch('wallet.receipts.fund_success', side_effect=RuntimeError('隔离直退回执失败')):
+                with self.assertRaisesMessage(RuntimeError, '隔离直退回执失败'):
+                    staff.post(path, legacy, format='json')
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=legacy['client_request_id']).exists())
+            self.assertFalse(Transaction.objects.filter(tx_type='DEPOSIT', amount__gt=0).exists())
+            legacy_wallet.refresh_from_db()
+            self.assertEqual((legacy_wallet.account_id, legacy_wallet.balance), (None, 0))
+            posted = staff.post(path, legacy, format='json')
             self.assertEqual(posted.data['code'], 0, posted.data)
-            self.assertEqual(Wallet.objects.get(account=profile.account).balance, 1)
+            legacy_wallet.refresh_from_db()
+            self.assertEqual((legacy_wallet.account_id, legacy_wallet.balance), (profile.account_id, 1))
+            proof = posted.data['data']
+            self.assertEqual((proof['coin_units_per_coin'], proof['refunded_amount']), (10, 1))
+            pause = 'deposit-cutover-legacy-direct'
+            self.assertTrue(pause_wallet_writes(pause))
+            originally = staff.post(path, legacy, format='json')
+            self.assertEqual(originally.data.get('errorCode'), 'FUND_ALREADY_PROCESSED', originally.data)
+            self.assertEqual(originally.data['fundResult'], posted.data)
+            for changed in ({'amount': 2}, {'reason': '异内容'}, {'coin_units_per_coin': 100}):
+                conflict = staff.post(path, {**legacy, **changed}, format='json')
+                self.assertEqual(conflict.data.get('errorCode'), 'REQUEST_ID_CONFLICT', conflict.data)
+            receipt = IdempotencyKey.objects.get(request_id=legacy['client_request_id'])
+            IdempotencyKey.objects.filter(pk=receipt.pk).update(request_fingerprint='', response=None)
+            try:
+                old = staff.post(path, legacy, format='json')
+                self.assertEqual(old.data.get('errorCode'), 'FUND_RESULT_UNAVAILABLE', old.data)
+            finally:
+                IdempotencyKey.objects.filter(pk=receipt.pk).update(
+                    request_fingerprint=receipt.request_fingerprint, response=receipt.response)
+            self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            self.assertEqual(staff.post(path, legacy, format='json').data['fundResult'], posted.data)
+            cross_store = staff.post(path, legacy, format='json', HTTP_HOST='sl.esports.club')
+            self.assertIn(cross_store.status_code, (401, 403))
+            self.assertNotIn('fundResult', cross_store.data)
+            stale_id = 'deposit-cutover-stale-legacy'
+            stale = staff.post(path, {**legacy, 'client_request_id': stale_id}, format='json')
+            self.assertEqual(stale.data['code'], 409, stale.data)
+            self.assertIn('记账单位已变化', stale.data['msg'])
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=stale_id).exists())
+            credit = Transaction.objects.get(pk=proof['refund_transaction_id'])
+            pair = Transaction.objects.filter(deposit_pair=credit)
+            self.assertEqual((credit.coin_units_per_coin, pair.get().coin_units_per_coin), (10, 10))
+            pair.update(coin_units_per_coin=100)
+            try:
+                bad = staff.post(path, legacy, format='json')
+                self.assertEqual((bad.status_code, bad.data.get('errorCode')),
+                                 (409, 'DEPOSIT_REFUND_RECEIPT_REVIEW'), bad.data)
+            finally:
+                pair.update(coin_units_per_coin=10)
+            self.assertEqual(Wallet.objects.get(account=profile.account).balance, 10)
+            self.assertEqual(Transaction.objects.filter(tx_type='DEPOSIT', amount__gt=0).count(), 1)
 
         with store_context(left), mysql_settlement_time(due[left.slug] + timedelta(seconds=1)):
             self.assertTrue(resume_wallet_writes('deposit-cutover-pause', expected_coin_units=100))

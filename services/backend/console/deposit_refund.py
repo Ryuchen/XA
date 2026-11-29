@@ -184,20 +184,30 @@ def preview_deposit_refund(profile):
     return {**deposit_refund_eligibility(profile, wallet), **deposit_amounts(profile, units)}
 
 
-def verify_precise_return_receipt(profile, request, data):
+def _direct_refund_allowed(request):
+    from wallet.deposit_applications import can_process_as
+
+    return (getattr(settings, 'LEGACY_FORCE_AUTH_COMPAT', False)
+            and getattr(request.user, 'is_superuser', False)) or can_process_as(request.account)
+
+
+def verify_return_receipt(profile, request, data):
     """Check the original direct return without using the current wallet balance or unit."""
     from wallet.precise_earnings_deposit import verify_deposit_refund_pair
 
-    if (not isinstance(data, dict) or data.get('profile_id') != profile.pk
-            or data.get('coin_units_per_coin') != COIN_HUNDREDTHS
-            or type(data.get('refund_transaction_id')) is not int):
-        raise ValueError('原押金退还回执待核对')
     try:
         requested_amount = int(request.data.get('amount', 0))
+        units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
     except (TypeError, ValueError) as exc:
         raise ValueError('原押金退还回执待核对') from exc
+    if (not isinstance(data, dict) or data.get('profile_id') != profile.pk or data.get('coin_units_per_coin') != units
+            or type(data.get('refund_transaction_id')) is not int):
+        raise ValueError('原押金退还回执待核对')
     scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
     with scope:
+        if not _direct_refund_allowed(request):
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('本店退押金权限已变化，请重新登录核对')
         cycle = EscortProfile.objects.filter(pk=profile.pk, account_id=profile.account_id, user_id=profile.user_id,
             deposit_business_cycle__isnull=False).values_list('deposit_business_cycle', flat=True).first()
         if not cycle:
@@ -208,16 +218,16 @@ def verify_precise_return_receipt(profile, request, data):
         if not refund:
             raise ValueError('原押金退还回执待核对')
         debit = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
-        amount = verify_deposit_refund_pair(refund, debit, account_id=profile.account_id,
-                                            cycle=cycle)
+        amount = verify_deposit_refund_pair(refund, debit, account_id=profile.account_id, cycle=cycle, units=units)
         if (debit.pk <= refund.pk or debit.created_at < refund.created_at or debit.operator_id != refund.operator_id
+                or refund.remark != f"退还押金：{request.data.get('reason', '').strip()}"[:REMARK_MAX_LENGTH]
                 or data.get('balance') != refund.balance_after or data.get('refunded_amount') != amount
                 or requested_amount != amount):
             raise ValueError('原押金退还回执待核对')
 
 
 def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
-                   application_id=None, coin_units_per_coin=LEGACY_COIN_UNITS):
+                   application_id=None, coin_units_per_coin=LEGACY_COIN_UNITS, record_receipt=None):
     """把陪玩已缴押金退回其钱包。
 
     Args:
@@ -226,6 +236,7 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         amount: 退还金额，内部账务单位整数。
         reason: 退还原因，必填，落在两条流水的 remark 上。
         client_request_id: 客户端幂等键，同一退押金操作重试时复用。
+        record_receipt: 直退 HTTP 入口提供的原请求回执保存方法。
 
     Returns:
         tuple[int, str, dict | None]: ``(code, msg, data)``；``code == 0``
@@ -332,9 +343,12 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
             return 409, str(exc), None
 
         try:
-            escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True, create=False)
+            escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True,
+                                       create=False, bind_missing=record_receipt is None)
         except WalletAddressingError:
             return 409, '钱包归属存在冲突，请先核对', None
+        if record_receipt is not None and not _direct_refund_allowed(request):
+            return 403, '本店退押金权限已变化，请重新登录核对', None
         units = escort_wallet.coin_units_per_coin if escort_wallet else LEGACY_COIN_UNITS
         if requested_units > units or (not application_id and requested_units != units):
             return 409, '钱包记账单位已变化，请刷新后重新确认', None
@@ -346,7 +360,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         eligibility = deposit_refund_eligibility(profile, escort_wallet)
         if not eligibility['can_refund']:
             return 409, '；'.join(eligibility['reasons']) + '，暂不能退还押金', eligibility
-        if escort_wallet is None:
+        if escort_wallet is None or (record_receipt is not None and (
+                escort_wallet.account_id is None or (profile.user_id and escort_wallet.user_id is None))):
             escort_wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True)
         wallet_amount = convert_coin_units(amount, requested_units, units)
         if escort_wallet.balance + wallet_amount > coin_amount_limit(units):
@@ -387,6 +402,9 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
             if not can_process_as(request.account):
                 return 403, '本店退押金权限已变化，请重新登录核对', None
             scope = PROCESS_SCOPE
+        elif record_receipt is not None and not _direct_refund_allowed(request):
+            transaction.set_rollback(True)
+            return 403, '本店退押金权限已变化，请重新登录核对', None
         allowed, claim_reason = claim_fund_write(
             account=request.account,
             request_id=client_request_id,
@@ -495,11 +513,11 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         )
 
         data = _overview(profile, escort_wallet)
-        if units == COIN_HUNDREDTHS:
+        if units == COIN_HUNDREDTHS or record_receipt is not None:
             data.update(profile_id=profile.pk, refunded_amount=wallet_amount, refund_transaction_id=deposit_return.pk)
-            if not application_id:
-                from wallet.receipts import fund_success
-                fund_success(request, scope, data=data, msg='押金退还成功')
+        if record_receipt is not None:
+            data['coin_units_per_coin'] = units
+            record_receipt(scope, data)
         from wallet.notifier import notify_wallet_update
         transaction.on_commit(lambda: notify_wallet_update(escort_wallet))
 
