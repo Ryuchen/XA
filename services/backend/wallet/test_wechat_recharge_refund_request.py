@@ -79,6 +79,50 @@ class ClosureRechargeRefundRequestTest(APITestCase):
         return patch('wallet.wechat_recharge_gateway.load_merchant',
             return_value=(self.channel.protocol, False, 'https://sl.esports.club/api/wallet/wechat-recharges/notify/'))
 
+    def test_finance_finds_original_receipt_during_closure_notice_without_calling_wechat(self):
+        listing = self.url.rsplit('/', 1)[0]
+        with patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send') as send:
+            response = self.client.get(listing, HTTP_HOST='admin.esports.club')
+        self.assertEqual(response.status_code, 200, response.content)
+        page = response.data['data']
+        self.assertEqual(page['total'], 1)
+        self.assertEqual([(row['receipt_id'], row['intent_id'], row['amount_fen'], row['status']) for row in page['results']],
+                         [(self.receipt.pk, self.intent.pk, 123, 'READY')])
+        denied = self.client.get(listing.replace(f'/{self.store.slug}', '/xinan'), HTTP_HOST='admin.esports.club')
+        self.assertEqual(denied.status_code, 404)
+        send.assert_not_called()
+
+    def test_finance_revoked_during_list_read_cannot_receive_snapshot(self):
+        from stores.platform_wechat_recharge_refunds import _list_original_receipts
+
+        def revoke(store, page):
+            result = _list_original_receipts(store, page)
+            self.grant.is_active = False
+            self.grant.save(update_fields=['is_active'])
+            return result
+
+        with patch('stores.platform_wechat_recharge_refunds._list_original_receipts', side_effect=revoke):
+            response = self.client.get(self.url.rsplit('/', 1)[0], HTTP_HOST='admin.esports.club')
+        self.assertIn(response.status_code, (401, 403), response.content)
+        self.assertNotIn('results', response.data)
+
+    def test_finance_can_resume_reserved_original_without_reentering_key_or_reason(self):
+        from .wechat_recharge_refund_requests import reserve_refund
+
+        original = reserve_refund(self.receipt.pk, key=self.submission['client_request_id'],
+                                  reason=self.submission['reason'], authorize=lambda _permission: self.finance)
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send',
+                side_effect=[self.response(self.paid), TimeoutError]) as send):
+            self.assertEqual(self.post({'action': 'RESUME', 'merchant_refund_no': 'mismatched-original'}).status_code, 409)
+            send.assert_not_called()
+            response = self.post({'action': 'RESUME', 'merchant_refund_no': original.merchant_refund_no})
+        self.assertEqual(response.status_code, 202, response.content)
+        self.assertEqual(response.data['data']['merchant_refund_no'], original.merchant_refund_no)
+        self.assertEqual(WeChatRechargeRefundRequest.objects.get().pk, original.pk)
+        body = json.loads(send.call_args.args[3])
+        self.assertEqual((body['out_refund_no'], body['reason'], body['amount']['refund']),
+                         (original.merchant_refund_no, self.submission['reason'], 123))
+
     def test_lost_submission_queries_original_refund_number_then_closes_once(self):
         requests = []
 
@@ -136,6 +180,9 @@ class ClosureRechargeRefundRequestTest(APITestCase):
             self.assertEqual(self.post(replacement).status_code, 409)
             answer = 'CLOSED'
             self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'CLOSED')
+            self.assertEqual(self.post({**replacement, 'previous_merchant_refund_no': None}).status_code, 409)
+            self.assertEqual(WeChatRechargeRefundRequest.objects.count(), 1)
+            replacement['previous_merchant_refund_no'] = sent[0]
             trade_status = 'NOTPAY'
             self.assertEqual(self.post(replacement).status_code, 202)
             answer = 'SUCCESS'
@@ -144,6 +191,8 @@ class ClosureRechargeRefundRequestTest(APITestCase):
             trade_status = 'REFUND'
             retry = self.post(replacement)
             self.assertEqual(retry.status_code, 202, retry.content)
+            mismatched_replay = self.post({**replacement, 'previous_merchant_refund_no': None})
+            self.assertEqual(mismatched_replay.status_code, 409)
             answer = 'SUCCESS'
             self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'SUCCESS')
             old = self.post().json()['data']

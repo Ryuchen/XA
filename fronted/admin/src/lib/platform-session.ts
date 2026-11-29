@@ -254,6 +254,7 @@ export type PlatformRequestPath =
   | "withdrawals"
   | `withdrawals/${string}`
   | `aftersale-adjustments/${string}`
+  | `wechat-recharge-refunds/${string}`
   | `saas/modules/${string}`
   | `orders?${string}`
   | `orders/${string}`

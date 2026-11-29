@@ -27,6 +27,7 @@ SUBMIT_PERMISSION = 'wechat_recharge_refund:submit'
 TERMS_SALT = 'wallet.closure-refund-request.v1'
 OBSERVATION_SALT = 'wallet.closure-refund-observation.v1'
 SUBMISSION_LEASE = timedelta(seconds=30)
+_PREDECESSOR_UNSPECIFIED = object()
 
 
 def _notice():
@@ -96,6 +97,15 @@ def _locked_receipt(receipt_id):
     return WeChatRechargeReceipt.objects.select_for_update().get(pk=receipt_id)
 
 
+def _preceding_request(request):
+    return request.receipt.refund_requests.filter(pk__lt=request.pk).order_by('-pk').first()
+
+
+def _check_predecessor(expected, previous):
+    if expected is not _PREDECESSOR_UNSPECIFIED and expected != (previous.merchant_refund_no if previous else None):
+        raise RechargeIntentConflict('原退款申请已变化，请重新核对')
+
+
 def refund_progress(receipt, request=None):
     notice = _late_payment_notice(receipt, _notice())
     completed = verified_closure_refund(receipt, notice)
@@ -119,7 +129,7 @@ def refund_progress(receipt, request=None):
     return data
 
 
-def reserve_refund(receipt_id, *, key, reason, authorize):
+def reserve_refund(receipt_id, *, key, reason, authorize, previous_number=_PREDECESSOR_UNSPECIFIED):
     if key.startswith(DERIVED_KEY_PREFIX):
         raise RechargeIntentConflict('退款请求编号无效')
     try:
@@ -135,10 +145,13 @@ def reserve_refund(receipt_id, *, key, reason, authorize):
             _verify_terms(existing, notice)
             if existing.reason != reason:
                 raise RechargeIntentConflict('同一退款请求编号的确认原因不同')
+            if previous_number is not _PREDECESSOR_UNSPECIFIED:
+                _check_predecessor(previous_number, _preceding_request(existing))
             return existing
         if getattr(receipt, 'closure_refund', None):
             raise RechargeIntentConflict('该笔收款已有退款凭证，请查看原结果')
         latest = _latest(receipt)
+        _check_predecessor(previous_number, latest)
         if latest:
             _verify_terms(latest, notice)
             if _observation(latest).get('status') != 'CLOSED':
@@ -151,7 +164,7 @@ def reserve_refund(receipt_id, *, key, reason, authorize):
 
 
 def _replaces_closed(request, notice):
-    previous = request.receipt.refund_requests.filter(pk__lt=request.pk).order_by('-pk').first()
+    previous = _preceding_request(request)
     if not previous:
         return False
     _verify_terms(previous, notice)

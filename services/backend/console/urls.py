@@ -380,6 +380,7 @@ urlpatterns = [
     path('platform/withdrawals/<slug:slug>/<int:pk>/<str:action>', PlatformWithdrawalActionView.as_view()),
     path('platform/aftersale-adjustments/<slug:slug>', PlatformAfterSaleAdjustmentView.as_view()),
     path('platform/aftersale-adjustments/<slug:slug>/<int:pk>/review', PlatformAfterSaleAdjustmentView.as_view()),
+    path('platform/wechat-recharge-refunds/<slug:slug>', PlatformWeChatRechargeRefundView.as_view()),
     path('platform/wechat-recharge-refunds/<slug:slug>/<int:pk>', PlatformWeChatRechargeRefundView.as_view()),
     path('platform/pass-refund-shortfalls', PlatformPassRefundShortfallsView.as_view()),
     path('platform/pass-refund-shortfalls/<slug:slug>', PlatformPassRefundShortfallDetailView.as_view()),

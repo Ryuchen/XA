@@ -34,6 +34,7 @@ import { PlatformOtpSetup } from "@/components/PlatformOtpSetup"
 import { PlatformAccounts } from "@/components/PlatformAccounts"
 import { PlatformPassRefundShortfalls } from "@/components/PlatformPassRefundShortfalls"
 import { PlatformWithdrawals } from "@/components/PlatformWithdrawals"
+import { PlatformWeChatRechargeRefunds } from "@/components/PlatformWeChatRechargeRefunds"
 import { PlatformAftersaleAdjustments } from "@/components/PlatformAftersaleAdjustments"
 import { PlatformStoreManagement } from "@/components/PlatformStoreManagement"
 import { PlatformGuaranteeClosureDirectory } from "@/components/PlatformGuaranteeClosure"
@@ -315,6 +316,9 @@ export default function PlatformConsole() {
                         revision={revision}
                         financeScopes={financeScopes}
                       />
+                      <PlatformWeChatRechargeRefunds revision={revision} stores={stores.filter(
+                        store => financeScopes.includes("*") || financeScopes.includes(store.slug)
+                      )} />
                       {!!financeScopes.length && <PlatformAftersaleAdjustments revision={revision}
                         stores={stores.filter(store => financeScopes.includes("*") || financeScopes.includes(store.slug))} />}
                     </div>
