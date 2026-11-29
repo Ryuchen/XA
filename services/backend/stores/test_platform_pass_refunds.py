@@ -1,7 +1,10 @@
 from datetime import timedelta
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 
-from django.db import DatabaseError
+from django.conf import settings
+from django.db import DatabaseError, connections
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -10,7 +13,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_provider
 from stores.context import resolve_store, store_context
-from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant
+from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, StoreDomain
 from stores.platform_auth import issue_tokens
 from stores.tests_hosts import xinan_store
 from users.models import ProviderPassPurchase, ProviderPassRefund
@@ -20,11 +23,18 @@ from wallet.services import get_wallet
 
 @override_settings(ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False, PLATFORM_IDENTITY_ENABLED=True)
 class PlatformPassRefundTests(TestCase):
-    databases = {'default', 'store_b'}
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
     url = '/api/admin/platform/pass-refund-shortfalls'
 
     def setUp(self):
-        self.first, self.second = resolve_store(), xinan_store()
+        if settings.ISOLATED_CONTROL_PLANE:
+            from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
+
+            self.first, self.second = WalletPrecisionAuditTests.make_stores(self)
+            self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
+            StoreDomain.objects.update_or_create(hostname='xa.esports.club', defaults={'store': self.second, 'active': True})
+        else:
+            self.first, self.second = resolve_store(), xinan_store()
         self.client = APIClient(HTTP_HOST='admin.esports.club')
         self.finance = PlatformAccount(username='shortfall-finance', phone='13800001111', is_phone_verified=True)
         self.finance.set_password('test-platform-password')
@@ -61,7 +71,7 @@ class PlatformPassRefundTests(TestCase):
         data = response.data['data']
         self.assertTrue(data['complete'])
         self.assertEqual([row['slug'] for row in data['stores']], ['xinan'])
-        self.assertEqual(data['stores'][0]['data'], {'count': 1, 'shortfall_amount': 220})
+        self.assertEqual(data['stores'][0]['data'], {'count': 1, 'shortfall_amount': 220, 'shortfall_coin_hundredths': 2200})
         self.assertNotIn('total', data)
         self.assertEqual(self.get(self.url + '/shenglang').status_code, 404)
         detail = self.get(self.url + '/xinan').data['data']
@@ -71,12 +81,15 @@ class PlatformPassRefundTests(TestCase):
         self.assertTrue(PlatformAuditEvent.objects.filter(account=self.finance, action='pass_refunds.view_detail',
                                                            target_store_slug='xinan').exists())
 
-    @override_settings(PROVIDER_PASS_POINTS_PAYMENT_ENABLED=True, POINTS_USAGE_SWITCHES_ENABLED=True)
+    @override_settings(PROVIDER_PASS_POINTS_PAYMENT_ENABLED=True, POINTS_USAGE_SWITCHES_ENABLED=True,
+                       PLATFORM_PASS_REPAYMENT_ENABLED=True)
     def test_actual_mixed_payment_refund_separates_coin_shortfall_and_points(self):
         from console.points_redemption_config import save_points_terms
         from engagement.models import MemberProfile, PointLedger
         from engagement.services import config
         from wallet.models import get_platform_wallet
+        self.enterContext(override_settings(
+            RECEIPT_USAGE_LEDGER_ENABLED=connections[self.second.database_alias].vendor == 'mysql'))
         with store_context(self.second):
             provider = make_provider(deposit_mode='EARNINGS')
             account = get_or_create_account_for_legacy_user(provider)
@@ -97,20 +110,77 @@ class PlatformPassRefundTests(TestCase):
             purchase.save(update_fields=['starts_at', 'expires_at'])
             profile.pass_tier, profile.pass_expires_at = purchase.tier, purchase.expires_at
             profile.save(update_fields=['pass_tier', 'pass_expires_at'])
-            shop = get_platform_wallet(); shop.balance = 0; shop.save(update_fields=['balance'])
+            shop = get_platform_wallet()
+            wallet.refresh_from_db()
+            wallet.balance *= 10
+            wallet.coin_units_per_coin = shop.coin_units_per_coin = 100
+            shop.balance = 1001
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+            shop.save(update_fields=['balance', 'coin_units_per_coin'])
             response = client.post(f'/api/users/provider-pass/{purchase.pk}/refund/',
                                    {'client_request_id': 'finance-points-refund'}, format='json')
             self.assertEqual(response.data['code'], 0, response.data)
             refund = ProviderPassRefund.objects.get(purchase=purchase)
             refund_id, return_id = refund.pk, refund.points_return_ledger_id
+            store_debit_id = refund.shop_transaction_id
         summary = self.get().data['data']['stores'][0]['data']
-        self.assertEqual((summary['count'], summary['shortfall_amount']), (2, 400))
+        self.assertEqual((summary['count'], summary['shortfall_amount'], summary['shortfall_coin_hundredths']),
+                         (2, 299, 2999))
         data = self.get(self.url + '/xinan').data['data']
         row = next(row for row in data['results'] if row['refund_id'] == refund_id)
         self.assertEqual((row['refund_amount'], row['shortfall_amount'], row['point_discount_amount'],
                           row['points_redeemed'], row['points_returned'], row['points_status']),
-                         (180, 180, 20, 20000, 20000, 'VERIFIED'))
+                         (180, 79, 20, 20000, 20000, 'VERIFIED'))
+        self.assertEqual((row['funded_coin_hundredths'], row['shortfall_coin_hundredths']), (1001, 799))
+
+        from users.models import PassRefundRepaymentAllocation
+
+        url = '/api/admin/platform/pass-refund-repayments/xinan/'
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        cash = self.client.post(url + 'register', {'request_id': str(uuid4()), 'external_reference': 'tail-receipt',
+            'amount': 80, 'received_at': timezone.now().isoformat(), 'evidence': '隔离到账证据'}, format='json', **auth)
+        self.assertEqual(cash.status_code, 200, cash.data)
+        claim = url + cash.data['data']['claim_id'] + '/'
+        verified = self.client.post(claim + 'verify', {'request_id': str(uuid4())}, format='json', **auth)
+        self.assertEqual(verified.status_code, 200, verified.data)
         with store_context(self.second):
+            ProviderPassRefund.objects.filter(pk=refund_id).update(funded_tail_hundredths=0, shortfall_amount=80)
+        damaged = self.client.post(claim + 'allocate', {'request_id': str(uuid4()), 'refund_id': refund_id, 'amount': 80},
+                                    format='json', **auth)
+        self.assertEqual(damaged.status_code, 409, damaged.data)
+        self.assertEqual(self.client.get(url + 'reconciliation', **auth).data['data']['status'], 'REVIEW')
+        self.assertEqual(self.get(self.url + '/xinan').status_code, 503)
+        self.assertEqual(self.get().data['data']['stores'][0]['status'], 'UNAVAILABLE')
+        with store_context(self.second):
+            ledger_ids = [refund.provider_transaction_id, store_debit_id]
+            Transaction.objects.filter(pk__in=ledger_ids).update(coin_units_per_coin=10)
+        self.assertEqual(self.get().data['data']['stores'][0]['status'], 'UNAVAILABLE')
+        with store_context(self.second):
+            Transaction.objects.filter(pk__in=ledger_ids).update(coin_units_per_coin=100)
+            ProviderPassRefund.objects.filter(pk=refund_id).update(funded_amount=0, shortfall_amount=180, shop_transaction=None)
+        self.assertEqual(self.client.get(url + 'reconciliation', **auth).data['data']['status'], 'REVIEW')
+        with store_context(self.second):
+            ProviderPassRefund.objects.filter(pk=refund_id).update(funded_amount=100, shop_transaction_id=store_debit_id,
+                                                               funded_tail_hundredths=1, shortfall_amount=79)
+        over = self.client.post(claim + 'allocate', {'request_id': str(uuid4()), 'refund_id': refund_id, 'amount': 80},
+                                format='json', **auth)
+        self.assertEqual(over.status_code, 409, over.data)
+        allocation = {'request_id': str(uuid4()), 'refund_id': refund_id, 'amount': 79}
+        result = self.client.post(claim + 'allocate', allocation, format='json', **auth)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(self.client.post(claim + 'allocate', allocation, format='json', **auth).data, result.data)
+        reconciliation = self.client.get(url + 'reconciliation', **auth).data['data']
+        self.assertEqual(reconciliation['status'], 'OK')
+        remaining = next(item for item in reconciliation['refunds'] if item['refund_id'] == refund_id)
+        self.assertEqual((remaining['remaining_amount'], remaining['remaining_coin_hundredths']), (0, 9))
+        self.assertEqual(reconciliation['claims'][0]['receipt']['unallocated_amount'], 1)
+        with store_context(self.second):
+            self.assertEqual(PassRefundRepaymentAllocation.objects.filter(refund_id=refund_id).count(), 1)
+            ProviderPassRefund.objects.filter(pk=refund_id).update(funded_tail_hundredths=0, shortfall_amount=80)
+        replay = self.client.post(claim + 'allocate', allocation, format='json', **auth)
+        self.assertEqual((replay.status_code, replay.data['errorCode']), (409, 'REPAYMENT_REVIEW'))
+        with store_context(self.second):
+            ProviderPassRefund.objects.filter(pk=refund_id).update(funded_tail_hundredths=1, shortfall_amount=79)
             PointLedger.objects.filter(pk=return_id).update(amount=19999)
         data = self.get(self.url + '/xinan').data['data']
         self.assertEqual(next(row for row in data['results'] if row['refund_id'] == refund_id)['points_status'], 'REVIEW')

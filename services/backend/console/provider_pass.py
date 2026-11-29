@@ -1,5 +1,6 @@
 """通行证运营配置与购买记录；金额沿用整数账务单位。"""
 from stores.db import transaction
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from rest_framework import serializers
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
@@ -8,6 +9,7 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
 from users.models import EscortProfile, ProviderPassPurchase
+from users.pass_repayment import verify_refund_funding
 from wallet.models import (
     SystemConfig, PASS_DAILY_PRICE_KEY_PREFIX, PASS_DELAY_SECONDS_KEY_PREFIX,
     get_pass_daily_price, get_pass_delay_seconds,
@@ -168,17 +170,26 @@ class PassPurchaseSerializer(EntityNumberModelSerializer):
     refunded_at = serializers.DateTimeField(source='refund.created_at', default=None, read_only=True)
     refund_amount = serializers.IntegerField(source='refund.amount', default=None, read_only=True)
     refund_shortfall = serializers.IntegerField(source='refund.shortfall_amount', default=None, read_only=True)
+    refund_shortfall_coin_hundredths = serializers.IntegerField(
+        source='refund.shortfall_coin_hundredths', default=None, read_only=True)
     points_hundredths = serializers.IntegerField(source='point_redemption.points_hundredths', default=0, read_only=True)
     points_returned = serializers.IntegerField(source='refund.points_returned', default=0, read_only=True)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        refund = getattr(instance, 'refund', None)
+        if refund is not None:
+            try:
+                verify_refund_funding(refund)
+            except ValidationError:
+                data['refund_shortfall'] = data['refund_shortfall_coin_hundredths'] = None
         units = instance.transaction.coin_units_per_coin
         if units != LEGACY_COIN_UNITS:
-            for field in ('original_amount', 'paid_amount', 'point_discount_amount', 'refund_amount', 'refund_shortfall'):
+            for field in ('original_amount', 'paid_amount', 'point_discount_amount', 'refund_amount'):
                 if data[field] is not None:
                     data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
             data['coin_units_per_coin'] = units
+            data['refund_shortfall'] = data['refund_shortfall_coin_hundredths']
         return data
 
     class Meta:
@@ -186,7 +197,7 @@ class PassPurchaseSerializer(EntityNumberModelSerializer):
         fields = ['id', 'account_no', 'nickname', 'username', 'tier', 'tier_display',
                   'days', 'original_amount', 'paid_amount', 'point_discount_amount', 'points_hundredths',
                   'starts_at', 'expires_at', 'created_at', 'tx_no',
-                  'refunded_at', 'refund_amount', 'refund_shortfall', 'points_returned']
+                  'refunded_at', 'refund_amount', 'refund_shortfall', 'refund_shortfall_coin_hundredths', 'points_returned']
 
 
 class ProviderPassPurchaseViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
@@ -194,7 +205,10 @@ class ProviderPassPurchaseViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = PassPurchaseSerializer
 
     def get_queryset(self):
-        qs = ProviderPassPurchase.objects.select_related('account', 'provider', 'transaction', 'refund', 'point_redemption').order_by('-created_at', '-id')
+        qs = ProviderPassPurchase.objects.select_related(
+            'account', 'provider', 'transaction', 'point_redemption', 'refund__provider_transaction__wallet',
+            'refund__shop_transaction__wallet__user', 'refund__shop_transaction__reversal_of',
+        ).order_by('-created_at', '-id')
         keyword = self.request.query_params.get('keyword', '').strip()
         if keyword:
             qs = qs.filter(Q(account__account_no__icontains=keyword) | Q(provider__nickname__icontains=keyword)

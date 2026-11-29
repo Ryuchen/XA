@@ -11,7 +11,7 @@ from stores.db import transaction
 from wallet.book_write_gate import admit_wallet_write
 from wallet.deposit_amounts import deposit_pool_balance
 from wallet.models import Transaction, get_platform_wallet
-from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from wallet.receipts import fund_success, recover_fund_result
 from wallet.services import claim_fund_write, get_wallet
 
@@ -150,10 +150,10 @@ class ProviderPassRefundView(APIView):
             try:
                 available = max(0, shop.balance - max(0, deposit_pool_balance(shop)))
                 funded = min(refund_amount, available)
-                funded_fen = convert_coin_units(funded, units, LEGACY_COIN_UNITS)
+                funded_fen, funded_tail = coin_cash_parts(funded, units)
+                shortfall_fen, _ = coin_cash_parts(refund_amount - funded, units)
             except ValueError:
                 return Response({'code': 409, 'msg': '门店出资或待补款尾额待核对'}, status=409)
-            shortfall = selected.paid_amount - funded_fen
             now = timezone.now()
             if selected.starts_at <= now:
                 return Response({'code': 400, 'msg': '通行证已生效，不能退款'})
@@ -210,7 +210,7 @@ class ProviderPassRefundView(APIView):
                     f'pass:{selected.pk}:points-refund', 'PASS_POINTS_RETURN', f'通行证退款 #{selected.pk} 退回积分')
             refund = ProviderPassRefund.objects.create(
                 purchase=selected, account=request.account, amount=selected.paid_amount,
-                funded_amount=funded_fen, shortfall_amount=shortfall,
+                funded_amount=funded_fen, funded_tail_hundredths=funded_tail, shortfall_amount=shortfall_fen,
                 provider_transaction=provider_tx, shop_transaction=shop_tx,
                 original_starts_at=old_start, original_expires_at=old_end, schedule_changes=changes,
                 **({'points_returned': points.points_hundredths,

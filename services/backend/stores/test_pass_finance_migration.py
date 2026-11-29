@@ -21,4 +21,4 @@ class PassFinanceMigrationTests(IsolatedMigrationDatabaseMixin, TransactionTestC
             _store_summary(store)
         executor = MigrationExecutor(connection)
         executor.migrate(executor.loader.graph.leaf_nodes())
-        self.assertEqual(_store_summary(store), {'count': 0, 'shortfall_amount': 0})
+        self.assertEqual(_store_summary(store), {'count': 0, 'shortfall_amount': 0, 'shortfall_coin_hundredths': 0})

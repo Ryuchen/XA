@@ -1,9 +1,12 @@
 """Scoped, store-by-store read model for pass-refund funding shortfalls."""
+from django.core.exceptions import ValidationError
 from django.db import DatabaseError
-from django.db.models import Count, Max, Sum
+from django.db.models import BigIntegerField, Count, F, Max, Sum
 from django.utils import timezone
 
 from users.models import ProviderPassRefund
+from users.pass_repayment import PRECISE_REFUND_FUNDING, REFUND_FUNDING_LINKS, verify_refund_funding
+from wallet.money import COIN_HUNDREDTHS_PER_FEN
 from .context import store_context
 from .platform_permissions import platform_stores_for
 
@@ -17,14 +20,20 @@ def _store_summary(store):
         # schema is a store availability error, including when it has no rows.
         ProviderPassPointRedemption.objects.values_list(
             'id', 'purchase_id', 'ledger_id', 'points_hundredths', 'discount_units').first()
-        values = ProviderPassRefund.objects.filter(shortfall_amount__gt=0).aggregate(
+        precise = ProviderPassRefund.objects.filter(PRECISE_REFUND_FUNDING).select_related(*REFUND_FUNDING_LINKS)
+        for refund in precise.iterator():
+            verify_refund_funding(refund)
+        values = ProviderPassRefund.objects.exclude(shortfall_amount=0, funded_tail_hundredths=0).aggregate(
             count=Count('id'), shortfall=Sum('shortfall_amount'),
+            exact_shortfall=Sum((F('amount') - F('funded_amount')) * COIN_HUNDREDTHS_PER_FEN
+                                - F('funded_tail_hundredths'), output_field=BigIntegerField()),
             # Probe both new columns, even for an empty store: an older store
             # must show unavailable instead of a misleading complete result.
             schema_points=Max('points_returned'), schema_ledger=Max('points_return_ledger_id'),
             schema_discount=Max('purchase__point_discount_amount'),
         )
-    return {'count': values['count'], 'shortfall_amount': values['shortfall'] or 0}
+    return {'count': values['count'], 'shortfall_amount': values['shortfall'] or 0,
+            'shortfall_coin_hundredths': values['exact_shortfall'] or 0}
 
 
 def summary(account, *, token=None):
@@ -42,13 +51,14 @@ def summary(account, *, token=None):
                 if discover_store_connection(store):
                     row['data'] = _store_summary(store)
                     row['status'], row['read_at'] = 'OK', timezone.now().isoformat()
-            except (DatabaseError, ValueError):
+            except (DatabaseError, ValidationError, ValueError):
                 # Missing migrations and unavailable stores are not zero.
                 pass
         # Original shortfalls above are historical facts, not unpaid balances.
         # The latter needs both directory and tenant evidence, and is available
         # only to the independently authorized platform repayment role.
-        remaining = {'status': 'NOT_AUTHORIZED', 'amount': None, 'allocated_amount': None, 'refund_count': None}
+        remaining = {'status': 'NOT_AUTHORIZED', 'amount': None, 'amount_coin_hundredths': None,
+                     'allocated_amount': None, 'refund_count': None}
         if token is not None and platform_may(account, 'pass_refund_repayment:register', store_slug=store.slug):
             if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
                 remaining['status'] = 'NOT_ENABLED'
@@ -63,8 +73,9 @@ def summary(account, *, token=None):
                     if reconciliation['status'] == 'OK':
                         refunds = reconciliation['refunds']
                         remaining['amount'] = sum(item['remaining_amount'] for item in refunds)
+                        remaining['amount_coin_hundredths'] = sum(item['remaining_coin_hundredths'] for item in refunds)
                         remaining['allocated_amount'] = sum(item['allocated_amount'] for item in refunds)
-                        remaining['refund_count'] = sum(item['remaining_amount'] > 0 for item in refunds)
+                        remaining['refund_count'] = sum(item['remaining_coin_hundredths'] > 0 for item in refunds)
                 except (RepaymentError, DatabaseError, ValueError):
                     remaining['status'] = 'UNAVAILABLE'
         row['remaining_shortfall'] = remaining
@@ -100,15 +111,20 @@ def _points_facts(item):
 
 def detail(store, page, page_size=30):
     with store_context(store):
-        qs = (ProviderPassRefund.objects.filter(shortfall_amount__gt=0)
-              .select_related('account', 'purchase', 'purchase__point_redemption__ledger', 'points_return_ledger')
+        qs = (ProviderPassRefund.objects.exclude(shortfall_amount=0, funded_tail_hundredths=0)
+              .select_related('account', 'purchase__point_redemption__ledger', 'points_return_ledger',
+                              *REFUND_FUNDING_LINKS)
               .order_by('-created_at', '-id'))
         total = qs.count()
         items = list(qs[(page - 1) * page_size:page * page_size])
+        for item in items:
+            verify_refund_funding(item)
         rows = [{'refund_id': item.pk, 'purchase_id': item.purchase_id,
                  'account_no': item.account.account_no, 'tier': item.purchase.get_tier_display(),
                  'refund_amount': item.amount, 'funded_amount': item.funded_amount,
-                 'shortfall_amount': item.shortfall_amount, **_points_facts(item), 'created_at': item.created_at.isoformat()}
+                 'shortfall_amount': item.shortfall_amount, 'funded_coin_hundredths': item.funded_coin_hundredths,
+                 'shortfall_coin_hundredths': item.shortfall_coin_hundredths,
+                 **_points_facts(item), 'created_at': item.created_at.isoformat()}
                 for item in items]
     return {'slug': store.slug, 'name': store.name, 'currency_name': store.currency_name,
             'page': page, 'page_size': page_size, 'total': total, 'results': rows,

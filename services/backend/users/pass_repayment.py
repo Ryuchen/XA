@@ -1,20 +1,70 @@
 """Internal ledger primitives for offline pass-refund repayment.
 
-This module is not an HTTP interface. A future platform entry point must check
-the finance grant and store scope, and coordinate platform-wide receipt
-deduplication before using it. All amounts are integer internal wallet units.
+The platform checks the finance grant, store scope and receipt identity before
+invoking these functions. Receipt and allocation amounts use integer RMB fen.
 """
 from datetime import datetime
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError
 from django.db.migrations.recorder import MigrationRecorder
-from django.db.models import Sum
+from django.db.models import F, Q, Sum
 from django.utils import timezone
 
 from stores.context import current_store
 from stores.db import connection, transaction
+from wallet.models import Transaction
+from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, convert_coin_units
 from .models import PassRefundRepaymentAllocation, PassRefundRepaymentReceipt, ProviderPassRefund
+
+
+PRECISE_REFUND_FUNDING = (Q(provider_transaction__coin_units_per_coin=COIN_HUNDREDTHS)
+                          | Q(shop_transaction__coin_units_per_coin=COIN_HUNDREDTHS)
+                          | Q(funded_tail_hundredths__gt=0)
+                          | ~Q(provider_transaction__amount=F('amount')))
+REFUND_FUNDING_LINKS = ('provider_transaction__wallet', 'purchase__transaction',
+                        'shop_transaction__wallet__user', 'shop_transaction__reversal_of')
+
+
+def verify_refund_funding(refund):
+    returned, debit = refund.provider_transaction, refund.shop_transaction
+    if (returned.coin_units_per_coin == LEGACY_COIN_UNITS
+            and (debit is None or debit.coin_units_per_coin == LEGACY_COIN_UNITS)
+            and not refund.funded_tail_hundredths):
+        if returned.amount != refund.amount or (debit and debit.amount != -refund.funded_amount):
+            raise ValidationError('通行证原退款流水单位或金额待核对')
+        return
+
+    purchase = refund.purchase
+    payment = purchase.transaction
+    if (returned.coin_units_per_coin != COIN_HUNDREDTHS or returned.tx_type != Transaction.TxType.PASS_PURCHASE
+            or returned.amount != refund.amount * COIN_HUNDREDTHS_PER_FEN or returned.reversal_of_id != payment.pk
+            or returned.wallet_id != payment.wallet_id or returned.wallet.account_id != refund.account_id
+            or returned.wallet.user_id != purchase.provider_id or refund.account_id != purchase.account_id
+            or purchase.paid_amount != refund.amount or payment.tx_type != Transaction.TxType.PASS_PURCHASE
+            or payment.amount != -convert_coin_units(refund.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
+            or returned.created_at < payment.created_at or any(tx.order_id or tx.status != Transaction.Status.SUCCESS
+                or tx.balance_after != tx.balance_before + tx.amount for tx in (payment, returned))):
+        raise ValidationError('通行证原付款或退款流水待核对')
+    funded = refund.funded_coin_hundredths
+    debit_ids = list(Transaction.objects.filter(external_tx_id=returned.tx_no, tx_type=Transaction.TxType.PASS_INCOME,
+        amount__lt=0, status=Transaction.Status.SUCCESS).values_list('pk', flat=True)[:2])
+    if debit_ids != ([debit.pk] if debit else []):
+        raise ValidationError('通行证门店出资关联待核对')
+    if debit is None and not funded:
+        return
+    source = debit.reversal_of if debit else None
+    if (not debit or not funded or not source or debit.coin_units_per_coin != COIN_HUNDREDTHS
+            or debit.amount != -funded or debit.external_tx_id != returned.tx_no or debit.created_at < returned.created_at
+            or debit.wallet.account_id or not debit.wallet.user_id
+            or debit.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
+            or source.coin_units_per_coin != payment.coin_units_per_coin or source.wallet_id != debit.wallet_id
+            or source.amount != -payment.amount or source.external_tx_id != payment.tx_no
+            or not payment.created_at <= source.created_at <= debit.created_at
+            or any(tx.order_id or tx.tx_type != Transaction.TxType.PASS_INCOME or tx.status != Transaction.Status.SUCCESS
+                   or tx.balance_after != tx.balance_before + tx.amount for tx in (source, debit))):
+        raise ValidationError('通行证门店实际出资流水待核对')
 
 
 def _context(actor, request_key=None):
@@ -77,7 +127,6 @@ def verify_receipt(*, actor, receipt_id):
         if not receipt.verified_at:
             receipt.verified_by, receipt.verified_at = actor, timezone.now()
             receipt.save(update_fields=['verified_by', 'verified_at'])
-        from django.conf import settings
         if getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True:
             from .receipt_usage_ledger import initialize_empty_locked
             initialize_empty_locked(receipt.pk)
@@ -90,12 +139,12 @@ def allocate(*, actor, request_key, receipt_id, refund_id, amount):
     with transaction.atomic():
         # Lock order is receipt then refund, consistently for every allocation.
         receipt = PassRefundRepaymentReceipt.objects.select_for_update().get(pk=receipt_id)
-        from django.conf import settings
         if getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True and receipt.usage_version is None:
             raise ValidationError('到账用途账本尚未建立，请先核对到账')
         from .receipt_usage_guard import isolated_allocation_state_locked
         ledger = isolated_allocation_state_locked(receipt)
         refund = ProviderPassRefund.objects.select_for_update().get(pk=refund_id)
+        verify_refund_funding(refund)
         existing_query = PassRefundRepaymentAllocation.objects.filter(request_key=request_key)
         existing = (existing_query.select_for_update() if ledger else existing_query).first()
         if existing:
@@ -119,7 +168,7 @@ def allocate(*, actor, request_key, receipt_id, refund_id, amount):
                   else refund.repayment_allocations.aggregate(value=Sum('amount'))['value'] or 0)
         if amount > receipt.amount - used:
             raise ValidationError('核销金额超过到账未分配金额')
-        if amount > refund.shortfall_amount - repaid:
+        if (repaid + amount) * COIN_HUNDREDTHS_PER_FEN > refund.shortfall_coin_hundredths:
             raise ValidationError('核销金额超过退款剩余缺口')
         allocation = PassRefundRepaymentAllocation.objects.create(request_key=request_key, receipt=receipt,
             refund=refund, amount=amount, allocated_by=actor)

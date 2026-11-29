@@ -12,8 +12,8 @@ from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
-from users.pass_repayment import points_funding_table_exists
-from wallet.money import COIN_HUNDREDTHS
+from users.pass_repayment import PRECISE_REFUND_FUNDING, REFUND_FUNDING_LINKS, points_funding_table_exists, verify_refund_funding
+from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation, PlatformPointsFundingOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -63,7 +63,9 @@ def read(token, slug):
             receipt_qs = PassRefundRepaymentReceipt.objects.all()
             allocation_qs = PassRefundRepaymentAllocation.objects.all()
             action_qs = PassRefundRepaymentAction.objects.select_related('allocation')
-            refund_qs = ProviderPassRefund.objects.filter(shortfall_amount__gt=0).order_by('-created_at', '-id')
+            refund_qs = (ProviderPassRefund.objects.filter(
+                Q(shortfall_amount__gt=0) | PRECISE_REFUND_FUNDING).select_related(*REFUND_FUNDING_LINKS)
+                         .order_by('-created_at', '-id'))
             tenant_receipts = {r.pk: r for r in _pages(receipt_qs)}
             # Load both uses of a receipt, including independent tenant action
             # evidence. A migrated allocation table can precede its action
@@ -245,11 +247,24 @@ def read(token, slug):
                     status = 'REVIEW'
             refund_ids = set()
             for refund in _pages(refund_qs, chronological=False):
+                try:
+                    verify_refund_funding(refund)
+                except ValidationError:
+                    status = 'REVIEW'
+                    refunds.append({'refund_id': refund.pk, 'shortfall_amount': None, 'shortfall_coin_hundredths': None,
+                                    'allocated_amount': None, 'remaining_amount': None, 'remaining_coin_hundredths': None})
+                    continue
+                if not refund.shortfall_coin_hundredths:
+                    continue
                 refund_ids.add(refund.pk)
                 repaid = totals.get(refund.pk, 0)
-                if repaid > refund.shortfall_amount: status = 'REVIEW'
+                remaining_coin_hundredths = refund.shortfall_coin_hundredths - repaid * COIN_HUNDREDTHS_PER_FEN
+                if remaining_coin_hundredths < 0:
+                    status = 'REVIEW'
                 refunds.append({'refund_id': refund.pk, 'shortfall_amount': refund.shortfall_amount,
-                                'allocated_amount': repaid, 'remaining_amount': refund.shortfall_amount - repaid})
+                                'allocated_amount': repaid, 'remaining_amount': refund.shortfall_amount - repaid,
+                                'shortfall_coin_hundredths': refund.shortfall_coin_hundredths,
+                                'remaining_coin_hundredths': remaining_coin_hundredths})
             if set(totals) - refund_ids: status = 'REVIEW'
             for row in rows:
                 receipt = row['receipt']
@@ -275,7 +290,7 @@ def read(token, slug):
                         if 'unallocated_coin_hundredths' in row['receipt']:
                             row['receipt']['allocated_coin_hundredths'] = row['receipt']['unallocated_coin_hundredths'] = None
                 for row in refunds:
-                    row['allocated_amount'] = row['remaining_amount'] = None
+                    row['allocated_amount'] = row['remaining_amount'] = row['remaining_coin_hundredths'] = None
         # Do not upgrade a long-running read transaction to a write. SQLite
         # cannot safely upgrade concurrent readers, and the snapshot should be
         # released promptly before recording the read audit.

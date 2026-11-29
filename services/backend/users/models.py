@@ -2,6 +2,7 @@ from django.contrib.auth.models import AbstractUser
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.core.validators import FileExtensionValidator
 from django.db import models
+from wallet.money import COIN_HUNDREDTHS_PER_FEN
 
 import random
 
@@ -626,7 +627,9 @@ class ProviderPassRefund(models.Model):
     )
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT)
     amount = models.PositiveIntegerField()
+    # Whole fen portions. The original store debit can also contain a coin tail.
     funded_amount = models.PositiveIntegerField()
+    funded_tail_hundredths = models.PositiveSmallIntegerField(default=0, editable=False)
     shortfall_amount = models.PositiveIntegerField()
     points_returned = models.PositiveBigIntegerField(default=0)
     points_return_ledger = models.OneToOneField('engagement.PointLedger', on_delete=models.PROTECT,
@@ -644,16 +647,27 @@ class ProviderPassRefund(models.Model):
     schedule_changes = models.JSONField(default=list)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    @property
+    def funded_coin_hundredths(self):
+        return self.funded_amount * COIN_HUNDREDTHS_PER_FEN + self.funded_tail_hundredths
+
+    @property
+    def shortfall_coin_hundredths(self):
+        return self.amount * COIN_HUNDREDTHS_PER_FEN - self.funded_coin_hundredths
+
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(amount=models.F('funded_amount') + models.F('shortfall_amount')),
+                condition=(models.Q(funded_tail_hundredths=0, amount=models.F('funded_amount') + models.F('shortfall_amount'))
+                           | models.Q(funded_tail_hundredths__range=(1, 9),
+                                      amount=models.F('funded_amount') + models.F('shortfall_amount') + 1)),
                 name='pass_refund_amount_conserved',
             ),
             models.CheckConstraint(condition=models.Q(amount__gt=0), name='pass_refund_amount_positive'),
             models.CheckConstraint(
-                condition=(models.Q(funded_amount=0, shop_transaction__isnull=True)
-                           | models.Q(funded_amount__gt=0, shop_transaction__isnull=False)),
+                condition=(models.Q(funded_amount=0, funded_tail_hundredths=0, shop_transaction__isnull=True)
+                           | (models.Q(funded_amount__gt=0) | models.Q(funded_tail_hundredths__gt=0))
+                           & models.Q(shop_transaction__isnull=False)),
                 name='pass_refund_shop_tx_matches_fund',
             ),
             models.CheckConstraint(condition=(models.Q(points_returned=0, points_return_ledger__isnull=True)

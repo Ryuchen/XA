@@ -17,7 +17,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
-from users.pass_repayment import allocate, register_receipt, verify_receipt
+from users.pass_repayment import allocate, register_receipt, verify_receipt, verify_refund_funding
 from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from .hosts import is_admin_host
@@ -236,6 +236,11 @@ def _checked_action(operation, receipt, kind, refund_id, amount, action=None, *,
         valid = bool(row and row.receipt_id == receipt.pk and row.refund_id == refund_id and row.amount == amount
                      and row.request_key == f'platform:{operation.pk.hex}' and row.allocated_by == str(operation.actor_id)
                      and action.result == expected)
+        if valid:
+            try:
+                verify_refund_funding(row.refund)
+            except ValidationError as exc:
+                raise RepaymentError('退款出资流水待核对', 409, 'REPAYMENT_REVIEW') from exc
         if receipt.usage_version is not None:
             from users.receipt_usage_guard import isolated_allocation_state_locked
             try:

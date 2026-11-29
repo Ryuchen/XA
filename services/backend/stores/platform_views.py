@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from uuid import UUID
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import DatabaseError, InterfaceError, transaction
 
 from rest_framework.exceptions import AuthenticationFailed
@@ -221,7 +222,7 @@ class PlatformPassRefundShortfallDetailView(APIView):
             return fail('门店数据暂不可用', 503, 'STORE_UNAVAILABLE')
         try:
             data = detail(store, page)
-        except DatabaseError:
+        except (DatabaseError, ValidationError):
             return fail('门店数据暂不可用', 503, 'STORE_UNAVAILABLE')
         PlatformAuditEvent.objects.create(account=request.platform_account,
             action='pass_refunds.view_detail', target_store_slug=store.slug,

@@ -227,7 +227,13 @@ class PassPointsPaymentTests(APITestCase):
         purchase.save(update_fields=['starts_at', 'expires_at'])
         self.profile.pass_tier, self.profile.pass_expires_at = purchase.tier, purchase.expires_at
         self.profile.save(update_fields=['pass_tier', 'pass_expires_at'])
-        shop = get_platform_wallet(); shop.balance = 0; shop.save(update_fields=['balance'])
+        shop = get_platform_wallet()
+        self.wallet.refresh_from_db()
+        self.wallet.balance *= 10
+        self.wallet.coin_units_per_coin = shop.coin_units_per_coin = 100
+        shop.balance = 1
+        self.wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        shop.save(update_fields=['balance', 'coin_units_per_coin'])
         with transaction.atomic():
             _, row, _ = lock_usage()
             row.value = '{"redemption_enabled":false,"shop_enabled":true,"lottery_enabled":true,"version":1}'
@@ -235,10 +241,13 @@ class PassPointsPaymentTests(APITestCase):
         response = self.client.post(self.url + f'{purchase.pk}/refund/', {'client_request_id': 'points-refund-01'}, format='json')
         self.assertEqual(response.data['code'], 0, response.data)
         refund = ProviderPassRefund.objects.get(purchase=purchase)
-        self.assertEqual((refund.amount, refund.shortfall_amount, refund.points_returned), (180, 180, 20000))
+        self.assertEqual((refund.amount, refund.funded_amount, refund.shortfall_amount, refund.points_returned),
+                         (180, 0, 179, 20000))
+        self.assertEqual((refund.shop_transaction.amount, refund.funded_coin_hundredths, refund.shortfall_coin_hundredths),
+                         (-1, 1, 1799))
         self.assertEqual(refund.points_return_ledger.amount, 20000)
         self.wallet.refresh_from_db(); self.points.refresh_from_db()
-        self.assertEqual((self.wallet.balance, self.points.points_balance), (1000, 30000))
+        self.assertEqual((self.wallet.balance, self.points.points_balance), (10000, 30000))
         replay = self.client.post(self.url + f'{purchase.pk}/refund/', {'client_request_id': 'points-refund-01'}, format='json')
         self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED')
         self.assertEqual(PointLedger.objects.filter(kind='PASS_POINTS_RETURN').count(), 1)
