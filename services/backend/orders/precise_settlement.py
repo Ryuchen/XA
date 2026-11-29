@@ -337,13 +337,14 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     from wallet.precise_earnings_deposit import verify_order_deposits
     verified_addon_debits = set()
     later_addon_debits = ()
-    if addon and len(addon.lines) == 1:
-        addon_payment = addon.lines[0].payment
-        if addon_payment.intent.gift or addon_payment.intent.compensation:
+    if addon:
+        mixed_payments = [line.payment.pk for line in addon.lines
+                          if line.payment.intent.gift or line.payment.intent.compensation]
+        if mixed_payments:
             from wallet.models import RefundDepositDeficit
 
             verified_addon_debits = set(RefundDepositDeficit.objects.filter(
-                addon_refund__payment=addon_payment, source_kind='DIRECT').values_list('source_store_transaction_id', flat=True))
+                addon_refund__payment_id__in=mixed_payments, source_kind='DIRECT').values_list('source_store_transaction_id', flat=True))
             if mixed_refund_cutoff is not None:
                 later_addon_debits = _mixed_deposit_debits().filter(order_id=order.pk, created_at__gt=mixed_refund_cutoff
                     ).exclude(pk__in=verified_addon_debits).values('pk')
@@ -414,15 +415,14 @@ def assignment_precedes_deposit_gap(plan, share, gap):
 
 
 def _verified_zero_addon_deposit(addon, share, profile, wallet, gaps, *, clock):
-    if (not gaps or not addon or len(addon.lines) != 1 or addon.provider or share.current_income != addon.main_deduction
+    if (not gaps or not addon or addon.provider or share.current_income != addon.main_deduction
             or share.commission_type != 'PERCENT' or profile.deposit_mode != 'CASH'):
         return False
-    payment = addon.lines[0].payment
-    if not (payment.intent.gift or payment.intent.compensation):
-        return False
+    mixed_payments = {line.payment.pk for line in addon.lines
+                      if line.payment.intent.gift or line.payment.intent.compensation}
     if any((gap.profile_id, gap.account_id, gap.account_business_cycle, gap.source_kind)
            != (profile.pk, share.provider_account_id, share.provider_business_cycle, 'DIRECT')
-           or not gap.addon_refund_id or gap.addon_refund.payment_id != payment.pk
+           or not gap.addon_refund_id or gap.addon_refund.payment_id not in mixed_payments
            or (gap.addon_refund.proposal.precise_pending_plan or {}).get('version') != 5 for gap in gaps):
         return False
     shortfall = convert_coin_units(profile.effective_deposit_required, LEGACY_COIN_UNITS,

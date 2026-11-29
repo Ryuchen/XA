@@ -324,7 +324,7 @@ def _wallet_execution_receipt(proposal, refund, *, verify_payment=True, mixed_re
                 verify_refund_funding(refund, cutoff=mixed_refund_cutoff)
             else:
                 verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
-            if has_other_paid_addons(payment):
+            if not funded and has_other_paid_addons(payment):
                 verify_multi_refund_links(intent.order, cutoff=refund.created_at)
                 earlier = intent.order.addon_refunds.filter(
                     proposal__case_opened_at__lt=proposal.case_opened_at).exclude(payment=payment)

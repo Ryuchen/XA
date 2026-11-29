@@ -187,14 +187,15 @@ def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negot
 
 
 def require_order_funding_access(order):
-    from .precise_addon_store_funding import recorded_payment
+    from .precise_addon_store_funding import funding_group, recorded_payments
 
-    if payment := recorded_payment(order):
+    if recorded_payments(order).exists():
         from .addon_payment import verify_receipt
 
         if not ordinary_production_enabled():
             raise ValidationError('订单补资尚未开放')
-        verify_receipt(payment)
+        for payment in funding_group(order):
+            verify_receipt(payment)
         return
     from .points_transfer_refund_access import permits
     if any(permits(order, phase=phase) for phase in ('transfer', 'report', 'refund', 'settlement')):

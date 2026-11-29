@@ -293,6 +293,8 @@ def verify_original_payment(payment):
 
 
 def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
+    from django.db.models import Q
+    from .precise_addon_store_funding import TERMS
     from .precise_settlement_models import OrderPreciseSettlementShare
 
     intent = payment.intent
@@ -310,6 +312,10 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed):
         return
     if not mixed or not share.zero_addon_refund_id:
         raise ValidationError('加购退款的主单零收益缺少原承担')
+    if TERMS in payment.benefit_terms:
+        refunds = list(intent.order.addon_refunds.filter(Q(main_pending_deduction__gt=0)
+            | Q(proposal__precise_pending_plan__main_pending_deduction__gt=0))
+            .select_related('proposal', 'buyer_transaction', 'provider_transaction').order_by('buyer_transaction_id'))
     terms = [(refund, refund.proposal.precise_pending_plan or {}) for refund in refunds]
     exhaustion = [refund.pk for refund, plan in terms
                   if plan.get('main_pending_deduction', 0) == plan.get('main_income_before') > 0]

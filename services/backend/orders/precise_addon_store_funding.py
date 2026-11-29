@@ -1,4 +1,4 @@
-"""Original cash gap for one mixed add-on on a fully prepaid ordinary service."""
+"""Original cash gap for mixed add-on payments on a fully prepaid ordinary service."""
 from django.core import signing
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
@@ -21,7 +21,20 @@ PAYMENT_SCOPE = Q(benefit_terms__has_key=TERMS) | (
 
 
 def recorded_payment(order):
-    return OrderAddonPayment.objects.filter(PAYMENT_SCOPE, intent__order=order).first()
+    return recorded_payments(order).first()
+
+
+def recorded_payments(order):
+    return OrderAddonPayment.objects.filter(PAYMENT_SCOPE, intent__order=order)
+
+
+def funding_group(order):
+    payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
+        'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
+    if (not payments or any(not isinstance(row.benefit_terms, dict) or TERMS not in row.benefit_terms for row in payments)
+            or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1):
+        raise ValidationError('整单的混合加购原付款范围待核对')
+    return payments
 
 
 def quote(order, intent, plan):
@@ -79,8 +92,7 @@ def verify(payment):
                 or tx.wallet_id != plan.payment.wallet_id or tx.created_at < plan.payment.created_at
                 or not _valid_credit(plan.payment, order_id=order.pk, amount=-plan.paid_amount,
                                      kind=Transaction.TxType.PAY, units=COIN_HUNDREDTHS)
-                or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=plan.payment_id).exists()
-                or order.addon_intents.filter(payment__isnull=False).exclude(payment=payment).exists()):
+                or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=plan.payment_id).exists()):
             raise SettlementError('混合加购的原付款或分账与补资凭证不一致')
         if uses_precise_funding(order):
             if verify_selected_sources(order, plan.payment)['PREPAID'] != plan.paid_amount:

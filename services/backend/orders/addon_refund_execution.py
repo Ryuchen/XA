@@ -353,9 +353,9 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     native_points = uses_native_payment(order)
     from .precise_discount_funding import prelock_receipts, verified_capacity_locked
     from .precise_discount_addon_funding import funded_payment
-    from .precise_addon_store_funding import recorded_payment
+    from .precise_addon_store_funding import recorded_payments
     discount_addon = funded_payment(order)
-    own_addon = recorded_payment(order)
+    own_addon = recorded_payments(order).filter(pk=payment_id).first()
     if funded_addon := discount_addon or own_addon:
         if funded_addon.pk != payment_id:
             raise ValidationError('加购付款与原补资主单不一致')
