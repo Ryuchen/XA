@@ -1,8 +1,12 @@
 import os
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import skipUnless
 from datetime import date, timedelta
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import DatabaseError
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
@@ -524,7 +528,13 @@ class LicenseConsumptionPointsTests(TestCase):
             self.assertEqual(PointLedger.objects.get(order=gift, kind='LICENSE_REVIEW_REFUND').amount, -decision.points_amount)
 
     def test_pending_gift_vip_review_locks_wallet_before_review_row(self):
-        from engagement.models import LicenseGiftVipDecision, LicenseGiftVipReview
+        from engagement.models import LicenseGiftVipReview
+
+        decision = self._create_gift_vip_outage_decision()
+        self._assert_pending_vip_review_lock_order(decision, LicenseGiftVipReview, 'license-gift-vip-review')
+
+    def _create_gift_vip_outage_decision(self):
+        from engagement.models import LicenseGiftVipDecision
         from engagement.services import confirm_gift_vip_consumption
         from orders.models import ServiceCategory
         from orders.tests.factories import make_service
@@ -542,9 +552,7 @@ class LicenseConsumptionPointsTests(TestCase):
                     'provider_id': self.provider.pk, 'quantity': 1, 'expected_amount': 100,
                     'client_request_id': str(uuid4())}, format='json')
             self.assertEqual(paid.data['code'], 0, paid.data)
-            decision = LicenseGiftVipDecision.objects.get(order_id=paid.data['data']['id'])
-
-        self._assert_pending_vip_review_lock_order(decision, LicenseGiftVipReview, 'license-gift-vip-review')
+            return LicenseGiftVipDecision.objects.get(order_id=paid.data['data']['id'])
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=False)
     def test_pending_service_vip_review_locks_wallet_before_review_row(self):
@@ -1198,15 +1206,85 @@ class LicenseConsumptionPointsTests(TestCase):
     BOSS_FUNDING_SELECTION_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
     KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, ALLOWED_HOSTS=['*'])
 class LicensePointsReviewMySQLTests(TransactionTestCase):
-    databases = {'default', 'store_b'}
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
     payload = LicenseConsumptionPointsTests.payload
     mature = LicenseConsumptionPointsTests.mature
     create_order = LicenseConsumptionPointsTests.create_order
     test_review_then_refund = LicenseConsumptionPointsTests.test_unknown_order_points_review_awards_net_and_refunds_once
     test_review_recovers_after_control_failure = LicenseConsumptionPointsTests.test_unknown_order_points_review_recovers_after_platform_audit_failure
+    _create_gift_vip_outage_decision = LicenseConsumptionPointsTests._create_gift_vip_outage_decision
 
     def setUp(self):
         from django.db import connection
         if connection.vendor != 'mysql':
             self.skipTest('requires disposable MySQL with separate tenant database')
+        if settings.ISOLATED_CONTROL_PLANE:
+            from stores.models import Store
+            Store.objects.get_or_create(slug='shenglang', defaults={'database_alias': 'store_a', 'name': '声浪电竞',
+                'status': Store.Status.ACTIVE, 'initialized_at': timezone.now()})
+            self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))
         LicenseConsumptionPointsTests.setUp(self)
+        if settings.ISOLATED_CONTROL_PLANE:
+            from stores.models import StoreDomain
+            for store, host in ((self.first, 'sl.esports.club'), (self.second, 'xa.esports.club')):
+                StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires the isolated wallet write gate')
+    def test_deferred_vip_respects_wallet_pause_before_and_between_transactions(self):
+        from uuid import uuid4
+        from engagement import tasks
+        from engagement.models import LicenseGiftVipReview
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
+        from wallet.services import get_wallet
+
+        decision = self._create_gift_vip_outage_decision()
+        path = f'/api/admin/platform/store-management/{self.second.pk}/license-gift-vip-review/{decision.pk}/resolve'
+        body = {'request_id': str(uuid4()), 'outcome': 'ALLOW', 'reason': '隔离核对原礼物会员成长'}
+        with patch('stores.license_benefits.check_new_benefits', return_value=('DENY', {'status': 'EXPIRED'})):
+            approved = self.platform.post(path, body, format='json')
+        self.assertEqual(approved.status_code, 200, approved.data)
+        self.assertTrue(approved.data['data']['vip_recalculation_pending'])
+
+        with store_context(self.second), override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            review = LicenseGiftVipReview.objects.get(decision=decision)
+            wallet = get_wallet(account=self.account, create=False, bind_missing=False)
+            wallet_state = (wallet.account_id, wallet.balance, wallet.updated_at, wallet.coin_units_per_coin)
+            points = list(PointLedger.objects.filter(account=self.account).values())
+            confirmation = ConsumptionConfirmation.objects.get(order_id=decision.order_id)
+
+            def assert_deferred():
+                review.refresh_from_db()
+                wallet.refresh_from_db()
+                self.assertTrue(review.vip_recalculation_pending)
+                self.assertEqual((wallet.account_id, wallet.balance, wallet.updated_at, wallet.coin_units_per_coin), wallet_state)
+                self.assertEqual(list(PointLedger.objects.filter(account=self.account).values()), points)
+
+            self.assertTrue(pause_wallet_writes('vip-cutover-first'))
+            self.assertEqual(tasks.retry_addon_vip_recalculations.run(), 0)
+            assert_deferred()
+            self.assertTrue(resume_wallet_writes('vip-cutover-first', expected_coin_units=wallet.coin_units_per_coin))
+
+            pause_between = True
+
+            @contextmanager
+            def atomic_with_pause_between_steps():
+                nonlocal pause_between
+                with transaction.atomic():
+                    yield
+                if pause_between:
+                    pause_between = False
+                    self.assertTrue(pause_wallet_writes('vip-cutover-between'))
+
+            with patch.object(tasks, 'transaction', SimpleNamespace(atomic=atomic_with_pause_between_steps)):
+                self.assertEqual(tasks.retry_addon_vip_recalculations.run(), 0)
+            self.assertFalse(pause_between)
+            assert_deferred()
+            self.assertTrue(resume_wallet_writes('vip-cutover-between', expected_coin_units=wallet.coin_units_per_coin))
+            self.assertEqual(tasks.retry_addon_vip_recalculations.run(), 1)
+            self.assertEqual(tasks.retry_addon_vip_recalculations.run(), 0)
+            review.refresh_from_db()
+            self.assertFalse(review.vip_recalculation_pending)
+            self.assertEqual(ConsumptionConfirmation.objects.get(order_id=decision.order_id).pk, confirmation.pk)
+            self.assertEqual(list(PointLedger.objects.filter(account=self.account).values()), points)

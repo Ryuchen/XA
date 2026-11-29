@@ -131,6 +131,7 @@ def retry_addon_vip_recalculations():
         try:
             selected = None
             with transaction.atomic():
+                admit_wallet_write()
                 from wallet.services import get_wallet
                 if not get_wallet(account_id=account_id, for_update=True, create=False):
                     raise ValueError('会员审核对应的钱包不存在')
@@ -170,6 +171,7 @@ def retry_addon_vip_recalculations():
                 # The existing review entry point rechecks the source, locks
                 # and cycle in its own store transaction.
                 with transaction.atomic():
+                    admit_wallet_write()
                     if kind == 'addon_batch':
                         from .license_addon_batch import retry_same_order
                         retry_same_order(account_id, review)
@@ -191,6 +193,10 @@ def retry_addon_vip_recalculations():
                     decision__account_id=account_id, vip_recalculation_pending=True).exists() and not LicenseGiftVipReview.objects.filter(
                     decision__account_id=account_id, vip_recalculation_pending=True).exists():
                 count += 1
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
         except Exception:
             logging.getLogger(__name__).exception('Reviewed add-on VIP recalculation failed for account %s; next scan retries', account_id)
     return count
