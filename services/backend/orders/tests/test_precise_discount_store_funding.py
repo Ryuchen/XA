@@ -291,6 +291,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             pure, mixed = payments[1000], payments[2000]
             for pay_url, paid in replays:
                 self.assertEqual(self.ok(self.boss.post(pay_url, {}, format='json')), paid)
+            if check_purchase_periods and not mixed_first:
+                self._check_missing_mixed_addon(order, pure, mixed, main_period_end, first_purchase_end, replays[-1][0])
             funding_url = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
             funding = self.ok(self.client.get(funding_url, **auth))
             self.assertEqual((funding['required_units'], funding['remaining_units']), (funding_gap, funding_gap))
@@ -428,11 +430,52 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     addon_payment_time(OrderAddonPayment.objects.get(pk=pure.pk))
                 transaction.set_rollback(True)
 
+    def _check_missing_mixed_addon(self, order, pure, mixed, main_end, pure_end, pay_url):
+        from console.roi_period import period_revenue, service_payment_cost
+        from orders.models import OrderAddonPayment
+        from orders.precise_addon_store_funding import PRINCIPAL_SOURCES
+        from site_messages.models import AddonPaymentNotice
+
+        start = order.created_at - timedelta(seconds=1)
+        end = timezone.now()
+        with transaction.atomic():
+            AddonPaymentNotice.objects.filter(payment=mixed).delete()
+            mixed.allocations.all().delete()
+            OrderAddonPayment.objects.filter(pk=mixed.pk).delete()
+            self.assertEqual(Transaction.objects.get(pk=mixed.buyer_transaction_id).amount, -2000)
+            self.assertIn(order.pk, period_revenue(pure_end, end)['invalid_order_ids'])
+            self.assertIsNone(service_payment_cost(order, pure_end, end))
+            with store_context(self.first):
+                other = period_revenue(pure_end, end)
+                self.assertEqual((other['net_units'], other['invalid_order_ids']), (0, []))
+            wallet = mixed.buyer_transaction.wallet
+            before = wallet.balance
+            self.assertNotEqual(self.boss.post(pay_url, {}, format='json').data['code'], 0)
+            wallet.refresh_from_db()
+            self.assertEqual(wallet.balance, before)
+            self.assertEqual(period_revenue(start, main_end)['net_units'], 100)
+            self.assertEqual(period_revenue(start, pure_end)['net_units'], 200)
+            for cutoff, income in ((main_end, 930), (pure_end, 1860)):
+                self.assertEqual(service_payment_cost(order, start, cutoff), {
+                    'provider': income, 'referral': 0, 'gift_compensation': 0, 'coin_units_per_coin': 100,
+                })
+            with transaction.atomic():
+                Transaction.objects.filter(pk=mixed.buyer_transaction_id).update(created_at=pure_end - timedelta(microseconds=1))
+                self.assertIn(order.pk, period_revenue(start, pure_end)['invalid_order_ids'])
+                self.assertIsNone(service_payment_cost(order, start, pure_end))
+                transaction.set_rollback(True)
+            broken = {key: value for key, value in pure.benefit_terms.items() if key != PRINCIPAL_SOURCES}
+            OrderAddonPayment.objects.filter(pk=pure.pk).update(benefit_terms=broken)
+            self.assertIn(order.pk, period_revenue(start, pure_end)['invalid_order_ids'])
+            self.assertIsNone(service_payment_cost(order, start, pure_end))
+            transaction.set_rollback(True)
+
     def _check_addon_purchase_periods(self, order, pure, mixed, start, main_end, first_end, end, *, mixed_first):
         from console.roi_period import period_revenue, service_payment_cost
         from engagement.models import DefaultPaymentSource
         from engagement.selected_funding_precision import uses_precise_funding
         from orders.models import OrderAddonPayment
+        from orders.platform_service_fee_period import fee_period
         from orders.precise_addon_store_funding import PRINCIPAL_SOURCES, TERMS
 
         early_income, early_cost = (300, 2790) if mixed_first else (200, 1860)
@@ -482,6 +525,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertIsNone(alien_period['net_units'])
             self.assertEqual(period_revenue(start, first_end)['net_units'], early_income)
             self.assertEqual(service_payment_cost(order, start, first_end)['provider'], early_cost)
+            month = timezone.localdate(order.settled_at).replace(day=1)
+            self.assertEqual(fee_period(month)['status'], 'REVIEW')
             transaction.set_rollback(True)
 
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False)

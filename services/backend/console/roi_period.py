@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 
 from django.db.models import F, Q
+from django.utils import timezone
 
 from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund
 from wallet.models import Transaction
@@ -344,9 +345,19 @@ def period_revenue(start, end):
     from orders.addon_refund import _execution_receipt
     from orders.points_native_addon_refund import credited_amount
     from orders.precise_addon_funding_release import verify_reporting_history
+    from orders.precise_settlement import _ordinary_service
     related_addons = {row.pk: row for row in addons}
     related_addons.update({row.payment_id: row.payment for row in addon_refunds})
     grouped_orders = set(funded_orders.filter(intent__order_id__in=ids).values_list('intent__order_id', flat=True))
+    observed_at = timezone.now()
+    if ids - invalid - grouped_orders and end < observed_at:
+        later_unlinked = unlinked_addon_debit_orders(end, observed_at, coin_units_per_coin=COIN_HUNDREDTHS)
+        for order_id in (later_unlinked & ids) - invalid - grouped_orders:
+            order = orders[order_id]
+            if (order.required_provider_count == 1 and _ordinary_service(order) and not uses_native_payment(order)
+                    and (not order.settled_at or order.settled_at >= end)
+                    and original[order_id] and original[order_id][0].coin_units_per_coin == COIN_HUNDREDTHS):
+                grouped_orders.add(order_id)
     for order_id in grouped_orders - invalid:
         try:
             verify_reporting_history(orders[order_id], before=end)
@@ -697,6 +708,7 @@ def _precise_service_payment_cost(order_id, start, end):
     from rest_framework.exceptions import ValidationError
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
+    from orders.addon_payment import has_later_unlinked_precise_addon_debit
     from orders.financial_lock import lock_order_money
     from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
     from orders.points_native_addon import verified_purchases
@@ -730,7 +742,8 @@ def _precise_service_payment_cost(order_id, start, end):
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None
-            if (not order.settled_at or order.settled_at >= end) and recorded_payments(order).exists():
+            if ((not order.settled_at or order.settled_at >= end)
+                    and (recorded_payments(order).exists() or has_later_unlinked_precise_addon_debit(order, end))):
                 return _funded_addon_payment_cost(order, plan, start, end)
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')),
                                  mixed_refund_cutoff=end - timedelta(microseconds=1))

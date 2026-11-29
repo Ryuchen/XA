@@ -109,12 +109,23 @@ def verify_order_debit_links(order, *, table_exists, lock=False, before=None):
         raise ValidationError('加购支付流水与凭证不一致，请联系门店核对')
 
 
-def unlinked_addon_debit_orders(start, end):
-    prefix, suffix = '订单 ', ' 加购支付'
-    debits = Transaction.objects.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
-        order__isnull=True, amount__lt=0, reversal_of__isnull=True, created_at__gte=start, created_at__lt=end,
-        remark__startswith=prefix, remark__endswith=suffix).exclude(
+def _unlinked_addon_debits(debits):
+    return debits.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+        order__isnull=True, amount__lt=0, reversal_of__isnull=True).exclude(
             pk__in=OrderAddonPayment.objects.values('buyer_transaction_id'))
+
+
+def has_later_unlinked_precise_addon_debit(order, before):
+    return _unlinked_addon_debits(_debit_evidence(order)).filter(coin_units_per_coin=COIN_HUNDREDTHS,
+        created_at__gte=before, created_at__lt=timezone.now()).exists()
+
+
+def unlinked_addon_debit_orders(start, end, *, coin_units_per_coin=None):
+    prefix, suffix = '订单 ', ' 加购支付'
+    debits = _unlinked_addon_debits(Transaction.objects.filter(created_at__gte=start, created_at__lt=end,
+        remark__startswith=prefix, remark__endswith=suffix))
+    if coin_units_per_coin is not None:
+        debits = debits.filter(coin_units_per_coin=coin_units_per_coin)
     owners = defaultdict(set)
     for remark, account, user in debits.values_list('remark', 'wallet__account_id', 'wallet__user_id'):
         owners[remark.removeprefix(prefix).removesuffix(suffix)].add((account, user))
@@ -388,12 +399,12 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed, grouped, refund
 def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, refund_as_of=None):
     """Reconcile a posted debit and refund history from their original terms."""
     from .precise_addon import mixed_refund_movements, uses_cash_deposit, uses_raw_deductions, verify_mixed_refund_links
-    from .precise_addon_store_funding import funded_refund_payment
+    from .precise_addon_store_funding import funded_refund_payment, principal_group_payment
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     mixed = requires_mixed_precise_receipt(payment)
-    grouped = funded_refund_payment(payment)
+    grouped = funded_refund_payment(payment) or (refund_as_of is not None and principal_group_payment(payment))
     if refund_as_of is not None:
         if not grouped or through_refund is not None:
             raise ValidationError('经营期间的混合加购原付款待核对')
