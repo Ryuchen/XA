@@ -1465,7 +1465,7 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
         wallet: 当前事务已锁定的老板钱包。
 
     Returns:
-        tuple: ``(gift, reward_amount)``，奖励金额使用钱包单位。
+        tuple: ``(gift, reward_amount, checkin_record)``，奖励金额使用钱包单位。
     """
     gift, reward_amount = resolve_checkin_reward(seq_in_month)
     payload = checkin_gift_payload(seq_in_month, gift)
@@ -1517,7 +1517,7 @@ def _award_checkin(*, account, legacy_user, target_date, seq_in_month, is_makeup
             balance_after=wallet.balance,
             reason=f'seq={seq_in_month};makeup={is_makeup}',
         )
-    return gift, amount
+    return gift, amount, record
 
 
 class CheckinSpendReview(APIException):
@@ -1751,6 +1751,7 @@ class CheckinView(APIView):
             'data': {
                 'year': today.year,
                 'month': today.month,
+                'account_business_cycle': current.business_cycle,
                 'days_in_month': days_in_month,
                 'today': today.day,
                 'today_checked': today_checked,
@@ -1790,6 +1791,32 @@ class CheckinView(APIView):
 
         requested_day = request.data.get('day')
         is_makeup = requested_day not in (None, '')
+        from . import checkin_receipts
+        from wallet.services import DERIVED_KEY_PREFIX
+        key = None
+        if 'client_request_id' in request.data or 'expected_date' in request.data:
+            key = serializers.CharField(max_length=64).run_validation(request.data.get('client_request_id'))
+            if key.startswith(DERIVED_KEY_PREFIX):
+                raise serializers.ValidationError('签到请求编号无效')
+            expected_date = serializers.DateField().run_validation(request.data.get('expected_date'))
+            expected_cycle = serializers.IntegerField(min_value=1).run_validation(request.data.get('account_business_cycle'))
+            if expected_cycle != request.account.business_cycle:
+                return Response({'code': 409, 'errorCode': 'CHECKIN_ACCOUNT_CHANGED',
+                                 'msg': '原签到请求属于其他账号周期'}, status=409)
+            if is_makeup and serializers.IntegerField(min_value=1, max_value=31).run_validation(requested_day) != expected_date.day:
+                raise checkin_receipts.CheckinReceiptConflict('补签日期与原请求不一致')
+            signature = checkin_receipts.fingerprint(request.account, expected_date, is_makeup)
+
+        def replay(*, lock=False):
+            if key:
+                result = checkin_receipts.find(request.account, key, signature, expected_date, is_makeup, lock=lock)
+                if result is not None:
+                    return Response({'code': 0, 'data': result, 'replayed': True, 'msg': '已恢复原签到回执'})
+            return None
+
+        recovered = replay()
+        if recovered is not None:
+            return recovered
         from stores.license_benefits import check_new_benefits
         checkin_license, _ = check_new_benefits('CHECKIN')
         checkin_allowed = checkin_license == 'ALLOW'
@@ -1813,7 +1840,23 @@ class CheckinView(APIView):
                 if (current.business_cycle != request.account.business_cycle or not current.license_membership_active):
                     transaction.set_rollback(True)
                     return Response({'code': 409, 'msg': '账号状态已变化，请重新登录后签到'}, status=409)
+                recovered = replay(lock=True)
+                if recovered is not None:
+                    return recovered
                 today = timezone.localdate()
+                first_allowed_date = today.replace(day=1) if is_makeup else today
+                if key and not first_allowed_date <= expected_date <= today:
+                    transaction.set_rollback(True)
+                    return Response({'code': 409, 'errorCode': 'CHECKIN_DATE_CHANGED',
+                                     'msg': '签到日期已变化，请刷新后重新选择'}, status=409)
+                target_date = today
+                if is_makeup:
+                    try:
+                        target_date = today.replace(day=int(requested_day))
+                    except (TypeError, ValueError):
+                        return Response({'code': 400, 'msg': '请选择有效的补签日期'})
+                    if target_date >= today:
+                        return Response({'code': 400, 'msg': '只能补签本月今日之前的日期'})
                 progress, _ = CheckinMonthProgress.objects.select_for_update().get_or_create(
                     account=request.account,
                     year=today.year,
@@ -1836,23 +1879,13 @@ class CheckinView(APIView):
                 _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
 
                 if is_makeup:
-                    try:
-                        day = int(requested_day)
-                        target_date = today.replace(day=day)
-                    except (TypeError, ValueError):
-                        return Response({'code': 400, 'msg': '请选择有效的补签日期'})
-                    if target_date >= today:
-                        return Response({'code': 400, 'msg': '只能补签本月今日之前的日期'})
                     if progress.makeup_cards <= 0:
                         return Response({'code': 400, 'msg': '暂无可用补签卡'})
                     if self._month_records(request.account, today).filter(
                         checkin_date=target_date,
                     ).exists():
                         return Response({'code': 400, 'msg': '该日期已签到'})
-                    progress.makeup_cards -= 1
-                    progress.save(update_fields=['makeup_cards', 'updated_at'])
                 else:
-                    target_date = today
                     daily_required = convert_coin_units(rule.daily_spend_required, LEGACY_COIN_UNITS, units)
                     if today_spend < daily_required:
                         needed = (daily_required - today_spend) // units
@@ -1866,8 +1899,16 @@ class CheckinView(APIView):
                     ).exists():
                         return Response({'code': 400, 'msg': '今日已签到'})
 
+                if key:
+                    allowed, reason = claim_fund_write(account=request.account, request_id=key, scope=checkin_receipts.SCOPE)
+                    if not allowed:
+                        transaction.set_rollback(True)
+                        return Response({'code': 409, 'msg': reason}, status=409)
+                if is_makeup:
+                    progress.makeup_cards -= 1
+                    progress.save(update_fields=['makeup_cards', 'updated_at'])
                 seq_in_month = self._month_records(request.account, today).count() + 1
-                gift, reward_amount = _award_checkin(
+                gift, reward_amount, record = _award_checkin(
                     account=request.account,
                     legacy_user=request.legacy_user,
                     target_date=target_date,
@@ -1896,7 +1937,26 @@ class CheckinView(APIView):
                     full_attendance_just_awarded = True
                 from users.notifier import notify_checkin_progress_after_commit
                 notify_checkin_progress_after_commit(progress.year, progress.month)
+                result = {
+                    'record_id': record.pk,
+                    'account_business_cycle': current.business_cycle,
+                    'checkin_date': target_date.isoformat(),
+                    'is_makeup': is_makeup,
+                    'reward_amount': reward_amount,
+                    'gift': checkin_gift_payload(seq_in_month, gift),
+                    'seq_in_month': seq_in_month,
+                    'checked_count': checked_count,
+                    'balance': wallet.balance,
+                    'coin_units_per_coin': units,
+                    'makeup_cards': progress.makeup_cards,
+                    'full_attendance_awarded': full_attendance_just_awarded,
+                }
+                if key:
+                    checkin_receipts.save(request.account, key, signature, result)
         except WalletBookWritePaused:
+            recovered = replay()
+            if recovered is not None:
+                return recovered
             return Response({'code': 503, 'errorCode': 'WALLET_BOOK_WRITE_PAUSED',
                              'msg': '门店钱包正在切换记账单位，请稍后刷新签到日历'}, status=503)
         except IntegrityError:
@@ -1923,16 +1983,7 @@ class CheckinView(APIView):
         return Response({
             'code': 0,
             'msg': '补签成功' if is_makeup else '签到成功',
-            'data': {
-                'reward_amount': reward_amount,
-                'gift': checkin_gift_payload(seq_in_month, gift),
-                'seq_in_month': seq_in_month,
-                'checked_count': checked_count,
-                'balance': wallet.balance,
-                'coin_units_per_coin': wallet.coin_units_per_coin,
-                'makeup_cards': progress.makeup_cards,
-                'full_attendance_awarded': full_attendance_just_awarded,
-            }
+            'data': result,
         })
 
 

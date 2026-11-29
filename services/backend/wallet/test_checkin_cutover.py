@@ -70,6 +70,52 @@ class CheckinCutoverTest(TransactionTestCase):
             self.assertEqual(sent.data['code'], 0, sent.data)
             return buyer_account, client
 
+    def test_signed_checkin_recovers_original_award_during_and_after_conversion(self):
+        account, client = self.checkin_client(self.left, 'sl.esports.club')
+        other_account, other = self.checkin_client(self.right, 'xa.esports.club')
+        today = timezone.localdate()
+        payload = {'expected_date': today.isoformat(), 'account_business_cycle': account.business_cycle,
+                   'client_request_id': 'original-checkin-before-cutover'}
+        wrong_cycle = client.post(self.url, {**payload, 'account_business_cycle': account.business_cycle + 1}, format='json')
+        self.assertEqual((wrong_cycle.status_code, wrong_cycle.data.get('errorCode')), (409, 'CHECKIN_ACCOUNT_CHANGED'))
+        first = client.post(self.url, payload, format='json')
+        self.assertEqual(first.data['code'], 0, first.data)
+        with store_context(self.left):
+            self.assertTrue(pause_wallet_writes('checkin-signed-cutover'))
+        recovered = client.post(self.url, payload, format='json')
+        self.assertEqual(recovered.status_code, 200, recovered.data)
+        self.assertTrue(recovered.data['replayed'])
+        self.assertEqual(recovered.data['data'], first.data['data'])
+        with store_context(self.left):
+            self.assertTrue(convert_live_wallets(pause_request_id='checkin-signed-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('checkin-signed-cutover', expected_coin_units=100))
+        with patch('users.views.timezone.localdate', return_value=today + timedelta(days=1)):
+            self.assertEqual(client.post(self.url, payload, format='json').data['data'], first.data['data'])
+            stale = client.post(self.url, {**payload, 'client_request_id': 'stale-checkin-date'}, format='json')
+            self.assertEqual(stale.status_code, 409, stale.data)
+        next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+        with patch('users.views.timezone.localdate', return_value=next_month):
+            stale_makeup = client.post(self.url, {'day': 20, 'expected_date': today.replace(day=20).isoformat(),
+                'client_request_id': 'stale-month-makeup', 'account_business_cycle': account.business_cycle}, format='json')
+            self.assertEqual((stale_makeup.status_code, stale_makeup.data.get('errorCode')),
+                             (409, 'CHECKIN_DATE_CHANGED'), stale_makeup.data)
+        modified = client.post(self.url, {**payload, 'expected_date': (today + timedelta(days=1)).isoformat()}, format='json')
+        self.assertEqual(modified.status_code, 409, modified.data)
+        self.assertEqual(other.post(self.url, payload, format='json').data['code'], 0)
+        for store, owner, expected_unit in ((self.left, account, 100), (self.right, other_account, 10)):
+            with store_context(store):
+                row = CheckinRecord.objects.get(account=owner)
+                self.assertEqual((row.reward_transaction.amount, row.reward_transaction.coin_units_per_coin), (10, 10))
+                self.assertEqual(Wallet.objects.get(account=owner).coin_units_per_coin, expected_unit)
+                self.assertEqual(Transaction.objects.filter(wallet__account=owner, tx_type='REWARD').count(), 1)
+        with store_context(self.left):
+            record = CheckinRecord.objects.get(account=account)
+            Transaction.objects.filter(pk=record.reward_transaction_id).update(coin_units_per_coin=100)
+            disputed = client.post(self.url, payload, format='json')
+            self.assertEqual(disputed.status_code, 409, disputed.data)
+            Transaction.objects.filter(pk=record.reward_transaction_id).update(coin_units_per_coin=10)
+            self.assertEqual(client.post(self.url, payload, format='json').data['data'], first.data['data'])
+
     def test_pause_defers_card_and_reward_writes_while_both_calendars_show_their_own_book(self):
         left, client = self.checkin_client(self.left, 'sl.esports.club')
         right, other = self.checkin_client(self.right, 'xa.esports.club')
@@ -120,7 +166,8 @@ class CheckinCutoverTest(TransactionTestCase):
             if makeup_today.day == 1:
                 makeup_today += timedelta(days=2)
             with patch('users.views.timezone.localdate', return_value=makeup_today):
-                body = {'day': makeup_today.day - 1}
+                body = {'day': makeup_today.day - 1, 'expected_date': (makeup_today - timedelta(days=1)).isoformat(),
+                        'client_request_id': 'checkin-makeup-original', 'account_business_cycle': left.business_cycle}
                 self.assertTrue(pause_wallet_writes('checkin-makeup-pause'))
                 blocked = client.post(self.url, body, format='json')
                 self.assertEqual((blocked.status_code, blocked.data.get('errorCode')),
@@ -136,6 +183,12 @@ class CheckinCutoverTest(TransactionTestCase):
                 lot = PointFundingLot.objects.get(source_key=f'wallet-adjust:{tx.pk}')
                 self.assertEqual((lot.kind, lot.coin_units_per_coin, lot.remaining), ('GIFT', 100, tx.amount))
             self.assertTrue(pause_wallet_writes('checkin-calendar-replay'))
+            original_makeup = client.post(self.url, body, format='json')
+            self.assertTrue(original_makeup.data['replayed'], original_makeup.data)
+            self.assertEqual(original_makeup.data['data'], makeup.data['data'])
+            changed_day = client.post(self.url, {**body, 'day': makeup_today.day}, format='json')
+            self.assertEqual(changed_day.status_code, 409, changed_day.data)
+            self.assertEqual(CheckinMonthProgress.objects.get(account=left).makeup_cards, 0)
             calendar = client.get(self.url).data['data']
             self.assertTrue(calendar['today_checked'])
             self.assertEqual(CheckinMonthProgress.objects.get(account=left).card_grant_days, [timezone.localdate().isoformat()])
