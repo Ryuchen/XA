@@ -328,9 +328,12 @@ def precise_order_income(order):
     if refunded:
         from orders.precise_negotiation import exact_terms
         terms = exact_terms(refunded.execution.proposal.precise_basis)
-        return {'coin_units_per_coin': COIN_HUNDREDTHS,
+        data = {'coin_units_per_coin': COIN_HUNDREDTHS,
                 'provider_income': convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS),
                 'shop_income': terms['shop_income'] if terms else 0}
+        if terms and 'required_after_refund' in terms:
+            data['settlement_store_funding'] = terms['required_after_refund'] if refunded.settled_at else None
+        return data
     cutover = _cutover_refund_evidence(order)
     if cutover is not None:
         _, share = cutover

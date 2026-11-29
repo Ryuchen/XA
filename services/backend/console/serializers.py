@@ -53,7 +53,7 @@ from wallet.models import (
     WithdrawRequest,
     get_commission_rate,
 )
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, legacy_coin_units_to_hundredths
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
 from common.media import build_media_url
 
 from .models import AccountBan, AdminAuditLog, AdminMembership, AdminRole
@@ -565,11 +565,21 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
         from orders.amount_contract import project_order_amounts
         data = project_order_amounts(data, self.context)
         from orders.points_service_payment import uses_native_payment
+        from orders.precise_discount_funding_release import negotiated_release
         from orders.segment_native_wallet import has_transfer
         precise = data.get('precise_income')
         if (precise and data.get('coin_units_per_coin') == precise['coin_units_per_coin']
                 and (uses_native_payment(obj) or has_transfer(obj))):
             data.update(provider_income=precise['provider_income'], shop_income=precise['shop_income'])
+        if obj.settled_at and obj.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED and negotiated_release(obj):
+            retained = (precise or {}).get('settlement_store_funding')
+            data['settlement_store_funding'] = None
+            if retained is not None:
+                units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+                try:
+                    data['settlement_store_funding'] = convert_coin_units(retained, COIN_HUNDREDTHS, units)
+                except ValueError:
+                    pass  # The exact amount is still available in precise_income.
         return data
 
     def get_prestart_handoff_available(self, obj):

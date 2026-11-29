@@ -446,14 +446,12 @@ def ordinary_negotiation_cost(order, start, end):
                 refunded_in_period = start <= refund_at < end
                 selected = execution.proposal.precise_basis.get('selected_principal')
                 gift_compensation = 0
-                restored_gift_in_period = selected and selected['version'] == 3 and refunded_in_period
-                if selected and selected['version'] in (2, 3) and (paid_in_period or restored_gift_in_period):
-                    funding_cost = convert_coin_units(selected['gift_hundredths'] + selected['compensation_hundredths'],
-                                                      COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
-                    if paid_in_period:
-                        gift_compensation += funding_cost
-                    if restored_gift_in_period:
-                        gift_compensation -= funding_cost
+                if selected and selected['version'] in (2, 3, 4) and paid_in_period:
+                    gift_compensation = convert_coin_units(selected['gift_hundredths'] + selected['compensation_hundredths'],
+                                                           COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+                if selected and selected['version'] in (3, 4) and refunded_in_period:
+                    nonprincipal_return = execution.customer_transaction.amount - selected['principal_hundredths']
+                    gift_compensation -= convert_coin_units(nonprincipal_return, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
                 return {'provider': (original_income if paid_in_period else 0)
                                     - (sum(share.burden for share in shares) if refunded_in_period else 0),
                         'referral': 0, 'gift_compensation': gift_compensation,

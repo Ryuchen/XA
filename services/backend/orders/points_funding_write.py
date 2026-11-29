@@ -52,8 +52,8 @@ def _verify_replay_order_locked(order, existing):
     have completed platform evidence.
     """
     from rest_framework.exceptions import ValidationError as RestValidationError
-    from .precise_discount_funding_release import cancelled, negotiated_full, verify_complete_release
-    if cancelled(order) or negotiated_full(order):
+    from .precise_discount_funding_release import cancelled, negotiated_release, verify_complete_release
+    if cancelled(order) or negotiated_release(order):
         from .settlement import SettlementError
         try:
             verify_complete_release(order, order.refund_records.get())

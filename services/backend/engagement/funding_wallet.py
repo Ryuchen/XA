@@ -234,7 +234,8 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
 
 
 def refund_locked_order_funding(order, wallet, amount, *, verified_precise_wallet=False, selected_principal_payment=None,
-                                allow_mixed_principal_refund=False, legacy_signed_principal=False):
+                                allow_mixed_principal_refund=False, allow_nonprincipal_return=False,
+                                legacy_signed_principal=False):
     """Restore this order's original source lots; caller credits the wallet."""
     _in_transaction()
     with transaction.atomic():
@@ -274,7 +275,8 @@ def refund_locked_order_funding(order, wallet, amount, *, verified_precise_walle
                                    for row in rows], convert_coin_units(amount, LEGACY_COIN_UNITS, source_units), units=source_units)
         except FundingPlanError as exc:
             raise ValidationError(str(exc)) from exc
-        if principal_negotiation and any(targets[row.pk] for row in rows if row.kind != 'PREPAID'):
+        if principal_negotiation and not allow_nonprincipal_return and any(
+                targets[row.pk] for row in rows if row.kind != 'PREPAID'):
             raise ValidationError('百分位协商须按原本金退回，赠送和赔付仍保留原扣款')
         lots = {lot.pk: lot for lot in PointFundingLot.objects.select_for_update().filter(
             pk__in={row.lot_id for row in rows}, account_id=order.customer_account_id).order_by('id')}

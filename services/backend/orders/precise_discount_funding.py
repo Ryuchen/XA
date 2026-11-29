@@ -138,7 +138,7 @@ def verify_refund_source_allocations(order, *, allocation_ids=None, require_conf
 
 
 def verify_refund_funding(execution, *, cutoff=None, verify_allocations=True):
-    from .precise_negotiation import is_mixed_full_refund
+    from .precise_negotiation import is_mixed_full_refund, releases_funding_after_partial_refund
 
     refund = execution.refund
     saved = refund.benefit_effects.get(REFUND_FUNDING_KEY)
@@ -147,21 +147,22 @@ def verify_refund_funding(execution, *, cutoff=None, verify_allocations=True):
     except signing.BadSignature as exc:
         raise ValidationError('协商退款原补资签名待核对') from exc
     through_id = signed.get('allocation_through_id') if isinstance(signed, dict) else None
-    mixed_full = is_mixed_full_refund(execution.proposal.precise_basis)
+    released = (is_mixed_full_refund(execution.proposal.precise_basis)
+                or releases_funding_after_partial_refund(execution.proposal.precise_basis))
     if (type(through_id) is not int or through_id < 0
             or signed != _refund_funding_facts(refund, execution.customer_transaction,
-                                               execution.terms_hash, through_id=None if mixed_full else through_id)):
+                                               execution.terms_hash, through_id=None if released else through_id)):
         raise ValidationError('协商退款原补资分配清单待核对')
     if not verify_allocations:
         return
-    if mixed_full:
+    if released:
         if execution.termination_processed_at:
             from .precise_discount_funding_release import verify_complete_release
 
             try:
                 verify_complete_release(refund.order, refund)
             except SettlementError as exc:
-                raise ValidationError('协商全退的原补资释放待核对') from exc
+                raise ValidationError('协商退款的原补资释放待核对') from exc
     elif cutoff is not None:
         try:
             require_verified_posting(refund.order, cutoff=cutoff)
@@ -213,6 +214,7 @@ def require_verified_posting(order, *, cutoff):
 
 
 def funding_status_locked(order, *, allow_finalized):
+    from .precise_discount_funding_release import negotiated_release
     from .precise_settlement import verify_plan
     from .precise_settlement_models import OrderPreciseSettlement
     from .points_checkout_test import matches_simple_ordinary_funding_order
@@ -220,6 +222,8 @@ def funding_status_locked(order, *, allow_finalized):
     if order.settled_at and not allow_finalized:
         raise PointsFundingPlanError('订单已结算，不能继续分配补资')
     if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        if negotiated_release(order):
+            raise PointsFundingPlanError('退款后保留的补资已分配，不能继续新增')
         from .negotiation_execution import verify_execution
         from .negotiation_termination import verify_termination_evidence
 

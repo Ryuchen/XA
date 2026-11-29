@@ -18,7 +18,8 @@ from .precise_negotiation import (CASH_DEPOSIT_RECOVERY_VERSION, FIXED_REFUND_VE
                                   SELECTED_PRINCIPAL_REFUND_VERSION,
                                   VIP_RENEWAL_REFUND_VERSION,
                                   agreement_cycles, cash_deposit_recovery_allowed, exact_terms,
-                                  discounted_full_wallet_key, full_wallet_evidence, is_mixed_full_refund, terms_unit)
+                                  discounted_full_wallet_key, full_wallet_evidence, is_mixed_full_refund,
+                                  releases_funding_after_partial_refund, terms_unit)
 from .refunds import authorized_refund, current_refund_staff
 
 
@@ -575,7 +576,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         operator = current_refund_staff(operator)
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, capture_refund_funding, verify_refund_source_allocations
     if discount and SHORTFALL_KEY in discount:
-        verify_refund_source_allocations(order, require_confirmed=is_mixed_full_refund(proposal.precise_basis))
+        verify_refund_source_allocations(order, require_confirmed=(is_mixed_full_refund(proposal.precise_basis)
+            or releases_funding_after_partial_refund(proposal.precise_basis)))
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,
@@ -594,7 +596,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             refund_locked_order_funding(order, customer, refund.amount, verified_precise_wallet=True)
         else:
             refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment,
-                                        allow_mixed_principal_refund=selected_principal['version'] == 2)
+                                        allow_mixed_principal_refund=selected_principal['version'] in (2, 4),
+                                        allow_nonprincipal_return=selected_principal['version'] == 4)
         refund.customer_transaction = customer_tx
     elif precise:
         from engagement.default_funding_refunds import refund_default_sources

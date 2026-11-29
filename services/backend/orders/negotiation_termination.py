@@ -446,8 +446,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         object_id=str(case.pk), request_body={'proposal_id':proposal_id, 'refund_id':receipt.refund_id,
             'refund_units':receipt.refund.amount, 'client_request_id':request_id}, status_code=200)
     verify_termination_evidence(receipt)
-    from .precise_discount_funding_release import negotiated_full, post_locked as release_precise_funding
-    if negotiated_full(order):
+    from .precise_discount_funding_release import negotiated_release, post_locked as release_precise_funding
+    if negotiated_release(order):
         from .settlement import SettlementError
 
         try:

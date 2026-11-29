@@ -50,6 +50,11 @@ def is_mixed_full_refund(basis):
     return isinstance(selected, dict) and selected.get('version') == 3
 
 
+def releases_funding_after_partial_refund(basis):
+    selected = basis.get('selected_principal') if isinstance(basis, dict) else None
+    return isinstance(selected, dict) and selected.get('version') == 4
+
+
 def cash_deposit_recovery_allowed(order, basis):
     full = basis.get('commissioned_full_refund') if isinstance(basis, dict) else None
     if not full:
@@ -131,7 +136,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
-    from .precise_discount_funding import SHORTFALL_KEY
+    from .precise_discount_funding import SHORTFALL_KEY, recorded
     from .precise_settlement import verify_plan
     from engagement.selected_funding_precision import fingerprint_rows, verified_source_rows, verify_principal_for_negotiation
 
@@ -179,6 +184,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     principal = paid
     sources = None
     full_mixed = False
+    release_partial = False
     if selected:
         from engagement.models import PointLedger
         if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
@@ -190,10 +196,14 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
                 raise ValidationError('已实扣的原资金批次记账单位待核对')
             full_mixed = any(row.kind != 'PREPAID' for row in sources)
         else:
+            funded_partial = discounted and partial and recorded(order)
             sources = verify_principal_for_negotiation(order, plan.payment, returned=to_reconcile, lock=lock,
-                                                       allow_mixed=partial and not fixed)
+                                                       allow_mixed=partial and not fixed,
+                                                       allow_nonprincipal_return=funded_partial)
+            release_partial = funded_partial and requested_hundredths > sum(
+                row.amount for row in sources if row.kind == 'PREPAID')
         principal = sum(row.amount for row in sources if row.kind == 'PREPAID')
-        if requested_hundredths > principal and not full_mixed:
+        if requested_hundredths > principal and not (full_mixed or release_partial):
             raise ValidationError('百分位协商实退金额超过原本金')
     if not refund:
         try:
@@ -208,7 +218,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         if plan.payment.created_at > order.in_service_at or (refund and plan.payment.created_at > refund.created_at):
             raise ValidationError('百分位优惠订单的原付款或开工时点待核对')
         try:
-            discount_terms = verify_discount(order, plan, assignments, refund=refund)
+            discount_terms = verify_discount(order, plan, assignments, refund=refund,
+                                             allow_nonprincipal_return=release_partial)
         except SettlementError as exc:
             raise ValidationError(str(exc)) from exc
     price_terms = discount_terms or vip_terms
@@ -217,9 +228,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
                        else compute_provider_income(paid, mode, rate, fixed_deduction))
     retained = provider_amount - requested_hundredths
     shortfall = discount_terms.get(SHORTFALL_KEY, 0) if discount_terms else 0
-    if shortfall and not (full_mixed or selected and partial and retained == principal - requested_hundredths + shortfall):
+    if shortfall and not (full_mixed or release_partial
+                          or selected and partial and retained == principal - requested_hundredths + shortfall):
         raise ValidationError('当前协商须按原本金退款，并沿用已签名的补资缺口')
-    if partial and retained < 0:
+    if partial and retained < 0 and not release_partial:
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
     share = plan.shares.filter(assignment=assignment).first()
     if (not share or plan.shares.count() != 1 or plan.coin_units_per_coin != COIN_HUNDREDTHS
@@ -265,7 +277,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     if selected:
         result['selected_principal'] = {'version': 1, **cycles}
         if principal < paid:
-            result['selected_principal'].update(version=3 if full_mixed else 2, principal_hundredths=principal,
+            version = 4 if release_partial else 3 if full_mixed else 2
+            result['selected_principal'].update(version=version, principal_hundredths=principal,
                 gift_hundredths=sum(row.amount for row in sources if row.kind == 'GIFT'),
                 compensation_hundredths=sum(row.amount for row in sources if row.kind == 'COMPENSATION'))
         result['sources'] = fingerprint_rows(sources)
@@ -285,7 +298,10 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         result['sources'] = [[source.pk, source.allocation_id, source.allocation.lot_id, source.amount] for source in sources]
     if partial:
         result['partial_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
-            'shop_income': plan.shop_income, 'retained_income': retained, 'refund_hundredths': requested_hundredths}
+            'shop_income': max(-retained, 0) if release_partial else plan.shop_income,
+            'retained_income': max(retained, 0), 'refund_hundredths': requested_hundredths}
+        if release_partial:
+            result['partial_refund']['required_after_refund'] = max(retained, 0)
     elif rate or fixed or selected or discounted:
         result['commissioned_full_refund'] = {'commission_rate': rate, 'provider_income': provider_amount,
             'shop_income': requested_hundredths - provider_amount if full_mixed else plan.shop_income}
@@ -356,7 +372,8 @@ def verify_refund(execution, *, lock_sources=True):
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
     exact = exact_terms(proposal.precise_basis)
     if recorded(order):
-        if not lock_sources and not is_mixed_full_refund(proposal.precise_basis):
+        if not lock_sources and not (is_mixed_full_refund(proposal.precise_basis)
+                                     or releases_funding_after_partial_refund(proposal.precise_basis)):
             raise ValidationError('含补资的原退款须单独核对')
         if lock_sources:
             from .financial_lock import lock_existing_order_money
@@ -407,12 +424,13 @@ def verify_refund(execution, *, lock_sources=True):
         mixed_full = is_mixed_full_refund(basis)
         if not execution.accepted_at <= refund.created_at <= tx.created_at <= execution.created_at:
             raise ValidationError('百分位本单退款时间待核对')
-        if mixed_full and (
+        if (mixed_full or releases_funding_after_partial_refund(basis)) and (
                 share.assignment.order_id != order.pk
                 or share.account_id != basis['scope'] or share.assignment.provider_account_id != share.account_id
                 or share.coin_units_per_coin != COIN_HUNDREDTHS or share.burden != paid
                 or share.original_income != exact['provider_income']
-                or share.pending_deduction != share.original_income or share.retained_income != 0
+                or share.pending_deduction != min(share.original_income, paid)
+                or share.retained_income != max(share.original_income - paid, 0)
                 or debit and (not _exact_credit(debit, order, Transaction.TxType.REFUND, -share.wallet_deduction,
                                                 execution.created_at)
                     or (debit.operator_id, debit.operator_account_id) != (refund.operator_id, execution.operator_id))):
@@ -527,15 +545,15 @@ def verify_mixed_full_deposit_origin(deficit):
             or not execution.shares.filter(deposit_deficit=deficit, account_id=deficit.account_id,
                                            deposit_deduction=deficit.amount).exists()):
         raise ValidationError('混合退款的原押金承担待核对')
-    credit = verify_mixed_full_origin(execution)
+    credit = verify_mixed_negotiation_origin(execution)
     if funded:
         from .precise_discount_funding_release import verify_complete_release_for_read
 
         verify_complete_release_for_read(refund.order, refund, credit)
 
 
-def verify_mixed_full_origin(execution):
-    """Verify an issued full refund without taking new order or funding locks."""
+def verify_mixed_negotiation_origin(execution):
+    """Verify a mixed refund without taking new order or funding locks."""
     from copy import copy
     from .negotiation_execution import verify_execution_request
     from .negotiation_proposals import _decisions, _verified
@@ -545,7 +563,7 @@ def verify_mixed_full_origin(execution):
     refund, tx = execution.refund, execution.customer_transaction
     verify_execution_request(execution)
     paid_back = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    if (not is_mixed_full_refund(proposal.precise_basis)
+    if (not (is_mixed_full_refund(proposal.precise_basis) or releases_funding_after_partial_refund(proposal.precise_basis))
             or not _exact_credit(tx, refund.order, Transaction.TxType.REFUND, paid_back, execution.accepted_at)
             or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)):
         raise ValidationError('混合退款的原执行及老板返款待核对')

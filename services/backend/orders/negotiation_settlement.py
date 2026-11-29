@@ -580,15 +580,18 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     unaffected_income = sum(row.provider_income for row in rows if row.provider_account_id not in by_account)
     net_funding = convert_coin_units(order.amount - refund_amount, LEGACY_COIN_UNITS, burden_units)
     selected_principal = (execution.proposal.precise_basis or {}).get('selected_principal')
-    if selected_principal and selected_principal['version'] == 2:
-        net_funding = selected_principal['principal_hundredths'] - convert_coin_units(
-            refund_amount, LEGACY_COIN_UNITS, burden_units)
+    if selected_principal and selected_principal['version'] in (2, 4):
+        net_funding = max(0, selected_principal['principal_hundredths'] - convert_coin_units(
+            refund_amount, LEGACY_COIN_UNITS, burden_units))
     clock = None
     if burden_units == COIN_HUNDREDTHS:
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
-    from .precise_discount_funding_release import negotiated_full
-    if recorded(order) and not negotiated_full(order):
+    from .precise_discount_funding_release import negotiated_release
+    if recorded(order) and negotiated_release(order):
+        if selected_principal and selected_principal['version'] == 4:
+            net_funding += execution.proposal.precise_basis['partial_refund']['required_after_refund']
+    elif recorded(order):
         from .points_funding_plan import PointsFundingPlanError
         discount = (execution.proposal.precise_basis or {}).get('ordinary_discount') or {}
         if not clock or discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]:

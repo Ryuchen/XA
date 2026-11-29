@@ -76,7 +76,8 @@ def verify_commission(data, service, profile, promotion):
         raise SettlementError('抽成规则已变化，请刷新后重新确认')
 
 
-def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=False, released_at=None):
+def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=False, released_at=None,
+           allow_nonprincipal_return=False):
     from .models import OrderStatusLog
 
     if not isinstance(token, str):
@@ -118,7 +119,8 @@ def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=
                 if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in rows):
                     raise ValidationError('百分位原付款批次单位待核对')
             else:
-                rows = verify_principal_for_negotiation(order, payment, returned=returned, allow_mixed=True)
+                rows = verify_principal_for_negotiation(order, payment, returned=returned, allow_mixed=True,
+                                                        allow_nonprincipal_return=allow_nonprincipal_return)
             original_sources = fingerprint_rows(rows)
         else:
             snapshot = verify_default_principal_posting(order, payment.wallet)
@@ -172,7 +174,7 @@ def capture_terms(order, payment, assignment, token, coupon):
     return {**facts, 'signature': signing.dumps(facts, salt=SALT, compress=True)}
 
 
-def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False):
+def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False, allow_nonprincipal_return=False):
     saved = plan.discount_terms if plan else None
     if len(assignments) != 1 or not isinstance(saved, dict) or not isinstance(saved.get('signature'), str):
         raise SettlementError('百分位优惠订单的原分账待核对')
@@ -191,7 +193,8 @@ def verify_terms(order, plan, assignments, *, refund=None, lock_coupon=False):
     released_at = (execution.accepted_at if execution and execution.termination_processed_at
                    and execution.completed_by_negotiation else None)
     facts = _facts(order, plan.payment, assignments[0], saved.get('quote'), coupon,
-                   returned=returned, full=full, released_at=released_at)
+                   returned=returned, full=full, released_at=released_at,
+                   allow_nonprincipal_return=allow_nonprincipal_return)
     if (signed != facts or saved != {**facts, 'signature': saved['signature']}
             or plan.shop_income != max(_original_principal(facts['sources']) - facts['provider_coin_hundredths'], 0)):
         raise SettlementError('百分位优惠订单的原分账或核销待核对')
