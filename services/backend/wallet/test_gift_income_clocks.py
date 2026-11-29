@@ -86,6 +86,32 @@ class GiftIncomeClocksTest(APITestCase):
             kind=PointFundingLot.Kind.GIFT, remaining=400, coin_units_per_coin=100)
         return shop, first, second, bonus
 
+    def test_gift_quote_prices_use_the_same_unit_as_wallet_and_basket(self):
+        from orders.gifts import GIFT_COMMISSION_THRESHOLD
+
+        self.gift.billing_provider_count = self.gift.fulfillment_provider_count = 2
+        self.gift.save(update_fields=['billing_provider_count', 'fulfillment_provider_count'])
+        endpoint = f'/api/orders/gifts/context/?provider_id={self.accounts[1].pk}'
+        legacy = self.clients[0].get(endpoint).data['data']
+        self.assertEqual((legacy['coin_units_per_coin'], legacy['gifts'][0]['price'],
+                          legacy['gifts'][0]['unit_price'], legacy['commission_threshold']),
+                         (10, 2000, 2000, GIFT_COMMISSION_THRESHOLD))
+        self._precise_gift_wallets()
+        quote = self.clients[0].get(endpoint).data['data']
+        self.assertEqual((quote['coin_units_per_coin'], quote['prepaid_balance'], quote['commission_threshold']),
+                         (100, 21001, GIFT_COMMISSION_THRESHOLD * 10))
+        gift = quote['gifts'][0]
+        self.assertEqual((gift['price'], gift['unit_price']), (20000, 20000))
+        result = self.clients[0].post('/api/orders/gifts/send/', {
+            'items': [{'gift_service_id': gift['id'], 'quantity': 1}], 'provider_id': self.accounts[1].pk,
+            'expected_amount': gift['price'], 'coin_units_per_coin': quote['coin_units_per_coin'],
+            'client_request_id': 'same-unit-gift-quote',
+        }, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.assertEqual((result.data['data']['amount'], result.data['data']['coin_units_per_coin']), (20000, 100))
+        self.boss_wallet.refresh_from_db()
+        self.assertEqual(self.boss_wallet.balance, 1401)
+
     def test_precise_basket_keeps_principal_and_posts_one_gift_split(self):
         from unittest.mock import patch
 

@@ -322,6 +322,67 @@ test("pending precise adjustment resumes only its original request in the origin
   assert.deepEqual(pendingReviews(), [])
 })
 
+test("a legacy adjustment keeps its original receipt unit after the wallet switches", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const { pendingReviews } = await import("./reviews.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 41 } })
+  const path = "/admin/wallets/63/adjust/"
+  const original = { amount: 2, coin_units_per_coin: 10, balance_kind: "PREPAID", remark: "核对差额",
+    client_request_id: "adjusted-before-conversion" }
+  const receipt = { id: 63, transaction_id: 91, balance: 81, coin_units_per_coin: 10 }
+  const fetchBefore = globalThis.fetch
+  const submitted: unknown[] = []
+  try {
+    globalThis.fetch = async (_input, init) => {
+      submitted.push(JSON.parse(String(init?.body)))
+      const data = submitted.length === 1 ? {...receipt, balance: 810, coin_units_per_coin: 100} : receipt
+      return new Response(JSON.stringify({code: 0, data}), {status: 200, headers: {"Content-Type": "application/json"}})
+    }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"), /暂不可核对/)
+    const pending = pendingReviews()[0]
+    assert.deepEqual(pending.originalPayload, original)
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(submitted, [original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("a wallet adjustment keeps an older unresolved request locked after upgrade", async () => {
+  Object.defineProperties(globalThis, {
+    window: { value: new EventTarget(), configurable: true },
+    location: { value: new URL("https://admin.esports.club/"), configurable: true },
+    localStorage: { value: storage(), configurable: true },
+    sessionStorage: { value: storage(), configurable: true },
+  })
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const { pendingReviews, reviewDescriptor, trackReview } = await import("./reviews.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 41 } })
+  const path = "/admin/wallets/63/adjust/"
+  await assert.rejects(trackReview(path, reviewDescriptor(path)!, "older-adjustment", async () => {
+    throw new Error("断线")
+  }), /断线/)
+  const previous = pendingReviews()[0]
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async () => { assert.fail("原调账待核对时不能发送新调账") }
+    await assert.rejects(reviewedFundRequest(path, { amount: 200, coin_units_per_coin: 100,
+      client_request_id: "new-adjustment" }, "capture"), /待核对/)
+    assert.deepEqual(pendingReviews(), [previous])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("staff checkout can refresh a refused quote and recover the original debit after reopening", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },

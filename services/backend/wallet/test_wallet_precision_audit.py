@@ -757,8 +757,22 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     self.assertEqual(second_store.data['code'], 0, second_store.data)
                 finally:
                     release.set()
-                self.assertEqual(writing.result(timeout=10).data['code'], 0)
+                first = writing.result(timeout=10).data
+                self.assertEqual(first['code'], 0, first)
                 self.assertTrue(pausing.result(timeout=10))
+
+        def assert_original_receipt():
+            replay = client(left).post(path, original, format='json')
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertTrue(replay.data['replayed'])
+            self.assertEqual(replay.data['data']['transaction_id'], first['data']['transaction_id'])
+            self.assertEqual(replay.data['data']['coin_units_per_coin'], 10)
+            self.assertEqual(replay.data['data']['balance'], 81)
+
+        assert_original_receipt()
+        for changed_amount in ({'amount': 3}, {'amount': 20, 'coin_units_per_coin': 100}):
+            conflict = client(left).post(path, {**original, **changed_amount}, format='json')
+            self.assertEqual(conflict.status_code, 409, conflict.data)
 
         withdrawal = clients[left.slug][3]
         cancel_path = f'/api/wallet/withdraw/{withdrawal}/cancel/'
@@ -792,6 +806,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertTrue(converted['changed'])
         still_paused = client(left).post(path, {**next_adjustment, 'amount': 23, 'coin_units_per_coin': 100}, format='json')
         self.assertEqual(still_paused.status_code, 503, still_paused.data)
+        assert_original_receipt()
         with store_context(left):
             self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
             self.assertFalse(resume_wallet_writes(pause_id, expected_coin_units=100))
@@ -799,6 +814,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(convert_live_wallets(pause_request_id=pause_id), converted)
         changed = client(left).post(path, {**next_adjustment, 'amount': 23, 'coin_units_per_coin': 100}, format='json')
         self.assertEqual(changed.data['code'], 0, changed.data)
+        assert_original_receipt()
         cancellation = client(left, provider=True).post(cancel_path, cancel, format='json')
         self.assertEqual(cancellation.data['code'], 0, cancellation.data)
         with store_context(left):
@@ -1811,8 +1827,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             missing_token, _ = issue_account_tokens(missing)
         current = buyer['client'].get(path, query).data['data']
         self.assertEqual((current['balance'], current['prepaid_balance'], current['coin_units_per_coin']), (1000001, 1000000, 100))
-        self.assertEqual([(row['id'], row['price']) for row in current['gifts']],
-                         [(row['id'], row['price']) for row in original['gifts']])
+        self.assertEqual([(row['id'], row['price'], row['unit_price']) for row in current['gifts']],
+                         [(row['id'], row['price'] * 10, row['unit_price'] * 10) for row in original['gifts']])
+        self.assertEqual(current['commission_threshold'], original['commission_threshold'] * 10)
         unknown = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION=f'Bearer {missing_token}').get(path, query)
         self.assertEqual((unknown.status_code, unknown.data.get('errorCode')), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
         with store_context(left):

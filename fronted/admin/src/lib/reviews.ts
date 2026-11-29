@@ -213,16 +213,17 @@ export async function trackReview<T>(
   descriptor: { description: string; path: string },
   requestId: string | undefined,
   run: () => Promise<T>,
-  recovery?: { originalPayload: Record<string, unknown>; resume: boolean }
+  recovery?: { originalPayload: Record<string, unknown>; resume: boolean; blockLegacy?: boolean }
 ): Promise<T> {
   const storeSlug = recovery ? getStoreSlug() : undefined
   const reviewKey = recovery ? storeReviewKey(key) : key
   const storage = storageKey(reviewKey)
   const current = localStorage.getItem(storage)
+  const legacy = recovery?.blockLegacy && localStorage.getItem(storageKey(key)) !== null
   const original = current && recovery?.resume ? pendingReviews().find(review => review.key === reviewKey) : undefined
   const resume = !!original && !!requestId && original.requestId === requestId && !active.has(storage) &&
     JSON.stringify(original.originalPayload) === JSON.stringify(recovery?.originalPayload)
-  if ((current && !resume) || (recovery?.resume && !resume))
+  if ((legacy && !recovery?.resume) || (current && !resume) || (recovery?.resume && !resume))
     throw new Error(
       "同一项操作有一笔结果待核对，请先使用页面上方的处理记录核对并解除限制。"
     )

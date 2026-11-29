@@ -1663,17 +1663,22 @@ class GiftContextView(APIView):
         except (DatabaseError, ValueError, WalletAddressingError):
             return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
                              'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+        units = wallet.coin_units_per_coin
+        available_gifts = [gift for gift in gifts if gift_available(gift)] if license_admission == 'ALLOW' else []
+        gift_prices = ServiceItemSerializer(available_gifts, many=True).data
+        for gift in gift_prices:
+            price = convert_coin_units(gift['unit_price'], LEGACY_COIN_UNITS, units)
+            gift.update(price=price, unit_price=price)
         return Response({'code': 0, 'data': {
             'source_order': {'id': source.pk, 'order_no': source.order_no} if source else None,
             'recipients': [recipient_data(item) for item in recipients],
-            'gifts': ServiceItemSerializer([gift for gift in gifts if gift_available(gift)]
-                                           if license_admission == 'ALLOW' else [], many=True).data,
+            'gifts': gift_prices,
             'gifting_available': license_admission == 'ALLOW',
             'gifting_unavailable_reason': ('' if license_admission == 'ALLOW' else
                                            '本店当前授权暂不支持新增赠礼，请联系门店管理员'),
             'balance': wallet.balance, 'prepaid_balance': principal, 'wallet_active': wallet.is_active,
-            'coin_units_per_coin': wallet.coin_units_per_coin,
-            'commission_threshold': GIFT_COMMISSION_THRESHOLD,
+            'coin_units_per_coin': units,
+            'commission_threshold': convert_coin_units(GIFT_COMMISSION_THRESHOLD, LEGACY_COIN_UNITS, units),
             'default_commission_rate': GIFT_COMMISSION_RATE, 'max_quantity': MAX_GIFT_QUANTITY,
         }})
 

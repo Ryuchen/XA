@@ -1301,7 +1301,7 @@ function WalletMutation({
   const units: CoinUnitsPerCoin = (kind === "platform" ? platformUnits : wallet?.coin_units_per_coin) ?? COIN_UNIT
   const preciseAdjustment = kind === "adjust" && units === HUNDREDTH_COIN_UNIT
   const preciseTopup = kind === "platform" && units === HUNDREDTH_COIN_UNIT
-  const recoverable = preciseAdjustment || preciseTopup
+  const recoverable = kind === "adjust" || preciseTopup
   const adjustmentPath = `/admin/wallets/${wallet?.id}/adjust/`
   const writePath = kind === "platform" ? "/admin/wallets/platform-topup/" : adjustmentPath
   const reviewKey = storeReviewKey(writePath)
@@ -1310,18 +1310,20 @@ function WalletMutation({
     const review = pendingReviews().find(item => item.key === reviewKey)
     const payload = review?.originalPayload
     if (!review?.requestId || payload?.client_request_id !== review.requestId ||
-        payload.coin_units_per_coin !== units || !Number.isSafeInteger(payload.amount)) return null
+        !Number.isSafeInteger(payload.amount)) return null
     if (preciseTopup) {
-      return Number(payload.amount) > 0 && Number(payload.amount) % (units / COIN_UNIT) === 0 &&
+      return payload.coin_units_per_coin === units && Number(payload.amount) > 0 && Number(payload.amount) % (units / COIN_UNIT) === 0 &&
         typeof payload.reference === "string" && payload.reference.trim().length > 0 ? payload : null
     }
-    return Number(payload.amount) !== 0 && typeof payload.remark === "string" &&
+    return (payload.coin_units_per_coin === COIN_UNIT || payload.coin_units_per_coin === HUNDREDTH_COIN_UNIT) &&
+      Number(payload.amount) !== 0 && typeof payload.remark === "string" &&
       ["PREPAID", "GIFT", "COMPENSATION"].includes(String(payload.balance_kind)) ? payload : null
   })
-  const [amount, setAmount] = useState(() => pendingWrite
-    ? kind === "platform" ? formatRmbFen(Number(pendingWrite.amount) / (units / COIN_UNIT))
-      : String(amountToCoinNumber(Number(pendingWrite.amount), units))
-    : "")
+  const [amount, setAmount] = useState(() => pendingWrite && kind === "platform"
+    ? formatRmbFen(Number(pendingWrite.amount) / (units / COIN_UNIT)) : "")
+  const pendingAdjustmentUnits = pendingWrite?.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? HUNDREDTH_COIN_UNIT : COIN_UNIT
+  const shownAmount = pendingWrite && kind === "adjust"
+    ? String(Math.floor(amountToCoinNumber(Number(pendingWrite.amount), pendingAdjustmentUnits))) : amount
   const [balanceKind, setBalanceKind] = useState(() => String(pendingWrite?.balance_kind ?? "PREPAID"))
   const [gift, setGift] = useState("0")
   const [bonusQuote, setBonusQuote] = useState<{ amount: number; gift_amount: number; version: string; matches: Array<{ amount: number; count: number; gift_total: number }> } | null>(null)
@@ -1427,7 +1429,7 @@ function WalletMutation({
             ? { amount: raw, reference: reference.trim(), client_request_id: intent,
                 ...(preciseTopup ? { coin_units_per_coin: units } : {}) }
             : { amount: raw, balance_kind: balanceKind, remark: remark.trim(), client_request_id: intent,
-                ...(preciseAdjustment ? { coin_units_per_coin: units } : {}) }
+                coin_units_per_coin: units }
           try {
             await reviewedFundRequest(writePath, data, recoverable ? "capture" : undefined)
           } catch (cause: any) {
@@ -1453,7 +1455,7 @@ function WalletMutation({
             type="number"
             step={kind !== "adjust" || preciseAdjustment ? ".01" : ".1"}
             disabled={!!pendingWrite}
-            value={amount}
+            value={shownAmount}
             onChange={(event) => {
               setAmount(event.target.value)
               setConfirmed(false)

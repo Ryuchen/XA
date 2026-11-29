@@ -121,7 +121,8 @@ class MenuOperationsTest(APITestCase):
         url = f'/api/admin/wallets/{wallet.pk}/adjust/'
         payload = {'amount': 200, 'remark': '误充纠正', 'client_request_id': 'menu-adjust-once'}
         self.ok(self.client.post(url, payload, format='json'))
-        self.assertEqual(self.client.post(url, payload, format='json').status_code, 409)
+        replay = self.client.post(url, payload, format='json')
+        self.assertTrue(replay.data['replayed'], replay.data)
         wallet.refresh_from_db()
         self.assertEqual(wallet.balance, 1200)
         self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='ADJUST').count(), 1)

@@ -89,7 +89,7 @@ export function GiftsPage() {
         : null)
   const units = context?.coin_units_per_coin ?? COIN_UNIT
   const recognizedUnits = units === COIN_UNIT || units === HUNDREDTH_COIN_UNIT
-  const debit = recognizedUnits ? total * (units / COIN_UNIT) : null
+  const debit = recognizedUnits && Number.isSafeInteger(total) ? total : null
   const balanceKnown = recognizedUnits && Number.isSafeInteger(context?.prepaid_balance)
   function refreshIntent() {
     setIntent(readIntent("gift"))
@@ -192,7 +192,7 @@ export function GiftsPage() {
             。
           </p>
           <p>
-            共 {count} 件，将从本金余额扣除 {money(total)} {coinText(" 浪花。")}
+            共 {count} 件，将从本金余额扣除 {money(total, units)} {coinText(" 浪花。")}
           </p>
           {namingDays > 0 && (
             <p>
@@ -216,6 +216,7 @@ export function GiftsPage() {
               .map((item) => `${item.name} × ${item.quantity}`)
               .join("、"),
             amount: total,
+            coin_units_per_coin: units,
           },
           payload,
         }
@@ -486,7 +487,7 @@ export function GiftsPage() {
                               )}
                               <h3>{item.name}</h3>
                               <span className="boss-price">
-                                {money(item.price)}
+                                {money(item.price, units)}
                                 <small>{coinUnit()}</small>
                               </span>
                               <p>
@@ -551,7 +552,7 @@ export function GiftsPage() {
                               <span>× {item.quantity}</span>
                             </p>
                             <strong>
-                              {money(item.price * item.quantity)} {coinUnit()}
+                              {money(item.price * item.quantity, units)} {coinUnit()}
                             </strong>
                           </div>
                         ))}
@@ -595,7 +596,7 @@ export function GiftsPage() {
                         <div>
                           <dt>合计</dt>
                           <dd>
-                            {money(total)} {coinUnit()}
+                            {money(total, units)} {coinUnit()}
                           </dd>
                         </div>
                       </dl>
@@ -647,7 +648,7 @@ export function GiftsPage() {
                     <div className="boss-gift-dock-amount">
                       <p>已选 {count} 件 · 合计</p>
                       <strong>
-                        {money(total)}
+                        {money(total, units)}
                         <small>{coinUnit()}</small>
                       </strong>
                     </div>

@@ -4148,7 +4148,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         from rest_framework import serializers
         from wallet.adjustment_receipts import (AdjustmentReceiptError, SCOPE, adjustment_fingerprint,
                                                 find_adjustment_receipt, save_adjustment_receipt)
-        from wallet.book_write_gate import admit_wallet_write
+        from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
         from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         try:
             units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
@@ -4168,27 +4168,20 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 400, 'msg': '请选择有效的资金类型'}, status=400)
 
         key = request.data.get('client_request_id')
-        precise = units != LEGACY_COIN_UNITS
-        fingerprint = adjustment_fingerprint(pk, amount, balance_kind, remark, units) if precise else None
+        fingerprint = adjustment_fingerprint(pk, amount, balance_kind, remark, units)
 
         def replay(*, lock=False):
-            if precise:
-                try:
-                    result = find_adjustment_receipt(request.account, key, fingerprint, pk, amount, remark, lock=lock)
-                except AdjustmentReceiptError as exc:
-                    return Response({'code': 409, 'msg': str(exc)}, status=409)
-                if result is not None:
-                    return Response({'code': 0, 'data': result, 'replayed': True, 'msg': '已恢复原调账回执'})
-            else:
-                used, reason = peek_fund_write(account=request.account, request_id=key)
-                if used:
-                    return Response({'code': 409, 'msg': reason}, status=409)
+            try:
+                result = find_adjustment_receipt(request.account, key, fingerprint, pk, amount, remark, units, lock=lock)
+            except AdjustmentReceiptError as exc:
+                return Response({'code': 409, 'msg': str(exc)}, status=409)
+            if result is not None:
+                return Response({'code': 0, 'data': result, 'replayed': True, 'msg': '已恢复原调账回执'})
             return None
 
-        if precise:
-            recovered = replay()
-            if recovered is not None:
-                return recovered
+        recovered = replay()
+        if recovered is not None:
+            return recovered
         lifecycle_provider = None
         wallet_identity = None
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
@@ -4196,10 +4189,6 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 'account_id', 'account__account_type', 'user__role').first()
             if wallet_identity and (wallet_identity['account__account_type'] == ClubAccount.AccountType.PROVIDER
                                     or (not wallet_identity['account_id'] and wallet_identity['user__role'] == User.Role.PROVIDER)):
-                if not precise:
-                    recovered = replay()
-                    if recovered is not None:
-                        return recovered
                 lifecycle_provider = ClubAccount.objects.filter(pk=wallet_identity['account_id'],
                     account_type=ClubAccount.AccountType.PROVIDER).first()
                 if not lifecycle_provider:
@@ -4209,69 +4198,76 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     ensure_provider_lifecycle(lifecycle_provider)
                 except ProviderLifecycleError:
                     return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
-        with transaction.atomic():
-            admit_wallet_write()
-            if lifecycle_provider:
-                from club_accounts.provider_lifecycle import lock_provider_operation, provider_membership_current
-                try:
-                    lock_provider_operation(lifecycle_provider)
-                except ProviderLifecycleError:
-                    return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
-            wallet = get_object_or_404(Wallet.objects.select_for_update().filter(
-                Q(account__account_type__in=(ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER))
-                | Q(account__isnull=True, user__role__in=(User.Role.CUSTOMER, User.Role.PROVIDER))
-            ), pk=pk)
-            is_provider = (wallet.account.account_type == ClubAccount.AccountType.PROVIDER if wallet.account_id
-                           else wallet.user.role == User.Role.PROVIDER)
-            if wallet_identity is not None and (wallet.account_id != wallet_identity['account_id']
-                    or is_provider != (wallet_identity['account__account_type'] == ClubAccount.AccountType.PROVIDER
-                                       or (not wallet_identity['account_id'] and wallet_identity['user__role'] == User.Role.PROVIDER))):
-                return Response({'code': 409, 'msg': '钱包归属已变化，请刷新后重试'}, status=409)
-            if is_provider and balance_kind != PointFundingLot.Kind.PREPAID:
-                return Response({'code': 400, 'msg': '陪玩钱包调账不支持老板资金类型'}, status=400)
-            recovered = replay(lock=True)
+        try:
+            with transaction.atomic():
+                admit_wallet_write()
+                if lifecycle_provider:
+                    from club_accounts.provider_lifecycle import lock_provider_operation, provider_membership_current
+                    try:
+                        lock_provider_operation(lifecycle_provider)
+                    except ProviderLifecycleError:
+                        return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+                wallet = get_object_or_404(Wallet.objects.select_for_update().filter(
+                    Q(account__account_type__in=(ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER))
+                    | Q(account__isnull=True, user__role__in=(User.Role.CUSTOMER, User.Role.PROVIDER))
+                ), pk=pk)
+                is_provider = (wallet.account.account_type == ClubAccount.AccountType.PROVIDER if wallet.account_id
+                               else wallet.user.role == User.Role.PROVIDER)
+                if wallet_identity is not None and (wallet.account_id != wallet_identity['account_id']
+                        or is_provider != (wallet_identity['account__account_type'] == ClubAccount.AccountType.PROVIDER
+                                           or (not wallet_identity['account_id'] and wallet_identity['user__role'] == User.Role.PROVIDER))):
+                    return Response({'code': 409, 'msg': '钱包归属已变化，请刷新后重试'}, status=409)
+                if is_provider and balance_kind != PointFundingLot.Kind.PREPAID:
+                    return Response({'code': 400, 'msg': '陪玩钱包调账不支持老板资金类型'}, status=400)
+                recovered = replay(lock=True)
+                if recovered is not None:
+                    return recovered
+                if wallet.coin_units_per_coin != units:
+                    return Response({'code': 409, 'errorCode': 'WALLET_COIN_UNITS_CHANGED',
+                                     'msg': '钱包记账单位已变化，请刷新后核对调账金额'}, status=409)
+                if lifecycle_provider and (wallet.account_id != lifecycle_provider.pk
+                                           or not provider_membership_current(lifecycle_provider)):
+                    return Response({'code': 409, 'msg': '陪玩账号或钱包归属已变化，请刷新后重试'}, status=409)
+                if not wallet.is_active:
+                    return Response({'code': 403, 'msg': '该钱包已停用，无法调账'}, status=403)
+                if wallet.balance + amount < 0:
+                    return Response({'code': 400, 'msg': '调账后余额不能为负'})
+                if wallet.balance + amount > limit:
+                    return Response({'code': 400, 'msg': '调账后余额超过系统范围'}, status=400)
+                if amount > 0 and not wallet.account_id and balance_kind != PointFundingLot.Kind.PREPAID:
+                    return Response({'code': 400, 'msg': '该旧账号尚未关联门店账户，暂不能登记赠送或赔款'}, status=400)
+                allowed, reason = claim_fund_write(
+                    account=request.account, request_id=key, scope=SCOPE,
+                )
+                if not allowed:
+                    return Response({'code': 409, 'msg': reason}, status=409)
+                balance_before = wallet.balance
+                wallet.balance += amount
+                wallet.save(update_fields=['balance'])
+                tx = Transaction.objects.create(
+                    wallet=wallet,
+                    amount=amount,
+                    coin_units_per_coin=units,
+                    tx_type=Transaction.TxType.ADJUST,
+                    balance_before=balance_before,
+                    balance_after=wallet.balance,
+                    remark=remark,
+                    operator=request.legacy_user,
+                    operator_account=request.account,
+                )
+                if not is_provider:
+                    from engagement.services import record_wallet_adjustment
+                    record_wallet_adjustment(wallet=wallet, tx=tx, kind=balance_kind)
+                result = save_adjustment_receipt(request.account, key, fingerprint, wallet, tx)
+                if units == LEGACY_COIN_UNITS:
+                    result = {**self.get_serializer(wallet).data, **result}
+                from wallet.notifier import notify_wallet_update
+                transaction.on_commit(lambda: notify_wallet_update(wallet))
+        except WalletBookWritePaused:
+            recovered = replay()
             if recovered is not None:
                 return recovered
-            if wallet.coin_units_per_coin != units:
-                return Response({'code': 409, 'errorCode': 'WALLET_COIN_UNITS_CHANGED',
-                                 'msg': '钱包记账单位已变化，请刷新后核对调账金额'}, status=409)
-            if lifecycle_provider and (wallet.account_id != lifecycle_provider.pk
-                                       or not provider_membership_current(lifecycle_provider)):
-                return Response({'code': 409, 'msg': '陪玩账号或钱包归属已变化，请刷新后重试'}, status=409)
-            if not wallet.is_active:
-                return Response({'code': 403, 'msg': '该钱包已停用，无法调账'}, status=403)
-            if wallet.balance + amount < 0:
-                return Response({'code': 400, 'msg': '调账后余额不能为负'})
-            if wallet.balance + amount > limit:
-                return Response({'code': 400, 'msg': '调账后余额超过系统范围'}, status=400)
-            if amount > 0 and not wallet.account_id and balance_kind != PointFundingLot.Kind.PREPAID:
-                return Response({'code': 400, 'msg': '该旧账号尚未关联门店账户，暂不能登记赠送或赔款'}, status=400)
-            allowed, reason = claim_fund_write(
-                account=request.account, request_id=key, scope=SCOPE,
-            )
-            if not allowed:
-                return Response({'code': 409, 'msg': reason}, status=409)
-            balance_before = wallet.balance
-            wallet.balance += amount
-            wallet.save(update_fields=['balance'])
-            tx = Transaction.objects.create(
-                wallet=wallet,
-                amount=amount,
-                coin_units_per_coin=units,
-                tx_type=Transaction.TxType.ADJUST,
-                balance_before=balance_before,
-                balance_after=wallet.balance,
-                remark=remark,
-                operator=request.legacy_user,
-                operator_account=request.account,
-            )
-            if not is_provider:
-                from engagement.services import record_wallet_adjustment
-                record_wallet_adjustment(wallet=wallet, tx=tx, kind=balance_kind)
-            result = (save_adjustment_receipt(request.account, key, fingerprint, wallet, tx)
-                      if precise else self.get_serializer(wallet).data)
-            from wallet.notifier import notify_wallet_update
-            transaction.on_commit(lambda: notify_wallet_update(wallet))
+            raise
         return Response({'code': 0, 'data': result, 'msg': '调账成功'})
 
     @action(detail=False, methods=['post'])

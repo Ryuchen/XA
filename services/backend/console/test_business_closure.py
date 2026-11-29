@@ -80,7 +80,8 @@ class BusinessClosureTest(APITestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['boss_no'], self.accounts[self.provider.pk].account_no)
         self.assertEqual(rows[0]['balance'], 10000)
-        self.assertEqual(self.client.post(f'/api/admin/wallets/{wallet.pk}/adjust/', adjustment, format='json').data['code'], 409)
+        replay = self.client.post(f'/api/admin/wallets/{wallet.pk}/adjust/', adjustment, format='json')
+        self.assertTrue(replay.data['replayed'], replay.data)
         platform_before = get_platform_wallet().balance
         self.ok(self.provider_client.post('/api/wallet/deposit/', {'amount': 1000, 'client_request_id': 'closure-deposit'}, format='json'))
         payload = {'tier': 'BRONZE', 'days': 1, 'client_request_id': 'closure-pass'}
@@ -130,7 +131,8 @@ class BusinessClosureTest(APITestCase):
         self.assertEqual(blocked.status_code, 403)
         payload = {'amount': 400, 'remark': '更正历史收益', 'client_request_id': 'account-only-provider-adjust'}
         self.ok(self.client.post(url, payload, format='json'))
-        self.assertEqual(self.client.post(url, payload, format='json').data['code'], 409)
+        replay = self.client.post(url, payload, format='json')
+        self.assertTrue(replay.data['replayed'], replay.data)
         self.assertEqual(self.client.post(url, {**payload, 'balance_kind': 'GIFT',
             'client_request_id': 'provider-adjust-gift'}, format='json').status_code, 400)
         wallet.refresh_from_db()
@@ -178,15 +180,24 @@ class BusinessClosureTest(APITestCase):
 
     @override_settings(REQUIRE_CLIENT_REQUEST_ID=True)
     def test_customer_adjustment_keeps_wallet_and_ledger_consistent_on_replay(self):
+        from wallet.models import IdempotencyKey
+
         wallet = make_wallet(self.boss, balance=5000)
         wallet.account = self.accounts[self.boss.pk]
         wallet.save(update_fields=['account'])
         url = f'/api/admin/wallets/{wallet.pk}/adjust/'
         payload = {'amount': -1000, 'remark': '隔离调账核对', 'client_request_id': 'closure-adjust-1'}
-        self.ok(self.client.post(url, payload, format='json'))
+        first = self.ok(self.client.post(url, payload, format='json'))
         wallet.refresh_from_db()
         self.assertEqual(wallet.balance, 4000)
-        self.assertNotEqual(self.client.post(url, payload, format='json').data['code'], 0)
+        replay = self.client.post(url, payload, format='json')
+        self.assertTrue(replay.data['replayed'], replay.data)
+        self.assertEqual(replay.data['data']['transaction_id'], first['transaction_id'])
+        IdempotencyKey.objects.create(account=self.accounts[self.staff.pk], request_id='historical-adjust',
+                                      scope='admin.adjust')
+        historical = self.client.post(url, {**payload, 'client_request_id': 'historical-adjust'}, format='json')
+        self.assertEqual(historical.status_code, 409, historical.data)
+        self.assertIn('未保存可核对回执', historical.data['msg'])
         wallet.refresh_from_db()
         self.assertEqual(wallet.balance, 4000)
         tx = Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.ADJUST)
