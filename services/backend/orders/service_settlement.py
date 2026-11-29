@@ -418,7 +418,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             verify_plan(order, precision, rows, clock=clock)
         from .platform_service_fee import record_at_settlement
         record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
-                             prior_refund=completion_refund)
+                             prior_refunds=(completion_refund,) if completion_refund else ())
         from engagement.services import award_order_points
         award_order_points(order)
         log_values = dict(account_id=getattr(operator_account, 'pk', None),

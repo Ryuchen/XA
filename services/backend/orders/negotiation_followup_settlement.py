@@ -176,6 +176,11 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
             order.settled_at = now; order.save(update_fields=['settled_at'])
             if precise:
                 from wallet.settlement_clocks import record
+                from .platform_service_fee import record_at_settlement
+
                 record(order, 'PRECISE_REFUND', current.pk, 'FINALIZE', clock)
                 verify_followup_accounting(link)
+                if (current.proposal.precise_basis or {}).get('team'):
+                    record_at_settlement(order, order.precise_settlement.payment, now,
+                                         prior_refunds=(previous.refund, current.refund))
     return settled_users

@@ -624,10 +624,12 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((pending['status'], pending['income_transaction_id']), ('PENDING', service.pk))
 
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
-                       BOSS_FUNDING_SELECTION_ENABLED=False)
+                       BOSS_FUNDING_SELECTION_ENABLED=False, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_two_person_first_refund_only_affects_original_selected_seat(self):
         from stores.db import transaction
 
+        self.authorize_platform_service_fee_store()
         order, second, shop, case_id, payload, receipt = self._start_precise_team_refund()
         first_account, second_account = (self.accounts[provider.pk].pk for provider in (self.provider, second))
         execute = f'/api/admin/aftersales/{case_id}/negotiation-execution/'
@@ -644,6 +646,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(list(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
                          [(first_account, 1195)])
         self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        self.assertFalse(order.platform_service_fees.exists())
         halfway = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
         self.assertEqual((halfway['settlement_status'], halfway['precise_income']['provider_income']), ('WAITING', 2590))
         self.assertEqual(self.ok(self.client.get(execute, payload)), receipt)
@@ -659,20 +662,26 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, 210)
         shop.refresh_from_db()
         self.assertEqual(shop.balance, 210)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.net_original_coin_hundredths, fee.fee_coin_hundredths), (2800, 28))
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 28)
         self.assertEqual(self.ok(self.client.get(execute, payload)), receipt)
         with transaction.atomic():
             order.transactions.filter(tx_type='INCOME', wallet__account_id=second_account).update(coin_units_per_coin=10)
             self.assertNotEqual(self.client.get(execute, payload).status_code, 200)
             detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
             self.assertEqual(detail['settlement_status'], 'REVIEW')
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
             transaction.set_rollback(True)
 
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
-                       NEGOTIATION_FOLLOWUP_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
+                       NEGOTIATION_FOLLOWUP_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                       PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_precise_team_second_round_preserves_first_actual_refund_and_income(self):
         from engagement.models import DefaultPaymentSource
         from stores.db import transaction
 
+        self.authorize_platform_service_fee_store()
         order, second, shop, case_id, first_payload, first_receipt = self._start_precise_team_refund(first_recharge=250)
         first_account, second_account = (self.accounts[provider.pk].pk for provider in (self.provider, second))
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
@@ -721,6 +730,7 @@ class MaturedSettlementRealTest(APITestCase):
                 confirm_due_consumption()
                 self.assertEqual(list(order.transactions.filter(tx_type='INCOME').values_list('amount', flat=True)), [1195])
                 self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+                self.assertFalse(order.platform_service_fees.exists())
                 interim = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
                 self.assertEqual((interim['settlement_status'], interim['precise_income']['provider_income']), ('WAITING', 2290))
                 self.assertEqual(self.ok(self.client.get(execute, first_payload)), first_receipt)
@@ -736,6 +746,15 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(order.transactions.count(), 6)
         detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
         self.assertEqual((detail['settlement_status'], detail['precise_income']['shop_income']), ('SETTLED', 210))
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.payment_id, fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                          fee.fee_coin_hundredths, fee.status), (order.precise_settlement.payment_id, 3000, 2500, 25, 'ACCRUED'))
+        self.assertFalse(fee.reversals.exists())
+        fee_detail = self._platform_service_fee_detail(order)
+        self.assertEqual((fee_detail['fee_coin_hundredths'], fee_detail['fee_coins']), (25, 0))
+        month = {'month': timezone.localtime(fee.settled_at).strftime('%Y-%m')}
+        period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+        self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('VERIFIED', 25))
         from wallet.book_write_gate import WalletBookWritePaused
         with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
               patch('orders.referral_refund_lifecycle.admit_wallet_write', side_effect=WalletBookWritePaused) as admit):
@@ -750,6 +769,9 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertNotEqual(self.client.get(execute, first_payload).status_code, 200)
             self.assertNotEqual(self.client.get(execute, payload).status_code, 200)
             self.assertEqual(self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['settlement_status'], 'REVIEW')
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))
+            self.assertEqual((period['status'], period['accrued_coin_hundredths']), ('REVIEW', None))
             self.assertEqual(order.transactions.count(), 6)
             transaction.set_rollback(True)
 

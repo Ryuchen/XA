@@ -224,22 +224,24 @@ def _verified_selected_principal_fee(order, payment, settled_at):
     return True
 
 
-def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), prior_refund=None):
+def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), prior_refunds=()):
     if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         return
     from .early_completion_hours import is_hourly_refund
 
     store = current_store()
-    hourly_return = bool(prior_refund and is_hourly_refund(prior_refund))
+    hourly_return = len(prior_refunds) == 1 and is_hourly_refund(prior_refunds[0])
     plan = getattr(order, 'precise_settlement', None)
     discount = plan and plan.discount_terms is not None
     if (not store or order._state.db != current_database() or payment.reversals.exists()
-            or (order.funding_terms is not None and prior_refund is None and not discount
+            or (order.funding_terms is not None and not prior_refunds and not discount
                 and not _verified_selected_principal_fee(order, payment, settled_at))):
         return
-    if not _supported_solo_payment(order, hourly_return=hourly_return) and (
-            prior_refund or addon_settlements or not verify_team_fee_settlement(order, payment, settled_at)):
-        return
+    if not _supported_solo_payment(order, hourly_return=hourly_return):
+        if addon_settlements or not team_fee_proof_required(order, payment):
+            return
+        if not prior_refunds and not verify_team_fee_settlement(order, payment, settled_at):
+            return
     paid_addons = set(OrderAddonPayment.objects.filter(intent__order=order).values_list('pk', flat=True))
     if addon_settlements:
         if (len(addon_settlements) != len(paid_addons)
@@ -252,12 +254,12 @@ def record_at_settlement(order, payment, settled_at, *, addon_settlements=(), pr
 
     original = _original_order_basis(order)
     net = original
-    if prior_refund is not None or discount:
+    if prior_refunds or discount:
         from .platform_service_fee_refunds import primary_cash_basis
 
         if original is not None:
             try:
-                net = primary_cash_basis(payment, settled_at, original, [prior_refund] if prior_refund else [])
+                net = primary_cash_basis(payment, settled_at, original, prior_refunds)
             except (SettlementError, ValidationError, ValueError):
                 net = None
     _accrue(store, order, payment, settled_at, original=original, net_original=net)

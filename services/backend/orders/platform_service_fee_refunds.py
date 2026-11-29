@@ -49,6 +49,31 @@ def _primary_credit(refund, payment, *, basis_key=None, settled_at=None):
     return credit
 
 
+def _verified_team_refund_credits(order, payment, settled_at, refunds):
+    from .precise_negotiation import settled_refund_evidence
+
+    if (order.required_provider_count != 2 or order.funding_terms is not None or not settled_at
+            or payment.coin_units_per_coin != COIN_HUNDREDTHS or settled_at != order.settled_at
+            or order.addon_intents.filter(payment__isnull=False).exists()):
+        raise ValueError('双陪原付款或结算待核对')
+    current = settled_refund_evidence(order)
+    if not current or current.execution.finalized_at != settled_at:
+        raise ValueError('双陪协商结算凭证待核对')
+    previous = getattr(current, '_verified_previous_share', None)
+    executions = (previous.execution, current.execution) if previous else (current.execution,)
+    if len(refunds) != len(executions) or {refund.pk for refund in refunds} != {item.refund_id for item in executions}:
+        raise ValueError('双陪协商实退凭证不完整')
+    credits = {}
+    for item in executions:
+        basis = item.proposal.precise_basis
+        credit = item.customer_transaction
+        if (not basis.get('team') or basis.get('payment_id') != payment.pk
+                or credit.wallet_id != payment.wallet_id or credit.created_at < payment.created_at):
+            raise ValueError('双陪返款与原付款待核对')
+        credits[item.refund_id] = credit
+    return credits
+
+
 def primary_cash_basis(payment, settled_at, gross, refunds):
     """Original basis after the cash actually returned by settlement."""
     paid = _hundredths(-payment.amount, payment.coin_units_per_coin)
@@ -63,12 +88,16 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
     from .precise_discount import requires_proof as discount_proof_required
     from .precise_vip_discount import fee_proof_required as vip_fee_proof_required, verify_fee_settlement
 
-    if team_fee_proof_required(order, payment) and not verify_team_fee_settlement(order, payment, settled_at):
-        raise ValueError('双陪原分账待核对')
+    refunds = list(refunds)
+    team_credits = {}
+    if team_fee_proof_required(order, payment):
+        if refunds:
+            team_credits = _verified_team_refund_credits(order, payment, settled_at, refunds)
+        elif not verify_team_fee_settlement(order, payment, settled_at):
+            raise ValueError('双陪原分账待核对')
     plan = getattr(order, 'precise_settlement', None)
     discount = discount_proof_required(order, plan)
     vip = not discount and vip_fee_proof_required(order, payment)
-    refunds = list(refunds)
     if discount:
         from .precise_settlement import verify_plan
 
@@ -83,7 +112,8 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
     returned = 0
     basis_key = 'ordinary_discount' if discount else 'vip_renewal' if vip else None
     for refund in refunds:
-        credit = _primary_credit(refund, payment, basis_key=basis_key, settled_at=settled_at)
+        credit = team_credits.get(refund.pk) or _primary_credit(
+            refund, payment, basis_key=basis_key, settled_at=settled_at)
         if refund.created_at > settled_at or credit.created_at > settled_at:
             raise ValueError('原返款晚于结算')
         returned += _hundredths(credit.amount, credit.coin_units_per_coin)
