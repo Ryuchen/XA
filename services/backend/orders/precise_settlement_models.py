@@ -42,6 +42,20 @@ class OrderPreciseSettlement(models.Model):
         ]
 
 
+class OrderPreciseFundingRelease(models.Model):
+    allocation = models.ForeignKey('orders.OrderPointsFundingAllocation', on_delete=models.PROTECT,
+                                   related_name='precise_releases')
+    refund = models.ForeignKey('orders.OrderRefund', on_delete=models.PROTECT, related_name='precise_funding_releases')
+    amount = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name='precise_funding_release_positive'),
+            models.UniqueConstraint(fields=['allocation', 'refund'], name='precise_funding_release_one_refund'),
+        ]
+
+
 class OrderPreciseSettlementShare(models.Model):
     settlement = models.ForeignKey(OrderPreciseSettlement, on_delete=models.PROTECT, related_name='shares')
     assignment = models.ForeignKey('orders.OrderProvider', on_delete=models.PROTECT, related_name='precise_shares')

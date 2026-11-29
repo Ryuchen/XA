@@ -228,6 +228,8 @@ def read(token, slug):
             from users.receipt_usage_guard import isolated_allocation_state_locked, used_legacy_units
             from users.receipt_usage_ledger import available_coin_hundredths, HUNDREDTHS_PER_RECEIPT_UNIT
             precise_remaining = {}
+            precise_receipts = {row.receipt_id for row in point_allocations.values()
+                                if row.coin_units_per_coin == COIN_HUNDREDTHS}
             for receipt in tenant_receipts.values():
                 if receipt.usage_version is None:
                     continue
@@ -256,6 +258,8 @@ def read(token, slug):
                     if used > receipt['amount']: status = 'REVIEW'
                     receipt['allocated_amount'] = used
                     receipt['unallocated_amount'] = receipt['amount'] - used if receipt['verified_at'] else None
+                    if receipt['id'] in precise_receipts:
+                        receipt.update(allocated_coin_hundredths=None, unallocated_coin_hundredths=None)
                     if receipt['id'] in precise_remaining:
                         available = precise_remaining[receipt['id']]
                         allocated = receipt['amount'] * HUNDREDTHS_PER_RECEIPT_UNIT - available

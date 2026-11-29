@@ -1819,4 +1819,4 @@ from .points_refund_round_models import PointsRefundRoundEvidence  # noqa: E402,
 from .ordinary_addon_paid_models import OrdinaryAddonPaidRefundEvidence, OrdinaryRefundedAddonPaidRevision  # noqa: E402,F401
 from .early_completion_models import EarlyCompletionHours, EarlyCompletionHoursConfirmation, EarlyCompletionRoundsConfirmation  # noqa: E402,F401
 from .platform_service_fee_models import PlatformServiceFeeAccrual, PlatformServiceFeeReversal  # noqa: E402,F401
-from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettlementShare  # noqa: E402,F401
+from .precise_settlement_models import OrderPreciseFundingRelease, OrderPreciseSettlement, OrderPreciseSettlementShare  # noqa: E402,F401

@@ -176,11 +176,12 @@ def verify_precise_allocation_chronology(operation, receipt, action, *, verified
     _verified_receipt(operation.claim, receipt, verified_usage=verified_usage, verified_before=allocated_at)
 
 
-def _verified_receipt(claim, receipt, *, verified_usage=None, verified_before=None):
+def _verified_receipt(claim, receipt, *, verified_usage=None, verified_before=None, verify_usage=True):
     operations = list(PlatformPassRepaymentOperation.objects.filter(claim=claim, kind='VERIFY',
         tenant_action_id__isnull=False, completed_at__isnull=False, rejected_at__isnull=True, voided_at__isnull=True))
     for operation in operations:
-        action = _checked_action(operation, receipt, 'VERIFY', None, None, verified_usage=verified_usage)
+        action = _checked_action(operation, receipt, 'VERIFY', None, None, verified_usage=verified_usage,
+                                 verify_usage=verify_usage)
         if (action and action.pk == operation.tenant_action_id
                 and (verified_before is None
                      or receipt.verified_at <= action.created_at <= operation.completed_at <= verified_before)):

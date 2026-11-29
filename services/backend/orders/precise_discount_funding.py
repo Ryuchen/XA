@@ -14,6 +14,7 @@ from .settlement import SettlementError
 
 
 SHORTFALL_KEY = 'discount_funding_coin_hundredths'
+PRESTART_RELEASE_KEY = 'discount_funding_prestart_release_version'
 
 
 class PreciseDiscountFunding(VerifiedOrderFunding):
@@ -24,10 +25,22 @@ def recorded(order):
     return isinstance(order.funding_terms, dict) and SHORTFALL_KEY in order.funding_terms
 
 
+def prestart_release_version(order):
+    if not recorded(order) or PRESTART_RELEASE_KEY not in order.funding_terms:
+        return None
+    version = order.funding_terms[PRESTART_RELEASE_KEY]
+    if type(version) is not int or version != 1:
+        raise SettlementError('原补资释放版本待核对')
+    return version
+
+
 def allocation_started(order):
+    from engagement.confirmation import aftersale_deadline
     from .models import OrderPointsFundingAllocation
 
-    return recorded(order) and OrderPointsFundingAllocation.objects.filter(service_order_id=order.pk).exists()
+    deadline = aftersale_deadline(order) if recorded(order) else None
+    return bool(deadline and OrderPointsFundingAllocation.objects.filter(
+        service_order_id=order.pk, created_at__gte=deadline).exists())
 
 
 def supported_at_checkout(amount):
@@ -132,6 +145,11 @@ def check_allocation_ready(order):
     from wallet.settlement_clocks import require_clock
     from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
 
+    if (prestart_release_version(order) and order.status == order.Status.GRABBED
+            and not order.in_service_at and not order.settled_at
+            and not order.status_logs.filter(action='START').exists()
+            and not order.work_stints.filter(started_at__isnull=False).exists()):
+        return
     clock = require_clock()
     if (order.status != order.Status.COMPLETED or order.settled_at
             or order.aftersales.filter(status='OPEN').exists() or not aftersale_wait_elapsed(order)

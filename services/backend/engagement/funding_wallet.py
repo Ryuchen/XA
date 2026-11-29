@@ -142,8 +142,9 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, stor
         order.funding_terms.update(coin_units_per_coin=COIN_HUNDREDTHS, payment_id=precise_payment.pk, deposit_mode='CASH',
                                     sources=fingerprint_rows(source_facts(order)))
         if store_funding_required:
-            from orders.precise_discount_funding import SHORTFALL_KEY
+            from orders.precise_discount_funding import PRESTART_RELEASE_KEY, SHORTFALL_KEY
             order.funding_terms[SHORTFALL_KEY] = store_funding_required
+            order.funding_terms[PRESTART_RELEASE_KEY] = 1
     order.save(update_fields=['funding_terms'])
 
 

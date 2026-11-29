@@ -152,7 +152,8 @@ def require_ordinary_funding_order(order):
             from .ordinary_refunded_addon_paid_revision import pending_locked
             if pending_locked(order):
                 return
-    if not ordinary_production_enabled() or not matches_simple_ordinary_funding_order(order):
+    from .precise_discount_funding_release import permits_history
+    if not ordinary_production_enabled() or not (matches_simple_ordinary_funding_order(order) or permits_history(order)):
         raise ValidationError('当前订单不在普通订单补资开放范围，请联系门店核对')
 
 

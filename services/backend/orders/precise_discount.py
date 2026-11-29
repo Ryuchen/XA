@@ -139,15 +139,17 @@ def _facts(order, payment, assignment, token, coupon_facts, *, returned=0, full=
         raise SettlementError('百分位优惠订单的原本金待核对') from exc
     base = convert_coin_units(order.original_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     income = compute_provider_income(base, commission_rate=assignment.commission_rate)
-    from .precise_discount_funding import SHORTFALL_KEY, required_amount
+    from .precise_discount_funding import PRESTART_RELEASE_KEY, SHORTFALL_KEY, prestart_release_version, required_amount
     shortfall = required_amount(order, max(income - _original_principal(original_sources), 0))
+    release_version = prestart_release_version(order)
     return {'version': 1, 'store': store.slug, 'payment_id': payment.pk, 'buyer_account_id': order.customer_account_id,
             'buyer_cycle': order.business_cycle, 'quote': token, 'coupon': coupon_facts, 'assignment_id': assignment.pk,
             'sources': original_sources,
             'provider_account_id': assignment.provider_account_id, 'provider_cycle': assignment.provider_business_cycle,
             'commission_source': order.commission_source, 'commission_rate': assignment.commission_rate,
             'original_coin_hundredths': base, 'provider_coin_hundredths': income, 'paid_coin_hundredths': -payment.amount,
-            **({SHORTFALL_KEY: shortfall} if shortfall else {})}
+            **({SHORTFALL_KEY: shortfall} if shortfall else {}),
+            **({PRESTART_RELEASE_KEY: release_version} if release_version else {})}
 
 
 def capture_terms(order, payment, assignment, token, coupon):
@@ -204,6 +206,17 @@ def coupon_outcome(coupon, *, full):
 
 
 def verify_prestart_return(order, refund):
+    credit = prestart_return_credit(order, refund)
+    if credit:
+        from .precise_discount_funding import recorded
+        if recorded(order):
+            from .precise_discount_funding_release import verify_complete_release
+            verify_complete_release(order, refund)
+    return credit
+
+
+def prestart_return_credit(order, refund):
+    """Check the wallet, source and coupon refund facts without reading receipt usage."""
     plan = getattr(order, 'precise_settlement', None)
     if not requires_proof(order, plan):
         return

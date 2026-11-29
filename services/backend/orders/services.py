@@ -1425,11 +1425,13 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
         raise SettlementError('订单已确认实销但结算记录不完整，请核对后处理')
     # Receipt precedes customer/provider wallets in the shared funding lock order.
     from .referral_refund_funding import prelock as prelock_referral_funding
+    from .precise_discount_funding_release import prelock_for_refund
     from django.core.exceptions import ValidationError as DjangoValidationError
     try:
         prelock_referral_funding(order)
     except DjangoValidationError as exc:
         raise RefundError('推荐佣金退款到账凭据待核对', code='REFUND_REFERRAL_STORE_FUNDING_REQUIRED') from exc
+    prelock_for_refund(order)
     trace_id = trace_id or new_trace_id()
     customer_wallet = get_wallet(user_id=order.customer_id,account_id=order.customer_account_id,for_update=True) if amount else None
     from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units

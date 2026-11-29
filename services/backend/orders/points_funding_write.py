@@ -52,6 +52,13 @@ def _verify_replay_order_locked(order, existing):
     have completed platform evidence.
     """
     from rest_framework.exceptions import ValidationError as RestValidationError
+    from .precise_discount_funding_release import cancelled, verify_complete_release
+    if cancelled(order):
+        from .settlement import SettlementError
+        try:
+            verify_complete_release(order, order.refund_records.get())
+        except SettlementError as exc:
+            raise ValidationError('原退款及补资释放待核对') from exc
     rows = list(OrderPointsFundingAllocation.objects.filter(
         Q(redemption__order_id=order.pk) | Q(service_order_id=order.pk)).order_by('pk'))
     receipts = {row.pk: row for row in PassRefundRepaymentReceipt.objects.select_for_update()

@@ -17,7 +17,7 @@ def _pages(query):
 def verify_sources(receipt, state):
     from . import receipt_usage_sources as source
     from .models import PassRefundRepaymentAllocation
-    from orders.models import (OrderAddonFundingRelease, OrderPointsFundingAllocation,
+    from orders.models import (OrderAddonFundingRelease, OrderPointsFundingAllocation, OrderPreciseFundingRelease,
         OrderPointsFundingRelease, OrderPointsTransferFundingRelease, PointsPostRefundTransferRelease,
         PointsFollowupTransferRelease, PointsThirdTransferRelease,
         ReferralRefundFunding, ReferralRefundFundingRelease, ReservationPointsCancelFundingRelease,
@@ -48,6 +48,10 @@ def verify_sources(receipt, state):
         match(source.pass_facts(row))
     for row in _pages(OrderPointsFundingAllocation.objects.filter(receipt=receipt)):
         match(source.order_facts(row))
+    from orders.precise_discount_funding_release import release_facts
+    for row in _pages(OrderPreciseFundingRelease.objects.filter(allocation__receipt=receipt)
+                      .select_related('allocation__receipt', 'refund__order', 'refund__customer_transaction')):
+        match(release_facts(row))
     for row in _pages(ReferralRefundFunding.objects.filter(receipt=receipt).select_related('refund')):
         match(source.referral_facts(row))
     for row in _pages(ReferralRefundFundingRelease.objects.filter(allocation__receipt=receipt)

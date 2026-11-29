@@ -31,6 +31,7 @@ def requires_proof(refund, order=None):
 def basis_for(order, wallet, amount, *, lock=False, refund=None):
     """Verify the first full refund of an unstarted, funded single-provider order."""
     from .models import OrderPlatformSubsidy, OrderPointsFundingAllocation, OrderPrestartHandoff
+    from .precise_discount_funding import recorded
     from .refunds import RefundError, posted_settlement
 
     if (wallet.coin_units_per_coin != COIN_HUNDREDTHS or order.funding_terms is None
@@ -42,7 +43,7 @@ def basis_for(order, wallet, amount, *, lock=False, refund=None):
             or order.addon_intents.filter(payment__isnull=False).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
-            or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
+            or (not recorded(order) and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or (not refund and (not wallet.is_active or order.refund_records.exists()
                 or order.business_cycle != order.customer_account.business_cycle))):
         raise RefundError('该退款方式的钱包记账单位待核对')

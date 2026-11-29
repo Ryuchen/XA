@@ -16,13 +16,14 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .models import PassReceiptUsageEvent, PassReceiptUsageState, PassRefundRepaymentReceipt
 
 ZERO_HASH = '0' * 64
-KINDS = {'PASS', 'ORDER', 'ORDER_100', 'RELEASE', 'REFERRAL', 'REFERRAL_RELEASE'}
+KINDS = {'PASS', 'ORDER', 'ORDER_100', 'RELEASE', 'RELEASE_100', 'REFERRAL', 'REFERRAL_RELEASE'}
+RELEASE_ORIGINAL_KIND = {'RELEASE': 'ORDER', 'RELEASE_100': 'ORDER_100'}
 HUNDREDTHS_PER_RECEIPT_UNIT = COIN_HUNDREDTHS // LEGACY_COIN_UNITS
 
 
 def _used_coin_hundredths(totals):
     legacy = totals['PASS'] + totals['ORDER'] + totals['REFERRAL'] - totals['REFERRAL_RELEASE'] - totals['RELEASE']
-    return legacy * HUNDREDTHS_PER_RECEIPT_UNIT + totals['ORDER_100']
+    return legacy * HUNDREDTHS_PER_RECEIPT_UNIT + totals['ORDER_100'] - totals['RELEASE_100']
 
 
 def available_coin_hundredths(receipt, state):
@@ -32,7 +33,7 @@ def available_coin_hundredths(receipt, state):
 def _totals(state):
     return {'PASS': state.pass_units, 'ORDER': state.order_units, 'ORDER_100': state.order_coin_hundredths,
             'REFERRAL': state.referral_units, 'REFERRAL_RELEASE': state.referral_released_units,
-            'RELEASE': state.released_units}
+            'RELEASE': state.released_units, 'RELEASE_100': state.released_coin_hundredths}
 
 
 def _locked_receipt(receipt_id):
@@ -72,7 +73,6 @@ def _digest(receipt, version, key, kind, allocation_key, amount, source_digest, 
 def _validate_state(receipt, state, *, lock):
     totals = dict.fromkeys(KINDS, 0)
     allocated, released, pass_keys = {}, {}, set()
-    precise_keys = set()
     referral_allocated, referral_released = {}, set()
     previous = ZERO_HASH
     def event_pages():
@@ -95,14 +95,10 @@ def _validate_state(receipt, state, *, lock):
                 or row.previous_hash != previous or row.event_hash != expected):
             raise ValidationError('到账用途事件凭据不一致，请先核对')
         totals[row.kind] += row.amount
-        if row.kind == 'ORDER':
-            if row.allocation_key in allocated or row.allocation_key in precise_keys:
+        if row.kind in ('ORDER', 'ORDER_100'):
+            if row.allocation_key in allocated:
                 raise ValidationError('到账订单分配凭据重复')
-            allocated[row.allocation_key] = row.amount
-        elif row.kind == 'ORDER_100':
-            if row.allocation_key in allocated or row.allocation_key in precise_keys:
-                raise ValidationError('到账订单分配凭据重复')
-            precise_keys.add(row.allocation_key)
+            allocated[row.allocation_key] = row.kind, row.amount
         elif row.kind == 'REFERRAL':
             if row.allocation_key in referral_allocated:
                 raise ValidationError('推荐佣金退款分配凭据重复')
@@ -118,9 +114,11 @@ def _validate_state(receipt, state, *, lock):
             pass_keys.add(row.allocation_key)
         else:
             released[row.allocation_key] = released.get(row.allocation_key, 0) + row.amount
-            if released[row.allocation_key] > allocated.get(row.allocation_key, 0):
+            original_kind, original_amount = allocated.get(row.allocation_key, (None, 0))
+            if original_kind != RELEASE_ORIGINAL_KIND[row.kind] or released[row.allocation_key] > original_amount:
                 raise ValidationError('释放金额超过对应订单的到账分配')
         if (totals['RELEASE'] > totals['ORDER']
+                or totals['RELEASE_100'] > totals['ORDER_100']
                 or _used_coin_hundredths(totals) > receipt.amount * HUNDREDTHS_PER_RECEIPT_UNIT):
             raise ValidationError('到账用途事件金额不守恒')
         previous = row.event_hash
@@ -184,10 +182,12 @@ def append_locked(receipt_id, *, request_key, kind, allocation_key, amount, sour
             or (kind in ('PASS', 'REFERRAL') and state.events.select_for_update().filter(
                 kind=kind, allocation_key=allocation_key).exists())):
         raise ValidationError('到账分配凭据已登记')
-    if kind == 'RELEASE':
+    if kind in RELEASE_ORIGINAL_KIND:
+        original = list(state.events.select_for_update().filter(kind=RELEASE_ORIGINAL_KIND[kind],
+            allocation_key=allocation_key).values_list('amount', flat=True))
         released = sum(state.events.select_for_update().filter(
-            kind='RELEASE', allocation_key=allocation_key).values_list('amount', flat=True))
-        if len(allocation) != 1 or released + amount > allocation[0]:
+            kind=kind, allocation_key=allocation_key).values_list('amount', flat=True))
+        if len(original) != 1 or released + amount > original[0]:
             raise ValidationError('释放金额超过对应订单的到账分配')
     if kind == 'REFERRAL_RELEASE':
         original = list(state.events.select_for_update().filter(
@@ -198,6 +198,7 @@ def append_locked(receipt_id, *, request_key, kind, allocation_key, amount, sour
     values = _totals(state)
     values[kind] += amount
     if (values['RELEASE'] > values['ORDER']
+            or values['RELEASE_100'] > values['ORDER_100']
             or _used_coin_hundredths(values) > receipt.amount * HUNDREDTHS_PER_RECEIPT_UNIT):
         raise ValidationError('到账用途超出已分配或到账金额')
     version = state.version + 1
@@ -209,11 +210,12 @@ def append_locked(receipt_id, *, request_key, kind, allocation_key, amount, sour
             kind=kind, allocation_key=allocation_key, amount=amount, source_digest=source_digest,
             previous_hash=state.chain_hash, event_hash=digest)
         (state.version, state.pass_units, state.order_units, state.referral_units,
-         state.referral_released_units, state.released_units, state.order_coin_hundredths, state.chain_hash) = (
+         state.referral_released_units, state.released_units, state.order_coin_hundredths,
+         state.released_coin_hundredths, state.chain_hash) = (
             version, values['PASS'], values['ORDER'], values['REFERRAL'], values['REFERRAL_RELEASE'], values['RELEASE'],
-            values['ORDER_100'], digest)
+            values['ORDER_100'], values['RELEASE_100'], digest)
         state.save(update_fields=['version', 'pass_units', 'order_units', 'referral_units', 'referral_released_units',
-                                  'released_units', 'order_coin_hundredths', 'chain_hash'])
+                                  'released_units', 'order_coin_hundredths', 'released_coin_hundredths', 'chain_hash'])
         receipt.usage_version = version
         receipt.save(update_fields=['usage_version'])
     return event

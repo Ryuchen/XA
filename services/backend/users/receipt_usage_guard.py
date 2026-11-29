@@ -43,7 +43,7 @@ def used_legacy_units(ledger):
 
     # A legacy writer may only spend complete receipt units. Preserve the
     # leftover hundredths in the shared ledger for the next precise writer.
-    precise = (ledger.order_coin_hundredths + step - 1) // step
+    precise = (ledger.order_coin_hundredths - ledger.released_coin_hundredths + step - 1) // step
     return (ledger.pass_units, ledger.order_units + ledger.referral_units
             - ledger.referral_released_units - ledger.released_units + precise)
 

@@ -207,7 +207,8 @@ def _claimed_receipt(claim, slug, receipt=None):
     return receipt
 
 
-def _checked_action(operation, receipt, kind, refund_id, amount, action=None, *, verified_usage=None):
+def _checked_action(operation, receipt, kind, refund_id, amount, action=None, *, verified_usage=None,
+                    verify_usage=True):
     action = action or PassRefundRepaymentAction.objects.filter(request_key=f'platform:{operation.pk.hex}').select_related('allocation').first()
     if not action:
         return None
@@ -220,7 +221,7 @@ def _checked_action(operation, receipt, kind, refund_id, amount, action=None, *,
                     'verified_at': receipt.verified_at.isoformat() if receipt.verified_at else None}
         valid = bool(receipt.verified_at) and action.result == expected and not action.allocation_id
         from django.conf import settings
-        if getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True:
+        if verify_usage and getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False) is True:
             if receipt.usage_version is None:
                 raise RepaymentError('到账用途账本未建立，请联系平台核对', 409, 'REPAYMENT_REVIEW')
             from users.receipt_usage_guard import used_allocation_units_locked
