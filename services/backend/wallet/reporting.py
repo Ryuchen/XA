@@ -212,7 +212,8 @@ def report_platform_funding_insufficient(report, context):
         from orders.points_service_payment import display_has_points
         from orders.points_checkout_test import ordinary_settlement_order
         from orders.precise_discount_funding import recorded
-        precise_funded = recorded(report.order)
+        from orders.staff_grab_funding import needs_shortfall_evidence
+        precise_funded = recorded(report.order) or needs_shortfall_evidence(report.order)
         if display_has_points(report.order) or ordinary_settlement_order(report.order) or precise_funded:
             from orders.points_checkout_test import ordinary_settlement_enabled, settlement_enabled
             if not (settlement_enabled() or ((ordinary_settlement_order(report.order) or precise_funded)

@@ -1670,6 +1670,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                      'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
                 principal_required = None
+                staff_shortfall = 0
                 if units != LEGACY_COIN_UNITS:
                     from orders.grab_single_flow import enabled as single_grab_enabled
                     from orders.grab_team_flow import enabled as team_grab_enabled
@@ -1684,8 +1685,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     inviter, inviter_account, _ = buyer_inviter(boss, legacy_boss)
                     selected_funding = use_order_funding_allocation(amount=payable, funding_selection_enabled=funding_selection)
                     if selected_funding and funding_selection:
-                        from orders.staff_grab_funding import required_principal
+                        from orders.staff_grab_funding import quoted_shortfall, required_principal
                         principal_required = required_principal(service, data, payable)
+                        staff_shortfall = quoted_shortfall(principal_required, payable, gift, compensation)
                     if (not paid_scope_enabled() or service.is_addon or is_experience(service) or points_quote or discount_enabled
                             or (service.service_category_id and service.service_category.is_gift) or inviter or inviter_account
                             or coupon or promotion or pricing.amount <= 0 or pricing.amount != pricing.original_amount
@@ -1696,7 +1698,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                          'msg': '该服务的百分位代下单条件待核对'}, status=409)
                 if funding_selection or units != LEGACY_COIN_UNITS:
                     data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote,
-                                              precise_provider=principal_required, account_id=boss.pk if book_enabled else None))
+                                              precise_provider=principal_required, store_funding_required=staff_shortfall,
+                                              account_id=boss.pk if book_enabled else None))
                 else:
                     data['funding_selection_enabled'] = False
         except (DatabaseError, ValueError, WalletAddressingError) as exc:
@@ -3149,10 +3152,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     return Response({'code': 409, 'errorCode': 'PRICE_CHANGED',
                                      'msg': '价格或优惠已变化，请确认最新报价后重新派单'})
             principal_required = None
+            staff_shortfall = 0
             if (units == COIN_HUNDREDTHS and amount > 0 and funding_allocated and audition_payment is None
                     and not provider_objs and getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)):
-                from orders.staff_grab_funding import required_principal
+                from orders.staff_grab_funding import quoted_shortfall, required_principal
                 principal_required = required_principal(locked_service, commission_plan, amount)
+                staff_shortfall = quoted_shortfall(principal_required, amount, gift_balance_amount, compensation_balance_amount)
             if units != LEGACY_COIN_UNITS and (not paid_scope or points_quote or discount_enabled
                     or service.is_addon or is_experience(service) or promotion or user_coupon
                     or amount <= 0 or amount != pricing.original_amount or inviter or inviter_account
@@ -3185,7 +3190,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 400, 'msg': f'该老板{current_currency_name()}不足，请先通过企微客服充值'})
             from engagement.funding_wallet import funding_quote
             funding = funding_quote(wallet, amount, gift_balance_amount, compensation_balance_amount,
-                                    default_wallet_units=units != LEGACY_COIN_UNITS, precise_provider=principal_required)
+                                    default_wallet_units=units != LEGACY_COIN_UNITS, precise_provider=principal_required,
+                                    store_funding_required=staff_shortfall)
             if not funding['balance_sufficient']:
                 return Response({'code': 400, 'msg': '所选资金来源余额不足，请重新核对'})
 
@@ -3309,11 +3315,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if principal_required is not None:
                     order.funding_confirmation['client_request_id'] = dispatch_request_id
                     order.funding_confirmation['required_provider_count'] = order.required_provider_count
+                    if staff_shortfall:
+                        order.funding_confirmation['expected_store_funding'] = staff_shortfall
                 order.save(update_fields=['funding_confirmation'])
             if funding_allocated:
                 from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
                 allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
-                                              points_checkout=bool(points_quote), precise_provider=principal_required)
+                                              points_checkout=bool(points_quote), precise_provider=principal_required,
+                                              store_funding_required=staff_shortfall)
             else:
                 from engagement.services import allocate_order_points
                 allocate_order_points(order, wallet, balance_before, units=units)

@@ -5,6 +5,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 VERSION_KEY = 'staff_grab_sources_version'
 REFUND_KEY = 'staff_grab_funding_refund'
+SHORTFALL_KEY = 'staff_grab_store_funding'
 
 
 def marked(order):
@@ -25,6 +26,62 @@ def required_principal(service, plan, amount):
         return None
     per_seat = convert_coin_units(amount // seats, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     return seats * compute_provider_income(per_seat, commission_rate=service.commission_rate)
+
+
+def quoted_shortfall(required, amount, gift, compensation):
+    from .precise_discount_funding import supported_at_checkout
+
+    if required is None:
+        return 0
+    principal = convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    gap = required - principal
+    return gap if supported_at_checkout(gap) else 0
+
+
+def recorded_shortfall(order):
+    return isinstance(order.funding_terms, dict) and SHORTFALL_KEY in order.funding_terms
+
+
+def needs_shortfall_evidence(order):
+    return recorded_shortfall(order) or (
+        marked(order) and isinstance(order.funding_confirmation, dict)
+        and 'expected_store_funding' in order.funding_confirmation)
+
+
+def capture_shortfall(order, payment, round_, gap):
+    from .settlement import SettlementError
+
+    if (not round_ or round_.pool.order_id != order.pk or order.funding_confirmation.get('expected_store_funding') != gap):
+        raise SettlementError('客服抢单的原确认补资与胜出份额待核对')
+    order.funding_terms = {**order.funding_terms, SHORTFALL_KEY: {
+        'amount': gap, 'round_id': round_.pk, 'payment_id': payment.pk}}
+    order.save(update_fields=['funding_terms'])
+
+
+def verified_shortfall(order, plan, *, shares=None, principal=None):
+    from engagement.selected_funding_precision import verify_sources
+    from site_messages.grab_cycle import receipt_cycle
+    from .grab_round_facts import latest_round_state
+    from .settlement import SettlementError
+
+    if principal is None:
+        principal = verify_sources(order, plan.payment)['PREPAID']
+    shares = shares if shares is not None else plan.shares.filter(version=0)
+    gap = max(0, sum(row.provider_income for row in shares) - principal)
+    expected = order.funding_confirmation.get('expected_store_funding', 0)
+    if not gap and not recorded_shortfall(order) and expected == 0:
+        return 0
+    state = latest_round_state(order.pk, seats=order.required_provider_count)
+    if (not gap or not marked(order) or not state or state.status != 'ASSIGNED' or not state.winner_id
+            or expected != gap
+            or order.funding_terms.get(SHORTFALL_KEY) != {'amount': gap, 'round_id': state.round_id, 'payment_id': plan.payment_id}):
+        raise SettlementError('客服抢单的胜出轮或原精确补资待核对')
+    if order.required_provider_count == 1:
+        cycle = receipt_cycle(state.winner, order.provider_account_id, round_id=state.round_id, kind='SINGLE')
+        if not cycle or not order.providers.filter(provider_account_id=order.provider_account_id,
+                provider_business_cycle=cycle, released_at__isnull=True).exists():
+            raise SettlementError('客服单陪的原胜出账号周期待核对')
+    return gap
 
 
 def verify_winning_team(order):

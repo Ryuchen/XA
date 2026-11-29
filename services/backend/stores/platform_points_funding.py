@@ -74,8 +74,12 @@ def _addon_funding_scope(order_id, receipt_id, *, request_key=None):
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if order and uses_precise_allocations(order):
         from orders.financial_lock import lock_existing_order_money
+        from orders.settlement import SettlementError
 
-        lock_existing_order_money()
+        try:
+            lock_existing_order_money()
+        except SettlementError as exc:
+            raise RepaymentError(str(exc), 409, 'POINTS_FUNDING_REVIEW') from exc
         prelock_receipts(order, extra_receipt_id=receipt_id)
         yield
         return

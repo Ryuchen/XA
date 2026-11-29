@@ -2260,6 +2260,174 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     compete.set()
                 return writer.result(timeout=15)
 
+    def test_staff_grab_waits_for_verified_exact_funding_after_a_winner(self):
+        self._exercise_staff_grab_funding(seats=1)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True)
+    def test_staff_team_grab_waits_for_exact_funding_for_both_winners(self):
+        self._exercise_staff_grab_funding(seats=2)
+
+    @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
+        GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
+        PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+        REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
+    def _exercise_staff_grab_funding(self, *, seats):
+        from console.capacity_config import save_capacity
+        from console.serializers import AdminOrderSerializer
+        from orders import grab_single_flow, grab_team_flow
+        from orders.staff_grab_funding import SHORTFALL_KEY
+        from orders.tasks import open_committed_grab_order
+
+        self.store = self.second
+        license_ = self.authorize_store()
+        paid_amount, expected_income, shortfall, gift = (5500, 5115, 15, 300) if seats == 1 else (2900, 1349, 98, 200)
+        partial_allocation = shortfall // 2
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 12}))['claim_id']
+        self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
+        allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        self.enterContext(override_settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())))
+        with store_context(self.second):
+            provider_wallet, shop = self.prepare_wallets()
+            self.service.price, self.service.commission_rate = paid_amount // 10, 7
+            self.service.commission_override = True
+            self.service.fulfillment_provider_count = seats
+            self.service.billing_provider_count = 1
+            self.service.save(update_fields=['price', 'commission_rate', 'commission_override',
+                                             'fulfillment_provider_count', 'billing_provider_count'])
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+            })
+            for tier in ('BLACK', 'GOLD', 'SILVER', 'BRONZE', 'NONE'):
+                SystemConfig.objects.update_or_create(key=f'provider_pass_delay_seconds_{tier}', defaults={'value': '0'})
+            save_grab_window(1, 1, lambda *args: None)
+            save_capacity(3, 0, lambda *args: None)
+            providers = [(self.provider_user, self.provider)]
+            provider_wallets = [provider_wallet]
+            if seats == 2:
+                partner = make_provider(deposit_mode='CASH', deposit_paid=40000)
+                partner_account = get_or_create_account_for_legacy_user(partner)
+                providers.append((partner, partner_account))
+                partner_wallet = get_wallet(account=partner_account, user=partner)
+                partner_wallet.coin_units_per_coin = 100
+                partner_wallet.save(update_fields=['coin_units_per_coin'])
+                provider_wallets.append(partner_wallet)
+            players = []
+            for user, account in providers:
+                profile = user.escort_profile
+                profile.account = account
+                profile.wechat_avatar_verified_at = timezone.now()
+                profile.save(update_fields=['account', 'wechat_avatar_verified_at'])
+                profile.service_items.add(self.service)
+                account.is_openid_bound = True
+                account.openid = f'staff-grab-funding-{account.pk}'
+                account.save(update_fields=['is_openid_bound', 'openid'])
+                players.append(APIClient(HTTP_HOST='xa.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0]))
+            player = players[0]
+            review_user = make_console_user(['report:view', 'report:audit'])
+            reviewer_account = get_or_create_account_for_legacy_user(review_user)
+            review_user.admin_membership.account = reviewer_account
+            review_user.admin_membership.save(update_fields=['account'])
+            reviewer = APIClient(HTTP_HOST='admin.esports.club',
+                                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(reviewer_account)[0])
+
+            selection = {'customer_id': self.account.pk, 'service_id': self.service.pk, 'coin_units_per_coin': 100,
+                         'gift_balance_amount': gift, 'compensation_balance_amount': 100}
+            if seats == 2:
+                selection['escort_mode'] = 'DOUBLE'
+            quote = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', selection))
+            self.assertTrue(quote['balance_sufficient'], quote)
+            self.assertEqual(quote['store_funding_required'], shortfall)
+            body = {**selection, 'expected_amount': paid_amount, 'client_request_id': 'staff-grab-with-funding',
+                    'boss_confirmation_method': '站内咨询', 'boss_confirmation': f'老板确认赠送 {gift // 100} 店币、赔付一店币'}
+            with patch.object(open_committed_grab_order, 'delay'):
+                order_id = self.ok(self.admin.post('/api/admin/orders/dispatch/', body, format='json'))['id']
+            order = Order.objects.get(pk=order_id)
+            self.assertFalse(order.providers.exists())
+            self.assertFalse(order.service_funding_allocations.exists())
+            allocation = {'request_id': str(uuid4()), 'order_id': order_id, 'amount': partial_allocation,
+                          'coin_units_per_coin': 100}
+            early = self.client.post(allocation_url, allocation, format='json', **auth)
+            self.assertGreaterEqual(early.status_code, 400, early.data)
+            self.assertFalse(order.service_funding_allocations.exists())
+            self.assertEqual(open_committed_grab_order.run(order_id), 'OPENED')
+            sleep(.075)
+            path = f'/api/orders/orders/{order_id}/'
+            if seats == 1:
+                self.ok(player.post(path + 'grab/', {'client_request_id': 'staff-funded-grab-candidate'}, format='json'))
+            else:
+                invite = self.ok(player.post(path + 'grab-team/',
+                    {'partner_id': providers[1][1].pk, 'client_request_id': 'staff-funded-grab-team'}, format='json'))
+                self.ok(players[1].post(f'/api/orders/grab-team/invitations/{invite["team_id"]}/confirm/',
+                    {'client_request_id': 'staff-funded-grab-team-confirm'}, format='json'))
+            sleep(1.075)
+            resolve = grab_single_flow.resolve if seats == 1 else grab_team_flow.resolve
+            self.assertEqual(resolve(order_id), 'ASSIGNED')
+            self.assertEqual(list(order.precise_settlement.shares.values_list('provider_income', flat=True)),
+                             [expected_income] * seats)
+            for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+                for client in players:
+                    self.ok(client.post(path + action + '/', {field: screenshot()}, format='multipart'))
+            for client, (_, account) in zip(players, providers, strict=True):
+                report = ProviderReport.objects.get(order_id=order_id, provider_account=account)
+                report_url = f'/api/wallet/reports/{report.pk}/'
+                self.ok(client.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+                self.ok(client.post(report_url + 'submit/', {}, format='json'))
+                self.ok(reviewer.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            self.assertTrue(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+
+        status_url = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
+        with store_context(self.second):
+            order.refresh_from_db()
+            funding_terms = order.funding_terms
+            Order.objects.filter(pk=order_id).update(funding_terms={
+                key: value for key, value in funding_terms.items() if key != SHORTFALL_KEY})
+            self.assertIsNone(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+            self.assertEqual(self.client.get(status_url, **auth).data.get('errorCode'), 'POINTS_FUNDING_REVIEW')
+            with self.assertRaisesMessage(SettlementError, '百分位订单的补资手续待核对'):
+                process_order(order_id)
+            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            Order.objects.filter(pk=order_id).update(funding_terms=funding_terms)
+        status = self.ok(self.client.get(status_url, **auth))
+        self.assertEqual((status['required_units'], status['allocated_units'], status['remaining_units'],
+                          status['coin_units_per_coin']), (shortfall, 0, shortfall, 100))
+        allocation = {**allocation, 'request_id': str(uuid4())}
+        for invalid in ({'coin_units_per_coin': 10}, {'amount': shortfall + 1}):
+            response = self.client.post(allocation_url, {
+                **allocation, **invalid, 'request_id': str(uuid4())}, format='json', **auth)
+            self.assertGreaterEqual(response.status_code, 400, response.data)
+        unauthorized = self.admin.post(allocation_url, allocation, format='json')
+        self.assertGreaterEqual(unauthorized.status_code, 400, unauthorized.data)
+        self.assertEqual(self.ok(self.client.get(status_url, **auth))['allocated_units'], 0)
+        result = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+        self.assertEqual(self.ok(self.client.post(allocation_url, allocation, format='json', **auth)), result)
+        with store_context(self.second):
+            self.assertFalse(process_order(order_id))
+            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+        second = {**allocation, 'request_id': str(uuid4()), 'amount': shortfall - partial_allocation}
+        self.ok(self.client.post(allocation_url, second, format='json', **auth))
+        self.assertTrue(self.ok(self.client.get(status_url, **auth))['fully_funded'])
+        with store_context(self.second):
+            self.assertTrue(process_order(order_id))
+            self.assertFalse(process_order(order_id))
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount', 'coin_units_per_coin')),
+                             [('PAY', -paid_amount, 100)] + [('INCOME', expected_income, 100)] * seats)
+            for wallet in provider_wallets:
+                wallet.refresh_from_db()
+                self.assertEqual(wallet.balance, expected_income)
+            shop.refresh_from_db()
+            self.assertEqual(shop.balance, 0)
+            order.refresh_from_db()
+            self.assertEqual(AdminOrderSerializer(order).data['precise_income']['settlement_store_funding'], shortfall)
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.status, fee.fee_coin_hundredths, fee.license_reference),
+                             ('ACCRUED', paid_amount // 100, str(license_.pk)))
+            self.assertFalse(self.ok(player.get('/api/wallet/reports/'))[0]['platform_funding_insufficient'])
+        with store_context(self.first):
+            self.assertFalse(OrderPointsFundingAllocation.objects.exists())
+
     def test_funding_requires_verified_shared_receipt_before_exact_settlement(self):
         self.store = self.second
         grant = self.authorize_store()

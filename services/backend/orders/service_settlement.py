@@ -339,7 +339,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                     raise SettlementError('百分位加购收益的现金押金待核对')
     settled_users, settled_accounts = [], []
     funded_addon = addon and addon.store_funding_required is not None
-    posting_clock = clock if precision and (precision.discount_terms is not None or funded_addon) else None
+    posting_clock = clock if precision and (precision.discount_terms is not None or funded_addon or store_funding) else None
     completion_refund = order.refund_records.get() if completion_return else None
     zero_completion = completion_refund and order.payment_status == order.PaymentStatus.REFUNDED
     for row, user_id, account_id, amount in eligible:

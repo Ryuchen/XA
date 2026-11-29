@@ -364,6 +364,7 @@ def precise_order_income(order):
         return None
     plan, shares, addon = projection
     from orders.precise_settlement import shop_amount
+    from orders.staff_grab_funding import SHORTFALL_KEY, needs_shortfall_evidence
     provider_total = sum(row.current_income for row in shares.values()) if shares else None
     shop_total = shop_amount(plan, shares) if shares else None
     if addon:
@@ -373,6 +374,8 @@ def precise_order_income(order):
             'provider_income': provider_total, 'shop_income': shop_total}
     if addon and addon.store_funding_required is not None:
         data['settlement_store_funding'] = addon.store_funding_required if plan.finalized_at else None
+    if needs_shortfall_evidence(order):
+        data['settlement_store_funding'] = order.funding_terms[SHORTFALL_KEY]['amount'] if shares and plan.finalized_at else None
     return data
 
 

@@ -30,8 +30,9 @@ def recorded(order):
 
 def uses_precise_allocations(order):
     from .precise_addon_store_funding import recorded_payment
+    from .staff_grab_funding import needs_shortfall_evidence
 
-    return recorded(order) or recorded_payment(order) is not None
+    return recorded(order) or needs_shortfall_evidence(order) or recorded_payment(order) is not None
 
 
 def prestart_release_version(order):
@@ -97,10 +98,11 @@ def _funded_partial_execution(order):
 
 def permits_order_funding(order):
     from .points_checkout_test import matches_simple_ordinary_funding_order
+    from .staff_grab_funding import needs_shortfall_evidence
 
     # Existing receipt recovery is valid during an open case. Readiness for
     # new allocations and actual payout is checked separately.
-    if not recorded(order):
+    if not (recorded(order) or needs_shortfall_evidence(order)):
         return False
     if order.payment_status == order.PaymentStatus.PAID:
         from .precise_discount_addon_funding import funded_payment
@@ -185,12 +187,25 @@ def verified_capacity_locked(order, *, cutoff=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
+    from .staff_grab_funding import needs_shortfall_evidence, verified_shortfall
 
     if not transaction.get_connection().in_atomic_block or not uses_precise_allocations(order):
         raise PointsFundingPlanError('百分位优惠补资凭证须在本店事务内核对')
     original_discount = recorded(order)
     own_addon = recorded_payment(order)
-    if original_discount and not own_addon:
+    if needs_shortfall_evidence(order):
+        from .precise_settlement_models import OrderPreciseSettlement
+
+        plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
+        if not plan or order.payment_status != order.PaymentStatus.PAID or own_addon or original_discount:
+            raise PointsFundingPlanError('客服抢单缺少原分账或有效支付')
+        try:
+            required = verified_shortfall(order, plan)
+            if not required:
+                raise SettlementError('客服抢单缺少已经确认的补资缺口')
+        except (SettlementError, ValidationError) as exc:
+            raise PointsFundingPlanError('客服抢单的原扣款及补资缺口待核对') from exc
+    elif original_discount and not own_addon:
         required = order.funding_terms[SHORTFALL_KEY]
         if type(required) is not int or required <= 0:
             raise PointsFundingPlanError('原百分位补资金额待核对')
@@ -250,6 +265,7 @@ def funding_status_locked(order, *, allow_finalized):
     from .precise_settlement_models import OrderPreciseSettlement
     from .points_checkout_test import matches_simple_ordinary_funding_order
     from .precise_addon_store_funding import recorded_payment
+    from .staff_grab_funding import needs_shortfall_evidence
 
     if order.settled_at and not allow_finalized:
         raise PointsFundingPlanError('订单已结算，不能继续分配补资')
@@ -283,7 +299,8 @@ def funding_status_locked(order, *, allow_finalized):
             return verified_capacity_locked(order)
         except (SettlementError, ValidationError, ValueError) as exc:
             raise PointsFundingPlanError('原补资型协商退款及到账待核对') from exc
-    if (not recorded(order) or not matches_simple_ordinary_funding_order(order, allow_open_case=True)
+    if (not (recorded(order) or needs_shortfall_evidence(order))
+            or not matches_simple_ordinary_funding_order(order, allow_open_case=True)
             or order.status not in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
             or order.payment_status != order.PaymentStatus.PAID):
         raise PointsFundingPlanError('百分位优惠订单补资状态待核对')
@@ -292,7 +309,7 @@ def funding_status_locked(order, *, allow_finalized):
         raise PointsFundingPlanError('百分位优惠补资缺少原付款分账')
     try:
         verify_plan(order, plan, list(order.providers.order_by('pk')))
-        return verified_capacity_locked(order)
+        return verified_capacity_locked(order, cutoff=order.settled_at if needs_shortfall_evidence(order) else None)
     except (SettlementError, ValidationError) as exc:
         raise PointsFundingPlanError('原百分位优惠补资待核对') from exc
 
