@@ -320,6 +320,8 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
                 or not current_account.license_membership_active or application.amount != amount
                 or application.coin_units_per_coin != requested_units):
             return 409, '申请已处理或账号周期、金额已变化，请核对申请状态', None
+        if application and application.has_processing_evidence:
+            return 409, '原退押金办理证据待核对', None
         if not application_id and pending_applications.exists():
             return 409, '该陪玩有待处理退押金申请，请从申请办理', None
 
@@ -380,6 +382,11 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         # 全部校验通过后、动钱之前才占幂等键：校验失败的分支会正常 return，
         # 事务照常提交 —— 提前占键会让运营改正参数后无法用同一个键重试。
         scope = 'deposit_refund.precise' if units == COIN_HUNDREDTHS and not application_id else 'deposit_refund'
+        if application is not None:
+            from wallet.deposit_applications import PROCESS_SCOPE, can_process_as, save_processing_receipt
+            if not can_process_as(request.account):
+                return 403, '本店退押金权限已变化，请重新登录核对', None
+            scope = PROCESS_SCOPE
         allowed, claim_reason = claim_fund_write(
             account=request.account,
             request_id=client_request_id,
@@ -430,7 +437,7 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
         platform_before = platform_wallet.balance
         platform_wallet.balance -= wallet_amount
         platform_wallet.save(update_fields=['balance'])
-        Transaction.objects.create(
+        store_debit = Transaction.objects.create(
             wallet=platform_wallet,
             deposit_owner_id=profile.account_id,
             deposit_business_cycle=profile.deposit_business_cycle,
@@ -458,6 +465,7 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
             application.save(update_fields=['status', 'refund_transaction', 'operator', 'resolution', 'processed_at'])
             from site_messages.deposit_application_notice import refresh_delivered
             refresh_delivered(application)
+            save_processing_receipt(application, client_request_id, store_debit)
 
         # 两条日志共享同一个 trace_id，排障时一条链能串起收付两侧。
         log_money_event(

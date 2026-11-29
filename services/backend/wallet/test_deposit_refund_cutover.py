@@ -1,6 +1,7 @@
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connections
@@ -13,7 +14,8 @@ from common.mysql_test_support import mysql_settlement_time, require_disposable_
 from orders.tests.factories import make_console_user, make_provider
 from stores.context import store_context
 from stores.models import StoreDomain
-from wallet.models import CashDepositTopup, DepositRefundApplication, IdempotencyKey, Transaction, Wallet, WalletBookWriteGate
+from wallet.models import (CashDepositTopup, DepositRefundApplication, IdempotencyKey, Transaction, Wallet,
+                           WalletBookWriteGate, get_platform_wallet)
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 from wallet.services import get_wallet
 
@@ -67,7 +69,7 @@ class DepositRefundCutoverTest(TransactionTestCase):
 
         direct = {'amount': 9, 'coin_units_per_coin': 100, 'reason': '隔离测试退还本人押金',
                   'client_request_id': 'deposit-cutover-direct'}
-        approval = {'request_id': 'deposit-cutover-approval', 'reason': '按原申请退还本人押金'}
+        approval = {'request_id': 'deposit-cutover-approval', 'reason': '按原申请退还本人押金' + '已' * 245}
         left_profile = profiles[left.slug][0]
         left_path = f'/api/admin/escorts/{left_profile.pk}/deposit-refund/'
         with store_context(left), mysql_settlement_time(due[left.slug]):
@@ -100,11 +102,22 @@ class DepositRefundCutoverTest(TransactionTestCase):
         with store_context(left), mysql_settlement_time(due[left.slug] + timedelta(seconds=1)):
             self.assertTrue(resume_wallet_writes('deposit-cutover-pause', expected_coin_units=100))
             result = left_staff.post(left_path, direct, format='json')
+            payer_wallet = Wallet.objects.get(account_id=application.account_id)
+            before = (payer_wallet.balance, get_platform_wallet().balance)
+            with patch('wallet.deposit_applications.save_processing_receipt', side_effect=RuntimeError('隔离回执失败')):
+                with self.assertRaisesMessage(RuntimeError, '隔离回执失败'):
+                    left_staff.post(process, approval, format='json')
+            application.refresh_from_db()
+            payer_wallet.refresh_from_db()
+            self.assertEqual((application.status, application.refund_transaction_id), ('PENDING', None))
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=approval['request_id']).exists())
+            self.assertEqual((payer_wallet.balance, get_platform_wallet().balance), before)
             processed = left_staff.post(process, approval, format='json')
             for outcome in (result, processed):
                 self.assertEqual(outcome.data['code'], 0, outcome.data)
             self.assertEqual(processed.data['data']['amount'], 11)
             application.refresh_from_db()
+            self.assertEqual(application.processing_request.request_id, approval['request_id'])
             for tx_id, amount in ((result.data['data']['refund_transaction_id'], 9),
                                   (application.refund_transaction_id, 110)):
                 refund = Transaction.objects.get(pk=tx_id)
@@ -113,7 +126,28 @@ class DepositRefundCutoverTest(TransactionTestCase):
                                  (amount, -amount, 100, 100))
             self.assertTrue(pause_wallet_writes('deposit-cutover-replay'))
             self.assertEqual(left_staff.post(left_path, direct, format='json').data['fundResult'], result.data)
-            self.assertEqual(left_staff.post(process, approval, format='json').data['data'], processed.data['data'])
+            for changed in ({**approval, 'reason': approval['reason'][:-1] + '改'},
+                            {**approval, 'request_id': 'deposit-cutover-other-approval'}):
+                conflict = left_staff.post(process, changed, format='json')
+                self.assertEqual((conflict.status_code, conflict.data.get('errorCode')),
+                                 (409, 'DEPOSIT_APPLICATION_PROCESS_CONFLICT'), conflict.data)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='deposit-cutover-other-approval').exists())
+            self.assertEqual(left_staff.post(process, approval, format='json').data, processed.data)
+            DepositRefundApplication.objects.filter(pk=application.pk).update(resolution=approval['reason'][:-1] + '改')
+            try:
+                invalid = left_staff.post(process, approval, format='json')
+                self.assertEqual((invalid.status_code, invalid.data.get('errorCode')),
+                                 (409, 'DEPOSIT_APPLICATION_PROCESS_REVIEW'), invalid.data)
+            finally:
+                DepositRefundApplication.objects.filter(pk=application.pk).update(resolution=approval['reason'])
+            application_row = DepositRefundApplication.objects.filter(pk=application.pk)
+            application_row.update(processing_request=None)
+            try:
+                missing = left_staff.post(process, approval, format='json')
+                self.assertEqual((missing.status_code, missing.data.get('errorCode')),
+                                 (409, 'DEPOSIT_APPLICATION_PROCESS_REVIEW'), missing.data)
+            finally:
+                application_row.update(processing_request_id=application.processing_request_id)
             direct_pair = Transaction.objects.filter(deposit_pair_id=result.data['data']['refund_transaction_id'])
             direct_pair.update(coin_units_per_coin=10)
             try:
@@ -140,3 +174,13 @@ class DepositRefundCutoverTest(TransactionTestCase):
                 application_postings.update(coin_units_per_coin=100)
             self.assertEqual(Transaction.objects.filter(tx_type='DEPOSIT', amount__gt=0).count(), 2)
             self.assertTrue(resume_wallet_writes('deposit-cutover-replay', expected_coin_units=100))
+            application_row.update(status='PENDING')
+            try:
+                new_id = 'deposit-cutover-invalid-pending'
+                invalid = left_staff.post(process, {**approval, 'request_id': new_id}, format='json')
+                self.assertEqual((invalid.status_code, invalid.data.get('errorCode')),
+                                 (409, 'DEPOSIT_APPLICATION_PROCESS_REVIEW'), invalid.data)
+                self.assertFalse(IdempotencyKey.objects.filter(request_id=new_id).exists())
+                self.assertEqual(Transaction.objects.filter(tx_type='DEPOSIT', amount__gt=0).count(), 2)
+            finally:
+                application_row.update(status='REFUNDED')

@@ -425,9 +425,73 @@ class WalletDepositClearanceApiTest(APITestCase):
 
 @skipUnlessDBFeature('has_select_for_update')
 class DepositClearanceRefundRaceTest(TransactionTestCase):
+    @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
+    def test_competing_application_requests_only_acknowledge_the_posted_request(self):
+        from rest_framework.test import APIClient
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_settlement_time
+        from console import deposit_refund
+        from orders.tests.factories import make_console_user
+        from wallet.models import DepositRefundApplication, IdempotencyKey, get_platform_wallet
+        from wallet.test_deposit_refund import bind_account
+
+        staff = make_console_user(['escort:view', 'escort:deposit_topup', 'escort:deposit_refund'])
+        actor = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = actor
+        staff.admin_membership.save(update_fields=['account'])
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + issue_account_tokens(actor)[0]}
+        provider = make_provider(deposit_mode='CASH', deposit_paid=0)
+        owner = bind_account(provider)
+        wallet = get_wallet(account=owner, user=provider)
+        profile = provider.escort_profile
+        profile.refresh_from_db()
+        with mysql_settlement_time(timezone.now() - timedelta(days=8)):
+            topup = APIClient(**auth).post(f'/api/admin/escorts/{profile.pk}/deposit-topups/', {
+                'amount': profile.effective_deposit_required, 'reason': '隔离现金押金',
+                'reference': 'application-race-receipt', 'client_request_id': 'application-race-topup',
+            }, format='json')
+            self.assertEqual(topup.data['code'], 0, topup.data)
+        client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(owner)[0])
+        opened = client.post('/api/wallet/deposit-applications/', {
+            'amount': 11, 'request_id': 'application-race-open',
+        }, format='json')
+        self.assertEqual(opened.data['code'], 0, opened.data)
+        application = DepositRefundApplication.objects.get(pk=opened.data['data']['id'])
+        path = f'/api/admin/deposit-applications/{application.pk}/process/'
+        requests = [{'request_id': f'application-race-{index}', 'reason': f'处理原因{index}'} for index in (1, 2)]
+        barrier = Barrier(2)
+        process = deposit_refund.refund_deposit
+
+        def compete(*args, **kwargs):
+            barrier.wait(timeout=10)
+            return process(*args, **kwargs)
+
+        def attempt(body):
+            close_old_connections()
+            try:
+                return APIClient(**auth).post(path, body, format='json')
+            finally:
+                close_old_connections()
+
+        with patch.object(deposit_refund, 'refund_deposit', side_effect=compete):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(attempt, requests))
+        self.assertEqual(sorted(result.status_code for result in outcomes), [200, 409])
+        winner = next(index for index, result in enumerate(outcomes) if result.status_code == 200)
+        self.assertEqual(outcomes[1 - winner].data['errorCode'], 'DEPOSIT_APPLICATION_PROCESS_CONFLICT')
+        self.assertEqual(APIClient(**auth).post(path, requests[winner], format='json').data, outcomes[winner].data)
+        wallet.refresh_from_db()
+        application.refresh_from_db()
+        self.assertEqual(wallet.balance, 11)
+        self.assertEqual(get_platform_wallet().balance, profile.effective_deposit_required - 11)
+        self.assertEqual(application.processing_request.request_id, requests[winner]['request_id'])
+        self.assertEqual(IdempotencyKey.objects.filter(scope='deposit_refund.application').count(), 1)
+        self.assertEqual(Transaction.objects.filter(deposit_pair_id=application.refund_transaction_id).count(), 1)
+
     def test_two_due_refunds_cannot_both_spend_same_deposit(self):
         from console.deposit_refund import refund_deposit
         from orders.tests.factories import make_superuser, make_wallet
+        from stores.context import current_store, store_context
         from wallet.test_deposit_refund import bind_account, fund_platform_deposit_pool, seed_closed_order
         admin = make_superuser()
         admin_account = get_or_create_account_for_legacy_user(admin)
@@ -438,6 +502,7 @@ class DepositClearanceRefundRaceTest(TransactionTestCase):
         fund_platform_deposit_pool(3000)
         seed_closed_order(provider, account)
         profile_id = provider.escort_profile.pk
+        store = current_store()
         gate = Barrier(2)
 
         class Request:
@@ -446,9 +511,10 @@ class DepositClearanceRefundRaceTest(TransactionTestCase):
         def attempt(number):
             close_old_connections()
             try:
-                request = Request(); request.account = admin_account; request.legacy_user = admin
-                gate.wait(timeout=10)
-                return refund_deposit(request, profile_id, 2000, '并发隔离测试', f'concurrent-{number}')[0]
+                with store_context(store):
+                    request = Request(); request.account = admin_account; request.legacy_user = admin
+                    gate.wait(timeout=10)
+                    return refund_deposit(request, profile_id, 2000, '并发隔离测试', f'concurrent-{number}')[0]
             finally:
                 close_old_connections()
 

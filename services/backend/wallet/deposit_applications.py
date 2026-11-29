@@ -1,17 +1,30 @@
 """Provider deposit-return requests; cash moves only in the staff workflow."""
 from contextlib import nullcontext
+import json
 
 from django.conf import settings
 from django.utils import timezone
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions
+from stores.context import current_store
 from stores.db import transaction
 from users.models import EscortProfile
-from wallet.models import DepositRefundApplication
+from wallet.models import DepositRefundApplication, IdempotencyKey
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
+from wallet.receipts import fingerprint_for
+
+
+PROCESS_SCOPE = 'deposit_refund.application'
+
+
+def can_process_as(actor):
+    current = ClubAccount.objects.filter(pk=actor.pk, account_type=ClubAccount.AccountType.STAFF,
+                                         business_cycle=actor.business_cycle).first()
+    return 'escort:deposit_refund' in get_account_permissions(current)
 
 
 def _data(row):
@@ -23,7 +36,42 @@ def _data(row):
             **({'coin_units_per_coin': row.coin_units_per_coin} if row.coin_units_per_coin != LEGACY_COIN_UNITS else {})}
 
 
-def _processed(row, *, msg):
+def _processing_fingerprint(row, receipt, debit, response):
+    refund = row.refund_transaction
+    return fingerprint_for(PROCESS_SCOPE, {
+        'store': current_store().slug,
+        'application': row.pk, 'account': row.account_id, 'profile': row.profile_id, 'cycle': row.business_cycle,
+        'operator': row.operator_id, 'request_id': receipt.request_id, 'reason': row.resolution,
+        'amount': row.amount, 'units': row.coin_units_per_coin,
+        'processed_at': row.processed_at.isoformat() if row.processed_at else None,
+        'postings': [[tx.pk, tx.wallet_id, tx.amount, tx.coin_units_per_coin, tx.balance_before, tx.balance_after]
+                     for tx in (refund, debit)],
+        'response': response,
+    })
+
+
+def save_processing_receipt(row, request_id, debit):
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError('退押金办理回执须与原流水同事务保存')
+    receipt = IdempotencyKey.objects.get(account_id=row.operator_id, request_id=request_id,
+                                         scope=PROCESS_SCOPE, response__isnull=True)
+    receipt.response = json.loads(JSONRenderer().render({'code': 0, 'msg': '押金退还成功', 'data': _data(row)}))
+    receipt.request_fingerprint = _processing_fingerprint(row, receipt, debit, receipt.response)
+    receipt.save(update_fields=['request_fingerprint', 'response'])
+    row.processing_request = receipt
+    row.save(update_fields=['processing_request'])
+
+
+def _process_conflict():
+    return Response({'code': 409, 'errorCode': 'DEPOSIT_APPLICATION_PROCESS_CONFLICT',
+                     'msg': '办理编号或申请已有原记录，请核对经办人、编号及原因'}, status=409)
+
+
+def _process_review(msg='原退押金办理证据待核对'):
+    return Response({'code': 409, 'errorCode': 'DEPOSIT_APPLICATION_PROCESS_REVIEW', 'msg': msg}, status=409)
+
+
+def _processed(row, *, actor, key, reason):
     from wallet.book_snapshot import read_wallet_book
     from wallet.models import Transaction
     from wallet.precise_earnings_deposit import verify_deposit_refund_pair
@@ -31,19 +79,36 @@ def _processed(row, *, msg):
     scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
     try:
         with scope:
+            row.refresh_from_db()
+            if not can_process_as(actor):
+                return Response({'code': 403, 'msg': '本店退押金权限已变化，请重新登录核对'}, status=403)
+            if row.status != 'REFUNDED' or not row.refund_transaction_id:
+                return _process_review()
             refund = row.refund_transaction
             amount = convert_coin_units(refund.amount, refund.coin_units_per_coin, COIN_HUNDREDTHS)
             if amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS):
                 raise ValueError('原退押金申请与实际退还流水不一致')
             counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
-            if counterpart or row.coin_units_per_coin == COIN_HUNDREDTHS or refund.coin_units_per_coin == COIN_HUNDREDTHS:
+            receipt = row.processing_request
+            if receipt or counterpart or COIN_HUNDREDTHS in (row.coin_units_per_coin, refund.coin_units_per_coin):
                 verify_deposit_refund_pair(refund, counterpart, account_id=row.account_id, cycle=row.business_cycle,
                                            units=refund.coin_units_per_coin)
                 if refund.operator_account_id != row.operator_id:
                     raise ValueError('原退押金申请与实际退还流水不一致')
+            if receipt:
+                if (receipt.scope != PROCESS_SCOPE or receipt.account_id != row.operator_id
+                        or not isinstance(receipt.response, dict) or not row.processed_at
+                        or receipt.request_fingerprint != _processing_fingerprint(row, receipt, counterpart, receipt.response)):
+                    raise ValueError('原退押金经办回执待核对')
+                if (receipt.account_id, receipt.request_id, row.resolution) != (actor.pk, key, reason):
+                    return _process_conflict()
+                return Response(receipt.response)
+            if IdempotencyKey.objects.filter(account_id=row.operator_id, scope=PROCESS_SCOPE,
+                                             response__data__id=row.pk).exists():
+                return _process_review()
     except ValueError as exc:
-        return Response({'code': 409, 'msg': str(exc)})
-    return Response({'code': 0, 'msg': msg, 'data': _data(row)})
+        return _process_review(str(exc))
+    return Response({'code': 0, 'msg': '申请已办理', 'data': _data(row)})
 
 
 def _current_eligibility(row):
@@ -230,20 +295,27 @@ class StaffDepositApplicationProcessView(APIView):
         key, reason = body['request_id'], body['reason']
         if not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 64 or not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
             return Response({'code': 400, 'msg': '处理编号或原因无效'})
+        reason = reason.strip()
         row = DepositRefundApplication.objects.filter(pk=pk).first()
         if not row:
             return Response({'code': 404, 'msg': '申请不存在'})
-        if row.status == 'REFUNDED' and row.refund_transaction_id:
-            return _processed(row, msg='申请已办理')
+        if row.status == 'REFUNDED':
+            return _processed(row, actor=request.account, key=key, reason=reason)
         if row.status != 'PENDING':
             return Response({'code': 409, 'msg': '申请已结束', 'data': _data(row)})
+        if row.has_processing_evidence:
+            return _process_review()
         from console.deposit_refund import refund_deposit
-        code, msg, details = refund_deposit(request, row.profile_id, row.amount, reason.strip(), key,
+        code, msg, details = refund_deposit(request, row.profile_id, row.amount, reason, key,
                                           application_id=row.pk, coin_units_per_coin=row.coin_units_per_coin)
         row.refresh_from_db()
-        if code and row.status == 'REFUNDED' and row.refund_transaction_id:
-            return _processed(row, msg='申请已办理')
-        return Response({'code': code, 'msg': msg, 'data': _data(row) if not code else details})
+        if row.status == 'REFUNDED':
+            return _processed(row, actor=request.account, key=key, reason=reason)
+        if row.status == 'PENDING' and row.has_processing_evidence:
+            return _process_review()
+        if code == 409 and IdempotencyKey.objects.filter(account=request.account, request_id=key).exists():
+            return _process_conflict()
+        return Response({'code': code, 'msg': msg, 'data': details})
 
 
 class StaffDepositApplicationRejectView(APIView):

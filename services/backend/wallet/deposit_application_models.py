@@ -15,11 +15,18 @@ class DepositRefundApplication(models.Model):
     cleared_at = models.DateTimeField(null=True, blank=True)
     refund_transaction = models.OneToOneField('wallet.Transaction', null=True, blank=True,
         on_delete=models.PROTECT, related_name='+')
+    processing_request = models.OneToOneField('wallet.IdempotencyKey', null=True, blank=True,
+        on_delete=models.PROTECT, related_name='+')
     operator = models.ForeignKey('club_accounts.ClubAccount', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
     resolution = models.CharField(max_length=255, blank=True, default='')
     processed_at = models.DateTimeField(null=True, blank=True)
     notification_state = models.CharField(max_length=12, default='PENDING')
     created_at = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def has_processing_evidence(self):
+        return any((self.processing_request_id, self.refund_transaction_id, self.operator_id,
+                    self.processed_at, self.resolution))
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['account', 'request_id'], name='deposit_application_request_unique'),
