@@ -412,7 +412,7 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
-    from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats
+    from .precise_team_negotiation import BOTH_SEATS_REFUND_VERSION, covers_both_seats, verify_team_funding_posted
     exact = exact_terms(proposal.precise_basis)
     team = proposal.precise_basis.get('team') if isinstance(proposal.precise_basis, dict) else None
     link = None
@@ -465,6 +465,7 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
                                                    STAFF_GRAB_FULL_WALLET_EVIDENCE))):
             raise ValidationError('双陪第二次退款的资金状态待核对')
         verify_linked_money(order, link)
+        verify_team_funding_posted(order, link.execution)
         return tx
     if covers_both_seats(basis):
         from .precise_team_negotiation import verify_both_seats_money
@@ -473,9 +474,11 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
                                           STAFF_GRAB_FULL_WALLET_EVIDENCE)):
             raise ValidationError('双陪同单退款的资金范围待核对')
         verify_both_seats_money(order, execution, basis)
+        verify_team_funding_posted(order, execution)
         return tx
     if team:
         settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
+        verify_team_funding_posted(order, execution)
     recovery = max(0, paid - exact['provider_income']) if exact else 0
     wallet_key = full_refund_wallet_key(basis)
     wallet_keys = {VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,

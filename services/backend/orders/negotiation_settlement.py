@@ -592,7 +592,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     unaffected_keys = {str(row.pk) for row in rows if row.provider_account_id not in by_account}
     if set(execution.unaffected_report_evidence) - unaffected_keys:
         raise SettlementError('未受影响陪玩的报单凭证异常')
-    from .precise_team_negotiation import original_income
+    from .precise_team_negotiation import original_income, required_team_funding
     basis = execution.proposal.precise_basis
     team = (basis or {}).get('team')
     unaffected_income = sum(original_income(basis, row) for row in rows if row.provider_account_id not in by_account)
@@ -608,7 +608,7 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
     from .precise_discount_funding_release import negotiated_release
-    staff_agreement = execution if (basis or {}).get('staff_grab') else None
+    staff_agreement = execution if (basis or {}).get('staff_grab') or required_team_funding(basis) else None
     if (recorded(order) or staff_agreement) and negotiated_release(order):
         if selected_principal and selected_principal['version'] == 4:
             net_funding += execution.proposal.precise_basis['partial_refund']['required_after_refund']

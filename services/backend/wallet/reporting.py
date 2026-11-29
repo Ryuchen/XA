@@ -242,7 +242,7 @@ def report_platform_funding_insufficient(report, context):
                         order = Order.objects.select_for_update().get(pk=report.order_id)
                         _, funding = funding_status_locked(order, link)
                     return not funding.fully_funded
-                if report.order.refund_records.count() == 2:
+                if not precise_funded and report.order.refund_records.count() == 2:
                     from orders.points_followup_settlement import enabled as followup_enabled
                     from orders.points_followup_funding import verify_followup_funding
                     if followup_enabled():

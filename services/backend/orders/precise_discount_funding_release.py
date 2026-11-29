@@ -214,10 +214,11 @@ def verify_staff_retained_for_read(order, execution, *, cutoff):
     from stores.models import PlatformPointsFundingOperation
     from stores.platform_pass_repayment import RepaymentError
     from users.receipt_usage_sources import verify_allocations_for_read
+    from .precise_team_negotiation import required_team_funding
 
     basis = execution.proposal.precise_basis
-    staff = basis['staff_grab']
-    required = basis['partial_refund'].get('required_after_refund', staff['shortfall'])
+    staff = basis.get('staff_grab', {})
+    required = required_team_funding(basis) or basis['partial_refund'].get('required_after_refund', staff.get('shortfall'))
     reserved = {pk for pk, _ in staff.get('reserved', ())}
     rows = list(OrderPointsFundingAllocation.objects.filter(
         Q(service_order=order) | Q(redemption__order=order)).select_related('receipt').order_by('pk'))

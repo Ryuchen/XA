@@ -340,6 +340,7 @@ def precise_order_income(order):
     refunded = _precise_refunded_share(order)
     if refunded:
         from orders.precise_negotiation import exact_terms
+        from orders.precise_team_negotiation import required_team_funding
         basis = refunded.execution.proposal.precise_basis
         terms = exact_terms(basis)
         provider_total = convert_coin_units(refunded.retained_income, refunded.coin_units_per_coin, COIN_HUNDREDTHS)
@@ -360,6 +361,8 @@ def precise_order_income(order):
             data['settlement_store_funding'] = terms['required_after_refund'] if refunded.settled_at else None
         elif staff_grab := basis.get('staff_grab'):
             required = staff_grab['shortfall'] if basis.get('partial_refund') else 0
+            data['settlement_store_funding'] = required if refunded.execution.finalized_at else None
+        elif required := required_team_funding(basis):
             data['settlement_store_funding'] = required if refunded.execution.finalized_at else None
         return data
     cutover = _cutover_refund_evidence(order)

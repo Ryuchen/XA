@@ -101,6 +101,23 @@ def _funded_partial_execution(order):
     return None
 
 
+def _funded_team_execution(order):
+    from .models import NegotiationExecution
+    from .precise_team_negotiation import linked_rounds, required_team_funding
+    from .staff_grab_funding import marked
+
+    if (not marked(order) or order.required_provider_count != 2 or order.status != order.Status.COMPLETED
+            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
+        return None
+    last = NegotiationExecution.objects.filter(refund__order=order, proposal__case__order=order,
+        proposal__status='ACCEPTED', termination_processed_at__isnull=False).select_related(
+        'refund', 'proposal').order_by('-refund__created_at', '-refund_id').first()
+    if last and required_team_funding(last.proposal.precise_basis):
+        linked_rounds(last)
+        return last
+    return None
+
+
 def permits_order_funding(order):
     from .points_checkout_test import matches_simple_ordinary_funding_order
     from .staff_grab_funding import needs_shortfall_evidence
@@ -114,7 +131,7 @@ def permits_order_funding(order):
         addon = funded_payment(order)
         return (order.status in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
                 and matches_simple_ordinary_funding_order(order, allow_open_case=True, paid_addon_id=addon.pk if addon else None))
-    return _funded_partial_execution(order) is not None
+    return _funded_team_execution(order) is not None or _funded_partial_execution(order) is not None
 
 
 def _refund_funding_facts(refund, credit, terms_hash, *, through_id=None):
@@ -192,6 +209,7 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
+    from .precise_team_negotiation import required_team_funding
     from .staff_grab_funding import deferred_commission, needs_shortfall_evidence, verified_shortfall
 
     if not transaction.get_connection().in_atomic_block or not (staff_agreement or uses_precise_allocations(order)):
@@ -204,7 +222,8 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
         from .precise_discount_funding_release import SNAPSHOT_KEY
 
         basis = staff_agreement.proposal.precise_basis
-        required = basis['partial_refund'].get('required_after_refund', basis['staff_grab']['shortfall'])
+        team_gap = required_team_funding(basis)
+        required = team_gap or basis['partial_refund'].get('required_after_refund', basis['staff_grab']['shortfall'])
         if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at
                 or SNAPSHOT_KEY in staff_agreement.refund.benefit_effects
@@ -245,7 +264,7 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
             or row.coin_units_per_coin != COIN_HUNDREDTHS for row in allocations):
         raise PointsFundingPlanError('原补资对象待核对')
     if staff_agreement:
-        reserved = {pk for pk, _ in basis['staff_grab'].get('reserved', ())}
+        reserved = {pk for pk, _ in basis.get('staff_grab', {}).get('reserved', ())}
         if any(row.pk not in reserved and row.created_at < staff_agreement.termination_processed_at for row in allocations):
             raise PointsFundingPlanError('客服抢单的补资分配缺少原保留凭证或早于协商结案')
     total = sum(row.amount for row in allocations)
@@ -322,14 +341,23 @@ def funding_status_locked(order, *, allow_finalized):
         from .negotiation_execution import verify_execution
         from .negotiation_termination import verify_termination_evidence
 
-        execution = _funded_partial_execution(order)
-        if execution is None:
-            raise PointsFundingPlanError('原补资型协商退款待核对')
         try:
+            from .precise_team_negotiation import linked_rounds
+            from .negotiation_followup_accounting import verify_followup_accounting, verify_followup_termination
+
+            team_execution = _funded_team_execution(order)
+            execution = team_execution or _funded_partial_execution(order)
+            if execution is None:
+                raise PointsFundingPlanError('原补资型协商退款待核对')
             prelock_receipts(order)
-            verify_execution(execution)
-            verify_termination_evidence(execution)
-            staff_agreement = execution if execution.proposal.precise_basis.get('staff_grab') else None
+            link = linked_rounds(team_execution) if team_execution else None
+            if link:
+                verify_followup_accounting(link)
+                verify_followup_termination(link)
+            else:
+                verify_execution(execution)
+                verify_termination_evidence(execution)
+            staff_agreement = execution if team_execution or execution.proposal.precise_basis.get('staff_grab') else None
             return verified_capacity_locked(order, cutoff=order.settled_at if staff_agreement else None,
                                            staff_agreement=staff_agreement)
         except (SettlementError, ValidationError, ValueError) as exc:

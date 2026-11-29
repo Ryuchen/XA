@@ -24,6 +24,25 @@ def staff_team_basis(basis):
     return isinstance(team, dict) and isinstance(team.get('staff_grab'), dict)
 
 
+def required_team_funding(basis):
+    if not staff_team_basis(basis):
+        return 0
+    required = basis['team']['staff_grab'].get('shortfall', 0)
+    if type(required) is not int or required < 0:
+        raise ValidationError('客服双陪的原补资缺口待核对')
+    return required
+
+
+def verify_team_funding_posted(order, latest):
+    if required_team_funding(latest.proposal.precise_basis):
+        from .precise_discount_funding_release import verify_staff_retained_for_read
+
+        first_payout = order.providers.filter(settled_at__isnull=False).order_by('settled_at').values_list(
+            'settled_at', flat=True).first()
+        if first_payout:
+            verify_staff_retained_for_read(order, latest, cutoff=first_payout)
+
+
 def requires_both_seats_refund_proof(refund):
     effects = refund.benefit_effects
     if isinstance(effects, dict) and BOTH_SEATS_REFUND_VERSION in effects:
@@ -76,9 +95,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         from engagement.models import PointLedger
         from engagement.selected_funding_precision import fingerprint_rows, verify_principal_for_negotiation
 
-        if (order.service_funding_allocations.exists()
-                or not refund and (order.funding_benefits_resolved_at
-                                   or PointLedger.objects.filter(event_key=f'order:{order.pk}:points').exists())):
+        if not refund and (order.service_funding_allocations.exists() or order.funding_benefits_resolved_at
+                           or PointLedger.objects.filter(event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('客服双陪须核对原本金分账')
         sources = verify_principal_for_negotiation(order, payment, returned=remaining, lock=lock, allow_mixed=True)
         amounts = {kind: sum(row.amount for row in sources if row.kind == kind)
@@ -133,20 +151,24 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                       'user_id': share.provider_id, 'cycle': share.provider_business_cycle, 'base': base,
                       'income': share.provider_income, 'rate': share.commission_rate,
                       'started_at': started[share.provider_account_id]})
-    if (len({seat['account_id'] for seat in seats}) != 2
-            or len({seat['user_id'] for seat in seats}) != 2
-            or principal != plan.shop_income + sum(seat['income'] for seat in seats)
-            or not refund and (order.provider_account_id, order.provider_id) not in {
-                (seat['account_id'], seat['user_id']) for seat in seats}):
-        raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     staff_terms = {}
+    shortfall = 0
     if staff:
         try:
-            if verified_shortfall(order, plan, shares=shares, principal=principal):
-                raise SettlementError('客服双陪存在原补资缺口')
+            shortfall = verified_shortfall(order, plan, shares=shares, principal=principal)
         except SettlementError as exc:
             raise ValidationError('客服双陪的原补资证据待核对') from exc
         staff_terms['staff_grab'] = team_agreement_basis(order, plan, assignments, work, lock=lock)
+        if shortfall:
+            staff_terms['staff_grab']['shortfall'] = shortfall
+        elif order.service_funding_allocations.exists():
+            raise ValidationError('客服双陪的零缺口与补资分配不一致')
+    if (len({seat['account_id'] for seat in seats}) != 2
+            or len({seat['user_id'] for seat in seats}) != 2
+            or principal + shortfall != plan.shop_income + sum(seat['income'] for seat in seats)
+            or not refund and (order.provider_account_id, order.provider_id) not in {
+                (seat['account_id'], seat['user_id']) for seat in seats}):
+        raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     common = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'payment_id': payment.pk,
               'wallet_id': payment.wallet_id, 'started_at': order.in_service_at.isoformat(), **source_basis}
     if len(scope) == 2:
@@ -239,11 +261,14 @@ def projected_ledger(order, previous, execution):
                 or not execution.proposal.precise_basis['team'].get('staff_grab')):
             raise ValidationError('客服双陪两次退款的原本金凭证待核对')
         paid = principal
+    required = required_team_funding(execution.proposal.precise_basis)
+    if required != required_team_funding(previous.proposal.precise_basis):
+        raise ValidationError('客服双陪两次退款的原补资缺口不一致')
     baseline = {'coin_units_per_coin': COIN_HUNDREDTHS, 'previous': round_facts(previous),
                 'current': round_facts(execution), 'previous_retained_units': first['retained_income'],
                 'current_retained_units': second['retained_income'], 'store_income_units': second['shop_income']}
     if (first['shop_income'] != second['shop_income'] or
-            paid - first['refund_hundredths'] - second['refund_hundredths'] !=
+            paid + required - first['refund_hundredths'] - second['refund_hundredths'] !=
             baseline['previous_retained_units'] + baseline['current_retained_units'] + baseline['store_income_units']):
         raise ValidationError('双陪两次协商后的净额待核对')
     baseline['inviter_income_units'] = 0

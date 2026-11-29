@@ -25,6 +25,10 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('追加协商结算必须在门店事务内执行')
     lock_existing_order_money()
+    from .precise_discount_funding import prelock_receipts, verified_capacity_locked
+    from .precise_team_negotiation import required_team_funding
+
+    prelock_receipts(order)
     link = NegotiationFollowupLink.objects.select_for_update().select_related(
         'previous', 'execution', 'order').get(pk=link.pk)
     if link.order_id != order.pk:
@@ -41,6 +45,15 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
     if precise:
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
+        if required_team_funding(current.proposal.precise_basis):
+            from .points_funding_plan import PointsFundingPlanError
+
+            try:
+                funding = verified_capacity_locked(order, cutoff=clock.at, staff_agreement=current)
+            except (PointsFundingPlanError, ValidationError) as exc:
+                raise SettlementError('双陪协商退款后的门店补资待核对') from exc
+            if not funding.fully_funded:
+                return []
     else:
         funding = list(order.funding_allocations.select_for_update().order_by('pk'))
         if (not funding or sum(row.amount for row in funding) != order.amount
