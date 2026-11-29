@@ -32,7 +32,16 @@ def applies_to(case, account_id):
     if (not isinstance(ids, list) or not ids
             or any(type(item) is not int or item <= 0 for item in ids)):
         return True
-    return not account_id or account_id in ids
+    if not account_id or account_id in ids:
+        return True
+    if getattr(case, 'status', None) != 'OPEN' or case.addon_payment_id is not None:
+        return False
+    order = case.order
+    if order.required_provider_count != 1 or order.provider_account_id != account_id:
+        return False
+    from .precise_discount_aftersale import applies as completed_precise_case
+
+    return completed_precise_case(order)
 
 
 def visible_status(order, account_id):

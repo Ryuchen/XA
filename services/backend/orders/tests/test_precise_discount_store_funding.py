@@ -2329,13 +2329,22 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_partial_refund_keeps_existing_reservation_and_allows_later_topup(self):
         self._exercise_staff_grab_funding(seats=1, refund_after_start=True, reserve_funding=True, reserved_amount=75)
 
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_staff_completed_funded_grab_keeps_timely_case_after_deadline(self):
+        self._exercise_staff_grab_funding(seats=1, completed_case=True)
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_staff_completed_grab_without_original_gap_keeps_timely_buyer_case(self):
+        self._exercise_staff_grab_funding(seats=1, sufficient=True, completed_case=True)
+
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, GRAB_COMMITTED_OPENING_ENABLED=True,
         GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True, GRAB_SINGLE_WINDOW_ENABLED=True,
         PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
         REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True, LICENSE_ACCOUNT_ADMISSION_ENABLED=False)
     def _exercise_staff_grab_funding(self, *, seats, personal=False, graded=False, sufficient=False,
                                      damaged_pending=False, refund_before_work=False, first_seat_started=False,
-                                     refund_after_start=False, full_refund=False, reserve_funding=False, reserved_amount=None):
+                                     refund_after_start=False, full_refund=False, reserve_funding=False, reserved_amount=None,
+                                     completed_case=False):
         from console.capacity_config import save_capacity
         from console.serializers import AdminOrderSerializer
         from orders import grab_single_flow, grab_team_flow
@@ -2395,9 +2404,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 rules = {'scopes': [{**scope, 'grade': grade, 'gameplay_id': None, 'rate': rate}
                                     for grade, rate in (('MASTER', 7), ('LEGEND', 3))]}
                 game_rule = GameCommissionProfile.objects.create(game_category=category, game='DELTA', rules=rules, version=1)
-            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
-                'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
-            })
+            from json import dumps
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={'value': dumps({
+                'aftersale_hours': int(completed_case), 'income_freeze_hours': 0, 'version': 1,
+            })})
             for tier in ('BLACK', 'GOLD', 'SILVER', 'BRONZE', 'NONE'):
                 SystemConfig.objects.update_or_create(key=f'provider_pass_delay_seconds_{tier}', defaults={'value': '0'})
             save_grab_window(1, 1, lambda *args: None)
@@ -2448,7 +2458,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                                   initial['commission_allocation_pending']), (100, None, True))
             quote = self.ok(self.admin.get('/api/admin/orders/dispatch-quote/', selection))
             self.assertTrue(quote['balance_sufficient'], quote)
-            self.assertEqual(quote.get('store_funding_required'), None if personal or graded else shortfall)
+            self.assertEqual(quote.get('store_funding_required'), None if personal or graded or not shortfall else shortfall)
             if personal or graded:
                 self.assertTrue(quote['commission_allocation_pending'])
                 self.assertIsNone(quote['commission_rate'])
@@ -2564,14 +2574,17 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self._refund_staff_winners_before_work(order_id, paid_amount, gift, providers,
                     starting_player=player if first_seat_started else None)
                 return
-            if refund_after_start:
+            if refund_after_start or completed_case:
                 self.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
-                if reserve_funding:
+                if reserve_funding or (completed_case and shortfall):
                     allocation = {**allocation, 'request_id': str(uuid4())}
                     allocated = self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
                     second = {**allocation, 'request_id': str(uuid4()), 'amount': reserve_target - partial_allocation}
                     allocated_last = self.ok(self.client.post(allocation_url, second, format='json', **auth))
                     self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                if completed_case:
+                    self._assert_completed_staff_case(order_id, path, player, shortfall)
+                    return
                 if full_refund:
                     self._assert_staff_full_refund(order_id, path, player, reviewer, provider_wallet, shop,
                                                   reserve_funding=reserve_funding)
@@ -2741,15 +2754,16 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
                 order.providers.filter(pk=assignment.pk).update(game_commission_snapshot=snapshot)
 
-    def _staff_winner_refund_terms(self, order_id, order_path, player, *, amount, additional, retained):
+    def _staff_winner_refund_terms(self, order_id, order_path, player, *, amount, additional, retained, case_id=None):
         role = self.staff.admin_membership.roles.get()
         role.permissions += ['support:edit', 'order:settle']
         role.save(update_fields=['permissions'])
-        case = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
-            'order_id': order_id, 'affected_provider_account_ids': [self.provider.pk],
-            'reason': '按原付款协商部分退款', 'client_request_id': str(uuid4()),
-        }, format='json'))
-        path = f'/api/admin/aftersales/{case["id"]}/'
+        if case_id is None:
+            case_id = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
+                'order_id': order_id, 'affected_provider_account_ids': [self.provider.pk],
+                'reason': '按原付款协商部分退款', 'client_request_id': str(uuid4()),
+            }, format='json'))['id']
+        path = f'/api/admin/aftersales/{case_id}/'
         terms = {'refund_units': amount, 'coin_units_per_coin': 100}
         preview = self.ok(self.admin.get(path + 'negotiation-preview/', terms))
         self.assertEqual(preview['provider_terms'][0]['additional_units'], additional)
@@ -2763,6 +2777,92 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         body = {'proposal_id': proposal['id'], 'client_request_id': str(uuid4())}
         execute = path + 'negotiation-execution/'
         return execute, body
+
+    def _assert_completed_staff_case(self, order_id, order_path, player, shortfall):
+        from orders.platform_service_fee_period import fee_period
+
+        role = self.staff.admin_membership.roles.get()
+        role.permissions += ['support:edit', 'order:settle', 'report:view', 'report:audit']
+        role.save(update_fields=['permissions'])
+        report = self.complete_and_approve(order_path, order_id, player, started=True)
+        order = Order.objects.get(pk=order_id)
+        completed_at = order.completed_at
+        started_at = order.in_service_at
+        deadline = completed_at + timedelta(hours=1)
+        self.assertTrue(self.ok(self.admin.get(f'/api/admin/orders/{order_id}/'))['can_open_completed_negotiation'])
+        self.assertTrue(self.ok(self.boss.get(order_path))['can_aftersale'])
+        client = self.admin if shortfall else self.boss
+        url = '/api/admin/aftersales/open-negotiation/' if shortfall else order_path + 'aftersale/'
+        opening = {'reason': '请按自然完工后的原售后申请核对', 'client_request_id': str(uuid4())}
+        if shortfall:
+            opening.update(order_id=order_id, affected_provider_account_ids=[self.provider.pk])
+        with mysql_settlement_time(deadline), patch('django.utils.timezone.now', return_value=deadline - timedelta(seconds=1)):
+            rejected = client.post(url, opening, format='json')
+            self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertFalse(order.aftersales.exists())
+        opened = self.ok(client.post(url, opening, format='json'))
+        self.assertTrue(opened['completed_followup_supported'])
+        case = order.aftersales.get()
+        self.assertLessEqual(completed_at, case.created_at)
+        self.assertLess(case.created_at, deadline)
+        self.assertIn(OPENING_KEY, case.history[-1])
+        self.assertNotIn(OPENING_KEY, opened['history'][-1])
+        late = deadline + timedelta(seconds=1)
+        refund_time = OrderRefund._meta.get_field('created_at')
+        with mysql_settlement_time(late), patch.object(refund_time, '_get_default', return_value=late):
+            self.assertEqual(self.ok(client.post(url, opening, format='json')), opened)
+            self.assertFalse(process_order(order_id))
+            self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+            self.assertFalse(order.platform_service_fees.exists())
+            self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+            with transaction.atomic():
+                order.aftersales.update(history=[*case.history[:-1], {**case.history[-1], OPENING_KEY: 'invalid'}])
+                rejected = client.post(url, opening, format='json')
+                self.assertEqual(rejected.status_code, 409, rejected.data)
+                transaction.set_rollback(True)
+            order.aftersales.update(affected_provider_account_ids=[self.account.pk],
+                history=[*case.history[:-1], {**case.history[-1], 'affected_provider_account_ids': [self.account.pk]}])
+            try:
+                rejected = client.post(url, opening, format='json')
+                self.assertEqual(rejected.status_code, 409, rejected.data)
+                self.assertFalse(process_order(order_id))
+                self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+            finally:
+                order.aftersales.update(affected_provider_account_ids=case.affected_provider_account_ids,
+                                        history=case.history)
+            execute, body = self._staff_winner_refund_terms(order_id, order_path, player, amount=200,
+                                                           additional=0, retained=4915, case_id=case.pk)
+            result = self.ok(self.admin.post(execute, body, format='json'))
+            self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+        with mysql_settlement_time(late + timedelta(seconds=1)):
+            self.assertTrue(process_order(order_id))
+            self.assertEqual(self.ok(self.admin.get(execute, body)), result)
+            fee = order.platform_service_fees.get()
+            self.assertEqual(fee.fee_coin_hundredths, 53)
+            month = timezone.localdate(fee.settled_at).replace(day=1)
+            period = fee_period(month)
+            self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', 53))
+            with transaction.atomic():
+                case.refresh_from_db()
+                order.aftersales.update(history=[{**entry, OPENING_KEY: 'invalid'} if OPENING_KEY in entry else entry
+                                               for entry in case.history])
+                self.assertEqual(fee_period(month)['status'], 'REVIEW')
+                transaction.set_rollback(True)
+        order.refresh_from_db()
+        refund = order.refund_records.get()
+        execution = refund.negotiation_execution
+        self.assertEqual((order.in_service_at, order.completed_at), (started_at, completed_at))
+        self.assertGreater(refund.created_at, deadline)
+        self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin),
+                         (200, 100))
+        self.assertFalse(execution.completed_by_negotiation)
+        self.assertIsNone(order.providers.get().released_at)
+        current_report = ProviderReport.objects.get(pk=report.pk)
+        self.assertEqual((current_report.submitted_at, current_report.audited_at),
+                         (report.submitted_at, report.audited_at))
+        self.assertEqual(order.transactions.get(tx_type='INCOME').amount, 4915)
+        self.assertEqual(sum(order.service_funding_allocations.values_list('amount', flat=True)), shortfall)
+        self.assertFalse(OrderPreciseFundingRelease.objects.filter(refund__order=order).exists())
 
     def _refund_staff_winner_during_service(self, order_id, order_path, player):
         from engagement.models import OrderFundingAllocation

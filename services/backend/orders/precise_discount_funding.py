@@ -199,7 +199,8 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     original_discount = recorded(order)
     own_addon = recorded_payment(order)
     if staff_agreement:
-        from .models import OrderPreciseFundingRelease
+        from django.db.models import Q
+        from .models import OrderPointsFundingAllocation, OrderPreciseFundingRelease
         from .precise_discount_funding_release import SNAPSHOT_KEY
 
         basis = staff_agreement.proposal.precise_basis
@@ -210,6 +211,10 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
                 or OrderPreciseFundingRelease.objects.filter(allocation__service_order=order).exists()
                 or own_addon or original_discount or type(required) is not int or required < 0):
             raise PointsFundingPlanError('客服抢单的退款后补资凭证待核对')
+        if not required:
+            if OrderPointsFundingAllocation.objects.filter(Q(service_order=order) | Q(redemption__order=order)).exists():
+                raise PointsFundingPlanError('客服抢单的零缺口与原补资分配不一致')
+            return PreciseDiscountFunding(0, 0, 0, True)
     elif needs_shortfall_evidence(order):
         from .precise_settlement_models import OrderPreciseSettlement
 
