@@ -3120,7 +3120,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_legacy_earnings_hold_repayment_without_ordinary_deduction_keeps_release_clock(self):
         self.exercise_legacy_deposit_holds_after_wallet_cutover('EARNINGS', repayment_only=True)
 
-    def exercise_legacy_deposit_holds_after_wallet_cutover(self, mode, *, paired=False, repayment_only=False):
+    def test_legacy_earnings_holds_repay_one_gap_in_original_maturity_order_after_cutover(self):
+        self.exercise_legacy_deposit_holds_after_wallet_cutover('EARNINGS', ordered=True)
+
+    def exercise_legacy_deposit_holds_after_wallet_cutover(self, mode, *, paired=False, repayment_only=False, ordered=False):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
 
@@ -3204,6 +3207,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     self.assertEqual(deficit.source_kind, 'PAIRED')
                 else:
                     deficit = RefundIncomePriorityTest.gap(self, 205)
+                earlier = income_order(103, 60, hours=1) if ordered and not repaid else None
                 # An order of the former completion-mode shape must already
                 # have posted the original income by the time it is converted.
                 hold = income_order(1703, 60, hours=2)
@@ -3226,9 +3230,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     })})
                 deficit.refresh_from_db()
                 self.assertEqual(deficit.remaining, 0 if repaid else 205)
-                rows.append((store, hold, deficit, self.profile, provider_client, repaid))
+                rows.append((store, hold, earlier, deficit, self.profile, provider_client, repaid))
 
-        for store, hold, deficit, profile, provider_client, repaid in rows:
+        for store, hold, earlier, deficit, profile, provider_client, repaid in rows:
             deadline = hold.release_at
             at = deadline + timedelta(seconds=1)
             with self.subTest(store=store.slug, already_repaid=repaid), store_context(store):
@@ -3236,16 +3240,18 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(scan(store, at), 0)
                 self.assertTrue(convert_live_wallets(pause_request_id='legacy-deposit-hold-cutover')['changed'])
                 wallet = Wallet.objects.get(pk=hold.wallet_id)
-                self.assertEqual((wallet.balance, wallet.frozen_amount, wallet.coin_units_per_coin), (0, 17030, 100))
+                self.assertEqual((wallet.balance, wallet.frozen_amount, wallet.coin_units_per_coin),
+                                 (0, 18060 if earlier else 17030, 100))
                 self.assertTrue(resume_wallet_writes('legacy-deposit-hold-cutover', expected_coin_units=100))
-                freeze = Transaction.objects.filter(pk=hold.freeze_transaction_id)
-                freeze.update(coin_units_per_coin=100)
-                try:
-                    with self.assertLogs('wallet.income', level='WARNING') as warning:
-                        self.assertEqual(scan(store, at), 0)
-                    self.assertNotIn('生命周期锁不可用', str(warning.output))
-                finally:
-                    freeze.update(coin_units_per_coin=10)
+                if not earlier:
+                    freeze = Transaction.objects.filter(pk=hold.freeze_transaction_id)
+                    freeze.update(coin_units_per_coin=100)
+                    try:
+                        with self.assertLogs('wallet.income', level='WARNING') as warning:
+                            self.assertEqual(scan(store, at), 0)
+                        self.assertNotIn('生命周期锁不可用', str(warning.output))
+                    finally:
+                        freeze.update(coin_units_per_coin=10)
                 if repaid and mode == 'CASH':
                     cash_credit = Transaction.objects.filter(pk=deficit.cash_repayments.get().topup.platform_transaction_id)
                     cash_credit.update(status=Transaction.Status.FAILED)
@@ -3264,14 +3270,26 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         self.assertIn('缺口余额与还款流水不一致', str(warning.output))
                     finally:
                         gap.update(remaining=205, closed_at=None)
-                self.assertEqual(scan(store, deadline - timedelta(microseconds=1)), 0)
+                self.assertEqual(scan(store, (earlier or hold).release_at - timedelta(microseconds=1)), 0)
+                if earlier:
+                    self.assertLess(earlier.release_at, hold.release_at)
+                    self.assertEqual(scan(store, at), 1)
+                    earlier.refresh_from_db()
+                    hold.refresh_from_db()
+                    wallet.refresh_from_db()
+                    deficit.refresh_from_db()
+                    self.assertIsNone(hold.release_transaction_id)
+                    self.assertIsNone(earlier.deferred_deposit_debit_id)
+                    self.assertEqual((earlier.release_transaction.amount, wallet.balance, wallet.frozen_amount,
+                        deficit.remaining_hundredths), (1030, 0, 17030, 1020))
+                    self.assertEqual(deficit.repayments.get().application.source_transaction_id, earlier.release_transaction_id)
                 self.assertEqual(scan(store, at), 1)
                 self.assertEqual(scan(store, at), 0)
                 hold.refresh_from_db()
                 wallet.refresh_from_db()
                 deficit.refresh_from_db()
                 profile.refresh_from_db()
-                expected_repayment = 0 if repaid else 2050
+                expected_repayment = 0 if repaid else (1020 if earlier else 2050)
                 expected_ordinary = (17030 - expected_repayment) * 60 // 100 if mode == 'EARNINGS' else 0
                 if repayment_only:
                     expected_ordinary = 0
@@ -3309,6 +3327,17 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         with self.assertRaisesRegex(ValueError, '解冻时钟待核对'):
                             verify_earnings_deposit_balance(profile, wallet, get_platform_wallet())
                         transaction.set_rollback(True)
+                if repayment_only and expected_repayment:
+                    with mysql_settlement_time(at), transaction.atomic():
+                        IncomeHold.objects.filter(pk=hold.pk).update(release_transaction=None)
+                        with self.assertRaises(ValueError):
+                            verify_earnings_deposit_balance(profile, wallet, get_platform_wallet())
+                        transaction.set_rollback(True)
+                    with mysql_settlement_time(at), transaction.atomic():
+                        Transaction.objects.filter(pk=hold.release_transaction_id).update(tx_type=Transaction.TxType.INCOME)
+                        with self.assertRaises(ValueError):
+                            verify_earnings_deposit_balance(profile, wallet, get_platform_wallet())
+                        transaction.set_rollback(True)
                 application = RefundDepositIncomeApplication.objects.get(source_transaction=hold.release_transaction)
                 self.assertEqual((application.applied_amount, application.repayments.count()),
                                  (expected_repayment, int(not repaid)))
@@ -3317,7 +3346,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     self.assertEqual((repayment.deficit_id, repayment.provider_transaction.amount,
                         repayment.provider_transaction.coin_units_per_coin, repayment.store_transaction.amount,
                         repayment.store_transaction.coin_units_per_coin, repayment.store_transaction.deposit_pair_id),
-                        (deficit.pk, -2050, 100, 2050, 100, repayment.provider_transaction_id))
+                        (deficit.pk, -expected_repayment, 100, expected_repayment, 100, repayment.provider_transaction_id))
+                if earlier:
+                    self.assertEqual(list(deficit.repayments.order_by('pk').values_list(
+                        'application__source_transaction_id', 'amount')),
+                        [(earlier.release_transaction_id, 1030), (hold.release_transaction_id, 1020)])
                 self.assertTrue(SettlementClockEvidence.objects.filter(subject_type='HOLD', subject_id=hold.pk,
                     operation='RELEASE', deadline_at=deadline).exists())
                 overview = provider_client.get('/api/wallet/info/').data['data']

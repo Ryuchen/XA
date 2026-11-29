@@ -327,15 +327,16 @@ def verify_income_repayment(row, platform, *, lock=False):
 
 
 def _verify_exact_repayment_source(source, deficit, platform, *, lock):
-    from .income import verify_converted_release
+    from .income import valid_release_transaction, verify_converted_release
     from .models import IncomeHold
 
     direct = deficit.source_kind == 'DIRECT'
+    hold = IncomeHold.objects.filter(release_transaction=source).select_related('income_transaction', 'release_transaction').first()
     if source.tx_type != Transaction.TxType.EARNINGS_RELEASE:
-        return direct
-    hold = IncomeHold.objects.filter(release_transaction=source,
-        income_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
-    if not hold:
+        return direct and hold is None
+    if not hold or not hold.released_at or hold.cancelled_at or not valid_release_transaction(hold):
+        return False
+    if hold.income_transaction.coin_units_per_coin == COIN_HUNDREDTHS:
         return direct
     if not direct:
         if deficit.source_store_transaction_id >= source.pk:
