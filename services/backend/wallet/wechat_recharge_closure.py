@@ -75,6 +75,8 @@ def register_closure_refund(receipt_id, bundle, *, actor):
                 raise RechargeIntentConflict('原收款或财务授权待核对')
             notice = _late_payment_notice(receipt, StoreClosureNotice.objects.filter(store_id=store.pk).first())
             intent = receipt.intent
+            from .wechat_recharge_refund_requests import require_refund_number
+            require_refund_number(receipt, notice, refund.merchant_refund_no, evidence=refund)
             if (refund.status != 'SUCCESS' or bundle.channel != 'ORIGINAL' or refund.currency != 'CNY'
                     or bundle.appid != intent.appid
                     or (refund.mchid, refund.merchant_order_no, refund.transaction_id)

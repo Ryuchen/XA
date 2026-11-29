@@ -53,3 +53,22 @@ class WeChatRechargeClosureRefund(models.Model):
     finance_account_id = models.UUIDField()
     evidence_signature = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class WeChatRechargeRefundRequest(models.Model):
+    """A finance instruction and its original merchant refund number."""
+
+    receipt = models.ForeignKey(WeChatRechargeReceipt, on_delete=models.PROTECT, related_name='refund_requests')
+    closure_notice_id = models.UUIDField()
+    finance_account_id = models.UUIDField()
+    client_request_id = models.CharField(max_length=64)
+    merchant_refund_no = models.CharField(max_length=64, unique=True)
+    reason = models.CharField(max_length=80)
+    terms_signature = models.TextField()
+    last_send_at = models.DateTimeField(null=True, blank=True)
+    channel_observation = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['receipt', 'client_request_id'],
+                                                name='wechat_recharge_refund_request_uniq')]

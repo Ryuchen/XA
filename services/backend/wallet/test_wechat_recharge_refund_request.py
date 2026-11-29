@@ -1,0 +1,255 @@
+import json
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.test import override_settings
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from club_accounts.models import WechatIdentity
+from club_accounts.services import get_or_create_account_for_legacy_user
+from integrations.wechatpay_gateway import TransportResponse
+from integrations.wechatpay_payment_evidence import query_payment_evidence
+from orders.tests.factories import make_user
+from stores.closure import NOTICE_POLICY_VERSION
+from stores.closure_obligations import closure_obligation_readiness
+from stores.context import resolve_store, store_context
+from stores.models import PlatformAccount, PlatformRoleGrant, StoreClosureNotice
+from stores.platform_auth import issue_tokens
+
+from .models import RechargeRecord, Transaction
+from .wechat_recharge import prepare_recharge
+from .wechat_recharge_posting import register_verified_receipt
+from .wechat_recharge_models import WeChatRechargeRefundRequest
+
+
+@override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
+class ClosureRechargeRefundRequestTest(APITestCase):
+    submission = {'action': 'SUBMIT', 'client_request_id': 'closure-refund-request-01', 'reason': '闭店原路退回'}
+
+    def setUp(self):
+        from integrations.test_wechatpay_payment_evidence import PaymentEvidenceTest
+
+        self.store = resolve_store()
+        self.enterContext(store_context(self.store))
+        boss = get_or_create_account_for_legacy_user(make_user())
+        WechatIdentity.objects.create(account=boss, channel='OFFICIAL_H5', appid='wx-closure-test', openid='buyer')
+        self.intent = prepare_recharge(boss, appid='wx-closure-test', mchid='1234567890', amount_fen=123,
+                                      client_request_id='closure-original-payment')
+        now = timezone.now()
+        self.finance = PlatformAccount.objects.create(username='closure-refund-request-finance',
+            phone='13800009885', is_phone_verified=True)
+        self.grant = PlatformRoleGrant.objects.create(account=self.finance, role='FINANCE', scope_slug=self.store.slug)
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_tokens(self.finance, 'SMS', self.finance.phone)[0])
+        StoreClosureNotice.objects.create(store=self.store, applicant=self.finance, reason_category='OPERATOR_REQUEST',
+            reason='隔离退款申请', started_at=now, notice_policy_version=NOTICE_POLICY_VERSION, notice_days=30,
+            earliest_settlement_at=now + timedelta(days=30), client_request_id='start-closure-refund-request',
+            request_fingerprint='a' * 64, clock_source='ISOLATED', clock_identity='ISOLATED')
+        PaymentEvidenceTest.setUpClass()
+        self.channel = PaymentEvidenceTest()
+        self.channel.setUp()
+        self.channel.protocol.app_id, self.channel.protocol.merchant_id = self.intent.appid, self.intent.mchid
+        self.paid = {**self.channel.payload(), 'out_trade_no': self.intent.merchant_order_no,
+            'appid': self.intent.appid, 'mchid': self.intent.mchid, 'payer': {'openid': 'buyer'},
+            'success_time': timezone.now().isoformat(), 'promotion_detail': [],
+            'amount': {'total': 123, 'payer_total': 123, 'currency': 'CNY', 'payer_currency': 'CNY'}}
+        self.channel.set_response(self.paid)
+        self.receipt = register_verified_receipt(query_payment_evidence(self.channel.gateway,
+            intent_appid=self.intent.appid, intent_mchid=self.intent.mchid, out_trade_no=self.intent.merchant_order_no))
+        self.url = f'/api/admin/platform/wechat-recharge-refunds/{self.store.slug}/{self.receipt.pk}'
+
+    def response(self, payload, code=200):
+        body = json.dumps(payload).encode()
+        return TransportResponse(code, self.channel.sign(body), body)
+
+    def refund_payload(self, refund_no, *, status='SUCCESS', channel='ORIGINAL'):
+        result = {'out_trade_no': self.intent.merchant_order_no, 'transaction_id': self.receipt.transaction_id,
+            'out_refund_no': refund_no, 'refund_id': 'wechat-closure-final-refund', 'status': status, 'channel': channel,
+            'amount': {'total': 123, 'refund': 123, 'payer_total': 123, 'payer_refund': 123, 'settlement_total': 123,
+                       'settlement_refund': 123, 'discount_refund': 0, 'currency': 'CNY'}}
+        if status == 'SUCCESS':
+            result['success_time'] = timezone.now().isoformat()
+        return result
+
+    def post(self, payload=None):
+        return self.client.post(self.url, payload if payload is not None else self.submission,
+                                format='json', HTTP_HOST='admin.esports.club')
+
+    def merchant(self):
+        return patch('wallet.wechat_recharge_gateway.load_merchant',
+            return_value=(self.channel.protocol, False, 'https://sl.esports.club/api/wallet/wechat-recharges/notify/'))
+
+    def test_lost_submission_queries_original_refund_number_then_closes_once(self):
+        requests = []
+
+        def channel(method, path, headers, body, **kwargs):
+            requests.append((method, path, body))
+            if method == 'POST':
+                raise TimeoutError
+            if '/transactions/' in path:
+                return self.response(self.paid)
+            number = json.loads(requests[1][2])['out_refund_no']
+            self.assertTrue(path.endswith('/' + number))
+            return self.response(self.refund_payload(number))
+
+        with (self.merchant(),
+              patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel)):
+            first = self.post()
+            self.assertEqual(first.status_code, 202, first.content)
+            number = first.json()['data']['merchant_refund_no']
+            self.assertEqual(json.loads(requests[1][2])['out_refund_no'], number)
+            self.assertEqual(json.loads(requests[1][2])['amount'], {'refund': 123, 'total': 123, 'currency': 'CNY'})
+            self.assertFalse(hasattr(self.receipt, 'closure_refund'))
+            other = self.post({**self.submission, 'client_request_id': 'different-client-request'})
+            self.assertEqual(other.status_code, 409, other.content)
+            confirmed = self.post({'action': 'RECONCILE'})
+            self.assertEqual(confirmed.status_code, 200, confirmed.content)
+            self.assertEqual((confirmed.json()['data']['status'], confirmed.json()['data']['merchant_refund_no']),
+                             ('SUCCESS', number))
+            self.assertEqual(self.post().status_code, 200)
+        self.assertEqual([method for method, _, _ in requests], ['GET', 'POST', 'GET'])
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        self.assertNotIn('WECHAT_RECHARGE_PENDING',
+                         {row['code'] for row in closure_obligation_readiness(self.store)['blockers']})
+
+    def test_only_signed_closed_query_allows_a_new_refund_number(self):
+        sent = []
+        answer = 'PROCESSING'
+        trade_status = 'SUCCESS'
+
+        def channel(method, path, headers, body, **kwargs):
+            if '/transactions/' in path:
+                return self.response({**self.paid, 'trade_state': trade_status})
+            if method == 'POST':
+                number = json.loads(body)['out_refund_no']
+                sent.append(number)
+                return self.response(self.refund_payload(number))
+            return self.response(self.refund_payload(path.rsplit('/', 1)[-1], status=answer))
+
+        replacement = {**self.submission, 'client_request_id': 'closure-refund-replacement'}
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel)):
+            accepted = self.post()
+            self.assertEqual(accepted.status_code, 202, accepted.content)
+            self.assertEqual(accepted.json()['data']['status'], 'PENDING')
+            self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'PROCESSING')
+            self.assertEqual(self.post(replacement).status_code, 409)
+            answer = 'CLOSED'
+            self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'CLOSED')
+            trade_status = 'NOTPAY'
+            self.assertEqual(self.post(replacement).status_code, 202)
+            answer = 'SUCCESS'
+            stale = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': sent[0]})
+            self.assertEqual(stale.status_code, 409, stale.content)
+            trade_status = 'REFUND'
+            retry = self.post(replacement)
+            self.assertEqual(retry.status_code, 202, retry.content)
+            answer = 'SUCCESS'
+            self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'SUCCESS')
+            old = self.post().json()['data']
+            self.assertEqual((old['status'], old['merchant_refund_no']), ('CLOSED', sent[0]))
+        self.assertEqual(len(sent), 2)
+        self.assertNotEqual(*sent)
+        self.assertEqual(WeChatRechargeRefundRequest.objects.count(), 2)
+        self.assertEqual(type(self.receipt).objects.get(pk=self.receipt.pk).closure_refund.merchant_refund_no, sent[1])
+
+    def test_absent_refund_then_repeat_submits_same_number_and_original_body(self):
+        sent = []
+
+        def channel(method, path, headers, body, **kwargs):
+            if '/transactions/' in path:
+                return self.response(self.paid)
+            if method == 'GET':
+                return self.response({'code': 'RESOURCE_NOT_EXISTS'}, 404)
+            sent.append(json.loads(body))
+            raise TimeoutError
+
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel)):
+            self.assertEqual(self.post().status_code, 202)
+            self.assertEqual(self.post().status_code, 202)
+            self.assertEqual(len(sent), 1)
+            WeChatRechargeRefundRequest.objects.update(last_send_at=timezone.now() - timedelta(minutes=1))
+            self.assertEqual(self.post().status_code, 202)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(*sent)
+        self.assertEqual(WeChatRechargeRefundRequest.objects.count(), 1)
+
+    def test_revocation_during_payment_query_prevents_outbound_refund(self):
+        def channel(method, path, *args, **kwargs):
+            self.assertEqual(method, 'GET')
+            self.assertIn('/transactions/', path)
+            self.grant.is_active = False
+            self.grant.save(update_fields=['is_active'])
+            return self.response(self.paid)
+
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel) as send):
+            denied = self.post()
+        self.assertIn(denied.status_code, (401, 403), denied.content)
+        send.assert_called_once()
+        self.assertIsNone(WeChatRechargeRefundRequest.objects.get().last_send_at)
+
+    def test_can_register_external_refund_when_reserved_request_never_sent(self):
+        calls = []
+
+        def channel(method, path, *args, **kwargs):
+            calls.append((method, path))
+            if '/transactions/' in path:
+                return self.response({**self.paid, 'trade_state': 'REFUND'})
+            return self.response(self.refund_payload('external-merchant-refund'))
+
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel)):
+            self.assertEqual(self.post().status_code, 202)
+            self.assertIsNone(WeChatRechargeRefundRequest.objects.get().last_send_at)
+            registered = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': 'external-merchant-refund'})
+        self.assertEqual(registered.status_code, 200, registered.content)
+        self.assertEqual((registered.json()['data']['status'], registered.json()['data']['merchant_refund_no']),
+                         ('SUCCESS', 'external-merchant-refund'))
+        self.assertEqual([method for method, _ in calls], ['GET', 'GET'])
+
+    def test_malformed_reason_or_wrong_store_is_rejected_before_reservation(self):
+        with patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send') as send:
+            self.assertEqual(self.post({**self.submission, 'reason': '闭店\n原路退回'}).status_code, 409)
+            denied = self.client.post(self.url.replace(f'/{self.store.slug}/', '/xinan/'),
+                self.submission, format='json', HTTP_HOST='admin.esports.club')
+            self.assertEqual(denied.status_code, 404, denied.content)
+        send.assert_not_called()
+        self.assertFalse(WeChatRechargeRefundRequest.objects.exists())
+
+    def test_external_verification_cannot_replace_local_channel_identity(self):
+        observed_status = 'PROCESSING'
+
+        def channel(method, path, headers, body, **kwargs):
+            if '/transactions/' in path:
+                return self.response(self.paid)
+            if method == 'POST':
+                return self.response(self.refund_payload(json.loads(body)['out_refund_no']))
+            payload = self.refund_payload(path.rsplit('/', 1)[-1], status=observed_status)
+            if observed_status == 'SUCCESS':
+                payload['refund_id'] = 'different-provider-refund'
+            return self.response(payload)
+
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel)):
+            number = self.post().json()['data']['merchant_refund_no']
+            self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'PROCESSING')
+            observed_status = 'SUCCESS'
+            checked = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': number})
+        self.assertEqual(checked.status_code, 409, checked.content)
+        self.assertFalse(hasattr(self.receipt, 'closure_refund'))
+
+    def test_verified_external_pending_blocks_new_submission_and_is_queryable(self):
+        state = 'PROCESSING'
+        number = 'external-processing-refund'
+
+        def channel(method, path, headers, body, **kwargs):
+            self.assertEqual(method, 'GET')
+            self.assertTrue(path.endswith('/' + number))
+            return self.response(self.refund_payload(number, status=state))
+
+        with (self.merchant(), patch('integrations.wechatpay_gateway.OfficialHTTPTransport.send', side_effect=channel) as send):
+            pending = self.post({'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': number})
+            self.assertEqual(pending.json()['data']['status'], 'PROCESSING')
+            self.assertEqual(self.post().status_code, 409)
+            self.assertEqual(send.call_count, 1)
+            state = 'SUCCESS'
+            self.assertEqual(self.post({'action': 'RECONCILE'}).json()['data']['status'], 'SUCCESS')
+        self.assertEqual(WeChatRechargeRefundRequest.objects.get().merchant_refund_no, number)

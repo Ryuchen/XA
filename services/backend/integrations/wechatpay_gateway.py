@@ -147,6 +147,10 @@ def _amount(value, label):
     return value
 
 
+def validate_refund_reason(reason):
+    return _text(reason, 'refund reason', 80, bytes_limit=True)
+
+
 def _notify_url(value):
     _text(value, 'notification URL', 255, bytes_limit=True)
     try:
@@ -335,7 +339,7 @@ class WeChatPayGateway:
         else:
             payload['transaction_id'] = _text(transaction_id, 'WeChat transaction ID', 32)
         if reason:
-            payload['reason'] = _text(reason, 'refund reason', 80, bytes_limit=True)
+            payload['reason'] = validate_refund_reason(reason)
         elif not isinstance(reason, str):
             raise WeChatPayInputError('Invalid refund reason')
         if notify_url is not None:

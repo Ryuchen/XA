@@ -37,8 +37,9 @@ def _field(payload, name, limit):
     return value
 
 
-def _payment(payload):
-    if not isinstance(payload, dict) or payload.get('trade_type') != 'JSAPI' or payload.get('trade_state') != 'SUCCESS':
+def _payment(payload, *, allow_refund_state=False):
+    states = ('SUCCESS', 'REFUND') if allow_refund_state else ('SUCCESS',)
+    if not isinstance(payload, dict) or payload.get('trade_type') != 'JSAPI' or payload.get('trade_state') not in states:
         raise WeChatPayOutcomeUnknown('Payment is not an authenticated JSAPI success')
     amount, payer = payload.get('amount'), payload.get('payer')
     if not isinstance(amount, dict) or not isinstance(payer, dict):
@@ -86,9 +87,9 @@ def parse_payment_notification(notice: VerifiedNotification) -> PaymentEvidenceB
     return PaymentEvidenceBundle(_payment(notice.payload), notification_id)
 
 
-def payment_from_authenticated_query(payload) -> PaymentEvidenceBundle:
+def payment_from_authenticated_query(payload, *, allow_refund_state=False) -> PaymentEvidenceBundle:
     """Convert a body returned by WeChatPayGateway.query_order."""
-    return PaymentEvidenceBundle(_payment(payload))
+    return PaymentEvidenceBundle(_payment(payload, allow_refund_state=allow_refund_state))
 
 
 def query_payment_evidence(gateway: WeChatPayGateway, *, intent_mchid: str, intent_appid: str,
