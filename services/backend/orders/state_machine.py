@@ -232,7 +232,9 @@ def transition(
         from wallet.services import get_wallet
         from .financial_lock import lock_order_money
         lock_order_money()
-        get_wallet(account_id=order.customer_account_id, for_update=True)
+        report_only_room = bool(room_confirmation_id and order.settlement_mode == Order.SettlementMode.REPORT_APPROVAL)
+        get_wallet(account_id=order.customer_account_id, for_update=True,
+                   create=not report_only_room, bind_missing=not report_only_room)
 
     if side_effect:
         side_effect(order)

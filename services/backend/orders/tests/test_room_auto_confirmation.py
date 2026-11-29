@@ -45,6 +45,17 @@ class RoomAutoConfirmationTests(APITestCase):
         from site_messages.models import Message
         self.assertEqual(Message.objects.filter(recipient_account=self.boss_account, title='房间订单已自动完成').count(), 1)
 
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True)
+    def test_due_report_only_room_does_not_create_a_missing_wallet(self):
+        from wallet.models import Wallet
+
+        Wallet.objects.filter(user=self.boss).delete()
+        self.assertFalse(Wallet.objects.filter(user=self.boss).exists())
+        wait_id = self.expire()
+        self.assertEqual(process_one(wait_id), 'confirmed')
+        self.assertFalse(Wallet.objects.filter(user=self.boss).exists())
+        self.assertFalse(Transaction.objects.filter(order=self.order).exists())
+
     def test_late_objection_pauses_then_resumes_zero_remaining(self):
         wait_id = self.expire()
         result = self.boss_client.post(f'/api/orders/orders/{self.order.pk}/room/objections/',

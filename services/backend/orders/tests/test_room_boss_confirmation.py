@@ -56,6 +56,20 @@ class RoomBossConfirmationTests(APITestCase):
         wait = OrderRoomConfirmation.objects.get(request_id=self.request_id)
         self.assertEqual((wait.confirmed_by_id, wait.confirmation_request_id), (self.boss_account.pk, 'boss-confirm'))
 
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True)
+    def test_confirming_report_only_room_locks_legacy_wallet_without_binding(self):
+        from wallet.models import Wallet
+
+        wallet, _ = Wallet.objects.get_or_create(user=self.boss)
+        Wallet.objects.filter(pk=wallet.pk).update(account=None)
+        confirmed = self.boss_client.post(self.path, self.payload, format='json')
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertEqual(confirmed.data['data']['confirmation']['status'], 'CONFIRMED')
+        wallet.refresh_from_db()
+        self.assertIsNone(wallet.account_id)
+        self.assertTrue(ProviderReport.objects.filter(order=self.order, status='DRAFT').exists())
+        self.assertFalse(Transaction.objects.filter(order=self.order).exists())
+
     def test_objection_pauses_confirmation_until_resolved(self):
         response = self.boss_client.post(f'/api/orders/orders/{self.order.pk}/room/objections/',
             {'reason': '需核对', 'client_request_id': 'objection'}, format='json')
