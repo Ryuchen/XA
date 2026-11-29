@@ -336,6 +336,7 @@ def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
 
 
 def verify_purchase(order, intent, wallet, *, lock):
+    from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from users.models import EscortProfile
     from .addon_payment import _commission_plan
@@ -357,12 +358,17 @@ def verify_purchase(order, intent, wallet, *, lock):
     try:
         share = _original_provider(order, intent, plan)
         verify_plan(order, plan, list(order.providers.order_by('pk')))
-        snapshot = verify_default_principal_posting(order, wallet)
-        sources = verified_sources(order, snapshot, lock=lock)
+        if uses_precise_funding(order):
+            if not _principal_intent(intent) or plan.payment.wallet_id != wallet.pk or verify_selected_sources(
+                    order, plan.payment, lock=lock)['PREPAID'] != -plan.payment.amount:
+                raise ValidationError('主单原本金来源待核对')
+        else:
+            snapshot = verify_default_principal_posting(order, wallet)
+            sources = verified_sources(order, snapshot, lock=lock)
+            if any(item.kind != 'PREPAID' or item.refunded_amount for item in sources):
+                raise ValidationError('主单原本金来源待核对')
     except SettlementError as exc:
         raise ValidationError(str(exc)) from exc
-    if any(item.kind != 'PREPAID' or item.refunded_amount for item in sources):
-        raise ValidationError('主单原本金来源待核对')
     fee, funding = _commission_plan(intent, 0)
     if funding.additional_store_funding_units:
         raise ValidationError('加购原本金不足以覆盖陪玩收益，须先核对补资')

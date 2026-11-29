@@ -1,6 +1,9 @@
 """Evidence for ordinary service growth when paid add-ons are retained."""
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+from .selected_funding_precision import uses_precise_funding
 
 
 def verify_locked(order):
@@ -15,7 +18,20 @@ def verify_locked(order):
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
         raise ValidationError('普通加购会员实销范围待核对')
     refunds = list(order.refund_records.order_by('pk'))
-    if len(refunds) > 1:
+    precise = uses_precise_funding(order)
+    if precise:
+        from orders.precise_settlement import verify_plan
+        from orders.precise_settlement_models import OrderPreciseSettlement
+        from orders.settlement import SettlementError
+
+        plan = OrderPreciseSettlement.objects.filter(order=order, finalized_at=order.settled_at).first()
+        if not plan or refunds:
+            raise ValidationError('普通百分位加购的主单结算待核对')
+        try:
+            verify_plan(order, plan, list(order.providers.order_by('pk')))
+        except SettlementError as exc:
+            raise ValidationError('普通百分位加购的主单结算待核对') from exc
+    elif len(refunds) > 1:
         # A real ordinary follow-up has its own finalized, fully funded
         # settlement verifier; the generic display handles a single refund.
         from orders.models import NegotiationFollowupLink
@@ -48,13 +64,15 @@ def verify_locked(order):
                 or consumption.business_cycle != order.business_cycle
                 or consumption.paid_units != payment.intent.amount or consumption.refunded_units != refunded_units
                 or consumption.principal_units != payment.principal
-                or consumption.refunded_principal_units != returned_principal):
+                or consumption.refunded_principal_units != payment.business_amount(returned_principal)):
             raise ValidationError('普通加购实销与付款凭证不一致')
     from engagement.models import OrderFundingAllocation
     from django.db.models import Sum
     totals = OrderFundingAllocation.objects.filter(order=order).aggregate(
         paid=Sum('amount'), returned=Sum('refunded_amount'))
     from orders.refunds import refunded_amount
-    if totals['paid'] != order.amount or (totals['returned'] or 0) != refunded_amount(order):
+    units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
+    if (totals['paid'] != convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
+            or (totals['returned'] or 0) != convert_coin_units(refunded_amount(order), LEGACY_COIN_UNITS, units)):
         raise ValidationError('普通加购主单付款来源待核对')
     return payments

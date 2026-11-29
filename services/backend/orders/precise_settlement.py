@@ -5,7 +5,9 @@ from django.conf import settings
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
-from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
+from engagement.selected_funding_precision import (
+    needs_precise_source_proof, uses_precise_funding, verify_sources as verify_selected_sources,
+)
 from wallet.models import ProviderReport, RefundDepositDeficit, Transaction, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
@@ -25,7 +27,7 @@ def _ordinary_service(order, *, original_price_discount=False):
 
 
 def _principal_available(order, payment, paid):
-    if not uses_precise_funding(order):
+    if not needs_precise_source_proof(order, payment):
         return paid
     try:
         return verify_selected_sources(order, payment)['PREPAID']
@@ -336,12 +338,12 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     verified_addon_debits = set()
     later_addon_debits = ()
     if addon and len(addon.lines) == 1:
-        payment = addon.lines[0].payment
-        if payment.intent.gift or payment.intent.compensation:
+        addon_payment = addon.lines[0].payment
+        if addon_payment.intent.gift or addon_payment.intent.compensation:
             from wallet.models import RefundDepositDeficit
 
             verified_addon_debits = set(RefundDepositDeficit.objects.filter(
-                addon_refund__payment=payment, source_kind='DIRECT').values_list('source_store_transaction_id', flat=True))
+                addon_refund__payment=addon_payment, source_kind='DIRECT').values_list('source_store_transaction_id', flat=True))
             if mixed_refund_cutoff is not None:
                 later_addon_debits = _mixed_deposit_debits().filter(order_id=order.pk, created_at__gt=mixed_refund_cutoff
                     ).exclude(pk__in=verified_addon_debits).values('pk')

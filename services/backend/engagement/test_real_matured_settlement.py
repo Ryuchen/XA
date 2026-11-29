@@ -3031,7 +3031,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(period_revenue(start, timezone.now() + timedelta(seconds=1))['net_units'], 0)
 
     def _buy_precise_addon(self, commission_rate=7, *, mixed=False, before_payment=None, settlement_hours=0, addon_price=None,
-                           with_cash_receipt=False):
+                           with_cash_receipt=False, selected_main=False):
         from json import dumps
 
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
@@ -3082,10 +3082,15 @@ class MaturedSettlementRealTest(APITestCase):
             enabled=True, condition_mode='NONE', version=1)
         ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=addon_price)
         self.login(self.boss)
-        order_id = self.ok(self.client.post('/api/orders/create/', {
+        main_payload = {
             'service_id': self.service.pk, 'provider_id': profile.account_id, 'support_contact_id': self.card.pk,
             'client_request_id': 'precise-single-addon-main',
-        }, format='json'))['id']
+        }
+        if selected_main:
+            self.enterContext(override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True))
+            main_payload.update(coin_units_per_coin=100, expected_amount=1500,
+                                gift_balance_amount=0, compensation_balance_amount=0)
+        order_id = self.ok(self.client.post('/api/orders/create/', main_payload, format='json'))['id']
         order = Order.objects.get(pk=order_id)
         self.login(self.provider)
         self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/', {'entry_image': flow.screenshot()}, format='multipart'))
@@ -4277,6 +4282,29 @@ class MaturedSettlementRealTest(APITestCase):
         data = self._platform_service_fee_detail(order)
         self.assertEqual((data['status'], data['fee_coin_hundredths']), ('ACCRUED', 15))
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORDINARY_SERVICE_FUNDING_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_addon_refund_preserves_original_selected_main_fee(self):
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, addon_payment = self._exercise_precise_addon_refund(300, selected_main=True)
+        original = order.transactions.get(tx_type='PAY')
+        self.assertEqual((order.funding_terms['payment_id'], addon_payment.refund_records.get().buyer_transaction.amount),
+                         (original.pk, 300))
+        fees = {row.payment_id: row for row in order.platform_service_fees.all()}
+        self.assertEqual(set(fees), {original.pk, addon_payment.buyer_transaction_id})
+        main, addon = fees[original.pk], fees[addon_payment.buyer_transaction_id]
+        self.assertEqual((main.net_original_coin_hundredths, main.fee_coin_hundredths), (1500, 15))
+        self.assertEqual((addon.original_coin_hundredths, addon.net_original_coin_hundredths, addon.fee_coin_hundredths),
+                         (1000, 700, 7))
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 22)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=addon_payment.refund_records.get().buyer_transaction_id).update(coin_units_per_coin=10)
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            transaction.set_rollback(True)
+
     def _platform_service_fee_detail(self, order):
         role = self.admin.admin_membership.roles.get()
         role.permissions = [*role.permissions, 'order:platform_fee_view']
@@ -4312,6 +4340,87 @@ class MaturedSettlementRealTest(APITestCase):
             self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('REVIEW', None))
             self.assertEqual((period['status'], period['net_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
+
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_selected_principal_continuation_accrues_against_its_own_payment(self):
+        from engagement.selected_funding_precision import verify_sources
+        from orders.models import OrderContinuation
+        from stores.db import transaction
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True, selected_principal=True)
+        original = OrderContinuation.objects.get(pk=claim_id).original_order
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual(verify_sources(order, payment), {'PREPAID': 189000, 'GIFT': 0, 'COMPENSATION': 0})
+        renewed = order.platform_service_fees.get()
+        self.assertEqual((renewed.payment_id, renewed.original_coin_hundredths, renewed.net_original_coin_hundredths,
+                          renewed.fee_coin_hundredths), (payment.pk, 189000, 189000, 1890))
+        self.assertEqual(original.platform_service_fees.get().fee_coin_hundredths, 100)
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 1890)
+        month = {'month': timezone.localtime(order.settled_at).strftime('%Y-%m')}
+        self.assertEqual(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))['net_coin_hundredths'], 1990)
+        with transaction.atomic():
+            order.funding_allocations.update(refunded_amount=10)
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            self.assertEqual(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))['status'], 'REVIEW')
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Order.objects.filter(pk=order.pk).update(funding_terms=None)
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            self.assertEqual(self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month))['status'], 'REVIEW')
+            transaction.set_rollback(True)
+
+    @override_settings(ORDER_CONTINUATION_REWARD_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_selected_principal_continuation_accounts_for_actual_partial_refund(self):
+        from orders.models import OrderContinuation
+
+        self.authorize_platform_service_fee_store()
+        order, _, claim_id = self._prepare_verified_continuation(fixture_wallet_conversion=True, before_start=True,
+                                                                  selected_principal=True)
+        parent = OrderContinuation.objects.get(pk=claim_id).original_order
+        prefix = f'/api/orders/orders/{order.pk}/'
+        self.login(self.provider)
+        self.ok(self.client.post(prefix + 'start/', {'entry_image': flow.screenshot()}, format='multipart'))
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'support:edit']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        provider_id = self.accounts[self.provider.pk].pk
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [provider_id],
+            'reason': '隔离续单退款核对', 'client_request_id': 'selected-continuation-case',
+        }, format='json'))
+        path = f'/api/admin/aftersales/{case["id"]}/'
+        query = {'refund_units': 2500, 'coin_units_per_coin': 100}
+        preview = self.ok(self.client.get(path + 'negotiation-preview/', query))
+        proposal = self.ok(self.client.post(path + 'negotiation-proposal/', {
+            **query, 'request_id': 'selected-continuation-terms', 'expected_version': 0, 'explanation': '退款按原续单本金',
+            'provider_terms': [{'account_id': provider_id, 'retained_units': preview['provider_terms'][0]['retained_units']}],
+        }, format='json'))
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(prefix + 'negotiation-proposal/', {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+        self.login(self.admin)
+        self.ok(self.client.post(path + 'negotiation-execution/', {'proposal_id': proposal['id'],
+            'client_request_id': 'selected-continuation-refund'}, format='json'))
+        self.assertFalse(order.platform_service_fees.exists())
+        refund = order.refund_records.get()
+        self.assertEqual((refund.customer_transaction.amount, refund.customer_transaction.coin_units_per_coin), (2500, 100))
+        self.login(self.provider)
+        report = ProviderReport.objects.get(order=order, provider=self.provider)
+        self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+            {'kind': 'COMPLETION', 'image': flow.screenshot()}, format='multipart'))
+        self._approve_precise_report(order, self.provider)
+        confirm_due_consumption()
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         (189000, 186500, 1865))
+        self.assertFalse(fee.reversals.exists())
+        self.assertEqual(parent.platform_service_fees.get().fee_coin_hundredths, 100)
+        self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 1865)
 
     def test_vip_continuation_uses_original_split_and_earns_reward_above_threshold(self):
         self.exercise_vip_continuation_fee(price=21000, reward_expected=True)
@@ -5006,14 +5115,18 @@ class MaturedSettlementRealTest(APITestCase):
         buyer.refresh_from_db()
         self.assertEqual((buyer.balance, payment.refund_records.count()), (total_returned, 2))
 
-    def _exercise_precise_addon_refund(self, amount, *, commission_rate=7, addon_price=100):
+    def _exercise_precise_addon_refund(self, amount, *, commission_rate=7, addon_price=100, selected_main=False):
         from console.deposit_addon_clearance import addon_clearance
         from console.roi_period import _verified_addon_costs
         from engagement.license_addon_review import _denial_baseline, _verify_payment_and_refund_history
         from orders.models import OrderAddonRefundProposal, OrderParticipationSegment
         from stores.db import transaction
 
-        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon(commission_rate, addon_price=addon_price)
+        order, payment, buyer, recipient, shop, _, _ = self._buy_precise_addon(commission_rate, addon_price=addon_price,
+                                                                             selected_main=selected_main)
+        if selected_main:
+            from orders.precise_settlement import verify_plan
+            verify_plan(order, order.precise_settlement, list(order.providers.order_by('pk')))
         addon_amount = addon_price * 10
         main_shop, addon_shop = 1500 * commission_rate // 100, addon_amount * commission_rate // 100
         main_income, addon_income = 1500 - main_shop, addon_amount - addon_shop
@@ -5197,7 +5310,8 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertFalse(addon_clearance(self.provider.escort_profile, recipient)['needs_review'])
         return order, payment
 
-    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False, vip_price=None, before_start=False):
+    def _prepare_verified_continuation(self, *, fixture_wallet_conversion=False, vip_price=None, before_start=False,
+                                       selected_principal=False):
         from wallet.models import get_platform_wallet
         from wallet.settlement_clocks import CONFIG_KEY
 
@@ -5226,10 +5340,16 @@ class MaturedSettlementRealTest(APITestCase):
             self.service.price = 18900
             self.service.save(update_fields=['price'])
         self.login(self.boss)
-        data = self.ok(self.client.post('/api/orders/create/', {
+        payload = {
             'service_id': self.service.pk, 'provider_id': self.accounts[self.provider.pk].pk,
             'support_contact_id': self.card.pk, 'client_request_id': 'precise-continuation-order',
-        }, format='json'))
+        }
+        if selected_principal:
+            self.enterContext(override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True))
+            payload.update(coin_units_per_coin=100, expected_amount=self.service.price * 10,
+                           gift_balance_amount=0, compensation_balance_amount=0)
+        data = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
         order = Order.objects.get(pk=data['id'])
         if vip_price is not None:
             type(tier).objects.filter(pk=tier.pk).update(discount_rate=100)
