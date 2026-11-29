@@ -18,13 +18,14 @@ from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+from common.mysql_test_support import mysql_locking_sessions, mysql_settlement_time, require_disposable_mysql
 from console.grab_config import save_grab_window
 from coupons.models import Coupon, UserCoupon
 from engagement.confirmation import process_order
 from engagement.models import ConsumptionConfirmation, PointLedger
 from orders.financial_lock import lock_existing_order_money
-from orders.models import Order, OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPreciseFundingRelease
+from orders.models import Evaluation, Order, OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPreciseFundingRelease, OrderRefund
+from orders.precise_discount_aftersale import OPENING_KEY
 from orders.settlement import SettlementError
 from orders.tests.factories import make_console_user, make_promotion
 from orders.tests import test_platform_service_fee, test_service_funding_api
@@ -109,6 +110,121 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         quote = self.ok(self.boss.post('/api/orders/quote/', payload, format='json'))
         self.assertEqual((quote['balance_sufficient'], quote['store_funding_required']), (True, 65))
         return self.ok(self.boss.post('/api/orders/create/', payload, format='json'))['id']
+
+    def complete_and_approve(self, order_url, order_id, player):
+        for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
+            self.ok(player.post(order_url + action + '/', {field: screenshot()}, format='multipart'))
+        report = ProviderReport.objects.get(order_id=order_id)
+        report_url = f'/api/wallet/reports/{report.pk}/'
+        self.ok(player.post(report_url + 'images/', {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+        self.ok(player.post(report_url + 'submit/', {}, format='json'))
+        self.ok(self.admin.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+        report.refresh_from_db()
+        return report
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_completed_order_keeps_timely_original_case_after_the_deadline(self):
+        self.store = self.second
+        self.authorize_store()
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 7}))['claim_id']
+        self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
+        allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second):
+            provider_wallet, shop = self.prepare_discount()
+            role = self.staff.admin_membership.roles.get()
+            role.permissions += ['support:edit', 'order:settle', 'report:view', 'report:audit', 'order:platform_fee_view']
+            role.save(update_fields=['permissions'])
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours": 1, "income_freeze_hours": 0, "version": 1}',
+            })
+            order_id = self.create_discount_order()
+            allocation = {'request_id': str(uuid4()), 'order_id': order_id,
+                          'amount': 65, 'coin_units_per_coin': 100}
+            self.ok(self.client.post(allocation_url, allocation, format='json', **auth))
+            order_url = f'/api/orders/orders/{order_id}/'
+            staff_open = '/api/admin/aftersales/open-negotiation/'
+            opening = {'reason': '原服务尚需核对', 'client_request_id': str(uuid4())}
+            staff_scope = {'order_id': order_id, 'affected_provider_account_ids': [self.provider.pk]}
+            player = APIClient(HTTP_HOST='xa.esports.club',
+                               HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            report = self.complete_and_approve(order_url, order_id, player)
+            order = Order.objects.get(pk=order_id)
+            approved_at = report.audited_at
+            deadline = order.completed_at + timedelta(hours=1)
+            self.assertTrue(self.ok(self.boss.get(order_url))['can_aftersale'])
+            with mysql_settlement_time(deadline), patch('django.utils.timezone.now',
+                                                       return_value=deadline - timedelta(seconds=1)):
+                self.assertFalse(self.ok(self.boss.get(order_url))['can_aftersale'])
+                rejected = self.boss.post(order_url + 'aftersale/', opening, format='json')
+                self.assertEqual(rejected.status_code, 400, rejected.data)
+                rejected = self.admin.post(staff_open, {**opening, **staff_scope}, format='json')
+                self.assertEqual(rejected.status_code, 400, rejected.data)
+                self.ok(self.boss.post('/api/orders/evaluate/', {
+                    'order_id': order_id, 'provider_account_id': self.provider.pk,
+                    'score': 2, 'skill_score': 5, 'attitude_score': 5, 'communication_score': 5,
+                }, format='json'))
+                evaluation = Evaluation.objects.get(order=order)
+                self.assertEqual((evaluation.low_rating_aftersale_state, evaluation.low_rating_aftersale_id),
+                                 ('EXPIRED', None))
+            self.assertFalse(order.aftersales.exists())
+            own = self.ok(self.boss.post(order_url + 'aftersale/', opening, format='json'))
+            self.assertEqual(own['affected_provider_account_ids'], [self.provider.pk])
+            self.assertTrue(own['completed_followup_supported'])
+            self.assertNotIn(OPENING_KEY, own['history'][-1])
+            self.ok(self.admin.post(f'/api/admin/aftersales/{own["id"]}/resolve/',
+                                    {'resolution': '客服已沟通，原轮次未退款'}, format='json'))
+            original = {**opening, **staff_scope, 'client_request_id': str(uuid4())}
+            case = self.ok(self.admin.post(staff_open, original, format='json'))
+            saved = order.aftersales.get()
+            self.assertLess(order.completed_at, saved.created_at)
+            self.assertLess(saved.created_at, deadline)
+            path = f'/api/admin/aftersales/{case["id"]}/'
+            terms = {'refund_units': 500, 'coin_units_per_coin': 100}
+            late = deadline + timedelta(seconds=20)
+            refund_time = OrderRefund._meta.get_field('created_at')
+            # This model captures timezone.now when declared, unlike auto_now_add fields.
+            with mysql_settlement_time(late), patch.object(refund_time, '_get_default', return_value=late):
+                self.assertEqual(self.ok(self.admin.post(staff_open, original, format='json')), case)
+                self.assertFalse(process_order(order_id))
+                damaged_history = [*saved.history[:-1], {**saved.history[-1], OPENING_KEY: 'invalid'}]
+                order.aftersales.update(history=damaged_history)
+                rejected = self.admin.get(path + 'negotiation-preview/', terms)
+                self.assertEqual(rejected.status_code, 400, rejected.data)
+                order.aftersales.update(history=saved.history)
+                quote = self.ok(self.admin.get(path + 'negotiation-preview/', terms))
+                self.assertEqual(quote['provider_terms'][0]['retained_units'], 4065)
+                proposal = self.ok(self.admin.post(path + 'negotiation-proposal/', {
+                    **terms, 'request_id': str(uuid4()), 'expected_version': 0, 'explanation': '双方确认退本金',
+                    'provider_terms': [{'account_id': self.provider.pk, 'retained_units': 4065}],
+                }, format='json'))
+                for participant in (self.boss, player):
+                    self.ok(participant.post(order_url + 'negotiation-proposal/',
+                        {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+                execution = {'proposal_id': proposal['id'], 'client_request_id': str(uuid4())}
+                receipt = self.ok(self.admin.post(path + 'negotiation-execution/', execution, format='json'))
+                self.assertEqual(self.ok(self.admin.get(path + 'negotiation-execution/', execution)), receipt)
+                self.assertGreater(OrderRefund.objects.get(order=order).created_at, deadline)
+            with mysql_settlement_time(late + timedelta(seconds=1)):
+                self.assertTrue(process_order(order_id))
+                fee_url = f'/api/admin/orders/{order_id}/platform-service-fee/'
+                self.assertEqual(self.ok(self.admin.get(fee_url))['status'], 'ACCRUED')
+                self.assertEqual(self.ok(self.admin.get(path + 'negotiation-execution/', execution)), receipt)
+                saved.refresh_from_db()
+                order.aftersales.update(history=[entry if OPENING_KEY not in entry else {**entry, OPENING_KEY: 'invalid'}
+                                                 for entry in saved.history])
+                self.assertEqual(self.ok(self.admin.get(fee_url))['status'], 'REVIEW')
+            order.refresh_from_db()
+            provider_wallet.refresh_from_db()
+            shop.refresh_from_db()
+            self.wallet.refresh_from_db()
+            report.refresh_from_db()
+            self.assertEqual((order.completed_at + timedelta(hours=1), report.audited_at), (deadline, approved_at))
+            self.assertEqual((self.wallet.balance, provider_wallet.balance, shop.balance), (12300, 4065, 0))
+            self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'refunded_amount')),
+                             [('PREPAID', 500), ('GIFT', 0), ('COMPENSATION', 0)])
+            self.assertEqual(order.platform_service_fees.get().fee_coin_hundredths, 50)
+            self.assertFalse(OrderPreciseFundingRelease.objects.exists())
 
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_timely_principal_refund_retains_only_the_original_shortfall(self):
@@ -295,12 +411,45 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         status = self.ok(self.client.get(status_url, **auth))
         self.assertEqual((status['required_units'], status['allocated_units'], status['remaining_units']), (0, 0, 0))
         with store_context(self.second):
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
+                'value': '{"aftersale_hours": 1, "income_freeze_hours": 0, "version": 1}',
+            })
             next_order = self.create_discount_order()
         replacement = {**payload, 'order_id': next_order, 'request_id': str(uuid4()), 'amount': 65}
         self.ok(self.client.post(url, replacement, format='json', **auth))
         reconciliation = self.ok(self.client.get(reconciliation_url, **auth))
         self.assertEqual(reconciliation['status'], 'OK')
         self.assertEqual(receipt_for(reconciliation, claim)['unallocated_coin_hundredths'], 5)
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second):
+            role = self.staff.admin_membership.roles.get()
+            role.permissions += ['report:view', 'report:audit']
+            role.save(update_fields=['permissions'])
+            order_url = f'/api/orders/orders/{next_order}/'
+            player = APIClient(HTTP_HOST='xa.esports.club',
+                               HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            self.complete_and_approve(order_url, next_order, player)
+            paid = Order.objects.get(pk=next_order)
+            deadline = paid.completed_at + timedelta(hours=1)
+            with mysql_settlement_time(deadline):
+                self.assertTrue(process_order(next_order))
+                paid.refresh_from_db()
+                self.assertEqual(paid.payment_status, 'PAID')
+                self.assertIsNotNone(paid.settled_at)
+                with patch('django.utils.timezone.now', return_value=deadline - timedelta(seconds=1)):
+                    self.assertFalse(self.ok(self.boss.get(order_url))['can_aftersale'])
+                    with transaction.atomic():
+                        self.ok(self.boss.post('/api/orders/evaluate/', {
+                            'order_id': next_order, 'provider_account_id': self.provider.pk,
+                            'score': 2, 'skill_score': 5, 'attitude_score': 5, 'communication_score': 5,
+                        }, format='json'))
+                        evaluation = Evaluation.objects.get(order=paid)
+                        transaction.set_rollback(True)
+                    late = self.boss.post(order_url + 'aftersale/', {
+                        'reason': '已经自然完工', 'client_request_id': str(uuid4()),
+                    }, format='json')
+                    self.assertEqual((late.status_code, evaluation.low_rating_aftersale_state,
+                                      evaluation.low_rating_aftersale_id), (400, 'EXPIRED', None))
+            self.assertFalse(paid.aftersales.exists())
         with store_context(self.second):
             OrderPreciseFundingRelease.objects.filter(amount=41).update(amount=40)
             replayed = self.admin.post(path + '/refund/', refund, format='json')

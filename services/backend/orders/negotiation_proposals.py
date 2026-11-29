@@ -121,6 +121,9 @@ def _scope(order, case, *, zero=False):
         from engagement.confirmation import aftersale_deadline
         deadline = aftersale_deadline(order)
         continued_case = bool(deadline and case.created_at < deadline)
+    from .precise_discount_aftersale import needs_opening_evidence, verified_completed_opening
+    if order.status == Order.Status.COMPLETED and needs_opening_evidence(order, case, case.created_at, case.client_request_id):
+        continued_case = verified_completed_opening(order, case, case.created_at, case.client_request_id)
     if (case.status != 'OPEN' or (order.status != Order.Status.IN_SERVICE and not continued_case)
             or order.payment_status != Order.PaymentStatus.PAID
             or order.is_gift_snapshot or not order.customer_account_id or case.account_id != order.customer_account_id

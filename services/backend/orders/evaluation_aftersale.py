@@ -21,8 +21,11 @@ def register_low_rating(evaluation, order):
     case = order.aftersales.select_for_update().first()
     target = evaluation.provider_account_id
     closed_accounts, closed_segments, target_segments = set(), set(), None
+    from . import precise_discount_aftersale
     from .precise_discount_funding import allocation_started
-    before_deadline = bool(deadline and timezone.now() < deadline and not allocation_started(order))
+    funded_opening = case is None and precise_discount_aftersale.applies(order)
+    before_deadline = (precise_discount_aftersale.accepts_new_case(order) if funded_opening
+                       else bool(deadline and timezone.now() < deadline and not allocation_started(order)))
     if before_deadline and case:
         # A returned provider has a new segment; a prior confirmed segment is
         # closed without excluding the later independently performed work.
@@ -99,6 +102,20 @@ def register_low_rating(evaluation, order):
             from rest_framework.exceptions import ValidationError
             raise ValidationError('低星售后的陪玩范围待核对')
         if not case:
+            opening_clock = None
+            if funded_opening:
+                from rest_framework.exceptions import ValidationError
+                from wallet.settlement_clocks import ClockUnavailable
+
+                try:
+                    opening_clock = precise_discount_aftersale.sample_opening(order)
+                except ClockUnavailable as exc:
+                    raise ValidationError('门店时钟暂不可用，请按原请求编号重试') from exc
+                if opening_clock is None:
+                    evaluation.low_rating_aftersale_state = 'EXPIRED'
+                    evaluation.low_rating_aftersale = None
+                    evaluation.save(update_fields=['low_rating_aftersale_state', 'low_rating_aftersale'])
+                    return
             case = AfterSale(order=order, account_id=evaluation.customer_account_id,
                              reason='老板提交低星评价，请客服核实',
                              client_request_id=f'low-rating:{evaluation.pk}',
@@ -106,6 +123,8 @@ def register_low_rating(evaluation, order):
                              affected_segment_ids=target_segments)
             case.save()
             append_history(case)
+            if opening_clock:
+                precise_discount_aftersale.append_opening_evidence(case, opening_clock)
             state = 'OPENED'
         elif reopened_for_other:
             # The schema holds one row per order. Preserve the prior scope and

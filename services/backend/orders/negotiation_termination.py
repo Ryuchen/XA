@@ -81,7 +81,9 @@ def verify_termination_evidence(receipt):
     if not receipt.termination_processed_at or receipt.termination_processed_at < receipt.accepted_at:
         raise ValidationError('协商终止记录待核对')
     from .points_service_payment import needs_integrated_processing
+    from .models import AfterSale
     order = receipt.refund.order
+    case = AfterSale.objects.get(pk=receipt.proposal.case_id)
     if ((order.funding_terms is None and receipt.proposal.precise_basis is None)
             or needs_integrated_processing(order)):
         raise ValidationError('协商退款的付款来源待核对')
@@ -96,15 +98,21 @@ def verify_termination_evidence(receipt):
         if receipt.completed_by_negotiation:
             completion_ok = recorded_completion is None and order.completed_at == receipt.accepted_at
         else:
+            opened_at = receipt.proposal.case_opened_at
+            request_id = receipt.proposal.case_request_id
+            from .precise_discount_aftersale import needs_opening_evidence, verified_completed_opening
+            if needs_opening_evidence(order, case, opened_at, request_id):
+                opening_ok = (opened_at <= receipt.accepted_at
+                              and verified_completed_opening(order, case, opened_at, request_id))
+            else:
+                opening_ok = bool(order.completed_at and opened_at <= order.completed_at)
             completion_ok = (order.completed_at and recorded_completion == order.completed_at.isoformat()
-                             and receipt.proposal.case_opened_at <= order.completed_at <= receipt.termination_processed_at)
+                             and opening_ok and order.completed_at <= receipt.termination_processed_at)
         if (not account_id or order.status != order.Status.COMPLETED or not completion_ok
                 or released != [(account_id, order.in_service_at, expected_release)]
                 or list(order.providers.values_list('provider_account_id', 'released_at')) != [(account_id, expected_release)]):
             raise ValidationError('百分位协商的履约终止凭证待核对')
     from django.utils.dateparse import parse_datetime
-    from .models import AfterSale
-    case = AfterSale.objects.get(pk=receipt.proposal.case_id)
     if not isinstance(case.history, list):
         raise ValidationError('协商退款售后记录待核对')
     # The final refund can be reached over several agreements. Evaluate the

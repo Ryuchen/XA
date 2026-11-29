@@ -252,10 +252,18 @@ def can_request_aftersale(order):
     rows = list(order.aftersales.all())
     if rows and rows[0].status in ('OPEN','REFUNDED'):
         return False
+    from . import precise_discount_aftersale
+    if precise_discount_aftersale.applies(order):
+        from wallet.settlement_clocks import ClockUnavailable
+
+        try:
+            return (precise_discount_aftersale.accepts_new_case(order)
+                    and precise_discount_aftersale.sample_opening(order) is not None)
+        except ClockUnavailable:
+            return False
     from engagement.confirmation import aftersale_deadline
-    from .precise_discount_funding import allocation_started
     cutoff = aftersale_deadline(order)
-    return bool(cutoff and timezone.now() < cutoff and not allocation_started(order))
+    return bool(cutoff and timezone.now() < cutoff)
 
 def _customer_wallet(order):
     rows = list(Wallet.objects.filter(user_id=order.customer_id)) if order.customer_id else []

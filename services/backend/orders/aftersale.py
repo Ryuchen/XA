@@ -133,6 +133,7 @@ class AfterSaleSerializer(EntityNumberModelSerializer):
         data['history'] = history
         from chat.authorization import can_read_session
         from chat.models import ChatSession
+        from .precise_discount_aftersale import OPENING_KEY
         account = getattr(self.context.get('request'), 'account', None)
         session_ids = {entry.get('consultation_session_id') for entry in history
                        if isinstance(entry, dict) and entry.get('consultation_session_id')}
@@ -140,7 +141,10 @@ class AfterSaleSerializer(EntityNumberModelSerializer):
         fields = ('consultation_message_id', 'consultation_session_id', 'consultation_account_id',
                   'consultation_business_cycle')
         for entry in history:
-            if isinstance(entry, dict) and entry.get('consultation_session_id'):
+            if not isinstance(entry, dict):
+                continue
+            entry.pop(OPENING_KEY, None)
+            if entry.get('consultation_session_id'):
                 session = sessions.get(entry['consultation_session_id'])
                 if not session or not account or account.account_type != 'STAFF' or not can_read_session(account, session):
                     for field in fields:
@@ -148,6 +152,12 @@ class AfterSaleSerializer(EntityNumberModelSerializer):
         return data
 
     def get_completed_followup_supported(self, obj):
+        from .precise_discount_aftersale import needs_opening_evidence, verified_completed_opening
+        if (obj.status == 'OPEN' and obj.order.status == Order.Status.COMPLETED
+                and obj.addon_payment_id is None
+                and needs_opening_evidence(obj.order, obj, obj.created_at, obj.client_request_id)):
+            from .negotiation_proposals import enabled
+            return enabled() and verified_completed_opening(obj.order, obj, obj.created_at, obj.client_request_id)
         from .ordinary_addon_followup_preview import applies as addon_followup
         if obj.status == 'OPEN' and obj.order.status == Order.Status.COMPLETED and addon_followup(obj.order):
             from .ordinary_addon_followup_termination import endpoint_available
@@ -245,9 +255,16 @@ class AfterSaleView(APIView):
                     return Response({'code': 0, 'data': AfterSaleSerializer(existing).data, 'msg': '售后已提交'})
                 return Response({'code':409, 'errorCode':'AFTERSALE_ALREADY_OPEN',
                                  'msg':'已有售后处理中。本次说明未提交，请查看已有申请，或联系客服补充说明。'}, status=409)
-        if not can_request_aftersale(order):
+        from . import precise_discount_aftersale
+        funded_case = precise_discount_aftersale.applies(order)
+        eligible = (precise_discount_aftersale.accepts_new_case(order) if funded_case else can_request_aftersale(order))
+        if not eligible:
             raise serializers.ValidationError('订单已结束售后期或不符合售后条件')
         validate_scope(order, scope)
+        if funded_case:
+            if not request_id or request_id != request_id.strip():
+                raise serializers.ValidationError('请输入原售后请求编号')
+            scope = scope or [order.provider_account_id]
         from .aftersale_segment_scope import resolve_locked as resolve_segments
         segments = resolve_segments(order, scope, requested_segments)
         if segments is not None and scope is None:
@@ -268,6 +285,16 @@ class AfterSaleView(APIView):
         accounts = {account_id for _, account_id in participants if account_id}
         list(EscortProfile.objects.select_for_update().filter(
             Q(user_id__in=users) | Q(account_id__in=accounts)).order_by('pk'))
+        opening_clock = None
+        if funded_case:
+            from wallet.settlement_clocks import ClockUnavailable
+
+            try:
+                opening_clock = precise_discount_aftersale.sample_opening(order)
+            except ClockUnavailable:
+                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+            if opening_clock is None:
+                raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         if existing:
             row = existing
             if not row.history:
@@ -283,6 +310,8 @@ class AfterSaleView(APIView):
         row.addon_payment_id = None
         row.save()
         append_history(row)
+        if opening_clock:
+            precise_discount_aftersale.append_opening_evidence(row, opening_clock)
         # Preserve the submitted scope independently of the resolved scope:
         # omission can select the entire order or infer accounts from segments.
         row.history[-1]['request_provider_account_ids'] = normalize_scope(request.data.get('affected_provider_account_ids'))
@@ -1557,8 +1586,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if (deadline and timezone.now() < deadline and scope == active_unsettled
                     and len(active_unsettled) == 1 and endpoint_enabled(order)):
                 completed_ordinary_continuation = bool(continuing_team(order, verify=True, allow_completed=True))
+        from . import precise_discount_aftersale
+        completed_funded_case = addon_payment_id is None and precise_discount_aftersale.accepts_new_case(order)
         if ((order.status != Order.Status.IN_SERVICE and not addon_only and not completed_transfer_case
-             and not completed_points_continuation and not completed_ordinary_continuation)
+             and not completed_points_continuation and not completed_ordinary_continuation and not completed_funded_case)
                 or order.is_gift_snapshot or not order.customer_account_id):
             raise serializers.ValidationError('仅能为服务中或售后期内的服务订单登记协商售后')
         from .negotiation_zero import MARKER as ZERO_NEGOTIATION_MARKER
@@ -1632,7 +1663,18 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             account_id__in=[account for _, account in active]).order_by('pk').values_list('user_id', 'account_id'))
         if set(profiles) != set(active):
             raise serializers.ValidationError('当前陪玩账号归属待核对，请刷新订单')
-        if precise_addon_case:
+        opening_clock = None
+        if completed_funded_case:
+            from wallet.settlement_clocks import ClockUnavailable
+
+            try:
+                opening_clock = precise_discount_aftersale.sample_opening(order)
+            except ClockUnavailable:
+                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+            if opening_clock is None:
+                raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
+            opened_at = opening_clock.at
+        elif precise_addon_case:
             from wallet.settlement_clocks import ClockUnavailable, sample
             from .precise_addon import timely_case_opening
 
@@ -1665,6 +1707,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 AfterSale.objects.filter(pk=case.pk).update(created_at=opened_at)
             case.created_at = opened_at
         append_history(case)
+        if opening_clock:
+            precise_discount_aftersale.append_opening_evidence(case, opening_clock)
         if consultation:
             case.history[-1]['consultation_message_id'] = consultation['message_id']
             case.history[-1]['consultation_session_id'] = consultation['session_id']
