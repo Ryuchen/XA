@@ -517,6 +517,10 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     def test_native_points_transfer_uses_wallet_then_precise_cash_deposit(self):
         self.exercise_native_points_transfer(refund_units=1100, external_recovery=True)
 
+    @override_settings(REFUND_DEPOSIT_DEFICIT_ENABLED=True, REFUND_DEPOSIT_RECOVERY_GRAB_ENABLED=True)
+    def test_native_points_transfer_returns_all_original_assets_and_settles(self):
+        self.exercise_native_points_transfer(refund_units=1500, external_recovery=True)
+
     def test_native_points_transfer_keeps_case_opened_during_service(self):
         self.exercise_native_points_transfer(refund_units=200, open_during_service=True)
 
@@ -559,7 +563,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                     'client_request_id': 'native-transfer-cash-deposit'}, format='multipart')
                 self.assertEqual(topup.data['code'], 0, topup.data)
                 adjustment = finance.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
-                    'amount': 100, 'coin_units_per_coin': 100, 'remark': '隔离测试钱包余额',
+                    'amount': 500 if refund_units == 1500 else 100,
+                    'coin_units_per_coin': 100, 'remark': '隔离测试钱包余额',
                     'client_request_id': 'native-transfer-wallet-funds'}, format='json')
                 self.assertEqual(adjustment.data['code'], 0, adjustment.data)
             old = APIClient(HTTP_HOST=self.admin_host,
@@ -669,10 +674,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                                                *, opened, refund_units, external_recovery):
         from datetime import timedelta
         from common.mysql_test_support import mysql_settlement_time
+        from console.dispatch_original_facts import main_order_original_net
         from engagement.confirmation import aftersale_deadline, process_order
         from engagement.models import TransferRefundPointsConsumptionEvidence
+        from engagement.tasks import confirm_due_consumption
         from console.roi_period import period_revenue, points_negotiation_cost
-        from orders.models import OrderSegmentReportSubmission, OrderSegmentSettlementManifest
+        from orders.models import NegotiationDecision, OrderSegmentReportSubmission, OrderSegmentSettlementManifest
         from orders.points_native_transfer_refund import OPENING_KEY
         from stores.db import transaction
         from wallet.precision_upgrade import pause_wallet_writes, resume_wallet_writes
@@ -703,7 +710,9 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         case = opened
         path = f'/api/admin/aftersales/{case["id"]}/'
         self.assertEqual(ok(staff.get(path + 'negotiation-proposal/'))['coin_units_per_coin'], 100)
-        cash, points_returned = {100: (0, 666), 200: (100, 1333), 1100: (1000, 7333)}[refund_units]
+        cash, points_returned = {100: (0, 666), 200: (100, 1333), 1100: (1000, 7333), 1500: (1400, 10000)}[refund_units]
+        final = refund_units == 1500
+        wallet_deduction = 500 if final else 100
         retained, extra = max(837 - cash, 0), max(cash - 837, 0)
         terms = {'refund_units': refund_units, 'coin_units_per_coin': 100}
         with transaction.atomic():
@@ -714,8 +723,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertIn('开案凭证待核对', disputed.data['msg'])
             transaction.set_rollback(True)
         short = ok(staff.get(path + 'negotiation-preview/', {**terms, 'refund_units': 1200}))
-        self.assertFalse(short['agreement_available'])
-        self.assertFalse(short['execution_available'])
+        self.assertEqual(short['agreement_available'], final)
+        self.assertEqual(short['execution_available'], final)
         quote = ok(staff.get(path + 'negotiation-preview/', terms))
         self.assertTrue(quote['agreement_available'], quote)
         self.assertTrue(quote['execution_available'], quote)
@@ -736,7 +745,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.assertTrue(funding['executable'])
         if external_recovery:
             self.assertEqual(funding['providers'], [{'account_id': event.next_segment.provider_account_id,
-                'pending_income_units': 837, 'wallet_units': 100, 'deposit_units': 63, 'shortfall_units': 0}])
+                'pending_income_units': 837, 'wallet_units': wallet_deduction, 'deposit_units': 63, 'shortfall_units': 0}])
         self.wallet.refresh_from_db()
         self.profile.refresh_from_db()
         allocation = order.funding_allocations.get()
@@ -763,7 +772,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                         ok(outcome)
                         wallet_only = order.refund_records.get().points_refund.negotiation_posting.shares.get()
                         self.assertEqual((wallet_only.wallet_deduction, wallet_only.wallet_transaction.balance_after),
-                                         (163, 7))
+                                         (extra, 7))
                         self.assertIsNone(wallet_only.deposit_deficit_id)
                     transaction.set_rollback(True)
         due = max(OrderSegmentReportSubmission.objects.filter(report__segment__attribution__order=order)
@@ -781,10 +790,11 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         if external_recovery:
             refund = order.refund_records.get()
             share = refund.points_refund.negotiation_posting.shares.get()
-            self.assertEqual((refund.recovered_amount, refund.recovered_coin_units_per_coin), (163, 100))
-            self.assertEqual((share.pending_deduction, share.wallet_deduction, share.deposit_deduction), (837, 100, 63))
+            self.assertEqual((refund.recovered_amount, refund.recovered_coin_units_per_coin), (extra, 100))
+            self.assertEqual((share.pending_deduction, share.wallet_deduction, share.deposit_deduction),
+                             (837, wallet_deduction, 63))
             debit = share.wallet_transaction
-            self.assertEqual((debit.amount, debit.coin_units_per_coin, debit.balance_after), (-100, 100, 0))
+            self.assertEqual((debit.amount, debit.coin_units_per_coin, debit.balance_after), (-wallet_deduction, 100, 0))
             deficit = share.deposit_deficit
             self.assertEqual((deficit.amount, deficit.coin_units_per_coin, deficit.remaining_hundredths), (63, 100, 63))
             self.assertEqual(deficit.profile.deposit_paid_hundredths, 7)
@@ -851,7 +861,11 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.assertEqual(ok(staff.post(path + 'negotiation-proposal/', proposal_input, format='json'))['id'], proposal['id'])
         buyer_case = ok(self.client.get(buyer_case_path))
         self.assertEqual((buyer_case['status'], buyer_case['confirmed_termination_segment_ids']),
-                         ('PARTIALLY_REFUNDED', [event.next_segment_id]))
+                         ('REFUNDED' if final else 'PARTIALLY_REFUNDED', [event.next_segment_id]))
+        if final:
+            order.refresh_from_db()
+            self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'REFUNDED'))
+            self.assertTrue(order.refund_records.get().points_refund.is_final)
         allocation.refresh_from_db()
         self.wallet.refresh_from_db()
         self.profile.refresh_from_db()
@@ -859,8 +873,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                           self.profile.points_balance),
                          (cash, opening_lot + cash, wallet_before + cash, points_before + points_returned))
         with mysql_settlement_time(due):
-            process_order(order.pk)
-            process_order(order.pk)
+            if final:
+                confirm_due_consumption()
+                confirm_due_consumption()
+            else:
+                process_order(order.pk)
+                process_order(order.pk)
             self.assertEqual(ok(staff.get(path + 'negotiation-execution/', payload)), result)
             self.assertEqual(ok(staff.post(admin_path + 'transfer/', transfer_body, format='json'))[
                 'native_transfer_receipt'], transfer_receipt)
@@ -876,10 +894,11 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 admin_share = admin_order['refund_summary']['records'][0]
                 self.assertEqual((admin_share['recovered_coin_units_per_coin'], admin_share['recovered_amount'],
                     admin_share['pending_deduction'], admin_share['wallet_deduction'], admin_share['deposit_deduction']),
-                    (100, 163, 837, 100, 63))
+                    (100, extra, 837, wallet_deduction, 63))
                 provider_share = ok(replacement.get(order_path))['refund_summary']
                 self.assertEqual((provider_share['income_coin_units_per_coin'], provider_share['recovered_amount'],
-                    provider_share['negotiated_provider_burden'], provider_share['net_income']), (100, 163, 1000, -100))
+                    provider_share['negotiated_provider_burden'], provider_share['net_income']),
+                    (100, extra, cash, -wallet_deduction))
                 with transaction.atomic():
                     order.refund_records.update(recovered_coin_units_per_coin=10)
                     self.assertIsNone(ok(staff.get(admin_path))['refund_summary']['recovered_amount'])
@@ -917,6 +936,22 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.assertEqual((consumption.paid_units, consumption.refunded_coin_units, consumption.net_paid_units,
                           consumption.net_principal_units, consumption.refunded_principal_units),
                          (140, cash // 10, 140 - cash // 10, 140 - cash // 10, cash // 10))
+        if final:
+            self.assertIsNone(consumption.confirmation_id)
+            self.assertIsNone(consumption.points_ledger_id)
+            as_of = due + timedelta(seconds=1)
+            original = main_order_original_net(order, as_of=as_of)
+            self.assertIsNotNone(original)
+            self.assertEqual((original.original_units, original.refunded_equivalent_units, original.net_units),
+                             (150, 150, 0))
+            with transaction.atomic():
+                Transaction.objects.filter(pk=refund.customer_transaction_id).update(coin_units_per_coin=10)
+                self.assertIsNone(main_order_original_net(order, as_of=as_of))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                NegotiationDecision.objects.filter(proposal_id=proposal['id'], role='BOSS').update(accepted=False)
+                self.assertIsNone(main_order_original_net(order, as_of=as_of))
+                transaction.set_rollback(True)
         if external_recovery:
             finance = self.native_points_staff('escort:deposit_topup')
             topup_path = f'/api/admin/escorts/{deficit.profile_id}/deposit-topups/'

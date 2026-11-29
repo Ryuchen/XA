@@ -20,8 +20,10 @@ def eligible(order, *, refund=None):
     return (uses_native_payment(order) and order.funding_terms.get(NATIVE_SPLIT_MARKER) is not None
             and order.required_provider_count == 1 and order.dispatch_route == order.DispatchRoute.PUBLIC
             and order.settlement_mode == order.SettlementMode.REPORT_APPROVAL
-            and (order.payment_status == order.PaymentStatus.PAID
-                 or (refund and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED))
+            and (order.payment_status == order.PaymentStatus.PAID or (
+                refund and refund.order_id == order.pk and (
+                    (order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED and refund.amount < order.amount)
+                    or (order.payment_status == order.PaymentStatus.REFUNDED and refund.amount == order.amount))))
             and order.commission_type == 'PERCENT'
             and not any((order.boss_discount, order.coupon_discount, order.promo_discount, order.inviter_id,
                          order.inviter_account_id, order.inviter_commission, order.source_order_id,

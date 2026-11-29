@@ -412,7 +412,9 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
     cutover_transfer = transfer_proposal is not None
     if cutover_transfer:
         from . import points_transfer_wallet_refund
-        if not wallet.is_active or equivalent_units != transfer_proposal.refund_units or plan.is_final:
+        from .points_native_transfer_refund import signed as native_transfer_signed
+        if (not wallet.is_active or equivalent_units != transfer_proposal.refund_units
+                or (plan.is_final and not native_transfer_signed(transfer_proposal))):
             raise ValidationError('积分转单百分位退款方案待核对')
         basis = points_transfer_wallet_refund.basis(order, receipt, wallet, transfer_proposal, refund, posted=False)
         refund.benefit_effects = {points_transfer_wallet_refund.MARKER: basis}
@@ -444,10 +446,11 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         if before_post is not None:
             before_post()
         from .points_service_payment import uses_native_payment
-        native_partial = cutover_transfer and uses_native_payment(order)
-        refund_locked_order_funding(order, wallet, plan.coin_units, verified_precise_wallet=wallet_cutover_basis is not None,
-                                    legacy_signed_principal=cutover_transfer and not native_partial,
-                                    native_points_partial=native_partial)
+        native_transfer = cutover_transfer and uses_native_payment(order)
+        refund_locked_order_funding(order, wallet, plan.coin_units,
+                                    verified_precise_wallet=wallet_cutover_basis is not None or (native_transfer and plan.is_final),
+                                    legacy_signed_principal=cutover_transfer and not native_transfer,
+                                    native_points_partial=native_transfer and not plan.is_final)
         before = wallet.balance
         wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])

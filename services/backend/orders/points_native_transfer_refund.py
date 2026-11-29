@@ -1,4 +1,6 @@
-"""Exact first partial refunds of a native points transfer."""
+"""Exact first refunds of a native points transfer."""
+from copy import copy
+
 from django.core import signing
 from django.db.models import Q
 from rest_framework.exceptions import APIException, ValidationError
@@ -113,7 +115,7 @@ def signed(proposal):
 
 
 def executable(calculation):
-    return (not calculation['is_final'] and (calculation['coin_units'] > 0 or calculation['points_hundredths'] > 0)
+    return ((calculation['coin_units'] > 0 or calculation['points_hundredths'] > 0)
             and calculation['estimated_sufficient'])
 
 
@@ -195,6 +197,45 @@ def verify_closed(order, refund):
             return verify_termination_locked(posting)
     except ValidationError as exc:
         raise SettlementError('原生积分转单的首退结案待核对') from exc
+
+
+def verify_full_refund_for_reporting(order, proof, *, as_of):
+    """Verify the signed first closure without locking a historical order."""
+    from .negotiation_proposals import _decisions, _verified
+    from .points_native_transfer_recovery import verify as verify_recovery
+    from .points_negotiation_execution import verify_participants
+    from .points_negotiation_termination import _verify_termination_from_verified_posting
+
+    posting = getattr(proof, 'negotiation_posting', None)
+    proposal = posting.proposal if posting else None
+    if (not proposal or not signed(proposal) or proposal.status != 'ACCEPTED'
+            or proposal.case.order_id != order.pk or posting.terms_hash != proposal.terms_hash
+            or posting.accepted_at != proposal.accepted_at
+            or posting.operator_id != proof.refund.operator_account_id or posting.rounding_to_store_units
+            or not posting.termination_processed_at or posting.termination_processed_at > as_of):
+        raise ValidationError('原生积分转单全退凭证待核对')
+    case = copy(proposal.case)
+    case.created_at, case.client_request_id = proposal.case_opened_at, proposal.case_request_id
+    case.affected_segment_ids = proposal.affected_segment_ids
+    _verified(case, proposal)
+    _decisions(case, proposal)
+    verify_participants(posting)
+    verify_opening(order, case)
+    if not proposal.provider_terms[0]['additional_units']:
+        exact, term = terms(order, proposal.affected_accounts, proposal.affected_segment_ids,
+                            proof.coin_units, refund=proof.refund)
+        shares = list(posting.shares.select_related('assignment')[:2])
+        if exact != proposal.precise_basis or proposal.provider_terms != [term] or len(shares) != 1:
+            raise ValidationError('原生积分转单全退承担凭证待核对')
+        share = shares[0]
+        if ((share.account_id, share.assignment.order_id, share.assignment.provider_account_id) !=
+                (term['account_id'], order.pk, term['account_id'])
+                or (share.original_income, share.burden, share.retained_income, share.pending_deduction) !=
+                   (term['original_income_units'], term['burden_units'], term['retained_units'], term['burden_units'])
+                or any((share.wallet_deduction, share.wallet_transaction_id, share.deposit_deduction, share.deposit_deficit_id))):
+            raise ValidationError('原生积分转单全退待结分项待核对')
+    verify_recovery(order, posting, proof.refund)
+    _verify_termination_from_verified_posting(posting)
 
 
 def verify_requested_amount(proposal, data, *, recorded_request_id=None):

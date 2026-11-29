@@ -4,10 +4,12 @@ from datetime import datetime
 
 from django.db import DatabaseError
 from rest_framework.exceptions import ValidationError
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from .grab_refunded_facts import VerifiedCoinRefund
 from .models import OrderPointsRedemption, OrderPointsRefund, OrderRefund, PointsNegotiationPosting
 from .points_negotiation_preview import provider_burden_base, verified_asset_terms
+from .points_service_payment import uses_native_payment, verify_payment_source_units
 from .refund_math import RefundCalculationError, payment_refund
 
 
@@ -20,17 +22,24 @@ def points_refund_fact(order, *, as_of):
         if not receipt:
             return None
         tx, ledger = receipt.payment, receipt.ledger
+        native = uses_native_payment(order)
+        source_units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
         marker = order.funding_terms.get('points_redemption_v1') if isinstance(order.funding_terms, dict) else None
         if (marker != {'receipt_id': receipt.pk} or receipt.paid_units != order.amount
                 or receipt.deal_units != receipt.paid_units + receipt.discount_units
                 or tx.order_id != order.pk or tx.tx_type != 'PAY' or tx.status != 'SUCCESS'
                 or tx.wallet.account_id != order.customer_account_id or tx.wallet.user_id != order.customer_id
-                or tx.amount != -receipt.paid_units or tx.balance_after != tx.balance_before + tx.amount
+                or tx.coin_units_per_coin != source_units
+                or tx.amount != -convert_coin_units(receipt.paid_units, LEGACY_COIN_UNITS, source_units)
+                or tx.balance_after != tx.balance_before + tx.amount
                 or tx.reversal_of_id or tx.reversals.exists() or tx.created_at > as_of
                 or ledger.order_id != order.pk or ledger.account_id != order.customer_account_id
                 or ledger.kind != 'ORDER_POINTS_REDEEM' or ledger.amount != -receipt.points_hundredths
                 or ledger.event_key != f'order:{order.pk}:points-redemption' or ledger.created_at > as_of):
             return None
+        if native:
+            sources = list(order.funding_allocations.select_related('lot'))
+            verify_payment_source_units(order, tx, sources)
         rows = list(OrderRefund.objects.filter(order=order).order_by('pk'))
         proofs = {row.refund_id: row for row in OrderPointsRefund.objects.filter(redemption=receipt)
                   .select_related('coin_transaction', 'points_ledger')}
@@ -51,8 +60,14 @@ def points_refund_fact(order, *, as_of):
                     proof.prepaid_units + proof.gift_units + proof.compensation_units):
                 return None
             returned, point_return = proof.coin_transaction, proof.points_ledger
+            if native and (row.customer_transaction_id != proof.coin_transaction_id
+                           or bool(returned) != bool(proof.coin_units)
+                           or bool(point_return) != bool(proof.points_hundredths)):
+                return None
             if proof.coin_units and (not returned or returned.wallet_id != tx.wallet_id or returned.order_id != order.pk
-                    or returned.tx_type != 'REFUND' or returned.status != 'SUCCESS' or returned.amount != proof.coin_units
+                    or returned.tx_type != 'REFUND' or returned.status != 'SUCCESS'
+                    or returned.coin_units_per_coin != source_units
+                    or returned.amount != convert_coin_units(proof.coin_units, LEGACY_COIN_UNITS, source_units)
                     or returned.balance_after != returned.balance_before + returned.amount or returned.reversal_of_id
                     or returned.reversals.exists() or returned.operator_account_id != row.operator_account_id
                     or returned.operator_id != row.operator_id or returned.created_at > as_of):
@@ -69,8 +84,16 @@ def points_refund_fact(order, *, as_of):
         final = proofs[rows[-1].pk].is_final
         if final != (order.payment_status == 'REFUNDED'):
             return None
+        if native and sum(source.refunded_amount for source in sources) != convert_coin_units(
+                coin, LEGACY_COIN_UNITS, source_units):
+            return None
+        if native and final:
+            from .points_native_transfer_refund import applies, verify_full_refund_for_reporting
+
+            if applies(order):
+                verify_full_refund_for_reporting(order, proofs[rows[-1].pk], as_of=as_of)
         return VerifiedCoinRefund(equivalent, final, tuple(row.pk for row in rows))
-    except (DatabaseError, RefundCalculationError, TypeError, ValueError):
+    except (DatabaseError, RefundCalculationError, TypeError, ValidationError, ValueError):
         return None
 
 

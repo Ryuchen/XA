@@ -120,10 +120,12 @@ def verified_asset_terms(proposal):
     if row.round_context is not None:
         values['round_context'] = row.round_context
     if row.provider_burden_basis is not None:
+        from .points_native_transfer_refund import signed as native_transfer_signed
         from .precise_negotiation import terms_unit
         from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
         terms = proposal.provider_terms
-        if (row.provider_burden_basis != PAID_COINS_V1 or row.prior_refund_id or row.is_final
+        if (row.provider_burden_basis != PAID_COINS_V1 or row.prior_refund_id
+                or (row.is_final and not native_transfer_signed(proposal))
                 or not isinstance(terms, list) or len(terms) != 1 or not isinstance(terms[0], dict)
                 or terms[0].get('burden_units') != convert_coin_units(
                     row.coin_units, LEGACY_COIN_UNITS, terms_unit(proposal.precise_basis))):

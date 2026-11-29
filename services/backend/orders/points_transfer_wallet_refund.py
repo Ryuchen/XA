@@ -51,7 +51,9 @@ def basis(order, receipt, wallet, proposal, refund, *, posted):
     source_units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
     if (case.order_id != order.pk or proposal.status != 'ACCEPTED' or not proposal.case_request_id
             or not supports(order, case) or len(terms) != 1 or (not native and terms[0]['additional_units'])
-            or not 0 <= refund.amount < receipt.paid_units or assets['is_final']
+            or not 0 <= refund.amount <= receipt.paid_units
+            or assets['is_final'] != (refund.amount == receipt.paid_units)
+            or (assets['is_final'] and (not native or assets['points_hundredths'] != receipt.points_hundredths))
             or (not refund.amount and (not native or not assets['points_hundredths']))
             or assets['redemption_id'] != receipt.pk or assets['coin_units'] != refund.amount
             or assets['prepaid_units'] != refund.amount or assets.get('prior_refund_id')
@@ -92,12 +94,12 @@ def verify_credit(order, receipt, proof, saved):
     refund, credit = proof.refund, proof.coin_transaction
     posting = PointsNegotiationPosting.objects.select_for_update().select_related('proposal__case').filter(
         points_refund=proof).first()
-    if (not posting or proof.is_final or posting.rounding_to_store_units
+    if (not posting or posting.rounding_to_store_units
             or posting.operator_id != refund.operator_account_id or posting.terms_hash != posting.proposal.terms_hash
             or posting.proposal.refund_units != proof.equivalent_units):
         raise ValidationError('积分转单的百分位退款凭证待核对')
     native = signed(posting.proposal)
-    if not native and refund.recovered_amount:
+    if not native and (proof.is_final or refund.recovered_amount):
         raise ValidationError('积分转单的百分位退款凭证待核对')
     if proof.coin_units:
         if (not credit or not credit.created_at or refund.customer_transaction_id != credit.pk
