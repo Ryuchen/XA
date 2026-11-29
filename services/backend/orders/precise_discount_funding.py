@@ -125,18 +125,21 @@ def capture_refund_funding(refund, credit, terms_hash):
     return signing.dumps(_refund_funding_facts(refund, credit, terms_hash), salt=REFUND_FUNDING_SALT)
 
 
-def verify_refund_source_allocations(order, *, allocation_ids=None):
+def verify_refund_source_allocations(order, *, allocation_ids=None, require_confirmed=False):
     from .points_funding_evidence import verified_order_allocations_locked
 
     # These are reservations carried through a refund, so a verifiable
     # in-flight directory action can remain pending. It cannot fund payout.
     try:
-        verified_order_allocations_locked(order, allocation_ids=allocation_ids, allow_unconfirmed_precise=True)
+        verified_order_allocations_locked(order, allocation_ids=allocation_ids,
+                                          allow_unconfirmed_precise=not require_confirmed)
     except (PointsFundingPlanError, ValidationError) as exc:
         raise ValidationError('协商退款的原补资凭据待核对') from exc
 
 
-def verify_refund_funding(execution, *, cutoff=None):
+def verify_refund_funding(execution, *, cutoff=None, verify_allocations=True):
+    from .precise_negotiation import is_mixed_full_refund
+
     refund = execution.refund
     saved = refund.benefit_effects.get(REFUND_FUNDING_KEY)
     try:
@@ -144,11 +147,22 @@ def verify_refund_funding(execution, *, cutoff=None):
     except signing.BadSignature as exc:
         raise ValidationError('协商退款原补资签名待核对') from exc
     through_id = signed.get('allocation_through_id') if isinstance(signed, dict) else None
+    mixed_full = is_mixed_full_refund(execution.proposal.precise_basis)
     if (type(through_id) is not int or through_id < 0
             or signed != _refund_funding_facts(refund, execution.customer_transaction,
-                                               execution.terms_hash, through_id=through_id)):
+                                               execution.terms_hash, through_id=None if mixed_full else through_id)):
         raise ValidationError('协商退款原补资分配清单待核对')
-    if cutoff is not None:
+    if not verify_allocations:
+        return
+    if mixed_full:
+        if execution.termination_processed_at:
+            from .precise_discount_funding_release import verify_complete_release
+
+            try:
+                verify_complete_release(refund.order, refund)
+            except SettlementError as exc:
+                raise ValidationError('协商全退的原补资释放待核对') from exc
+    elif cutoff is not None:
         try:
             require_verified_posting(refund.order, cutoff=cutoff)
         except SettlementError as exc:

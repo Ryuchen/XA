@@ -240,6 +240,22 @@ def execution_response(receipt):
         'msg':'协商终止已完成' if zero else '协商退款已完成'})
 
 
+def verify_execution_request(execution):
+    """Check the accepted proposal and request attached to the posted refund."""
+    from .refunds import request_fingerprint
+
+    proposal, refund = execution.proposal, execution.refund
+    if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
+            or not execution.accepted_at or execution.accepted_at != proposal.accepted_at
+            or refund.order_id != proposal.case.order_id or refund.operator_account_id != execution.operator_id
+            or refund.amount != proposal.refund_units or not isinstance(refund.benefit_effects, dict)
+            or refund.benefit_effects.get('negotiation_execution_version') != 1
+            or refund.reason != proposal.explanation or not refund.client_request_id
+            or refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason,
+                {'proposal_id': proposal.pk, 'terms_hash': proposal.terms_hash})):
+        raise ValidationError('协商退款凭证不一致，请联系管理员核对')
+
+
 def verify_execution(execution):
     """Fail closed when persisted refund evidence no longer matches its agreement."""
     from .negotiation_proposals import _decisions, _verified
@@ -247,7 +263,6 @@ def verify_execution(execution):
         raise ValidationError('该协商凭证不包含退款')
     proposal, refund = execution.proposal, execution.refund
     case, tx = proposal.case, execution.customer_transaction
-    from .refunds import request_fingerprint
     # After this refund, the same AfterSale row can be reopened for a later
     # episode. Verify against the proposal's recorded episode, not mutable
     # current case timestamps or request ID.
@@ -265,15 +280,8 @@ def verify_execution(execution):
         verify_refund(execution)
     elif cutover:
         verify_credit(execution)
-    if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
-            or execution.accepted_at != proposal.accepted_at or refund.order_id != case.order_id
-            or refund.operator_account_id != execution.operator_id or refund.amount != proposal.refund_units
-            or not isinstance(refund.benefit_effects, dict)
-            or refund.benefit_effects.get('negotiation_execution_version') != 1
-            or refund.reason != proposal.explanation or not refund.client_request_id
-            or refund.request_fingerprint != request_fingerprint(refund.amount, refund.reason,
-                {'proposal_id':proposal.pk, 'terms_hash':proposal.terms_hash})
-            or tx.order_id != case.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
+    verify_execution_request(execution)
+    if (tx.order_id != case.order_id or tx.tx_type != 'REFUND' or tx.status != 'SUCCESS'
             or (proposal.precise_basis is None and not cutover and (tx.amount != refund.amount
                 or tx.coin_units_per_coin != LEGACY_COIN_UNITS))
             or tx.wallet.account_id != case.account_id
@@ -566,7 +574,9 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         operator = current_refund_staff(operator)
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, capture_refund_funding, verify_refund_source_allocations
     if discount and SHORTFALL_KEY in discount:
-        verify_refund_source_allocations(order)
+        from .precise_negotiation import is_mixed_full_refund
+
+        verify_refund_source_allocations(order, require_confirmed=is_mixed_full_refund(proposal.precise_basis))
     refund = OrderRefund.objects.create(order=order, amount=proposal.refund_units, reason=proposal.explanation,
         operator=legacy_operator, operator_account=operator, client_request_id=request_id,
         request_fingerprint=request_fingerprint(proposal.refund_units, proposal.explanation,

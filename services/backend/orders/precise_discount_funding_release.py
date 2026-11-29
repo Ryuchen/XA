@@ -1,4 +1,4 @@
-"""Release an unstarted discounted order's reserved receipt capacity after full return."""
+"""Release discounted orders' reserved receipt capacity after verified full returns."""
 from uuid import UUID
 
 from django.core import signing
@@ -9,7 +9,7 @@ from stores.context import current_store
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS
 
-from .models import Order, OrderPointsFundingAction, OrderPreciseFundingRelease
+from .models import NegotiationExecution, Order, OrderPointsFundingAction, OrderPreciseFundingRelease
 from .points_funding_plan import PointsFundingPlanError
 from .precise_discount import prestart_return_credit
 from .precise_discount_funding import PreciseDiscountFunding, SHORTFALL_KEY, prestart_release_version, recorded
@@ -25,7 +25,26 @@ def cancelled(order):
             and order.payment_status == Order.PaymentStatus.REFUNDED and not order.in_service_at)
 
 
+def negotiated_full(order):
+    return (recorded(order) and order.status == Order.Status.COMPLETED and bool(order.in_service_at)
+            and order.payment_status == Order.PaymentStatus.REFUNDED)
+
+
 def _returned_credit(order, refund):
+    if negotiated_full(order):
+        from .precise_negotiation import verify_mixed_full_origin
+
+        execution = NegotiationExecution.objects.filter(refund=refund, proposal__case__order=order,
+            termination_processed_at__isnull=False).select_related('proposal__case', 'customer_transaction').first()
+        if not execution or not order.refunded_at:
+            raise SettlementError('补资释放缺少原协商全退凭证')
+        try:
+            credit = verify_mixed_full_origin(execution)
+        except (ValidationError, ValueError) as exc:
+            raise SettlementError('原协商全退凭证待核对') from exc
+        if not credit.created_at <= order.refunded_at <= execution.termination_processed_at:
+            raise SettlementError('补资释放与原协商时点待核对')
+        return credit
     credit = prestart_return_credit(order, refund)
     if (not cancelled(order) or not credit or not refund.operator_account_id
             or not order.status_logs.filter(action='REFUND', from_status=Order.Status.GRABBED,
@@ -37,7 +56,7 @@ def _returned_credit(order, refund):
 
 
 def permits_history(order):
-    if not cancelled(order) or not transaction.get_connection().in_atomic_block:
+    if not (cancelled(order) or negotiated_full(order)) or not transaction.get_connection().in_atomic_block:
         return False
     refund = order.refund_records.select_related('customer_transaction').first()
     if not refund:
@@ -73,10 +92,14 @@ def prelock_for_refund(order):
 
 
 def _snapshot(order, refund, credit, allocations):
-    return {'version': 1, 'store': current_store().slug, 'order_id': order.pk,
+    facts = {'version': 1, 'store': current_store().slug, 'order_id': order.pk,
             'payment_id': order.precise_settlement.payment_id, 'refund_id': refund.pk,
             'refund_transaction_id': credit.pk,
             'allocations': [list(row) for row in allocations]}
+    if negotiated_full(order):
+        execution = refund.negotiation_execution
+        facts.update(version=2, execution_id=execution.pk, terms_hash=execution.terms_hash)
+    return facts
 
 
 def _verify_release_set(order, refund, credit):
@@ -100,6 +123,7 @@ def _verify_release_set(order, refund, credit):
 def post_locked(order, refund):
     from users.receipt_usage_ledger import append_locked
 
+    refund.order = order
     credit = _returned_credit(order, refund)
     allocations = _original_allocations(order)
     if prestart_release_version(order):
@@ -107,7 +131,7 @@ def post_locked(order, refund):
         refund.benefit_effects[SNAPSHOT_KEY] = signing.dumps(_snapshot(order, refund, credit, rows), salt=SALT)
         refund.save(update_fields=['benefit_effects'])
     elif allocations:
-        raise SettlementError('原付款缺少开工前补资释放授权')
+        raise SettlementError('原付款缺少补资释放授权')
     releases = [OrderPreciseFundingRelease.objects.create(refund=refund, allocation=allocation, amount=allocation.amount)
                 for allocation in allocations]
     for release in releases:
@@ -166,7 +190,8 @@ def release_facts(release):
                                                                   COIN_HUNDREDTHS)
                 or not operation.created_at <= allocation.created_at <= action.created_at
                 <= operation.completed_at <= refund.created_at <= credit.created_at
-                <= order.refunded_at <= release.created_at):
+                <= order.refunded_at <= release.created_at
+                or (negotiated_full(order) and not refund.negotiation_execution.termination_processed_at <= release.created_at)):
             raise ValueError('invalid allocation evidence')
         receipt = _claimed_receipt(operation.claim, store.slug, allocation.receipt)
         # Source verification participates in the existing usage-ledger scan.
@@ -176,6 +201,7 @@ def release_facts(release):
             PlatformPointsFundingOperation.DoesNotExist) as exc:
         raise DjangoValidationError('补资释放缺少可复核的原到账、原分配或实退凭证') from exc
 
+    source = 'precise_negotiation_release' if negotiated_full(order) else 'precise_prestart_release'
     return ('RELEASE_100', f'order:{allocation.pk}', f'precise-order-release:{release.pk}', release.amount,
-            _digest(['precise_prestart_release', release.pk, allocation.pk, receipt.pk, key,
-                     refund.pk, credit.pk, order.pk, release.amount, release.created_at.isoformat()]))
+            _digest([source, release.pk, allocation.pk, receipt.pk, key, refund.pk, credit.pk, order.pk,
+                     release.amount, release.created_at.isoformat()]))

@@ -133,7 +133,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
-    from .precise_discount_funding import SHORTFALL_KEY, recorded
+    from .precise_discount_funding import SHORTFALL_KEY
     from .precise_settlement import verify_plan
     from engagement.selected_funding_precision import fingerprint_rows, verified_source_rows, verify_principal_for_negotiation
 
@@ -186,7 +186,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         if not refund and (order.funding_benefits_resolved_at or PointLedger.objects.filter(
                 event_key=f'order:{order.pk}:points').exists()):
             raise ValidationError('已确认的消费积分须先核对，暂不能执行首次协商退款')
-        if discounted and requested == order.amount and not recorded(order):
+        if discounted and requested == order.amount:
             sources = verified_source_rows(order, plan.payment, lock=lock, fully_refunded=refund is not None)
             if any(row.lot.coin_units_per_coin != COIN_HUNDREDTHS for row in sources):
                 raise ValidationError('已实扣的原资金批次记账单位待核对')
@@ -219,7 +219,7 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
                        else compute_provider_income(paid, mode, rate, fixed_deduction))
     retained = provider_amount - requested_hundredths
     shortfall = discount_terms.get(SHORTFALL_KEY, 0) if discount_terms else 0
-    if shortfall and (not selected or not partial or retained != principal - requested_hundredths + shortfall):
+    if shortfall and not (full_mixed or selected and partial and retained == principal - requested_hundredths + shortfall):
         raise ValidationError('当前协商须按原本金退款，并沿用已签名的补资缺口')
     if partial and retained < 0:
         raise ValidationError('当前百分位部分退款须由本人本单待结收益全额承担')
@@ -356,17 +356,18 @@ def verify_refund(execution, *, lock_sources=True):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
-    if recorded(order):
-        if not lock_sources:
-            raise ValidationError('含补资的原退款须单独核对')
-        from .financial_lock import lock_existing_order_money
-        from .models import Order
-
-        order = Order.objects.select_for_update().get(pk=order.pk)
-        lock_existing_order_money()
-        prelock_receipts(order)
-        refund.order = order
     exact = exact_terms(proposal.precise_basis)
+    if recorded(order):
+        if not lock_sources and not is_mixed_full_refund(proposal.precise_basis):
+            raise ValidationError('含补资的原退款须单独核对')
+        if lock_sources:
+            from .financial_lock import lock_existing_order_money
+            from .models import Order
+
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            lock_existing_order_money()
+            prelock_receipts(order)
+            refund.order = order
     settlement_transactions = ()
     if exact:
         shares = list(execution.shares.select_related(
@@ -504,17 +505,15 @@ def verify_refund(execution, *, lock_sources=True):
                 != expected_refund_ids):
         raise ValidationError('百分位协商退款凭证待核对')
     if discount and SHORTFALL_KEY in discount:
-        verify_refund_funding(execution, cutoff=share.settled_at if execution.finalized_at else None)
+        verify_refund_funding(execution, cutoff=share.settled_at if execution.finalized_at else None,
+                              verify_allocations=lock_sources)
     elif REFUND_FUNDING_KEY in effects:
         raise ValidationError('协商退款存在未核对的补资凭证')
     return tx
 
 
 def verify_mixed_full_deposit_origin(deficit):
-    from copy import copy
     from .models import NegotiationExecution
-    from .negotiation_proposals import _decisions, _verified
-    from .negotiation_termination import verify_termination_evidence
 
     refund = deficit.refund
     execution = NegotiationExecution.objects.filter(refund=refund).select_related(
@@ -528,13 +527,21 @@ def verify_mixed_full_deposit_origin(deficit):
             or not execution.shares.filter(deposit_deficit=deficit, account_id=deficit.account_id,
                                            deposit_deduction=deficit.amount).exists()):
         raise ValidationError('混合退款的原押金承担待核对')
+    verify_mixed_full_origin(execution)
+
+
+def verify_mixed_full_origin(execution):
+    """Verify an issued full refund without taking new order or funding locks."""
+    from copy import copy
+    from .negotiation_execution import verify_execution_request
+    from .negotiation_proposals import _decisions, _verified
+    from .negotiation_termination import verify_termination_evidence
+
     proposal = execution.proposal
-    tx = execution.customer_transaction
+    refund, tx = execution.refund, execution.customer_transaction
+    verify_execution_request(execution)
     paid_back = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    if (proposal.status != 'ACCEPTED' or execution.terms_hash != proposal.terms_hash
-            or not execution.accepted_at or execution.accepted_at != proposal.accepted_at
-            or proposal.refund_units != refund.amount
-            or refund.order_id != proposal.case.order_id or refund.operator_account_id != execution.operator_id
+    if (not is_mixed_full_refund(proposal.precise_basis)
             or not _exact_credit(tx, refund.order, Transaction.TxType.REFUND, paid_back, execution.accepted_at)
             or (tx.operator_id, tx.operator_account_id) != (refund.operator_id, refund.operator_account_id)):
         raise ValidationError('混合退款的原执行及老板返款待核对')
@@ -544,6 +551,7 @@ def verify_mixed_full_deposit_origin(deficit):
     _decisions(episode, proposal)
     verify_refund(execution, lock_sources=False)
     verify_termination_evidence(execution)
+    return tx
 
 
 def settled_refund_evidence(order):

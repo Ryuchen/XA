@@ -587,7 +587,8 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     if burden_units == COIN_HUNDREDTHS:
         from wallet.settlement_clocks import require_clock
         clock = require_clock()
-    if recorded(order):
+    from .precise_discount_funding_release import negotiated_full
+    if recorded(order) and not negotiated_full(order):
         from .points_funding_plan import PointsFundingPlanError
         discount = (execution.proposal.precise_basis or {}).get('ordinary_discount') or {}
         if not clock or discount.get(SHORTFALL_KEY) != order.funding_terms[SHORTFALL_KEY]:

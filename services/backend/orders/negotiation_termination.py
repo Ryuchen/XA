@@ -446,6 +446,14 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         object_id=str(case.pk), request_body={'proposal_id':proposal_id, 'refund_id':receipt.refund_id,
             'refund_units':receipt.refund.amount, 'client_request_id':request_id}, status_code=200)
     verify_termination_evidence(receipt)
+    from .precise_discount_funding_release import negotiated_full, post_locked as release_precise_funding
+    if negotiated_full(order):
+        from .settlement import SettlementError
+
+        try:
+            release_precise_funding(order, receipt.refund)
+        except SettlementError as exc:
+            raise ValidationError(str(exc)) from exc
     from .ordinary_transfer_capability import permits as ordinary_transfer_permits
     if ordinary_transfer_permits(order):
         from .ordinary_transfer_refund_release import record_locked as release_transfer_funding

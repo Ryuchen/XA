@@ -356,8 +356,8 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             require_order_funding_access(order)
         from .precise_discount_funding import funding_status_locked, recorded
         if recorded(order):
-            from .precise_discount_funding_release import cancelled, verify_complete_release
-            if include_prestart_cancelled and cancelled(order):
+            from .precise_discount_funding_release import cancelled, negotiated_full, verify_complete_release
+            if include_prestart_cancelled and (cancelled(order) or negotiated_full(order)):
                 from .settlement import SettlementError
                 try:
                     return verify_complete_release(order, order.refund_records.get())

@@ -1,5 +1,6 @@
 """A signed percentage-price service waits for an independently verified store receipt."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -485,6 +486,138 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             missing = self.admin.post(path + '/refund/', refund, format='json')
             self.assertEqual(missing.data['errorCode'], 'REFUND_RECEIPT_REVIEW')
             self.assertEqual(Order.objects.get(pk=order_id).refund_records.count(), 1)
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_funded_discount_full_negotiation_refund_releases_unused_receipt(self):
+        self.exercise_funded_full_negotiation()
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_funded_discount_full_refund_preserves_natural_completion_after_deadline(self):
+        self.exercise_funded_full_negotiation(completed=True)
+
+    def exercise_funded_full_negotiation(self, *, completed=False):
+        self.store = self.second
+        self.authorize_store()
+        claim = self.ok(self.post('xinan', {**self.data, 'amount': 7}))['claim_id']
+        other_claim = self.ok(self.post('xinan', {**self.data, 'amount': 3, 'request_id': str(uuid4()),
+                                                 'external_reference': 'FUNDED-NEGOTIATION-SECOND'}))['claim_id']
+        for registered in (claim, other_claim):
+            self.ok(self.action(registered, 'verify', {'request_id': str(uuid4())}))
+        url = f'/api/admin/platform/pass-refund-repayments/xinan/{claim}/service-allocation'
+        other_url = url.replace(claim, other_claim)
+        auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+        with TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media), store_context(self.second), ExitStack() as clock:
+            provider_wallet, shop = self.prepare_discount()
+            role = self.staff.admin_membership.roles.get()
+            role.permissions += ['support:edit', 'wallet:adjust', 'order:settle', 'report:view', 'report:audit']
+            role.save(update_fields=['permissions'])
+            from json import dumps
+
+            SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={'value': dumps({
+                'aftersale_hours': int(completed), 'income_freeze_hours': 0, 'version': 1,
+            })})
+            order_id = self.create_discount_order()
+            allocation = {'request_id': str(uuid4()), 'order_id': order_id,
+                          'amount': 41, 'coin_units_per_coin': 100}
+            other_allocation = {**allocation, 'request_id': str(uuid4()), 'amount': 24}
+            other_allocated = self.ok(self.client.post(other_url, other_allocation, format='json', **auth))
+            allocated = self.ok(self.client.post(url, allocation, format='json', **auth))
+            path = f'/api/orders/orders/{order_id}/'
+            player = APIClient(HTTP_HOST='xa.esports.club',
+                               HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            if completed:
+                report = self.complete_and_approve(path, order_id, player)
+                completed_at = Order.objects.get(pk=order_id).completed_at
+                deadline = completed_at + timedelta(hours=1)
+            else:
+                self.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
+            case = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
+                'order_id': order_id, 'affected_provider_account_ids': [self.provider.pk],
+                'reason': '补资型优惠服务按原构成全退', 'client_request_id': str(uuid4()),
+            }, format='json'))
+            case_path = f'/api/admin/aftersales/{case["id"]}/'
+            terms = {'refund_units': 5200, 'coin_units_per_coin': 100}
+            preview = self.ok(self.admin.get(case_path + 'negotiation-preview/', terms))
+            self.assertEqual(preview['provider_terms'][0]['additional_units'], 635)
+            proposal = self.ok(self.admin.post(case_path + 'negotiation-proposal/', {
+                **terms, 'request_id': str(uuid4()), 'expected_version': 0, 'explanation': '按原实付全退',
+                'provider_terms': [{'account_id': self.provider.pk, 'retained_units': 0}],
+            }, format='json'))
+            for participant in (self.boss, player):
+                self.ok(participant.post(path + 'negotiation-proposal/',
+                    {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+            execute = case_path + 'negotiation-execution/'
+            body = {'proposal_id': proposal['id'], 'client_request_id': str(uuid4())}
+            if completed:
+                late = deadline + timedelta(seconds=1)
+                clock.enter_context(mysql_settlement_time(late))
+                clock.enter_context(patch.object(OrderRefund._meta.get_field('created_at'), '_get_default', return_value=late))
+            declined = self.admin.post(execute, body, format='json')
+            self.assertEqual(declined.status_code, 400, declined.data)
+            self.assertFalse(OrderRefund.objects.filter(order_id=order_id).exists())
+            self.ok(self.admin.post(f'/api/admin/wallets/{provider_wallet.pk}/adjust/', {
+                'amount': 635, 'coin_units_per_coin': 100, 'remark': '隔离验证陪玩原可用承担',
+                'client_request_id': str(uuid4()),
+            }, format='json'))
+            append = receipt_usage_ledger.append_locked
+
+            def fail_second_release(*args, **kwargs):
+                if kwargs['kind'] == 'RELEASE_100' and kwargs['amount'] == 41:
+                    raise ValidationError('隔离补资释放失败')
+                return append(*args, **kwargs)
+
+            with patch.object(receipt_usage_ledger, 'append_locked', side_effect=fail_second_release):
+                failed = self.admin.post(execute, body, format='json')
+            self.assertNotEqual(failed.data['code'], 0, failed.data)
+            self.assertFalse(OrderRefund.objects.filter(order_id=order_id).exists())
+            release_ids = [other_allocated['allocation_id'], allocated['allocation_id']]
+            releases = OrderPreciseFundingRelease.objects.filter(allocation_id__in=release_ids).order_by('pk')
+            self.assertFalse(releases.exists())
+            self.assertEqual(Wallet.objects.get(pk=provider_wallet.pk).balance, 635)
+            result = self.ok(self.admin.post(execute, body, format='json'))
+            self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+            self.assertEqual(self.ok(self.client.post(other_url, other_allocation, format='json', **auth)), other_allocated)
+            self.assertEqual(self.ok(self.client.post(url, allocation, format='json', **auth)), allocated)
+            self.assertEqual(list(releases.values_list('amount', flat=True)), [24, 41])
+            order = Order.objects.get(pk=order_id)
+            if completed:
+                self.assertEqual((order.completed_at, ProviderReport.objects.get(pk=report.pk).audited_at),
+                                 (completed_at, report.audited_at))
+                self.assertGreater(order.refund_records.get().created_at, deadline)
+            else:
+                report = ProviderReport.objects.get(order=order)
+                for kind in ('COMPLETION', 'RESULT'):
+                    self.ok(player.post(f'/api/wallet/reports/{report.pk}/images/',
+                                        {'kind': kind, 'image': screenshot()}, format='multipart'))
+                self.ok(player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+                self.ok(self.admin.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            self.assertTrue(process_order(order_id))
+            self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                             [('PAY', -5200), ('REFUND', 5200), ('REFUND', -635), ('SHOP_INCOME', 635)])
+            self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'refunded_amount')),
+                             [('PREPAID', 4500), ('GIFT', 400), ('COMPENSATION', 300)])
+            self.assertEqual((order.platform_service_fees.get().fee_coin_hundredths,
+                              Wallet.objects.get(pk=self.wallet.pk).balance, Wallet.objects.get(pk=shop.pk).balance),
+                             (0, 17000, 635))
+            funding_status = f'/api/admin/platform/points-funding/xinan/orders/{order_id}'
+            status = self.ok(self.client.get(funding_status, **auth))
+            self.assertEqual((status['required_units'], status['allocated_units'], status['remaining_units']), (0, 0, 0))
+            next_order = self.create_discount_order()
+            self.ok(self.client.post(url, {**allocation, 'order_id': next_order, 'request_id': str(uuid4()), 'amount': 65},
+                                     format='json', **auth))
+            with transaction.atomic():
+                releases.filter(amount=41).update(amount=40)
+                self.assertNotEqual(self.admin.post(execute, body, format='json').data['code'], 0)
+                self.assertNotEqual(self.client.get(funding_status, **auth).data['code'], 0)
+                self.assertEqual(order.refund_records.count(), 1)
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                order.refund_records.update(request_fingerprint='0' * 64)
+                reconciliation = self.ok(self.client.get('/api/admin/platform/pass-refund-repayments/xinan/reconciliation', **auth))
+                self.assertEqual(reconciliation['status'], 'REVIEW')
+                first_receipt = next(row['receipt'] for row in reconciliation['claims'] if row['claim_id'] == claim)
+                self.assertIsNone(first_receipt['unallocated_coin_hundredths'])
+                transaction.set_rollback(True)
 
     def allocate_while_processing(self, url, payload, auth, receipt_id):
         ready, compete = Event(), Event()
