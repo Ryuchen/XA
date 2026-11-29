@@ -468,7 +468,9 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
     if WALLET_EVIDENCE in effects and not staff_team_basis(basis):
         raise ValidationError('原退款存在未核对的双陪承担凭证')
     if link:
-        if (order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED or not order.refunded_at
+        cumulative = link.prior_refund_units + link.execution.refund.amount
+        expected = order.PaymentStatus.REFUNDED if cumulative == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
+        if (order.payment_status != expected or not order.refunded_at
                 or CASH_DEPOSIT_RECOVERY_VERSION in effects and not staff_team_basis(basis)
                 or any(key in effects for key in (REFUND_FUNDING_KEY,
                                                    VIP_RENEWAL_FULL_WALLET_EVIDENCE, ORDINARY_DISCOUNT_FULL_WALLET_EVIDENCE,

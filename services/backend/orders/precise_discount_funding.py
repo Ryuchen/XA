@@ -101,9 +101,17 @@ def _funded_partial_execution(order):
     return None
 
 
+def _team_refund_is_full(order, execution, link):
+    from .precise_team_negotiation import covers_both_seats
+
+    if link:
+        return link.execution_id == execution.pk and link.prior_refund_units + execution.refund.amount == order.amount
+    return covers_both_seats(execution.proposal.precise_basis) and execution.refund.amount == order.amount
+
+
 def _funded_team_execution(order):
     from .models import NegotiationExecution
-    from .precise_team_negotiation import covers_both_seats, linked_rounds, required_team_funding, team_rebalances_funding
+    from .precise_team_negotiation import linked_rounds, required_team_funding, team_rebalances_funding
     from .staff_grab_funding import marked
 
     if (not marked(order) or order.required_provider_count != 2
@@ -117,13 +125,13 @@ def _funded_team_execution(order):
         return None
     basis = last.proposal.precise_basis
     required, rebalanced = required_team_funding(basis), team_rebalances_funding(basis)
-    if order.payment_status == order.PaymentStatus.REFUNDED and (order.status != order.Status.COMPLETED
-            or last.refund.amount != order.amount or not covers_both_seats(basis) or required or not rebalanced):
+    if not (required or rebalanced):
         return None
-    if required or rebalanced:
-        linked_rounds(last)
-        return last
-    return None
+    link = linked_rounds(last)
+    if order.payment_status == order.PaymentStatus.REFUNDED and (order.status != order.Status.COMPLETED
+            or required or not rebalanced or not _team_refund_is_full(order, last, link)):
+        return None
+    return last
 
 
 def permits_order_funding(order):
@@ -217,7 +225,7 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
     from stores.models import PlatformPointsFundingOperation
     from .points_funding_evidence import verified_order_allocations_locked
     from .precise_addon_store_funding import recorded_payment
-    from .precise_team_negotiation import required_team_funding, staff_team_basis
+    from .precise_team_negotiation import linked_rounds, required_team_funding, staff_team_basis
     from .staff_grab_funding import deferred_commission, needs_shortfall_evidence, verified_shortfall
 
     if not transaction.get_connection().in_atomic_block or not (staff_agreement or uses_precise_allocations(order)):
@@ -234,7 +242,8 @@ def verified_capacity_locked(order, *, cutoff=None, staff_agreement=None):
         team = staff_team_basis(basis)
         staff_basis = basis['team']['staff_grab'] if team else basis['staff_grab']
         required = required_team_funding(basis) if team else basis['partial_refund'].get('required_after_refund', staff_basis['shortfall'])
-        full_team_refund = team and staff_agreement.refund.amount == order.amount and required == 0
+        full_team_refund = (team and required == 0 and order.payment_status == order.PaymentStatus.REFUNDED
+                            and _team_refund_is_full(order, staff_agreement, linked_rounds(staff_agreement)))
         expected_status = order.PaymentStatus.REFUNDED if full_team_refund else order.PaymentStatus.PARTIALLY_REFUNDED
         if (order.payment_status != expected_status
                 or staff_agreement.refund.order_id != order.pk or not staff_agreement.termination_processed_at

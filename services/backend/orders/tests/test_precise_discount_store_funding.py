@@ -2375,6 +2375,13 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
                        NEGOTIATION_REFUND_EXECUTION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
                        NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_mixed_team_can_refund_the_full_remainder_in_the_second_round(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='rounds-full', team_prefund=True,
+                                          team_promo=True, team_recovery=True)
+
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
+                       NEGOTIATION_FOLLOWUP_ENABLED=True)
     def test_staff_mixed_team_two_rounds_keep_cash_deposit_and_confirmed_store_funding_separate(self):
         self._exercise_staff_grab_funding(seats=2, team_refund='rounds', team_recovery=True, team_prefund=True)
 
@@ -2684,8 +2691,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 return
             if team_refund:
                 self._refund_staff_team(order_id, path, players, [account.pk for _, account in providers], reviewer,
-                    both=team_refund in ('both', 'full', 'partial-overage'), rounds=team_refund in ('rounds', 'rounds-overage'),
-                    full=team_refund == 'full', partial_overage=team_refund.endswith('-overage'),
+                    both=team_refund in ('both', 'full', 'partial-overage'),
+                    rounds=team_refund in ('rounds', 'rounds-overage', 'rounds-full'),
+                    full=team_refund == 'full', partial_overage=team_refund in ('partial-overage', 'rounds-overage', 'rounds-full'),
+                    full_remainder=team_refund == 'rounds-full',
                     funding=(allocation_url, allocation, auth) if shortfall else None, prefund=team_prefund, promo=team_promo,
                     recover=team_recovery)
                 return
@@ -2909,7 +2918,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         return execute, body
 
     def _refund_staff_team(self, order_id, order_path, players, accounts, reviewer, *, both, rounds, full=False,
-                           partial_overage=False, funding=None, prefund=False, promo=False, recover=False):
+                           partial_overage=False, full_remainder=False, funding=None, prefund=False, promo=False, recover=False):
         from console.deposit_clearance import _verified_ordinary_negotiated_person
         from console.serializers import AdminOrderSerializer
         from orders.grab_original_facts import original_amount_facts
@@ -3140,12 +3149,16 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         gross_refund = first_refund
         burdens = {account: burden if account in affected else 0 for account in accounts}
         if rounds:
-            second_refund = 1400 if partial_overage else 1200 if promo or recover else 300 if funding else 400
+            second_refund = 1500 if full_remainder else 1400 if partial_overage else 1200 if promo or recover else 300 if funding else 400
             second = self.ok(self.admin.post('/api/admin/aftersales/open-negotiation/', {
                 'order_id': order_id, 'affected_provider_account_ids': accounts[1:],
                 'reason': '第二席按原付款追加退款', 'client_request_id': str(uuid4()),
             }, format='json'))
             self.assertEqual(second['id'], case['id'])
+            if full_remainder:
+                too_much = self.admin.get(path + 'negotiation-preview/', {**terms, 'refund_units': second_refund + 100})
+                self.assertEqual(too_much.status_code, 400, too_much.data)
+                self.assertEqual(order.refund_records.count(), 1)
             amendment = self.ok(self.admin.post(path + 'negotiation-proposal/', {
                 **terms, 'refund_units': second_refund, 'request_id': str(uuid4()), 'expected_version': 1,
                 'explanation': '第二轮由另一原席承担',
@@ -3174,11 +3187,19 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             if partial_overage:
                 later = order.refund_records.get(client_request_id=second_body['client_request_id'])
                 row = later.negotiation_execution.shares.get(account_id=accounts[1])
-                self.assertEqual((row.pending_deduction, row.wallet_deduction, row.deposit_deduction), (1349, 20, 31))
+                self.assertEqual((row.pending_deduction, row.wallet_deduction, row.deposit_deduction),
+                                 (1349, 20, second_refund - 1349 - 20))
             self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
             self.assertEqual(self.ok(self.admin.post(execute, second_body, format='json')), second_result)
             order.refresh_from_db()
             self.assertEqual(order.status, order.Status.COMPLETED)
+            if full_remainder:
+                self.assertEqual(order.payment_status, order.PaymentStatus.REFUNDED)
+                case_after = order.aftersales.get()
+                self.assertEqual(case_after.status, 'REFUNDED')
+                self.assertEqual([event['status'] for event in case_after.history
+                                  if event['status'] in ('PARTIALLY_REFUNDED', 'REFUNDED')],
+                                 ['PARTIALLY_REFUNDED', 'REFUNDED'])
             self.assertEqual(list(order.refund_records.order_by('pk').values_list('amount', flat=True)),
                              [first_refund // 10, second_refund // 10])
             gross_refund += second_refund
@@ -3271,7 +3292,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
                          {account: 1349 - burdens[account] for account in accounts if burdens[account] < 1349})
         self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').order_by('pk').values_list('amount', flat=True)),
-                         ([102] if partial_overage else [] if funding else [2]) + ([rounding] if rounding else []))
+                         ([202] if full_remainder else [102] if partial_overage else [] if funding else [2])
+                         + ([rounding] if rounding else []))
         if funding:
             order.refresh_from_db()
             precise_income = AdminOrderSerializer(order).data['precise_income']
@@ -3281,12 +3303,22 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         fee = order.platform_service_fees.get()
         net = 2900 - gross_refund
         self.assertEqual((fee.net_original_coin_hundredths, fee.fee_coin_hundredths), (net, net // 100))
+        if full_remainder:
+            self.assertEqual(fee.status, 'NOT_DUE')
         period = fee_period(timezone.localdate(fee.settled_at).replace(day=1))
         self.assertEqual((period['status'], period['net_coin_hundredths']), ('VERIFIED', net // 100))
         self.assertEqual(self.ok(self.admin.post(execute, body, format='json')), result)
+        if full_remainder:
+            with transaction.atomic():
+                order.aftersales.filter(pk=case_after.pk).update(status='PARTIALLY_REFUNDED')
+                for request in (body, second_body):
+                    damaged = self.admin.get(execute, request)
+                    self.assertNotEqual(damaged.data['code'], 0, damaged.data)
+                self.assertEqual(fee_period(timezone.localdate(fee.settled_at).replace(day=1))['status'], 'REVIEW')
+                transaction.set_rollback(True)
         facts = original_amount_facts(accounts, as_of=timezone.now())
         self.assertEqual({account: facts[account].amount for account in accounts},
-                         {account: 150 - burdens[account] // 10 for account in accounts})
+                         {account: 0 if full_remainder else 150 - burdens[account] // 10 for account in accounts})
         for assignment in order.providers.all():
             verified, person = _verified_ordinary_negotiated_person(order, assignment)
             self.assertTrue(verified)

@@ -613,13 +613,13 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         coin_units_per_coin=units,
         balance_before=before, balance_after=customer.balance, operator=legacy_operator, operator_account=operator,
         remark=f'协商退款：{order.order_no}')
+    prior_selected_refund = None
     if selected_principal:
         from engagement.funding_wallet import refund_locked_order_funding
         if selected_principal['version'] == 3:
             refund_locked_order_funding(order, customer, refund.amount, verified_precise_wallet=True)
         else:
             team = proposal.precise_basis.get('team') or {}
-            prior_selected_refund = None
             if team.get('version') == 2 and team.get('staff_grab'):
                 prior_selected_refund = OrderRefund.objects.get(pk=team['previous'][2], order=order)
             refund_locked_order_funding(order, customer, refund.amount, selected_principal_payment=payment,
@@ -664,18 +664,19 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
             refund.benefit_effects[ORDINARY_DISCOUNT_REFUND_VERSION] = discount['version']
     if transfer_snapshot:
         refund.benefit_effects['ordinary_transfer_negotiation_version'] = 1
+    cumulative_amount = refund.amount + (prior_selected_refund.amount if prior_selected_refund else 0)
+    full = cumulative_amount == order.amount
     if discount:
         from coupons.benefits import restore_order_coupons
         from .precise_discount import coupon_outcome
 
-        full = proposal.refund_units == order.amount
         if full and discount_coupon and discount_coupon['restore_on_refund'] and restore_order_coupons(
                 order, user_coupon_id=discount_coupon['user_coupon_id']) != 1:
             raise ValidationError('百分位优惠订单的原券返还待核对')
         refund.benefit_effects['order_coupon_results'] = coupon_outcome(discount_coupon, full=full)
         if SHORTFALL_KEY in discount:
             refund.benefit_effects[REFUND_FUNDING_KEY] = capture_refund_funding(refund, customer_tx, proposal.terms_hash)
-    elif proposal.refund_units == order.amount:
+    elif full:
         from coupons.benefits import restore_order_coupons
         from coupons.models import UserCoupon
         coupons = list(UserCoupon.objects.select_for_update().filter(
@@ -722,7 +723,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     refund.recovered_coin_units_per_coin = burden_units
     refund.save(update_fields=['recovered_amount', 'recovered_coin_units_per_coin', 'benefit_effects', 'customer_transaction'])
     from django.utils import timezone
-    order.payment_status = order.PaymentStatus.REFUNDED if proposal.refund_units == order.amount else order.PaymentStatus.PARTIALLY_REFUNDED
+    order.payment_status = order.PaymentStatus.REFUNDED if full else order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = timezone.now()
     order.save(update_fields=['payment_status', 'refunded_at', 'updated_at'])
     if (proposal.precise_basis or {}).get('team', {}).get('version') == 2:

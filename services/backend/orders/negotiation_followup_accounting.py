@@ -24,13 +24,15 @@ FOLLOWUP_MARKER = 'negotiation_followup_v1'
 def marked_followup_id(order):
     """Read the persisted chain marker, not the caller's possibly stale order."""
     from .models import Order
-    terms = Order.objects.filter(pk=order.pk).values_list('funding_terms', flat=True).first()
+    terms, payment_status = (Order.objects.filter(pk=order.pk).values_list('funding_terms', 'payment_status').first()
+                             or (None, None))
     if not isinstance(terms, dict) or FOLLOWUP_MARKER not in terms:
         from .staff_grab_funding import marked
 
-        if order.required_provider_count == 2 and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
+        if order.required_provider_count == 2 and payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED,
+                                                                     Order.PaymentStatus.REFUNDED):
             links = NegotiationFollowupLink.objects.filter(order=order, execution__proposal__precise_basis__team__version=2)
-            if terms is None:
+            if terms is None and payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
                 return links.values_list('pk', flat=True).first()
             if marked(order):
                 return links.filter(execution__proposal__precise_basis__team__staff_grab__isnull=False).values_list(

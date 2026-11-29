@@ -232,7 +232,9 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': affected['cycle'], **staff_terms}
     if previous:
-        if previous.proposal.affected_accounts == list(scope) or previous.refund.amount + requested >= order.amount:
+        cumulative = previous.refund.amount + requested
+        if (previous.proposal.affected_accounts == list(scope) or cumulative > order.amount
+                or (cumulative == order.amount and not staff)):
             raise ValidationError('双陪第二次协商须核对原终止席位及剩余可退额')
         team.update(version=2, previous=round_facts(previous))
     return {**common, 'share_id': affected['share_id'], 'scope': scope[0],

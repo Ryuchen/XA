@@ -135,6 +135,10 @@ def verify_refund_episode_closed(receipt, case):
     if cumulative > order.amount:
         raise ValidationError('协商累计退款超过原付款')
     expected_status = 'REFUNDED' if cumulative == order.amount else 'PARTIALLY_REFUNDED'
+    if (expected_status == 'REFUNDED' and (receipt.proposal.precise_basis or {}).get('team', {}).get('version') == 2
+            and (case.status, case.created_at, case.client_request_id) != (
+                expected_status, receipt.proposal.case_opened_at, receipt.proposal.case_request_id)):
+        raise ValidationError('双陪累计全退后的售后结案状态待核对')
     entries = [row for row in case.history if isinstance(row, dict) and row.get('status') == expected_status
                and row.get('created_at') == receipt.proposal.case_opened_at.isoformat()
                and row.get('client_request_id') == receipt.proposal.case_request_id]
