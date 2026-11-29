@@ -41,7 +41,10 @@ def principal_group_payment(payment):
 
 
 def funded_principal_payment(payment):
-    return principal_group_payment(payment) and recorded_payments(payment.intent.order).exists()
+    from .precise_addon import is_precise_team_payment
+
+    return (principal_group_payment(payment) and not is_precise_team_payment(payment)
+            and recorded_payments(payment.intent.order).exists())
 
 
 def funded_refund_payment(payment):

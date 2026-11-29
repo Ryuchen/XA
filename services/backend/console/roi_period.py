@@ -60,7 +60,7 @@ def _valid_assignments(order, assignments):
                     for row in assignments))
 
 
-def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNITS, funded_as_of=False):
+def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNITS, verified_as_of=False):
     from rest_framework.exceptions import ValidationError
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     from orders.addon_payment import verify_receipt
@@ -70,7 +70,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
     result = {'provider': 0, 'gift_compensation': 0}
     try:
         for addon in addons:
-            if not funded_as_of:
+            if not verified_as_of:
                 verify_receipt(addon, mixed_refund_cutoff=end - timedelta(microseconds=1))
             precise = original_principal_split(addon)
             funding = verify_own_funding(addon)
@@ -84,7 +84,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
                                        convert_coin_units(addon.provider_income, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                 result['gift_compensation'] += addon.intent.gift + addon.intent.compensation
             refunds = addon.refund_records.select_related('proposal', 'buyer_transaction').order_by('created_at', 'pk')
-            if funded_as_of:
+            if verified_as_of:
                 refunds = refunds.filter(buyer_transaction__created_at__lt=end)
             for refund in refunds:
                 if refund.created_at < paid_at:
@@ -117,7 +117,7 @@ def _verified_addon_costs(addons, start, end, *, provider_units=LEGACY_COIN_UNIT
                                            convert_coin_units(burden, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
                     result['gift_compensation'] -= addon.business_amount(sum(
                         item['amount_raw'] for item in expected_plan if item['kind'] in ('GIFT', 'COMPENSATION')))
-            if not funded_as_of and any(row.refunded_amount != returned[row.pk] for row in allocations):
+            if not verified_as_of and any(row.refunded_amount != returned[row.pk] for row in allocations):
                 return None
     except (ValidationError, FundingPlanError):
         return None
@@ -703,7 +703,7 @@ def _funded_addon_payment_cost(order, plan, start, end):
             or share.provider_income != compute_provider_income(share.settlement_base, commission_rate=share.commission_rate)):
         return None
     addons = verify_reporting_history(order, before=end, plan=plan)
-    costs = _verified_addon_costs(addons, start, end, provider_units=COIN_HUNDREDTHS, funded_as_of=True)
+    costs = _verified_addon_costs(addons, start, end, provider_units=COIN_HUNDREDTHS, verified_as_of=True)
     if costs is None:
         return None
     main = 0
@@ -721,12 +721,13 @@ def _precise_service_payment_cost(order_id, start, end):
     from rest_framework.exceptions import ValidationError
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from engagement.selected_funding_precision import uses_precise_funding, verify_sources as verify_selected_sources
-    from orders.addon_payment import has_later_unlinked_precise_addon_debit
+    from orders.addon_payment import addon_payment_period, has_later_unlinked_precise_addon_debit
     from orders.financial_lock import lock_order_money
     from orders.points_funding_plan import PointsFundingPlanError, plan_verified_order
     from orders.points_native_addon import verified_purchases
     from orders.points_service_payment import uses_native_payment
     from orders.points_settlement_test import verified_order_settlement_display
+    from orders.precise_addon import team_addons_supported
     from orders.precise_addon_store_funding import recorded_payments
     from orders.precise_settlement import verify_plan
     from orders.precise_settlement_models import OrderPreciseSettlement
@@ -755,11 +756,13 @@ def _precise_service_payment_cost(order_id, start, end):
             plan = OrderPreciseSettlement.objects.select_related('payment__wallet').filter(order=order).first()
             if not plan:
                 return None
-            if ((not order.settled_at or order.settled_at >= end)
+            team = team_addons_supported(order, plan)
+            if (not team and (not order.settled_at or order.settled_at >= end)
                     and (recorded_payments(order).exists() or has_later_unlinked_precise_addon_debit(order, end))):
                 return _funded_addon_payment_cost(order, plan, start, end)
             shares = verify_plan(order, plan, list(order.providers.order_by('pk')),
-                                 mixed_refund_cutoff=end - timedelta(microseconds=1))
+                                 mixed_refund_cutoff=end - timedelta(microseconds=1),
+                                 team_period_end=end if team else None)
             returned = sum(share.settlement_base - share.current_settlement_base for share in shares.values())
             gift_compensation = 0
             if uses_precise_funding(order):
@@ -772,10 +775,11 @@ def _precise_service_payment_cost(order_id, start, end):
                 sources = verified_sources(order, original)
                 if any(row.kind != 'PREPAID' for row in sources) or sum(row.refunded_amount for row in sources) != returned:
                     return None
-            addons = list(OrderAddonPayment.objects.filter(intent__order=order)
-                          .select_related('intent', 'buyer_transaction__wallet'))
+            addons = OrderAddonPayment.objects.filter(intent__order=order).select_related('intent', 'buyer_transaction__wallet')
+            if team:
+                addons = addons.filter(addon_payment_period(end=end))
             units = plan.coin_units_per_coin
-            costs = _verified_addon_costs(addons, start, end, provider_units=units)
+            costs = _verified_addon_costs(addons, start, end, provider_units=units, verified_as_of=team)
             if costs is None:
                 return None
             main = sum(row.provider_income for row in shares.values()) if start <= plan.payment.created_at < end else 0
