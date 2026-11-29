@@ -25,9 +25,12 @@ REFUND_SALT = 'wallet.wechat-recharge-closure-refund.v1'
 REFUND_PERMISSION = 'wechat_recharge_refund:verify'
 
 
+def is_late_payment(intent, paid_at, notice):
+    return bool(notice and _notice_valid(notice) and intent.created_at < notice.started_at < paid_at)
+
+
 def _late_payment_notice(receipt, notice):
-    if (not notice or not _notice_valid(notice) or receipt.recharge_id or not
-            receipt.intent.created_at < notice.started_at < receipt.paid_at):
+    if receipt.recharge_id or not is_late_payment(receipt.intent, receipt.paid_at, notice):
         raise RechargeIntentConflict('原收款不符合闭店后实收且未入账的条件')
     _verify_receipt(receipt, require_created_at=True)
     key = receipt_key(receipt.transaction_id)

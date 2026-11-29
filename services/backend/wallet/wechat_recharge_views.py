@@ -72,9 +72,13 @@ def _query_original(intent, gateway):
         if (error.status, error.code) != (404, 'ORDER_NOT_EXIST'):
             raise
         return 'ABSENT'
-    if payload['trade_state'] == 'SUCCESS':
+    state = payload['trade_state']
+    if state == 'SUCCESS':
         register_verified_receipt(payment_from_authenticated_query(payload))
-    return payload['trade_state']
+    elif state == 'REFUND':
+        register_verified_receipt(payment_from_authenticated_query(payload, allow_refund_state=True),
+                                  late_refund_only=True)
+    return state
 
 
 def _owned_intent(account, pk, *, lock=False):
@@ -268,8 +272,9 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None):
         _require_original_merchant(intent, protocol)
         gateway = WeChatPayGateway(protocol)
         state = _query_original(intent, gateway)
-        if state == 'SUCCESS':
-            return _receipt_reply(WeChatRechargeIntent.objects.get(pk=intent.pk))
+        if state in ('SUCCESS', 'REFUND'):
+            updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
+            return _receipt_reply(updated) or _reply(updated, 'PENDING')
         now = timezone.now()
         if (state == 'NOTPAY' and intent.payment_expires_at <= now
                 and intent.last_submit_at + LEASE <= now):

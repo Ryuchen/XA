@@ -13,7 +13,7 @@ from django.db import DatabaseError
 from django.test import override_settings
 from django.urls import resolve
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.models import WechatIdentity
 from club_accounts.services import get_or_create_account_for_legacy_user
@@ -100,6 +100,85 @@ class WeChatRechargeCheckoutTest(APITestCase):
             response = self.client.post(url, HTTP_HOST='sl.esports.club')
         self.assertEqual(response.json()['data']['status'], 'UNPAID')
         self.assertIsNone(response.json()['data']['payment'])
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True)
+    def test_refund_state_recovers_late_payment_without_treating_it_as_refunded(self):
+        from stores.closure import NOTICE_POLICY_VERSION
+        from stores.context import current_store
+        from stores.models import PlatformAccount, PlatformRoleGrant, StoreClosureNotice
+        from stores.platform_auth import issue_tokens
+        from .models import Transaction
+
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            before_notice = self.paid_payload(intent)
+            self.accept({**before_notice, 'trade_state': 'REFUND'})
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+            self.assertFalse(WeChatRechargeReceipt.objects.exists())
+
+            store, started_at = current_store(), timezone.now()
+            finance = PlatformAccount.objects.create(username='finance-lost-recharge-notification',
+                phone='13800009885', is_phone_verified=True)
+            StoreClosureNotice.objects.create(store=store, applicant=finance, reason_category='OPERATOR_REQUEST',
+                reason='隔离闭店充值恢复', started_at=started_at, notice_policy_version=NOTICE_POLICY_VERSION, notice_days=30,
+                earliest_settlement_at=started_at + timedelta(days=30), client_request_id='closure-original-recovery',
+                request_fingerprint='a' * 64, clock_source='ISOLATED', clock_identity='ISOLATED')
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'PENDING')
+            self.assertFalse(WeChatRechargeReceipt.objects.exists())
+
+            late_payment = {**self.paid_payload(intent), 'trade_state': 'REFUND'}
+            self.accept({**late_payment, 'payer': {'openid': 'other-payer'}})
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').status_code, 409)
+            self.assertFalse(WeChatRechargeReceipt.objects.exists())
+            self.accept(late_payment)
+            self.responses.reset_mock()
+            recovered = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+            self.assertEqual(recovered.status_code, 200, recovered.content)
+            self.assertEqual(recovered.json()['data']['status'], 'AWAITING_STAFF')
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json(), recovered.json())
+            self.responses.assert_called_once()
+
+        receipt = WeChatRechargeReceipt.objects.get(intent=intent)
+        self.assertEqual(receipt.transaction_id, late_payment['transaction_id'])
+        self.assertIsNone(receipt.recharge_id)
+        self.assertFalse(hasattr(receipt, 'closure_refund'))
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        blockers = {row['code'] for row in closure_obligation_readiness(store)['blockers']}
+        self.assertIn('WECHAT_RECHARGE_PENDING', blockers)
+        self.assertNotIn('WECHAT_RECHARGE_ORDER_UNRESOLVED', blockers)
+
+        PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug=store.slug)
+        finance_url = f'/api/admin/platform/wechat-recharge-refunds/{store.slug}/{receipt.pk}'
+        finance_client = APIClient(HTTP_HOST='admin.esports.club',
+                                   HTTP_AUTHORIZATION='Bearer ' + issue_tokens(finance, 'SMS', finance.phone)[0])
+        refund_no = 'merchant-original-refund'
+        verification = {'action': 'VERIFY_EXTERNAL', 'merchant_refund_no': refund_no}
+        refund = {'out_trade_no': intent.merchant_order_no, 'transaction_id': receipt.transaction_id,
+                  'out_refund_no': refund_no, 'refund_id': 'external-refund-1', 'channel': 'ORIGINAL',
+                  'status': 'SUCCESS', 'success_time': timezone.now().isoformat(),
+                  'amount': {'total': 123, 'refund': 123, 'payer_total': 123, 'payer_refund': 123,
+                             'settlement_total': 123, 'settlement_refund': 123, 'discount_refund': 0, 'currency': 'CNY'}}
+        with patch('wallet.wechat_recharge_gateway.load_merchant', return_value=(self.protocol, True, intent.notify_url)):
+            self.accept({**refund, 'amount': {**refund['amount'], 'refund': 122, 'payer_refund': 122, 'settlement_refund': 122}})
+            self.assertEqual(finance_client.post(finance_url, verification, format='json').status_code, 409)
+            self.assertIn('WECHAT_RECHARGE_PENDING',
+                          {row['code'] for row in closure_obligation_readiness(store)['blockers']})
+            self.accept(refund)
+            self.responses.reset_mock()
+            finished = finance_client.post(finance_url, verification, format='json')
+            self.assertEqual(finished.status_code, 200, finished.content)
+            self.assertEqual(finished.json()['data']['status'], 'SUCCESS')
+            self.assertEqual(finance_client.post(finance_url, verification, format='json').json(), finished.json())
+            self.responses.assert_called_once()
+        self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').json()['data']['status'], 'REFUNDED')
+        self.assertNotIn('WECHAT_RECHARGE_PENDING',
+                         {row['code'] for row in closure_obligation_readiness(store)['blockers']})
+        self.assertFalse(RechargeRecord.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
 
     def test_signed_not_found_allows_same_key_retry_only_before_deadline_after_lease(self):
         self.responses.side_effect = TimeoutError

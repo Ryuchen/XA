@@ -55,7 +55,7 @@ def _verify_receipt(receipt, *, require_created_at=False):
     raise RechargeIntentConflict('微信实际收款凭证与原充值不一致')
 
 
-def register_verified_receipt(bundle):
+def register_verified_receipt(bundle, *, late_refund_only=False):
     if not current_store() or not isinstance(bundle, PaymentEvidenceBundle):
         raise RechargeIntentConflict('缺少本店微信收款凭证')
     paid = bundle.verified_payment
@@ -69,6 +69,13 @@ def register_verified_receipt(bundle):
                     or paid.paid_at < intent.created_at.replace(microsecond=0)
                     or paid.paid_at > timezone.now() + timedelta(minutes=5)):
                 raise RechargeIntentConflict('微信实收与本店原充值不一致')
+            if late_refund_only:
+                from stores.models import StoreClosureNotice
+                from .wechat_recharge_closure import is_late_payment
+
+                notice = StoreClosureNotice.objects.filter(store_id=current_store().pk).first()
+                if not is_late_payment(intent, paid.paid_at, notice):
+                    return None
             receipt = WeChatRechargeReceipt.objects.filter(intent=intent).first()
             if not receipt:
                 return WeChatRechargeReceipt.objects.create(
