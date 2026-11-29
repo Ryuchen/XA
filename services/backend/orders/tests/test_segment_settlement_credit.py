@@ -428,6 +428,23 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
             'segment_id': new.pk, 'entry_image': screenshot(),
         }, format='multipart'))
         self.ok(self.client.post(f'{path}complete/', {'completion_image': screenshot()}, format='multipart'))
+        if selected:
+            self.login(self.admin)
+            preview_url = f'/api/admin/orders/{order.pk}/segment-refund-preview/'
+            scope = {'refund_amount': 1000, 'coin_units_per_coin': 100,
+                     'affected_provider_account_ids': [self.accounts[replacement.pk].pk]}
+            with override_settings(SEGMENT_REFUND_PREVIEW_ENABLED=True):
+                preview = self.ok(self.client.post(preview_url, scope, format='json'))
+                self.assertEqual((preview['coin_units_per_coin'], preview['refund_amount'], preview['original_amount']),
+                                 (100, 1000, price * 10))
+                self.assertEqual(preview['payment_sources'], [{'kind': 'PREPAID', 'amount': 1000}])
+                row = preview['burdens'][0]
+                self.assertEqual((row['pending_income'], row['deposit_amount'], row['shortfall']), (new_income, 130, 0))
+                with transaction.atomic():
+                    Transaction.objects.filter(pk=payment.pk).update(coin_units_per_coin=10)
+                    self.assertEqual(self.client.post(preview_url, scope, format='json').status_code, 409)
+                    transaction.set_rollback(True)
+                self.assertFalse(order.refund_records.exists())
         self.submit_and_approve(order, old, self.provider)
         if fixed_case:
             self.login(self.admin)

@@ -1,10 +1,12 @@
 import os
 from unittest import skipUnless
+from unittest.mock import patch
 from datetime import timedelta
 
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
+from stores.db import connection
 
 from orders.models import AfterSale, OrderParticipationSegment, OrderSegmentPersonSettlement
 from orders.refunds import RefundError, build_refund_plan
@@ -115,7 +117,12 @@ class SegmentRefundPreviewTest(APITransactionTestCase):
         self.assertEqual(self.preview(order, 10, affected_provider_account_ids=[999999]).data['errorCode'],
                          'SEGMENT_REFUND_SCOPE_INVALID')
         self.mature(order)
-        self.assertEqual(self.preview(order, 10).data['errorCode'], 'SEGMENT_REFUND_EXPIRED')
+        from common.mysql_test_support import mysql_settlement_time
+
+        observed = (mysql_settlement_time(self.settlement_time) if connection.vendor == 'mysql'
+                    else patch('django.utils.timezone.now', return_value=self.settlement_time))
+        with observed:
+            self.assertEqual(self.preview(order, 10).data['errorCode'], 'SEGMENT_REFUND_EXPIRED')
 
     def test_preview_shows_shortfall_after_pending_wallet_and_deposit(self):
         from wallet.services import get_wallet
@@ -134,6 +141,55 @@ class SegmentRefundPreviewTest(APITransactionTestCase):
         self.assertFalse(result['executable'])
         wallet.refresh_from_db(); profile.refresh_from_db()
         self.assertEqual((wallet.balance, wallet.frozen_amount, profile.deposit_paid), (300, 5000, 700))
+
+    def test_ordinary_preview_rechecks_staff_permission_after_locking_the_book(self):
+        from orders.financial_lock import lock_existing_order_money
+
+        order, _, _, _ = self.finished_order()
+        staff = self.accounts[self.admin.pk]
+
+        def revoke_while_waiting():
+            lock_existing_order_money()
+            type(staff).objects.filter(pk=staff.pk).update(can_login=False)
+
+        with patch('orders.segment_refund_preview.lock_existing_order_money', side_effect=revoke_while_waiting):
+            response = self.preview(order, 510)
+        self.assertEqual(response.status_code, 403, response.data)
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_preview_uses_exact_wallet_and_deposit_amounts_after_cutover(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        from wallet.services import get_wallet
+
+        order, replacement, _, _ = self.finished_order()
+        payment = order.transactions.get(tx_type='PAY')
+        account = self.accounts[replacement.pk]
+        wallet = get_wallet(account=account, user=replacement)
+        profile = replacement.escort_profile
+        wallet.balance, wallet.frozen_amount, wallet.coin_units_per_coin = 3005, 50000, 100
+        wallet.save(update_fields=['balance', 'frozen_amount', 'coin_units_per_coin'])
+        profile.deposit_paid, profile.deposit_paid_tail_hundredths = 700, 7
+        profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        scope = {'affected_provider_account_ids': [account.pk]}
+        stale = self.preview(order, 6000, coin_units_per_coin=10, **scope)
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'))
+        self.assertEqual(self.preview(order, 60001, coin_units_per_coin=100, **scope).data['errorCode'],
+                         'SEGMENT_REFUND_AMOUNT_INVALID')
+        result = self.ok(self.preview(order, 60000, coin_units_per_coin=100, **scope))
+        self.assertEqual((result['coin_units_per_coin'], result['refund_amount'], result['original_amount'],
+                          result['remaining_after_refund'], result['rounding_to_store']), (100, 60000, 100000, 40000, 0))
+        row = result['burdens'][0]
+        self.assertEqual((row['original_share'], row['burden'], row['pending_income'], row['wallet_amount'],
+                          row['deposit_amount'], row['shortfall']), (60000, 60000, 48000, 3005, 7007, 1988))
+        self.assertFalse(result['estimated_sufficient'])
+        self.assertFalse(result['executable'])
+        self.assertFalse(order.refund_records.exists())
+        payment.refresh_from_db()
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-10000, 10))
+        wallet.refresh_from_db()
+        profile.refresh_from_db()
+        self.assertEqual((wallet.balance, wallet.frozen_amount, profile.deposit_paid_hundredths), (3005, 50000, 7007))
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True)
     @skipUnless(os.environ.get('XA_SEGMENT_TRANSFER_FORMAL') == '1',
