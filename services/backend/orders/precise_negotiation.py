@@ -162,7 +162,8 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
             previous = previous_for_case(order, order.aftersales.filter(status='OPEN').first())
         return team_basis(order, plan, assignments, scope, refund=refund,
                           requested=refund.amount if refund else refund_amount or 0, lock=lock, previous=previous,
-                          returned_total=returned_total if returned_total is not None else refund.amount if refund else None)
+                          returned_total=returned_total if returned_total is not None else refund.amount if refund else None,
+                          proposal_at=proposal_at)
     if (not plan or len(assignments) != 1 or order.required_provider_count != 1
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)

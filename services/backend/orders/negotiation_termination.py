@@ -16,6 +16,12 @@ def _capture_prior_unaffected_settlements(order, receipt, shares):
     The caller holds the order and money locks and the enclosing transaction;
     failure therefore rolls back the refund as well as this evidence.
     """
+    prior_paid = (receipt.proposal.precise_basis or {}).get('team', {}).get('prior_paid')
+    if prior_paid:
+        # The signed evidence has already been rechecked by verify_execution.
+        if receipt.unaffected_report_evidence != prior_paid:
+            raise ValidationError('双陪原到账与原方案不一致')
+        return
     if receipt.proposal.ordinary_paid_settlement_snapshot is not None:
         from .negotiation_transfer_evidence import verify_locked as verify_transfer
         from .ordinary_first_paid_settlement import capture_locked

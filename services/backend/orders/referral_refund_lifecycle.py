@@ -29,7 +29,7 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
         refund_id__isnull=False, termination_processed_at__isnull=False).filter(
             Q(proposal__precise_basis__isnull=True) | Q(proposal__precise_basis__vip_renewal__version=1)
             | Q(proposal__precise_basis__ordinary_discount__version=1)
-            | Q(proposal__precise_basis__team__version__in=(1, 2, 3)))
+            | Q(proposal__precise_basis__team__version__in=(1, 2, 3, 4)))
     try:
         if not receipts.exists():
             return None

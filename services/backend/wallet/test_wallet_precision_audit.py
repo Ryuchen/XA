@@ -1711,6 +1711,54 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=account), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=account), ending)
 
+    def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
+        from tempfile import TemporaryDirectory
+
+        from rest_framework.test import APIClient
+
+        from engagement.test_real_matured_settlement import MaturedSettlementRealTest
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'],
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False,
+            LEGACY_FORCE_AUTH_COMPAT=False, BOSS_FUNDING_SELECTION_ENABLED=False, PLATFORM_IDENTITY_ENABLED=True,
+            ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+            ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
+            KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False))
+        requests = []
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+            fixture = MaturedSettlementRealTest(methodName='test_precise_team_can_refund_the_unpaid_seat_after_the_other_seat_is_paid')
+            fixture.client = APIClient(HTTP_HOST=host)
+            self.addCleanup(fixture.doCleanups)
+            with store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                cutover = 'prior-paid-seat-initial-cutover'
+                self.assertTrue(pause_wallet_writes(cutover))
+                convert_live_wallets(pause_request_id=cutover)
+                self.assertTrue(resume_wallet_writes(cutover, expected_coin_units=100))
+                fixture.setUp()
+                order, path, body, result = fixture.exercise_precise_team_prior_paid_refund()
+                movements = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+                self.assertTrue(pause_wallet_writes('prior-paid-seat-replay'))
+            self.assertEqual(fixture.ok(fixture.client.get(path, body)), result)
+            self.assertEqual(fixture.ok(fixture.client.post(path, body, format='json')), result)
+            changed = fixture.client.post(path, {**body, 'client_request_id': 'changed-refund-request'}, format='json')
+            self.assertEqual(changed.status_code, 400, changed.data)
+            with store_context(store):
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin')), movements)
+                self.assertEqual(order.refund_records.count(), 1)
+                self.assertTrue(resume_wallet_writes('prior-paid-seat-replay', expected_coin_units=100))
+                print(f'{store.slug} {order.pk=} {result["refund_id"]=} {result["execution_id"]=}', flush=True)
+            requests.append((fixture.client, host, path, body))
+        client, _, _, _ = requests[0]
+        _, host, path, body = requests[1]
+        self.assertIn(client.get(path, body, HTTP_HOST=host).status_code, (401, 403, 404))
+        self.assertIn(client.post(path, body, format='json', HTTP_HOST=host).status_code, (401, 403, 404))
+
     def test_hourly_reservation_uses_each_book_unit_for_selected_funding(self):
         from datetime import timedelta
         from tempfile import TemporaryDirectory

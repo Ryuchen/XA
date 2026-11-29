@@ -431,7 +431,8 @@ def verify_execution(execution):
                 seat = next((seat for seat in team['seats'] if seat['assignment_id'] == item.get('share_id')), None)
                 if not seat or item != {'key': f'provider:{seat["assignment_id"]}', 'role': 'PROVIDER',
                         'account_id': seat['account_id'], 'user_id': seat['user_id'], 'share_id': seat['assignment_id'],
-                        'entitlement': seat['income'], 'amount': 0, 'retained': seat['income'], 'settled': False,
+                        'entitlement': seat['income'], 'amount': 0, 'retained': seat['income'],
+                        'settled': str(item.get('share_id')) in team.get('prior_paid', {}),
                         'coin_units_per_coin': COIN_HUNDREDTHS}:
                     raise ValidationError('双陪未受影响席位的原分摊待核对')
             continue  # An unaffected participant may subsequently transfer.
@@ -688,6 +689,7 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
                 for row in coupons]
     execution = NegotiationExecution.objects.create(proposal=proposal, refund=refund, customer_transaction=customer_tx,
         operator=operator, terms_hash=proposal.terms_hash, allocation_hash=_allocation_hash(allocations), accepted_at=proposal.accepted_at,
+        unaffected_report_evidence=(proposal.precise_basis or {}).get('team', {}).get('prior_paid', {}),
         rounding_to_store_units=plan['calculation']['rounding_to_store_units'])
     if team_recovery:
         refund.benefit_effects[WALLET_EVIDENCE] = capture_wallets(execution, plan['providers'])

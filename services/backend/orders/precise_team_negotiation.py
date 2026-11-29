@@ -1,4 +1,6 @@
 """Original seats and actual postings for scoped refunds on native two-person orders."""
+from datetime import timedelta
+
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -61,11 +63,70 @@ def requires_both_seats_refund_proof(refund):
         negotiation_execution__proposal__precise_basis__team__version=3).exists()
 
 
-def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None):
+def _natural_completion(order, case, work, *, before):
+    if (not case or case.order_id != order.pk or case.account_id != order.customer_account_id
+            or not case.client_request_id or case.addon_payment_id or not order.completed_at
+            or not order.in_service_at <= case.created_at <= order.completed_at < before
+            or any(stint.released_at or not stint.completed_at
+                   or not stint.started_at <= stint.completed_at <= order.completed_at for stint in work)):
+        raise ValidationError('双陪自然完工与原售后开案待核对')
+    logs = list(order.status_logs.filter(action=OrderStatusLog.Action.COMPLETE, from_status=order.Status.IN_SERVICE,
+        to_status=order.Status.COMPLETED, operator_account_id__in=[row.account_id for row in work],
+        created_at__gte=order.completed_at, created_at__lt=before).values_list('pk', flat=True)[:2])
+    if len(logs) != 1:
+        raise ValidationError('双陪原自然完工流水待核对')
+    return {'case_id': case.pk, 'case_request_id': case.client_request_id, 'case_opened_at': case.created_at.isoformat(),
+            'completed_at': order.completed_at.isoformat(), 'completion_log_id': logs[0],
+            'stints': [[row.pk, row.completed_at.isoformat()] for row in work]}
+
+
+def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, refund, before):
+    from club_accounts.models import LegacyAccountMap
+    from wallet.models import PreciseEarningsDeposit, ProviderReport
+    from wallet.settlement_clocks import receipt
+
+    case = (refund.negotiation_execution.proposal.case if refund else order.aftersales.filter(status='OPEN').first())
+    completion = _natural_completion(order, case, work, before=before)
+    report = ProviderReport.objects.filter(order=order, provider_id=assignment.provider_id,
+                                           provider_account_id=assignment.provider_account_id).first()
+    income = share.income_transaction
+    paid_clock = receipt(order, 'PRECISE_SHARE', share.pk, 'PERSON')
+    if (case.affected_provider_account_ids != list(scope) or assignment.provider_account_id in scope
+            or not share.posted_at or share.posted_at != assignment.settled_at or share.posted_at >= before
+            or not income or income.created_at >= before or income.pk <= plan.payment_id
+            or share.current_income != share.provider_income or share.zero_completion_refund_id or share.zero_addon_refund_id
+            or PreciseEarningsDeposit.objects.filter(income_transaction=income).exists()
+            or receipt(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE')
+            or not paid_clock or not LegacyAccountMap.objects.filter(
+                account_id=assignment.provider_account_id, legacy_user_id=assignment.provider_id).exists()
+            or not report or not report.submitted_at or not report.audited_at
+            or order.service_aftersale_hours is None or order.service_freeze_hours is None
+            or not report.submitted_at <= report.audited_at <= share.posted_at
+            or share.posted_at < max(order.completed_at + timedelta(hours=order.service_aftersale_hours),
+                                     report.submitted_at + timedelta(hours=order.service_freeze_hours))):
+        raise ValidationError('双陪未受影响席位的原到账待核对')
+    original = {'report_id': report.pk, 'submitted_at': report.submitted_at.isoformat(),
+                'settled_at': share.posted_at.isoformat(), 'income_transaction_id': income.pk,
+                'audited_at': report.audited_at.isoformat(), 'auditor_id': report.auditor_id,
+                'auditor_account_id': report.auditor_account_id, 'clock_id': paid_clock.pk}
+    evidence = {str(assignment.pk): original}
+    try:
+        verify_person_credit(order, assignment, report, income, share.provider_income, {'seats': [seat], 'prior_paid': evidence})
+    except SettlementError as exc:
+        raise ValidationError('双陪未受影响席位的原到账待核对') from exc
+    return completion, evidence
+
+
+def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None, proposal_at=None):
+    from wallet.settlement_clocks import receipt
     from .staff_grab_funding import marked, team_agreement_basis, verified_shortfall
 
+    if refund and not isinstance(refund.benefit_effects, dict):
+        raise ValidationError('双陪原退款凭证待核对')
     staff = marked(order)
     full = staff and len(scope) == 2 and requested == order.amount and previous is None
+    prior_paid = (not staff and previous is None and len(scope) == 1 and order.status == order.Status.COMPLETED
+                  and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
     if (not _ordinary_service(order) or (order.funding_terms is not None and not staff) or not order.requires_boss_selection
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -83,8 +144,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()):
         raise ValidationError('当前双陪百分位订单的原指定席位或资金待核对')
     if not refund:
-        if (order.status != order.Status.IN_SERVICE or order.settled_at or order.consumption_confirmed_at
-                or any(row.settled_at for row in assignments)):
+        if (order.settled_at or order.consumption_confirmed_at or (not prior_paid and (
+                order.status != order.Status.IN_SERVICE or any(row.settled_at for row in assignments)))):
             raise ValidationError('双陪首次部分退款须核对未结算的原席位')
         if previous is None:
             try:
@@ -135,18 +196,23 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         source_basis = {'snapshot_id': snapshot.pk,
                         'sources': [[s.pk, s.allocation_id, s.allocation.lot_id, s.amount] for s in sources]}
 
-    shares = list(plan.shares.order_by('assignment_id'))
+    shares = list(plan.shares.select_related('income_transaction__wallet').order_by('assignment_id'))
     work = list(OrderWorkStint.objects.filter(order=order).order_by('account_id'))
     if (len(shares) != 2 or len(work) != 2 or {w.account_id for w in work} != {r.provider_account_id for r in assignments}
             or any(not w.started_at or w.started_at < payment.created_at or w.incoming_id for w in work)
             or max(w.started_at for w in work) > order.in_service_at
-            or not refund and any(w.completed_at or not previous and w.released_at for w in work)):
+            or not refund and not prior_paid and any(w.completed_at or not previous and w.released_at for w in work)):
         raise ValidationError('双陪原履约或分账席位待核对')
     started = {w.account_id: w.started_at.isoformat() for w in work}
     seats = []
+    prior = {}
     for assignment, share in zip(assignments, shares, strict=True):
         base = convert_coin_units(assignment.settlement_base, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-        if (share.assignment_id != assignment.pk or share.posted_at or share.income_transaction_id
+        old_seat = prior_paid and assignment.provider_account_id not in scope
+        if (share.assignment_id != assignment.pk or not old_seat and (share.posted_at or share.income_transaction_id
+                                                                       or not refund and assignment.settled_at)
+                or prior_paid and not old_seat and not assignment.settled_at
+                   and receipt(order, 'PRECISE_SHARE', share.pk, 'PERSON')
                 or share.version != 0 or share.handoff_id or share.transfer_event_id
                 or assignment.commission_type != 'PERCENT' or share.commission_type != 'PERCENT'
                 or assignment.commission_fixed or share.commission_fixed or share.fixed_rule
@@ -159,10 +225,14 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                                                                         share.commission_rate, 0)
                 or share.provider_income != compute_provider_income(base, 'PERCENT', share.commission_rate, 0)):
             raise ValidationError('双陪原陪玩及比例抽成凭证待核对')
-        seats.append({'assignment_id': assignment.pk, 'share_id': share.pk, 'account_id': share.provider_account_id,
+        seat = {'assignment_id': assignment.pk, 'share_id': share.pk, 'account_id': share.provider_account_id,
                       'user_id': share.provider_id, 'cycle': share.provider_business_cycle, 'base': base,
                       'income': share.provider_income, 'rate': share.commission_rate,
-                      'started_at': started[share.provider_account_id]})
+                      'started_at': started[share.provider_account_id]}
+        seats.append(seat)
+        if old_seat:
+            completion, prior = _prior_paid_evidence(order, plan, assignment, share, seat, work, scope,
+                                                     refund=refund, before=proposal_at or timezone.now())
     staff_terms = {}
     shortfall = 0
     if staff:
@@ -231,6 +301,10 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': affected['cycle'], **staff_terms}
+    if prior_paid:
+        if not prior:
+            raise ValidationError('双陪未受影响席位缺少原到账')
+        team.update(version=4, prior_paid=prior, natural_completion=completion)
     if previous:
         cumulative = previous.refund.amount + requested
         if (previous.proposal.affected_accounts == list(scope) or cumulative > order.amount
@@ -341,7 +415,7 @@ def linked_rounds(execution):
     refunds = list(order.refund_records.order_by('created_at', 'pk')[:3])
     if len(refunds) == 1 and refunds[0].pk == execution.refund_id:
         team = execution.proposal.precise_basis.get('team')
-        if (not isinstance(team, dict) or team.get('version') not in (1, 3)
+        if (not isinstance(team, dict) or team.get('version') not in (1, 3, 4)
                 or NegotiationFollowupLink.objects.filter(order=order).exists()):
             raise ValidationError('双陪第二次退款的链接待核对')
         return None
@@ -448,9 +522,18 @@ def original_income(basis, assignment):
 
 def verify_termination(order, execution, basis):
     assignments = {row.pk: row for row in order.providers.all()}
-    stint_rows = list(OrderWorkStint.objects.filter(order=order))
+    stint_rows = list(OrderWorkStint.objects.filter(order=order).order_by('account_id'))
     stints = {row.account_id: row for row in stint_rows}
     seats = basis['team']['seats']
+    if basis['team'].get('version') == 4:
+        completion = _natural_completion(order, execution.proposal.case, stint_rows, before=execution.proposal.created_at)
+        if (execution.completed_by_negotiation or order.status != order.Status.COMPLETED
+                or basis['team']['natural_completion'] != completion
+                or execution.refund.benefit_effects.get('preexisting_completion_at') != completion['completed_at']
+                or set(assignments) != {seat['assignment_id'] for seat in seats}
+                or any(row.released_at for row in assignments.values())):
+            raise ValidationError('双陪原自然完工与本次协商退款待核对')
+        return
     if covers_both_seats(basis):
         if (not execution.completed_by_negotiation or order.status != order.Status.COMPLETED
                 or order.completed_at != execution.accepted_at
@@ -519,6 +602,7 @@ def verified_posted_ids(order, execution, shares):
         raise ValidationError('双陪未受影响席位的报单待核对')
     expected_evidence = set()
     ids = set()
+    prior = execution.proposal.precise_basis['team'].get('prior_paid', {})
     by_assignment = {share.assignment_id: share for share in shares}
     for row in order.providers.all():
         share = by_assignment.get(row.pk)
@@ -526,8 +610,11 @@ def verified_posted_ids(order, execution, shares):
             if execution.finalized_at or (share and (share.settled_at or share.income_transaction_id or share.settled_report_id)):
                 raise ValidationError('双陪受影响席位的到账状态待核对')
             continue
-        if (not order.completed_at or not execution.termination_processed_at
-                or row.settled_at < execution.termination_processed_at
+        original = prior.get(str(row.pk))
+        if (not order.completed_at or (original is None and (not execution.termination_processed_at
+                or row.settled_at < execution.termination_processed_at))
+                or original is not None and (share or row.settled_at > execution.accepted_at
+                    or evidence.get(str(row.pk)) != original or original['income_transaction_id'] >= execution.customer_transaction_id)
                 or execution.finalized_at and row.settled_at > execution.finalized_at):
             raise ValidationError('双陪收益的结算时点待核对')
         report = ProviderReport.objects.filter(order=order, provider_id=row.provider_id,
@@ -613,8 +700,10 @@ def verify_person_credit(order, assignment, report, credit, amount, team):
     from .precise_negotiation import _exact_credit, verify_precise_refund_report
 
     seat = next((seat for seat in team['seats'] if seat['assignment_id'] == assignment.pk), None)
+    original = team.get('prior_paid', {}).get(str(assignment.pk))
+    earliest = order.completed_at if original else assignment.settled_at
     if (not seat or bool(credit) != bool(amount) or credit and (
-            not _exact_credit(credit, order, Transaction.TxType.INCOME, amount, assignment.settled_at)
+            not _exact_credit(credit, order, Transaction.TxType.INCOME, amount, earliest)
             or (credit.wallet.account_id, credit.wallet.user_id) != (seat['account_id'], seat['user_id'])
             or RefundDepositIncomeApplication.objects.filter(source_transaction=credit).exists())):
         raise SettlementError('双陪原席位的实际收益流水待核对')
