@@ -190,7 +190,7 @@ def team_fee_proof_required(order, payment):
         settlement__coin_units_per_coin=COIN_HUNDREDTHS, version=0).order_by('pk')[1:2].exists()
 
 
-def verify_team_fee_settlement(order, payment, settled_at):
+def verify_team_fee_settlement(order, payment, settled_at, *, team_period_end=None):
     """Require the original payment and both settled shares of a precise principal order."""
     from engagement.default_funding_refunds import verified_sources, verify_default_principal_posting
     from .precise_addon import team_addons_supported
@@ -212,7 +212,7 @@ def verify_team_fee_settlement(order, payment, settled_at):
         sources = verified_sources(order, snapshot, lock=False)
         if any(row.kind != 'PREPAID' or row.refunded_amount for row in sources):
             return False
-        verify_plan(order, plan, assignments)
+        verify_plan(order, plan, assignments, team_period_end=team_period_end)
     except (SettlementError, ValidationError, ValueError):
         return False
     return True
@@ -392,10 +392,12 @@ def _verify_funded_addons(origin, plan, addons):
 
 
 def _team_addon_fee_scope(order, plan, fees, *, start=None, end=None):
+    from .precise_addon_store_funding import verify_main_payment
     from .precise_settlement import verify_plan
 
     try:
-        verify_plan(order, plan, list(order.providers.order_by('pk')))
+        verify_main_payment(order, plan)
+        verify_plan(order, plan, list(order.providers.order_by('pk')), team_period_end=end)
         settlements = plan.addon_settlements.select_related('payment__buyer_transaction')
         if start is not None:
             settlements = settlements.filter(settled_at__gte=start, settled_at__lt=end)

@@ -126,13 +126,17 @@ def _verify_legacy_report_review(order, report, clock):
     validate_receipt(review.clock_evidence, review.observed_at, clock)
 
 
-def verify_legacy_service_reports(order, clock, *, require_approved):
+def verify_legacy_service_reports(order, clock, *, require_approved, provider_ids=None):
     """Verify current report rounds and their original provider economics."""
     if not legacy_report_clock_chain_enabled(order):
         return
     clock = require_clock(clock)
     from .services import required_report_providers
     required = required_report_providers(order)
+    if provider_ids is not None:
+        if not provider_ids <= set(required):
+            raise SettlementError('旧报单陪玩不属于本订单')
+        required = provider_ids
     reports = list(order.provider_reports.filter(provider_id__in=required).order_by('pk'))
     by_provider = {}
     for report in reports:

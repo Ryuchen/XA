@@ -399,21 +399,20 @@ def _verify_ordinary_main_deductions(payment, refunds, *, mixed, grouped, refund
 def verify_receipt(payment, *, through_refund=None, mixed_refund_cutoff=None, refund_as_of=None):
     """Reconcile a posted debit and refund history from their original terms."""
     from .precise_addon import (is_precise_team_payment, mixed_refund_movements, uses_cash_deposit, uses_raw_deductions,
-                                verify_mixed_refund_links, verify_multi_refund_links)
+                                verify_mixed_refund_links)
     from .precise_addon_store_funding import funded_refund_payment, principal_group_payment
 
     rows = verify_original_payment(payment)
     intent, tx, units = payment.intent, payment.buyer_transaction, payment.coin_units_per_coin
     mixed = requires_mixed_precise_receipt(payment)
-    grouped = funded_refund_payment(payment) or (refund_as_of is not None and principal_group_payment(payment))
+    team = is_precise_team_payment(payment)
+    grouped = funded_refund_payment(payment) or (not team and refund_as_of is not None and principal_group_payment(payment))
     if refund_as_of is not None:
-        if not grouped or through_refund is not None:
+        if not (grouped or team) or through_refund is not None:
             raise ValidationError('经营期间的混合加购原付款待核对')
         mixed_refund_cutoff = refund_as_of - timedelta(microseconds=1)
-    if mixed or grouped:
-        verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff)
-    elif is_precise_team_payment(payment):
-        verify_multi_refund_links(intent.order, cutoff=mixed_refund_cutoff)
+    if mixed or grouped or team:
+        verify_mixed_refund_links(payment, cutoff=mixed_refund_cutoff, team=team)
     refunds = payment.refund_records.select_related(
         'buyer_transaction', 'provider_transaction__wallet', 'proposal__case').order_by('buyer_transaction_id')
     later_refunds = False

@@ -1126,10 +1126,14 @@ class MaturedSettlementRealTest(APITestCase):
     def test_precise_team_with_an_independent_addon_for_each_seat(self):
         self.exercise_precise_team_addon(both_buy=True)
 
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_precise_team_earlier_fee_survives_later_teammate_refund(self):
+        self.exercise_precise_team_addon(both_buy=True, late_returned=400)
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=False)
-    def exercise_precise_team_addon(self, *, returned=0, other_already_paid=False, both_buy=False):
+    def exercise_precise_team_addon(self, *, returned=0, other_already_paid=False, both_buy=False, late_returned=0):
         from console.payroll_calculation import month_bounds
         from orders.models import GameCategory, OrderAddonPayment, ServiceAddonConfiguration, ServiceAddonPriceOption
         from orders.platform_service_fee_period import fee_period
@@ -1153,7 +1157,7 @@ class MaturedSettlementRealTest(APITestCase):
         configuration = ServiceAddonConfiguration.objects.create(service=self.service, addon=addon,
             enabled=True, condition_mode='NONE', version=1)
         ServiceAddonPriceOption.objects.create(configuration=configuration, unit='HOUR', price=110)
-        order, second, shop = self._selected_two_person_order(complete=False)
+        order, second, shop = self._selected_two_person_order(complete=False, first_recharge=3000)
         provider = self.accounts[second.pk]
         path = f'/api/orders/orders/{order.pk}/'
 
@@ -1179,14 +1183,39 @@ class MaturedSettlementRealTest(APITestCase):
 
         paid = buy(provider)
         teammate_payment = buy(self.accounts[self.provider.pk]) if both_buy else None
-        if returned:
+        refund_payment = teammate_payment if late_returned else paid
+        refund_person = self.provider if late_returned else second
+
+        def apply_refund(amount):
+            self.login(self.admin)
+            proposal_path = f'/api/admin/orders/{order.pk}/addons/payments/{refund_payment.pk}/refund-proposals/'
+            terms = {'case_id': case['id'], 'case_request_id': opening['client_request_id'], 'create_only': True,
+                     'request_id': 'isolated-team-addon-plan', 'amount_raw': amount, 'coin_units_per_coin': 100,
+                     'explanation': '由该席本笔加购待结承担'}
+            refused = self.client.post(proposal_path, {**terms, 'amount_raw': 1100}, format='json')
+            self.assertNotEqual(refused.data['code'], 0)
+            proposal = self.ok(self.client.post(proposal_path, terms, format='json'))
+            decision = path + f'addons/payments/{refund_payment.pk}/refund-proposals/{proposal["id"]}/'
+            for person in (self.boss, refund_person):
+                self.login(person)
+                self.ok(self.client.post(decision, {'accepted': True}, format='json'))
+            self.login(self.admin)
+            execute = proposal_path + f'{proposal["id"]}/execute/'
+            refund = self.ok(self.client.post(execute, {}, format='json'))['execution_receipt']
+            self.assertEqual(refund['wallet_amount'], amount)
+            self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], refund)
+            self.assertEqual(refund_payment.allocations.get().refunded_amount, amount)
+            self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原付款退回'}, format='json'))
+
+        if returned or late_returned:
             self.enterContext(self._fee_test_clock(boundary - timedelta(minutes=30)))
             role = self.admin.admin_membership.roles.get()
             role.permissions = [*role.permissions, 'support:edit', 'order:refund']
             role.save(update_fields=['permissions'])
             self.login(self.admin)
-            opening = {'order_id': order.pk, 'addon_payment_id': paid.pk, 'reason': '部分加购未履约',
-                       'affected_provider_account_ids': [provider.pk], 'affected_segment_ids': [paid.intent.segment_id],
+            opening = {'order_id': order.pk, 'addon_payment_id': refund_payment.pk, 'reason': '部分加购未履约',
+                       'affected_provider_account_ids': [refund_payment.intent.provider_id],
+                       'affected_segment_ids': [refund_payment.intent.segment_id],
                        'client_request_id': 'isolated-team-addon-case'}
             case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', opening, format='json'))
             if other_already_paid:
@@ -1196,25 +1225,8 @@ class MaturedSettlementRealTest(APITestCase):
                 confirm_due_consumption()
                 self.assertEqual(Wallet.objects.get(user=self.provider).balance, 1395)
                 self.assertFalse(paid.settlements.exists())
-                self.login(self.admin)
-            proposal_path = f'/api/admin/orders/{order.pk}/addons/payments/{paid.pk}/refund-proposals/'
-            terms = {'case_id': case['id'], 'case_request_id': opening['client_request_id'], 'create_only': True,
-                     'request_id': 'isolated-team-addon-plan', 'amount_raw': returned, 'coin_units_per_coin': 100,
-                     'explanation': '由该席本笔加购待结承担'}
-            refused = self.client.post(proposal_path, {**terms, 'amount_raw': 1100}, format='json')
-            self.assertNotEqual(refused.data['code'], 0)
-            proposal = self.ok(self.client.post(proposal_path, terms, format='json'))
-            decision = path + f'addons/payments/{paid.pk}/refund-proposals/{proposal["id"]}/'
-            for person in (self.boss, second):
-                self.login(person)
-                self.ok(self.client.post(decision, {'accepted': True}, format='json'))
-            self.login(self.admin)
-            execute = proposal_path + f'{proposal["id"]}/execute/'
-            refund = self.ok(self.client.post(execute, {}, format='json'))['execution_receipt']
-            self.assertEqual(refund['wallet_amount'], returned)
-            self.assertEqual(self.ok(self.client.post(execute, {}, format='json'))['execution_receipt'], refund)
-            self.assertEqual(paid.allocations.get().refunded_amount, returned)
-            self.ok(self.client.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '已按原付款退回'}, format='json'))
+            if returned:
+                apply_refund(returned)
             if other_already_paid:
                 self.enterContext(self._fee_test_clock(boundary + timedelta(minutes=15)))
                 self._approve_precise_report(order, second)
@@ -1240,6 +1252,15 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((fee_period(initial_month)['status'], fee_period(initial_month)['net_coin_hundredths']),
                          ('VERIFIED', addon_fee))
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 0)
+        if both_buy:
+            with self.subTest(evidence='orphan after only one seat was paid'), transaction.atomic():
+                debit = Transaction.objects.create(wallet=Wallet.objects.get(user=second), amount=-1,
+                    coin_units_per_coin=100, balance_before=1, balance_after=0, tx_type=Transaction.TxType.REFUND,
+                    remark=f'订单 {order.order_no} 加购退款承担')
+                Transaction.objects.filter(pk=debit.pk).update(created_at=boundary)
+                self.assertEqual(fee_period(initial_month)['net_coin_hundredths'], addon_fee)
+                self.assertEqual(fee_period(following_month)['pending_refund_order_ids'], [order.pk])
+                transaction.set_rollback(True)
         with transaction.atomic():
             order.platform_service_fees.all().delete()
             self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
@@ -1261,6 +1282,8 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(len(breakdown['addon_earnings']), int(both_buy))
 
         self.enterContext(self._fee_test_clock(boundary + timedelta(minutes=15)))
+        if late_returned:
+            apply_refund(late_returned)
         self._approve_precise_report(order, self.provider)
         confirm_due_consumption()
         self.assertEqual(confirm_due_consumption(), 0)
@@ -1270,22 +1293,103 @@ class MaturedSettlementRealTest(APITestCase):
         expected_fees = {
             order.precise_settlement.payment_id: 30, paid.buyer_transaction_id: addon_fee,
         }
+        teammate_fee = 0
         if teammate_payment:
-            expected_fees[teammate_payment.buyer_transaction_id] = 11
+            teammate_fee = (1100 - late_returned) // 100
+            expected_fees[teammate_payment.buyer_transaction_id] = teammate_fee
             self.assertEqual(teammate_payment.settlements.get().income_transaction.wallet.user_id, self.provider.pk)
         self.assertEqual({fee.payment_id: fee.fee_coin_hundredths for fee in order.platform_service_fees.all()}, expected_fees)
-        next_fee = 41 if both_buy else 30
+        next_fee = 30 + teammate_fee
         self.assertEqual((fee_period(initial_month)['net_coin_hundredths'], fee_period(following_month)['net_coin_hundredths']),
                          (addon_fee, next_fee))
         self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], next_fee + addon_fee)
         self.assertEqual((Wallet.objects.get(user=self.provider).balance, Wallet.objects.get(user=second).balance,
                           Wallet.objects.get(pk=shop.pk).balance),
-                         (2418 if both_buy else 1395, 2418 - returned, 364 if both_buy else 287))
+                         (2418 - late_returned if both_buy else 1395, 2418 - returned, 364 if both_buy else 287))
+        if late_returned:
+            refund = teammate_payment.refund_records.get()
+            credit = refund.buyer_transaction
+            with transaction.atomic():
+                Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
+                self.assertEqual(fee_period(initial_month)['net_coin_hundredths'], addon_fee)
+                self.assertEqual(fee_period(following_month)['pending_accrual_order_ids'], [order.pk])
+                self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+                transaction.set_rollback(True)
+            with self.subTest(evidence='wallet debit wrongly linked to pending-only refund'), transaction.atomic():
+                debit = Transaction.objects.create(wallet=Wallet.objects.get(user=self.provider), amount=-1,
+                    coin_units_per_coin=100, balance_before=1, balance_after=0, tx_type=Transaction.TxType.REFUND,
+                    remark=f'订单 {order.order_no} 加购退款承担')
+                Transaction.objects.filter(pk=debit.pk).update(created_at=credit.created_at)
+                type(refund).objects.filter(pk=refund.pk).update(provider_transaction=debit)
+                self.assertEqual(fee_period(initial_month)['net_coin_hundredths'], addon_fee)
+                self.assertEqual(fee_period(following_month)['pending_accrual_order_ids'], [order.pk])
+                self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+                debit_month = (following_month + timedelta(days=32)).replace(day=1)
+                debit_start, _ = month_bounds(debit_month)
+                Transaction.objects.filter(pk=debit.pk).update(created_at=debit_start)
+                self.assertEqual(fee_period(debit_month)['pending_refund_order_ids'], [order.pk])
+                transaction.set_rollback(True)
         with transaction.atomic():
             order.platform_service_fees.filter(payment=paid.buyer_transaction).delete()
             self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
             self.assertEqual(fee_period(following_month)['net_coin_hundredths'], next_fee)
             transaction.set_rollback(True)
+        plan = order.precise_settlement
+        later_credits = [plan.shares.get(provider=self.provider).income_transaction_id, plan.shop_transaction_id]
+        if teammate_payment:
+            later_credits.append(teammate_payment.settlements.get().income_transaction_id)
+        for txn_id in later_credits:
+            with self.subTest(later_credit=txn_id), transaction.atomic():
+                Transaction.objects.filter(pk=txn_id).update(coin_units_per_coin=10)
+                self.assertEqual((fee_period(initial_month)['status'], fee_period(initial_month)['net_coin_hundredths']),
+                                 ('VERIFIED', addon_fee))
+                self.assertEqual(fee_period(following_month)['pending_accrual_order_ids'], [order.pk])
+                self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=later_credits[0]).update(created_at=boundary - timedelta(seconds=1))
+            self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=payout.income_transaction_id).update(coin_units_per_coin=10)
+            self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            report = ProviderReport.objects.get(order=order, provider=self.provider)
+            ProviderReport.objects.filter(pk=report.pk).update(audited_at=report.audited_at + timedelta(seconds=1))
+            self.assertEqual(fee_period(initial_month)['net_coin_hundredths'], addon_fee)
+            self.assertEqual(fee_period(following_month)['pending_accrual_order_ids'], [order.pk])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            early_share = plan.shares.get(provider=second)
+            SettlementClockEvidence.objects.filter(order=order, subject_type='PRECISE_SHARE',
+                operation='PERSON', subject_id=early_share.pk).update(observed_at=early_share.posted_at - timedelta(seconds=1))
+            self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
+            transaction.set_rollback(True)
+        with self.subTest(evidence='main principal lot'), transaction.atomic():
+            lot = order.point_allocations.get().lot
+            self.assertNotEqual(lot.pk, paid.allocations.get().lot_id)
+            type(lot).objects.filter(pk=lot.pk).update(coin_units_per_coin=10)
+            self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
+            self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            transaction.set_rollback(True)
+        if both_buy:
+            refund_only_month = (following_month + timedelta(days=32)).replace(day=1)
+            refund_only_start, _ = month_bounds(refund_only_month)
+            for person in (second, self.provider):
+                with self.subTest(orphan_seat=person.pk), transaction.atomic():
+                    debit = Transaction.objects.create(wallet=Wallet.objects.get(user=person), amount=-1,
+                        coin_units_per_coin=100, balance_before=1, balance_after=0, tx_type=Transaction.TxType.REFUND,
+                        remark=f'订单 {order.order_no} 加购退款承担')
+                    Transaction.objects.filter(pk=debit.pk).update(created_at=boundary - timedelta(seconds=1))
+                    self.assertEqual(fee_period(initial_month)['pending_accrual_order_ids'], [order.pk])
+                    self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+                    Transaction.objects.filter(pk=debit.pk).update(created_at=refund_only_start)
+                    self.assertEqual(fee_period(initial_month)['net_coin_hundredths'], addon_fee)
+                    next_period = fee_period(following_month)
+                    self.assertEqual(next_period['net_coin_hundredths'], next_fee, next_period)
+                    self.assertEqual(fee_period(refund_only_month)['pending_refund_order_ids'], [order.pk])
+                    transaction.set_rollback(True)
 
     def test_precise_two_person_mixed_deposits_validate_original_cycle_before_last_share(self):
         from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY

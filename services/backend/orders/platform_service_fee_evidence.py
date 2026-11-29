@@ -127,7 +127,7 @@ def _legacy_settlement_matches(fee):
     )
 
 
-def accrued_amount(fee):
+def accrued_amount(fee, *, team_period_end=None):
     from .platform_service_fee_points import fee_for_settled_points
 
     order, payment = fee.order, fee.payment
@@ -170,7 +170,7 @@ def accrued_amount(fee):
             amount__gt=0, created_at__lte=fee.settled_at).values_list('pk', flat=True))
         if credits != {refund.customer_transaction_id for refund in before}:
             return None
-        basis = primary_cash_basis(payment, fee.settled_at, original, before)
+        basis = primary_cash_basis(payment, fee.settled_at, original, before, team_period_end=team_period_end)
         if not before and not order.addon_intents.filter(payment__isnull=False).exists():
             if payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from .precise_settlement import verify_plan

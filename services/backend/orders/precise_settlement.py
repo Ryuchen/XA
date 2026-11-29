@@ -204,7 +204,11 @@ def shop_amount(plan, shares):
     return current.current_settlement_base - current.current_income if current else plan.shop_income
 
 
-def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=None):
+def _before_cutoff(cutoff, *times):
+    return any(at is not None and at < cutoff for at in times)
+
+
+def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=None, team_period_end=None):
     """Verify ownership, original terms and every issued credit before paying another seat."""
     units = plan.coin_units_per_coin
     count = order.required_provider_count
@@ -230,8 +234,10 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id):
         raise SettlementError('百分位分账的原订单或付款流水待核对')
-    if not completion and order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
-            Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
+    movements = order.transactions.filter(status=Transaction.Status.SUCCESS)
+    if team_period_end is not None:
+        movements = movements.filter(created_at__lt=team_period_end)
+    if not completion and movements.filter(Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
         raise SettlementError('百分位分账存在未核对退款或冲正')
     price_terms = None
     if vip_discount:
@@ -258,11 +264,32 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if count == 1 and (order.provider_id, order.provider_account_id) != (
             assignments[0].provider_id, assignments[0].provider_account_id):
         raise SettlementError('百分位分账的原陪玩与单陪订单不一致')
-    from .precise_addon import _mixed_deposit_debits, amounts_for_order, verified_credits
-    addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff)
+    from .precise_addon import _mixed_deposit_debits, amounts_for_order, team_addons_supported, verified_credits
+    if team_period_end is not None and not team_addons_supported(order, plan):
+        raise SettlementError('逐席费用须核对原双陪结算')
+    addon = amounts_for_order(order, plan, mixed_refund_cutoff=mixed_refund_cutoff, team_period_end=team_period_end)
     main_deduction = addon.main_deduction if addon else 0
     zero_addon_refund_id = addon.zero_main_refund_id if addon else None
     posted = [share for share in shares.values() if share.posted_at]
+    finalize_in_scope = True
+    if team_period_end is not None:
+        from wallet.models import SettlementClockEvidence
+
+        clocks = SettlementClockEvidence.objects.filter(order=order, observed_at__lt=team_period_end)
+        observed_shares = set(clocks.filter(subject_type='PRECISE_SHARE', operation='PERSON').values_list('subject_id', flat=True))
+        if observed_shares - {share.pk for share in shares.values()}:
+            raise SettlementError('双陪报告期间有未知的逐席结算回执')
+        posted = [share for share in shares.values() if share.pk in observed_shares or _before_cutoff(
+            team_period_end, share.posted_at, share.assignment.settled_at,
+            share.income_transaction.created_at if share.income_transaction_id else None)]
+        if any(not _before_cutoff(team_period_end, share.posted_at) for share in posted):
+            raise SettlementError('双陪逐席结算与实际到账跨报告截止')
+        finalize_in_scope = (clocks.filter(subject_type='PRECISE_ORDER', subject_id=plan.pk, operation='FINALIZE').exists()
+            or _before_cutoff(team_period_end, plan.finalized_at, order.settled_at,
+                              plan.shop_transaction.created_at if plan.shop_transaction_id else None))
+        if finalize_in_scope and not _before_cutoff(team_period_end, plan.finalized_at):
+            raise SettlementError('双陪主单结算与实际到账跨报告截止')
+    posted_ids = {share.pk for share in posted}
     if clock or posted:
         clock = require_clock(clock)
         if refund_credit_at and refund_credit_at > clock.at:
@@ -270,7 +297,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         from .service_settlement import legacy_report_clock_chain_enabled, verify_legacy_service_reports
         if not legacy_report_clock_chain_enabled(order):
             raise SettlementError('百分位分账的原报单结算时钟待核对')
-        verify_legacy_service_reports(order, clock, require_approved=False)
+        provider_ids = None if team_period_end is None else {share.provider_id for share in posted}
+        verify_legacy_service_reports(order, clock, require_approved=False, provider_ids=provider_ids)
     if posted:
         from engagement.confirmation import aftersale_deadline
         deadline = aftersale_deadline(order)
@@ -282,6 +310,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     fixed_order = any(share.commission_type == 'FIXED' for share in shares.values())
     for row in assignments:
         share = shares[row.pk]
+        in_scope = team_period_end is None or share.pk in posted_ids
         base = (price_terms['original_coin_hundredths'] if discounted else
                 convert_coin_units(row.settlement_base, LEGACY_COIN_UNITS, units))
         fixed = convert_coin_units(row.commission_fixed, LEGACY_COIN_UNITS, units) if row.commission_type == 'FIXED' else 0
@@ -293,7 +322,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                     share.settlement_base)
                 or share.commission_fixed != fixed
                 or share.provider_income != provider_income
-                or row.settled_at != share.posted_at):
+                or (in_scope and row.settled_at != share.posted_at)):
             raise SettlementError('百分位分账与原陪玩席位或抽成不一致')
         if share.commission_type == 'FIXED':
             from .fixed_wallet_commission import verify_default_sources, verify_rule
@@ -302,6 +331,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                 raise SettlementError('固定抽成百分位分账的原店铺应收待核对')
             if order.funding_terms is None:
                 verify_default_sources(order, payment)
+        if not in_scope:
+            continue
         tx = share.income_transaction
         if share.posted_at:
             report = reports.get(share.provider_id)
@@ -350,7 +381,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                     ).exclude(pk__in=verified_addon_debits).values('pk')
     try:
         verify_order_deposits(order, income_cycles=income_cycles, verified_addon_debits=verified_addon_debits,
-                              later_addon_debits=later_addon_debits)
+                              later_addon_debits=later_addon_debits, before=team_period_end)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
     retained_shop = shop_amount(plan, shares)
@@ -360,8 +391,9 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
     shop_income = retained_shop + (addon.main_shop_credit if addon else 0)
     credits = set(income_cycles)
-    tx = plan.shop_transaction
-    if plan.finalized_at != order.settled_at or (plan.finalized_at and not all(row.posted_at for row in shares.values())):
+    finalized_at = plan.finalized_at if finalize_in_scope else None
+    tx = plan.shop_transaction if finalize_in_scope else None
+    if finalize_in_scope and (finalized_at != order.settled_at or (finalized_at and len(posted) != len(shares))):
         raise SettlementError('百分位分账终态待核对')
     if plan.zero_completion_refund_id != (zero_refund_id if plan.finalized_at else None):
         raise SettlementError('退清后的门店零收益结算缺少原退款凭证')
@@ -372,13 +404,13 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         raise SettlementError('补资主单的加购退款与门店最终收益不一致')
     if plan.finalized_handoff_id != (revisions[-1].handoff_id if revisions and plan.finalized_at else None):
         raise SettlementError('百分位最终分账的改派版本待核对')
-    if plan.finalized_at:
-        if plan.finalized_at < max(row.posted_at for row in posted):
+    if finalized_at:
+        if finalized_at < max(row.posted_at for row in posted):
             raise SettlementError('百分位整单分账时间早于逐席入账')
-        verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', plan.finalized_at, clock)
+        verify_clock(order, 'PRECISE_ORDER', plan.pk, 'FINALIZE', finalized_at, clock)
     if (shortfall or funded_addon) and posted:
         require_verified_posting(order, cutoff=min(share.posted_at for share in posted))
-    if plan.finalized_at and shop_income:
+    if finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
                 or ((fixed_order or commissioned_completion or discounted) and tx.created_at < plan.finalized_at)):
@@ -386,12 +418,13 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
         credits.add(tx.pk)
     elif tx:
         raise SettlementError('未入账或零额门店收益不应关联流水')
-    addon_credits = verified_credits(order, plan, addon, shares)
+    addon_credits = verified_credits(order, plan, addon, shares, team_period_end=team_period_end)
     if credits & addon_credits:
         raise SettlementError('加购与主单收益不能引用同一笔实际入账')
     credits.update(addon_credits)
-    observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
-        tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME]).values_list('pk', flat=True))
+    income = movements.filter(
+        tx_type__in=[Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME])
+    observed = set(income.values_list('pk', flat=True))
     if observed != credits:
         raise SettlementError('百分位分账存在未核对收益流水')
     if fixed_order and set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list(

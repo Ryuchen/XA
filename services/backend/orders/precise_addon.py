@@ -1,5 +1,6 @@
 """Exact, single-provider add-on receipts linked to the original service split."""
 from dataclasses import dataclass, replace
+from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -11,7 +12,7 @@ from rest_framework.exceptions import ValidationError
 from wallet.models import Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS, convert_coin_units
 from .models import OrderAddonPayment, OrderAddonRefund, OrderAddonSettlement, OrderOriginalShareTransfer, OrderPointsFundingAllocation
-from .precise_settlement_models import OrderPreciseSettlement
+from .precise_settlement_models import OrderPreciseSettlement, OrderPreciseSettlementShare
 from .settlement import SettlementError
 
 
@@ -380,22 +381,27 @@ def verify_multi_refund_links(order, *, cutoff=None):
         raise ValidationError('加购实际返款与原退款凭证待核对')
 
 
-def verify_mixed_refund_links(payment, *, cutoff=None):
+def verify_mixed_refund_links(payment, *, cutoff=None, team=False):
     from wallet.models import RefundDepositDeficit
     from .precise_addon_store_funding import funded_refund_payment
 
     intent, order = payment.intent, payment.intent.order
     verify_multi_refund_links(order, cutoff=cutoff)
-    debits = Transaction.objects.filter(wallet__account_id=intent.provider_id, wallet__user_id=order.provider_id,
-        tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS, order__isnull=True,
-        remark=f'订单 {order.order_no} 加购退款承担')
-    funded = funded_refund_payment(payment)
-    refunds = order.addon_refunds.all() if funded else payment.refund_records.all()
+    debits = Transaction.objects.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
+        order__isnull=True, remark=f'订单 {order.order_no} 加购退款承担')
+    if team:
+        seat = order.precise_settlement.shares.filter(provider_account_id=OuterRef('wallet__account_id'),
+                                                     provider_id=OuterRef('wallet__user_id'))
+        debits = debits.filter(Exists(seat))
+    else:
+        debits = debits.filter(wallet__account_id=intent.provider_id, wallet__user_id=order.provider_id)
+    refunds = order.addon_refunds.all() if team or funded_refund_payment(payment) else payment.refund_records.all()
     linked = refunds.filter(provider_transaction__isnull=False)
     if cutoff is not None:
         debits = debits.filter(created_at__lte=cutoff)
         linked = linked.filter(provider_transaction__created_at__lte=cutoff)
-    if set(debits.values_list('pk', flat=True)) != set(linked.values_list('provider_transaction_id', flat=True)):
+    recorded_debits = set(linked.values_list('provider_transaction_id', flat=True))
+    if (team and recorded_debits) or set(debits.values_list('pk', flat=True)) != recorded_debits:
         raise ValidationError('混合加购退款的陪玩实际扣款待核对')
     cash_debits = _mixed_deposit_debits().filter(order_id=order.pk)
     gaps = RefundDepositDeficit.objects.filter(addon_refund__in=refunds, source_kind='DIRECT')
@@ -439,16 +445,30 @@ def unlinked_mixed_refund_orders(start, end, *, cutoff=None):
     cash_order_ids = set(cash_debits.values_list('order_id', flat=True))
     if not credits and not debits and not cash_order_ids:
         return set()
-    payments = OrderAddonPayment.objects.filter(
+    scope = (Q(intent__order__order_no__in={row[-1] for row in credits | debits}) | Q(intent__order_id__in=cash_order_ids))
+    payments = OrderAddonPayment.objects.filter(intent__order__direct_payment__isnull=True).filter(scope)
+    mixed = payments.filter(
         (Q(intent__confirmation_coin_units_per_coin=COIN_HUNDREDTHS)
          & (Q(intent__gift__gt=0) | Q(intent__compensation__gt=0)))
-        | Q(benefit_terms__has_key='mixed_precise_sources'),
-        intent__order__direct_payment__isnull=True).filter(
-            Q(intent__order__order_no__in={row[-1] for row in credits | debits}) | Q(intent__order_id__in=cash_order_ids))
-    return {order_id for order_id, wallet_id, account_id, user_id, number in payments.values_list(
+        | Q(benefit_terms__has_key='mixed_precise_sources'))
+    orders = {order_id for order_id, wallet_id, account_id, user_id, number in mixed.values_list(
         'intent__order_id', 'buyer_transaction__wallet_id', 'intent__provider_id',
         'intent__order__provider_id', 'intent__order__order_no')
             if (wallet_id, number) in credits or (account_id, user_id, number) in debits or order_id in cash_order_ids}
+    team_payments = payments.filter(intent__order__required_provider_count=2).select_related(
+        'intent__order__precise_settlement', 'buyer_transaction')
+    team_order_ids = set()
+    for payment in team_payments:
+        if is_precise_team_payment(payment):
+            order = payment.intent.order
+            team_order_ids.add(order.pk)
+            if (payment.buyer_transaction.wallet_id, order.order_no) in credits or order.pk in cash_order_ids:
+                orders.add(order.pk)
+    if debits and team_order_ids:
+        seats = OrderPreciseSettlementShare.objects.filter(settlement__order_id__in=team_order_ids).values_list(
+            'settlement__order_id', 'provider_account_id', 'provider_id', 'settlement__order__order_no')
+        orders.update(order_id for order_id, account_id, user_id, number in seats if (account_id, user_id, number) in debits)
+    return orders
 
 
 def verify_purchase(order, intent, wallet, *, lock):
@@ -854,19 +874,25 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
         raise ValidationError('百分位加购须核对原结案以及再次开案的顺序')
 
 
-def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
+def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=None):
     """Verify each independent payment and keep the original main share."""
-    from .addon_payment import verify_order_debit_links
+    from .addon_payment import addon_payment_period, verify_order_debit_links
     from .precise_addon_store_funding import funding_group, has_funding_terms
 
-    payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related(
-        'intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
+    purchase_rows = OrderAddonPayment.objects.filter(intent__order=order)
+    settlements = plan.addon_settlements.all()
+    refunds = order.addon_refunds.all()
+    if team_period_end is not None:
+        purchase_rows = purchase_rows.filter(addon_payment_period(end=team_period_end))
+        settlements = _team_settlements_before(settlements, team_period_end)
+        refunds = refunds.filter(mixed_refund_movements(end=team_period_end))
+    payments = list(purchase_rows.select_related('intent__segment__attribution', 'buyer_transaction__wallet').order_by('pk'))
     try:
-        verify_order_debit_links(order, table_exists=True)
+        verify_order_debit_links(order, table_exists=True, before=team_period_end)
     except ValidationError as exc:
         raise SettlementError(str(exc)) from exc
     if not payments:
-        if plan.addon_settlements.exists():
+        if settlements.exists():
             raise SettlementError('缺少已结算加购的原付款')
         return None
     funded = any(has_funding_terms(payment) for payment in payments)
@@ -877,12 +903,14 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
             elif ((len({payment.intent.segment_id for payment in payments}) != 1 and not team_addons_supported(order, plan))
                     or not all(_principal_intent(payment.intent) for payment in payments)):
                 raise ValidationError('多笔百分位加购须核对同一履约段的原本金付款')
-            if order.addon_refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists():
+            if refunds.exclude(payment_id__in={payment.pk for payment in payments}).exists():
                 raise ValidationError('多笔百分位加购须核对原退款付款')
-            verify_multi_refund_links(order)
+            cutoff = team_period_end - timedelta(microseconds=1) if team_period_end is not None else None
+            verify_multi_refund_links(order, cutoff=cutoff)
         except ValidationError as exc:
             raise SettlementError(str(exc)) from exc
-    parts = tuple(_payment_amounts(order, plan, payment, group_funded=funded, mixed_refund_cutoff=mixed_refund_cutoff)
+    parts = tuple(_payment_amounts(order, plan, payment, group_funded=funded,
+                                  mixed_refund_cutoff=mixed_refund_cutoff, team_period_end=team_period_end)
                   for payment in payments)
     if team_addons_supported(order, plan) and (funded or any(part.main_deduction for part in parts)):
         raise SettlementError('双陪加购须分别核对各自的原本金')
@@ -912,12 +940,12 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None):
     return AddonTotals(parts, released)
 
 
-def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_cutoff=None):
+def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_cutoff=None, team_period_end=None):
     from .addon_payment import _verify_intent, verify_receipt
     from .precise_addon_store_funding import verify as verify_own_funding
     try:
         _verify_intent(payment.intent, order)
-        verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
+        verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff, refund_as_of=team_period_end)
         funding = verify_own_funding(payment)
         split = original_principal_split(payment)
     except ValidationError as exc:
@@ -929,9 +957,13 @@ def _payment_amounts(order, plan, payment, *, group_funded=False, mixed_refund_c
         raise SettlementError('百分位加购原资金或履约归属待核对')
     original_provider = funding['income'] if funding else split['provider_income'] if split else _hundredths(payment.provider_income)
     original_shop = split['shop_income'] if split else _hundredths(payment.store_income)
-    refunds = list(payment.refund_records.select_related('proposal', 'buyer_transaction'))
-    exact = list(payment.refund_earning_deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS)
-                 .select_related('refund__proposal', 'refund__payment'))
+    refund_rows = payment.refund_records.select_related('proposal', 'buyer_transaction')
+    deductions = payment.refund_earning_deductions.all()
+    if team_period_end is not None:
+        refund_rows = refund_rows.filter(mixed_refund_movements(end=team_period_end))
+        deductions = deductions.filter(refund__buyer_transaction__created_at__lt=team_period_end)
+    refunds = list(refund_rows)
+    exact = list(deductions.filter(coin_units_per_coin=COIN_HUNDREDTHS).select_related('refund__proposal', 'refund__payment'))
     if exact and not group_funded:
         deduction = sum(row.amount for row in exact)
         if (deduction > original_provider or payment.refund_earning_deductions.exclude(
@@ -1035,9 +1067,16 @@ def refundable(order, payment, *, case=None):
     return bool(shares and all(not row.posted_at for row in shares.values()))
 
 
-def verified_credits(order, plan, addons, shares):
-    rows = list(plan.addon_settlements.select_related(
-        'report', 'income_transaction__wallet', 'shop_income_transaction__wallet__user'))
+def _team_settlements_before(rows, cutoff):
+    return rows.filter(Q(settled_at__lt=cutoff) | Q(income_transaction__created_at__lt=cutoff)
+                       | Q(shop_income_transaction__created_at__lt=cutoff))
+
+
+def verified_credits(order, plan, addons, shares, *, team_period_end=None):
+    query = plan.addon_settlements.select_related('report', 'income_transaction__wallet', 'shop_income_transaction__wallet__user')
+    if team_period_end is not None:
+        query = _team_settlements_before(query, team_period_end)
+    rows = list(query)
     team = bool(addons and team_addons_supported(order, plan))
     if not addons or (not plan.finalized_at and not team):
         if rows:
@@ -1049,6 +1088,8 @@ def verified_credits(order, plan, addons, shares):
         raise SettlementError('百分位加购缺少原陪玩席位')
     if team:
         lines = [(line, share) for line, share in lines if share.posted_at]
+        if team_period_end is not None:
+            lines = [(line, share) for line, share in lines if share.posted_at < team_period_end]
     receipts = {row.payment_id: row for row in rows}
     if len(rows) != len(lines) or set(receipts) != {line.payment.pk for line, _ in lines}:
         raise SettlementError('百分位加购结算缺少原收益凭证')

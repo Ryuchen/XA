@@ -129,7 +129,9 @@ def verify_main_payment(order, plan):
             raise SettlementError('混合加购的原主单本金来源待核对')
     else:
         snapshot = verify_default_principal_posting(order, payment.wallet)
-        if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
+        if any(row.kind != 'PREPAID' or row.refunded_amount
+               or row.allocation.lot.coin_units_per_coin != COIN_HUNDREDTHS
+               for row in verified_sources(order, snapshot, lock=False)):
             raise SettlementError('混合加购的原主单本金来源待核对')
 
 

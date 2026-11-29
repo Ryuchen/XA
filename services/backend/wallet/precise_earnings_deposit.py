@@ -1,5 +1,6 @@
 """Verify an earnings deduction against the posted income and both deposit movements."""
 from django.conf import settings
+from django.db.models import Q
 
 from .models import PreciseEarningsDeposit, Transaction
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
@@ -40,7 +41,7 @@ def verify_earnings_deposit(posting):
     return amount
 
 
-def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), later_addon_debits=()):
+def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), later_addon_debits=(), before=None):
     from orders.precise_settlement import assignment_precedes_deposit_gap
     from .income import valid_release_transaction
     from .models import IncomeHold, RefundDepositRecoveryPermit, RefundDepositRepayment
@@ -48,6 +49,9 @@ def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), lat
 
     postings = (PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
                 .select_related(*_POSTING_RELATIONS))
+    if before is not None:
+        postings = postings.filter(Q(income_transaction__created_at__lt=before)
+            | Q(provider_transaction__created_at__lt=before) | Q(store_transaction__created_at__lt=before))
     movements = set(verified_addon_debits)
     for posting in postings:
         if income_cycles.get(posting.income_transaction_id) != posting.account_business_cycle:
@@ -56,6 +60,9 @@ def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), lat
         movements.update((posting.provider_transaction_id, posting.store_transaction_id))
     repaid = RefundDepositRepayment.objects.filter(application__source_transaction__order=order).select_related(
         'deficit__profile', 'application__source_transaction', 'provider_transaction__wallet', 'store_transaction__wallet__user')
+    if before is not None:
+        repaid = repaid.filter(Q(application__source_transaction__created_at__lt=before)
+            | Q(provider_transaction__created_at__lt=before) | Q(store_transaction__created_at__lt=before))
     for repayment in repaid:
         application, gap = repayment.application, repayment.deficit
         source = application.source_transaction
@@ -80,10 +87,11 @@ def verify_order_deposits(order, *, income_cycles, verified_addon_debits=(), lat
                 raise ValueError('补押金缺少原席位收入及接单凭证')
         _verify_direct_deficit(gap, repayment.store_transaction.wallet, lock=False)
         movements.update((repayment.provider_transaction_id, repayment.store_transaction_id))
-    observed = set(order.transactions.filter(status=Transaction.Status.SUCCESS,
+    observed = order.transactions.filter(status=Transaction.Status.SUCCESS,
         tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
-        .exclude(pk__in=later_addon_debits).values_list('pk', flat=True))
-    if movements != observed:
+    if before is not None:
+        observed = observed.filter(created_at__lt=before)
+    if movements != set(observed.exclude(pk__in=later_addon_debits).values_list('pk', flat=True)):
         raise ValueError('订单存在未核对的押金流水')
 
 

@@ -74,7 +74,7 @@ def _verified_team_refund_credits(order, payment, settled_at, refunds):
     return credits
 
 
-def primary_cash_basis(payment, settled_at, gross, refunds):
+def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=None):
     """Original basis after the cash actually returned by settlement."""
     paid = _hundredths(-payment.amount, payment.coin_units_per_coin)
     order = payment.order
@@ -93,7 +93,7 @@ def primary_cash_basis(payment, settled_at, gross, refunds):
     if team_fee_proof_required(order, payment):
         if refunds:
             team_credits = _verified_team_refund_credits(order, payment, settled_at, refunds)
-        elif not verify_team_fee_settlement(order, payment, settled_at):
+        elif not verify_team_fee_settlement(order, payment, settled_at, team_period_end=team_period_end):
             raise ValueError('双陪原分账待核对')
     plan = getattr(order, 'precise_settlement', None)
     discount = discount_proof_required(order, plan)
