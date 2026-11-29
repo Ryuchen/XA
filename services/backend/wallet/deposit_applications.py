@@ -1,4 +1,6 @@
 """Provider deposit-return requests; cash moves only in the staff workflow."""
+from contextlib import nullcontext
+
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.response import Response
@@ -22,19 +24,25 @@ def _data(row):
 
 
 def _processed(row, *, msg):
-    refund = row.refund_transaction
-    if refund and (row.coin_units_per_coin == COIN_HUNDREDTHS or refund.coin_units_per_coin == COIN_HUNDREDTHS):
-        from wallet.models import Transaction
-        from wallet.precise_earnings_deposit import verify_deposit_refund_pair
+    from wallet.book_snapshot import read_wallet_book
+    from wallet.models import Transaction
+    from wallet.precise_earnings_deposit import verify_deposit_refund_pair
 
-        counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
-        try:
-            amount = verify_deposit_refund_pair(refund, counterpart, account_id=row.account_id, cycle=row.business_cycle)
-            if (amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)
-                    or refund.operator_account_id != row.operator_id):
+    scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
+    try:
+        with scope:
+            refund = row.refund_transaction
+            amount = convert_coin_units(refund.amount, refund.coin_units_per_coin, COIN_HUNDREDTHS)
+            if amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS):
                 raise ValueError('原退押金申请与实际退还流水不一致')
-        except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
+            if counterpart or row.coin_units_per_coin == COIN_HUNDREDTHS or refund.coin_units_per_coin == COIN_HUNDREDTHS:
+                verify_deposit_refund_pair(refund, counterpart, account_id=row.account_id, cycle=row.business_cycle,
+                                           units=refund.coin_units_per_coin)
+                if refund.operator_account_id != row.operator_id:
+                    raise ValueError('原退押金申请与实际退还流水不一致')
+    except ValueError as exc:
+        return Response({'code': 409, 'msg': str(exc)})
     return Response({'code': 0, 'msg': msg, 'data': _data(row)})
 
 

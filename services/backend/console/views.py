@@ -885,8 +885,25 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             return self._precise_deposit_refund(request, profile)
         return self._post_deposit_refund(request, profile)
 
-    @recover_fund_result('deposit_refund.precise')
     def _precise_deposit_refund(self, request, profile):
+        from django.db import DatabaseError
+        from .deposit_refund import verify_precise_return_receipt
+
+        response = self._recover_precise_deposit_refund(request, profile)
+        if response.data.get('errorCode') == 'FUND_ALREADY_PROCESSED':
+            original = response.data['fundResult']
+            data = original.get('data') if isinstance(original, dict) else None
+            try:
+                verify_precise_return_receipt(profile, request, data)
+            except ValueError as exc:
+                return Response({'code': 409, 'errorCode': 'DEPOSIT_REFUND_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+            except DatabaseError:
+                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                                 'msg': '原押金退还暂不可核对，可按原号重试'}, status=503)
+        return response
+
+    @recover_fund_result('deposit_refund.precise')
+    def _recover_precise_deposit_refund(self, request, profile):
         response = self._post_deposit_refund(request, profile)
         if response.data['code'] in (400, 403, 404, 409):
             response.data['errorCode'] = 'DEPOSIT_REFUND_REFUSED'

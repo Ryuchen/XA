@@ -18,17 +18,21 @@
 
 金额单位
 --------
-全链路内部账务单位整数（10 = 1 浪花）。后端不做任何除法，
-仅在给运营看的 ``msg`` 文案里 ``/10`` 换算成浪花。
+原申请金额使用申请时的单位，实际退还按锁内钱包的记账单位入账。
 """
 
-from stores.db import transaction
-from stores.context import current_currency_name
+from contextlib import nullcontext
+
+from django.conf import settings
 from django.db.models import Q
 
 from common.logging_utils import log_money_event, new_trace_id
 from orders.services import count_active_orders, ensure_provider_dispatch_locks, lock_provider_dispatch
+from stores.context import current_currency_name
+from stores.db import transaction
 from users.models import EscortProfile
+from wallet.book_snapshot import read_wallet_book
+from wallet.book_write_gate import admit_wallet_write
 from wallet.deposit_amounts import deposit_amounts, deposit_pool_balance
 from wallet.models import Transaction, get_platform_wallet
 from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGACY_COIN_UNITS,
@@ -180,6 +184,38 @@ def preview_deposit_refund(profile):
     return {**deposit_refund_eligibility(profile, wallet), **deposit_amounts(profile, units)}
 
 
+def verify_precise_return_receipt(profile, request, data):
+    """Check the original direct return without using the current wallet balance or unit."""
+    from wallet.precise_earnings_deposit import verify_deposit_refund_pair
+
+    if (not isinstance(data, dict) or data.get('profile_id') != profile.pk
+            or data.get('coin_units_per_coin') != COIN_HUNDREDTHS
+            or type(data.get('refund_transaction_id')) is not int):
+        raise ValueError('原押金退还回执待核对')
+    try:
+        requested_amount = int(request.data.get('amount', 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('原押金退还回执待核对') from exc
+    scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
+    with scope:
+        cycle = EscortProfile.objects.filter(pk=profile.pk, account_id=profile.account_id, user_id=profile.user_id,
+            deposit_business_cycle__isnull=False).values_list('deposit_business_cycle', flat=True).first()
+        if not cycle:
+            raise ValueError('原押金退还业务周期待核对')
+        refund = Transaction.objects.select_related('wallet').filter(pk=data['refund_transaction_id'],
+            wallet__account_id=profile.account_id, wallet__user_id=profile.user_id,
+            operator_account_id=request.account.pk).first()
+        if not refund:
+            raise ValueError('原押金退还回执待核对')
+        debit = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
+        amount = verify_deposit_refund_pair(refund, debit, account_id=profile.account_id,
+                                            cycle=cycle)
+        if (debit.pk <= refund.pk or debit.created_at < refund.created_at or debit.operator_id != refund.operator_id
+                or data.get('balance') != refund.balance_after or data.get('refunded_amount') != amount
+                or requested_amount != amount):
+            raise ValueError('原押金退还回执待核对')
+
+
 def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
                    application_id=None, coin_units_per_coin=LEGACY_COIN_UNITS):
     """把陪玩已缴押金退回其钱包。
@@ -237,7 +273,6 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
     if identity['account_id'] is None:
         return 403, '该陪玩未绑定业务账户', None
     lifecycle_provider = None
-    from django.conf import settings
     if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
         from club_accounts.models import ClubAccount
         lifecycle_provider = ClubAccount.objects.filter(pk=identity['account_id'], account_type='PROVIDER').first()
@@ -250,6 +285,7 @@ def refund_deposit(request, profile_id, amount, reason, client_request_id, *,
             return 503, '陪玩账号状态暂不可核验，请联系平台', None
     ensure_provider_dispatch_locks([identity['account_id']])
     with transaction.atomic():
+        admit_wallet_write()
         if lifecycle_provider:
             from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operation
             try:
