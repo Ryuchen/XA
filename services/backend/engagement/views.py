@@ -180,7 +180,6 @@ class RedeemView(APIView):
     @api_lock_conflict
     def post(self, request):
         reward_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('reward_id'))
-        get_object_or_404(RewardItem, pk=reward_id)
         details = ClaimDetailsSerializer(data=request.data.get('details', {}))
         details.is_valid(raise_exception=True)
         expected = request.data.get('expected_point_cost')

@@ -21,7 +21,7 @@ from orders.tests.factories import make_console_user, make_user
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import StoreDomain
-from wallet.models import Transaction, WalletBookWriteGate
+from wallet.models import Transaction, Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 from wallet.services import get_wallet
 
@@ -58,6 +58,105 @@ class LotteryCutoverTest(TransactionTestCase):
             LotteryPrize.objects.create(campaign=campaign, reward=prize, probability=10000)
             token, _ = issue_account_tokens(account)
             return account, APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+
+    def test_shop_redemption_waits_for_wallet_resume_and_replays_without_writing(self):
+        owner, client = self.seed(self.left, 'sl.esports.club')
+        other, other_client = self.seed(self.right, 'xa.esports.club')
+        url = '/api/club/redeem/'
+        body = {'reward_id': 77002, 'client_request_id': 'shop-wallet-cutover', 'expected_point_cost': 10}
+        for store in (self.left, self.right):
+            with store_context(store):
+                RewardItem.objects.create(pk=body['reward_id'], code='cutover-shop-stock', name='本店兑换实物',
+                    kind='PHYSICAL', point_cost=10, stock=2, is_active=True, in_shop=True)
+        with store_context(self.left):
+            wallet = get_wallet(account=owner)
+            Wallet.objects.filter(pk=wallet.pk).update(account_id=None)
+            wallet.refresh_from_db()
+            stamp = wallet.updated_at
+            ledger_count = PointLedger.objects.count()
+            self.assertTrue(pause_wallet_writes('shop-legacy-wallet'))
+            paused = client.post(url, body, format='json')
+            self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                             (503, 'WALLET_BOOK_WRITE_PAUSED'), paused.data)
+            wallet.refresh_from_db()
+            self.assertEqual((wallet.account_id, wallet.updated_at, wallet.balance), (None, stamp, 0))
+            self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 30_000)
+            self.assertEqual(RewardItem.objects.get(pk=body['reward_id']).stock, 2)
+            self.assertEqual(PointLedger.objects.count(), ledger_count)
+            self.assertFalse(RewardClaim.objects.filter(account=owner).exists())
+
+        with store_context(self.right):
+            available = other_client.post(url, body, format='json')
+            self.assertEqual(available.status_code, 200, available.data)
+            self.assertEqual(MemberProfile.objects.get(account=other).points_balance, 29_000)
+
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('shop-legacy-wallet', expected_coin_units=10))
+            missing = client.post(url, {**body, 'reward_id': 77003, 'client_request_id': 'shop-missing'}, format='json')
+            self.assertEqual(missing.status_code, 404, missing.data)
+            completed = client.post(url, body, format='json')
+            self.assertEqual(completed.status_code, 200, completed.data)
+            wallet.refresh_from_db()
+            self.assertEqual(wallet.account_id, owner.pk)
+            self.assertTrue(pause_wallet_writes('shop-receipt-only'))
+            replay = client.post(url, body, format='json')
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertEqual(replay.data['data'], completed.data['data'])
+            conflict = client.post(url, {**body, 'expected_point_cost': 11}, format='json')
+            self.assertEqual((conflict.status_code, conflict.data.get('errorCode')),
+                             (409, 'REQUEST_ID_CONFLICT'), conflict.data)
+            wrong_reward = client.post(url, {**body, 'reward_id': 77003}, format='json')
+            self.assertEqual((wrong_reward.status_code, wrong_reward.data.get('errorCode')),
+                             (409, 'REQUEST_ID_CONFLICT'), wrong_reward.data)
+            self.assertEqual(RewardClaim.objects.filter(account=owner).count(), 1)
+            self.assertEqual(RewardItem.objects.get(pk=body['reward_id']).stock, 1)
+            self.assertEqual(PointLedger.objects.count(), ledger_count + 1)
+            self.assertEqual(MemberProfile.objects.get(account=owner).points_balance, 29_000)
+
+    def test_shop_redemption_read_missed_before_pause_recovers_the_committed_request(self):
+        owner, client = self.seed(self.left, 'sl.esports.club')
+        with store_context(self.left):
+            reward = RewardItem.objects.create(code='cutover-shop-race', name='本店兑换实物', kind='PHYSICAL',
+                                               point_cost=10, stock=2, is_active=True, in_shop=True)
+        url = '/api/club/redeem/'
+        body = {'reward_id': reward.pk, 'client_request_id': 'shop-wallet-pause-race'}
+        missed, release = Event(), Event()
+        find_original = services._existing_redemption
+
+        def read_original(*args, **kwargs):
+            result = find_original(*args, **kwargs)
+            if result is None and current_thread().name.startswith('shop-pausing'):
+                missed.set()
+                if not release.wait(10):
+                    raise TimeoutError('等待原兑换提交超时')
+            return result
+
+        def retry():
+            close_old_connections()
+            try:
+                pending = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=client.defaults['HTTP_AUTHORIZATION'])
+                return pending.post(url, body, format='json')
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='shop-pausing') as workers, \
+                patch.object(services, '_existing_redemption', side_effect=read_original):
+            pending = workers.submit(retry)
+            try:
+                self.assertTrue(missed.wait(10), '先开始的请求没有读到空的原兑换')
+                committed = client.post(url, body, format='json')
+                self.assertEqual(committed.status_code, 200, committed.data)
+                with store_context(self.left):
+                    self.assertTrue(pause_wallet_writes('shop-race-pause'))
+            finally:
+                release.set()
+            replay = pending.result(timeout=10)
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data, committed.data)
+        with store_context(self.left):
+            self.assertEqual(RewardClaim.objects.filter(account=owner).count(), 1)
+            self.assertEqual(PointLedger.objects.filter(account=owner, kind='REDEMPTION').count(), 1)
+            self.assertEqual(RewardItem.objects.get(pk=reward.pk).stock, 1)
 
     def test_balance_awards_wait_for_resume_and_original_draw_replays_in_its_unit(self):
         owner, client = self.seed(self.left, 'sl.esports.club')

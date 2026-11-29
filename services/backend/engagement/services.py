@@ -7,7 +7,7 @@ from stores.db import transaction
 from django.db.models import Q, Sum, F
 from django.conf import settings
 from django.utils import timezone
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -745,9 +745,29 @@ def _lock_points_purchase_context(account, feature):
 
 
 
+class RedeemRequestConflict(APIException):
+    status_code = 409
+    default_code = 'REQUEST_ID_CONFLICT'
+    default_detail = '同一操作凭证不能兑换不同内容'
+
+
+def _existing_redemption(account, key, fp, *, lock=False):
+    query = RewardClaim.objects.select_for_update() if lock else RewardClaim.objects
+    existing = query.filter(event_key=key).first()
+    if existing and (existing.account_id != account.pk or existing.request_fingerprint != fp):
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            raise RedeemRequestConflict()
+        raise ValidationError(RedeemRequestConflict.default_detail)
+    return existing
+
+
 @_provider_redemption_lifecycle
 @transaction.atomic
 def redeem(account, reward_id, client_request_id, details=None, expected_point_cost=None, expected_terms=None):
+    from stores.context import current_database, current_store
+
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED and (current_store() is None or account._state.db != current_database()):
+        raise ValidationError('无法确定账号所属门店，请重新登录')
     key = f'redeem:{account.pk}:{account.business_cycle}:{request_key(client_request_id)}'
     request_data = {'reward_id': reward_id, 'details': details or {}}
     if expected_point_cost is not None:
@@ -755,20 +775,24 @@ def redeem(account, reward_id, client_request_id, details=None, expected_point_c
     if expected_terms is not None:
         request_data['expected_terms'] = expected_terms
     fp = fingerprint(request_data)
-    existing = RewardClaim.objects.filter(event_key=key).first()
+    existing = _existing_redemption(account, key, fp)
     if existing:
-        if existing.request_fingerprint != fp:
-            raise ValidationError('同一操作凭证不能兑换不同内容')
         return existing
+    try:
+        admit_wallet_write()
+    except WalletBookWritePaused:
+        # The original redemption may have committed while the pause drained writers.
+        existing = _existing_redemption(account, key, fp)
+        if existing:
+            return existing
+        raise
     _lock_points_purchase_context(account, 'POINTS_SHOP')
     reward = RewardItem.objects.select_for_update().filter(pk=reward_id).first()
     if reward is None:
-        raise RewardUnavailable('商品已不存在，请查看其他权益')
+        raise NotFound('商品已不存在，请查看其他权益')
     # Another request with the same key may have completed while this one waited for the item lock.
-    existing = RewardClaim.objects.select_for_update().filter(event_key=key).first()
+    existing = _existing_redemption(account, key, fp, lock=True)
     if existing:
-        if existing.request_fingerprint != fp:
-            raise ValidationError('同一操作凭证不能兑换不同内容')
         return existing
     if not reward.is_active or not reward.in_shop:
         raise RewardUnavailable('商品已下架，请查看其他权益')
@@ -780,10 +804,8 @@ def redeem(account, reward_id, client_request_id, details=None, expected_point_c
         raise RewardUnavailable('商品已兑完，请查看其他权益')
     wallet = reward_wallet(account, reward)
     profile = locked_profile(account)
-    existing = RewardClaim.objects.select_for_update().filter(event_key=key).first()
+    existing = _existing_redemption(account, key, fp, lock=True)
     if existing:
-        if existing.request_fingerprint != fp:
-            raise ValidationError('同一操作凭证不能兑换不同内容')
         return existing
     from stores.license_benefits import LicenseDecisionUnavailable, LicenseFeatureDenied, check_new_benefits
     admission, _ = check_new_benefits('POINTS_SHOP')
