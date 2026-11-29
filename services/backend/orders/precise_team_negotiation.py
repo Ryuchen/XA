@@ -196,14 +196,12 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     common = {'coin_units_per_coin': COIN_HUNDREDTHS, 'plan_id': plan.pk, 'payment_id': payment.pk,
               'wallet_id': payment.wallet_id, 'started_at': order.in_service_at.isoformat(), **source_basis}
     before_round = convert_coin_units(previous.refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) if previous else 0
-    old_principal = max(principal - before_round, 0)
-    promo_return = max(returned - old_principal, 0) if staff else 0
-    if full:
-        revision = {'required_after_refund': 0}
-    else:
-        revision = {'required_after_refund': shortfall - max(0, before_round - principal) - promo_return} if promo_return else {}
-    if revision and revision['required_after_refund'] < 0:
-        raise ValidationError('客服双陪退回赠送或赔付后的净补资待核对')
+    promo_returned = max(0, before_round + returned - principal) if staff else 0
+    revision = {}
+    shop_income = plan.shop_income
+    if promo_returned:
+        revision['required_after_refund'] = max(0, shortfall - promo_returned)
+        shop_income += max(0, promo_returned - shortfall)
     if len(scope) == 2:
         from .refund_math import provider_refund_burden
 
@@ -220,7 +218,6 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 'retained_units': max(0, seat['income'] - charge),
                 'additional_units': max(0, charge - seat['income']), 'burden_units': charge})
         provider_income = sum(seat['income'] for seat in seats)
-        shop_income = returned - provider_income if full else plan.shop_income
         return {**common, 'scope': list(scope),
             'team': {'version': 3, 'seats': seats, 'customer_business_cycle': order.business_cycle,
                 'provider_terms': provider_terms, 'rounding_to_store_units': burden.rounding_to_store_units, **staff_terms},
@@ -241,7 +238,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     return {**common, 'share_id': affected['share_id'], 'scope': scope[0],
             'team': team,
             'partial_refund': {'commission_rate': affected['rate'], 'provider_income': affected['income'],
-                'shop_income': plan.shop_income, 'retained_income': max(0, affected['income'] - returned),
+                'shop_income': shop_income, 'retained_income': max(0, affected['income'] - returned),
                 'refund_hundredths': returned, **revision}}
 
 
@@ -282,29 +279,38 @@ def round_facts(execution):
 
 
 def projected_ledger(order, previous, execution):
-    first = previous.proposal.precise_basis.get('partial_refund')
-    second = execution.proposal.precise_basis.get('partial_refund')
+    previous_basis = previous.proposal.precise_basis
+    current_basis = execution.proposal.precise_basis
+    first = previous_basis.get('partial_refund')
+    second = current_basis.get('partial_refund')
     if any(not isinstance(terms, dict) or any(type(terms.get(key)) is not int or terms[key] < 0
             for key in ('retained_income', 'shop_income', 'refund_hundredths')) for terms in (first, second)):
         raise ValidationError('双陪两次退款的原金额凭证待核对')
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-    original_sources = previous.proposal.precise_basis.get('selected_principal')
-    final_sources = execution.proposal.precise_basis.get('selected_principal')
+    original_sources = previous_basis.get('selected_principal')
+    final_sources = current_basis.get('selected_principal')
+    total_refunded = first['refund_hundredths'] + second['refund_hundredths']
+    expected_shop_income = first['shop_income']
     if original_sources or final_sources:
         principal = original_sources.get('principal_hundredths') if isinstance(original_sources, dict) else None
         if (type(principal) is not int or not 0 <= principal < paid or not isinstance(final_sources, dict)
                 or principal != final_sources.get('principal_hundredths')
-                or not previous.proposal.precise_basis['team'].get('staff_grab')
-                or not execution.proposal.precise_basis['team'].get('staff_grab')):
+                or not staff_team_basis(previous_basis) or not staff_team_basis(current_basis)):
             raise ValidationError('客服双陪两次退款的原本金凭证待核对')
+        shortfall = previous_basis['team']['staff_grab'].get('shortfall')
+        if (type(shortfall) is not int or shortfall < 0
+                or shortfall != current_basis['team']['staff_grab'].get('shortfall')):
+            raise ValidationError('客服双陪两次退款的原补资缺口待核对')
         paid = principal
-    required = required_team_funding(execution.proposal.precise_basis)
+        original_funding = principal + shortfall
+        expected_shop_income += max(0, total_refunded - original_funding) - max(0, first['refund_hundredths'] - original_funding)
+    required = required_team_funding(current_basis)
     baseline = {'coin_units_per_coin': COIN_HUNDREDTHS, 'previous': round_facts(previous),
                 'current': round_facts(execution), 'previous_retained_units': first['retained_income'],
                 'current_retained_units': second['retained_income'], 'store_income_units': second['shop_income']}
     recovered = sum(item['additional_units'] for receipt in (previous, execution) for item in receipt.proposal.provider_terms)
-    if (first['shop_income'] != second['shop_income'] or
-            max(0, paid - first['refund_hundredths'] - second['refund_hundredths']) + required + recovered !=
+    if (expected_shop_income != second['shop_income'] or
+            max(0, paid - total_refunded) + required + recovered !=
             baseline['previous_retained_units'] + baseline['current_retained_units'] + baseline['store_income_units']):
         raise ValidationError('双陪两次协商后的净额待核对')
     if recovered:
