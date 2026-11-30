@@ -97,8 +97,11 @@ export function reviewedFundRequest<T = any>(
           Number(payment.transaction_id) > 0
       }
       if (depositProfileId) {
-        return !!receipt && receipt.profile_id === depositProfileId && receipt.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
-          receipt.refunded_amount === payload.amount && Number.isSafeInteger(receipt.refund_transaction_id) &&
+        const originalUnits = payload.coin_units_per_coin === undefined ? COIN_UNIT : payload.coin_units_per_coin
+        return !!receipt && (originalUnits === COIN_UNIT || originalUnits === HUNDREDTH_COIN_UNIT) &&
+          receipt.profile_id === depositProfileId && receipt.coin_units_per_coin === originalUnits &&
+          Number.isSafeInteger(payload.amount) && Number(payload.amount) > 0 && receipt.refunded_amount === payload.amount &&
+          Number.isSafeInteger(receipt.refund_transaction_id) &&
           Number(receipt.refund_transaction_id) > 0
       }
       if (disposeProfileId) {
@@ -157,7 +160,7 @@ export function reviewedFundRequest<T = any>(
   if (!descriptor) return run()
   const requestId = payload.client_request_id ? String(payload.client_request_id) : undefined
   const reviewed = trackReview(path, descriptor, requestId, run,
-    recovery ? { originalPayload: payload, resume: recovery === "resume", blockLegacy: !!walletId || platformTopup } : undefined)
+    recovery ? { originalPayload: payload, resume: recovery === "resume", blockLegacy: !!walletId || !!depositProfileId || platformTopup } : undefined)
   const resolvesKnownRefusal = disposeProfileId ||
     (recovery && (path === dispatchPath || walletId || depositProfileId || platformTopup || reservationId || handoffOrderId || transferOrderId || cancelOrderId))
   if (!resolvesKnownRefusal || !requestId) return reviewed

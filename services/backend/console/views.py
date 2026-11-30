@@ -913,10 +913,7 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
     @recover_fund_result('deposit_refund.precise')
     def _recover_precise_deposit_refund(self, request, profile):
-        response = self._post_deposit_refund(request, profile)
-        if response.data['code'] in (400, 403, 404, 409):
-            response.data['errorCode'] = 'DEPOSIT_REFUND_REFUSED'
-        return response
+        return self._post_deposit_refund(request, profile)
 
     def _post_deposit_refund(self, request, profile):
         from .deposit_refund import refund_deposit
@@ -935,9 +932,10 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
             coin_units_per_coin=request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS),
             record_receipt=record_receipt,
         )
-        if code != 0:
-            return Response({'code': code, 'msg': msg, 'data': data})
-        return Response({'code': 0, 'msg': msg, 'data': data})
+        response = {'code': code, 'msg': msg, 'data': data}
+        if code in (400, 403, 404, 409):
+            response['errorCode'] = 'DEPOSIT_REFUND_REFUSED'
+        return Response(response)
 
     @action(detail=True, methods=['get', 'post'], url_path='deposit-topups')
     def deposit_topups(self, request, pk=None):

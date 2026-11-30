@@ -8,35 +8,57 @@ export interface PendingReview {
   requestId?: string
   originalPayload?: Record<string, unknown>
   storeSlug?: string
+  unattributed?: true
 }
-const prefix = `xa:store:${getStoreSlug()}:xa:fronted:admin:review:`
+const namespace = ":xa:fronted:admin:review:"
+const depositRefundPath = /^\/admin\/escorts\/(\d+)\/deposit-refund\/$/
 const active = new Set<string>()
 const changed = () => window.dispatchEvent(new Event("xa:admin-reviews"))
+const ownerPrefix = (store: string, owner: string | number) => `xa:store:${store}${namespace}${owner}:`
+const acknowledgedKey = (store: string, owner: string | number, key: string) =>
+  `xa:store:${store}:xa:fronted:admin:review-ack:${owner}:${key}`
 function storageKey(key: string) {
   const user = getSession("admin").user
   if (!user) throw new Error("请先登录。")
-  return `${prefix}${user.id}:${key}`
+  const store = getStoreSlug()
+  const current = ownerPrefix(store, user.id) + key
+  if (localStorage.getItem(current) !== null) return current
+  return storedReviews(store, user.id).get(key)?.storage ?? current
 }
 export function storeReviewKey(path: string) {
   return `${getStoreSlug()}:${path}`
 }
+function storedReviews(store: string, owner: string | number) {
+  const current = ownerPrefix(store, owner)
+  const neutral = ownerPrefix("", owner)
+  const ownerMarker = `${namespace}${owner}:`
+  const matches = new Map<string, { storage: string; review: PendingReview }>()
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const storage = localStorage.key(i)
+      if (!storage?.startsWith("xa:store:") || !storage.includes(ownerMarker)) continue
+      try {
+        const review = JSON.parse(localStorage.getItem(storage) || "null") as PendingReview | null
+        if (!review || typeof review.key !== "string" || !review.description || typeof review.startedAt !== "string" ||
+            !storage.endsWith(ownerMarker + review.key) || (review.storeSlug && review.storeSlug !== store)) continue
+        if (storage === current + review.key) matches.set(review.key, { storage, review })
+        // Before login the old physical prefix could be empty. Only explicit attribution can restore its body.
+        else if (review.storeSlug === store && review.key.startsWith(`${store}:`) && !matches.has(review.key))
+          matches.set(review.key, { storage, review })
+        else if (storage === neutral + review.key && !review.storeSlug && review.key.startsWith("/") &&
+            !matches.has(review.key) && localStorage.getItem(acknowledgedKey(store, owner, review.key)) !== review.startedAt)
+          matches.set(review.key, { storage, review: { key: review.key, startedAt: review.startedAt,
+            description: "旧操作记录待核对", path: depositRefundPath.test(review.key) ? "/escorts" : "/", unattributed: true } })
+      } catch {}
+    }
+  } catch {}
+  return matches
+}
 export function pendingReviews(): PendingReview[] {
   const user = getSession("admin").user
   if (!user) return []
-  const start = `${prefix}${user.id}:`
-  const values: PendingReview[] = []
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i)
-      if (key?.startsWith(start)) {
-        try {
-          const value = JSON.parse(localStorage.getItem(key) || "null")
-          if (value?.key && value?.description && (!value.storeSlug || value.storeSlug === getStoreSlug())) values.push(value)
-        } catch {}
-      }
-    }
-  } catch {}
-  return values.sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  return [...storedReviews(getStoreSlug(), user.id).values()].map(value => value.review)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
 }
 export function reviewActive(key: string) {
   try {
@@ -47,6 +69,8 @@ export function reviewActive(key: string) {
 }
 export function clearReview(key: string, requestId?: string) {
   const storage = storageKey(key)
+  const user = getSession("admin").user!
+  if (getStoreSlug() && key.startsWith("/") && storage === ownerPrefix("", user.id) + key) return
   if (requestId !== undefined) {
     try {
       const current = JSON.parse(localStorage.getItem(storage) || "null")
@@ -54,6 +78,20 @@ export function clearReview(key: string, requestId?: string) {
     } catch { return }
   }
   localStorage.removeItem(storage)
+  changed()
+}
+export function acknowledgeReview(review: PendingReview, store: string, owner: string | number) {
+  if (!store || getStoreSlug() !== store || getSession("admin").user?.id !== owner)
+    throw new Error("登录门店或账号已变化，请重新核对。")
+  if (!review.unattributed) {
+    clearReview(review.key, review.requestId)
+    return
+  }
+  const original = JSON.parse(localStorage.getItem(ownerPrefix("", owner) + review.key) || "null")
+  if (!review.key.startsWith("/") || original?.key !== review.key || original.storeSlug || original.startedAt !== review.startedAt)
+    throw new Error("旧操作记录已变化，请重新核对。")
+  // Acknowledging this old snapshot can neither remove it for another store nor clear a new request.
+  localStorage.setItem(acknowledgedKey(store, owner, review.key), original.startedAt)
   changed()
 }
 export function reviewDescriptor(
@@ -104,7 +142,10 @@ export function reviewDescriptor(
         ? `/transactions?wallet_id=${wallet[1]}`
         : "/recharge-records",
     }
-  if (/\/escorts\/\d+\/(dispose|deposit-refund)\/$/.test(path))
+  const depositRefund = path.match(depositRefundPath)
+  if (depositRefund)
+    return { description: `陪玩 #${depositRefund[1]} 退还押金`, path: "/escorts" }
+  if (/\/escorts\/\d+\/dispose\/$/.test(path))
     return { description: "陪玩奖惩或退押金", path: "/dispose-records" }
   if (/\/orders\/reservations\/\d+\/convert\/$/.test(path))
     return { description: "预约扣款并转为履约订单", path: "/reservations" }
@@ -219,7 +260,9 @@ export async function trackReview<T>(
   const reviewKey = recovery ? storeReviewKey(key) : key
   const storage = storageKey(reviewKey)
   const current = localStorage.getItem(storage)
-  const legacy = recovery?.blockLegacy && localStorage.getItem(storageKey(key)) !== null
+  const legacyStorage = recovery && !recovery.resume ? storageKey(key) : null
+  const legacy = legacyStorage && localStorage.getItem(legacyStorage) !== null &&
+    (recovery?.blockLegacy || legacyStorage === ownerPrefix("", getSession("admin").user!.id) + key)
   const original = current && recovery?.resume ? pendingReviews().find(review => review.key === reviewKey) : undefined
   const resume = !!original && !!requestId && original.requestId === requestId && !active.has(storage) &&
     JSON.stringify(original.originalPayload) === JSON.stringify(recovery?.originalPayload)

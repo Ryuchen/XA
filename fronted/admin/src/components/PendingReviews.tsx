@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
-import { useSession } from "@xa/shared"
+import { getStoreSlug, useSession } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { MutationDialog } from "@/components/business"
 import {
-  clearReview,
+  acknowledgeReview,
   pendingReviews,
   reviewActive,
   type PendingReview,
@@ -12,9 +12,10 @@ import {
 import { formatDateTime } from "@/lib/format"
 
 export default function PendingReviews() {
-  const { revision } = useSession("admin")
+  const { revision, user } = useSession("admin")
   const [items, setItems] = useState(pendingReviews)
-  const [review, setReview] = useState<PendingReview | null>(null)
+  const [selection, setSelection] = useState<{ review: PendingReview; store: string; owner: string | number } | null>(null)
+  const review = selection?.review
   const [checked, setChecked] = useState(false)
   const navigate = useNavigate()
   useEffect(() => {
@@ -62,7 +63,8 @@ export default function PendingReviews() {
               variant="ghost"
               disabled={reviewActive(item.key)}
               onClick={() => {
-                setReview(item)
+                if (!user) return
+                setSelection({ review: item, store: getStoreSlug(), owner: user.id })
                 setChecked(false)
               }}
             >
@@ -71,16 +73,17 @@ export default function PendingReviews() {
           </div>
         </div>
       ))}
-      {review && (
+      {selection && review && (
         <MutationDialog
           title="解除结果待核对限制"
-          description={`${review.description} · ${formatDateTime(review.startedAt)}。原请求仍可能完成，刷新只展示当前快照；解除限制不会撤销原操作。`}
-          onClose={() => setReview(null)}
+          description={review.unattributed ? "请先核对当前门店的相关流水。手动确认仅解除本店限制。" :
+            `${review.description} · ${formatDateTime(review.startedAt)}。原请求仍可能完成，刷新只展示当前快照；解除限制不会撤销原操作。`}
+          onClose={() => setSelection(null)}
           disabled={!checked || reviewActive(review.key)}
           submitText="已核对，解除限制"
           submitVariant="outline"
           onSubmit={async () => {
-            clearReview(review.key)
+            acknowledgeReview(review, selection.store, selection.owner)
           }}
         >
           <label className="flex items-start gap-2 text-sm">

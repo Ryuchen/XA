@@ -493,6 +493,184 @@ test("a pending one-hundredth deposit refund requires the matching original rece
   }
 })
 
+test("a legacy deposit refund replays its unchanged body and validates the original unit", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 146 } })
+  const path = "/admin/escorts/82/deposit-refund/"
+  const original = { amount: 19, reason: "原押金退还", client_request_id: "legacy-deposit-refund" }
+  const receipt = { profile_id: 82, refunded_amount: 19, coin_units_per_coin: 10, refund_transaction_id: 941 }
+  const seen: unknown[] = []
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async (_input, init) => {
+      seen.push(JSON.parse(String(init?.body)))
+      if (seen.length === 1) throw new TypeError("连接中断")
+      const result = seen.length === 2 ? { code: 409, errorCode: "FUND_RESULT_UNAVAILABLE", msg: "原回执待核" } :
+        { code: 409, errorCode: "FUND_ALREADY_PROCESSED", fundResult: { code: 0, data: seen.length === 3 ?
+          { ...receipt, refunded_amount: 190, coin_units_per_coin: 100 } : receipt } }
+      return new Response(JSON.stringify(result), { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [pending] = pendingReviews()
+    assert.deepEqual(pending.originalPayload, original)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /原回执待核/)
+    await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
+    assert.deepEqual(pendingReviews(), [pending])
+    assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
+    assert.deepEqual(seen, [original, original, original, original])
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("earlier deposit reviews without a saved body block a new debit", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { clearReview, pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 147 } })
+  const path = "/admin/escorts/82/deposit-refund/"
+  const old = { amount: 19, reason: "原押金退还", client_request_id: "legacy-opaque-deposit" }
+  const fresh = { amount: 190, coin_units_per_coin: 100, reason: "新请求", client_request_id: "new-deposit" }
+  let count = 0
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async () => {
+      count++
+      if (count === 1) throw new TypeError("连接中断")
+      return new Response(JSON.stringify({ code: 409, errorCode: "DEPOSIT_REFUND_REFUSED", msg: "请刷新后确认" }),
+        { status: 200, headers: { "Content-Type": "application/json" } })
+    }
+    await assert.rejects(reviewedFundRequest(path, old))
+    const [pending] = pendingReviews()
+    assert.equal(pending.originalPayload, undefined)
+    await assert.rejects(reviewedFundRequest(path, fresh, "capture"), /一笔结果待核对/)
+    assert.equal(count, 1)
+    assert.deepEqual(pendingReviews(), [pending])
+    clearReview(pending.key, pending.requestId)
+    await assert.rejects(reviewedFundRequest(path, fresh, "capture"), /请刷新后确认/)
+    assert.equal(count, 2)
+    assert.deepEqual(pendingReviews(), [])
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("deposit review keys follow the authenticated store and recover old explicitly attributed saves", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const user = { id: 148 }
+  const login = (store_slug: string) => persistSession("admin", { store_slug, token: "isolated-admin-session", user })
+  login("shenglang")
+  const path = "/admin/escorts/82/deposit-refund/"
+  const original = { amount: 19, reason: "原押金退还", client_request_id: "store-deposit" }
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async () => { throw new TypeError("连接中断") }
+    await assert.rejects(reviewedFundRequest(path, original, "capture"))
+    const [saved] = pendingReviews()
+    const storageKey = `xa:store:shenglang:xa:fronted:admin:review:${user.id}:shenglang:${path}`
+    const beforeLoginKey = `xa:store::xa:fronted:admin:review:${user.id}:shenglang:${path}`
+    assert.deepEqual(JSON.parse(localStorage.getItem(storageKey) ?? "null"), saved)
+    localStorage.removeItem(storageKey)
+    localStorage.setItem(beforeLoginKey, JSON.stringify(saved))
+    login("xinan")
+    assert.deepEqual(pendingReviews(), [])
+    login("shenglang")
+    assert.deepEqual(pendingReviews(), [saved])
+    const receipt = { profile_id: 82, refunded_amount: 19, coin_units_per_coin: 10, refund_transaction_id: 941 }
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: 0, data: receipt }),
+      { status: 200, headers: { "Content-Type": "application/json" } })
+    assert.deepEqual(await reviewedFundRequest(path, saved.originalPayload!, "resume"), receipt)
+    assert.equal(localStorage.getItem(beforeLoginKey), null)
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("an old deposit save without a store blocks a new request without disclosing its contents", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { acknowledgeReview, pendingReviews } = await import("./reviews.ts")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  const user = { id: 149 }
+  const login = (store_slug: string) => persistSession("admin", { store_slug, token: "isolated-admin-session", user })
+  login("xinan")
+  const path = "/admin/escorts/82/deposit-refund/"
+  const storageKey = `xa:store::xa:fronted:admin:review:${user.id}:${path}`
+  localStorage.setItem(storageKey, JSON.stringify({ key: path, description: "旧退押金", path: "/dispose-records",
+    startedAt: "2026-11-30T09:30:00.000Z", requestId: "unattributed-original-id" }))
+  const fetchBefore = globalThis.fetch
+  let count = 0
+  try {
+    globalThis.fetch = async () => { count++; throw new Error("unexpected request") }
+    const [saved] = pendingReviews()
+    assert.equal(saved.key, path)
+    assert.equal(saved.requestId, undefined)
+    assert.equal(saved.originalPayload, undefined)
+    const fresh = { amount: 190, coin_units_per_coin: 100, reason: "新请求", client_request_id: "unattributed-new" }
+    await assert.rejects(reviewedFundRequest(path, fresh, "capture"), /一笔结果待核对/)
+    assert.equal(count, 0)
+    acknowledgeReview(saved, "xinan", user.id)
+    assert.deepEqual(pendingReviews(), [])
+    assert.notEqual(localStorage.getItem(storageKey), null)
+    login("shenglang")
+    assert.equal(pendingReviews()[0]?.key, path)
+    await assert.rejects(reviewedFundRequest(path, fresh, "capture"), /一笔结果待核对/)
+    assert.equal(count, 0)
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("an unbound pending recharge still prevents a second submission", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { acknowledgeReview, pendingReviews } = await import("./reviews.ts")
+  const { request } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 150 } })
+  const path = "/admin/wallets/recharge/"
+  localStorage.setItem(`xa:store::xa:fronted:admin:review:150:${path}`, JSON.stringify({
+    key: path, description: "原客服充值", path: "/recharge-records",
+    startedAt: "2026-11-30T09:35:00.000Z", requestId: "original-recharge",
+  }))
+  const [old] = pendingReviews()
+  assert.equal(old.unattributed, true)
+  const fetchBefore = globalThis.fetch
+  let count = 0
+  try {
+    globalThis.fetch = async () => { count++; throw new Error("unexpected request") }
+    await assert.rejects(request({ url: path, method: "POST", data: { client_request_id: "new-recharge" } }), /一笔结果待核对/)
+    assert.equal(count, 0)
+    acknowledgeReview(old, "shenglang", 150)
+    await assert.rejects(request({ url: path, method: "POST", data: { client_request_id: "new-recharge" } }), /网络中断/)
+    assert.equal(count, 1)
+    acknowledgeReview(old, "shenglang", 150)
+    assert.equal(pendingReviews()[0]?.requestId, "new-recharge")
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+test("a scoped cancellation cannot bypass a corresponding unbound review", async () => {
+  const { persistSession } = await import("@xa/shared")
+  const { reviewedFundRequest } = await import("../api/request.ts")
+  persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 151 } })
+  const path = "/admin/orders/82/cancel/"
+  localStorage.setItem(`xa:store::xa:fronted:admin:review:151:${path}`, JSON.stringify({
+    key: path, description: "原取消", path: "/orders",
+    startedAt: "2026-11-30T09:35:00.000Z", requestId: "original-cancel",
+  }))
+  const fetchBefore = globalThis.fetch
+  try {
+    globalThis.fetch = async () => { throw new Error("unexpected request") }
+    await assert.rejects(reviewedFundRequest(path, { client_request_id: "new-cancel", reason: "取消" }, "capture"), /一笔结果待核对/)
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
 test("precise escort disposal recovers only the original amount and operation", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")

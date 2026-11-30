@@ -180,7 +180,8 @@ class DepositRefundCutoverTest(TransactionTestCase):
             self.assertNotIn('fundResult', cross_store.data)
             stale_id = 'deposit-cutover-stale-legacy'
             stale = staff.post(path, {**legacy, 'client_request_id': stale_id}, format='json')
-            self.assertEqual(stale.data['code'], 409, stale.data)
+            self.assertEqual((stale.data['code'], stale.data.get('errorCode')),
+                             (409, 'DEPOSIT_REFUND_REFUSED'), stale.data)
             self.assertIn('记账单位已变化', stale.data['msg'])
             self.assertFalse(IdempotencyKey.objects.filter(request_id=stale_id).exists())
             credit = Transaction.objects.get(pk=proof['refund_transaction_id'])

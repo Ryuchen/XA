@@ -1,4 +1,4 @@
-import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, formatRmb, parseCoinAmount, parseRmbFen, type CoinUnitsPerCoin } from "@xa/shared"
+import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, formatRmb, parseCoinAmount, parseRmbFen, refundRoundingText, type CoinUnitsPerCoin } from "@xa/shared"
 import { Link } from "react-router"
 import {
   Search,
@@ -2044,7 +2044,8 @@ function CashDepositTopup({ row, onClose, onSaved }: { row: Row; onClose: () => 
 
 function pendingDepositRefund(profileId: number) {
   const path = `/admin/escorts/${profileId}/deposit-refund/`
-  return pendingReviews().find(item => item.key === storeReviewKey(path))?.originalPayload
+  const reviews = pendingReviews()
+  return reviews.find(item => item.key === storeReviewKey(path)) ?? reviews.find(item => item.key === path)
 }
 
 function EscortMutation({
@@ -2067,9 +2068,14 @@ function EscortMutation({
   const [confirmed, setConfirmed] = useState(false)
   const [intent] = useState(() => requestId(kind))
   const actionPath = `/admin/escorts/${row.id}/${kind}/`
-  const loadPendingFund = () => kind === "verify" ? undefined :
-    pendingReviews().find(item => item.key === storeReviewKey(actionPath))?.originalPayload
-  const [pendingFund, setPendingFund] = useState(loadPendingFund)
+  const refundingDeposit = kind === "deposit-refund"
+  const loadPendingReview = () => refundingDeposit ? pendingDepositRefund(row.id) : kind === "verify" ? undefined :
+    pendingReviews().find(item => item.key === storeReviewKey(actionPath))
+  const [pendingReview, setPendingReview] = useState(loadPendingReview)
+  const pendingFund = pendingReview?.originalPayload
+  const opaqueDepositReview = refundingDeposit && !!pendingReview && !pendingFund
+  const originalUnits = pendingFund?.coin_units_per_coin === undefined ? COIN_UNIT : pendingFund.coin_units_per_coin
+  const originalAmount = pendingFund?.amount
   const eligibility = useLoad<{
     can_refund: boolean; reasons: string[]; deposit_paid: number | null; coin_units_per_coin?: CoinUnitsPerCoin
   } | null>(
@@ -2084,6 +2090,24 @@ function EscortMutation({
   const depositUnits = eligibility.data?.coin_units_per_coin ?? COIN_UNIT
   const units = kind === "dispose" ? disposal.data?.coin_units_per_coin ?? COIN_UNIT : depositUnits
   const disposalReady = disposal.data?.profile_id === row.id && !disposal.loading && !disposal.error
+  async function submitFunds(payload: Record<string, unknown>, recovery?: "capture" | "resume") {
+    try {
+      return await reviewedFundRequest<Row>(actionPath, payload, recovery)
+    } catch (cause) {
+      if (cause instanceof ApiError) {
+        if (refundingDeposit && cause.errorCode === "DEPOSIT_REFUND_REFUSED") {
+          setConfirmed(false)
+          void eligibility.reload().catch(() => {})
+        } else if (kind === "dispose" && cause.errorCode === "WALLET_UNIT_CHANGED") {
+          setConfirmed(false)
+          void disposal.reload().catch(() => {})
+        }
+      }
+      throw cause
+    } finally {
+      if (recovery) setPendingReview(loadPendingReview())
+    }
+  }
   const title =
     kind === "verify"
       ? row.is_verified
@@ -2097,19 +2121,18 @@ function EscortMutation({
       title={title}
       description={`${row.display_name} · ${row.escort_no} · ${row.username}`}
       onClose={onClose}
-      submitText={pendingFund ? "核对原请求" : undefined}
+      submitText={pendingFund ? "核对原请求" : opaqueDepositReview ? "待核对原流水" : undefined}
       disabled={
-        !pendingFund && kind !== "verify" && (!confirmed || !form.reason.trim() || (!form.amount && !form.refund_all) ||
-          (kind === "deposit-refund" && (eligibility.loading || !!eligibility.error || !eligibility.data?.can_refund)) ||
-          (kind === "dispose" && !disposalReady))
+        opaqueDepositReview || (!pendingFund && kind !== "verify" && (!confirmed || !form.reason.trim() || (!form.amount && !form.refund_all) ||
+          (refundingDeposit && (eligibility.loading || !!eligibility.error || !eligibility.data?.can_refund ||
+            (depositUnits !== COIN_UNIT && depositUnits !== HUNDREDTH_COIN_UNIT))) ||
+          (kind === "dispose" && !disposalReady)))
       }
       onSubmit={async () => {
+        let refundReceipt: Row | undefined
         if (pendingFund) {
-          try {
-            await reviewedFundRequest(actionPath, pendingFund, "resume")
-          } finally {
-            setPendingFund(loadPendingFund())
-          }
+          const result = await submitFunds(pendingFund, "resume")
+          if (refundingDeposit) refundReceipt = result
         } else if (kind === "verify")
           await request({
             url: `/escorts/${row.id}/verify/`,
@@ -2117,42 +2140,43 @@ function EscortMutation({
             data: { is_verified: !row.is_verified },
           })
         else {
+          if (opaqueDepositReview) throw new Error("请先核对原退押金流水。")
           if (kind === "dispose" && !disposalReady) throw new Error("请刷新并核对陪玩钱包。")
-          if (kind === "dispose" && units === HUNDREDTH_COIN_UNIT && !/^[1-9]\d*$/.test(String(form.amount)))
+          if (((refundingDeposit && !form.refund_all) || (kind === "dispose" && units === HUNDREDTH_COIN_UNIT)) &&
+              !/^[1-9]\d*$/.test(String(form.amount)))
             throw new Error(`请输入整数${coinUnit()}。`)
           const amount = kind === "deposit-refund" && form.refund_all ? depositPaid :
             units === COIN_UNIT && kind === "dispose" ? xaCoinToAmount(form.amount) : parseCoinAmount(String(form.amount), units)
           if (
-            amount == null || amount <= 0 ||
+            amount == null || !Number.isSafeInteger(amount) || amount <= 0 ||
             (kind === "deposit-refund" && (depositPaid == null || amount > depositPaid))
           )
             throw new Error(kind === "deposit-refund" ? "请检查金额，退还不得超过已缴押金。" : "请填写有效的奖罚金额。")
           const precise = units !== COIN_UNIT
+          const recoverable = refundingDeposit || precise
           const payload = {
             amount,
             reason: form.reason.trim(),
-            client_request_id: intent,
+            client_request_id: refundingDeposit ? requestId(kind) : intent,
             ...(kind === "dispose" ? { dispose_type: form.dispose_type } : {}),
             ...(precise ? {coin_units_per_coin: units} : {}),
           }
-          try {
-            await reviewedFundRequest<Row>(actionPath, payload, precise ? "capture" : undefined)
-          } catch (cause) {
-            if (kind === "dispose" && cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") {
-              setConfirmed(false)
-              void disposal.reload().catch(() => {})
-            }
-            throw cause
-          } finally {
-            if (precise) setPendingFund(loadPendingFund())
-          }
+          const result = await submitFunds(payload, recoverable ? "capture" : undefined)
+          if (refundingDeposit) refundReceipt = result
         }
-        toast.success("已完成处理")
+        if (refundReceipt)
+          toast.success(`已退还押金 ${refundRoundingText(refundReceipt.refunded_amount, refundReceipt.coin_units_per_coin)}`,
+            { description: `退款流水 #${refundReceipt.refund_transaction_id} · ${refundReceipt.coin_units_per_coin === COIN_UNIT ? "十分位账本" : "百分位账本"}` })
+        else toast.success("已完成处理")
         onSaved()
       }}
     >
       {pendingFund && <Feedback message="原请求结果待核对，系统将用同一编号恢复原回执。" />}
-      {kind !== "verify" && !pendingFund && (
+      {pendingFund && refundingDeposit && typeof originalAmount === "number" && Number.isSafeInteger(originalAmount) &&
+        (originalUnits === COIN_UNIT || originalUnits === HUNDREDTH_COIN_UNIT) &&
+        <p className="text-sm">原请求 {pendingReview?.requestId} · {refundRoundingText(originalAmount, originalUnits)} · {originalUnits === COIN_UNIT ? "十分位账本" : "百分位账本"}</p>}
+      {opaqueDepositReview && <Feedback message="本浏览器有一笔旧退押金请求待核对。请先核对本店陪玩钱包流水，确认结果后在页面上方解除本店限制。" />}
+      {kind !== "verify" && !pendingFund && !opaqueDepositReview && (
         <>
           {kind === "deposit-refund" && <div className="space-y-2 rounded-md border p-3 text-sm">
             {eligibility.loading && <p>正在核对订单、售后和收益…</p>}
