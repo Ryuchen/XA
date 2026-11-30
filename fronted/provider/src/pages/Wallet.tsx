@@ -770,8 +770,13 @@ export function WalletPage() {
               />
             </Field>
             <p className="text-xs leading-5 text-muted-foreground">
-              可用 {formatXaCoin(overview?.balance, units)} {coinUnit()} · 单笔最低 {formatXaCoin(overview?.min_amount, units)} {coinUnit()}
-              {overview?.balance_threshold != null && ` · 余额须大于 ¥${formatRmb(overview.balance_threshold, units)}`}
+              可用 {formatXaCoin(overview?.balance, units)} {coinUnit()}
+              {overview?.min_amount != null && (overview.min_amount % units === 0
+                ? ` · 单笔最低 ${formatXaCoin(overview.min_amount, units)} ${coinUnit()}`
+                : " · 单笔最低额按试算核对")}
+              {overview?.balance_threshold != null && (overview.balance_threshold % (units / 10) === 0
+                ? ` · 余额须大于 ¥${formatRmb(overview.balance_threshold, units)}`
+                : " · 余额门槛按账内金额核对")}
             </p>
           </div>
           <div className="min-w-0 space-y-2">

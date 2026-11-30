@@ -48,7 +48,7 @@ import DefaultCommission from "@/components/CommissionEditor"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseWithdrawRuleAmount, xaCoinToAmount } from "@/lib/format"
 import { PAYEE_METHOD, TX_TYPE } from "@/lib/dict"
 import { reportPayoutDisplay, reportSettlementLabel } from "@/lib/reports"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
@@ -930,14 +930,16 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
     async () => (await request({ url: "/config/withdraw" })).data
   )
   const [form, setForm] = useState<Row>({})
+  const units: CoinUnitsPerCoin = result.data?.coin_units_per_coin ?? COIN_UNIT
+  const amountStep = units === COIN_UNIT ? 0.1 : 0.01
   useEffect(() => {
     if (result.data)
       setForm({
-        min_amount: amountToCoinNumber(result.data.min_amount),
-        balance_threshold: result.data.balance_threshold == null ? "" : amountToCoinNumber(result.data.balance_threshold),
+        min_amount: amountToCoinNumber(result.data.min_amount, units),
+        balance_threshold: result.data.balance_threshold == null ? "" : amountToCoinNumber(result.data.balance_threshold, units),
         tax_rate: result.data.tax_rate,
       })
-  }, [result.data])
+  }, [result.data, units])
   return (
     <MutationDialog
       title="提现规则"
@@ -945,11 +947,10 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
       onClose={onClose}
       disabled={!result.data || result.loading || !!result.error}
       onSubmit={async () => {
+        const minAmount = parseWithdrawRuleAmount(form.min_amount, units)
+        const threshold = parseWithdrawRuleAmount(form.balance_threshold, units)
         if (
-          !Number.isFinite(form.min_amount) ||
-          form.min_amount < 0 ||
-          !Number.isFinite(form.balance_threshold) ||
-          form.balance_threshold < 0 ||
+          minAmount == null || threshold == null ||
           !Number.isInteger(form.tax_rate) ||
           form.tax_rate < 0 ||
           form.tax_rate > 100
@@ -959,9 +960,10 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
           url: "/config/withdraw",
           method: "PUT",
           data: {
-            min_amount: xaCoinToAmount(form.min_amount),
-            balance_threshold: xaCoinToAmount(form.balance_threshold),
+            min_amount: minAmount,
+            balance_threshold: threshold,
             tax_rate: form.tax_rate,
+            coin_units_per_coin: units,
             expected_version: result.data.version,
           },
         })
@@ -975,14 +977,14 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
           label: coinText("最低提现金额（浪花）"),
           type: "number",
           min: 0,
-          step: 0.1,
+          step: amountStep,
         }}
         value={form.min_amount}
         onChange={(value) => setForm({ ...form, min_amount: value })}
       />
       <Field
         field={{ key: "balance_threshold", label: coinText("可用余额门槛（浪花）"),
-          type: "number", min: 0, step: 0.1, required: true,
+          type: "number", min: 0, step: amountStep, required: true,
           hint: "可用余额须严格大于该值；等于门槛时不能申请。" }}
         value={form.balance_threshold}
         onChange={(value) => setForm({ ...form, balance_threshold: value })}

@@ -237,8 +237,9 @@ class WithdrawPreviewApiTest(APITestCase):
         data = self.client.get(URL).data['data']
         self.assertEqual(
             set(data),
-            {'balance', 'frozen_amount', 'min_amount', 'tax_rate', 'requests', 'config_version'},
+            {'balance', 'frozen_amount', 'min_amount', 'tax_rate', 'requests', 'config_version', 'withdrawal_restricted'},
         )
+        self.assertIs(data['withdrawal_restricted'], False)
 
     def test_blank_amount_is_treated_as_absent(self):
         """``?amount=``（输入框被清空）不该报错，按未试算处理即可。"""

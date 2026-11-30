@@ -4,6 +4,7 @@ from unittest import skipUnless
 import json
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import DatabaseError, IntegrityError
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
@@ -22,7 +23,7 @@ from wallet.models import MIN_WITHDRAW_AMOUNT_KEY
 
 @override_settings(PLATFORM_IDENTITY_ENABLED=True, ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False)
 class PlatformSetupTests(TransactionTestCase):
-    databases = {'default', 'store_b'}
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
         self.original = resolve_store()
@@ -443,6 +444,59 @@ class PlatformSetupTests(TransactionTestCase):
              patch('wallet.withdraw_rules.withdraw_rule_snapshot', return_value={'min_amount': 1}):
             with self.assertRaises(ValueError):
                 withdrawal_setup_snapshot()
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_platform_withdrawal_rule_edits_follow_the_target_store_coin_unit(self):
+        from django.db import connections
+        from wallet.models import WALLET_COIN_UNITS_KEY, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+        from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY
+
+        initial = self.client.get(self.url).data['data']['withdrawal']
+        old_edit = {'min_amount': 125, 'balance_threshold': 500, 'tax_rate': 2,
+                    'fingerprint': initial['fingerprint']}
+        self.assertEqual(self.client.put(self.url + '/withdraw', old_edit, format='json').status_code, 200)
+        old = self.client.get(self.url).data['data']['withdrawal']
+        if settings.ISOLATED_CONTROL_PLANE and connections[self.branch.database_alias].vendor == 'mysql':
+            pause_id = 'platform-withdraw-rules-cutover'
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                with store_context(self.branch):
+                    WalletBookWriteGate.objects.get_or_create(pk=1)
+                    self.assertTrue(pause_wallet_writes(pause_id))
+                paused = self.client.put(self.url + '/withdraw', {**old_edit, 'min_amount': 126,
+                    'fingerprint': old['fingerprint']}, format='json')
+                self.assertEqual((paused.status_code, paused.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+                with store_context(self.branch):
+                    self.assertEqual(SystemConfig.objects.get(key=MIN_WITHDRAW_AMOUNT_KEY).value, '125')
+                    self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
+                    self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+        else:
+            with store_context(self.branch):
+                SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        current = self.client.get(self.url).data['data']['withdrawal']
+        rules = current['rules']
+        self.assertEqual((rules['min_amount'], rules['balance_threshold'], rules['coin_units_per_coin']),
+                         (1250, 5000, 100))
+        self.assertNotEqual(current['fingerprint'], old['fingerprint'])
+        new_edit = {**old_edit, 'min_amount': 1251, 'balance_threshold': 5001,
+                    'coin_units_per_coin': 100, 'fingerprint': current['fingerprint']}
+        stale = self.client.put(self.url + '/withdraw', {**old_edit, 'fingerprint': old['fingerprint']}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WITHDRAW_CONFIG_CHANGED'))
+        result = self.client.put(self.url + '/withdraw', new_edit, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        configuration = self.client.get(self.url).data['data']
+        latest = configuration['withdrawal']['rules']
+        self.assertEqual((latest['min_amount'], latest['balance_threshold'], latest['coin_units_per_coin']),
+                         (1251, 5001, 100))
+        withdraw = next(row for row in configuration['evidence'] if row['key'] == 'withdraw')
+        currency = self.branch.currency_name
+        self.assertEqual([field['value'] for field in withdraw['snapshot']['fields']],
+                         [f'12.51 {currency}', f'50.01 {currency}', '2%'])
+        with store_context(self.branch):
+            self.assertEqual(SystemConfig.objects.get(key=MIN_WITHDRAW_AMOUNT_KEY).value, '1251')
+            self.assertEqual(SystemConfig.objects.get(key=BALANCE_THRESHOLD_KEY).value, '5001')
+        with store_context(self.original):
+            self.assertFalse(SystemConfig.objects.filter(key=MIN_WITHDRAW_AMOUNT_KEY).exists())
 
     def test_target_audit_failure_rolls_back_and_platform_result_failure_is_uncertain(self):
         with patch('console.capacity_config.AdminAuditLog.objects.create', side_effect=IntegrityError('audit failure')):

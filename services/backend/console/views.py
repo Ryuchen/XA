@@ -5451,27 +5451,32 @@ class WithdrawConfigView(APIView):
     def put(self, request):
         if 'withdraw:config' not in get_user_permissions(request.account):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
         from wallet.withdraw_rules import WithdrawConfigChanged, save_withdraw_rules
         def whole(value, maximum):
             if isinstance(value, bool) or not isinstance(value, (int, str)):
                 raise ValueError()
             raw = str(value).strip()
-            if not raw.isascii() or not raw.isdigit() or len(raw) > 10 or int(raw) > maximum:
+            if not raw.isascii() or not raw.isdigit() or len(raw) > max(10, len(str(maximum))) or int(raw) > maximum:
                 raise ValueError()
             return int(raw)
         try:
-            min_amount = whole(request.data.get('min_amount'), 2147483647)
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            maximum = coin_amount_limit(units)
+            min_amount = whole(request.data.get('min_amount'), maximum)
             tax_rate = whole(request.data.get('tax_rate'), 100)
-            threshold = whole(request.data['balance_threshold'], 2147483647) if 'balance_threshold' in request.data else None
+            threshold = whole(request.data['balance_threshold'], maximum) if 'balance_threshold' in request.data else None
         except (TypeError, ValueError):
             return Response({'code': 400, 'msg': '请填写有效的最低金额、余额门槛和 0–100 的整数费率'})
         version = request.data.get('expected_version')
         if version is not None and (not isinstance(version, str) or len(version) != 64):
             return Response({'code': 400, 'msg': '配置版本无效，请刷新'})
         try:
-            current = save_withdraw_rules(min_amount, tax_rate, threshold, version=version)
+            current = save_withdraw_rules(min_amount, tax_rate, threshold, version=version, coin_units_per_coin=units)
         except WithdrawConfigChanged as exc:
             return Response({'code': 409, 'errorCode': 'WITHDRAW_CONFIG_CHANGED', 'msg': str(exc)}, status=409)
+        except ValueError:
+            return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
         return Response({
             'code': 0,
             'data': current,
@@ -5481,8 +5486,12 @@ class WithdrawConfigView(APIView):
     def get(self, request):
         if not {'withdraw:view', 'withdraw:audit', 'withdraw:config'}.intersection(get_account_permissions(request.account)):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
-        from wallet.withdraw_rules import withdraw_rule_snapshot
-        return Response({'code': 0, 'data': withdraw_rule_snapshot()})
+        from wallet.withdraw_rules import withdrawal_setup_snapshot
+        try:
+            rules = withdrawal_setup_snapshot()['rules']
+        except ValueError:
+            return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
+        return Response({'code': 0, 'data': rules})
 
 
 # ---------------- 在线客服 ----------------

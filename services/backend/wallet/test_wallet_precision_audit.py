@@ -6944,8 +6944,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
 
         stale = providers[left.slug].post(path, requested, format='json')
         self.assertEqual(stale.data['errorCode'], 'WITHDRAW_QUOTE_CHANGED', stale.data)
+        quote = providers[left.slug].get(path, {'amount': 10009, 'coin_units_per_coin': 100}).data['data']
         native = {**requested, 'amount': 10009, 'coin_units_per_coin': 100,
-                  'expected_payout_fen': 1000, 'expected_retained_hundredths': 9}
+                  'expected_payout_fen': 1000, 'expected_retained_hundredths': 9,
+                  'expected_config_version': quote['config_version']}
         result = providers[left.slug].post(path, native, format='json')
         self.assertEqual(result.data['code'], 0, result.data)
         with store_context(left):
@@ -7091,7 +7093,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         owner = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {token}')
         reviewer = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION=f'Bearer {staff_token}')
         payer = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION=f'Bearer {finance_token}')
-        request = owner.post('/api/wallet/withdraw/', {'amount': 105273, 'coin_units_per_coin': 100,
+        endpoint = '/api/wallet/withdraw/'
+        quote = owner.get(endpoint, {'amount': 105273, 'coin_units_per_coin': 100}).data['data']
+        request = owner.post(endpoint, {'amount': 105273, 'coin_units_per_coin': 100,
+            'expected_config_version': quote['config_version'],
             'payee_method': 'WECHAT', 'payee_account': 'isolated-only', 'payee_name': '隔离实付核对',
             'client_request_id': 'isolated-payout-application'}, format='json')
         self.assertEqual(request.data['code'], 0, request.data)

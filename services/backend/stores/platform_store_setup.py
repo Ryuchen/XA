@@ -27,7 +27,7 @@ from orders.grab_config import current_rules as current_grab_rules
 from orders.points_redemption_config import current_rules as current_points_terms
 from stores.context import store_context
 from stores.db import transaction as store_transaction
-from wallet.withdraw_rules import (MAX_AMOUNT, WithdrawConfigChanged, lock_withdraw_rules,
+from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
     save_withdraw_rules, withdrawal_setup_snapshot)
 from wallet.settlement_clocks import current_rules as current_clock_rules
 
@@ -841,14 +841,23 @@ class PlatformSetupDepositView(PlatformSetupBase):
 
 class PlatformSetupWithdrawalView(PlatformSetupBase):
     def put(self, request, pk):
+        from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
+        from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
+
         if not self.allowed(request):
             return self.denied()
         fields = {'min_amount', 'balance_threshold', 'tax_rate', 'fingerprint'}
-        if (not isinstance(request.data, Mapping) or set(request.data) != fields
-                or any(type(request.data[k]) is not int or not 0 <= request.data[k] <= (100 if k == 'tax_rate' else MAX_AMOUNT)
+        invalid = Response({'code': 400, 'msg': '请填写有效的最低金额、余额门槛和 0–100 的整数费率'}, status=400)
+        if (not isinstance(request.data, Mapping) or set(request.data) - {'coin_units_per_coin'} != fields):
+            return invalid
+        try:
+            units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError:
+            return invalid
+        if (any(type(request.data[k]) is not int or not 0 <= request.data[k] <= (100 if k == 'tax_rate' else coin_amount_limit(units))
                        for k in ('min_amount', 'balance_threshold', 'tax_rate'))
                 or not isinstance(request.data['fingerprint'], str) or len(request.data['fingerprint']) != 64):
-            return Response({'code': 400, 'msg': '请填写有效的最低金额、余额门槛和 0–100 的整数费率'}, status=400)
+            return invalid
         def change(store, actor, operation_id):
             def audit(old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -857,9 +866,12 @@ class PlatformSetupWithdrawalView(PlatformSetupBase):
                                   'platform_account_id': str(actor.pk), 'operation_id': operation_id}, status_code=200)
             try:
                 return save_withdraw_rules(request.data['min_amount'], request.data['tax_rate'],
-                    request.data['balance_threshold'], fingerprint=request.data['fingerprint'], audit=audit)
+                    request.data['balance_threshold'], fingerprint=request.data['fingerprint'], audit=audit,
+                    coin_units_per_coin=units)
             except WithdrawConfigChanged as exc:
                 raise SetupError(str(exc), 409, 'WITHDRAW_CONFIG_CHANGED') from exc
+            except (WalletBookWritePaused, WalletBookGateUnavailable) as exc:
+                raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
         return self.mutate(request, pk, 'withdraw', change)
 
 

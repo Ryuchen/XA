@@ -429,7 +429,10 @@ class WithdrawView(APIView):
         serializer = WithdrawRequestSerializer(requests_qs, many=True)
         from .withdraw_rules import withdraw_rule_snapshot, withdraw_rules_in_units
         units = wallet.coin_units_per_coin
-        rules = withdraw_rules_in_units(withdraw_rule_snapshot(), units)
+        try:
+            rules = withdraw_rules_in_units(withdraw_rule_snapshot(), units)
+        except ValueError:
+            return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
         tax_rate = rules['tax_rate']
         data = {
             'balance': wallet.balance,
@@ -547,6 +550,8 @@ class WithdrawView(APIView):
             return Response({'code': 409, 'msg': replay_reason})
 
         expected_version = request.data.get('expected_config_version')
+        if submitted_units == COIN_HUNDREDTHS and expected_version is None:
+            return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '请重新试算后提交提现'})
         if expected_version is not None and (not isinstance(expected_version, str) or len(expected_version) != 64):
             return Response({'code': 400, 'msg': '提现规则版本无效，请重新试算'})
         with transaction.atomic():
@@ -561,7 +566,10 @@ class WithdrawView(APIView):
                     return Response({'code': 409, 'msg': '陪玩账号状态已变化，请重新登录'}, status=409)
             from .withdraw_rules import lock_withdraw_rules, withdraw_rule_snapshot, withdraw_rules_in_units
             lock_withdraw_rules()
-            rules = withdraw_rule_snapshot(lock=True)
+            try:
+                rules = withdraw_rule_snapshot(lock=True)
+            except ValueError:
+                return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
             wallet, _ = _get_wallet(request, for_update=True)
             from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
             if withdrawal_held(request.account.pk, request.account.business_cycle):
@@ -569,7 +577,10 @@ class WithdrawView(APIView):
             units = wallet.coin_units_per_coin
             if submitted_units != units:
                 return _withdraw_unit_changed()
-            rules = withdraw_rules_in_units(rules, units)
+            try:
+                rules = withdraw_rules_in_units(rules, units)
+            except ValueError:
+                return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
             if expected_version is not None and expected_version != rules['version']:
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
             threshold = rules['balance_threshold']

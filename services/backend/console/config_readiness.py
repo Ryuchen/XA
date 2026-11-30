@@ -19,7 +19,8 @@ from wallet.club_rules import DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY, parse_dep
 from wallet.models import (MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, SystemConfig,
     PASS_DAILY_PRICE_KEY_PREFIX, PASS_DELAY_SECONDS_KEY_PREFIX)
 from wallet.settlement_clocks import CONFIG_KEY as CLOCK_KEY, parse_rules as parse_clocks
-from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY, MAX_AMOUNT
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
+from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY, MAX_AMOUNT, RULES_COIN_UNITS_KEY
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -118,17 +119,18 @@ def _snapshot(key, *, lock=False):
         encoded = json.dumps(values, ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()
         return {'fingerprint': hashlib.sha256(encoded).hexdigest(), 'fields': fields}
     spec = CONFIRMABLE[key]
-    queryset = SystemConfig.objects.filter(key__in=spec['keys']).order_by('key')
+    keys = spec['keys'] + (RULES_COIN_UNITS_KEY,) if key == 'withdraw' else spec['keys']
+    queryset = SystemConfig.objects.filter(key__in=keys).order_by('key')
     if lock:
         queryset = queryset.select_for_update()
     rows = list(queryset.values('id', 'key', 'value', 'updated_at'))
-    if len(rows) != len(spec['keys']):
-        raise ValueError('配置尚未完整保存，请先填写配置')
     raw = {row['key']: row['value'] for row in rows}
+    if any(required not in raw for required in spec['keys']):
+        raise ValueError('配置尚未完整保存，请先填写配置')
     from stores.context import current_store
     currency = current_store().currency_name if current_store() else '店币'
-    def coins(value):
-        return format(Decimal(value) / 10, 'f') + f' {currency}'
+    def coins(value, units=LEGACY_COIN_UNITS):
+        return format(Decimal(value) / units, 'f') + f' {currency}'
     if key == 'capacity':
         if raw[CAPACITY_KEY] == UNCONFIGURED:
             raise ValueError('接单名额尚未保存，请先填写配置')
@@ -177,11 +179,12 @@ def _snapshot(key, *, lock=False):
                   for (_, name), price, delay in zip(PASS_TIERS, prices, delays)]
         fields.append({'label': '无通行证可见延迟', 'value': f'{delays[-1]} 秒'})
     else:
-        if not all(_whole(raw[k], 100 if k == WITHDRAW_TAX_RATE_KEY else MAX_AMOUNT) for k in spec['keys']):
+        units = submitted_coin_units(raw.get(RULES_COIN_UNITS_KEY, LEGACY_COIN_UNITS))
+        if not all(_whole(raw[k], 100 if k == WITHDRAW_TAX_RATE_KEY else coin_amount_limit(units)) for k in spec['keys']):
             raise ValueError('提现配置无效，请先修改配置')
         fields = [
-            {'label': '单笔最低额', 'value': coins(raw[MIN_WITHDRAW_AMOUNT_KEY])},
-            {'label': '可用余额须严格大于', 'value': coins(raw[BALANCE_THRESHOLD_KEY])},
+            {'label': '单笔最低额', 'value': coins(raw[MIN_WITHDRAW_AMOUNT_KEY], units)},
+            {'label': '可用余额须严格大于', 'value': coins(raw[BALANCE_THRESHOLD_KEY], units)},
             {'label': '提现扣除比例', 'value': f'{int(raw[WITHDRAW_TAX_RATE_KEY])}%'},
         ]
     identity = [{'id': row['id'], 'key': row['key'], 'value': row['value'],
@@ -254,7 +257,7 @@ class SetupEvidenceConfirmationView(APIView):
 
 def _whole(raw, maximum):
     return (isinstance(raw, str) and raw.isascii() and raw.isdigit()
-            and len(raw) <= 10 and int(raw) <= maximum)
+            and len(raw) <= max(10, len(str(maximum))) and int(raw) <= maximum)
 
 
 def _account_fields_evidence():
@@ -297,7 +300,7 @@ def selected_configuration_evidence(permissions):
     them. Read all selected values together without creating sentinel rows.
     """
     keys = (CAPACITY_KEY, GRAB_WINDOW_KEY, RESERVATION_KEY, ROOM_CONFIRMATION_KEY, CLOCK_KEY, DEPOSIT_TARGET_KEY, DEPOSIT_PERCENT_KEY,
-            MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, BALANCE_THRESHOLD_KEY) + PASS_KEYS
+            MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, BALANCE_THRESHOLD_KEY, RULES_COIN_UNITS_KEY) + PASS_KEYS
     raw = dict(SystemConfig.objects.filter(key__in=keys).values_list('key', 'value'))
     entries = []
 
@@ -351,7 +354,12 @@ def selected_configuration_evidence(permissions):
     append('deposit_percent', '单抵押金比例', {'deposit_rule:view', 'deposit_rule:edit'},
            'deposit-rules' if 'deposit_rule:view' in permissions else None, *state)
     withdraw_keys = (MIN_WITHDRAW_AMOUNT_KEY, BALANCE_THRESHOLD_KEY, WITHDRAW_TAX_RATE_KEY)
-    if any(key in raw and not _whole(raw[key], 100 if key == WITHDRAW_TAX_RATE_KEY else MAX_AMOUNT) for key in withdraw_keys):
+    try:
+        units = submitted_coin_units(raw.get(RULES_COIN_UNITS_KEY, LEGACY_COIN_UNITS))
+    except ValueError:
+        units = None
+    if units is None or any(key in raw and not _whole(raw[key], 100 if key == WITHDRAW_TAX_RATE_KEY else coin_amount_limit(units))
+                            for key in withdraw_keys):
         state = ('INVALID', '提现金额、门槛或费率无效，请在对应页面核对')
     elif any(key not in raw for key in withdraw_keys):
         state = ('MISSING', '单笔最低额、余额门槛或费率尚未全部保存')
