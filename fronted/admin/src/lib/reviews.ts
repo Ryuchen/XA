@@ -1,4 +1,4 @@
-import { getSession, getStoreSlug } from "@xa/shared"
+import { ApiError, getSession, getStoreSlug } from "@xa/shared"
 
 export interface PendingReview {
   key: string
@@ -12,6 +12,7 @@ export interface PendingReview {
 }
 const namespace = ":xa:fronted:admin:review:"
 const depositRefundPath = /^\/admin\/escorts\/(\d+)\/deposit-refund\/$/
+const walletConfigPath = /^\/admin\/(?:config\/(?:checkin|deposit-rules|provider-pass|withdraw)|(?:checkin-gifts|coupons|recharge-packages|service-items|vip-tiers)(?:\/\d+)?)\/?$/
 const active = new Set<string>()
 const changed = () => window.dispatchEvent(new Event("xa:admin-reviews"))
 const ownerPrefix = (store: string, owner: string | number) => `xa:store:${store}${namespace}${owner}:`
@@ -284,11 +285,13 @@ export async function trackReview<T>(
     return result
   } catch (cause: any) {
     const status = cause.status >= 400 ? cause.status : cause.code
+    const refusedConfig = cause instanceof ApiError && walletConfigPath.test(key) && (
+      (status === 409 && ["WALLET_UNIT_CHANGED", "CONFIG_CHANGED", "WITHDRAW_CONFIG_CHANGED"].includes(cause.errorCode ?? "")) ||
+      (status === 503 && cause.errorCode === "WALLET_BOOK_WRITE_PAUSED")
+    )
     if (
-      Number.isInteger(status) &&
-      status >= 400 &&
-      status < 500 &&
-      ![408, 409, 429].includes(status) && !resume
+      !resume && (refusedConfig ||
+        (Number.isInteger(status) && status >= 400 && status < 500 && ![408, 409, 429].includes(status)))
     )
       clearOwnReview()
     throw cause
