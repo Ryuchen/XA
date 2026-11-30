@@ -259,18 +259,19 @@ def _capture_cutover(order, evidence, people, now):
         raise SettlementError('普通退款及加购的到账时点早于钱包换算恢复')
     if people:
         person = people[0]
-        deposits = _pre_cutover_deposits(order, evidence.execution, person, evidence.wallet_cutover.created_at)
+        deposits = _pre_cutover_deposits(order, evidence.execution, person, evidence.wallet_cutover)
         _verify_prior_deposit_inventory(person, deposits)
         evidence.pre_cutover_deposits = deposits
     evidence.save(update_fields=['wallet_cutover', 'pre_cutover_person', 'pre_cutover_deposits', 'updated_at'])
     return converted_at
 
 
-def _pre_cutover_deposits(order, execution, person, paused_at):
+def _pre_cutover_deposits(order, execution, person, cutover):
     from django.db.models import Q
     from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction
     from .segment_wallet_cutover import legacy_earnings_deposit_pair
 
+    paused_at = cutover.created_at
     addons = person.settlement.addon_settlements.filter(segment_id=person.segment_id).order_by('pk')
     sources = [person, *addons.select_related('income_transaction__wallet')]
     account_id = person.segment.provider_account_id
@@ -287,10 +288,10 @@ def _pre_cutover_deposits(order, execution, person, paused_at):
                 or application.available_amount != tx.amount
                 or not tx.created_at <= application.created_at < paused_at):
             raise SettlementError('换算前陪玩的押金补差凭证待核对')
-        if application and application.applied_amount and source is person:
-            pairs.append(_pre_cutover_gap_repayment(person, application, paused_at))
+        if application and application.applied_amount:
+            pairs.extend(_pre_cutover_gap_repayments(person, application, cutover))
             continue
-        if application and (application.applied_amount or application.repayments.exists()):
+        if application and application.repayments.exists():
             raise SettlementError('换算前陪玩的押金补差凭证待核对')
         debit, credit = legacy_earnings_deposit_pair(order, tx, [person.segment_id], cutoff=paused_at)
         if debit:
@@ -310,49 +311,124 @@ def _pre_cutover_deposits(order, execution, person, paused_at):
     return pairs
 
 
-def _pre_cutover_gap_repayment(person, application, paused_at):
-    from wallet.refund_deposit import direct_deficit_debit, verify_income_repayment
+def _verify_pre_cutover_gap_origin(gap, source):
     from .ordinary_refund_receipt_evidence import verified_shares
 
-    rows = list(application.repayments.select_related('deficit__refund__order', 'deficit__source_store_transaction',
-        'provider_transaction', 'store_transaction__wallet__user')[:2])
-    error = '换算前陪玩的原退款押金补回凭证待核对'
-    if len(rows) != 1 or not person.segment.provider_business_cycle:
-        raise SettlementError(error)
-    row = rows[0]
-    gap, debit, credit = row.deficit, row.provider_transaction, row.store_transaction
-    source, refund, original = application.source_transaction, gap.refund, gap.source_store_transaction
+    refund, original = gap.refund, gap.source_store_transaction
     prior_execution = getattr(refund, 'negotiation_execution', None)
     buyer_return = prior_execution.customer_transaction if prior_execution else None
     if (not refund or gap.source_kind != 'DIRECT' or gap.addon_refund_id
-            or gap.account_business_cycle != person.segment.provider_business_cycle
             or refund.order_id == source.order_id or refund.order.required_provider_count != 1
             or not buyer_return or prior_execution.proposal.precise_basis is not None
             or buyer_return.coin_units_per_coin != LEGACY_COIN_UNITS
-            or credit.wallet.coin_units_per_coin != COIN_HUNDREDTHS
-            or not (source.coin_units_per_coin == gap.coin_units_per_coin == LEGACY_COIN_UNITS)
-            or gap.amount != application.applied_amount or gap.amount != row.amount or gap.remaining
-            or gap.repayments.count() != 1 or gap.cash_repayments.exists()
-            or not gap.closed_at or not source.created_at <= gap.closed_at < paused_at
-            or not refund.created_at <= original.created_at <= gap.created_at < source.created_at
-            or not application.created_at <= debit.created_at <= credit.created_at <= row.created_at < paused_at
-            or original.pk >= source.pk or debit.balance_before != source.balance_after
-            or source.wallet.transactions.filter(pk__gt=source.pk).order_by('pk').values_list('pk', flat=True).first() != debit.pk):
-        raise SettlementError(error)
-    try:
-        direct_deficit_debit(gap, credit.wallet)
-        verify_income_repayment(row, credit.wallet)
-        shares = verified_shares(prior_execution)
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise SettlementError(error) from exc
+            or gap.coin_units_per_coin != LEGACY_COIN_UNITS
+            or not refund.created_at <= original.created_at <= gap.created_at < source.created_at):
+        raise ValueError('原单陪退款扣款的金额或时点不一致')
+    shares = verified_shares(prior_execution)
     if (len(shares) != 1 or shares[0].deposit_deficit_id != gap.pk
             or shares[0].coin_units_per_coin != LEGACY_COIN_UNITS):
-        raise SettlementError(error)
+        raise ValueError('原单陪退款承担与押金缺口不一致')
     wallet_debit = shares[0].wallet_transaction
     if wallet_debit and wallet_debit.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ValueError('原单陪退款钱包扣款单位不一致')
+
+
+def _pre_cutover_gap_balances(gap, source, cutover):
+    from wallet.refund_deposit import cash_repayment_hundredths, income_repayment_hundredths
+
+    opening = paused = gap.amount_hundredths
+
+    def record(entry, amount, *times, first_id=None):
+        nonlocal opening, paused
+        if (amount <= 0 or (first_id or entry.pk) <= gap.source_store_transaction_id
+                or times[0] < gap.created_at or tuple(sorted(times)) != times):
+            raise ValueError('原押金补回顺序待核对')
+        if entry.pk < source.pk:
+            if times[-1] > source.created_at:
+                raise ValueError('原押金补回晚于后续收益')
+            opening -= amount
+        elif times[0] < source.created_at or (first_id and first_id < source.pk):
+            raise ValueError('原押金补回早于后续收益')
+        if entry.coin_units_per_coin == LEGACY_COIN_UNITS and times[-1] < cutover.created_at:
+            paused -= amount
+        elif entry.coin_units_per_coin != COIN_HUNDREDTHS or times[0] < cutover.resumed_at:
+            raise ValueError('原押金补回单位与停写时点不一致')
+
+    for row in gap.repayments.select_related('application__source_transaction', 'provider_transaction', 'store_transaction'):
+        income = row.application.source_transaction
+        record(row.store_transaction, income_repayment_hundredths(row), income.created_at,
+               row.application.created_at, row.provider_transaction.created_at, row.store_transaction.created_at,
+               row.created_at, first_id=income.pk)
+    for row in gap.cash_repayments.select_related('topup__platform_transaction'):
+        topup = row.topup
+        entry = topup.platform_transaction
+        record(entry, cash_repayment_hundredths(row), entry.created_at, topup.created_at, row.created_at)
+    closed = gap.closed_at
+    if (not 0 <= gap.remaining_hundredths <= paused <= opening
+            or bool(closed and closed < cutover.created_at) != (paused == 0)
+            or (closed and (closed < gap.created_at or cutover.created_at <= closed < cutover.resumed_at))):
+        raise ValueError('原押金缺口的停写余额与结清时点不一致')
+    return opening, paused
+
+
+def _pre_cutover_gap_repayments(person, application, cutover):
+    from django.db.models import Q
+    from wallet.models import RefundDepositDeficit
+    from wallet.refund_deposit import _verify_direct_deficit, verify_legacy_paired_gap
+
+    error = '换算前陪玩的原退款押金补回凭证待核对'
+    cycle = person.segment.provider_business_cycle
+    source = application.source_transaction
+    rows = list(application.repayments.select_related('provider_transaction', 'store_transaction__wallet__user')
+                .order_by('provider_transaction_id'))
+    if not rows or not cycle or source.coin_units_per_coin != LEGACY_COIN_UNITS:
         raise SettlementError(error)
-    # Keep the original income/debit/credit/amount prefix used by ordinary deposit pairs.
-    return [source.pk, debit.pk, credit.pk, row.amount, application.pk, row.pk, gap.pk, original.pk]
+    platform = rows[0].store_transaction.wallet
+    next_wallet_entries = source.wallet.transactions.filter(pk__gt=source.pk).order_by('pk')
+    if (platform.coin_units_per_coin != COIN_HUNDREDTHS
+            or list(next_wallet_entries.values_list('pk', flat=True)[:len(rows)]) != [row.provider_transaction_id for row in rows]):
+        raise SettlementError(error)
+    gaps = RefundDepositDeficit.objects.filter(Q(profile_id=application.profile_id) | Q(account_id=application.account_id),
+        account_business_cycle=cycle, source_store_transaction_id__lt=source.pk).select_related(
+        'profile', 'refund__order', 'source_store_transaction').order_by('created_at', 'pk')
+    pairs = []
+    budget = convert_coin_units(source.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+    balance = source.balance_after
+    store_balance = None
+    try:
+        for gap in gaps:
+            if not budget:
+                break
+            if (gap.profile_id, gap.account_id) != (application.profile_id, application.account_id):
+                raise ValueError('原押金缺口账号归属不一致')
+            if gap.source_kind == 'DIRECT':
+                _verify_direct_deficit(gap, platform, lock=False)
+            else:
+                verify_legacy_paired_gap(gap, source.wallet, platform, lock=False)
+            opening, paused = _pre_cutover_gap_balances(gap, source, cutover)
+            if not opening:
+                continue
+            _verify_pre_cutover_gap_origin(gap, source)
+            row = rows[len(pairs)] if len(pairs) < len(rows) else None
+            amount = min(opening, budget)
+            if (not row or row.deficit_id != gap.pk or row.provider_transaction.balance_before != balance
+                    or (store_balance is not None and row.store_transaction.balance_before != store_balance)
+                    or convert_coin_units(row.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) != amount):
+                raise ValueError('原收益未按押金缺口顺序补回')
+            balance = row.provider_transaction.balance_after
+            store_balance = row.store_transaction.balance_after
+            budget -= amount
+            pair = [source.pk, row.provider_transaction_id, row.store_transaction_id, row.amount,
+                    application.pk, row.pk, gap.pk, gap.source_store_transaction_id]
+            # The existing full-repayment receipt already fixes the paused balance at zero.
+            if amount != gap.amount_hundredths:
+                pair.append(paused)
+            pairs.append(pair)
+        if len(pairs) != len(rows) or sum(pair[3] for pair in pairs) != application.applied_amount:
+            raise ValueError('原押金补回合计与收益不一致')
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise SettlementError(error) from exc
+    return pairs
 
 
 def _verify_prior_deposit_inventory(person, deposits):
@@ -476,7 +552,7 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
             raise SettlementError('普通退款已结算陪玩的加购收益流水异常')
     if prior and any(person.pk == prior.pk for person in people):
         original = [] if evidence.pre_cutover_deposits is None else evidence.pre_cutover_deposits
-        if _pre_cutover_deposits(order, execution, prior, evidence.wallet_cutover.created_at) != original:
+        if _pre_cutover_deposits(order, execution, prior, evidence.wallet_cutover) != original:
             raise SettlementError('换算前陪玩的原押金流水与换算凭证不一致')
     if converted_at and segment_ids is None:
         postings = order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS)

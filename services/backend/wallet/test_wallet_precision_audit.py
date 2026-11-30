@@ -1727,10 +1727,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True, first_earnings_deposit=True)
 
     def test_ordinary_handover_keeps_first_seat_refund_gap_repayment_across_wallet_cutover(self):
-        self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True, first_gap_repayment=True)
+        self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True, prior_gap_amounts=(1000,))
+
+    def test_ordinary_handover_keeps_multi_gap_partial_repayment_across_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True, prior_gap_amounts=(500, 3900, 3900))
 
     def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False, cutover_after_first=False,
-                                        first_earnings_deposit=False, first_gap_repayment=False):
+                                        first_earnings_deposit=False, prior_gap_amounts=()):
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
@@ -1869,34 +1872,42 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         return created
                     return fixture.client.post(path, body, format='json')
 
-        def post_prior_gap():
+        def post_prior_gaps():
             from club_accounts.services import get_or_create_account_for_legacy_user
             from console.test_roi_payment_events import RoiPaymentEventsTest
             from orders.tests.factories import make_service, make_user
             from orders.tests.test_release_flow import screenshot
             from wallet.models import RefundDepositDeficit
 
-            service = make_service(name='历史押金退款服务', price=10000, commission_rate=20)
-            buyer = make_user()
-            buyer_account = get_or_create_account_for_legacy_user(buyer)
-            fixture.accounts[buyer.pk] = buyer_account
-            fixture.ok(fixture.recharge(trade_no='handover-gap-deposit', request_id='handover-gap-recharge',
-                                       account=buyer_account))
-            fixture.login(buyer)
-            older_order_id = fixture.ok(fixture.client.post('/api/orders/create/', {
-                'service_id': service.pk, 'provider_id': fixture.accounts[fixture.provider.pk].pk,
-                'support_contact_id': fixture.card.pk, 'client_request_id': 'handover-gap-order',
-            }, format='json'))['id']
-            fixture.login(fixture.provider)
-            fixture.ok(fixture.client.post(f'/api/orders/orders/{older_order_id}/start/',
-                {'entry_image': screenshot()}, format='multipart'))
-            with patch.object(fixture, 'boss', buyer):
-                path, body = RoiPaymentEventsTest.accept_fixture_refund(fixture, older_order_id, 9000)
-            fixture.ok(fixture.client.post(path, body, format='json'))
-            gap = RefundDepositDeficit.objects.get(refund__order_id=older_order_id)
-            self.assertEqual((gap.source_kind, gap.amount, gap.remaining, gap.coin_units_per_coin),
-                             ('DIRECT', 1000, 1000, 10))
-            return gap
+            price = 20000 if len(prior_gap_amounts) > 1 else 10000
+            service = make_service(name='历史押金退款服务', price=price, commission_rate=20)
+            older_orders = []
+            for number, gap_amount in enumerate(prior_gap_amounts):
+                prefix = f'handover-gap-{number}'
+                buyer = make_user()
+                buyer_account = get_or_create_account_for_legacy_user(buyer)
+                fixture.accounts[buyer.pk] = buyer_account
+                fixture.ok(fixture.recharge(trade_no=f'{prefix}-deposit', request_id=f'{prefix}-recharge', account=buyer_account))
+                fixture.login(buyer)
+                older_order_id = fixture.ok(fixture.client.post('/api/orders/create/', {
+                    'service_id': service.pk, 'provider_id': fixture.accounts[fixture.provider.pk].pk,
+                    'support_contact_id': fixture.card.pk, 'client_request_id': f'{prefix}-order',
+                }, format='json'))['id']
+                fixture.login(fixture.provider)
+                fixture.ok(fixture.client.post(f'/api/orders/orders/{older_order_id}/start/',
+                    {'entry_image': screenshot()}, format='multipart'))
+                older_orders.append((older_order_id, buyer, gap_amount, prefix))
+            gaps = []
+            for older_order_id, buyer, gap_amount, prefix in older_orders:
+                with patch.object(fixture, 'boss', buyer):
+                    path, body = RoiPaymentEventsTest.accept_fixture_refund(fixture, older_order_id,
+                        price * 4 // 5 + gap_amount, request_prefix=prefix)
+                fixture.ok(fixture.client.post(path, body, format='json'))
+                gap = RefundDepositDeficit.objects.get(refund__order_id=older_order_id)
+                self.assertEqual((gap.source_kind, gap.amount, gap.remaining, gap.coin_units_per_coin),
+                                 ('DIRECT', gap_amount, gap_amount, 10))
+                gaps.append(gap)
+            return gaps
 
         def convert_between_seats(order_id, payment_id, report):
             from common.mysql_test_support import mysql_settlement_time
@@ -1909,9 +1920,17 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             order = Order.objects.get(pk=order_id)
             due = report.submitted_at + timedelta(hours=order.service_freeze_hours, seconds=1)
             with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True):
-                gap = post_prior_gap() if first_gap_repayment else None
+                gaps = post_prior_gaps() if prior_gap_amounts else []
+                if len(gaps) > 1:
+                    earlier_gap = gaps.pop(0)
+                    fixture.login(fixture.admin)
+                    fixture.ok(fixture.client.post(f'/api/admin/escorts/{earlier_gap.profile_id}/deposit-topups/', {
+                        'amount': 500, 'reason': '隔离验证先核清一笔旧缺口', 'reference': 'handover-gap-before-income',
+                        'client_request_id': 'handover-gap-before-income'}, format='multipart'))
+                    earlier_gap.refresh_from_db()
+                    self.assertEqual(earlier_gap.remaining, 0)
                 pool_before = deposit_pool_balance(get_platform_wallet())
-                maturity = mysql_settlement_time(due) if gap else patch('django.utils.timezone.now', return_value=due)
+                maturity = mysql_settlement_time(due) if gaps else patch('django.utils.timezone.now', return_value=due)
                 with maturity:
                     process_order(order_id)
                 order.refresh_from_db()
@@ -1922,16 +1941,24 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                   addon.income_transaction.amount, addon.income_transaction.coin_units_per_coin),
                                  (7000, 10, 320, 10))
                 first_balance = 7320
-                if gap:
-                    repayment = gap.repayments.get()
-                    gap.refresh_from_db()
-                    self.assertEqual((gap.remaining, repayment.amount, repayment.application.source_transaction_id),
-                                     (0, 1000, first.income_transaction_id))
-                    self.assertEqual((repayment.provider_transaction.amount, repayment.store_transaction.amount,
-                                      repayment.store_transaction.deposit_pair_id),
-                                     (-1000, 1000, repayment.provider_transaction_id))
-                    self.assertEqual(deposit_pool_balance(get_platform_wallet()), pool_before + 1000)
-                    first_balance -= 1000
+                repaid = 0
+                if gaps:
+                    main_application = RefundDepositIncomeApplication.objects.get(source_transaction=first.income_transaction)
+                    addon_application = RefundDepositIncomeApplication.objects.get(source_transaction=addon.income_transaction)
+                    self.assertEqual(list(main_application.repayments.order_by('pk').values_list('amount', flat=True)),
+                                     [3900, 3100] if len(gaps) > 1 else [1000])
+                    self.assertEqual(list(addon_application.repayments.values_list('amount', flat=True)),
+                                     [320] if len(gaps) > 1 else [])
+                    for gap in gaps:
+                        gap.refresh_from_db()
+                        self.assertEqual(gap.remaining, 480 if gap == gaps[-1] and len(gaps) > 1 else 0)
+                        for repayment in gap.repayments.select_related('provider_transaction', 'store_transaction'):
+                            self.assertEqual((repayment.provider_transaction.amount, repayment.store_transaction.amount,
+                                              repayment.store_transaction.deposit_pair_id),
+                                             (-repayment.amount, repayment.amount, repayment.provider_transaction_id))
+                            repaid += repayment.amount
+                    self.assertEqual(deposit_pool_balance(get_platform_wallet()), pool_before + repaid)
+                    first_balance -= repaid
                 if first_earnings_deposit:
                     first_balance = 2928
                     self.assertEqual(order.service_deposit_percent, 60)
@@ -1948,8 +1975,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     pk=first.income_transaction.wallet_id), (first_balance * 10, 100))
                 if first_earnings_deposit:
                     self.assertEqual(deposit_pool_balance(get_platform_wallet()), (pool_before + 4392) * 10)
-                if gap:
-                    self.assertEqual(deposit_pool_balance(get_platform_wallet()), (pool_before + 1000) * 10)
+                if gaps:
+                    self.assertEqual(deposit_pool_balance(get_platform_wallet()), (pool_before + repaid) * 10)
+                if len(gaps) > 1:
+                    return first_balance
                 transactions = order.transactions.order_by('pk').values_list('pk', flat=True)
                 original_ids = list(transactions)
                 addon_credit = addon.income_transaction
@@ -1963,7 +1992,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                             process_order(order_id)
                         self.assertEqual(list(transactions.all()), original_ids)
                         transaction.set_rollback(True, using=store.database_alias)
-                    if gap:
+                    if gaps:
+                        gap = gaps[0]
                         with transaction.atomic(using=store.database_alias):
                             type(gap).objects.filter(pk=gap.pk).update(closed_at=due + timedelta(minutes=2))
                             with self.assertRaisesMessage(SettlementError, '原退款押金补回凭证待核对'):
@@ -2057,7 +2087,78 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(
                     account_id=order.inviter_account_id, source_key=f'negotiation-referral:{evidence.execution_id}'),
                     (57000, 100))
-                if first_gap_repayment:
+                if len(prior_gap_amounts) > 1:
+                    from common.mysql_test_support import mysql_settlement_time
+                    from engagement.confirmation import process_order
+                    from orders.settlement import SettlementError
+                    from wallet.models import RefundDepositCashRepayment, RefundDepositRepayment
+
+                    repayments = list(RefundDepositRepayment.objects.filter(application__source_transaction__order=order)
+                        .select_related('application', 'deficit__profile').order_by('provider_transaction_id'))
+                    first_gap, last_gap = repayments[0].deficit, repayments[-1].deficit
+                    remaining = 4800
+                    self.assertEqual((first_gap.remaining_hundredths, last_gap.remaining_hundredths), (0, remaining))
+                    archived = [[row.application.source_transaction_id, row.provider_transaction_id,
+                        row.store_transaction_id, row.amount, row.application_id, row.pk, row.deficit_id,
+                        row.deficit.source_store_transaction_id] + ([remaining] if row.deficit_id == last_gap.pk else [])
+                        for row in repayments]
+                    self.assertEqual(evidence.pre_cutover_deposits, archived)
+                    at = order.settled_at + timedelta(minutes=1)
+                    with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True),
+                          mysql_settlement_time(at)):
+                        fixture.login(fixture.admin)
+                        topup = fixture.ok(fixture.client.post(f'/api/admin/escorts/{last_gap.profile_id}/deposit-topups/', {
+                            'amount': 480, 'reason': '隔离验证换算后补清原缺口', 'reference': 'handover-gap-tail',
+                            'client_request_id': 'handover-gap-tail'}, format='multipart'))
+                        last_gap.refresh_from_db()
+                        self.assertEqual(last_gap.remaining_hundredths, 0)
+                        self.assertGreater(last_gap.closed_at, evidence.wallet_cutover.resumed_at)
+                        later_repayment = last_gap.cash_repayments.get()
+                        self.assertEqual((later_repayment.topup.platform_transaction.amount,
+                                          later_repayment.topup.platform_transaction.coin_units_per_coin), (4800, 100))
+                        process_order(order.pk)
+                        evidence.refresh_from_db()
+                        self.assertEqual(evidence.pre_cutover_deposits, archived)
+                        self.assertEqual(order.transactions.count(), len(entries))
+                        with transaction.atomic(using=store.database_alias):
+                            Transaction.objects.filter(pk=later_repayment.topup.platform_transaction_id).update(
+                                created_at=evidence.wallet_cutover.created_at - timedelta(seconds=1))
+                            with self.assertRaisesMessage(SettlementError, '原退款押金补回凭证待核对'):
+                                process_order(order.pk)
+                            self.assertEqual(order.transactions.count(), len(entries))
+                            transaction.set_rollback(True, using=store.database_alias)
+                        with transaction.atomic(using=store.database_alias):
+                            changed = [list(row) for row in archived]
+                            changed[-1][-1] += 1
+                            type(evidence).objects.filter(pk=evidence.pk).update(pre_cutover_deposits=changed)
+                            with self.assertRaisesMessage(SettlementError, '原押金流水与换算凭证不一致'):
+                                process_order(order.pk)
+                            self.assertEqual(order.transactions.count(), len(entries))
+                            transaction.set_rollback(True, using=store.database_alias)
+                        with transaction.atomic(using=store.database_alias):
+                            earlier = RefundDepositCashRepayment.objects.get(topup__reference='handover-gap-before-income')
+                            Transaction.objects.filter(pk=earlier.topup.platform_transaction_id).update(status='FAILED')
+                            with self.assertRaisesMessage(SettlementError, '原退款押金补回凭证待核对'):
+                                process_order(order.pk)
+                            self.assertEqual(order.transactions.count(), len(entries))
+                            transaction.set_rollback(True, using=store.database_alias)
+                        with transaction.atomic(using=store.database_alias):
+                            type(first_gap).objects.filter(pk=earlier.deficit_id).update(account_id=order.inviter_account_id)
+                            with self.assertRaisesMessage(SettlementError, '原退款押金补回凭证待核对'):
+                                process_order(order.pk)
+                            self.assertEqual(order.transactions.count(), len(entries))
+                            transaction.set_rollback(True, using=store.database_alias)
+                        with transaction.atomic(using=store.database_alias):
+                            credit = repayments[1].store_transaction
+                            Transaction.objects.filter(pk=credit.pk).update(balance_before=credit.balance_before + 1,
+                                balance_after=credit.balance_after + 1)
+                            with self.assertRaisesMessage(SettlementError, '原退款押金补回凭证待核对'):
+                                process_order(order.pk)
+                            self.assertEqual(order.transactions.count(), len(entries))
+                            transaction.set_rollback(True, using=store.database_alias)
+                    print(f'{store.slug} original_refunds={[first_gap.refund.order_id, last_gap.refund.order_id]} '
+                          f'gaps={[first_gap.pk, last_gap.pk]} topup={topup["id"]}', flush=True)
+                if len(prior_gap_amounts) == 1:
                     from engagement.confirmation import process_order
                     from orders.settlement import SettlementError
                     from wallet.models import RefundDepositRepayment
@@ -2167,7 +2268,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 fixture.client = APIClient(HTTP_HOST=host)
                 self.addCleanup(fixture.doCleanups)
                 fixture.setUp()
-                if first_gap_repayment:
+                if prior_gap_amounts:
                     from console.test_roi_payment_events import RoiPaymentEventsTest
 
                     fixture.staff = fixture.admin

@@ -78,18 +78,18 @@ class RoiPaymentEventsTest(APITransactionTestCase):
         profile.refresh_from_db()
         return profile
 
-    def accept_fixture_refund(self, order_id, refund_units, *, units=10, finish=False):
+    def accept_fixture_refund(self, order_id, refund_units, *, units=10, finish=False, request_prefix='roi-deposit'):
         self.login(self.staff)
         case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {'order_id': order_id,
             'affected_provider_account_ids': [self.accounts[self.provider.pk].pk], 'reason': '押金承担退款',
-            'client_request_id': 'roi-deposit-case'}, format='json'))
+            'client_request_id': f'{request_prefix}-case'}, format='json'))
         if finish:
             self.login(self.provider)
             self.ok(self.client.post(f'/api/orders/orders/{order_id}/complete/',
                                      {'completion_image': image()}, format='multipart'))
             self.login(self.staff)
         proposal = self.ok(self.client.post(f"/api/admin/aftersales/{case['id']}/negotiation-proposal/", {
-            'request_id': 'roi-deposit-plan', 'expected_version': 0, 'refund_units': refund_units,
+            'request_id': f'{request_prefix}-plan', 'expected_version': 0, 'refund_units': refund_units,
             'provider_terms': [{'account_id': self.accounts[self.provider.pk].pk, 'retained_units': 0}],
             **({'coin_units_per_coin': units} if units != 10 else {}),
             'explanation': '收益和押金承担退款'}, format='json'))
@@ -99,7 +99,7 @@ class RoiPaymentEventsTest(APITransactionTestCase):
                 {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
         self.login(self.staff)
         execution_path = f"/api/admin/aftersales/{case['id']}/negotiation-execution/"
-        execution_request = {'proposal_id': proposal['id'], 'client_request_id': 'roi-deposit-refund'}
+        execution_request = {'proposal_id': proposal['id'], 'client_request_id': f'{request_prefix}-refund'}
         return execution_path, execution_request
 
     @staticmethod
