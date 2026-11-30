@@ -104,30 +104,28 @@ def _points_refund(order, manifest):
             'terminated_at': proof.negotiation_posting.termination_processed_at.isoformat()}
 
 
-def _points_addon_handover(order, manifest, *, pause_id=None):
+def _points_room_addon(order, manifest, *, pause_id=None):
     from stores.context import current_store
     from wallet.models import WalletBookPause
-    from .models import OrderAddonHandover, OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsRedemption
+    from .models import OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsRedemption
     from .points_service_payment import verify_original_payment
 
     terms = manifest.plan.get('points_funding')
     if (not isinstance(terms, dict) or not terms.get('addons') or not order.room_required_snapshot
-            or order.refund_records.exists() or order.addon_refunds.exists() or order.prestart_handoffs.exists()):
+            or order.refund_records.exists() or order.prestart_handoffs.exists()):
         return None
     payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent', 'buyer_transaction')[:2])
     transfers = list(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order)[:2])
     if len(payments) != 1 or len(transfers) != 1:
         return None
     payment, transfer = payments[0], transfers[0]
-    handovers = list(payment.handovers.all()[:2])
-    if (payment.coin_units_per_coin != LEGACY_COIN_UNITS or len(handovers) != 1
-            or payment.intent.segment_id != transfer.previous_segment_id):
+    if payment.coin_units_per_coin != LEGACY_COIN_UNITS:
         return None
-    handover = handovers[0]
-    if (handover.kind != OrderAddonHandover.Kind.STANDARD or handover.status != 'ACCEPTED'
-            or handover.version != 1 or handover.previous_id or handover.target_segment_id != transfer.next_segment_id
-            or not handover.accepted_at):
+    event = (_room_addon_refund(order, manifest, payment) if order.addon_refunds.exists()
+             else _room_addon_handover(payment, transfer))
+    if not event:
         return None
+    event_proof, event_at = event
     receipts = WalletBookPause.objects.filter(conversion_result__changed=True,
         resumed_coin_units=COIN_HUNDREDTHS, resumed_at__isnull=False)
     pauses = list((receipts.filter(pk=pause_id) if pause_id else receipts)[:2])
@@ -138,17 +136,91 @@ def _points_addon_handover(order, manifest, *, pause_id=None):
     pause = pauses[0]
     if (pause.conversion_result.get('store') != store.slug
             or pause.conversion_result.get('coin_units_per_coin') != COIN_HUNDREDTHS
-            or not redemption.payment.created_at <= payment.buyer_transaction.created_at < transfer.created_at
-            <= handover.created_at <= handover.accepted_at < pause.created_at <= pause.resumed_at):
-        raise SettlementError('积分加购的原付款、接替或本店钱包换算时间待核对')
+            or not redemption.payment.created_at <= payment.buyer_transaction.created_at
+            <= event_at < pause.created_at <= pause.resumed_at):
+        raise SettlementError('积分加购的原付款、售后或本店钱包换算时间待核对')
     try:
         if verify_original_payment(order, redemption) != LEGACY_COIN_UNITS:
             raise SettlementError('积分加购的原付款单位待核对')
     except ValidationError as exc:
         raise SettlementError('积分加购的原付款凭证待核对') from exc
     return ({'redemption_id': redemption.pk, 'payment_at': redemption.payment.created_at.isoformat(),
-             'addon_payment_id': payment.pk, 'transfer_id': transfer.pk, 'handover_id': handover.pk,
+             'addon_payment_id': payment.pk, 'transfer_id': transfer.pk, **event_proof,
              'pause_id': pause.pk, 'resumed_at': pause.resumed_at.isoformat()}, pause.created_at)
+
+
+def _room_addon_handover(payment, transfer):
+    from .models import OrderAddonHandover
+
+    handovers = list(payment.handovers.all()[:2])
+    if len(handovers) != 1 or payment.intent.segment_id != transfer.previous_segment_id:
+        return None
+    handover = handovers[0]
+    if (handover.kind != OrderAddonHandover.Kind.STANDARD or handover.status != 'ACCEPTED'
+            or handover.version != 1 or handover.previous_id or handover.target_segment_id != transfer.next_segment_id
+            or not handover.accepted_at):
+        return None
+    if not payment.buyer_transaction.created_at < transfer.created_at <= handover.created_at <= handover.accepted_at:
+        raise SettlementError('积分加购的原付款或接替时间待核对')
+    return {'handover_id': handover.pk}, handover.accepted_at
+
+
+def _room_addon_refund(order, manifest, payment):
+    from .addon_funding_release import verify_run
+    from .addon_refund import _execution_receipt, case_opening_records
+    from .addon_refund_execution import _verify_refund_audit
+    from .points_transfer_refund_access import room_direct_addon_refund
+
+    refund = room_direct_addon_refund(order)
+    if not refund or refund.payment_id != payment.pk:
+        return None
+    proposal = refund.proposal
+    case, opened_at = proposal.case, proposal.case_opened_at
+    try:
+        openings = case_opening_records(case, payment.pk, proposal.case_request_id, opened_at) if opened_at else []
+    except ValidationError as exc:
+        raise SettlementError('积分加购的原退款、结案或补资凭证待核对') from exc
+    if (len(openings) != 1 or openings[0].get('affected_segment_ids') != [payment.intent.segment_id]
+            or openings[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
+        raise SettlementError('积分加购的原退款、结案或补资凭证待核对')
+    later = case.history[case.history.index(openings[0]) + 1:]
+    next_index = next((index for index, row in enumerate(later) if row.get('status') == 'OPEN'), len(later))
+    next_open = later[next_index] if next_index < len(later) else None
+    resolved = [row for row in later[:next_index] if row.get('status') == 'RESOLVED'
+        and row.get('created_at') == opened_at.isoformat() and row.get('client_request_id') == proposal.case_request_id
+        and row.get('addon_payment_id') == payment.pk and row.get('affected_segment_ids') == [payment.intent.segment_id]
+        and row.get('affected_provider_account_ids') == [payment.intent.provider_id]
+        and type(row.get('operator_id')) is int and row['operator_id'] > 0]
+    try:
+        resolved_at = parse_datetime(resolved[0]['resolved_at']) if len(resolved) == 1 else None
+        next_opened_at = parse_datetime(next_open['created_at']) if next_open is not None else None
+    except (KeyError, TypeError, ValueError):
+        resolved_at = next_opened_at = None
+    run = refund.funding_release_run
+    current_episode = (case.created_at, case.client_request_id) == (opened_at, proposal.case_request_id)
+    if (not resolved_at or resolved_at.utcoffset() is None or not proposal.accepted_at
+            or (current_episode and (case.status, case.resolved_at, case.operator_id)
+                != ('RESOLVED', resolved_at, resolved[0]['operator_id']))
+            or (next_open is not None and (not next_opened_at or next_opened_at.utcoffset() is None
+                                          or not resolved_at < next_opened_at <= case.created_at))
+            or (not current_episode and not next_opened_at)
+            or not opened_at <= proposal.created_at <= proposal.accepted_at <= refund.buyer_transaction.created_at
+            <= refund.created_at <= run.created_at <= resolved_at
+            or refund.buyer_coin_units_per_coin != LEGACY_COIN_UNITS or refund.rounding_surplus
+            or refund.provider_transaction_id or refund.rounding_transaction_id
+            or not run.points_addon_hash or manifest.plan['points_funding'].get('addon_refund_ids') != [refund.pk]
+            or manifest.people.filter(settled_at__lte=refund.created_at).exists()):
+        raise SettlementError('积分加购的原退款、结案或补资凭证待核对')
+    try:
+        audit = _verify_refund_audit(refund)
+        if not refund.created_at <= audit.created_at <= resolved_at or not _execution_receipt(proposal, refund):
+            raise SettlementError('积分加购的原返款流水待核对')
+        verify_run(run)
+    except ValidationError as exc:
+        raise SettlementError('积分加购的原返款或补资释放待核对') from exc
+    return ({'addon_refund_id': refund.pk, 'refund_transaction_id': refund.buyer_transaction_id,
+             'case_id': proposal.case_id, 'case_resolved_at': resolved_at.isoformat(), 'case_resolved_by': resolved[0]['operator_id'],
+             'release_id': run.pk, 'release_hash': run.points_addon_hash}, resolved_at)
 
 
 def verify_cutover(order, manifest):
@@ -167,7 +239,7 @@ def verify_cutover(order, manifest):
         archived = proof.get('funding')
         if not isinstance(archived, dict) or not isinstance(archived.get('pause_id'), str) or not archived['pause_id']:
             raise SettlementError('积分加购缺少本店原钱包换算凭证')
-        facts = _points_addon_handover(order, manifest, pause_id=archived['pause_id'])
+        facts = _points_room_addon(order, manifest, pause_id=archived['pause_id'])
         funding, paused_at = facts if facts else (None, None)
     else:
         funding = _points_refund(order, manifest) if points else _original_principal(order)
@@ -212,7 +284,7 @@ def capture_cutover(order, manifest, clock):
     version = 2 if points else 1
     paused_at = None
     if points and not funding:
-        facts = _points_addon_handover(order, manifest)
+        facts = _points_room_addon(order, manifest)
         funding, paused_at = facts if facts else (None, None)
         version = POINTS_ADDON_CUTOVER
     if not funding:
