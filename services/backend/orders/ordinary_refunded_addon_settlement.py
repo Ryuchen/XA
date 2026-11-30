@@ -125,28 +125,24 @@ def _legacy_payments_for_cutover(order, execution, *, limit=1):
     return payments
 
 
-def _handover_for_cutover(order, execution, *, paused_at=None):
+def _handovers_for_cutover(order, execution):
     from .addon_payment import _verify_intent
     from .models import OrderAddonHandover
 
     payments = _legacy_payments_for_cutover(order, execution, limit=2)
     accepted = list(OrderAddonHandover.objects.filter(payment__in=payments, status='ACCEPTED')
-                    .select_related('payment__intent')[:2])
-    if len(accepted) != 1:
-        return None
-    handover = accepted[0]
-    if len(payments) == 2 and paused_at and (not handover.accepted_at or handover.accepted_at >= paused_at):
-        return None
+                    .select_related('payment__intent').order_by('pk')[:len(payments) + 1])
+    if (not accepted or len(accepted) != len({row.payment_id for row in accepted})
+            or any(row.kind != OrderAddonHandover.Kind.STANDARD or row.version != 1 or row.previous_id
+                   or not row.accepted_at or row.created_at <= execution.refund.created_at for row in accepted)):
+        return []
     if len(payments) == 2:
         try:
             for payment in payments:
                 _verify_intent(payment.intent, order)
         except ValidationError as exc:
             raise SettlementError('原加购付款意图待核对') from exc
-    if (handover.kind == OrderAddonHandover.Kind.STANDARD and handover.version == 1 and not handover.previous_id
-            and handover.created_at > execution.refund.created_at):
-        return handover
-    return None
+    return accepted
 
 
 def _verified_cutover_at(receipt, execution):
@@ -163,17 +159,49 @@ def _verified_cutover_at(receipt, execution):
     return receipt.resumed_at
 
 
-def _converted_at(order, evidence):
+def _converted_at(order, evidence, *, posting_at=None):
     if not evidence or not evidence.wallet_cutover_id:
         return None
-    handover = _handover_for_cutover(order, evidence.execution, paused_at=evidence.wallet_cutover.created_at)
-    if not handover:
+    resumed_at = _verified_cutover_at(evidence.wallet_cutover, evidence.execution)
+    handovers = _handovers_for_cutover(order, evidence.execution)
+    if not handovers:
         raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
+    paused_at = evidence.wallet_cutover.created_at
+    if len(handovers) == 2 or OrderAddonPayment.objects.filter(intent__order=order).count() == 2:
+        first_paid_at = evidence.settlement.persons.order_by('settled_at').values_list('settled_at', flat=True).first()
+        _verify_cutover_handover_times(handovers, paused_at, resumed_at, first_paid_at or posting_at)
     prior = evidence.pre_cutover_person
-    if prior and (prior.settlement_id != evidence.settlement_id or not handover.accepted_at
-            or not handover.accepted_at <= prior.settled_at < evidence.wallet_cutover.created_at):
+    if prior and (prior.settlement_id != evidence.settlement_id
+            or not max(row.accepted_at for row in handovers) <= prior.settled_at < paused_at):
         raise SettlementError('普通退款及加购的换算前到账凭证待核对')
-    return _verified_cutover_at(evidence.wallet_cutover, evidence.execution)
+    return resumed_at
+
+
+def _verify_cutover_handover_times(handovers, paused_at, resumed_at, payout_at):
+    from users.receipt_usage_models import PassReceiptUsageEvent
+    from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun, OrderAddonHandoverDecision
+
+    error = '普通退款及加购的原接替或补资释放时点待核对'
+    if (any(row.created_at >= paused_at or row.request_coin_units_per_coin not in (None, LEGACY_COIN_UNITS)
+            or paused_at <= row.accepted_at < resumed_at or (payout_at and row.accepted_at > payout_at)
+            for row in handovers) or OrderAddonHandoverDecision.objects.filter(handover__in=handovers,
+                decided_at__gte=paused_at, decided_at__lt=resumed_at).exists()):
+        raise SettlementError(error)
+    runs = {run.pk: run for run in OrderAddonFundingReleaseRun.objects.filter(
+        handover__in=handovers).select_related('handover')}
+    if any(run.created_at <= run.handover.accepted_at
+           or run.handover.accepted_at < paused_at <= run.created_at
+           or (payout_at and run.created_at > payout_at) for run in runs.values()):
+        raise SettlementError(error)
+    releases = {f'ordinary-refund-addon-handover-release:{pk}': (runs[run_id], receipt_id)
+                for pk, run_id, receipt_id in OrderAddonFundingRelease.objects.filter(run_id__in=runs)
+                .values_list('pk', 'run_id', 'allocation__receipt_id')}
+    events = {(key, receipt_id): at for key, receipt_id, at in PassReceiptUsageEvent.objects.filter(
+        request_key__in=releases, kind='RELEASE').values_list('request_key', 'state_id', 'created_at')}
+    for key, (run, receipt_id) in releases.items():
+        at = events.get((key, receipt_id))
+        if at is None or at < run.created_at or run.created_at < paused_at <= at or (payout_at and at > payout_at):
+            raise SettlementError(error)
 
 
 def _completed_wallet_cutover():
@@ -250,11 +278,12 @@ def _capture_cutover(order, evidence, people, now):
 
     if evidence.wallet_cutover_id or new_wallet_coin_units() == LEGACY_COIN_UNITS:
         return _converted_at(order, evidence)
-    handover = _handover_for_cutover(order, evidence.execution)
-    if not handover:
+    handovers = _handovers_for_cutover(order, evidence.execution)
+    if not handovers:
         return None
     if len(people) > 1:
         raise SettlementError('普通退款及加购结算已有多席原单位到账')
+    handover = handovers[0]
     try:
         verify_legacy_vote(order, handover.payment, handover, evidence.execution.refund_id, verify_completion=True)
     except (DjangoValidationError, PointsFundingPlanError, ValidationError) as exc:
@@ -262,7 +291,7 @@ def _capture_cutover(order, evidence, people, now):
     evidence.wallet_cutover = _completed_wallet_cutover()
     if people:
         evidence.pre_cutover_person = people[0]
-    converted_at = _converted_at(order, evidence)
+    converted_at = _converted_at(order, evidence, posting_at=now)
     if now < converted_at:
         raise SettlementError('普通退款及加购的到账时点早于钱包换算恢复')
     if people:

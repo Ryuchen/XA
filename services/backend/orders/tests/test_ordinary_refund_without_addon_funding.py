@@ -1,4 +1,5 @@
 import os
+from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
@@ -520,7 +521,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
                                 verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10,
-                                cutover_after_first=None, cutover_before_first=None):
+                                cutover_after_first=None, cutover_before_first=None, cutover_before_last_vote=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1106,7 +1107,9 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                    f'handovers/{second_change["id"]}/decision/')
                 for user in (self.boss, self.provider, second):
                     self.login(user)
-                    self.ok(self.client.post(second_decision, {'accepted': True}, format='json'))
+                    with (cutover_before_last_vote(change['id'], second_change['id'], second_decision)
+                          if cutover_before_last_vote and user == second else nullcontext()):
+                        self.ok(self.client.post(second_decision, {'accepted': True}, format='json'))
                 second_release = OrderAddonFundingReleaseRun.objects.get(handover_id=second_change['id'])
                 self.assertEqual((second_release.allocated_before, second_release.required_amount, second_release.released_amount),
                                  (180, 60, 120))

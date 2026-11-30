@@ -32,14 +32,14 @@ def is_posting_refund(refund):
 def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion=False):
     """Verify an accepted ordinary handover against its original refund and funding."""
     from wallet.money import LEGACY_COIN_UNITS
-    from .models import NegotiationExecution, OrderAddonFundingReleaseRun, OrderAddonPayment
+    from .models import NegotiationExecution, OrderAddonFundingReleaseRun, OrderAddonHandover, OrderAddonPayment
     from .negotiation_execution import verify_execution
-    from .ordinary_refund_addon_payment_release import HANDOVER_KIND, verify as verify_run
     from .ordinary_refund_receipt_evidence import verify_legacy_addon_refund_origin
 
     execution = NegotiationExecution.objects.filter(refund_id=refund_id, refund__order=order,
         proposal__precise_basis__isnull=True).first()
-    if not execution or payment.coin_units_per_coin != LEGACY_COIN_UNITS or not handover.accepted_at:
+    if (not execution or payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or handover.payment_id != payment.pk or not handover.accepted_at):
         raise ValidationError('原普通加购接替的主退或金额单位待核对')
     allocations = verify_legacy_addon_refund_origin(order, payment, execution, before=handover.created_at)
     verify_execution(execution)
@@ -51,20 +51,42 @@ def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion
 
         sibling = others[0]
         debit = sibling.buyer_transaction
+        sibling_handovers = list(sibling.handovers.filter(status__in=('PENDING', 'ACCEPTED'))[:2])
         if (len(others) != 1 or order.addon_refunds.exists()
                 or sibling.intent.segment_id != handover.source_segment_id
-                or sibling.handovers.filter(status__in=('PENDING', 'ACCEPTED')).exists()
                 or {sibling.coin_units_per_coin, debit.coin_units_per_coin} != {LEGACY_COIN_UNITS}
                 or debit.wallet_id != payment.buyer_transaction.wallet_id
                 or not (sibling.paid_at == debit.created_at < execution.customer_transaction.created_at)):
             raise ValidationError('同单另一笔加购的原付款或履约归属待核对')
         _verify_intent(sibling.intent, order)
-        verify_receipt(sibling)
-        if verify_completion or sibling.settlements.filter(segment_id=sibling.intent.segment_id).exists():
-            from .addon_completion import verify_accepted
+        if sibling_handovers:
+            if (len(sibling_handovers) != 1 or any(row.kind != OrderAddonHandover.Kind.STANDARD or row.version != 1 or row.previous_id
+                    for row in [handover, *sibling_handovers])):
+                raise ValidationError('同单两笔加购的首次接替凭证待核对')
+            sibling_handover = sibling_handovers[0]
+            if sibling_handover.status == 'PENDING':
+                if (verify_completion or sibling_handover.accepted_at
+                        or OrderAddonFundingReleaseRun.objects.filter(handover=sibling_handover).exists()):
+                    raise ValidationError('同单另一笔加购的接替仍待核对')
+                verify_receipt(sibling)
+                verify_creation_audit(sibling_handover)
+            else:
+                verify(sibling_handover)
+                _verify_legacy_release(sibling_handover, allocations)
+        else:
+            verify_receipt(sibling)
+            if verify_completion or sibling.settlements.filter(segment_id=sibling.intent.segment_id).exists():
+                from .addon_completion import verify_accepted
 
-            verify_accepted(order, sibling, execution, {'segment_id': sibling.intent.segment_id,
-                                                       'provider_id': sibling.intent.provider_id})
+                verify_accepted(order, sibling, execution, {'segment_id': sibling.intent.segment_id,
+                                                           'provider_id': sibling.intent.provider_id})
+    _verify_legacy_release(handover, allocations)
+
+
+def _verify_legacy_release(handover, allocations):
+    from .models import OrderAddonFundingReleaseRun
+    from .ordinary_refund_addon_payment_release import HANDOVER_KIND, verify as verify_run
+
     before_handover = any(row.created_at <= handover.accepted_at for row in allocations)
     run = OrderAddonFundingReleaseRun.objects.filter(handover=handover).first()
     if bool(run) != before_handover:

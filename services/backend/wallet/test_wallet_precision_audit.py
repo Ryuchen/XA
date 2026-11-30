@@ -1726,6 +1726,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_two_ordinary_addons_keep_paid_first_seat_across_wallet_cutover(self):
         self._exercise_ordinary_addon_cutover(handover=True, mixed_addons=True, cutover_after_first=True)
 
+    def test_two_ordinary_addons_with_separate_handovers_settle_after_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, both_handovers=True)
+
+    def test_pending_second_ordinary_addon_handover_resumes_after_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, both_handovers=True, pending_at_cutover=True)
+
     def test_ordinary_handover_settles_remaining_seat_after_wallet_cutover_in_two_stores(self):
         self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True)
 
@@ -1743,8 +1749,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                              first_earnings_deposit=True, prior_gap_amounts=(1000,))
 
     def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False, cutover_after_first=False,
-                                        first_earnings_deposit=False, prior_gap_amounts=(), mixed_addons=False):
-        from contextlib import nullcontext
+                                        first_earnings_deposit=False, prior_gap_amounts=(), mixed_addons=False,
+                                        both_handovers=False, pending_at_cutover=False):
+        from contextlib import contextmanager, nullcontext
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
@@ -1781,7 +1788,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             'WALLET_HUNDREDTHS_API_ENABLED': True, 'WALLET_BOOK_WRITE_GATE_ENABLED': False}
         if handover:
             scenario['RECEIPT_USAGE_LEDGER_ENABLED'] = True
-        if mixed_addons:
+        two_payments = mixed_addons or both_handovers
+        if two_payments:
             scenario['ORDINARY_REFUNDED_ADDON_HANDOVER_FUNDING_INTERNAL_TESTING'] = False
         self.enterContext(override_settings(**scenario))
         self.enterContext(patch('engagement.confirmation.notify_order_update'))
@@ -2122,6 +2130,26 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                             transaction.set_rollback(True, using=store.database_alias)
                 return first_balance
 
+        @contextmanager
+        def convert_before_last_vote(original_id, handover_id, path):
+            pause = 'ordinary-two-addons-before-first-payout'
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                self.assertTrue(pause_wallet_writes(pause))
+                denied = fixture.client.post(path, {'accepted': True}, format='json')
+                self.assertEqual(denied.status_code, 503, denied.data)
+                self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=handover_id).exists())
+                self.assertEqual(OrderAddonHandover.objects.get(pk=handover_id).status, 'PENDING')
+                original = OrderAddonHandover.objects.get(pk=original_id)
+                replay_path = (f'/api/orders/orders/{original.payment.intent.order_id}/addons/payments/'
+                               f'{original.payment_id}/handovers/{original.pk}/decision/')
+                with connections[store.database_alias].execute_wrapper(reject_writes):
+                    replay = fixture.ok(fixture.client.post(replay_path, {'accepted': True}, format='json'))
+                    self.assertEqual((replay['id'], replay['status'], replay['coin_units_per_coin']),
+                                     (original_id, 'ACCEPTED', 10))
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+                yield
+
         def convert_after_handover(order_id, report):
             from engagement.confirmation import process_order
             from orders.settlement import SettlementError
@@ -2130,12 +2158,59 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(order.pk, order_id)
             self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
             due = report.submitted_at + timedelta(hours=order.service_freeze_hours, seconds=1)
-            with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
-                  patch('django.utils.timezone.now', return_value=due - timedelta(minutes=1))):
-                pause = 'ordinary-two-addons-before-first-payout'
-                self.assertTrue(pause_wallet_writes(pause))
-                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
-                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            pause = 'ordinary-two-addons-before-first-payout'
+            if not pending_at_cutover:
+                with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                      patch('django.utils.timezone.now', return_value=due - timedelta(minutes=1))):
+                    self.assertTrue(pause_wallet_writes(pause))
+                    self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                    self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            if both_handovers:
+                from users.receipt_usage_models import PassReceiptUsageEvent
+                from wallet.models import WalletBookPause
+
+                releases = OrderAddonFundingReleaseRun.objects.filter(handover__payment__intent__order=order).order_by('pk')
+                self.assertEqual(list(releases.values_list(
+                    'allocated_before', 'required_amount', 'released_amount')), [(300, 180, 120), (180, 60, 120)])
+                sibling = releases.last()
+                cutover = WalletBookPause.objects.get(pk=pause)
+                event = PassReceiptUsageEvent.objects.get(
+                    request_key=f'ordinary-refund-addon-handover-release:{sibling.releases.get().pk}')
+                self.assertLessEqual(sibling.created_at, event.created_at)
+                if pending_at_cutover:
+                    self.assertLess(sibling.handover.created_at, cutover.created_at)
+                    self.assertLessEqual(cutover.resumed_at, sibling.handover.accepted_at)
+                    self.assertLess(sibling.handover.accepted_at, sibling.created_at)
+                else:
+                    self.assertLess(event.created_at, cutover.created_at)
+                with (transaction.atomic(using=store.database_alias),
+                      override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                      patch('django.utils.timezone.now', return_value=due)):
+                    releases.filter(pk=sibling.pk).update(ordinary_refund_hash='0' * 64)
+                    with self.assertRaises(SettlementError):
+                        process_order(order_id)
+                    self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                    transaction.set_rollback(True, using=store.database_alias)
+                with (transaction.atomic(using=store.database_alias),
+                      override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                      patch('django.utils.timezone.now', return_value=due)):
+                    PassReceiptUsageEvent.objects.filter(pk=event.pk).update(created_at=(
+                        cutover.resumed_at if not pending_at_cutover else cutover.created_at))
+                    with self.assertRaisesMessage(SettlementError, '原接替或补资释放时点待核对'):
+                        process_order(order_id)
+                    self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                    transaction.set_rollback(True, using=store.database_alias)
+                if pending_at_cutover:
+                    with (transaction.atomic(using=store.database_alias),
+                          override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                          patch('django.utils.timezone.now', return_value=due)):
+                        decision = sibling.handover.decisions.order_by('decided_at').first()
+                        sibling.handover.decisions.filter(pk=decision.pk).update(decided_at=cutover.created_at)
+                        with self.assertRaisesMessage(SettlementError, '原接替或补资释放时点待核对'):
+                            process_order(order_id)
+                        self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                        transaction.set_rollback(True, using=store.database_alias)
+                return
             completion = OrderAddonCompletion.objects.get(payment__intent__order=order, status='ACCEPTED')
             with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
                   patch('django.utils.timezone.now', return_value=due - timedelta(seconds=30))):
@@ -2180,10 +2255,15 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNotNone(order.settled_at)
             self.assertLess(order.refund_records.get().created_at, record.created_at)
             entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
-            if mixed_addons and not cutover_after_first:
+            if two_payments and not cutover_after_first:
                 ledger = order.transactions.filter(tx_type='INCOME')
+                addon_income = [3200, 3200, 3600, 3600] if both_handovers else [3200, 3600, 8000]
                 self.assertEqual(sorted(ledger.values_list('amount', 'coin_units_per_coin')),
-                                 [(3200, 100), (3600, 100), (8000, 100), (57000, 100), (60000, 100), (70000, 100)])
+                                 [(amount, 100) for amount in [*addon_income, 57000, 60000, 70000]])
+                from orders.models import OrderAddonPayment
+                self.assertEqual(list(OrderAddonPayment.objects.filter(intent__order=order).order_by('pk')
+                    .values_list('buyer_transaction__amount', 'buyer_transaction__coin_units_per_coin')),
+                    [(-1000, 10), (-1000, 10)])
                 evidence = order.points_settlement.ordinary_refund_addon_evidence
                 self.assertEqual(evidence.wallet_cutover_id, 'ordinary-two-addons-before-first-payout')
                 self.assertIsNone(evidence.pre_cutover_person_id)
@@ -2341,12 +2421,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         transaction.set_rollback(True, using=store.database_alias)
             WalletBookWriteGate.objects.get_or_create(pk=1)
             replay_clock = (patch('django.utils.timezone.now', return_value=order.settled_at + timedelta(minutes=1))
-                            if mixed_addons else nullcontext())
+                            if two_payments else nullcontext())
             with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), replay_clock:
                 pause = f'ordinary-handover-cutover-{record.pk}'
                 self.assertTrue(pause_wallet_writes(pause))
                 self.assertEqual(convert_live_wallets(pause_request_id=pause)['changed'],
-                                 not (settle_after_cutover or cutover_after_first or mixed_addons))
+                                 not (settle_after_cutover or cutover_after_first or two_payments))
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
                     fixture.login(fixture.admin)
@@ -2409,6 +2489,14 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
                 print(f'{store.slug} order={order.pk} addon={record.payment_id} handover={record.pk} release={run.pk}', flush=True)
 
+        def replay_both_handovers(handover_id, actors, staff_path, body):
+            replay_handover(handover_id, actors, staff_path, body)
+            original = OrderAddonHandover.objects.get(pk=handover_id)
+            sibling = OrderAddonHandover.objects.get(payment__intent__order_id=original.payment.intent.order_id,
+                                                     request_id='second-addon-handover', status='ACCEPTED')
+            second_path = staff_path.replace(f'/payments/{original.payment_id}/', f'/payments/{sibling.payment_id}/')
+            replay_handover(sibling.pk, actors, second_path, {**body, 'request_id': sibling.request_id})
+
         hosts = ('sl.esports.club', 'xa.esports.club')
         for store, host in zip(self.stores, hosts, strict=True):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
@@ -2436,12 +2524,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         self.assertEqual(RoiPaymentEventsTest.register_fixture_cash_deposit(fixture).deposit_paid, 40000)
                 fixture.exercise_refund_funding(double=handover, addon=True, addon_on_affected=True, handover=handover,
                     preallocated=handover, refund_preallocated=handover, completion=not handover,
-                    multiple_addons=mixed_addons, mixed_addons=mixed_addons,
+                    multiple_addons=two_payments, mixed_addons=mixed_addons,
                     concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
-                    verify_handover_cutover=replay_handover if handover else None,
+                    verify_handover_cutover=replay_both_handovers if both_handovers else replay_handover if handover else None,
                     verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance,
-                    settlement_wallet_units=100 if settle_after_cutover or cutover_after_first or mixed_addons else 10,
-                    cutover_before_first=convert_after_handover if mixed_addons and not cutover_after_first else None,
+                    settlement_wallet_units=100 if settle_after_cutover or cutover_after_first or two_payments else 10,
+                    cutover_before_first=convert_after_handover if two_payments and not cutover_after_first else None,
+                    cutover_before_last_vote=convert_before_last_vote if pending_at_cutover else None,
                     cutover_after_first=convert_between_seats if cutover_after_first else None)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
