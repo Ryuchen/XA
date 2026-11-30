@@ -10,7 +10,7 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import NegotiationExecution, OrderPreciseFundingRelease
 from .points_funding_allocation import PointsFundingAllocationError, plan_rebalance
-from .precise_team_negotiation import required_team_funding, round_facts, team_rebalances_funding
+from .precise_team_negotiation import basis_for, required_team_funding, round_facts, staff_prior_paid_team, team_rebalances_funding
 
 
 SNAPSHOT_KEY = 'precise_team_funding_release'
@@ -91,7 +91,14 @@ def _facts(execution, earlier):
         raise ValidationError('双陪本轮释放缺少原预留清单')
     # The use ledger scanner calls this proof. It may check original control
     # operations, but must never call back into the use ledger scanner.
-    verify_original_allocations_for_read(order, allocations, cutoff=refund.created_at, verify_usage=False)
+    if staff_prior_paid_team(basis):
+        original = basis_for(order, getattr(order, 'precise_settlement', None), list(order.providers.order_by('pk')),
+            execution.proposal.affected_accounts, refund=refund, requested=refund.amount, lock=False,
+            returned_total=refund.amount, proposal_at=execution.proposal.created_at, verify_usage=False)
+        if original != basis:
+            raise ValidationError('双陪原到账或补资凭证待核对')
+    else:
+        verify_original_allocations_for_read(order, allocations, cutoff=refund.created_at, verify_usage=False)
     required = required_team_funding(basis)
     try:
         plan = plan_rebalance(allocations=[(row.pk, row.amount, earlier.get(row.pk, 0)) for row in allocations],

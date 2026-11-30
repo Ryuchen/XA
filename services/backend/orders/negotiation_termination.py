@@ -252,6 +252,7 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     from .negotiation_followup_accounting import (marked_followup_id, terminate_followup_internal,
                                                   verify_followup_accounting, verify_followup_termination)
     from .negotiation_followup import followup_enabled
+    from .precise_team_negotiation import staff_prior_paid_team, team_rebalances_funding, verify_team_funding_posted
     from .models import NegotiationFollowupLink
     followup_id = marked_followup_id(order)
     if followup_id is not None:
@@ -338,7 +339,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
                     or (order.addon_intents.filter(payment__isnull=False).exists() and not ordinary_addon_eligible(order, proposal=proposal)
                         and not ordinary_transfer_permits(order))
                     or order.settled_at or (order.providers.filter(settled_at__isnull=False).exists()
-                        and not (proposal.ordinary_paid_settlement_snapshot and ordinary_transfer_permits(order)))
+                        and not (staff_prior_paid_team(proposal.precise_basis)
+                                 or proposal.ordinary_paid_settlement_snapshot and ordinary_transfer_permits(order)))
                     or order.refund_records.exists() or NegotiationExecution.objects.filter(proposal__case__order=order).exists()
                     or OrderPrestartHandoff.objects.filter(order=order).exists()
                     or OrderPlatformSubsidy.objects.filter(order=order).exists()
@@ -488,11 +490,12 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         verify_followup_termination(linked_rounds(receipt))
     else:
         verify_termination_evidence(receipt)
-    from .precise_team_negotiation import team_rebalances_funding
     if team_rebalances_funding(receipt.proposal.precise_basis):
         from .precise_team_funding_release import post_locked as release_team_funding
 
         release_team_funding(receipt)
+    if staff_prior_paid_team(receipt.proposal.precise_basis):
+        verify_team_funding_posted(order, receipt)
     from .precise_discount_funding_release import negotiated_release, post_locked as release_precise_funding
     if negotiated_release(order):
         from .settlement import SettlementError

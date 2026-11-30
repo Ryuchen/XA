@@ -26,6 +26,10 @@ def staff_team_basis(basis):
     return isinstance(team, dict) and isinstance(team.get('staff_grab'), dict)
 
 
+def staff_prior_paid_team(basis):
+    return staff_team_basis(basis) and basis['team'].get('version') == 4
+
+
 def required_team_funding(basis):
     if not staff_team_basis(basis):
         return 0
@@ -49,6 +53,10 @@ def verify_team_funding_posted(order, latest):
         from .precise_team_funding_release import verified_released
 
         releases = verified_released(latest)
+        if staff_prior_paid_team(basis) and not latest.termination_processed_at:
+            # The agreement already proves the original allocation at the
+            # paid seat's PERSON clock. The new release has not posted yet.
+            return
         first_payout = order.providers.filter(settled_at__isnull=False).order_by('settled_at').values_list(
             'settled_at', flat=True).first()
         if first_payout and (required_team_funding(basis) or team_rebalances_funding(basis)):
@@ -82,22 +90,28 @@ def _natural_completion(order, case, work, *, before):
 
 def _staff_followup_completion(order, case, stint, *, before):
     completion = _natural_completion(order, case, [stint], before=before)
-    openings = [entry for entry in case.history if isinstance(entry, dict) and entry.get('status') == 'OPEN'
-                and entry.get('client_request_id') == completion['case_request_id']] if isinstance(case.history, list) else []
-    if (len(openings) != 1 or openings[0].get('created_at') != completion['case_opened_at']
-            or openings[0].get('affected_provider_account_ids') != [stint.account_id]
-            or openings[0].get('addon_payment_id') is not None):
-        raise ValidationError('双陪二轮原开案记录待核对')
+    _verify_staff_opening(case, completion, stint.account_id)
     return completion
 
 
-def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, refund, before):
+def _verify_staff_opening(case, completion, account_id):
+    openings = [entry for entry in case.history if isinstance(entry, dict) and entry.get('status') == 'OPEN'
+                and entry.get('client_request_id') == completion['case_request_id']] if isinstance(case.history, list) else []
+    if (len(openings) != 1 or openings[0].get('created_at') != completion['case_opened_at']
+            or openings[0].get('affected_provider_account_ids') != [account_id]
+            or openings[0].get('addon_payment_id') is not None):
+        raise ValidationError('客服双陪的原开案记录待核对')
+
+
+def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, refund, before, staff):
     from club_accounts.models import LegacyAccountMap
     from wallet.models import PreciseEarningsDeposit, ProviderReport
     from wallet.settlement_clocks import receipt
 
     case = (refund.negotiation_execution.proposal.case if refund else order.aftersales.filter(status='OPEN').first())
     completion = _natural_completion(order, case, work, before=before)
+    if staff:
+        _verify_staff_opening(case, completion, scope[0])
     report = ProviderReport.objects.filter(order=order, provider_id=assignment.provider_id,
                                            provider_account_id=assignment.provider_account_id).first()
     income = share.income_transaction
@@ -129,7 +143,7 @@ def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, r
 
 
 def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None,
-              proposal_at=None, case=None):
+              proposal_at=None, case=None, verify_usage=True):
     from wallet.settlement_clocks import receipt
     from .staff_grab_funding import marked, team_agreement_basis, verified_shortfall
 
@@ -137,7 +151,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         raise ValidationError('双陪原退款凭证待核对')
     staff = marked(order)
     full = staff and len(scope) == 2 and requested == order.amount and previous is None
-    prior_paid = (not staff and previous is None and len(scope) == 1 and order.status == order.Status.COMPLETED
+    prior_paid = (previous is None and len(scope) == 1 and order.status == order.Status.COMPLETED
                   and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
     completed_followup = (staff and previous is not None and len(scope) == 1 and order.status == order.Status.COMPLETED
                           and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
@@ -222,6 +236,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     started = {w.account_id: w.started_at.isoformat() for w in work}
     seats = []
     prior = {}
+    paid_share = None
     for assignment, share in zip(assignments, shares, strict=True):
         base = convert_coin_units(assignment.settlement_base, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         old_seat = prior_paid and assignment.provider_account_id not in scope
@@ -248,7 +263,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         seats.append(seat)
         if old_seat:
             completion, prior = _prior_paid_evidence(order, plan, assignment, share, seat, work, scope,
-                                                     refund=refund, before=proposal_at or timezone.now())
+                                                     refund=refund, before=proposal_at or timezone.now(), staff=staff)
+            paid_share = share
     staff_terms = {}
     shortfall = 0
     if staff:
@@ -266,11 +282,20 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             if refund:
                 allocations = allocations.filter(created_at__lte=refund.created_at)
             rows = list(allocations)
-            if sum(row.amount for row in rows) > shortfall:
+            reserved = sum(row.amount for row in rows)
+            if reserved > shortfall:
                 raise ValidationError('客服双陪的原预留补资超过缺口')
+            if prior_paid and reserved != shortfall:
+                raise ValidationError('客服双陪先到账席缺少原足额补资')
+            if paid_share and paid_share.income_transaction.created_at != paid_share.posted_at:
+                raise ValidationError('客服双陪先到账席的原流水时间待核对')
             if rows:
-                verify_original_allocations_for_read(order, rows, cutoff=refund.created_at if refund else None)
+                cutoff = paid_share.posted_at if paid_share else refund.created_at if refund else None
+                verify_original_allocations_for_read(order, rows, cutoff=cutoff, verify_usage=verify_usage)
                 details['reserved'] = [[row.pk, row.amount] for row in rows]
+                if prior_paid:
+                    details['prior_paid_funding'] = {'version': 1, 'allocations': [
+                        [row.pk, row.receipt_id, row.amount] for row in rows]}
         elif order.service_funding_allocations.exists():
             raise ValidationError('客服双陪的零缺口与补资分配不一致')
     if (len({seat['account_id'] for seat in seats}) != 2
@@ -311,7 +336,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 'retained_income': sum(row['retained_units'] for row in provider_terms),
                 'refund_hundredths': returned, **revision}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
-    if not affected or not staff and returned > affected['income']:
+    if not affected or (not staff or prior_paid) and returned > affected['income']:
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     if staff:
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
