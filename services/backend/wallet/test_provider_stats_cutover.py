@@ -13,7 +13,8 @@ from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
-from orders.tests.factories import make_provider
+from orders.models import GameCategory, ServiceItem
+from orders.tests.factories import make_provider, make_service
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import StoreDomain
@@ -139,3 +140,43 @@ class ProviderStatsCutoverTests(TransactionTestCase):
             self.assertEqual(missing['active_orders'], 0)
             self.assertIn('escort_status', missing)
             self.assertFalse(Wallet.objects.filter(account=unknown).exists())
+
+    def test_skill_and_directory_prices_follow_only_the_addressed_wallet_book(self):
+        skill_path = '/api/users/escorts/skill-options/'
+        clients = {}
+        for store, price in ((self.left, 1000), (self.right, 1500)):
+            with store_context(store):
+                user = make_provider(price_per_hour=205, deposit_mode='EARNINGS')
+                provider = get_or_create_account_for_legacy_user(user)
+                profile = user.escort_profile
+                profile.account = provider
+                profile.save(update_fields=['account'])
+                get_wallet(account=provider, user=user)
+                game = GameCategory.objects.create(pk=63037, name='隔离技能时价')
+                service = make_service(pk=63039, game_category=game, price=price)
+                profile.service_items.add(service)
+                clients[store.slug] = (self.client_for(store, provider),
+                    APIClient(HTTP_HOST=self.hosts[store.slug]), f'/api/users/escorts/{provider.pk}/')
+
+        def read_prices(store):
+            provider_client, boss_client, detail_path = clients[store.slug]
+            skills = provider_client.get(skill_path)
+            detail = boss_client.get(detail_path)
+            self.assertEqual(skills.status_code, 200, skills.data)
+            self.assertEqual(detail.status_code, 200, detail.data)
+            skill = next(item for group in skills.data['data'] for item in group['items'] if item['id'] == 63039)
+            row = detail.data['data']
+            return (skill['price'], skill.get('coin_units_per_coin', 10),
+                    row['pricePerHour'], row.get('coin_units_per_coin', 10))
+
+        with store_context(self.left):
+            self.assertTrue(pause_wallet_writes('profile-prices-cutover'))
+            self.assertEqual(read_prices(self.left), (1000, 10, 205, 10))
+            self.assertTrue(convert_live_wallets(pause_request_id='profile-prices-cutover')['changed'])
+            self.assertEqual(read_prices(self.left), (10000, 100, 2050, 100))
+            self.assertTrue(resume_wallet_writes('profile-prices-cutover', expected_coin_units=100))
+            self.assertEqual(ServiceItem.objects.get(pk=63039).price, 1000)
+        self.assertEqual(read_prices(self.left), (10000, 100, 2050, 100))
+        self.assertEqual(read_prices(self.right), (1500, 10, 205, 10))
+        left_client = clients[self.left.slug][0]
+        self.assertEqual(left_client.get(skill_path, HTTP_HOST=self.hosts[self.right.slug]).status_code, 401)
