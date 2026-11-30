@@ -785,7 +785,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         from .ordinary_transfer_capability import permits as ordinary_transfer_permits
         if ordinary_transfer_permits(order, allow_addon_refund=True, allow_addon_handover=True):
             from .ordinary_paid_addon_refund import capture_locked
-            ordinary_paid_snapshot = capture_locked(order, case, [row.account_id for row in participants])
+            ordinary_paid_snapshot = capture_locked(order, case, [row.account_id for row in participants],
+                                                    proposal_id=proposal.pk)
             if ordinary_paid_snapshot is not None and case.addon_payment_id != payment.pk:
                 raise ValidationError('已付后加购退款须使用原加购售后记录')
     from .addon_refund_cross_plan import require_current

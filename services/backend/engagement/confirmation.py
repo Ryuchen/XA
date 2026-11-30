@@ -156,14 +156,19 @@ def _confirm_refunded_addons(order, confirmed):
     return confirmed
 
 
-def _fully_refunded_points_transfer_addons(order, funding):
+def _fully_refunded_transfer_addons(order, funding, *, ordinary=False):
     """Identify a zero-net add-on after the finalized manifest has been verified."""
-    from orders.points_transfer_refund_access import permits
-
     refund_ids = funding.get('addon_refund_ids')
-    if (funding.get('addons') != [] or not isinstance(refund_ids, list) or not refund_ids
-            or not permits(order, phase='settlement') or order.refund_records.exists()):
+    if (funding.get('addons') != [] or not isinstance(refund_ids, list) or not refund_ids or order.refund_records.exists()):
         return False
+    if ordinary:
+        from orders.ordinary_transfer_capability import permits
+        if not (getattr(settings, 'SERVICE_ORDINARY_TRANSFER_FUNDING_TESTING', False) or permits(order)):
+            return False
+    else:
+        from orders.points_transfer_refund_access import permits
+        if not permits(order, phase='settlement'):
+            return False
     totals = funding.get('addon_totals')
     return isinstance(totals, dict) and all(type(totals.get(key)) is int and totals[key] == 0 for key in (
         'paid_units', 'principal_units', 'gift_units', 'compensation_units', 'provider_units', 'inviter_units'))
@@ -405,7 +410,7 @@ def _process_order(order_id, *, lifecycle=None):
             terms = manifest.plan if isinstance(manifest.plan, dict) else {}
             funding = terms.get('ordinary_transfer_funding') or terms.get('points_funding') or {}
             if (not funding.get('addons') and not funding.get('addon_history')
-                    and not _fully_refunded_points_transfer_addons(order, funding)):
+                    and not _fully_refunded_transfer_addons(order, funding, ordinary=not needs_integrated_processing(order))):
                 return False
         else:
             if not addon_settlement_enabled(order):

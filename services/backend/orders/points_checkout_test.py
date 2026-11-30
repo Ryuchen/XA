@@ -186,7 +186,7 @@ def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negot
                 or OrderPlatformSubsidy.objects.filter(order=order).exists())
 
 
-def require_order_funding_access(order):
+def require_order_funding_access(order, *, ordinary_addon_refund_proposal_id=None):
     from .precise_addon_store_funding import funding_group, recorded_payments
 
     if recorded_payments(order).exists():
@@ -211,6 +211,17 @@ def require_order_funding_access(order):
     from .ordinary_transfer_capability import permits as ordinary_transfer_permits
     if ordinary_transfer_permits(order):
         return
+    if ordinary_addon_refund_proposal_id is not None and ordinary_transfer_permits(order, allow_addon_refund=True):
+        from django.db.models import F
+        from .models import OrderAddonRefundProposal
+
+        pending = OrderAddonRefundProposal.objects.filter(payment__intent__order=order,
+            status__in=('PENDING', 'ACCEPTED'), refund__isnull=True)
+        if (not pending.exclude(pk=ordinary_addon_refund_proposal_id).exists()
+                and pending.filter(pk=ordinary_addon_refund_proposal_id, status='ACCEPTED', case__order=order,
+                    case__status='OPEN', case__addon_payment_id=F('payment_id'),
+                    case__client_request_id=F('case_request_id'), case__created_at=F('case_opened_at')).exists()):
+            return
     from .segment_settlement import completion_transfer_order_eligible
     if completion_transfer_order_eligible(order):
         return

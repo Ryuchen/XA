@@ -5,6 +5,7 @@ from engagement.models import OrderFundingAllocation, OrderPointAllocation
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS
 from .models import Order, OrderProvider, OrderStatusLog
 from .points_funding_plan import PointsFundingPlanError, plan_service_funding
 from .settlement import ProviderShare
@@ -51,6 +52,7 @@ def plan_verified_ordinary_order(order_id, *, allow_finalized=False, _allow_ordi
                                                                    status=Transaction.Status.SUCCESS).select_related('wallet'))
     if (len(payments) != 1 or payments[0].wallet.account_id != order.customer_account_id
             or payments[0].wallet.user_id != order.customer_id or payments[0].amount != -order.amount
+            or (transferred and payments[0].coin_units_per_coin != LEGACY_COIN_UNITS)
             or payments[0].reversal_of_id or payments[0].reversals.exists()
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount):
         raise PointsFundingPlanError('服务订单付款流水待核对')

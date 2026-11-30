@@ -77,7 +77,7 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
             reload_events.assert_not_called()
 
     def test_full_refund_allows_empty_addon_earnings_in_verified_transfer_manifest(self):
-        from engagement.confirmation import _fully_refunded_points_transfer_addons
+        from engagement.confirmation import _fully_refunded_transfer_addons
 
         order = SimpleNamespace(refund_records=Mock())
         order.refund_records.exists.return_value = False
@@ -85,19 +85,19 @@ class PointsTransferAddonSettlementDispatchTests(SimpleTestCase):
                                'provider_units', 'inviter_units'), 0)
         funding = {'addons': [], 'addon_refund_ids': [5], 'addon_totals': totals}
         with patch('orders.points_transfer_refund_access.permits', return_value=True) as permits:
-            self.assertTrue(_fully_refunded_points_transfer_addons(order, funding))
+            self.assertTrue(_fully_refunded_transfer_addons(order, funding))
             permits.assert_called_once_with(order, phase='settlement')
-            self.assertFalse(_fully_refunded_points_transfer_addons(order, {**funding, 'addon_refund_ids': []}))
-            self.assertFalse(_fully_refunded_points_transfer_addons(order, {**funding, 'addons': None}))
+            self.assertFalse(_fully_refunded_transfer_addons(order, {**funding, 'addon_refund_ids': []}))
+            self.assertFalse(_fully_refunded_transfer_addons(order, {**funding, 'addons': None}))
             for value in (None, False, 1):
                 with self.subTest(value=value):
                     changed = {**totals, 'paid_units': value}
-                    self.assertFalse(_fully_refunded_points_transfer_addons(order, {**funding, 'addon_totals': changed}))
+                    self.assertFalse(_fully_refunded_transfer_addons(order, {**funding, 'addon_totals': changed}))
             order.refund_records.exists.return_value = True
-            self.assertFalse(_fully_refunded_points_transfer_addons(order, funding))
+            self.assertFalse(_fully_refunded_transfer_addons(order, funding))
             order.refund_records.exists.return_value = False
             permits.return_value = False
-            self.assertFalse(_fully_refunded_points_transfer_addons(order, funding))
+            self.assertFalse(_fully_refunded_transfer_addons(order, funding))
 
     def test_transfer_addon_refund_readback_uses_the_income_from_its_verified_snapshot(self):
         from orders.addon_refund_execution import _replay_transfer_addon_refund

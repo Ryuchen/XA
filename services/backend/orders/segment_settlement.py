@@ -422,7 +422,14 @@ def _points_transfer_terms_verified(order):
     return calculated.segments, terms
 
 
-def _ordinary_transfer_terms(order):
+def _ordinary_transfer_paid_addons(order):
+    from .addon_settlement import has_paid_addons
+    from .ordinary_transfer_capability import permits
+
+    return has_paid_addons(order) and not order.refund_records.exists() and permits(order)
+
+
+def _ordinary_transfer_terms(order, *, addon_refund_proposal_id=None):
     """Reserve the whole ordinary transfer before releasing any participant."""
     from dataclasses import replace
     from .points_funding_evidence import verify_order_funding, verified_order_allocations_locked
@@ -438,8 +445,9 @@ def _ordinary_transfer_terms(order):
             from .models import OrderAddonSettlement
             if OrderAddonSettlement.objects.filter(payment_id__in=combined.addon_payment_ids).exists():
                 raise SettlementError('加购已有其他结算记录，请核对')
-        verified = verify_order_funding(order.pk, allow_finalized=bool(order.settled_at))
-        allocations = verified_order_allocations_locked(order)
+        verified = verify_order_funding(order.pk, allow_finalized=bool(order.settled_at),
+                                        ordinary_addon_refund_proposal_id=addon_refund_proposal_id)
+        allocations = verified_order_allocations_locked(order, ordinary_addon_refund_proposal_id=addon_refund_proposal_id)
         from .addon_funding_release import addon_release_totals
         released = addon_release_totals(allocations)
     except (PointsFundingPlanError, ValidationError) as exc:
@@ -1025,7 +1033,7 @@ def _verify_finalized(order, manifest):
             from .negotiation_transfer_settlement import build_locked
         plan, funding = build_locked(order)
         terms = _terms(order, plan, ordinary_transfer_funding=(funding if ordinary_transfer_permits(order) else None))
-    elif getattr(settings, 'SERVICE_ORDINARY_TRANSFER_FUNDING_TESTING', False):
+    elif getattr(settings, 'SERVICE_ORDINARY_TRANSFER_FUNDING_TESTING', False) or _ordinary_transfer_paid_addons(order):
         plan, funding = _ordinary_transfer_terms(order)
         if funding is None:
             raise SettlementError('普通转单补资不足')
@@ -1209,9 +1217,8 @@ def _settle_due_segment_people(order, *, operator=None, operator_account=None, t
     if points_order and has_paid_addons(order):
         from .points_transfer_refund_access import permits as points_transfer_permits
         supported_addon = supported_addon or points_transfer_permits(order, phase='settlement')
-    if not points_order and has_paid_addons(order) and not order.refund_records.exists():
-        from .ordinary_transfer_capability import permits as ordinary_transfer_permits
-        supported_addon = supported_addon or ordinary_transfer_permits(order)
+    if not points_order:
+        supported_addon = supported_addon or _ordinary_transfer_paid_addons(order)
     if not points_order and _ordinary_transfer_refund(order):
         from .ordinary_transfer_capability import permits as ordinary_transfer_permits
         supported_addon = supported_addon or (has_paid_addons(order) and ordinary_transfer_permits(order))

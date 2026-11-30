@@ -641,6 +641,10 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
                 return settle_locked(order, link, trace_id=trace_id)
     from .addon_settlement import enabled as addon_settlement_enabled, has_paid_addons
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
+    from .segment_settlement import _ordinary_transfer_paid_addons
+    if _ordinary_transfer_paid_addons(order):
+        from .segment_settlement import settle_due_segment_people
+        return settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     if (not order.is_gift_snapshot and order.status == Order.Status.COMPLETED
             and order.aftersales.filter(status='OPEN').exists() and order.refund_records.count() == 1):
         from .points_checkout_test import ordinary_refund_production_order

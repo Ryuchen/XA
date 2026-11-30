@@ -73,7 +73,8 @@ class VerifiedTransferredRefundFunding(VerifiedOrderFundingWithAllocations):
 
 def verified_order_allocations_locked(order, *, pending_followup_posting_id=None, allocation_ids=None,
                                       _reservation_usage=False, _main_refund_usage=False, _addon_refund_usage=False,
-                                      _transfer_refund_usage=False, allow_unconfirmed_precise=False, completed_by=None):
+                                      _transfer_refund_usage=False, allow_unconfirmed_precise=False, completed_by=None,
+                                      ordinary_addon_refund_proposal_id=None):
     """Verify each tenant allocation and its platform receipt authorization."""
     if not transaction.get_connection().in_atomic_block or current_store() is None:
         raise PointsFundingPlanError('补资凭证须在门店事务内核对')
@@ -81,7 +82,7 @@ def verified_order_allocations_locked(order, *, pending_followup_posting_id=None
     if not order:
         raise PointsFundingPlanError('订单不存在')
     if not finalized_read_active(order):
-        require_order_funding_access(order)
+        require_order_funding_access(order, ordinary_addon_refund_proposal_id=ordinary_addon_refund_proposal_id)
     return _verified_allocations_for_locked_order(order, pending_followup_posting_id=pending_followup_posting_id,
                                                   allocation_ids=allocation_ids, _reservation_usage=_reservation_usage,
                                                   _main_refund_usage=_main_refund_usage,
@@ -339,7 +340,8 @@ def _verified_prestart_cancel_funding(order):
 
 def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=False, allow_followup_recorded=False,
                          include_prestart_cancelled=False, include_net_allocations=False,
-                         _reservation_usage=False, _main_refund_usage=False, _transfer_refund_usage=False):
+                         _reservation_usage=False, _main_refund_usage=False, _transfer_refund_usage=False,
+                         ordinary_addon_refund_proposal_id=None):
     """Check durable tenant and platform evidence under receipt/order locks.
 
     Locks follow allocation's order-then-receipt order. A changed set of
@@ -357,7 +359,7 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
         if not order:
             raise PointsFundingPlanError('订单不存在')
         if not (allow_finalized and finalized_read_active(order)):
-            require_order_funding_access(order)
+            require_order_funding_access(order, ordinary_addon_refund_proposal_id=ordinary_addon_refund_proposal_id)
         from .points_native_transfer_refund import applies as native_transfer_refund, verify_original_locked
         if native_transfer_refund(order):
             from .financial_lock import lock_existing_order_money
@@ -616,7 +618,8 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
             from .addon_funding import include_paid_addons
             plan = include_paid_addons(order, plan)
         allocations = verified_order_allocations_locked(order, _reservation_usage=_reservation_usage,
-                    _main_refund_usage=_main_refund_usage, _transfer_refund_usage=_transfer_refund_usage)
+                    _main_refund_usage=_main_refund_usage, _transfer_refund_usage=_transfer_refund_usage,
+                    ordinary_addon_refund_proposal_id=ordinary_addon_refund_proposal_id)
         transfer_releases = {}
         from .points_transfer_revision import revision_tables_exist
         if revision_tables_exist():

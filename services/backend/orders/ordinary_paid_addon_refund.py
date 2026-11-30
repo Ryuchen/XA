@@ -11,7 +11,7 @@ def _digest(refund_id, manifest_id, snapshot):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
-def capture_locked(order, case, accounts):
+def capture_locked(order, case, accounts, *, proposal_id):
     from .models import OrderSegmentSettlementManifest, OrderSegmentPersonSettlement
     manifest = OrderSegmentSettlementManifest.objects.select_for_update().filter(order=order).first()
     if not manifest or not OrderSegmentPersonSettlement.objects.filter(manifest=manifest).exists():
@@ -31,7 +31,7 @@ def capture_locked(order, case, accounts):
     from .ordinary_first_paid_settlement import capture_locked as capture_paid
     from .settlement import SettlementError
     try:
-        plan, funding = _ordinary_transfer_terms(order)
+        plan, funding = _ordinary_transfer_terms(order, addon_refund_proposal_id=proposal_id)
         if funding is None or manifest.plan != _terms(order, plan, points_funding=funding):
             raise ValidationError('原整单补资或已付清单待核对')
         return capture_paid(order, plan, accounts)

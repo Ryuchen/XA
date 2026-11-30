@@ -1,5 +1,8 @@
-from django.test import override_settings
+from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import patch
+
+from django.test import override_settings
 
 from engagement.models import ConsumptionConfirmation
 from orders.models import (GameCategory, OrderAddonConsumption, OrderSegmentAddonSettlement,
@@ -17,6 +20,10 @@ from wallet.models import Transaction
                    ADDON_HANDOVER_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
                    ADDON_SEGMENT_REFUND_REVISION_INTERNAL_TESTING=True)
 class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
+    def next_observation(self):
+        self.settlement_time += timedelta(milliseconds=1)
+        return self.settlement_time
+
     def completed_addon_after_transfer(self, *, addon_compensation=0):
         order, replacement, old = self.prepare()
         segment = OrderParticipationSegment.objects.get(attribution__order=order,
@@ -62,7 +69,8 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
         order, replacement, old, segment, payment_id = self.completed_addon_after_transfer()
         self.submit_and_approve(order, old, self.provider)
         self.mature(order)
-        with store_context(Store.objects.get(slug='shenglang')):
+        with (store_context(Store.objects.get(slug='shenglang')),
+              patch('django.utils.timezone.now', new=self.next_observation)):
             from engagement.confirmation import process_order
             self.assertFalse(process_order(order.pk))
             self.assertEqual(Transaction.objects.filter(order=order, tx_type='INCOME').count(), 1)
@@ -98,7 +106,8 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
             'client_request_id': 'segment-addon-case'}, format='json'))
         self.submit_and_approve(order, old, self.provider)
         self.mature(order)
-        with store_context(Store.objects.get(slug='shenglang')):
+        with (store_context(Store.objects.get(slug='shenglang')),
+              patch('django.utils.timezone.now', new=self.next_observation)):
             from engagement.confirmation import process_order
             self.assertFalse(process_order(order.pk))
             first = Transaction.objects.get(order=order, tx_type='INCOME')
@@ -145,17 +154,52 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
             self.assertEqual((consumption.paid_units, consumption.refunded_units), (5000, 1500))
 
     def test_full_addon_refund_deducts_transferred_main_after_other_player_paid(self):
+        self.exercise_full_addon_refund_after_first()
+
+    @override_settings(ORDINARY_TRANSFER_REFUND_MYSQL_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_full_addon_refund_confirms_consumption_under_formal_mysql_settlement(self):
+        from stores.db import connection
+
+        if connection.vendor != 'mysql':
+            self.skipTest('Requires isolated MySQL')
+        self.exercise_full_addon_refund_after_first(formal=True)
+
+    def exercise_full_addon_refund_after_first(self, *, formal=False):
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.confirmation import process_order
+        from orders.models import OrderAddonRefund, OrderSegmentPersonSettlement, OrderSegmentSettlementManifest
+        from orders.settlement import SettlementError
+        from stores.db import transaction
+
+        def scan(order):
+            production = override_settings(SERVICE_ORDINARY_TRANSFER_FUNDING_TESTING=False, ADDON_SETTLEMENT_INTERNAL_TESTING=False,
+                ADDON_SEGMENT_SETTLEMENT_INTERNAL_TESTING=False) if formal else nullcontext()
+            with production:
+                return process_order(order.pk)
+
         order, replacement, old, segment, payment_id = self.completed_addon_after_transfer()
-        self.login(self.boss)
-        case = self.ok(self.client.post(f'/api/orders/orders/{order.pk}/aftersale/', {
+        opening = {
             'reason': '加购未履行', 'affected_provider_account_ids': [self.accounts[replacement.pk].pk],
-            'client_request_id': 'segment-full-addon-case'}, format='json'))
+            'client_request_id': 'segment-full-addon-case',
+        }
+        if formal:
+            role = self.admin.admin_membership.roles.get()
+            role.permissions = [*role.permissions, 'support:edit']
+            role.save(update_fields=['permissions'])
+            self.login(self.admin)
+            case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+                **opening, 'order_id': order.pk, 'addon_payment_id': payment_id}, format='json'))
+        else:
+            self.login(self.boss)
+            case = self.ok(self.client.post(f'/api/orders/orders/{order.pk}/aftersale/', opening, format='json'))
         self.submit_and_approve(order, old, self.provider)
         self.mature(order)
-        with store_context(Store.objects.get(slug='shenglang')):
-            from engagement.confirmation import process_order
-            from orders.models import OrderAddonRefund, OrderSegmentPersonSettlement
-            self.assertFalse(process_order(order.pk))
+        first_clock = mysql_settlement_time(self.settlement_time) if formal else nullcontext()
+        with (store_context(Store.objects.get(slug='shenglang')),
+              first_clock, patch('django.utils.timezone.now', new=self.next_observation)):
+            self.assertFalse(scan(order))
             first = Transaction.objects.get(order=order, tx_type='INCOME')
             self.assertEqual(first.amount, 3200)
             self.login(self.admin)
@@ -174,13 +218,28 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
                 {'resolution': '加购退款完成'}, format='json'))
             self.submit_and_approve(order, segment, replacement)
             self.mature(order)
-            self.assertTrue(process_order(order.pk))
-            self.assertFalse(process_order(order.pk))
+            with mysql_settlement_time(self.settlement_time) if formal else nullcontext():
+                self.assertTrue(scan(order))
+                entries = list(order.transactions.order_by('pk').values_list('pk', 'amount'))
+                self.assertFalse(scan(order))
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount')), entries)
+                with transaction.atomic():
+                    order.transactions.filter(tx_type='PAY').update(coin_units_per_coin=100)
+                    with self.assertRaisesMessage(SettlementError, '普通转单资金凭证待核对'):
+                        scan(order)
+                    self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount')), entries)
+                    transaction.set_rollback(True)
             self.assertEqual(Transaction.objects.filter(pk=first.pk, amount=3200).count(), 1)
             paid = OrderSegmentPersonSettlement.objects.get(manifest__order=order,
                                                             account=self.accounts[replacement.pk])
             self.assertEqual((paid.amount, paid.income_transaction.amount), (3800, 3800))
             self.assertFalse(OrderSegmentAddonSettlement.objects.filter(payment_id=payment_id).exists())
+            funding = OrderSegmentSettlementManifest.objects.get(order=order).plan['points_funding']
+            self.assertEqual((funding['addons'], funding['addon_refund_ids']), ([], [refund.pk]))
+            addon_consumption = OrderAddonConsumption.objects.get(payment_id=payment_id)
+            self.assertEqual((addon_consumption.paid_units, addon_consumption.refunded_units,
+                              addon_consumption.principal_units, addon_consumption.refunded_principal_units,
+                              addon_consumption.awarded_points), (5000, 5000, 5000, 5000, 0))
             order.refresh_from_db()
             self.assertEqual(order.provider_income, 7000)
             self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 10000)
@@ -237,7 +296,8 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
         self.submit_and_approve(order, old, self.provider)
         self.submit_and_approve(order, current, replacement)
         self.mature(order)
-        with store_context(Store.objects.get(slug='shenglang')):
+        with (store_context(Store.objects.get(slug='shenglang')),
+              patch('django.utils.timezone.now', new=self.next_observation)):
             self.assertCountEqual(self.settle(order), [self.provider.pk, replacement.pk])
             rows = OrderSegmentAddonSettlement.objects.filter(payment_id=payment_id).order_by('segment_id')
             self.assertEqual(list(rows.values_list('segment_id', 'amount')), [(old.pk, 1600), (current.pk, 2400)])
@@ -253,7 +313,8 @@ class SegmentAddonSettlementTest(fixture.OrdinaryTransferFundingTest):
             'client_request_id': 'handover-addon-case'}, format='json'))
         self.submit_and_approve(order, old, self.provider)
         self.mature(order)
-        with store_context(Store.objects.get(slug='shenglang')):
+        with (store_context(Store.objects.get(slug='shenglang')),
+              patch('django.utils.timezone.now', new=self.next_observation)):
             from engagement.confirmation import process_order
             self.assertFalse(process_order(order.pk))
             old_addon = OrderSegmentAddonSettlement.objects.get(payment_id=payment_id, segment=old)

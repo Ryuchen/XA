@@ -18,7 +18,7 @@ from wallet.report_lifecycle import provider_report_operation
 from wallet.settlement_clocks import (ClockConflict, ClockUnavailable, record,
                                       require_clock, verify)
 from .models import (Order, OrderParticipationSegment, OrderSegmentReport, OrderSegmentReportImage,
-                     OrderSegmentReportSubmission, OrderSegmentSubmissionImage)
+                     OrderSegmentReportSubmission, OrderSegmentSubmissionImage, OrderTransferNegotiationEvidence)
 from .order_operation_receipts import order_receipt
 
 
@@ -41,9 +41,11 @@ def supports(order):
             and order.payment_status in (Order.PaymentStatus.PAID, Order.PaymentStatus.PARTIALLY_REFUNDED,
                                          Order.PaymentStatus.REFUNDED)
             and not (getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
-                     and needs_integrated_processing(order))):
+                     and needs_integrated_processing(order))
+            and (order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists()
+                 or OrderTransferNegotiationEvidence.objects.filter(order=order).exists())):
         from rest_framework.exceptions import ValidationError
-        from .models import NegotiationExecution, OrderTransferNegotiationEvidence
+        from .models import NegotiationExecution
         from .ordinary_transfer_capability import permits
         try:
             with transaction.atomic():
@@ -161,7 +163,6 @@ def _entry_enabled(order_id):
     if enabled():
         return True
     from .ordinary_transfer_capability import enabled as ordinary_transfer_enabled
-    from .models import OrderTransferNegotiationEvidence
     if ordinary_transfer_enabled() and OrderTransferNegotiationEvidence.objects.filter(order_id=order_id).exists():
         return True
     from .principal_segments import enabled_for_order
