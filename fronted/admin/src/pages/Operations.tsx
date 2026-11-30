@@ -171,6 +171,7 @@ const operationsSpecs: Record<string, ResourceSpec> = {
       enabled,
     ],
     money: ["balance_amount"],
+    moneyInStoreUnit: true,
     columns: [
       { key: "name", label: "权益" },
       { key: "kind_label", label: "类型" },

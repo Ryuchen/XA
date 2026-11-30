@@ -148,6 +148,29 @@ class NoBalanceRedemptionTest(APITestCase):
         self.assertEqual(admin.patch(f'/api/admin/club-rewards/{row.pk}/', {'in_shop': True}, format='json').status_code, 400)
         self.assertEqual(admin.patch(f'/api/admin/club-rewards/{self.balance_reward.pk}/', {'in_shop': False}, format='json').data['code'], 0)
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_admin_balance_prize_uses_current_units_and_keeps_the_stored_draw_amount(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
+        admin = self.clients[2]
+        collection = '/api/admin/club-rewards/'
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        response = admin.get(collection)
+        self.assertEqual((response.status_code, response.data['data'].get('coin_units_per_coin')), (200, 100))
+        payload = {'code': 'precise-lottery-prize', 'name': '抽奖余额', 'kind': 'BALANCE', 'audience': 'BOSS',
+                   'balance_amount': 2370, 'coin_units_per_coin': 100, 'in_shop': False, 'is_active': True}
+        created = admin.post(collection, payload, format='json')
+        self.assertEqual((created.status_code, created.data['data']['balance_amount']), (201, 2370))
+        reward = RewardItem.objects.get(code=payload['code'])
+        self.assertEqual(reward.balance_amount, 237)
+        path = f'{collection}{reward.pk}/'
+        stale = admin.patch(path, {'balance_amount': 240}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        rejected = admin.patch(path, {'balance_amount': 2401, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        reward.refresh_from_db()
+        self.assertEqual(reward.balance_amount, 237)
+
     def test_shared_claim_creation_also_rejects_redemption_before_mutation(self):
         with self.assertRaises(ValidationError):
             create_claim(self.boss, self.balance_reward, 'direct-balance-denied', source='REDEMPTION')

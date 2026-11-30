@@ -810,7 +810,7 @@ function resourceDirectoryColumns(
             </p>
             <p className="mt-2 text-[11px] text-muted-foreground">
               {row.kind === "BALANCE"
-                ? `到账 ${amountToXaCoin(row.balance_amount)} ${coinUnit()}`
+                ? `到账 ${amountToXaCoin(row.balance_amount, row.coin_units_per_coin)} ${coinUnit()}`
                 : row.kind === "POINTS"
                   ? `奖励 ${row.point_value} 积分`
                   : row.duration_months
@@ -1021,7 +1021,7 @@ export function ResourcePage({
             .slice(0, 16)
       }
     if (spec.resource === "achievements" && initial.metric === "amount")
-      initial.target = amountToCoinNumber(row.target)
+      initial.target = amountToCoinNumber(row.target, initial.coin_units_per_coin)
     setEditor(initial)
   }
   async function deleteItem(row: Row) {
@@ -2041,6 +2041,10 @@ export function ResourceEditor({
                               if (spec.resource === "coupons" && couponAmountFields.some(key => key === field.key)) {
                                 setEditedCouponAmounts(old => new Set(old).add(field.key))
                               }
+                              if (spec.resource === "achievements" && field.key === "metric") {
+                                setForm(old => old.metric === value ? old : { ...old, metric: value, target: "" })
+                                return
+                              }
                               setForm((old) => ({ ...old, [field.key]: value }))
                             }}
                           />
@@ -2563,6 +2567,7 @@ export const resourceSpecs: Record<string, ResourceSpec> = {
     title: "成就规则",
     description: coinText("按完成订单数或累计消费解锁，金额目标以浪花输入。"),
     permission: "achievement",
+    moneyInStoreUnit: true,
     columns: [
       nameColumn,
       {
@@ -2576,7 +2581,7 @@ export const resourceSpecs: Record<string, ResourceSpec> = {
         label: "目标值",
         render: (row) =>
           row.metric === "amount"
-            ? `${amountToXaCoin(row.target)} ${coinUnit()}`
+            ? `${amountToXaCoin(row.target, row.coin_units_per_coin)} ${coinUnit()}`
             : `${row.target} 单`,
       },
       { key: "desc", label: "描述" },
@@ -2604,17 +2609,19 @@ export const resourceSpecs: Record<string, ResourceSpec> = {
           ["amount", coinText("累计消费（浪花）")],
         ],
       },
-      { key: "target", label: "目标值", type: "number", min: 0, step: 0.1 },
+      { key: "target", label: "目标值", type: "number", min: 0, step: 0.1, required: true },
       { key: "icon", label: "图标地址" },
       sort,
       { key: "desc", label: "描述", type: "textarea", full: true },
       active,
     ],
-    transform: (data) => ({
-      ...data,
-      target:
-        data.metric === "amount" ? xaCoinToAmount(data.target) : data.target,
-    }),
+    transform: (data) => {
+      if (data.metric !== "amount") return data
+      const units = data.coin_units_per_coin as CoinUnitsPerCoin
+      const target = parseRuleCoinAmount(data.target, units)
+      if (target === undefined || target % (units / COIN_UNIT)) throw new Error("请按累计消费目标支持的精度填写金额。")
+      return { ...data, target }
+    },
   },
   announcements: {
     resource: "announcements",

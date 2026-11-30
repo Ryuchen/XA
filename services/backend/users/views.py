@@ -1366,9 +1366,13 @@ class CustomerAchievementView(APIView):
     """老板成就馆与会员标签共享本店已确认服务实销口径。"""
     permission_classes = [IsClubAccountAuthenticated]
 
+    @wallet_book_read
     def get(self, request):
         from engagement.achievement_metrics import confirmed_service_metrics
         from engagement.models import EarnedAchievement
+        from wallet.config_amounts import config_coin_units, project_config_amounts
+
+        units = config_coin_units()
         agg = confirmed_service_metrics(request.account)
         earned = set(EarnedAchievement.objects.filter(account=request.account,
             business_cycle=request.account.business_cycle).values_list('achievement_id', flat=True))
@@ -1380,7 +1384,7 @@ class CustomerAchievementView(APIView):
         data = []
         for item in Achievement.objects.filter(Q(is_active=True) | Q(pk__in=earned)):
             current = metrics.get(item.metric, 0)
-            data.append({
+            row = {
                 'code': item.code,
                 'title': item.title,
                 'desc': item.desc,
@@ -1389,7 +1393,10 @@ class CustomerAchievementView(APIView):
                 'unlocked': item.pk in earned,
                 'current': current,
                 'target': item.target,
-            })
+            }
+            if item.metric == Achievement.Metric.AMOUNT:
+                project_config_amounts(row, ('current', 'target'), units)
+            data.append(row)
 
         return Response({'code': 0, 'data': data})
 

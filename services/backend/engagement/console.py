@@ -15,10 +15,11 @@ from rest_framework.views import APIView
 from console.mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
 from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
+from wallet.config_amounts import config_coin_units
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
     MemberProfile, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
-from .serializers import (BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
-    ClaimSerializer, ConfigSerializer, ContentSerializer, PackageSerializer, RewardSerializer,
+from .serializers import (AdminRewardSerializer, BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
+    ClaimSerializer, ConfigSerializer, ContentSerializer, PackageSerializer,
     TierSerializer, VipUpgradeReviewSerializer, GiftBenefitSerializer, canonical_vip_thresholds,
     current_vip_threshold_units, with_claim_return_status)
 from .services import (ClaimDetailsChanged, ClaimReceiptReview, ClaimStatusChanged, ClaimTermsChanged,
@@ -37,12 +38,42 @@ def _require_feature(feature, message):
         raise PermissionDenied(message)
 
 
-class RewardViewSet(EnvelopeViewSetMixin, ModelViewSet):
+def _confirm_reward_editor(account):
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        current = ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.STAFF,
+            business_cycle=account.business_cycle).first()
+        if 'engagement:edit' not in get_account_permissions(current):
+            raise PermissionDenied('本店奖品配置权限已变化，请重新登录核对')
+
+
+class RewardViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     queryset = RewardItem.objects.all()
-    serializer_class = RewardSerializer
+    serializer_class = AdminRewardSerializer
     default_perm = 'engagement:view'
     required_perms = {key: 'engagement:edit' for key in ['create', 'update', 'partial_update', 'destroy']}
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if not hasattr(self, '_reward_units'):
+            self._reward_units = config_coin_units()
+        context['coin_units_per_coin'] = self._reward_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._reward_units
+        return response
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
+        _confirm_reward_editor(self.request.account)
         values = serializer.validated_data
         if values.get('is_active', False) and values.get('in_shop', True):
             _require_feature('POINTS_SHOP', '当前门店授权不支持上架积分商城商品')
@@ -50,6 +81,7 @@ class RewardViewSet(EnvelopeViewSetMixin, ModelViewSet):
         from .notifier import notify_reward_catalog_after_commit
         notify_reward_catalog_after_commit()
     def perform_update(self, serializer):
+        _confirm_reward_editor(self.request.account)
         instance, values = serializer.instance, serializer.validated_data
         changed = {key: value for key, value in values.items() if getattr(instance, key) != value}
         if {'kind', 'in_shop', 'vip_quota_kind'} & set(changed):
@@ -79,6 +111,9 @@ class RewardViewSet(EnvelopeViewSetMixin, ModelViewSet):
         # The store and platform tier writers take this same config lock
         # before validating and saving their JSON reward references.
         from .models import ClubOperationConfig
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
         config()
         ClubOperationConfig.objects.select_for_update().get(pk=1)
         self._locked_vip_rewards = list(VipTier.objects.select_for_update()
@@ -87,6 +122,7 @@ class RewardViewSet(EnvelopeViewSetMixin, ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def perform_destroy(self, instance):
+        _confirm_reward_editor(self.request.account)
         from .vip_reward_references import referenced_tiers
         upgrades, birthdays = referenced_tiers(self._locked_vip_rewards, instance.pk)
         if upgrades or birthdays:
@@ -99,6 +135,11 @@ class RewardViewSet(EnvelopeViewSetMixin, ModelViewSet):
     def update(self, request, *args, **kwargs):
         # Structural edits share the VIP reference lock. Inventory and
         # stop-sale edits retain their original reward-first lock order.
+        from wallet.book_write_gate import admit_wallet_write
+
+        if not isinstance(request.data, Mapping):
+            raise serializers.ValidationError('请提供奖品配置对象')
+        admit_wallet_write()
         if {'kind', 'in_shop', 'vip_quota_kind'} & set(request.data):
             from .models import ClubOperationConfig
             config()
@@ -881,12 +922,17 @@ class CampaignViewSet(EnvelopeViewSetMixin, ModelViewSet):
     def perform_update(self, serializer):
         raise serializers.ValidationError('请使用奖池配置操作保存完整活动，避免部分更新概率')
     @action(detail=True, methods=['post'])
+    @api_lock_conflict
     @transaction.atomic
     def configure(self, request, pk=None):
+        from wallet.book_write_gate import admit_wallet_write
+        from .services import lottery_pity_target
+
+        if not isinstance(request.data, Mapping):
+            raise serializers.ValidationError('请提供奖池配置对象')
+        admit_wallet_write()
         campaign = get_object_or_404(LotteryCampaign.objects.select_for_update(), pk=pk)
         old_pity_limit = campaign.pity_limit
-        from .services import lottery_pity_target
-        old_pity_target = lottery_pity_target(campaign, list(campaign.prizes.select_related('reward')))
         version = serializers.IntegerField(min_value=1).run_validation(request.data.get('version'))
         if version != campaign.version:
             raise serializers.ValidationError('配置已被其他人员修改，请刷新后重试')
@@ -898,18 +944,30 @@ class CampaignViewSet(EnvelopeViewSetMixin, ModelViewSet):
         rows = data.get('prizes')
         if not isinstance(rows, list) or not 2 <= len(rows) <= 20:
             raise serializers.ValidationError('奖项数量应为 2–20 个')
-        existing = {p.pk: p for p in campaign.prizes.all()}
         keep = set()
-        reward_ids = set()
-        for index, row in enumerate(rows):
+        probabilities = {}
+        for row in rows:
             if not isinstance(row, dict):
                 raise serializers.ValidationError('奖池数据格式不正确')
             reward_id = serializers.IntegerField(min_value=1).run_validation(row.get('reward'))
             probability = serializers.IntegerField(min_value=0, max_value=10000).run_validation(row.get('probability'))
-            if reward_id in reward_ids:
+            if reward_id in probabilities:
                 raise serializers.ValidationError('同一奖品不能重复配置')
-            reward_ids.add(reward_id)
-            get_object_or_404(RewardItem, pk=reward_id)
+            probabilities[reward_id] = probability
+        reward_ids = set(probabilities) | set(campaign.prizes.values_list('reward_id', flat=True))
+        if campaign.pity_target_reward_id:
+            reward_ids.add(campaign.pity_target_reward_id)
+        new_target = serializer.validated_data.get('pity_target_reward')
+        if new_target:
+            reward_ids.add(new_target.pk)
+        locked_rewards = set(RewardItem.objects.select_for_update().filter(pk__in=reward_ids)
+                             .order_by('pk').values_list('pk', flat=True))
+        if locked_rewards != reward_ids:
+            from rest_framework.exceptions import NotFound
+            raise NotFound('奖池奖品不存在')
+        _confirm_reward_editor(request.account)
+        old_pity_target = lottery_pity_target(campaign, list(campaign.prizes.select_related('reward')))
+        for index, (reward_id, probability) in enumerate(probabilities.items()):
             prize, _ = LotteryPrize.objects.update_or_create(campaign=campaign, reward_id=reward_id,
                 defaults={'probability': probability, 'sort_order': index})
             keep.add(prize.pk)

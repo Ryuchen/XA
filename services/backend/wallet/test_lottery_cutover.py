@@ -316,6 +316,73 @@ class LotteryCutoverTest(TransactionTestCase):
             invalid = client.post(self.url, second, format='json')
             self.assertEqual((invalid.status_code, invalid.data.get('errorCode')), (409, 'LOTTERY_RECEIPT_REVIEW'), invalid.data)
 
+    def test_staff_prize_edit_after_cutover_changes_only_new_draws(self):
+        owner, client = self.seed(self.left, 'sl.esports.club')
+        other, other_client = self.seed(self.right, 'xa.esports.club')
+        old = {'campaign_id': 77001, 'version': 1, 'client_request_id': 'prize-config-original'}
+        original = client.post(self.url, old, format='json')
+        self.assertEqual(original.status_code, 200, original.data)
+        with store_context(self.left):
+            prize = RewardItem.objects.get(code='wallet-cutover-award')
+            extra = RewardItem.objects.create(code='prize-config-extra', name='备用奖品', kind='PHYSICAL',
+                                             is_active=True, in_shop=False)
+            draft_target = RewardItem.objects.create(code='prize-config-draft-target', name='待配置保底奖品',
+                kind='PHYSICAL', is_active=True, in_shop=False)
+            user = make_console_user(['engagement:view', 'engagement:edit'])
+            actor = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = actor
+            user.admin_membership.save(update_fields=['account'])
+            admin = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+            self.assertTrue(pause_wallet_writes('prize-config-cutover'))
+            self.assertTrue(convert_live_wallets(pause_request_id='prize-config-cutover')['changed'])
+        path = f'/api/admin/club-rewards/{prize.pk}/'
+        pool_path = '/api/admin/lotteries/77001/configure/'
+        terms = {'balance_amount': 270, 'coin_units_per_coin': 100}
+        pool = {'version': 1, 'enabled': False, 'pity_target_reward': draft_target.pk,
+                'prizes': [{'reward': prize.pk, 'probability': 10000},
+                                                          {'reward': extra.pk, 'probability': 0}]}
+        self.assertEqual(admin.get(path).data['data']['balance_amount'], 130)
+        for refused in (admin.patch(path, terms, format='json'), admin.post(pool_path, pool, format='json')):
+            self.assertEqual((refused.status_code, refused.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('prize-config-cutover', expected_coin_units=100))
+        active = admin.patch(path, terms, format='json')
+        self.assertEqual(active.status_code, 400, active.data)
+        locked = []
+
+        def capture_prize_locks(execute, sql, params, many, context):
+            if 'engagement_rewarditem' in sql and sql.endswith('FOR UPDATE'):
+                locked.append(set(params))
+            return execute(sql, params, many, context)
+
+        with connections[self.left.database_alias].execute_wrapper(capture_prize_locks):
+            disabled = admin.post(pool_path, pool, format='json')
+        self.assertEqual(disabled.status_code, 200, disabled.data)
+        self.assertIn({extra.pk, prize.pk, draft_target.pk}, locked)
+        stale = admin.patch(path, {'balance_amount': 27}, format='json')
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'))
+        edited = admin.patch(path, terms, format='json')
+        self.assertEqual((edited.status_code, edited.data['data']['balance_amount']), (200, 270))
+        enabled = admin.post(pool_path, {**pool, 'enabled': True, 'pity_target_reward': None,
+                                        'version': disabled.data['data']['version']}, format='json')
+        self.assertEqual(enabled.status_code, 200, enabled.data)
+        current = client.post(self.url, {**old, 'version': enabled.data['data']['version'],
+                                        'client_request_id': 'prize-config-new'}, format='json')
+        self.assertEqual(current.status_code, 200, current.data)
+        self.assertEqual(current.data['data']['claim']['balance_amount'], 270)
+        self.assertEqual(client.post(self.url, old, format='json').data['data']['claim'], original.data['data']['claim'])
+        with store_context(self.left):
+            self.assertEqual(RewardItem.objects.get(pk=prize.pk).balance_amount, 27)
+            self.assertEqual(get_wallet(account=owner).balance, 400)
+            self.assertEqual(list(RewardClaim.objects.filter(account=owner).order_by('pk').values_list(
+                'balance_amount', 'balance_transaction__amount', 'balance_transaction__coin_units_per_coin')),
+                [(13, 13, 10), (27, 270, 100)])
+        unchanged = other_client.post(self.url, old, format='json')
+        self.assertEqual(unchanged.status_code, 200, unchanged.data)
+        with store_context(self.right):
+            self.assertEqual(get_wallet(account=other).balance, 13)
+            self.assertEqual(RewardItem.objects.get(code=prize.code).balance_amount, 13)
+
     def test_request_missed_before_pause_recovers_the_draw_committed_by_the_other_request(self):
         owner, client = self.seed(self.left, 'sl.esports.club')
         body = {'campaign_id': 77001, 'version': 1, 'client_request_id': 'lottery-pause-race'}

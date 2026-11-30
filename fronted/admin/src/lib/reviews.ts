@@ -12,7 +12,7 @@ export interface PendingReview {
 }
 const namespace = ":xa:fronted:admin:review:"
 const depositRefundPath = /^\/admin\/escorts\/(\d+)\/deposit-refund\/$/
-const walletConfigPath = /^\/admin\/(?:config\/(?:checkin|deposit-rules|provider-pass|withdraw)|(?:checkin-gifts|coupons|recharge-packages|service-items|vip-tiers)(?:\/\d+)?)\/?$/
+const walletConfigPath = /^\/admin\/(?:config\/(?:checkin|deposit-rules|provider-pass|withdraw)|(?:achievements|checkin-gifts|club-rewards|coupons|recharge-packages|service-items|vip-tiers)(?:\/\d+)?|lotteries\/\d+\/configure)\/?$/
 const active = new Set<string>()
 const changed = () => window.dispatchEvent(new Event("xa:admin-reviews"))
 const ownerPrefix = (store: string, owner: string | number) => `xa:store:${store}${namespace}${owner}:`

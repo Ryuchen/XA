@@ -9,6 +9,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import APIException
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
+from wallet.config_amounts import canonical_config_amounts, project_config_amounts
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
     LotteryPrize, MemberProfile, MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
 from .services import valid_balance_reward_transaction, validate_template
@@ -102,6 +103,16 @@ class RewardSerializer(EntityNumberModelSerializer):
             if changed:
                 raise serializers.ValidationError('请先暂停使用此奖品的抽奖活动，再修改奖品')
         return attrs
+
+
+class AdminRewardSerializer(RewardSerializer):
+    def to_internal_value(self, data):
+        units = self.context['coin_units_per_coin']
+        return super().to_internal_value(canonical_config_amounts(data, ('balance_amount',), units))
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        return project_config_amounts(data, ('balance_amount',), self.context['coin_units_per_coin'])
 
 
 class _ClaimEventKey(Concat):

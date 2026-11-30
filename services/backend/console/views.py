@@ -88,6 +88,7 @@ from users.models import (
     EscortLevel, EscortProfile, EscortSchedule, ProviderRegistration,
 )
 from wallet.book_snapshot import wallet_book_read
+from wallet.config_amounts import config_coin_units
 from wallet.models import (
     COMMISSION_RATE_KEY,
     MIN_WITHDRAW_AMOUNT_KEY,
@@ -134,7 +135,6 @@ from .serializers import (
     AdminCheckinGiftSerializer,
     AdminCheckinProgressSerializer,
     AdminCheckinRuleSerializer,
-    checkin_config_units,
     AdminCouponSerializer,
     AdminCreateEscortSerializer,
     AdminCreateMembershipSerializer,
@@ -6008,7 +6008,7 @@ class BannerViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
 
 # ---------------- 成就 ----------------
-class AchievementViewSet(EnvelopeViewSetMixin, ModelViewSet):
+class AchievementViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     serializer_class = AdminAchievementSerializer
     default_perm = 'achievement:view'
     required_perms = {
@@ -6019,22 +6019,64 @@ class AchievementViewSet(EnvelopeViewSetMixin, ModelViewSet):
     }
 
     def get_queryset(self):
-        return Achievement.objects.all()
+        rows = Achievement.objects.all()
+        return rows.select_for_update() if self.action in ('update', 'partial_update', 'destroy') else rows
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if not hasattr(self, '_achievement_units'):
+            self._achievement_units = config_coin_units()
+        context['coin_units_per_coin'] = self._achievement_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._achievement_units
+        return response
+
+    def _confirm_editor(self):
+        from rest_framework.exceptions import PermissionDenied
+
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            actor = self.request.account
+            current = ClubAccount.objects.filter(pk=actor.pk, account_type=ClubAccount.AccountType.STAFF,
+                business_cycle=actor.business_cycle).first()
+            if self.required_perms[self.action] not in get_account_permissions(current):
+                raise PermissionDenied('本店成就配置权限已变化，请重新登录核对')
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        return super().create(request, *args, **kwargs)
 
     def perform_create(self, serializer):
+        self._confirm_editor()
         from stores.license_benefits import require_achievement_configuration
         require_achievement_configuration(account=self.request.account)
         serializer.save()
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
         return super().update(request, *args, **kwargs)
 
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        return super().destroy(request, *args, **kwargs)
+
     def perform_update(self, serializer):
+        self._confirm_editor()
         # Serialize edits before deciding whether this is only a safe stop.
         # Existing achievement progress remains available when the tier is
         # downgraded; changing thresholds or re-enabling needs entitlement.
-        serializer.instance = Achievement.objects.select_for_update().get(pk=serializer.instance.pk)
         changed = {key for key, value in serializer.validated_data.items()
                    if getattr(serializer.instance, key) != value}
         disabling_only = changed == {'is_active'} and serializer.validated_data['is_active'] is False
@@ -6042,6 +6084,10 @@ class AchievementViewSet(EnvelopeViewSetMixin, ModelViewSet):
             from stores.license_benefits import require_achievement_configuration
             require_achievement_configuration(account=self.request.account)
         serializer.save()
+
+    def perform_destroy(self, instance):
+        self._confirm_editor()
+        super().perform_destroy(instance)
 
 
 def _confirm_checkin_editor(account):
@@ -6061,7 +6107,7 @@ class CheckinRuleConfigView(APIView):
     def get(self, request):
         if not {'checkin:view', 'checkin:edit'}.intersection(get_account_permissions(request.account)):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
-        units = checkin_config_units()
+        units = config_coin_units()
         rule = CheckinRuleConfig.objects.filter(pk=1).first() or CheckinRuleConfig()
         return Response({'code': 0, 'data': AdminCheckinRuleSerializer(rule, context={'coin_units_per_coin': units}).data})
 
@@ -6072,7 +6118,7 @@ class CheckinRuleConfigView(APIView):
         if 'checkin:edit' not in get_user_permissions(request.account):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
         admit_wallet_write()
-        units = checkin_config_units()
+        units = config_coin_units()
         rule, _ = CheckinRuleConfig.objects.select_for_update().get_or_create(pk=1)
         _confirm_checkin_editor(request.account)
         serializer = AdminCheckinRuleSerializer(rule, data=request.data, partial=True, context={'coin_units_per_coin': units})
@@ -6099,7 +6145,7 @@ class CheckinGiftViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     def get_serializer_context(self):
         context = super().get_serializer_context()
         if not hasattr(self, '_checkin_units'):
-            self._checkin_units = checkin_config_units()
+            self._checkin_units = config_coin_units()
         context['coin_units_per_coin'] = self._checkin_units
         return context
 

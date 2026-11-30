@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from orders.models import GameCategory, Order
 from orders.tests.factories import (
@@ -883,6 +883,52 @@ class CustomerAchievementTest(APITestCase):
         item = res.data['data'][0]
         self.assertEqual(item['current'], 18000)
         self.assertTrue(item['unlocked'])
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_achievement_amounts_follow_the_store_book_and_keep_original_sales_evidence(self):
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from club_accounts.tokens import issue_account_tokens
+        from engagement.models import AchievementLicenseEvent
+        from orders.tests.factories import make_console_user
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
+        amount = make_achievement(code='ach-amount', metric=Achievement.Metric.AMOUNT, target=501)
+        count = make_achievement(code='ach-count', metric=Achievement.Metric.ORDERS, target=1)
+        order = self.confirmed_order(amount=523)
+        event = AchievementLicenseEvent.objects.get(order=order)
+        evidence = (event.metrics, event.eligible, event.sales_snapshot_hash)
+        staff = make_console_user(['achievement:view', 'achievement:edit'])
+        account = get_or_create_account_for_legacy_user(staff)
+        staff.admin_membership.account = account
+        staff.admin_membership.save(update_fields=['account'])
+        admin = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+        collection = '/api/admin/achievements/'
+        detail = f'{collection}{amount.pk}/'
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+
+        listing = admin.get(collection).data['data']
+        self.assertEqual(listing.get('coin_units_per_coin'), 100)
+        projected = admin.get(detail).data['data']
+        self.assertEqual((projected['target'], projected['coin_units_per_coin']), (5010, 100))
+        rejected = admin.patch(detail, {'target': 502}, format='json')
+        self.assertEqual((rejected.status_code, rejected.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        self.assertEqual(admin.patch(detail, {'target': 5021, 'coin_units_per_coin': 100}, format='json').status_code, 400)
+        saved = admin.patch(detail, {'target': 5020, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual((saved.status_code, saved.data['data']['target']), (200, 5020))
+        metric_only = admin.patch(detail, {'metric': Achievement.Metric.ORDERS}, format='json')
+        self.assertEqual(metric_only.status_code, 400, metric_only.data)
+        amount.refresh_from_db()
+        self.assertEqual(amount.target, 502)
+        count_row = admin.get(f'{collection}{count.pk}/').data['data']
+        self.assertEqual(count_row['target'], 1)
+
+        self.login()
+        rows = {row['code']: row for row in self.client.get(self.URL).data['data']}
+        self.assertEqual((rows[amount.code]['current'], rows[amount.code]['target'], rows[amount.code]['coin_units_per_coin']), (5230, 5020, 100))
+        self.assertEqual((rows[count.code]['current'], rows[count.code]['target']), (1, 1))
+        self.assertTrue(rows[amount.code]['unlocked'] and rows[count.code]['unlocked'])
+        event.refresh_from_db()
+        self.assertEqual((event.metrics, event.eligible, event.sales_snapshot_hash), evidence)
 
     def test_unconfirmed_orders_are_not_counted(self):
         make_achievement(metric=Achievement.Metric.ORDERS, target=1)

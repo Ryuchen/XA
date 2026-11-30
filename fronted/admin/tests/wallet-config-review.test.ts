@@ -31,6 +31,9 @@ test("wallet configuration refusals clear the pending marker for retry", async (
     ["/admin/checkin-gifts/13/", 503, "WALLET_BOOK_WRITE_PAUSED"],
     ["/admin/config/provider-pass", 409, "CONFIG_CHANGED"],
     ["/admin/recharge-packages/16/", 409, "WALLET_UNIT_CHANGED"],
+    ["/admin/achievements/17/", 409, "WALLET_UNIT_CHANGED"],
+    ["/admin/club-rewards/18/", 409, "WALLET_UNIT_CHANGED"],
+    ["/admin/lotteries/19/configure/", 503, "WALLET_BOOK_WRITE_PAUSED"],
   ] as const
   for (const [path, status, errorCode] of cases) {
     await assert.rejects(trackReview(path, descriptor, undefined, async () => {
