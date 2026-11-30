@@ -384,21 +384,26 @@ def legacy_addon_deposit_pair(order, manifest, income, segment_ids, *, remark):
     return legacy_earnings_deposit_pair(order, income, segment_ids, cutoff=cutoff)
 
 
-def legacy_earnings_deposit_pair(order, income, segment_ids, *, cutoff):
+def legacy_earnings_deposit_pair(order, income, segment_ids, *, cutoff, after_repayment=None):
     from .segment_settlement import _store_wallet_matches, _valid_tx
 
     account_id = income.wallet.account_id
-    debit = income.wallet.transactions.filter(pk__gt=income.pk).order_by('pk').first()
+    wallet_entry = after_repayment.provider_transaction if after_repayment else income
+    store_entry = after_repayment.store_transaction if after_repayment else None
+    previous = store_entry or income
+    debit = income.wallet.transactions.filter(pk__gt=wallet_entry.pk).order_by('pk').first()
     if not debit or debit.order_id != order.pk or debit.tx_type != Transaction.TxType.DEPOSIT:
         return None, None
+    net_income = wallet_entry.balance_after - income.balance_before
     credit = Transaction.objects.filter(deposit_pair=debit).select_related('wallet__user').first()
     cycles = set(OrderParticipationSegment.objects.filter(pk__in=segment_ids, attribution__order=order,
         provider_account_id=account_id).values_list('provider_business_cycle', flat=True))
     cycle = debit.deposit_business_cycle
     if (not cycle or cycles != {cycle} or not credit or not _store_wallet_matches(credit, cutover=True)
-            or not debit.pk < credit.pk or not income.created_at <= debit.created_at <= credit.created_at < cutoff
-            or debit.deposit_pair_id or debit.balance_before != income.balance_after
-            or not 0 < -debit.amount <= income.amount * order.service_deposit_percent // 100
+            or not previous.pk < debit.pk < credit.pk or not previous.created_at <= debit.created_at <= credit.created_at < cutoff
+            or debit.deposit_pair_id or debit.balance_before != wallet_entry.balance_after
+            or (store_entry and (store_entry.wallet_id != credit.wallet_id or store_entry.balance_after != credit.balance_before))
+            or not 0 < -debit.amount <= net_income * order.service_deposit_percent // 100
             or not _valid_tx(debit, order=order, account_id=account_id, amount=debit.amount, kind=Transaction.TxType.DEPOSIT)
             or not _valid_tx(credit, order=order, account_id=None, amount=-debit.amount, kind=Transaction.TxType.DEPOSIT_INCOME)
             or any(tx.deposit_owner_id != account_id or tx.deposit_business_cycle != cycle for tx in (debit, credit))):

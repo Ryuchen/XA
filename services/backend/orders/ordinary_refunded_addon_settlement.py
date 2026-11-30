@@ -267,6 +267,8 @@ def _capture_cutover(order, evidence, people, now):
 
 
 def _pre_cutover_deposits(order, execution, person, cutover):
+    from itertools import pairwise
+
     from django.db.models import Q
     from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction
     from .segment_wallet_cutover import legacy_earnings_deposit_pair
@@ -276,29 +278,36 @@ def _pre_cutover_deposits(order, execution, person, cutover):
     sources = [person, *addons.select_related('income_transaction__wallet')]
     account_id = person.segment.provider_account_id
     pairs = []
+    wallet_balance = None
     for source in sources:
         tx = source.income_transaction
         if not tx:
             continue
         if not source.settled_at <= tx.created_at < paused_at or IncomeHold.objects.filter(income_transaction=tx).exists():
             raise SettlementError('换算前陪玩的实际到账时点或冻结状态待核对')
+        if wallet_balance is not None and tx.balance_before != wallet_balance:
+            raise SettlementError('换算前陪玩的收益余额待核对')
         application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=tx).first()
         if application and (application.account_id != account_id
                 or application.profile.account_id != account_id or application.profile.user_id != tx.wallet.user_id
                 or application.available_amount != tx.amount
                 or not tx.created_at <= application.created_at < paused_at):
             raise SettlementError('换算前陪玩的押金补差凭证待核对')
+        last_repayment = None
         if application and application.applied_amount:
-            pairs.extend(_pre_cutover_gap_repayments(person, application, cutover))
-            continue
-        if application and application.repayments.exists():
+            repayments, last_repayment = _pre_cutover_gap_repayments(person, application, cutover)
+            pairs.extend(repayments)
+        elif application and application.repayments.exists():
             raise SettlementError('换算前陪玩的押金补差凭证待核对')
-        debit, credit = legacy_earnings_deposit_pair(order, tx, [person.segment_id], cutoff=paused_at)
+        debit, credit = legacy_earnings_deposit_pair(order, tx, [person.segment_id], cutoff=paused_at,
+                                                     after_repayment=last_repayment)
         if debit:
             if (not debit.remark.startswith(f'订单净收益抵扣押金（{order.service_deposit_percent}%，应缴')
                     or credit.remark != '订单净收益抵扣押金'):
                 raise SettlementError('换算前陪玩的普通单抵用途待核对')
             pairs.append([tx.pk, debit.pk, credit.pk, -debit.amount])
+        wallet_entry = debit or (last_repayment.provider_transaction if last_repayment else tx)
+        wallet_balance = wallet_entry.balance_after
     observed = order.transactions.filter(tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
     observed = observed.filter(Q(wallet__account_id=account_id) | Q(deposit_owner_id=account_id)
                                | Q(deposit_pair__wallet__account_id=account_id))
@@ -306,8 +315,12 @@ def _pre_cutover_deposits(order, execution, person, cutover):
     original_refund_debits = execution.shares.filter(account_id=account_id, deposit_deficit__source_kind='DIRECT'
         ).values('deposit_deficit__source_store_transaction_id')
     observed = observed.exclude(pk__in=original_refund_debits)
-    if set(observed.values_list('pk', flat=True)) != {pk for pair in pairs for pk in pair[1:3]}:
+    balances = {pk: (before, after) for pk, before, after in observed.values_list('pk', 'balance_before', 'balance_after')}
+    if set(balances) != {pk for pair in pairs for pk in pair[1:3]}:
         raise SettlementError('换算前陪玩存在未归属的押金流水')
+    if any(earlier >= later or balances[earlier][1] != balances[later][0]
+           for earlier, later in pairwise(pair[2] for pair in pairs)):
+        raise SettlementError('换算前陪玩的门店押金流水余额待核对')
     return pairs
 
 
@@ -428,7 +441,7 @@ def _pre_cutover_gap_repayments(person, application, cutover):
             raise ValueError('原押金补回合计与收益不一致')
     except (ValidationError, ValueError, TypeError) as exc:
         raise SettlementError(error) from exc
-    return pairs
+    return pairs, rows[-1]
 
 
 def _verify_prior_deposit_inventory(person, deposits):
@@ -450,8 +463,8 @@ def _verify_prior_deposit_inventory(person, deposits):
             or not store_wallet or store_wallet.coin_units_per_coin != COIN_HUNDREDTHS):
         raise SettlementError('换算前陪玩的押金账号或周期待核对')
     try:
-        if any(len(pair) > 4 for pair in deposits):
-            if profile.deposit_mode != 'CASH':
+        if profile.deposit_mode != 'EARNINGS' and any(len(pair) > 4 for pair in deposits):
+            if profile.deposit_mode != 'CASH' or any(len(pair) == 4 for pair in deposits):
                 raise ValueError('原退款补差及普通收益抵扣的合并押金待核对')
             verify_cash_deposit_balance(profile, wallet, store_wallet)
         else:
