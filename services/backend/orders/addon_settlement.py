@@ -71,7 +71,8 @@ def settlement_facts(main, combined):
             combined.store_income_units)
 
 
-def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None, legacy_posting_units=LEGACY_COIN_UNITS):
+def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None, legacy_posting_units=LEGACY_COIN_UNITS,
+                         pre_cutover_segment_id=None):
     """Already posted earnings must still equal the current payment facts."""
     expected = {(part.payment_id, part.segment_id): part for part in parts}
     query = settlement.addon_settlements.select_for_update().select_related(
@@ -86,7 +87,9 @@ def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None,
             raise SettlementError('已结算加购缺少原付款和履约段')
         native = part.wallet_income is not None
         amount = part.wallet_income if native else part.provider_income_units
-        units = COIN_HUNDREDTHS if native else legacy_posting_units
+        units = LEGACY_COIN_UNITS if row.segment_id == pre_cutover_segment_id else legacy_posting_units
+        if native:
+            units = COIN_HUNDREDTHS
         credit_amount = amount if native else convert_coin_units(amount, LEGACY_COIN_UNITS, units)
         if (row.amount != amount or row.report_id not in main_by_report
                 or row.report.order_id != order.pk or row.report.provider_account_id != part.provider_account_id

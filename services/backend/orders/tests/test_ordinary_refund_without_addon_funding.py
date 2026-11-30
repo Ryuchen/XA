@@ -519,7 +519,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 achievement_vip_disabled=False, concurrent_refund=False, expect_rejected=False,
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
-                                verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10):
+                                verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10,
+                                cutover_after_first=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1082,7 +1083,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                         handover_id=change['id'], account=second_account).accepted)
                     self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=change['id']).exists())
                 response = self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))
-                if settlement_wallet_units == 100:
+                if settlement_wallet_units == 100 and not cutover_after_first:
                     self.assertEqual((response['coin_units_per_coin'], response['retained_basis_raw']), (100, 4000))
                 if user != second:
                     self.assertEqual(response['status'], 'PENDING')
@@ -1212,7 +1213,9 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     with transaction.atomic():
                         verify_run(release)
                 report.refresh_from_db()
-                if settlement_wallet_units == 100:
+                if cutover_after_first:
+                    cutover_after_first(order_id, addon_payment, report)
+                elif settlement_wallet_units == 100:
                     from orders.models import OrderAddonSettlement
                     from orders.settlement import SettlementError
                     from users.models import EscortProfile

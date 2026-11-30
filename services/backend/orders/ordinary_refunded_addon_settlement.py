@@ -158,8 +158,13 @@ def _verified_cutover_at(receipt, execution):
 def _converted_at(order, evidence):
     if not evidence or not evidence.wallet_cutover_id:
         return None
-    if not _handover_for_cutover(order, evidence.execution):
+    handover = _handover_for_cutover(order, evidence.execution)
+    if not handover:
         raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
+    prior = evidence.pre_cutover_person
+    if prior and (prior.settlement_id != evidence.settlement_id or not handover.accepted_at
+            or not handover.accepted_at <= prior.settled_at < evidence.wallet_cutover.created_at):
+        raise SettlementError('普通退款及加购的换算前到账凭证待核对')
     return _verified_cutover_at(evidence.wallet_cutover, evidence.execution)
 
 
@@ -230,7 +235,7 @@ def verify_converted_handover_submission(order, payment, *, target, proposal=Non
         raise ValidationError('原扣退、钱包换算或两席现金押金待核对') from exc
 
 
-def _capture_cutover(order, settlement, evidence, now):
+def _capture_cutover(order, evidence, people, now):
     from django.core.exceptions import ValidationError as DjangoValidationError
     from wallet.models import new_wallet_coin_units
     from .ordinary_refunded_team_handover import verify_legacy_vote
@@ -240,18 +245,41 @@ def _capture_cutover(order, settlement, evidence, now):
     handover = _handover_for_cutover(order, evidence.execution)
     if not handover:
         return None
-    if settlement.persons.exists() or settlement.addon_settlements.exists():
-        raise SettlementError('普通退款及加购结算已有原单位到账')
+    if len(people) > 1:
+        raise SettlementError('普通退款及加购结算已有多席原单位到账')
     try:
         verify_legacy_vote(order, handover.payment, handover, evidence.execution.refund_id)
     except (DjangoValidationError, PointsFundingPlanError, ValidationError) as exc:
         raise SettlementError('普通退款及加购的原扣退和接替凭证待核对') from exc
     evidence.wallet_cutover = _completed_wallet_cutover()
+    if people:
+        evidence.pre_cutover_person = people[0]
     converted_at = _converted_at(order, evidence)
     if now < converted_at:
         raise SettlementError('普通退款及加购的到账时点早于钱包换算恢复')
-    evidence.save(update_fields=['wallet_cutover', 'updated_at'])
+    evidence.save(update_fields=['wallet_cutover', 'pre_cutover_person', 'updated_at'])
     return converted_at
+
+
+def _verify_pre_cutover_income(tx, *, settled_at, paused_at):
+    from django.db.models import Q
+    from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction
+
+    if not tx:
+        return
+    if not settled_at <= tx.created_at < paused_at or IncomeHold.objects.filter(income_transaction=tx).exists():
+        raise SettlementError('换算前陪玩的实际到账时点或冻结状态待核对')
+    application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=tx).first()
+    if application and (application.account_id != tx.wallet.account_id
+            or application.profile.account_id != tx.wallet.account_id or application.profile.user_id != tx.wallet.user_id
+            or application.available_amount != tx.amount or application.applied_amount or application.repayments.exists()
+            or not tx.created_at <= application.created_at < paused_at):
+        raise SettlementError('换算前陪玩的押金补差凭证待核对')
+    if tx.order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+            Q(wallet_id=tx.wallet_id, tx_type=Transaction.TxType.DEPOSIT, amount__lt=0)
+            | Q(deposit_owner_id=tx.wallet.account_id, tx_type=Transaction.TxType.DEPOSIT_INCOME, amount__gt=0)
+    ).exists():
+        raise SettlementError('换算前陪玩的收益已抵扣押金')
 
 
 def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=None):
@@ -266,6 +294,8 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
     evidence = getattr(settlement, 'ordinary_refund_addon_evidence', None)
     converted_at = _converted_at(order, evidence)
     units = COIN_HUNDREDTHS if converted_at else LEGACY_COIN_UNITS
+    prior = evidence.pre_cutover_person if converted_at else None
+    prior_segment_id = prior.segment_id if prior else None
     expected = {row['segment_id']: row for row in economics['people']}
     person_query = settlement.persons.select_for_update().select_related(
         'segment', 'report', 'income_transaction__wallet').order_by('pk')
@@ -274,6 +304,8 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
     people = list(person_query)
     assignments = {row.pk: row for row in order.providers.select_for_update()}
     for person in people:
+        posted_before_cutover = bool(prior and person.pk == prior.pk)
+        person_units = LEGACY_COIN_UNITS if posted_before_cutover else units
         fact = expected.get(person.segment_id)
         assignment = assignments.get(fact['assignment_id']) if fact else None
         report = person.report
@@ -285,7 +317,8 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
         if (not fact or not assignment or person.amount != fact['main_income']
                 or assignment.provider_account_id != fact['account_id'] or assignment.provider_id != fact['user_id']
                 or assignment.settled_at != person.settled_at or not start or person.settled_at < order.completed_at
-                or person.settled_at > timezone.now() or (converted_at and person.settled_at < converted_at)
+                or person.settled_at > timezone.now()
+                or (converted_at and not posted_before_cutover and person.settled_at < converted_at)
                 or person.settled_at < start + timedelta(hours=order.service_aftersale_hours)
                 or report.order_id != order.pk or report.provider_account_id != fact['account_id']
                 or report.provider_id != fact['user_id'] or report.status != ProviderReport.Status.APPROVED
@@ -311,8 +344,12 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
         if (len(credits) != (1 if person.amount else 0) or (credits and
                 (credits[0].pk != person.income_transaction_id or (converted_at and credits[0].created_at < person.settled_at)))):
             raise SettlementError('普通退款已结算陪玩的主单流水异常')
-        _check_credit(person.income_transaction, order=order, amount=convert_coin_units(person.amount, LEGACY_COIN_UNITS, units),
-                      account_id=fact['account_id'], user_id=fact['user_id'], units=units)
+        _check_credit(person.income_transaction, order=order,
+                      amount=convert_coin_units(person.amount, LEGACY_COIN_UNITS, person_units),
+                      account_id=fact['account_id'], user_id=fact['user_id'], units=person_units)
+        if posted_before_cutover:
+            _verify_pre_cutover_income(person.income_transaction,
+                                       settled_at=person.settled_at, paused_at=evidence.wallet_cutover.created_at)
         from wallet.models import RefundDepositRecoveryPermit
         permit = RefundDepositRecoveryPermit.objects.filter(zero_ordinary_addon_person=person).first()
         if permit and (person.amount or person.income_transaction_id or permit.account_id != fact['account_id']
@@ -323,7 +360,8 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
                 or settlement.addon_settlements.filter(segment_id=person.segment_id).exclude(amount=0).exists()):
             raise SettlementError('普通退款及加购的零收益补差凭证异常')
     parts = _parts(economics)
-    paid = verify_addon_records(order, settlement, parts, people, segment_ids=segment_ids, legacy_posting_units=units)
+    paid = verify_addon_records(order, settlement, parts, people, segment_ids=segment_ids,
+                                legacy_posting_units=units, pre_cutover_segment_id=prior_segment_id)
     expected_addons = {(part.payment_id, part.segment_id) for part in parts
                        if part.segment_id in {person.segment_id for person in people}}
     if paid != expected_addons:
@@ -337,12 +375,18 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
         if tx and (tx.wallet.user_id != by_segment[row.segment_id]['user_id']
                    or tx.reversal_of_id or tx.reversals.exists()):
             raise SettlementError('普通退款已结算陪玩的加购收益流水异常')
+        if row.segment_id == prior_segment_id:
+            _verify_pre_cutover_income(tx, settled_at=row.settled_at, paused_at=evidence.wallet_cutover.created_at)
     if converted_at and segment_ids is None:
-        postings = order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
-            remark__startswith=f'订单收入：{order.order_no} 加购 ')
+        postings = order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS)
         recorded = {row.income_transaction_id for row in addon_query if row.income_transaction_id}
+        recorded.update(person.income_transaction_id for person in people if person.income_transaction_id)
+        if order.settled_at and settlement.inviter_transaction_id:
+            recorded.add(settlement.inviter_transaction_id)
         if set(postings.values_list('pk', flat=True)) != recorded:
-            raise SettlementError('普通退款发现未关联或重复加购收益流水')
+            raise SettlementError('普通退款发现未关联或重复收益流水')
+        if not order.settled_at and order.transactions.filter(tx_type='SHOP_INCOME', status='SUCCESS').exists():
+            raise SettlementError('普通退款发现提前写入的门店收益流水')
     return people
 
 
@@ -633,7 +677,7 @@ def settle_due_locked(order, *, trace_id=None):
                 or report.payout_amount != assignment.provider_income or missing_report_evidence(report)):
             raise SettlementError('普通退款待结算陪玩的报单凭证待核对')
         eligible.append((fact, assignment, snapshot, report, share))
-    converted_at = _capture_cutover(order, settlement, evidence, now) if eligible else _converted_at(order, evidence)
+    converted_at = _capture_cutover(order, evidence, people, now) if eligible else _converted_at(order, evidence)
     units = COIN_HUNDREDTHS if converted_at else LEGACY_COIN_UNITS
     profile_facts = [item[0] for item in eligible]
     if converted_at and eligible:

@@ -1720,7 +1720,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_ordinary_handover_after_main_refund_settles_into_converted_wallets_in_two_stores(self):
         self._exercise_ordinary_addon_cutover(handover=True, settle_after_cutover=True)
 
-    def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False):
+    def test_ordinary_handover_settles_remaining_seat_after_wallet_cutover_in_two_stores(self):
+        self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True)
+
+    def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False, cutover_after_first=False):
+        from datetime import timedelta
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
         from uuid import uuid4
@@ -1858,6 +1862,54 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         return created
                     return fixture.client.post(path, body, format='json')
 
+        def convert_between_seats(order_id, payment_id, report):
+            from engagement.confirmation import process_order
+            from orders.models import Order, OrderAddonSettlement
+            from orders.settlement import SettlementError
+            from wallet.models import RefundDepositIncomeApplication
+
+            order = Order.objects.get(pk=order_id)
+            due = report.submitted_at + timedelta(hours=order.service_freeze_hours, seconds=1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True):
+                with patch('django.utils.timezone.now', return_value=due):
+                    process_order(order_id)
+                order.refresh_from_db()
+                self.assertIsNone(order.settled_at)
+                first = order.points_settlement.persons.get()
+                addon = OrderAddonSettlement.objects.get(payment_id=payment_id)
+                self.assertEqual((first.income_transaction.amount, first.income_transaction.coin_units_per_coin,
+                                  addon.income_transaction.amount, addon.income_transaction.coin_units_per_coin),
+                                 (7000, 10, 320, 10))
+                with patch('django.utils.timezone.now', return_value=due + timedelta(minutes=1)):
+                    pause = 'ordinary-handover-between-seats'
+                    self.assertTrue(pause_wallet_writes(pause))
+                    self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                    self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+                self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(
+                    pk=first.income_transaction.wallet_id), (73200, 100))
+                transactions = order.transactions.order_by('pk').values_list('pk', flat=True)
+                original_ids = list(transactions)
+                addon_credit = addon.income_transaction
+                with patch('django.utils.timezone.now', return_value=due + timedelta(hours=4)):
+                    with transaction.atomic(using=store.database_alias):
+                        order.transactions.filter(pk=addon_credit.pk).update(
+                            coin_units_per_coin=100, amount=addon_credit.amount * 10,
+                            balance_before=addon_credit.balance_before * 10,
+                            balance_after=addon_credit.balance_after * 10)
+                        with self.assertRaisesMessage(SettlementError, '加购收益流水待核对'):
+                            process_order(order_id)
+                        self.assertEqual(list(transactions.all()), original_ids)
+                        transaction.set_rollback(True, using=store.database_alias)
+                    with transaction.atomic(using=store.database_alias):
+                        application = RefundDepositIncomeApplication.objects.get(source_transaction=addon_credit)
+                        RefundDepositIncomeApplication.objects.filter(pk=application.pk).update(
+                            available_amount=application.available_amount + 1)
+                        with self.assertRaisesMessage(SettlementError, '换算前陪玩的押金补差凭证待核对'):
+                            process_order(order_id)
+                        self.assertEqual(list(transactions.all()), original_ids)
+                        self.assertIsNone(order.points_settlement.ordinary_refund_addon_evidence.wallet_cutover_id)
+                        transaction.set_rollback(True, using=store.database_alias)
+
         def replay_handover(handover_id, actors, staff_path, body):
             expected_unit, expected_retained = (100, 4000) if settle_after_cutover else (10, 400)
             if settle_after_cutover:
@@ -1881,11 +1933,23 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(evidence.wallet_cutover_id, 'ordinary-handover-create-pause')
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(
                     account_id=order.inviter_account_id, source_key=f'negotiation-referral:{evidence.execution_id}'), (57000, 100))
+            if cutover_after_first:
+                self.assertEqual(sorted(order.transactions.filter(tx_type='INCOME').values_list('amount', 'coin_units_per_coin')),
+                                 [(320, 10), (3600, 100), (7000, 10), (57000, 100), (60000, 100)])
+                self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+                evidence = order.points_settlement.ordinary_refund_addon_evidence
+                self.assertEqual(evidence.wallet_cutover_id, 'ordinary-handover-between-seats')
+                self.assertEqual(evidence.pre_cutover_person.income_transaction_id,
+                                 order.transactions.get(tx_type='INCOME', amount=7000, coin_units_per_coin=10).pk)
+                self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(
+                    account_id=order.inviter_account_id, source_key=f'negotiation-referral:{evidence.execution_id}'),
+                    (57000, 100))
             WalletBookWriteGate.objects.get_or_create(pk=1)
             with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
                 pause = f'ordinary-handover-cutover-{record.pk}'
                 self.assertTrue(pause_wallet_writes(pause))
-                self.assertEqual(convert_live_wallets(pause_request_id=pause)['changed'], not settle_after_cutover)
+                self.assertEqual(convert_live_wallets(pause_request_id=pause)['changed'],
+                                 not (settle_after_cutover or cutover_after_first))
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
                     fixture.login(fixture.admin)
@@ -1953,7 +2017,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
                     verify_handover_cutover=replay_handover if handover else None,
                     verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance,
-                    settlement_wallet_units=100 if settle_after_cutover else 10)
+                    settlement_wallet_units=100 if settle_after_cutover or cutover_after_first else 10,
+                    cutover_after_first=convert_between_seats if cutover_after_first else None)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
         from tempfile import TemporaryDirectory

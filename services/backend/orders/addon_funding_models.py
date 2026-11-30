@@ -107,8 +107,15 @@ class OrderOrdinaryRefundAddonSettlementEvidence(models.Model):
                                                 related_name='+', null=True, blank=True)
     wallet_cutover = models.ForeignKey('wallet.WalletBookPause', on_delete=models.PROTECT,
                                       related_name='+', null=True, blank=True, editable=False)
+    pre_cutover_person = models.ForeignKey('orders.OrderPointsSettlementPerson', on_delete=models.PROTECT,
+                                           related_name='+', null=True, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=models.Q(pre_cutover_person__isnull=True) | models.Q(wallet_cutover__isnull=False),
+            name='ordinary_addon_prior_requires_cutover')]
 
 
 class OrderSegmentAddonSettlement(models.Model):
