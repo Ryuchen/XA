@@ -112,7 +112,8 @@ def verify_recovery(execution, shares):
         if ((execution.termination_processed_at and posted_at > execution.termination_processed_at)
                 or (share.settled_at and posted_at > share.settled_at)):
             raise ValidationError('双陪退款的逐席扣款时点待核对')
-    if (refund.recovered_amount != sum(term['additional_units'] for term in terms.values())
+    if (refund.recovered_coin_units_per_coin != COIN_HUNDREDTHS
+            or refund.recovered_amount != sum(term['additional_units'] for term in terms.values())
             or deficit_ids != set(refund.deposit_deficits.values_list('pk', flat=True))
             or (effects.get(CASH_DEPOSIT_RECOVERY_VERSION) != 1 if deficit_ids else CASH_DEPOSIT_RECOVERY_VERSION in effects)):
         raise ValidationError('双陪退款的实际追回或押金范围待核对')

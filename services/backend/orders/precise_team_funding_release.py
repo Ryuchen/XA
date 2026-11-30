@@ -106,9 +106,12 @@ def _facts(execution, earlier):
         if original != basis:
             raise ValidationError('双陪原到账或补资凭证待核对')
         if previous_paid_seat(basis):
+            from .precise_team_recovery import verify_recovery
+
             shares = list(execution.shares.select_related('assignment', 'settled_report', 'income_transaction__wallet')[:2])
             if len(shares) != 1 or shares[0].account_id != basis['scope']:
                 raise ValidationError('双陪本轮承担席位待核对')
+            verify_recovery(execution, shares)
             verify_linked_payout(order, execution, shares[0], earliest=execution.termination_processed_at,
                                  finalized_at=execution.finalized_at)
     else:

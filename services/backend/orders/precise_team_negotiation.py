@@ -392,7 +392,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 'retained_income': sum(row['retained_units'] for row in provider_terms),
                 'refund_hundredths': returned, **revision}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
-    if not affected or (not staff or prior_paid or previous_paid) and returned > affected['income']:
+    if not affected or (not staff or prior_paid) and returned > affected['income']:
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     if staff:
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
