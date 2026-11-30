@@ -1729,6 +1729,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_two_ordinary_addons_with_separate_handovers_settle_after_wallet_cutover(self):
         self._exercise_ordinary_addon_cutover(handover=True, both_handovers=True)
 
+    def test_two_separate_ordinary_handovers_keep_paid_first_seat_across_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, both_handovers=True, cutover_after_first=True)
+
     def test_pending_second_ordinary_addon_handover_resumes_after_wallet_cutover(self):
         self._exercise_ordinary_addon_cutover(handover=True, both_handovers=True, pending_at_cutover=True)
 
@@ -1995,7 +1998,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((first.income_transaction.amount, first.income_transaction.coin_units_per_coin,
                                   addon.income_transaction.amount, addon.income_transaction.coin_units_per_coin),
                                  (7000, 10, 320, 10))
-                first_balance = 8120 if mixed_addons else 7320
+                first_balance = 8120 if mixed_addons else 7640 if both_handovers else 7320
+                if both_handovers:
+                    self.assertCountEqual(OrderAddonSettlement.objects.filter(payment__intent__order=order)
+                        .values_list('income_transaction__amount', 'income_transaction__coin_units_per_coin'),
+                        [(320, 10), (320, 10)])
                 repaid = 0
                 if gaps:
                     main_application = RefundDepositIncomeApplication.objects.get(source_transaction=first.income_transaction)
@@ -2281,6 +2288,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 expected = [(320, 10), (3600, 100), (7000, 10), (57000, 100), (60000, 100)]
                 if mixed_addons:
                     expected.append((800, 10))
+                if both_handovers:
+                    expected.extend([(320, 10), (3600, 100)])
                 self.assertEqual(sorted(order.transactions.filter(tx_type='INCOME').values_list('amount', 'coin_units_per_coin')),
                                  sorted(expected))
                 self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
