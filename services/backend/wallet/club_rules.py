@@ -2,6 +2,7 @@
 import json
 
 from .models import SystemConfig
+from .money import LEGACY_COIN_UNITS, convert_coin_units
 
 DEPOSIT_PERCENT_KEY = 'provider_deposit_income_percent'
 DEPOSIT_TARGET_KEY = 'provider_deposit_targets'
@@ -75,3 +76,17 @@ def deposit_rules():
         'deposit_percent': percent, 'settlement_percent': 100 - percent,
         **service_clock_overview(),
     }
+
+
+def deposit_targets_in_units(values, units):
+    if units == LEGACY_COIN_UNITS:
+        return values
+    return {**values, 'coin_units_per_coin': units,
+            'cash_target': convert_coin_units(values['cash_target'], LEGACY_COIN_UNITS, units),
+            'earnings_target': convert_coin_units(values['earnings_target'], LEGACY_COIN_UNITS, units)}
+
+
+def deposit_rules_for_api():
+    from orders.amount_contract import order_amount_units
+
+    return deposit_targets_in_units(deposit_rules(), order_amount_units())

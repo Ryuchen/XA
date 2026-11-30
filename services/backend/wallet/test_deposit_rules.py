@@ -139,6 +139,27 @@ class DepositRatioTests(APITestCase):
         self.assertEqual(response.data['data']['deposit_percent'],60)
         self.assertFalse(any('secret' in key for key in response.data['data']))
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_store_settings_and_public_rules_share_the_new_book_unit(self):
+        from wallet.club_rules import deposit_target
+        from wallet.models import WALLET_COIN_UNITS_KEY
+
+        self.admin(['deposit_rule:view', 'deposit_rule:edit'])
+        initial = self.client.get('/api/admin/config/deposit-rules').data['data']
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        path = '/api/admin/config/deposit-targets'
+        payload = {'cash_target': 400010, 'earnings_target': 800020, 'expected_version': initial['version'],
+                   'coin_units_per_coin': 100}
+        invalid = self.client.put(path, {**payload, 'earnings_target': 800021}, format='json')
+        self.assertEqual(invalid.status_code, 400, invalid.data)
+        saved = self.client.put(path, payload, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual((saved.data['data']['cash_target'], saved.data['data']['earnings_target']), (400010, 800020))
+        current = self.client.get('/api/provider-registration/rules/').data['data']
+        self.assertEqual((current['cash_target'], current['earnings_target'], current['coin_units_per_coin']),
+                         (400010, 800020, 100))
+        self.assertEqual((deposit_target('CASH'), deposit_target('EARNINGS')), (40001, 80002))
+
 
 class DepositRulePermissionMigrationTests(APITestCase):
     def test_existing_full_owners_gain_new_features_without_expanding_other_staff(self):

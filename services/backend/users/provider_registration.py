@@ -28,7 +28,7 @@ from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, ProviderRegistration
 from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule, RecruitmentResult
-from wallet.club_rules import deposit_target, deposit_rules
+from wallet.club_rules import deposit_target, deposit_rules_for_api
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 IMAGE_FIELDS = ('id_front', 'id_back', 'deposit_proof')
@@ -404,4 +404,4 @@ class PublicRegistrationRulesView(APIView):
         rules = RecruitmentPositionRule.current_rules().filter(accepting=True).select_related('position')
         positions = [{'code': rule.position.code, 'title': rule.title, 'version': rule.version}
                      for rule in rules.order_by('position__code')]
-        return Response({'code': 0, 'data': {**deposit_rules(), 'recruitment_positions': positions}})
+        return Response({'code': 0, 'data': {**deposit_rules_for_api(), 'recruitment_positions': positions}})

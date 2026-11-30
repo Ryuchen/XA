@@ -13,7 +13,7 @@ import {
   UserRoundPlus,
   WalletCards,
 } from "lucide-react"
-import { persistSession, useSession, getSession, formatRmb, SkipLink } from "@xa/shared"
+import { persistSession, useSession, getSession, formatRmb, SkipLink, type CoinUnitsPerCoin } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -395,6 +395,7 @@ export function LoginPage() {
 type Rules = {
   cash_target: number
   earnings_target: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   earnings_multiplier: number
   deposit_percent: number
   settlement_percent: number
@@ -706,7 +707,7 @@ export function RegisterPage() {
                                   {selected && <span className="size-2 rounded-full bg-primary" />}
                                 </span>
                               </span>
-                              <strong className="mt-3 block text-xl font-semibold">¥{formatRmb(option.amount)}</strong>
+                              <strong className="mt-3 block text-xl font-semibold">¥{formatRmb(option.amount, rules.data?.coin_units_per_coin)}</strong>
                               <span className="mt-2 block text-xs leading-5 text-muted-foreground">{option.description}</span>
                             </button>
                           )

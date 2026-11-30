@@ -48,7 +48,7 @@ import DefaultCommission from "@/components/CommissionEditor"
 import PrivateImage from "@/components/PrivateImage"
 import { request, requestId, reviewedFundRequest } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseWithdrawRuleAmount, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseRuleCoinAmount, xaCoinToAmount } from "@/lib/format"
 import { PAYEE_METHOD, TX_TYPE } from "@/lib/dict"
 import { reportPayoutDisplay, reportSettlementLabel } from "@/lib/reports"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
@@ -947,8 +947,8 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
       onClose={onClose}
       disabled={!result.data || result.loading || !!result.error}
       onSubmit={async () => {
-        const minAmount = parseWithdrawRuleAmount(form.min_amount, units)
-        const threshold = parseWithdrawRuleAmount(form.balance_threshold, units)
+        const minAmount = parseRuleCoinAmount(form.min_amount, units)
+        const threshold = parseRuleCoinAmount(form.balance_threshold, units)
         if (
           minAmount == null || threshold == null ||
           !Number.isInteger(form.tax_rate) ||

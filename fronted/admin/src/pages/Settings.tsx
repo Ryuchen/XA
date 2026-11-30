@@ -3,7 +3,7 @@ import { UsersRound, KeyRound, History, ShieldCheck, Store, FileClock } from "@/
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import { FinancialHeader as PageHeader, FinancialSection, FinancialStats } from "./Financials"
-import { coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, coinText, coinUnit, formatRmb, type CoinUnitsPerCoin } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { useEffect, useRef, useState } from "react"
 import { parseRmbFen } from "@xa/shared"
@@ -47,7 +47,7 @@ import {
 import { request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, DataValue, PageDataContext, ReadErrorNotice } from "@/components/page-data-state"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseDepositTarget, xaCoinToAmount } from "@/lib/format"
 
 export function MembersPage() {
   const auth = useAdminAuth()
@@ -707,7 +707,6 @@ export function AuditPage() {
 }
 
 export function DepositRulesPage() {
-  const showTarget = amountToXaCoin
   const auth = useAdminAuth()
   const result = useLoad(
     async () => (await request({ url: "/config/deposit-rules" })).data
@@ -717,6 +716,9 @@ export function DepositRulesPage() {
   const [earningsTarget, setEarningsTarget] = useState("")
   const [targetsConfirming, setTargetsConfirming] = useState(false)
   const [needsRefresh, setNeedsRefresh] = useState(false)
+  const units: CoinUnitsPerCoin = result.data?.coin_units_per_coin ?? COIN_UNIT
+  const cashRaw = parseDepositTarget(cashTarget, units)
+  const earningsRaw = parseDepositTarget(earningsTarget, units)
   const locked =
     result.loading ||
     !!result.error ||
@@ -727,11 +729,11 @@ export function DepositRulesPage() {
   useEffect(() => {
     if (result.data) {
       setPercent(result.data.deposit_percent)
-      setCashTarget(String(result.data.cash_target / 10))
-      setEarningsTarget(String(result.data.earnings_target / 10))
+      setCashTarget(formatRmb(result.data.cash_target, units))
+      setEarningsTarget(formatRmb(result.data.earnings_target, units))
       setNeedsRefresh(false)
     }
-  }, [result.data])
+  }, [result.data, units])
   return (
     <DataPageState
       loading={result.loading}
@@ -761,19 +763,19 @@ export function DepositRulesPage() {
           )}
             <section className="space-y-5">
               <FinancialStats columns={3} items={[
-                { label: "现金押金目标", value: <DataValue known={!!result.data} loading={result.loading}>{result.data ? showTarget(result.data.cash_target) : null}</DataValue>, unit: coinUnit(), note: "已保存的押金规则", icon: LockKeyhole },
-                { label: "单抵押金目标", value: <DataValue known={!!result.data} loading={result.loading}>{result.data ? showTarget(result.data.earnings_target) : null}</DataValue>, unit: coinUnit(), note: "与可结款金额分开核对", icon: ReceiptText },
+                { label: "现金押金目标", value: <DataValue known={!!result.data} loading={result.loading}>{result.data ? formatRmb(result.data.cash_target, units) : null}</DataValue>, unit: "元", note: "已保存的押金规则", icon: LockKeyhole },
+                { label: "单抵押金目标", value: <DataValue known={!!result.data} loading={result.loading}>{result.data ? formatRmb(result.data.earnings_target, units) : null}</DataValue>, unit: "元", note: "与可结款金额分开核对", icon: ReceiptText },
                 { label: "收益保护时长", value: <DataValue known={!!result.data} loading={result.loading}>{result.data?.hold_hours}</DataValue>, unit: "小时", note: "已保存的结算规则", icon: Clock3 },
               ]} />
               <FinancialSection title="门店押金目标" description="修改后按新目标核对本店陪玩，已缴押金保留。" icon={LockKeyhole}>
                 {!result.data && <DataRegion label="押金目标" loading={result.loading} hasSnapshot={false} error={result.error} retry={result.reload}>{null}</DataRegion>}
                 <div className="grid max-w-3xl grid-cols-2 gap-6">
-                  <Field field={{ key: "cash-target", label: coinText("现金押金目标（浪花）"), type: "number", min: 0.1, step: 0.1, disabled: locked }}
+                  <Field field={{ key: "cash-target", label: "现金押金目标（元）", type: "number", min: 0.01, step: 0.01, disabled: locked }}
                     value={cashTarget} onChange={(value) => setCashTarget(String(value))} />
-                  <Field field={{ key: "earnings-target", label: coinText("单抵押金目标（浪花）"), type: "number", min: 0.1, step: 0.1, disabled: locked }}
+                  <Field field={{ key: "earnings-target", label: "单抵押金目标（元）", type: "number", min: 0.01, step: 0.01, disabled: locked }}
                     value={earningsTarget} onChange={(value) => setEarningsTarget(String(value))} />
                 </div>
-                {auth.hasPerm("deposit_rule:edit") && <Button disabled={locked || !cashTarget || !earningsTarget}
+                {auth.hasPerm("deposit_rule:edit") && <Button disabled={locked || cashRaw == null || earningsRaw == null}
                   onClick={() => setTargetsConfirming(true)}>保存押金目标</Button>}
               </FinancialSection>
               <FinancialSection title="单抵净收益分配" description="修改规则不会直接改变钱包余额" icon={LockKeyhole}>
@@ -816,17 +818,14 @@ export function DepositRulesPage() {
               </FinancialSection>
             </section>
           <GiftSettlementClocks />
-          {targetsConfirming && result.data && (
+          {targetsConfirming && result.data && cashRaw != null && earningsRaw != null && (
             <MutationDialog title="确认押金目标" readOnly={locked}
-              description={coinText(`现金押金 ${showTarget(result.data.cash_target)} → ${amountToXaCoin(xaCoinToAmount(cashTarget))} 浪花，单抵押金 ${showTarget(result.data.earnings_target)} → ${amountToXaCoin(xaCoinToAmount(earningsTarget))} 浪花。以表单填写的金额保存。`)}
+              description={`现金押金 ¥${formatRmb(result.data.cash_target, units)} → ¥${formatRmb(cashRaw, units)}，单抵押金 ¥${formatRmb(result.data.earnings_target, units)} → ¥${formatRmb(earningsRaw, units)}。`}
               onClose={() => setTargetsConfirming(false)} onSubmit={async () => {
-                const cash = xaCoinToAmount(cashTarget), earnings = xaCoinToAmount(earningsTarget)
-                if (!/^\d+(?:\.\d)?$/.test(cashTarget) || !/^\d+(?:\.\d)?$/.test(earningsTarget) ||
-                    !Number.isSafeInteger(cash) || !Number.isSafeInteger(earnings) || cash <= 0 || earnings <= 0)
-                  throw new Error("请填写大于零且精度不超过 0.1 店币的押金目标。")
                 try {
                   await request({ url: "/config/deposit-targets", method: "PUT", data: {
-                    cash_target: cash, earnings_target: earnings, expected_version: result.data.version,
+                    cash_target: cashRaw, earnings_target: earningsRaw, expected_version: result.data.version,
+                    coin_units_per_coin: units,
                   } })
                 } catch (cause: any) {
                   if (!cause.status || cause.status >= 500 || [408, 409, 429].includes(cause.status)) setNeedsRefresh(true)

@@ -166,7 +166,7 @@ class SetupEvidenceTests(APITestCase):
             ('capacity', ['3 单'], '/api/admin/config/provider-capacity/', {'max_concurrent_orders': 4, 'version': 0}),
             ('settlement_clocks', ['72 小时', '72 小时'], '/api/admin/config/settlement-clocks',
              {'aftersale_hours': 48, 'income_freeze_hours': 72, 'expected_version': 0}),
-            ('deposit_targets', ['4000 浪花', '8000 浪花'], '/api/admin/config/deposit-targets',
+            ('deposit_targets', ['400.00 元', '800.00 元'], '/api/admin/config/deposit-targets',
              {'cash_target': 50000, 'earnings_target': 80000, 'expected_version': 0}),
         ]
         for key, expected, endpoint, update in cases:

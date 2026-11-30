@@ -3,15 +3,16 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { MutationDialog, Status } from "@/components/business"
-import { COIN_UNIT, type CoinUnitsPerCoin } from "@xa/shared"
-import { amountToCoinNumber, amountToXaCoin, parseWithdrawRuleAmount, xaCoinToAmount } from "@/lib/format"
+import { COIN_UNIT, formatRmb, type CoinUnitsPerCoin } from "@xa/shared"
+import { amountToCoinNumber, parseDepositTarget, parseRuleCoinAmount } from "@/lib/format"
 import { platformRequest } from "@/lib/platform-session"
 import { canCheckSetupItem, nextSetupStep, setupStatusLabels, setupStatusSummary, type SetupItem } from "@/lib/setup-checklist"
 import PlatformPointsSetup, { type PointsTerms, type PointsUsage } from "@/components/PlatformPointsSetup"
 
 type Evidence = SetupItem & { message: string; snapshot?: { fingerprint: string; fields: { label: string; value: string }[] } }
 type WithdrawalRules = { min_amount: number; balance_threshold: number | null; tax_rate: number; coin_units_per_coin?: CoinUnitsPerCoin }
-type Setup = { capability: string; store: { currency_name: string }; evidence: Evidence[]; capacity: { max_concurrent_orders: number; version: number } | null; grab_window: { window_seconds: number | null; version: number } | null; points_terms: PointsTerms | null; points_usage: PointsUsage | null; points_usage_enforcement_available: boolean; clocks?: { aftersale_hours: number; income_freeze_hours: number; version: number } | null; deposit?: { targets: { cash_target: number; earnings_target: number; version: number; deposit_percent: number }; percent_fingerprint: string; percent_state: "VALID" | "MISSING" | "INVALID" } | null; withdrawal?: { rules: WithdrawalRules; fingerprint: string }; monthly_cutover?: { configured: boolean; activated_at: string | null; available: boolean } }
+type DepositTargets = { cash_target: number; earnings_target: number; version: number; deposit_percent: number; coin_units_per_coin?: CoinUnitsPerCoin }
+type Setup = { capability: string; store: { currency_name: string }; evidence: Evidence[]; capacity: { max_concurrent_orders: number; version: number } | null; grab_window: { window_seconds: number | null; version: number } | null; points_terms: PointsTerms | null; points_usage: PointsUsage | null; points_usage_enforcement_available: boolean; clocks?: { aftersale_hours: number; income_freeze_hours: number; version: number } | null; deposit?: { targets: DepositTargets; percent_fingerprint: string; percent_state: "VALID" | "MISSING" | "INVALID" } | null; withdrawal?: { rules: WithdrawalRules; fingerprint: string }; monthly_cutover?: { configured: boolean; activated_at: string | null; available: boolean } }
 
 export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEditWithdraw, onClose }: { store: { id: number; name: string }; canEditClocks: boolean; canEditDeposit: boolean; canEditWithdraw: boolean; onClose: () => void }) {
   const [data, setData] = useState<Setup | null>(null)
@@ -47,8 +48,10 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
       setGrabSeconds(result.grab_window?.window_seconds == null ? "" : String(result.grab_window.window_seconds))
       setAftersale(result.clocks ? String(result.clocks.aftersale_hours) : "")
       setFreeze(result.clocks ? String(result.clocks.income_freeze_hours) : "")
-      setCash(result.deposit ? String(result.deposit.targets.cash_target / 10) : "")
-      setEarnings(result.deposit ? String(result.deposit.targets.earnings_target / 10) : "")
+      const depositTargets = result.deposit?.targets
+      const depositUnits = depositTargets?.coin_units_per_coin ?? COIN_UNIT
+      setCash(depositTargets ? formatRmb(depositTargets.cash_target, depositUnits) : "")
+      setEarnings(depositTargets ? formatRmb(depositTargets.earnings_target, depositUnits) : "")
       setPercent(result.deposit ? String(result.deposit.targets.deposit_percent) : "")
       const rules = result.withdrawal?.rules
       const units = rules?.coin_units_per_coin ?? COIN_UNIT
@@ -65,11 +68,14 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
   const grabWindow = data?.grab_window
   const clocks = data?.clocks
   const deposit = data?.deposit
+  const depositUnits = deposit?.targets.coin_units_per_coin ?? COIN_UNIT
+  const cashRaw = parseDepositTarget(cash, depositUnits)
+  const earningsRaw = parseDepositTarget(earnings, depositUnits)
   const withdrawal = data?.withdrawal
   const withdrawUnits = withdrawal?.rules.coin_units_per_coin ?? COIN_UNIT
   const withdrawStep = withdrawUnits === COIN_UNIT ? 0.1 : 0.01
-  const withdrawMinRaw = parseWithdrawRuleAmount(withdrawMin, withdrawUnits)
-  const withdrawThresholdRaw = parseWithdrawRuleAmount(withdrawThreshold, withdrawUnits)
+  const withdrawMinRaw = parseRuleCoinAmount(withdrawMin, withdrawUnits)
+  const withdrawThresholdRaw = parseRuleCoinAmount(withdrawThreshold, withdrawUnits)
   const editableField: Record<string, string | undefined> = {
     capacity: capacity ? "limit" : undefined,
     grab_window: grabWindow ? "grab_seconds" : undefined,
@@ -85,7 +91,6 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
     if (name) settings.current?.querySelector<HTMLInputElement>(`input[name="${name}"]`)?.focus()
   }
   const validHours = (value: string) => /^\d+$/.test(value) && Number(value) <= 8760
-  const validAmount = (value: string) => /^\d+(?:\.\d)?$/.test(value) && Number(value) > 0 && Math.round(Number(value) * 10) <= 2147483647
   const validPercent = /^\d+$/.test(percent) && Number(percent) <= 100
   const validWithdrawRate = /^\d+$/.test(withdrawRate) && Number(withdrawRate) <= 100
   return <Dialog open onOpenChange={open => { if (!open && !loading) onClose() }}><DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-4xl">
@@ -131,7 +136,7 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
       <p className="text-xs text-muted-foreground">自动抢单尚未启用，当前订单仍按现有方式分配。</p>
       <PlatformPointsSetup store={{ ...store, currency_name: data.store.currency_name }} terms={data.points_terms} usage={data.points_usage} enforcement={data.points_usage_enforcement_available} disabled={loading || blocked} onSaved={() => setRevision(value => value + 1)} onUncertain={() => setBlocked(true)} />
       {canEditClocks && <div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>售后等待（小时）</span><Input name="aftersale" type="number" min={0} max={8760} step={1} value={aftersale} disabled={loading || blocked || !clocks} onChange={event => setAftersale(event.target.value)} /></label><label className="space-y-1 text-sm"><span>收益冻结（小时）</span><Input name="freeze" type="number" min={0} max={8760} step={1} value={freeze} disabled={loading || blocked || !clocks} onChange={event => setFreeze(event.target.value)} /></label><Button disabled={loading || blocked || !clocks || !validHours(aftersale) || !validHours(freeze) || (clocks.version > 0 && Number(aftersale) === clocks.aftersale_hours && Number(freeze) === clocks.income_freeze_hours)} onClick={() => setConfirmingClocks(true)}>保存时限</Button></div>}
-      {canEditDeposit && <><div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>现金押金目标（{data.store.currency_name}）</span><Input name="cash" type="number" min={0.1} step={0.1} value={cash} disabled={loading || blocked || !deposit} onChange={event => setCash(event.target.value)} /></label><label className="space-y-1 text-sm"><span>单抵押金目标（{data.store.currency_name}）</span><Input name="earnings" type="number" min={0.1} step={0.1} value={earnings} disabled={loading || blocked || !deposit} onChange={event => setEarnings(event.target.value)} /></label><Button disabled={loading || blocked || !deposit || !validAmount(cash) || !validAmount(earnings) || (deposit.targets.version > 0 && Math.round(Number(cash)*10) === deposit.targets.cash_target && Math.round(Number(earnings)*10) === deposit.targets.earnings_target)} onClick={() => setConfirmingDeposit("targets")}>保存押金目标</Button></div><div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>单抵比例（%）</span><Input name="percent" type="number" min={0} max={100} step={1} value={percent} disabled={loading || blocked || !deposit} onChange={event => setPercent(event.target.value)} /></label><Button disabled={loading || blocked || !deposit || !validPercent} onClick={() => setConfirmingDeposit("percent")}>保存单抵比例</Button></div></>}
+      {canEditDeposit && <><div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>现金押金目标（元）</span><Input name="cash" type="number" min={0.01} step={0.01} value={cash} disabled={loading || blocked || !deposit} onChange={event => setCash(event.target.value)} /></label><label className="space-y-1 text-sm"><span>单抵押金目标（元）</span><Input name="earnings" type="number" min={0.01} step={0.01} value={earnings} disabled={loading || blocked || !deposit} onChange={event => setEarnings(event.target.value)} /></label><Button disabled={loading || blocked || !deposit || cashRaw == null || earningsRaw == null || (deposit.targets.version > 0 && cashRaw === deposit.targets.cash_target && earningsRaw === deposit.targets.earnings_target)} onClick={() => setConfirmingDeposit("targets")}>保存押金目标</Button></div><div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>单抵比例（%）</span><Input name="percent" type="number" min={0} max={100} step={1} value={percent} disabled={loading || blocked || !deposit} onChange={event => setPercent(event.target.value)} /></label><Button disabled={loading || blocked || !deposit || !validPercent} onClick={() => setConfirmingDeposit("percent")}>保存单抵比例</Button></div></>}
       {canEditWithdraw && <div className="flex items-end gap-3"><label className="space-y-1 text-sm"><span>提现单笔最低额（{data.store.currency_name}）</span><Input name="withdraw_min" type="number" min={0} step={withdrawStep} value={withdrawMin} disabled={loading || blocked || !withdrawal} onChange={event => setWithdrawMin(event.target.value)} /></label><label className="space-y-1 text-sm"><span>提现余额门槛（{data.store.currency_name}）</span><Input name="withdraw_threshold" type="number" min={0} step={withdrawStep} value={withdrawThreshold} disabled={loading || blocked || !withdrawal} onChange={event => setWithdrawThreshold(event.target.value)} /></label><label className="space-y-1 text-sm"><span>提现费率（%）</span><Input name="withdraw_rate" type="number" min={0} max={100} step={1} value={withdrawRate} disabled={loading || blocked || !withdrawal} onChange={event => setWithdrawRate(event.target.value)} /></label><Button disabled={loading || blocked || !withdrawal || withdrawMinRaw == null || withdrawThresholdRaw == null || !validWithdrawRate} onClick={() => setConfirmingWithdraw(true)}>保存提现规则</Button></div>}
     </div>}
     {confirmingCapacity && capacity && <MutationDialog title="确认接单名额" description={`「${store.name}」每位陪玩的上限由 ${capacity.max_concurrent_orders} 单调整为 ${limit} 单。`} disabled={blocked || loading} onClose={() => setConfirmingCapacity(false)} onSubmit={async () => {
@@ -146,8 +151,8 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
       try { await platformRequest(`store-management/${store.id}/setup/clocks`, { method: "PUT", data: { aftersale_hours: Number(aftersale), income_freeze_hours: Number(freeze), expected_version: clocks.version } }); setRevision(value => value + 1) }
       catch (cause) { setBlocked(true); throw cause }
     }} />}
-    {confirmingDeposit && deposit && <MutationDialog title={confirmingDeposit === "targets" ? "确认押金目标" : "确认单抵比例"} description={confirmingDeposit === "targets" ? `现金押金 ${amountToXaCoin(deposit.targets.cash_target)} → ${amountToXaCoin(xaCoinToAmount(cash))} ${data?.store.currency_name}，单抵押金 ${amountToXaCoin(deposit.targets.earnings_target)} → ${amountToXaCoin(xaCoinToAmount(earnings))} ${data?.store.currency_name}。以表单填写的金额保存，接单资格按新目标核对。` : `单抵比例${deposit.percent_state === "VALID" ? ` ${deposit.targets.deposit_percent}%` : `配置${deposit.percent_state === "MISSING" ? "尚未保存" : "无效"}，当前业务使用默认 ${deposit.targets.deposit_percent}%`} → ${percent}%。已付款订单按原比例快照执行。`} disabled={blocked || loading} onClose={() => setConfirmingDeposit(null)} onSubmit={async () => {
-      try { await platformRequest(`store-management/${store.id}/setup/deposit/${confirmingDeposit}`, { method: "PUT", data: confirmingDeposit === "targets" ? { cash_target: Math.round(Number(cash) * 10), earnings_target: Math.round(Number(earnings) * 10), expected_version: deposit.targets.version } : { deposit_percent: Number(percent), fingerprint: deposit.percent_fingerprint } }); setRevision(value => value + 1) }
+    {confirmingDeposit && deposit && (confirmingDeposit === "percent" || (cashRaw != null && earningsRaw != null)) && <MutationDialog title={confirmingDeposit === "targets" ? "确认押金目标" : "确认单抵比例"} description={confirmingDeposit === "targets" ? `现金押金 ¥${formatRmb(deposit.targets.cash_target, depositUnits)} → ¥${formatRmb(cashRaw, depositUnits)}，单抵押金 ¥${formatRmb(deposit.targets.earnings_target, depositUnits)} → ¥${formatRmb(earningsRaw, depositUnits)}。接单资格按新目标核对。` : `单抵比例${deposit.percent_state === "VALID" ? ` ${deposit.targets.deposit_percent}%` : `配置${deposit.percent_state === "MISSING" ? "尚未保存" : "无效"}，当前业务使用默认 ${deposit.targets.deposit_percent}%`} → ${percent}%。已付款订单按原比例快照执行。`} disabled={blocked || loading} onClose={() => setConfirmingDeposit(null)} onSubmit={async () => {
+      try { await platformRequest(`store-management/${store.id}/setup/deposit/${confirmingDeposit}`, { method: "PUT", data: confirmingDeposit === "targets" ? { cash_target: cashRaw, earnings_target: earningsRaw, coin_units_per_coin: depositUnits, expected_version: deposit.targets.version } : { deposit_percent: Number(percent), fingerprint: deposit.percent_fingerprint } }); setRevision(value => value + 1) }
       catch (cause) { setBlocked(true); throw cause }
     }} />}
     {confirmingWithdraw && withdrawal && withdrawMinRaw != null && withdrawThresholdRaw != null && <MutationDialog title="确认提现规则" description={`单笔最低 ${amountToCoinNumber(withdrawMinRaw, withdrawUnits)} ${data?.store.currency_name}，可用余额须严格大于 ${amountToCoinNumber(withdrawThresholdRaw, withdrawUnits)} ${data?.store.currency_name}，费率 ${withdrawRate}%。`} disabled={blocked || loading} onClose={() => setConfirmingWithdraw(false)} onSubmit={async () => {

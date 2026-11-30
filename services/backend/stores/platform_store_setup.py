@@ -821,11 +821,16 @@ class PlatformSetupClocksView(PlatformSetupBase):
 
 class PlatformSetupDepositView(PlatformSetupBase):
     def put(self, request, pk, kind):
+        from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
+
         if not self.allowed(request):
             return self.denied()
         keys = {'targets': {'cash_target', 'earnings_target', 'expected_version'},
                 'percent': {'deposit_percent', 'fingerprint'}}
-        if kind not in keys or not isinstance(request.data, Mapping) or set(request.data) != keys[kind]:
+        if not isinstance(request.data, Mapping):
+            return Response({'code': 400, 'msg': '请重新读取并填写押金配置'}, status=400)
+        fields = set(request.data) - ({'coin_units_per_coin'} if kind == 'targets' else set())
+        if kind not in keys or fields != keys[kind]:
             return Response({'code': 400, 'msg': '请重新读取并填写押金配置'}, status=400)
         def change(store, actor, operation_id):
             def audit(row, old, new):
@@ -834,7 +839,10 @@ class PlatformSetupDepositView(PlatformSetupBase):
                     request_body={'before': old, 'after': new, 'actor_kind': 'platform',
                                   'platform_account_id': str(actor.pk), 'operation_id': operation_id}, status_code=200)
             if kind == 'targets':
-                return save_deposit_targets(request.data, audit)
+                try:
+                    return save_deposit_targets(request.data, audit)
+                except (WalletBookWritePaused, WalletBookGateUnavailable) as exc:
+                    raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             return save_platform_deposit_percent(request.data['deposit_percent'], request.data['fingerprint'], audit)
         return self.mutate(request, pk, f'deposit_{kind}', change)
 

@@ -156,8 +156,8 @@ def _snapshot(key, *, lock=False):
                   {'label': '收益冻结', 'value': f"{rules['income_freeze_hours']} 小时"}]
     elif key == 'deposit_targets':
         rules = parse_deposit_targets(raw[DEPOSIT_TARGET_KEY])
-        fields = [{'label': '现金押金目标', 'value': coins(rules['cash_target'])},
-                  {'label': '单抵押金目标', 'value': coins(rules['earnings_target'])}]
+        fields = [{'label': label, 'value': f'{Decimal(rules[name]) / 100:.2f} 元'}
+                  for name, label in (('cash_target', '现金押金目标'), ('earnings_target', '单抵押金目标'))]
     elif key == 'deposit_percent':
         if not _whole(raw[DEPOSIT_PERCENT_KEY], 100):
             raise ValueError('单抵比例无效，请先修改配置')

@@ -26,9 +26,10 @@ class PlatformSetupTests(TransactionTestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
-        self.original = resolve_store()
-        self.branch = Store.objects.create(slug='setup-platform-branch', name='待配置隔离店',
-            entity_prefix='PS', database_alias='store_b', status=Store.Status.CONFIGURING, initialized_at=timezone.now())
+        self.original = resolve_store(publish_snapshot=False)
+        setup = {'name': '待配置隔离店', 'status': Store.Status.CONFIGURING, 'initialized_at': timezone.now()}
+        self.branch, _ = Store.objects.update_or_create(database_alias='store_b',
+            defaults=setup, create_defaults={**setup, 'slug': 'setup-platform-branch', 'entity_prefix': 'PS'})
         self.actor, self.client = self.platform('setup-platform-owner', 'SUPER_ADMIN')
         self.url = f'/api/admin/platform/store-management/{self.branch.pk}/setup'
 
@@ -410,6 +411,33 @@ class PlatformSetupTests(TransactionTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.client.get(self.url).data['data']['deposit']['percent_state'], 'VALID')
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_platform_deposit_targets_switch_api_units_and_keep_rmb_fen_targets(self):
+        from wallet.models import WALLET_COIN_UNITS_KEY
+
+        current = self.client.get(self.url).data['data']['deposit']['targets']
+        self.assertEqual((current['cash_target'], current['earnings_target']), (40000, 80000))
+        target_path = self.url + '/deposit/targets'
+        old_edit = {'cash_target': 40001, 'earnings_target': 80002, 'expected_version': current['version']}
+        with store_context(self.branch):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        current = self.client.get(self.url).data['data']['deposit']['targets']
+        self.assertEqual((current['cash_target'], current['earnings_target'], current['coin_units_per_coin']),
+                         (400000, 800000, 100))
+        self.assertEqual(self.client.put(target_path, old_edit, format='json').status_code, 409)
+        edit = {'cash_target': 400010, 'earnings_target': 800020,
+                'expected_version': current['version'], 'coin_units_per_coin': 100}
+        sub_fen = self.client.put(target_path, {**edit, 'cash_target': 400001}, format='json')
+        self.assertEqual(sub_fen.status_code, 400, sub_fen.data)
+        saved = self.client.put(target_path, edit, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        refreshed = self.client.get(self.url).data['data']['deposit']['targets']
+        self.assertEqual((refreshed['cash_target'], refreshed['earnings_target'], refreshed['version']),
+                         (400010, 800020, current['version'] + 1))
+        with store_context(self.branch):
+            rules = json.loads(SystemConfig.objects.get(key=DEPOSIT_TARGET_KEY).value)
+            self.assertEqual((rules['cash_target'], rules['earnings_target']), (40001, 80002))
+
     def test_platform_withdrawal_uses_shared_lock_and_checks_full_configuration_identity(self):
         initial = self.client.get(self.url).data['data']['withdrawal']
         payload = {'min_amount': 1000, 'balance_threshold': 5000, 'tax_rate': 2,
@@ -452,6 +480,9 @@ class PlatformSetupTests(TransactionTestCase):
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
         from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY
 
+        watched_keys = [MIN_WITHDRAW_AMOUNT_KEY, BALANCE_THRESHOLD_KEY, WALLET_COIN_UNITS_KEY]
+        with store_context(self.original):
+            original = dict(SystemConfig.objects.filter(key__in=watched_keys).values_list('key', 'value'))
         initial = self.client.get(self.url).data['data']['withdrawal']
         old_edit = {'min_amount': 125, 'balance_threshold': 500, 'tax_rate': 2,
                     'fingerprint': initial['fingerprint']}
@@ -496,7 +527,7 @@ class PlatformSetupTests(TransactionTestCase):
             self.assertEqual(SystemConfig.objects.get(key=MIN_WITHDRAW_AMOUNT_KEY).value, '1251')
             self.assertEqual(SystemConfig.objects.get(key=BALANCE_THRESHOLD_KEY).value, '5001')
         with store_context(self.original):
-            self.assertFalse(SystemConfig.objects.filter(key=MIN_WITHDRAW_AMOUNT_KEY).exists())
+            self.assertEqual(dict(SystemConfig.objects.filter(key__in=watched_keys).values_list('key', 'value')), original)
 
     def test_target_audit_failure_rolls_back_and_platform_result_failure_is_uncertain(self):
         with patch('console.capacity_config.AdminAuditLog.objects.create', side_effect=IntegrityError('audit failure')):
