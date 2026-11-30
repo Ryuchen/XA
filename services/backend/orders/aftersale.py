@@ -1044,9 +1044,11 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from .ordinary_addon_followup_termination import endpoint_available as addon_endpoint_available
             addon_ready = (addon_endpoint_available(case) if case.status == 'OPEN' else addon_endpoint_enabled(case.order))
             ordinary_addon_waiting = (followup and not points_pending and addon_followup(case.order) and not addon_ready)
+            from .points_native_transfer_refund import signed as native_points_signed
             return Response({'code':0, 'data':{'proposal':proposals.serialize(latest, actor=request.account, staff=True)
                                               if latest else None,
                                               **self._first_points_transfer_funding(case, transferred),
+                                              **({'native_points_refund': True} if latest and native_points_signed(latest) else {}),
                                               'execution_enabled':(points_execute if points_pending else (addon_ready
                                                   if followup and addon_followup(case.order) else (not ordinary_addon_waiting and (not followup or (followup_enabled() and not
                                                   (case.status == 'OPEN' and case.order.status == Order.Status.COMPLETED

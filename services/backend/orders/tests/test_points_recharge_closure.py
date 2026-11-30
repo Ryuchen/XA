@@ -745,6 +745,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         self.assertEqual(proposal_entry['funding_coin_units_per_coin'], 100)
         entry = ok(staff.get(path + 'negotiation-execution/'))
         self.assertTrue(entry['execution_enabled'])
+        self.assertTrue(entry.get('native_points_refund'))
         self.assertEqual(entry['funding_coin_units_per_coin'], 100)
         accepted = entry['proposal']
         self.assertEqual((accepted['id'], accepted['coin_units_per_coin'], accepted['refund_units'],
@@ -797,6 +798,9 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         else:
             result = ok(staff.post(path + 'negotiation-execution/', original_ids if not cash else payload, format='json'))
         self.assertEqual((result['wallet_refund_amount'], result['wallet_coin_units_per_coin']), (cash, 100))
+        refund = order.refund_records.get()
+        self.assertEqual(result.get('points_ledger_id'), refund.points_refund.points_ledger_id)
+        self.assertIsNotNone(result.get('points_ledger_id'))
         if external_recovery:
             refund = order.refund_records.get()
             share = refund.points_refund.negotiation_posting.shares.get()
@@ -823,8 +827,13 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertIsNone(share.deposit_deficit_id)
         self.assertTrue(pause_wallet_writes('native-transfer-refund-replay'))
         self.assertEqual(ok(staff.post(path + 'negotiation-execution/', payload, format='json')), result)
-        if not cash:
+        self.assertEqual(ok(staff.get(path + 'negotiation-execution/', original_ids)), result)
+        with override_settings(NEGOTIATION_REFUND_EXECUTION_ENABLED=False):
+            self.assertEqual(staff.get(path + 'negotiation-execution/').status_code, 404)
             self.assertEqual(ok(staff.get(path + 'negotiation-execution/', original_ids)), result)
+            self.assertEqual(staff.get(path + 'negotiation-execution/', payload).status_code, 404)
+            self.assertEqual(staff.post(path + 'negotiation-execution/', payload, format='json').status_code, 404)
+        if not cash:
             self.assertEqual(ok(staff.post(path + 'negotiation-execution/', original_ids, format='json')), result)
         admin_path = f'/api/admin/orders/{order.pk}/'
         self.assertEqual(ok(staff.post(admin_path + 'transfer/', transfer_body, format='json'))[

@@ -231,7 +231,8 @@ def execution_response(posting):
     from .points_native_transfer_refund import signed
     if signed(posting.proposal):
         from .precise_negotiation import project_amounts
-        data.update(proposal_id=posting.proposal_id, refund_units=proof.equivalent_units)
+        data.update(proposal_id=posting.proposal_id, refund_units=proof.equivalent_units,
+                    points_ledger_id=proof.points_ledger_id)
         data = project_amounts(data, posting.proposal.precise_basis,
                                amount_fields=('refund_units', 'refund_equivalent_units', 'refund_coin_units'))
     return Response({'code': 0, 'data': data, 'msg': '积分协商退款已完成'})

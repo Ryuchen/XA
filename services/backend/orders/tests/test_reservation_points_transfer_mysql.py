@@ -1012,6 +1012,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         for endpoint in ('negotiation-proposal/', 'negotiation-execution/'):
             loaded = self.ok(staff.get(admin + endpoint))
             self.assertEqual(loaded.get('funding_coin_units_per_coin'), 100)
+            self.assertNotIn('native_points_refund', loaded)
             self.assertEqual((loaded['proposal']['id'], loaded['proposal']['refund_units'],
                               loaded['proposal'].get('coin_units_per_coin', 10)), (proposal['id'], 5000, 10))
 
