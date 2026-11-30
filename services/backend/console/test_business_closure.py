@@ -318,6 +318,7 @@ class BusinessClosureTest(APITestCase):
         self.ok(self.client.put(url, config, format='json'))
         make_wallet(self.provider, balance=5000)
         self.ok(self.provider_client.post('/api/users/provider-pass/', {'tier': 'BLACK', 'client_request_id': 'priced-pass'}))
+        config = self.ok(self.client.get(url))
         config['products'][0]['daily_price'] = 1500
         self.ok(self.client.put(url, config, format='json'))
         self.assertEqual(ProviderPassPurchase.objects.get(provider=self.provider).paid_amount, 1200)

@@ -191,6 +191,35 @@ class PlatformSetupTests(TransactionTestCase):
         result = self.client.post(self.url + '/confirm/grab_window', {'fingerprint': snapshot['fingerprint']}, format='json')
         self.assertEqual(result.status_code, 200, result.data)
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_platform_pass_rules_change_units_without_reinterpreting_stored_prices(self):
+        from wallet.models import PASS_DAILY_PRICE_KEY_PREFIX, WALLET_COIN_UNITS_KEY
+
+        route = self.url + '/provider-pass'
+        old = self.client.get(route).data['data']
+        with store_context(self.branch):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        current = self.client.get(route).data['data']
+        self.assertNotEqual(old['version'], current['version'])
+        configuration = current['configuration']
+        self.assertEqual((configuration['coin_units_per_coin'], configuration['products'][0]['daily_price']), (100, 50000))
+        stale = self.client.put(route, {'kind': 'rules', **{key: old[key] for key in ('version', 'configuration')}}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'CONFIG_CHANGED'))
+        configuration['products'][0]['daily_price'] = 52000
+        result = self.client.put(route, {'kind': 'rules', 'version': current['version'], 'configuration': configuration}, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data['data']['configuration']['products'][0]['daily_price'], 52000)
+        with store_context(self.branch):
+            self.assertEqual(SystemConfig.objects.get(key=PASS_DAILY_PRICE_KEY_PREFIX + 'BLACK').value, '5200')
+            SystemConfig.objects.filter(key=WALLET_COIN_UNITS_KEY).update(value='unknown')
+        for unavailable in (self.client.get(route), self.client.put(route, {
+                'kind': 'rules', 'version': result.data['data']['version'], 'configuration': configuration}, format='json')):
+            self.assertEqual((unavailable.status_code, unavailable.data['errorCode']), (503, 'WALLET_BOOK_READ_UNAVAILABLE'))
+        with store_context(self.branch):
+            self.assertEqual(SystemConfig.objects.get(key=PASS_DAILY_PRICE_KEY_PREFIX + 'BLACK').value, '5200')
+        with store_context(self.original):
+            self.assertFalse(SystemConfig.objects.filter(key=PASS_DAILY_PRICE_KEY_PREFIX + 'BLACK').exists())
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_reservation_deadlines_are_store_local_visible_and_audited(self):

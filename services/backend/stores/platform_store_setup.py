@@ -18,6 +18,7 @@ from console.reservation_deadlines import ReservationDeadlineConfigError, save_d
 from console.room_confirmation_config import RoomConfirmationConfigError, save_room_confirmation
 from console.points_redemption_config import PointsConfigError, save_points_terms
 from console.points_usage import PointsUsageChangeError, save_points_usage
+from console.provider_pass import PassConfigUnitUnavailable, pass_config_snapshot
 from console.deposit_rules import DepositConfigError, current_deposit_setup, save_deposit_targets, save_platform_deposit_percent
 from console.settlement_clocks import ClockConfigError, save_clocks
 from console.config_readiness import CONFIRMABLE, CONFIRM_RESOURCE, _last_confirmation, _snapshot, selected_configuration_evidence
@@ -66,24 +67,6 @@ def _membership_setup_snapshot():
     # without introducing another configuration record.
     encoded = json.dumps(data, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return json.loads(encoded), hashlib.sha256(encoded.encode()).hexdigest()
-
-
-def _pass_setup_snapshot():
-    """Version actual saved values, including absence and the sales choice."""
-    from console.config_readiness import PASS_KEYS
-    from console.provider_pass import pass_config_data
-    from users.pass_rules import PASS_SALES_ENABLED_KEY, pass_sales_enabled
-    from wallet.models import SystemConfig
-    keys = set(PASS_KEYS) | {PASS_SALES_ENABLED_KEY}
-    raw = dict(SystemConfig.objects.filter(key__in=keys).values_list('key', 'value'))
-    encoded = json.dumps(raw, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
-    try:
-        sales = pass_sales_enabled()
-    except ValueError:
-        sales = None
-    return {'configuration': pass_config_data(), 'sales_enabled': sales,
-            'sales_configured': PASS_SALES_ENABLED_KEY in raw,
-            'version': hashlib.sha256(encoded.encode()).hexdigest()}
 
 
 def _store(pk, *, lock=False):
@@ -152,6 +135,9 @@ class PlatformSetupBase(APIView):
             finish_failure('failed', getattr(exc, 'code', 'SETUP_UNAVAILABLE'))
             return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
                              'msg': str(exc)}, status=exc.status)
+        except PassConfigUnitUnavailable as exc:
+            finish_failure('failed', exc.default_code)
+            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
         except ValueError as exc:
             finish_failure('failed', 'SETUP_CONFIG_CHANGED')
             return Response({'code': 409, 'errorCode': 'SETUP_CONFIG_CHANGED', 'msg': str(exc)}, status=409)
@@ -411,12 +397,14 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
         try:
             store = _store(pk)
             with store_context(store):
-                result = _pass_setup_snapshot()
+                result = pass_config_snapshot()
             response = Response({'code': 0, 'data': result})
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
             return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+        except PassConfigUnitUnavailable as exc:
+            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店通行证配置暂不可读取'}, status=503)
 
@@ -434,30 +422,35 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
             if store.status != Store.Status.CONFIGURING:
                 raise SetupError('该入口仅用于首次开业前的通行证配置')
             from users.pass_rules import lock_pass_config, PASS_SALES_ENABLED_KEY
-            from wallet.models import (SystemConfig, PASS_DAILY_PRICE_KEY_PREFIX,
-                PASS_DELAY_SECONDS_KEY_PREFIX, get_pass_delay_seconds)
+            from wallet.models import SystemConfig, PASS_DELAY_SECONDS_KEY_PREFIX, get_pass_delay_seconds
+            from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
+            from wallet.money import LEGACY_COIN_UNITS
             from users.models import EscortProfile
-            from console.provider_pass import PassConfigInput
+            from console.provider_pass import PassConfigInput, PassConfigUnitChanged, save_pass_config
             from rest_framework.exceptions import ValidationError
+            if data['kind'] == 'rules':
+                try:
+                    admit_wallet_write()
+                except (WalletBookWritePaused, WalletBookGateUnavailable) as exc:
+                    raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             lock_pass_config()
-            before = _pass_setup_snapshot()
+            before = pass_config_snapshot(lock=True)
             if before['version'] != data['version']:
                 raise SetupError('配置已变化，请刷新后重新核对', 409, 'CONFIG_CHANGED')
             values = data['configuration']
             if data['kind'] == 'rules':
-                serializer = PassConfigInput(data=values)
+                units = before['configuration'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
+                serializer = PassConfigInput(data=values, context={'coin_units_per_coin': units})
                 try:
                     serializer.is_valid(raise_exception=True)
+                except PassConfigUnitChanged as exc:
+                    raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
                 except ValidationError as exc:
                     raise SetupError(str(exc.detail), 400, 'CONFIG_INVALID') from exc
                 parsed = serializer.validated_data
-                for product in parsed['products']:
-                    for prefix, field in ((PASS_DAILY_PRICE_KEY_PREFIX, 'daily_price'),
-                                          (PASS_DELAY_SECONDS_KEY_PREFIX, 'delay_seconds')):
-                        SystemConfig.objects.update_or_create(key=f"{prefix}{product['tier']}",
-                            defaults={'value': str(product[field])})
-                SystemConfig.objects.update_or_create(key=f'{PASS_DELAY_SECONDS_KEY_PREFIX}NONE',
-                    defaults={'value': str(parsed['no_pass_delay_seconds'])})
+                if 'version' in parsed and parsed['version'] != before['version']:
+                    raise SetupError('配置已变化，请刷新后重新核对', 409, 'CONFIG_CHANGED')
+                save_pass_config(parsed)
             elif data['kind'] == 'no_pass_delay':
                 if (set(values) != {'delay_seconds'} or type(values['delay_seconds']) is not int
                         or not 0 <= values['delay_seconds'] <= 86400):
@@ -478,7 +471,7 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
                         raise SetupError('请先核对并确认当前通行证价格及可见延迟')
                 SystemConfig.objects.update_or_create(key=PASS_SALES_ENABLED_KEY,
                     defaults={'value': '1' if values['enabled'] else '0', 'remark': '本店通行证销售开关'})
-            after = _pass_setup_snapshot()
+            after = pass_config_snapshot(lock=True)
             AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150], method='PUT',
                 path=request.path[:255], resource='initial-provider-pass', object_id=data['kind'], status_code=200,
                 request_body={'before': before, 'after': after, 'actor_kind': 'platform',

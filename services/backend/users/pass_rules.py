@@ -16,7 +16,10 @@ def pass_sales_enabled(*, lock=False):
         if not transaction.get_connection().in_atomic_block:
             raise RuntimeError('通行证销售开关当前读须在持锁事务内执行')
         rows = rows.select_for_update()
-    value = rows.values_list('value', flat=True).first()
+    return pass_sales_choice(rows.values_list('value', flat=True).first())
+
+
+def pass_sales_choice(value):
     if value is None or value == '1':
         return True
     if value == '0':

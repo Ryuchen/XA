@@ -47,7 +47,7 @@ import {
 import { request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, DataValue, PageDataContext, ReadErrorNotice } from "@/components/page-data-state"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseDepositTarget, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseDepositTarget, parseRuleCoinAmount } from "@/lib/format"
 
 export function MembersPage() {
   const auth = useAdminAuth()
@@ -909,6 +909,7 @@ export function PassesPage() {
   const [draft, setDraft] = useState<Row | null>(null)
   const [query, setQuery] = useState<Row>({ keyword: "", tier: "" })
   const list = useList("pass-purchases", query)
+  const units: CoinUnitsPerCoin = draft?.coin_units_per_coin ?? COIN_UNIT
   // Purchases change the ledger, while the editable rule draft stays intact.
   useLiveReload(list.reload)
   useEffect(() => {
@@ -919,7 +920,7 @@ export function PassesPage() {
         ...config.data,
         products: config.data.products.map((item: Row) => ({
           ...item,
-          price_input: amountToCoinNumber(item.daily_price),
+          price_input: amountToCoinNumber(item.daily_price, config.data.coin_units_per_coin),
         })),
       })
     }
@@ -954,17 +955,22 @@ export function PassesPage() {
           className="space-y-5"
           onSubmit={async (event) => {
             event.preventDefault()
-            if (saving) return
+            if (saving || needsRefresh) return
             setSaving(true)
             setSaveError("")
             try {
+              const products = draft.products.map((item: Row) => ({
+                tier: item.tier,
+                daily_price: parseRuleCoinAmount(item.price_input, units),
+                delay_seconds: item.delay_seconds,
+              }))
               if (
-                draft.products.some(
+                products.some(
                   (item: Row) =>
                     !Number.isInteger(item.delay_seconds) ||
                     item.delay_seconds < 0 ||
                     item.delay_seconds > 86400 ||
-                    item.price_input < 0.1
+                    item.daily_price == null || item.daily_price <= 0 || item.daily_price % (units / COIN_UNIT)
                 )
               )
                 throw new Error("请核对通行证价格与 0 至 86400 秒的整数延迟。")
@@ -972,18 +978,16 @@ export function PassesPage() {
                 url: "/config/provider-pass",
                 method: "PUT",
                 data: {
-                  products: draft.products.map((item: Row) => ({
-                    tier: item.tier,
-                    daily_price: xaCoinToAmount(item.price_input),
-                    delay_seconds: item.delay_seconds,
-                  })),
+                  products,
                   no_pass_delay_seconds: draft.no_pass_delay_seconds,
+                  coin_units_per_coin: units,
+                  ...(draft.version ? { version: draft.version } : {}),
                 },
               })
               toast.success("通行证规则已保存")
               void config.reload()
             } catch (cause: any) {
-              if (!cause.status || cause.status >= 500) setNeedsRefresh(true)
+              if (!cause.status || cause.status === 409 || cause.status >= 500) setNeedsRefresh(true)
               setSaveError(cause.message)
               toast.error(cause.message)
             } finally {
@@ -1056,7 +1060,7 @@ export function PassesPage() {
                           }
                       )
                     }
-                  /></> : <dl className="fin-pass-readonly"><div><dt>每日价格</dt><dd>{amountToXaCoin(item.daily_price)}<span>{coinUnit()}</span></dd></div><div><dt>可见延迟</dt><dd>{item.delay_seconds}<span>秒</span></dd></div></dl>}
+                  /></> : <dl className="fin-pass-readonly"><div><dt>每日价格</dt><dd>{amountToXaCoin(item.daily_price, units)}<span>{coinUnit()}</span></dd></div><div><dt>可见延迟</dt><dd>{item.delay_seconds}<span>秒</span></dd></div></dl>}
                   <p className="flex items-center gap-2 text-[11px] text-muted-foreground">
                     <Clock3 className="size-3.5" />
                     {Number(item.delay_seconds) === 0

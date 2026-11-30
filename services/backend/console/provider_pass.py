@@ -1,8 +1,12 @@
 """通行证运营配置与购买记录；金额沿用整数账务单位。"""
+import hashlib
+import json
+
 from stores.db import transaction
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -12,24 +16,41 @@ from users.models import EscortProfile, ProviderPassPurchase
 from users.pass_repayment import verify_refund_funding
 from wallet.models import (
     SystemConfig, PASS_DAILY_PRICE_KEY_PREFIX, PASS_DELAY_SECONDS_KEY_PREFIX,
-    get_pass_daily_price, get_pass_delay_seconds,
+    DEFAULT_PASS_DAILY_PRICES, DEFAULT_PASS_DELAY_SECONDS, get_pass_delay_seconds, parse_int_config,
 )
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 
 
+class PassConfigUnitChanged(APIException):
+    status_code = 409
+    default_code = 'WALLET_UNIT_CHANGED'
+    default_detail = '门店金额单位已变化，请重新读取通行证规则'
+
+
+class PassConfigUnitUnavailable(APIException):
+    status_code = 503
+    default_code = 'WALLET_BOOK_READ_UNAVAILABLE'
+    default_detail = '门店金额单位暂不可核对，请稍后重新读取通行证规则'
+
+
 class PassTierInput(serializers.Serializer):
     tier = serializers.ChoiceField(choices=EscortProfile.PassTier.choices)
-    daily_price = serializers.IntegerField(min_value=1, max_value=2147483647)
+    daily_price = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(COIN_HUNDREDTHS))
     delay_seconds = serializers.IntegerField(min_value=0, max_value=86400)
 
 
 class PassConfigInput(serializers.Serializer):
     products = PassTierInput(many=True)
     no_pass_delay_seconds = serializers.IntegerField(min_value=0, max_value=86400)
+    coin_units_per_coin = serializers.ChoiceField(choices=(LEGACY_COIN_UNITS, COIN_HUNDREDTHS), required=False)
+    version = serializers.CharField(min_length=64, max_length=64, required=False)
 
     def validate(self, attrs):
+        units = attrs.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        if units != self.context.get('coin_units_per_coin', LEGACY_COIN_UNITS):
+            raise PassConfigUnitChanged()
         tiers = [tier for tier, _ in EscortProfile.PassTier.choices]
         products = attrs['products']
         if len(products) != len(tiers) or {item['tier'] for item in products} != set(tiers):
@@ -38,18 +59,64 @@ class PassConfigInput(serializers.Serializer):
         delays = [values[tier]['delay_seconds'] for tier in tiers] + [attrs['no_pass_delay_seconds']]
         if delays != sorted(delays):
             raise serializers.ValidationError('可见延迟应按黑卡、金卡、银卡、铜卡、无卡依次递增或相同')
+        for item in products:
+            try:
+                price = convert_coin_units(item['daily_price'], units, LEGACY_COIN_UNITS)
+            except ValueError as exc:
+                raise serializers.ValidationError('通行证日价超出价表精度，请重新填写') from exc
+            if price > coin_amount_limit(LEGACY_COIN_UNITS):
+                raise serializers.ValidationError('通行证日价超出支持范围')
+            item['daily_price'] = price
         return attrs
 
 
-def pass_config_data():
-    return {
+def pass_config_snapshot(*, lock=False):
+    from orders.amount_contract import order_amount_units
+    from users.pass_rules import PASS_SALES_ENABLED_KEY, pass_sales_choice
+    from .config_readiness import PASS_KEYS
+
+    try:
+        units = order_amount_units()
+    except ValueError as exc:
+        raise PassConfigUnitUnavailable() from exc
+    rows = SystemConfig.objects.filter(key__in=(*PASS_KEYS, PASS_SALES_ENABLED_KEY)).order_by('key')
+    if lock:
+        rows = rows.select_for_update()
+    raw = dict(rows.values_list('key', 'value'))
+    configuration = {
         'products': [
-            {'tier': tier, 'name': name, 'daily_price': get_pass_daily_price(tier),
-             'delay_seconds': get_pass_delay_seconds(tier)}
+            {'tier': tier, 'name': name,
+             'daily_price': convert_coin_units(parse_int_config(raw.get(PASS_DAILY_PRICE_KEY_PREFIX + tier),
+                 DEFAULT_PASS_DAILY_PRICES[tier]), LEGACY_COIN_UNITS, units),
+             'delay_seconds': parse_int_config(raw.get(PASS_DELAY_SECONDS_KEY_PREFIX + tier), DEFAULT_PASS_DELAY_SECONDS[tier])}
             for tier, name in EscortProfile.PassTier.choices
         ],
-        'no_pass_delay_seconds': get_pass_delay_seconds(''),
+        'no_pass_delay_seconds': parse_int_config(raw.get(PASS_DELAY_SECONDS_KEY_PREFIX + 'NONE'), DEFAULT_PASS_DELAY_SECONDS['']),
     }
+    identity = raw
+    if units != LEGACY_COIN_UNITS:
+        configuration['coin_units_per_coin'] = units
+        identity = {**raw, 'coin_units_per_coin': units}
+    encoded = json.dumps(identity, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    try:
+        sales = pass_sales_choice(raw.get(PASS_SALES_ENABLED_KEY))
+    except ValueError:
+        sales = None
+    return {'configuration': configuration, 'sales_enabled': sales, 'sales_configured': PASS_SALES_ENABLED_KEY in raw,
+            'version': hashlib.sha256(encoded.encode()).hexdigest()}
+
+
+def save_pass_config(data):
+    """The caller holds the pass rule lock and passes prices in the stored unit."""
+    for product in data['products']:
+        for prefix, field in ((PASS_DAILY_PRICE_KEY_PREFIX, 'daily_price'), (PASS_DELAY_SECONDS_KEY_PREFIX, 'delay_seconds')):
+            SystemConfig.objects.update_or_create(key=f"{prefix}{product['tier']}", defaults={'value': str(product[field])})
+    SystemConfig.objects.update_or_create(key=PASS_DELAY_SECONDS_KEY_PREFIX + 'NONE',
+        defaults={'value': str(data['no_pass_delay_seconds'])})
+
+
+def _store_pass_configuration(snapshot):
+    return {**snapshot['configuration'], 'version': snapshot['version']}
 
 
 class ProviderPassConfigView(APIView):
@@ -58,27 +125,29 @@ class ProviderPassConfigView(APIView):
     def get(self, request):
         if not get_account_permissions(request.account).intersection({'escort:view', 'escort:edit'}):
             return Response({'code': 403, 'msg': '无通行证查看权限'}, status=403)
-        return Response({'code': 0, 'data': pass_config_data()})
+        return Response({'code': 0, 'data': _store_pass_configuration(pass_config_snapshot())})
 
     def put(self, request):
         if 'escort:edit' not in get_account_permissions(request.account):
             return Response({'code': 403, 'msg': '无通行证配置权限'}, status=403)
-        serializer = PassConfigInput(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
+        from users.pass_rules import lock_pass_config
+        from wallet.book_write_gate import admit_wallet_write
+
         with transaction.atomic():
-            from users.pass_rules import lock_pass_config
+            admit_wallet_write()
             lock_pass_config()
-            for product in data['products']:
-                for prefix, field in [(PASS_DAILY_PRICE_KEY_PREFIX, 'daily_price'), (PASS_DELAY_SECONDS_KEY_PREFIX, 'delay_seconds')]:
-                    SystemConfig.objects.update_or_create(
-                        key=f"{prefix}{product['tier']}", defaults={'value': str(product[field])},
-                    )
-            SystemConfig.objects.update_or_create(
-                key=f'{PASS_DELAY_SECONDS_KEY_PREFIX}NONE',
-                defaults={'value': str(data['no_pass_delay_seconds'])},
-            )
-        return Response({'code': 0, 'data': pass_config_data(), 'msg': '通行证规则已更新'})
+            before = pass_config_snapshot(lock=True)
+            units = before['configuration'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
+            serializer = PassConfigInput(data=request.data, context={'coin_units_per_coin': units})
+            serializer.is_valid(raise_exception=True)
+            data = serializer.validated_data
+            submitted_version = data.get('version')
+            versioned = 'coin_units_per_coin' in data or submitted_version is not None
+            if versioned and submitted_version != before['version']:
+                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '通行证配置已变化，请重新读取'}, status=409)
+            save_pass_config(data)
+            after = _store_pass_configuration(pass_config_snapshot(lock=True))
+        return Response({'code': 0, 'data': after, 'msg': '通行证规则已更新'})
 
 
 class NoPassDelayView(APIView):

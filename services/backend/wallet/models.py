@@ -722,10 +722,12 @@ def _get_int_config(key, default, *, minimum=0, maximum=None, lock=False):
             raise RuntimeError('通行证配置当前读须在持锁事务内执行')
         rows = rows.select_for_update()
     config = rows.first()
-    if config is None:
-        return default
+    return parse_int_config(config.value if config else None, default, minimum=minimum, maximum=maximum)
+
+
+def parse_int_config(raw, default, *, minimum=0, maximum=None):
     try:
-        value = int(str(config.value).strip())
+        value = int(str(raw).strip())
     except (TypeError, ValueError):
         return default
     if value < minimum:
