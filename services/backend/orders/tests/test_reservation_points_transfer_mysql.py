@@ -995,6 +995,8 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual(signed['provider_terms'][0]['original_income_units'], 4200)
         self.assertTrue(signed['execution_available'])
         funding_path = admin + 'negotiation-funding/'
+        for endpoint in ('negotiation-proposal/', 'negotiation-execution/'):
+            self.assertEqual(self.ok(staff.get(admin + endpoint)).get('funding_coin_units_per_coin'), 10)
         legacy_funding = self.ok(staff.get(funding_path, params))
         self.assertEqual((legacy_funding['coin_units_per_coin'], legacy_funding['refund_units'],
                           legacy_funding['providers'][0]['pending_income_units']), (10, 5000, 4200))
@@ -1006,6 +1008,12 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         original_movements = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
         buyer_balance = Wallet.objects.get(account=self.buyer).balance
         buyer_points = MemberProfile.objects.get(account=self.buyer).points_balance
+
+        for endpoint in ('negotiation-proposal/', 'negotiation-execution/'):
+            loaded = self.ok(staff.get(admin + endpoint))
+            self.assertEqual(loaded.get('funding_coin_units_per_coin'), 100)
+            self.assertEqual((loaded['proposal']['id'], loaded['proposal']['refund_units'],
+                              loaded['proposal'].get('coin_units_per_coin', 10)), (proposal['id'], 5000, 10))
 
         funding = self.ok(staff.get(funding_path, {'refund_units': 50000, 'coin_units_per_coin': 100}))
         self.assertEqual((funding.get('coin_units_per_coin'), funding['refund_units'], funding['refund_coin_units'],

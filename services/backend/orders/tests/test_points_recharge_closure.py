@@ -740,9 +740,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         for client in (self.client, replacement):
             ok(client.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
                 {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
-        self.assertTrue(ok(staff.get(path + 'negotiation-proposal/'))['execution_available'])
+        proposal_entry = ok(staff.get(path + 'negotiation-proposal/'))
+        self.assertTrue(proposal_entry['execution_available'])
+        self.assertEqual(proposal_entry['funding_coin_units_per_coin'], 100)
         entry = ok(staff.get(path + 'negotiation-execution/'))
         self.assertTrue(entry['execution_enabled'])
+        self.assertEqual(entry['funding_coin_units_per_coin'], 100)
         accepted = entry['proposal']
         self.assertEqual((accepted['id'], accepted['coin_units_per_coin'], accepted['refund_units'],
                           accepted['refund_coin_units'], accepted['refund_points_hundredths']),

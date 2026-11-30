@@ -4,18 +4,11 @@ import { Button } from "@/components/ui/button"
 import { Feedback, MutationDialog, useLoad, type Row } from "@/components/business"
 import { request, requestId } from "@/api/request"
 import { matchesPreciseNegotiationReceipt } from "@/lib/negotiation-receipt"
+import { canExecuteFundingPreview, fundingQuery, matchesFundingPreview } from "@/lib/negotiation-funding"
 import { clearReview, reviewActive } from "@/lib/reviews"
 import { toast } from "sonner"
 
 type Intent = { proposal_id: number; client_request_id: string; refund_units?: number; coin_units_per_coin?: 100; points_only_hundredths?: number }
-type FundingPreview = {
-  refund_units: number
-  coin_units_per_coin?: 100
-  book_amounts_sufficient: boolean
-  providers: Row[]
-  execution_check_required?: true
-  executable?: boolean
-}
 const path = (id: number) => `/aftersales/${id}/negotiation-execution/`
 function storageKey(id: number) {
   return `xa:negotiation-refund:${getStoreSlug()}:${getSession("admin").user?.id}:${id}`
@@ -50,6 +43,7 @@ export function NegotiationExecutionEntry({ ticket, open }: { ticket: Row; open:
     request<Row>({ url: path(ticket.id), silent: true }).then(result => {
       if (!active) return
       setProposal(result.data.proposal ? { ...result.data.proposal,
+        funding_coin_units_per_coin: result.data.funding_coin_units_per_coin,
         execution_enabled: result.data.execution_enabled === true,
         zero_execution_enabled: result.data.zero_execution_enabled === true } : null)
       setState("ready")
@@ -86,20 +80,27 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
   const fundingKey = canCheck ? `${getSession("admin").revision}/${ticket.id}/${proposal.id}/${units}/${proposal.refund_units}` : ""
   const estimate = useLoad(async () => {
     if (!fundingKey || !proposal) return null
-    const result = await request<FundingPreview | null>({ url: `/aftersales/${ticket.id}/negotiation-funding/`,
-      params: { refund_units: proposal.refund_units, ...(precise ? {coin_units_per_coin: units} : {}) } })
-    return { key: fundingKey, result }
+    const useBookUnits = proposal.funding_coin_units_per_coin !== undefined && !zero
+    let capability: unknown
+    if (useBookUnits) {
+      const {data: entry} = await request<Row>({url: path(ticket.id)})
+      const latest = entry.proposal
+      if (!latest || latest.id !== proposal.id || latest.status !== "ACCEPTED" ||
+          latest.refund_units !== proposal.refund_units || (latest.coin_units_per_coin ?? COIN_UNIT) !== units ||
+          latest.refund_coin_units !== proposal.refund_coin_units || latest.refund_points_hundredths !== proposal.refund_points_hundredths)
+        throw new Error("原确认方案已变化，请从售后重新打开。")
+      capability = entry.funding_coin_units_per_coin ?? null
+    }
+    const query = fundingQuery(proposal.refund_units, units, capability)
+    const {data: preview, msg} = await request<Row>({url: `/aftersales/${ticket.id}/negotiation-funding/`, params: query})
+    if (!matchesFundingPreview(preview, query, useBookUnits ? {terms: proposal, units} : undefined))
+      throw new Error("资金核对结果与原确认方案不一致，请重试。")
+    return {key: fundingKey, preview, units: query.coin_units_per_coin ?? COIN_UNIT, msg}
   }, [fundingKey])
-  const response = estimate.data?.key === fundingKey && !estimate.loading && !estimate.error ? estimate.data.result : null
-  const preview = response?.data
-  const funding = preview && preview.refund_units === proposal?.refund_units &&
-    (preview.coin_units_per_coin ?? COIN_UNIT) === units &&
-    typeof preview.book_amounts_sufficient === "boolean" && Array.isArray(preview.providers) &&
-    preview.providers.every(row => row && Number.isSafeInteger(row.account_id) && row.account_id > 0) &&
-    (preview.execution_check_required === undefined || (preview.execution_check_required === true &&
-      typeof preview.executable === "boolean")) ? preview : null
-  const canStart = funding?.book_amounts_sufficient === true &&
-    (funding.execution_check_required === undefined || funding.executable === true)
+  const response = estimate.data?.key === fundingKey && !estimate.loading && !estimate.error ? estimate.data : null
+  const funding = response?.preview ?? null
+  const fundingMoney = (value: number) => formatMoney(value, response?.units ?? units)
+  const canStart = canExecuteFundingPreview(funding)
   const ready = pending ? pending !== "invalid" : canStart
   const fundingError = fundingKey && !estimate.loading && !funding
     ? estimate.error || "当前方案的资金核对结果不可用，请重试。" : ""
@@ -176,8 +177,8 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
       <Feedback message={fundingError} />
       {fundingError && <Button type="button" variant="outline" size="sm" onClick={estimate.reload}>重试</Button>}
       {funding?.providers.map(row => <p key={row.account_id}>
-        陪玩 #{row.account_id}：待结算 {money(row.pending_income_units)}、钱包 {money(row.wallet_units)}、
-        押金 {money(row.deposit_units)}、缺口 {money(row.shortfall_units)} {coinUnit()}
+        陪玩 #{row.account_id}：待结算 {fundingMoney(row.pending_income_units)}、钱包 {fundingMoney(row.wallet_units)}、
+        押金 {fundingMoney(row.deposit_units)}、缺口 {fundingMoney(row.shortfall_units)} {coinUnit()}
       </p>)}
       <p role="status">{fundingStatus}</p>
     </div>}

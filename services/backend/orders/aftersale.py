@@ -477,9 +477,11 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             first_points_execution = (points_pending and not followup
                 and (not native or (latest and latest.status == 'ACCEPTED'))
                 and points_termination_available(case.order, refund_units=latest.refund_units if native and latest else None))
+            first_transfer_funding = self._first_points_transfer_funding(case, transferred)
             return Response({'code':0, 'data':{'version':version,
                 **({'coin_units_per_coin': COIN_HUNDREDTHS} if precise_applies(case.order)
                     or uses_current_proposal_api(case.order) or native else {}),
+                **first_transfer_funding,
                 'proposal':proposals.serialize(latest, actor=request.account, staff=True) if latest else None,
                 'followup_preview_only':followup_only,
                 'execution_available':bool(not followup_only and authorized_refund(request.account) and
@@ -493,6 +495,14 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         proposal = proposals.create(case.pk, actor=request.account, **data)
         return Response({'code':0, 'data':proposals.serialize(proposal, actor=request.account, staff=True),
                          'msg':'方案已登记，等待双方确认，不会自动退款'})
+
+    @staticmethod
+    def _first_points_transfer_funding(case, transferred):
+        if not transferred or case.addon_payment_id or case.order.refund_records.exists():
+            return {}
+        from .points_transfer_refund_preview import funding_coin_units
+
+        return {'funding_coin_units_per_coin': funding_coin_units(case.order)}
 
     @action(detail=True, methods=['get'], url_path='negotiation-preview')
     @transaction.atomic
@@ -1036,6 +1046,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             ordinary_addon_waiting = (followup and not points_pending and addon_followup(case.order) and not addon_ready)
             return Response({'code':0, 'data':{'proposal':proposals.serialize(latest, actor=request.account, staff=True)
                                               if latest else None,
+                                              **self._first_points_transfer_funding(case, transferred),
                                               'execution_enabled':(points_execute if points_pending else (addon_ready
                                                   if followup and addon_followup(case.order) else (not ordinary_addon_waiting and (not followup or (followup_enabled() and not
                                                   (case.status == 'OPEN' and case.order.status == Order.Status.COMPLETED

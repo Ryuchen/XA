@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, getSession, getStoreSlug, toCoin, parseCoinAmount, formatMoney } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, getSession, getStoreSlug, toCoin, parseCoinAmount, formatMoney, type CoinUnitsPerCoin } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -7,6 +7,7 @@ import { Feedback, MutationDialog, useLoad, type Row } from "@/components/busine
 import { request, requestId } from "@/api/request"
 import { coinUnit } from "@xa/shared"
 import { useAdminAuth } from "@/lib/auth"
+import { fundingQuery, matchesFundingPreview, type FundingPreview } from "@/lib/negotiation-funding"
 import { toast } from "sonner"
 
 const endpoint = (id: number) => `/aftersales/${id}/negotiation-proposal/`
@@ -48,7 +49,7 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
   const [initialized, setInitialized] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const [retryError, setRetryError] = useState("")
-  const [funding, setFunding] = useState<Row | null>(null)
+  const [funding, setFunding] = useState<{ amount: number; units: CoinUnitsPerCoin; preview: FundingPreview } | null>(null)
   const [fundingLoading, setFundingLoading] = useState(false)
   const [fundingError, setFundingError] = useState("")
   const fundingSequence = useRef(0)
@@ -81,20 +82,30 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
   const terms: Row[] = estimate.data?.refund_units === refundUnits &&
     (estimate.data?.coin_units_per_coin ?? COIN_UNIT) === units && Array.isArray(estimate.data?.provider_terms)
     ? estimate.data.provider_terms : []
+  const assets = terms.length && Number.isSafeInteger(estimate.data?.refund_coin_units) &&
+    estimate.data!.refund_coin_units >= 0 && Number.isSafeInteger(estimate.data?.refund_points_hundredths) &&
+    estimate.data!.refund_points_hundredths >= 0 ? estimate.data : null
   const readOnlyFollowup = loaded.data?.followup_preview_only === true || estimate.data?.read_only === true
   const valuesValid = validRefund && idsValid && !estimate.loading && !estimate.error && terms.length === ids.length &&
     ids.every(id => terms.some(term => term.account_id === id && Number.isSafeInteger(term.retained_units))) && explanation.trim().length >= 2
   async function checkFunding() {
     if (refundUnits === null || fundingLoading) return
     const sequence = ++fundingSequence.current
+    const revision = getSession("admin").revision
+    const current = () => fundingSequence.current === sequence && getSession("admin").revision === revision
     setFundingLoading(true); setFundingError(""); setFunding(null)
     try {
-      const response = await request<Row>({url:`/aftersales/${ticket.id}/negotiation-funding/`, params:{refund_units:refundUnits, ...unitParams}})
-      if ((response.data.coin_units_per_coin ?? COIN_UNIT) !== units || response.data.refund_units !== refundUnits)
+      const useBookUnits = loaded.data?.funding_coin_units_per_coin !== undefined && refundUnits > 0
+      const capability = useBookUnits
+        ? (await request<Row>({url:endpoint(ticket.id)})).data.funding_coin_units_per_coin ?? null : undefined
+      if (!current()) return
+      const query = fundingQuery(refundUnits, units, capability)
+      const response = await request<Row>({url:`/aftersales/${ticket.id}/negotiation-funding/`, params:query})
+      if (!matchesFundingPreview(response.data, query, useBookUnits ? {terms: assets ?? {}, units} : undefined))
         throw new Error("资金核对结果与当前金额不一致。")
-      if (fundingSequence.current === sequence) setFunding(response.data)
-    } catch (error:any) {if (fundingSequence.current === sequence) setFundingError(error.message || "资金核对暂时不可用，请稍后重试。")}
-    finally {if (fundingSequence.current === sequence) setFundingLoading(false)}
+      if (current()) setFunding({amount: refundUnits, units: query.coin_units_per_coin ?? COIN_UNIT, preview: response.data})
+    } catch (error:any) {if (current()) setFundingError(error.message || "资金核对暂时不可用，请稍后重试。")}
+    finally {if (current()) setFundingLoading(false)}
   }
   async function send(payload: Pending) {
     const {data} = await request<Row>({url:endpoint(ticket.id), method:"POST", data:payload})
@@ -153,6 +164,8 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
     }} /></label>
     {refundUnits !== null && estimate.loading && <p className="text-sm">正在计算陪玩承担和保留收益…</p>}
     {refundUnits !== null && <Feedback message={estimate.error} retry={estimate.reload} />}
+    {refundUnits !== null && refundUnits > 0 && assets &&
+      <p className="text-sm">按原支付构成退回 {money(assets.refund_coin_units)} {coinUnit()}、{assets.refund_points_hundredths / 100} 积分。</p>}
     {readOnlyFollowup && Number.isSafeInteger(estimate.data?.remaining_refundable_units) &&
       <p role="status" className="text-sm">剩余可退 {money(estimate.data!.remaining_refundable_units)} {coinUnit()}；本次测算不冻结资金。</p>}
     {terms.map(term => <div key={term.account_id} className="rounded-md border p-3 text-sm">
@@ -168,11 +181,11 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
         {fundingLoading ? "正在核对…" : "核对资金来源"}
       </Button>
       <Feedback message={fundingError} />
-      {funding?.refund_units === refundUnits && <div className="space-y-1" role="status">
-        {funding.providers?.map((row:Row) => <p key={row.account_id}>
-          {names[ids.indexOf(Number(row.account_id))] || `陪玩 #${row.account_id}`}：待结算收益 {money(row.pending_income_units)}、钱包 {money(row.wallet_units)}、押金 {money(row.deposit_units)}、缺口 {money(row.shortfall_units)} {coinUnit()}
+      {funding?.amount === refundUnits && <div className="space-y-1" role="status">
+        {funding.preview.providers.map(row => <p key={row.account_id}>
+          {names[ids.indexOf(row.account_id)] || `陪玩 #${row.account_id}`}：待结算收益 {formatMoney(row.pending_income_units, funding.units)}、钱包 {formatMoney(row.wallet_units, funding.units)}、押金 {formatMoney(row.deposit_units, funding.units)}、缺口 {formatMoney(row.shortfall_units, funding.units)} {coinUnit()}
         </p>)}
-        <p>{funding.book_amounts_sufficient ? "账面金额可覆盖本次承担。" : "账面金额不足，需补足后再处理。"}此结果仅供核对，未冻结资金；执行前仍须重新核验钱包、押金及流水。</p>
+        <p>{funding.preview.book_amounts_sufficient ? "账面金额可覆盖本次承担。" : "账面金额不足，需补足后再处理。"}此结果仅供核对，执行前须重新核验钱包、押金及流水。</p>
       </div>}
     </div>}
     <label className="block space-y-1 text-sm">协商说明<Textarea value={explanation} maxLength={1000} disabled={locked || readOnlyFollowup} onChange={event => setExplanation(event.target.value)} /></label>

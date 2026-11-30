@@ -29,6 +29,13 @@ from .refund_math import RefundCalculationError, provider_refund_burden
 from .settlement import SettlementError
 
 
+def funding_coin_units(order):
+    try:
+        return new_wallet_coin_units(using=order._state.db)
+    except ValueError as exc:
+        raise ValidationError('本店钱包记账单位待核对') from exc
+
+
 def agreement_enabled():
     """The transferred-order consent path is restricted to disposable tests."""
     from .points_transfer_refund_access import permits
@@ -210,10 +217,7 @@ def preview_locked(case_id, *, refund_equivalent_units):
                                         original_price_weights={pk: weights[pk] for pk in scope})
     except RefundCalculationError as exc:
         raise ValidationError(str(exc)) from exc
-    try:
-        recovery_units = new_wallet_coin_units(using=order._state.db)
-    except ValueError as exc:
-        raise ValidationError('本店钱包记账单位待核对') from exc
+    recovery_units = funding_coin_units(order)
     terms, recoveries = [], []
     for pk in sorted(scope):
         amount, original_income = burden.amounts[pk], income.get(pk, 0)
