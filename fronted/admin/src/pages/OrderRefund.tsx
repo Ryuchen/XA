@@ -16,6 +16,7 @@ import {
 import { request, requestId } from "@/api/request"
 import { amountToCoinNumber, amountToXaCoin, xaCoinToAmount } from "@/lib/format"
 import { giftWalletRefundQuote, pendingMixedRefund, reviewedMixedRefund } from "@/lib/mixed-refund-review"
+import { matchesSegmentRefundPreview, segmentRefundPreviewBody, segmentRefundPreviewUnits } from "@/lib/segment-refund-review"
 
 function parseAmount(value: string, positive = false) {
   if (!/^\d+(?:\.\d)?$/.test(value.trim()))
@@ -40,9 +41,10 @@ export default function RefundDialog({
   const [quote, setQuote] = useState<Row | null>(null)
   const [negotiated, setNegotiated] = useState<Row[]>([])
   const [subsidy, setSubsidy] = useState<Row | null>(null)
-  const [segmentMode, setSegmentMode] = useState(false)
+  const [segmentUnits, setSegmentUnits] = useState<CoinUnitsPerCoin | null>(null)
+  const segmentMode = segmentUnits !== null
   const [segmentCandidates, setSegmentCandidates] = useState<Row[]>([])
-  const [affected, setAffected] = useState<number[]>([])
+  const [affected, setAffected] = useState<number[] | null>(null)
   const [scopeLocked, setScopeLocked] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -77,6 +79,19 @@ export default function RefundDialog({
     setError("")
     setIntent(requestId("refund"))
   }
+  async function readSegmentPreview(input: string, units: CoinUnitsPerCoin, scope?: number[]) {
+    const body = segmentRefundPreviewBody(input, units, scope)
+    const {data} = await request({url: `/orders/${order.id}/segment-refund-preview/`, method: "POST", data: body})
+    if (!matchesSegmentRefundPreview(data, Number(order.id), body))
+      throw new Error("逐段试算与原订单、提交金额或单位不一致，请重新读取。")
+    return data
+  }
+  function applySegmentPreview(data: Row) {
+    setSegmentCandidates(data.candidates)
+    setAffected(data.scope)
+    setScopeLocked(data.scope_locked)
+    setQuote(data)
+  }
   async function preview(initialize = false) {
     const id = ++sequence.current
     setBusy(true)
@@ -87,11 +102,10 @@ export default function RefundDialog({
       let response: Row
       let requested: number | null = null
       let requestedUnits: CoinUnitsPerCoin = COIN_UNIT
-      if (segmentMode) {
-        requested = parseAmount(amount, true)
-        response = (await request({ url: `/orders/${order.id}/segment-refund-preview/`, method: "POST",
-          data: { refund_amount: requested, affected_provider_account_ids: affected } })).data
-        if (current(id)) { setSegmentCandidates(response.candidates || []); setScopeLocked(!!response.scope_locked) }
+      if (segmentUnits !== null && !initialize) {
+        const result = await readSegmentPreview(amount, segmentUnits, affected ?? undefined)
+        if (current(id)) applySegmentPreview(result)
+        return
       } else if (subsidy) {
         const allocations = subsidy.shares.map((row: Row) => ({
           share_id: row.share_id,
@@ -139,6 +153,7 @@ export default function RefundDialog({
         ).data
       }
       if (!current(id)) return
+      if (segmentMode) throw new Error("本单的退款试算入口已变化，请从订单重新打开。")
       if (Number(response.order_id) !== Number(order.id))
         throw new Error("试算返回的订单不匹配，请重新读取。")
       if (response.wallet_coin_units_per_coin !== undefined &&
@@ -159,19 +174,23 @@ export default function RefundDialog({
     } catch (cause: any) {
       if (!current(id)) return
       const code = cause.errorCode || cause.body?.errorCode
-      if (initialize && code === "SEGMENT_SETTLEMENT_REFUND_REVIEW") {
+      if (!initialize && segmentMode && code === "WALLET_UNIT_CHANGED") {
+        void preview(true)
+      } else if (code === "SEGMENT_SETTLEMENT_REFUND_REVIEW") {
         try {
-          const raw = remaining == null ? null : remaining * COIN_UNIT / refundUnits
-          if (raw == null || !Number.isSafeInteger(raw) || raw <= 0)
+          const units = segmentRefundPreviewUnits(cause.data)
+          if (units === null) throw new Error("逐段试算的金额单位待核对，请重新读取订单。")
+          const initialAmount = remaining == null ? null : Math.floor(amountToCoinNumber(remaining, refundUnits))
+          if (!amount.trim() && (initialAmount == null || !Number.isSafeInteger(initialAmount) || initialAmount <= 0))
             throw new Error("剩余可退金额待核对，请重新读取订单。")
-          const data = (await request({ url: `/orders/${order.id}/segment-refund-preview/`, method: "POST",
-            data: { refund_amount: raw } })).data
-          if (!current(id)) return
-          if (Number(data.order_id) !== Number(order.id) || data.refund_amount !== raw)
-            throw new Error("核对结果与订单不一致，请重新读取。")
-          setSegmentMode(true); setSegmentCandidates(data.candidates || []); setAffected(data.scope || [])
-          setScopeLocked(!!data.scope_locked); setAmount(String(amountToCoinNumber(raw))); setQuote(data)
-          setError("")
+          const input = amount.trim() ? amount : String(initialAmount)
+          if (segmentUnits !== units) {
+            setSegmentCandidates([])
+            setSegmentUnits(units)
+          }
+          setAmount(input)
+          const data = await readSegmentPreview(input, units, affected ?? undefined)
+          if (current(id)) applySegmentPreview(data)
         } catch (nested: any) { if (current(id)) setError(nested.message || "逐段退款核对暂不可用。") }
       } else
       if (
@@ -223,9 +242,9 @@ export default function RefundDialog({
       ++sequence.current
     }
   }, [])
-  const eligible = subsidy
+  const eligible = !segmentMode && (subsidy
     ? quote?.recovery_available
-    : quote?.eligible && !quote?.evidence_error && !quote?.shortfalls?.length && !giftCaseRequired
+    : quote?.eligible && !quote?.evidence_error && !quote?.shortfalls?.length && !giftCaseRequired)
   return (
     <MutationDialog
       contentClassName="admin-order-refund-dialog sm:max-w-[1120px]"
@@ -483,20 +502,20 @@ export default function RefundDialog({
             {segmentMode && segmentCandidates.length > 0 && <div className="space-y-2">
               <p className="text-sm font-medium">受影响陪玩{scopeLocked ? "（按本次售后范围）" : ""}</p>
               {segmentCandidates.map((person: Row) => <label key={person.account_id} className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={affected.includes(person.account_id)} disabled={scopeLocked || busy || unknown}
+                <input type="checkbox" checked={affected?.includes(person.account_id) ?? false} disabled={scopeLocked || busy || unknown}
                   onChange={event => {
                     const checked = event.target.checked
                     invalidate()
-                    setAffected(previous => checked ? [...previous, person.account_id].sort((a,b) => a-b)
-                      : previous.filter(id => id !== person.account_id))
+                    setAffected(previous => checked ? [...(previous ?? []), person.account_id].sort((a,b) => a-b)
+                      : (previous ?? []).filter(id => id !== person.account_id))
                   }} />
-                {person.name} · 原价份额 {amountToXaCoin(person.original_share)} {coinUnit()}
+                {person.name} · 原价份额 {amountToXaCoin(person.original_share, segmentUnits ?? undefined)} {coinUnit()}
               </label>)}
             </div>}
             <Button
               type="button"
               variant="outline"
-              disabled={busy || unknown || (segmentMode && !affected.length)}
+              disabled={busy || unknown || (segmentMode && affected?.length === 0)}
               onClick={() => void preview()}
             >
               {busy ? "正在试算" : "读取最新试算"}
@@ -562,16 +581,17 @@ export default function RefundDialog({
                 />
               )}
               {segmentMode ? <>
-                <p className="text-sm">每位陪玩的承担金额已向上取整；预计门店取整差额 {amountToXaCoin(quote.rounding_to_store)} {coinUnit()}。</p>
+                <p className="text-sm">每位陪玩的承担金额已向上取整。预计门店取整差额 {amountToXaCoin(quote.rounding_to_store, quote.coin_units_per_coin)} {coinUnit()}。</p>
                 <DataTable rowKey="account_id" rows={quote.burdens || []} columns={[
                   { key:"name", label:"陪玩" },
                   ...([["burden", "承担"], ["pending_income", "本单待结算"], ["wallet_amount", "钱包可用"],
                     ["deposit_amount", "押金"], ["shortfall", "仍缺"]] as const).map(([key, label]) => ({
-                    key, label, render:(row: Row) => `${amountToXaCoin(row[key])} ${coinUnit()}`,
+                    key, label, render:(row: Row) => `${amountToXaCoin(row[key], quote.coin_units_per_coin)} ${coinUnit()}`,
                   })),
                 ]} />
+                {quote.estimated_sufficient === false && <p className="text-sm" role="status">按账内金额核对，本次承担仍有资金缺口。</p>}
                 {!!quote.payment_sources?.length && <p className="text-sm">退回来源：{quote.payment_sources.map((item: Row) =>
-                  `${({ PREPAID:"本金", GIFT:"赠送", COMPENSATION:"赔付" } as Row)[item.kind] || item.kind} ${amountToXaCoin(item.amount)} ${coinUnit()}`).join("、")}</p>}
+                  `${({ PREPAID:"本金", GIFT:"赠送", COMPENSATION:"赔付" } as Row)[item.kind] || item.kind} ${amountToXaCoin(item.amount, quote.coin_units_per_coin)} ${coinUnit()}`).join("、")}</p>}
                 {quote.payment_source_note && <p className="text-sm">{quote.payment_source_note}</p>}
                 <p className="text-sm">{quote.reason}。资金和押金可用性仍需执行前重新核对。</p>
               </> : <RecoveryTable rows={quote.recoveries || []} units={quote.coin_units_per_coin} />}

@@ -3641,8 +3641,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'], url_path='refund-preview')
     def refund_preview(self, request, pk=None):
         order = self.get_object()
-        from orders.amount_contract import project_refund_preview
+        from orders.amount_contract import order_amount_units, project_refund_preview
         from orders.refunds import refund_amount_from_api
+        from orders.segment_refund_preview import segment_refund_preview_enabled
         from orders.points_service_payment import needs_integrated_processing
         from orders.models import Reservation
         try:
@@ -3684,7 +3685,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             preview, _ = build_refund_plan(order, refund_amount=requested_amount)
             return Response({'code':0,'data':project_refund_preview(preview)})
         except RefundError as exc:
-            return Response({'code':400,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
+            data = exc.data
+            if exc.code == 'SEGMENT_SETTLEMENT_REFUND_REVIEW' and segment_refund_preview_enabled():
+                data = {**data, 'segment_refund_preview': {'kind': 'ORDINARY',
+                                                        'coin_units_per_coin': order_amount_units()}}
+            return Response({'code':400,'errorCode':exc.code,'msg':str(exc),'data':data})
 
     @action(detail=True, methods=['get'], url_path='negotiated-refund-options')
     def negotiated_refund_options(self, request, pk=None):

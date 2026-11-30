@@ -30,6 +30,12 @@ from .segment_settlement_plan import build_segment_settlement_plan
 from .settlement import SettlementError
 
 
+def segment_refund_preview_enabled():
+    from .segment_settlement import protection_enabled
+
+    return bool(getattr(settings, 'SEGMENT_REFUND_PREVIEW_ENABLED', False) and protection_enabled())
+
+
 def _scope(value):
     if value is None:
         return None
@@ -170,8 +176,7 @@ class SegmentRefundPreviewView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def post(self, request, order_id):
-        from .segment_settlement import protection_enabled
-        if not getattr(settings, 'SEGMENT_REFUND_PREVIEW_ENABLED', False) or not protection_enabled():
+        if not segment_refund_preview_enabled():
             return Response({'code':404, 'msg':'逐段退款核对暂未开放'}, status=404)
         if not is_console_account(request.account) or 'order:refund' not in get_account_permissions(request.account):
             return Response({'code':403, 'msg':'无退款核对权限'}, status=403)

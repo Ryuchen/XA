@@ -47,6 +47,14 @@ class SegmentRefundPreviewTest(APITransactionTestCase):
     def test_first_refund_allocates_once_per_person_and_rounds_each_up(self):
         order, replacement, old, current = self.finished_order()
         before = Transaction.objects.filter(order=order).count()
+        self.login(self.admin)
+        route_url = f'/api/admin/orders/{order.pk}/refund-preview/'
+        route = self.client.get(route_url).data
+        self.assertEqual(route['errorCode'], 'SEGMENT_SETTLEMENT_REFUND_REVIEW')
+        self.assertEqual(route['data'].get('segment_refund_preview'), {'kind': 'ORDINARY', 'coin_units_per_coin': 10})
+        with override_settings(SEGMENT_REFUND_PREVIEW_ENABLED=False):
+            self.assertNotIn('segment_refund_preview', self.client.get(route_url).data['data'])
+            self.assertEqual(self.preview(order, 510).status_code, 404)
         result = self.ok(self.preview(order, 510))
         rows = {row['account_id']:row for row in result['burdens']}
         self.assertEqual((rows[self.accounts[self.provider.pk].pk]['burden'],
@@ -172,6 +180,13 @@ class SegmentRefundPreviewTest(APITransactionTestCase):
         profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
         SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
         scope = {'affected_provider_account_ids': [account.pk]}
+        route_url = f'/api/admin/orders/{order.pk}/refund-preview/'
+        self.login(replacement)
+        self.assertEqual(self.client.get(route_url).status_code, 403)
+        self.login(self.admin)
+        route = self.client.get(route_url).data
+        self.assertEqual(route['errorCode'], 'SEGMENT_SETTLEMENT_REFUND_REVIEW')
+        self.assertEqual(route['data'].get('segment_refund_preview'), {'kind': 'ORDINARY', 'coin_units_per_coin': 100})
         stale = self.preview(order, 6000, coin_units_per_coin=10, **scope)
         self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'))
         self.assertEqual(self.preview(order, 60001, coin_units_per_coin=100, **scope).data['errorCode'],
