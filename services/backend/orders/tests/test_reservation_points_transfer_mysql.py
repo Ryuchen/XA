@@ -2982,6 +2982,20 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
 
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_paid_room_addon_handover_settles_after_wallet_cutover(self):
+        self.room_service = self.room_addon_purchase = True
+
+        @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+        def exercise():
+            from wallet.models import WalletBookWriteGate
+
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.exercise_paid_room_addon_handover(settle_after_cutover=True)
+
+        self.run_in_stores(exercise)
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
     def test_addon_handover_votes_wait_and_replay_during_wallet_cutover(self):
         self.run_paid_room_handover_cutover()
 
@@ -3720,7 +3734,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.join_replacement(replacement, change)
         return original, replacement, change
 
-    def exercise_paid_room_addon_handover(self, *, wallet_gate=False, reject=False):
+    def exercise_paid_room_addon_handover(self, *, wallet_gate=False, reject=False, settle_after_cutover=False):
         payment = self.pay_consultation_addon(self.original, addon=self.room_addon)
         former, replacement, transfer = self.transfer_and_enter_room()
         path = f'/api/orders/orders/{self.order_id}/'
@@ -3806,17 +3820,33 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         original_report = self.approve_report(self.original, transfer.previous_segment_id)
         current_report = self.approve_report(self.replacement, transfer.next_segment_id)
         due = max(original_report.submitted_at, current_report.submitted_at) + timedelta(hours=order.service_freeze_hours)
+        units = 10
+        if settle_after_cutover:
+            from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+            pause = 'paid-points-addon-handover'
+            self.assertTrue(pause_wallet_writes(pause))
+            self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            units = 100
         with mysql_settlement_time(due):
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
+            if settle_after_cutover:
+                self.assert_converted_room_addon_receipts(boss, staff, path, order, payment, handover)
         self.assertCountEqual(payment.segment_settlements.values_list('segment_id', 'amount'), expected_addon)
-        self.assertCountEqual(income.values_list('wallet__account_id', 'amount'),
-            [(self.original.pk, 3200), (self.replacement.pk, 4200),
-             (self.original.pk, 320), (self.replacement.pk, 420)])
+        self.assertCountEqual(income.values_list('wallet__account_id', 'amount', 'coin_units_per_coin'),
+            [(account.pk, amount * (units // 10), units) for account, amount in (
+                (self.original, 3200), (self.replacement, 4200), (self.original, 320), (self.replacement, 420))])
         order.refresh_from_db()
         self.assertEqual(order.settlement_store_funding, 1140)
         self.assertEqual((payment.consumption.paid_units, payment.consumption.refunded_units), (1000, 0))
-        self.assertEqual(Wallet.objects.get(account=self.buyer).balance, self.balance_before - 1000)
+        buyer_balance = (self.balance_before - 1000) * (units // 10)
+        self.assertEqual(Wallet.objects.get(account=self.buyer).balance, buyer_balance)
+        if settle_after_cutover:
+            print(f'{self.store.slug} order={order.pk} addon={payment.pk} handover={handover.pk} '
+                  f'funding_release={handover.funding_release_run.pk} income_units=100', flush=True)
+            return
         replay = self.ok(staff.post(handover_url, payload, format='json'))
         self.assertEqual((replay['id'], replay['status']), (handover.pk, 'ACCEPTED'))
         conflict = staff.post(handover_url, {**payload, 'retained_basis_raw': 300}, format='json')
@@ -3826,7 +3856,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             self.assertEqual((conflict.status_code, conflict.data['msg']), (400, '请求编号已用于其他换人方案'))
         self.assertEqual((payment.handovers.count(), OrderAddonFundingReleaseRun.objects.filter(handover=handover).count(),
                           income.count(), Wallet.objects.get(account=self.buyer).balance),
-                         (1, 1, 4, self.balance_before - 1000))
+                         (1, 1, 4, buyer_balance))
         if wallet_gate:
             self.assert_handover_replay_after_cutover((boss, former, replacement), decision, handover)
         print(f'{self.store.slug} room={self.room_id} order={order.pk} addon={payment.pk} '
@@ -3834,6 +3864,52 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
               f'addon_income={[amount for _, amount in expected_addon]} funding={order.settlement_store_funding} '
               f'waiting_session={waited}',
               flush=True)
+
+    def assert_converted_room_addon_receipts(self, boss, staff, path, order, payment, handover):
+        from wallet.models import PreciseEarningsDeposit, WalletBookPause
+
+        self.receipt.refresh_from_db()
+        self.assertEqual((self.receipt.payment.amount, self.receipt.payment.coin_units_per_coin,
+                          self.receipt.ledger.amount), (-6000, 10, -10000))
+        self.assertEqual((payment.buyer_transaction.amount, payment.buyer_transaction.coin_units_per_coin), (-1000, 10))
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        self.assertEqual(ConsumptionConfirmation.objects.get(order=order).amount, 6000)
+        released = list(PassReceiptUsageEvent.objects.filter(state__receipt=self.funding_receipt, kind='RELEASE')
+                        .order_by('version').values_list('amount', flat=True))
+        self.assertEqual((sum(released), released[-1]), (860, 60))
+        marker = OrderSegmentSettlementManifest.objects.get(order=order).legacy_wallet_cutover
+        self.assertEqual((marker['funding']['handover_id'], marker['funding']['pause_id'], marker['legacy_people']),
+                         (handover.pk, 'paid-points-addon-handover', []))
+        deposits = PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
+        self.assertCountEqual(deposits.values_list('income_transaction__amount', 'provider_transaction__amount',
+                                                  'store_transaction__amount'),
+            [(gross, -(gross * 60 // 100), gross * 60 // 100) for gross in (32000, 42000, 3200, 4200)])
+        for actor, balance, paid_deposit in ((self.original, 14080, 21120), (self.replacement, 18480, 27720)):
+            wallet = Wallet.objects.get(account=actor)
+            self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (balance, 100))
+            self.assertEqual(EscortProfile.objects.get(account=actor).deposit_paid_hundredths, paid_deposit)
+        with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+              connections['default'].execute_wrapper(self.reject_detail_writes)):
+            self.assertEqual(self.ok(boss.get(path))['settlement_status'], 'SETTLED')
+            detail = self.ok(staff.get(f'/api/admin/orders/{order.pk}/'))
+            self.assertEqual(detail['precise_income'], {'coin_units_per_coin': 100, 'provider_income': 74000, 'shop_income': 0})
+            for actor, gross, addon in ((self.original, 35200, 3200), (self.replacement, 46200, 4200)):
+                breakdown = self.ok(self.api(actor).get(path + 'settlement-breakdown/'))
+                self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw'],
+                                  breakdown['totals']['addon_net_income_raw']), (100, gross, addon), breakdown)
+        with transaction.atomic(using=self.store.database_alias):
+            WalletBookPause.objects.filter(pk=marker['funding']['pause_id']).update(resumed_coin_units=10)
+            breakdown = self.ok(self.api(self.replacement).get(path + 'settlement-breakdown/'))
+            self.assertIsNone(breakdown['totals']['posted_income_raw'])
+            transaction.set_rollback(True, using=self.store.database_alias)
+        with transaction.atomic(using=self.store.database_alias):
+            deposits.get(income_transaction__wallet__account=self.replacement, income_transaction__amount=4200).delete()
+            breakdown = self.ok(self.api(self.replacement).get(path + 'settlement-breakdown/'))
+            self.assertIsNone(breakdown['totals']['posted_income_raw'])
+            detail = self.ok(staff.get(f'/api/admin/orders/{order.pk}/'))
+            self.assertEqual(detail['settlement_status'], 'REVIEW')
+            self.assertIsNone(detail['precise_income']['provider_income'])
+            transaction.set_rollback(True, using=self.store.database_alias)
 
     def assert_rejected_handover_vote_after_cutover(self, boss, former, replacement, decision, proposal_id):
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes

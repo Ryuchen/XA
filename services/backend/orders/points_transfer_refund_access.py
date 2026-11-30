@@ -1056,7 +1056,7 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
     Read-only reporting locks an existing mutex without initializing one.
     """
     connection, store = transaction.get_connection(), current_store()
-    if (phase not in ('report', 'refund', 'settlement') or (read_only and phase != 'report')
+    if (phase not in ('report', 'refund', 'settlement') or (read_only and phase == 'refund')
             or getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is not True or connection.vendor != 'mysql'
             or not connection.in_atomic_block or not store or store.database_alias != connection.alias
             or type(order_id) is not int or order_id <= 0
@@ -1073,6 +1073,12 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if not order:
         raise ValidationError('积分转单订单不存在')
+    if read_only and phase == 'settlement':
+        from .segment_wallet_cutover import POINTS_ADDON_CUTOVER
+
+        if order.refund_records.exists() or not OrderSegmentSettlementManifest.objects.filter(
+                order=order, legacy_wallet_cutover__version=POINTS_ADDON_CUTOVER).exists():
+            raise ValidationError('积分加购的原钱包换算结算凭证待核对')
     if (order.refund_records.count() > 3 and
             (phase == 'settlement' or (phase == 'refund' and allow_addon_completion))):
         from .points_round_refund_scope import locked as round_scope

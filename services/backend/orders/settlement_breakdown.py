@@ -326,6 +326,7 @@ def _manifest_main(order, account, segments, unknowns):
         'manifest': manifest,
         'plan': plan,
         'hash_valid': hash_valid,
+        'record_valid': record_valid,
         'person_plan': person_plan,
         'settlement': settlement,
         'main_net': main_net,
@@ -339,7 +340,13 @@ def _manifest_main(order, account, segments, unknowns):
     }
 
 
-def _manifest_addons(order, account, segments, manifest, plan, person_settled, plan_hash_valid, unknowns):
+def _manifest_addons(order, account, segments, manifest, plan, person_settled, plan_hash_valid, unknowns,
+                     *, person_verified=False):
+    from .segment_wallet_cutover import POINTS_ADDON_CUTOVER
+
+    cutover = manifest.legacy_wallet_cutover if manifest else None
+    converted_handover = isinstance(cutover, dict) and cutover.get('version') == POINTS_ADDON_CUTOVER
+    verified_handover = converted_handover and person_verified
     funding_values = [plan.get('points_funding'), plan.get('ordinary_transfer_funding')]
     funding_valid = all(value is None or isinstance(value, dict) for value in funding_values)
     for value in funding_values:
@@ -382,7 +389,7 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
         # A corrupt manifest must not turn another provider's payment or credit
         # into a readable line merely because its ID was referenced here.
         visible_payment = payment if payment and payment.intent.order_id == order.pk \
-            and payment.intent.provider_id == account.pk else None
+            and (payment.intent.provider_id == account.pk or (verified_handover and segment)) else None
         amount = _integer(part.get('provider_income_units'))
         part_valid = bool(visible_payment and segment and amount is not None)
         if visible_payment:
@@ -415,8 +422,12 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
             report_valid = bool(segment_row and row.report.segment_id == segment_id)
             if legacy_row:
                 report_valid = bool(row.report.order_id == order.pk)
-            credit_valid = bool((amount == 0 and tx is None) or (amount and amount > 0
-                and _valid_income_tx(tx, order=order, account_id=account.pk, amount=amount)))
+            units = COIN_HUNDREDTHS if verified_handover else LEGACY_COIN_UNITS
+            credit_valid = bool((not converted_handover or verified_handover) and (
+                (amount == 0 and tx is None) or (amount and amount > 0
+                    and (not verified_handover or (tx and tx.coin_units_per_coin == units))
+                    and _valid_income_tx(tx, order=order, account_id=account.pk,
+                        amount=convert_coin_units(amount, LEGACY_COIN_UNITS, units)))))
             row_valid = bool(part_valid and row.amount == amount and report_valid and credit_valid)
             if not row_valid:
                 row_unknowns.append(_unknown('ADDON_SETTLEMENT_INVALID',
@@ -761,7 +772,7 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
         main = _manifest_main(order, account, segments, unknowns)
         addons = _manifest_addons(order, account, segments, manifest, main['plan'],
             person_settled=main['settlement'] is not None,
-            plan_hash_valid=main['hash_valid'], unknowns=unknowns)
+            plan_hash_valid=main['hash_valid'], unknowns=unknowns, person_verified=main['record_valid'])
     elif (precise_parts := _precise_addon_parts(order, account, segments, legacy_user, unknowns)) is not None:
         main, addons = precise_parts
     else:

@@ -569,15 +569,24 @@ def _verify_person_credit(order, row, prior):
 
 @contextmanager
 def _wallet_cutover_read_scope(order, manifest):
+    from .segment_wallet_cutover import POINTS_ADDON_CUTOVER
+
     proof = manifest.legacy_wallet_cutover
     native = manifest.plan.get('native_wallet_transfer') if isinstance(manifest.plan, dict) else None
     native_refund = isinstance(native, dict) and 'refund' in native
-    if not native_refund and (not isinstance(proof, dict) or proof.get('version') != 2):
+    version = proof.get('version') if isinstance(proof, dict) else None
+    if not native_refund and version not in (2, POINTS_ADDON_CUTOVER):
         yield
         return
     from .points_transfer_refund_access import after_transfer, permits, verification_scope
     try:
-        if any(permits(order, phase=phase) for phase in ('refund', 'settlement', 'report')):
+        if version == POINTS_ADDON_CUTOVER:
+            if permits(order, phase='settlement'):
+                yield
+            else:
+                with transaction.atomic(), after_transfer(order.pk, phase='settlement', read_only=True):
+                    yield
+        elif any(permits(order, phase=phase) for phase in ('refund', 'settlement', 'report')):
             with verification_scope(order):
                 yield
         else:
@@ -612,10 +621,21 @@ def _verify_person_posting(order, row):
     _verify_person_credit(order, row, prior)
     if prior is not None or native:
         verify_clock(order, 'PERSON', row.pk, 'PERSON', row.settled_at, require_clock())
+        known = {row.income_transaction_id} if row.income_transaction_id else set()
+        if manifest.plan.get('points_funding', {}).get('addons'):
+            from .segment_addon_settlement import validate_records
+            deposits = validate_records(order, manifest, {row.account_id: row}, known,
+                                        precise=True, account_id=row.account_id)
+            deposits.update(pk for pk in (row.deposit_debit_id, row.deposit_credit_id) if pk)
+            actual_deposits = order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
+                Q(wallet__account_id=row.account_id, tx_type=Transaction.TxType.DEPOSIT)
+                | Q(deposit_owner_id=row.account_id, tx_type=Transaction.TxType.DEPOSIT_INCOME))
+            if set(actual_deposits.values_list('pk', flat=True)) != deposits:
+                raise SettlementError('陪玩存在无法归属的逐段押金流水')
         actual = set(order.transactions.filter(wallet__account_id=row.account_id,
             tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS,
             reversal_of__isnull=True).values_list('pk', flat=True))
-        if actual != ({row.income_transaction_id} if row.income_transaction_id else set()):
+        if actual != known:
             raise SettlementError('陪玩存在无法归属的逐段收益流水')
 
 
@@ -794,7 +814,8 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     if snapshot_ids is None and (manifest.plan.get('points_funding', {}).get('addons')
                                  or manifest.plan.get('ordinary_transfer_funding', {}).get('addons')):
         from .segment_addon_settlement import validate_records
-        validate_records(order, manifest, {row.account_id: row for row in records}, known, clock=clock)
+        accounted_deposits.update(validate_records(order, manifest, {row.account_id: row for row in records},
+                                                    known, clock=clock, precise=prior is not None))
     elif (snapshot_ids is None and manifest.plan.get('points_funding', {}).get('addon_refund_ids')
           and manifest.addon_settlements.exists()):
         raise SettlementError('全额退款加购存在多余逐段结算记录')
@@ -815,8 +836,11 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     if finalized:
         inviter = manifest.inviter_transaction
         if plan.inviter_income:
+            inviter_units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
             if (not inviter or inviter.order_id != order.pk or inviter.tx_type != Transaction.TxType.INCOME
-                    or inviter.status != 'SUCCESS' or inviter.amount != plan.inviter_income or inviter.reversal_of_id
+                    or inviter.status != 'SUCCESS' or inviter.coin_units_per_coin != inviter_units
+                    or inviter.amount != convert_coin_units(plan.inviter_income, plan.coin_units_per_coin, inviter_units)
+                    or (precise and inviter.created_at < manifest.finalized_at) or inviter.reversal_of_id
                     or inviter.reversals.exists() or inviter.balance_after != inviter.balance_before + inviter.amount
                     or (order.inviter_account_id and inviter.wallet.account_id != order.inviter_account_id)
                     or (order.inviter_id and inviter.wallet.user_id != order.inviter_id)):
@@ -831,7 +855,8 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
                         else f'referral-income:{inviter.pk}')
                     lot = PointFundingLot.objects.filter(source_key=source_key).first()
                     if (not lot or lot.account_id != inviter.wallet.account_id or lot.kind != PointFundingLot.Kind.PREPAID
-                            or lot.remaining > inviter.amount):
+                            or (precise and lot.coin_units_per_coin != inviter_units)
+                            or lot.remaining > convert_coin_units(inviter.amount, inviter_units, lot.coin_units_per_coin)):
                         raise SettlementError('老板推荐佣金本金来源待核对')
         elif inviter:
             raise SettlementError('零推荐佣金存在异常流水')
@@ -1062,10 +1087,11 @@ def _finalize(order, manifest, plan, *, trace_id):
         raise SettlementError('逐段报单时间或版本待核对')
     inviter_tx = None
     if plan.inviter_income:
-        inviter_tx = _credit_wallet(order=order, amount=plan.inviter_income, tx_type=Transaction.TxType.INCOME,
+        inviter_tx = _credit_wallet(order=order, amount=convert_coin_units(plan.inviter_income, plan.coin_units_per_coin, units),
+            tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'推荐分佣：{order.order_no}', event='order.settle.inviter', trace_id=trace_id,
             user_id=order.inviter_id, account_id=order.inviter_account_id,
-            log_after_commit='points_funding' in manifest.plan)
+            log_after_commit=units == COIN_HUNDREDTHS or 'points_funding' in manifest.plan)
         transaction.on_commit(lambda: notify_wallet_update(inviter_tx.wallet))
         if ('points_funding' in manifest.plan or 'ordinary_transfer_funding' in manifest.plan) and inviter_tx.wallet.account_id:
             from club_accounts.models import ClubAccount
@@ -1073,7 +1099,7 @@ def _finalize(order, manifest, plan, *, trace_id):
                 from engagement.models import PointFundingLot
                 PointFundingLot.objects.create(account_id=inviter_tx.wallet.account_id,
                     source_key=f'points-segment-referral:{manifest.pk}',
-                    kind=PointFundingLot.Kind.PREPAID, remaining=inviter_tx.amount)
+                    kind=PointFundingLot.Kind.PREPAID, remaining=inviter_tx.amount, coin_units_per_coin=units)
         else:
             from .referral_evidence import record_referral_principal
             record_referral_principal(inviter_tx)
@@ -1529,7 +1555,7 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         addon_funding = manifest.plan.get('points_funding') or manifest.plan.get('ordinary_transfer_funding') or {}
         if addon_funding.get('addons'):
             from .segment_addon_settlement import settle_person
-            settle_person(order, manifest, settlement_record, profile, now=clock, trace_id=trace_id)
+            settle_person(order, manifest, settlement_record, profile, now=clock, trace_id=trace_id, units=units)
         if person.income == 0:
             from wallet.refund_recovery_order import close_for_zero_settlement
             close_for_zero_settlement(profile, settlement_record, now=clock)

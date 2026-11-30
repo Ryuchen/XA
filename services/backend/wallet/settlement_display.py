@@ -276,9 +276,12 @@ def _precise_direct_subsidy(order):
 def precise_order_income(order):
     from orders.models import OrderSegmentSettlementManifest
     from orders.segment_native_wallet import has_transfer
+    from orders.segment_wallet_cutover import POINTS_ADDON_CUTOVER
+
+    refund = order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED
     points_cutover = (OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False,
-                      legacy_wallet_cutover__version=2).first() if order.settled_at
-                      and order.payment_status == 'PARTIALLY_REFUNDED' else None)
+                      legacy_wallet_cutover__version=2 if refund else POINTS_ADDON_CUTOVER).first()
+                      if order.settled_at and (refund or order.room_required_snapshot) else None)
     if points_cutover or has_transfer(order):
         from orders.segment_settlement import verify_finalized
         from orders.settlement import SettlementError
