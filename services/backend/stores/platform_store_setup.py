@@ -23,11 +23,13 @@ from console.deposit_rules import DepositConfigError, current_deposit_setup, sav
 from console.settlement_clocks import ClockConfigError, save_clocks
 from console.config_readiness import CONFIRMABLE, CONFIRM_RESOURCE, _last_confirmation, _snapshot, selected_configuration_evidence
 from console.models import AdminAuditLog
+from engagement.recharge_pricing import RechargePackageUnitUnavailable, recharge_package_units
 from orders.capacity import current_capacity_rules
 from orders.grab_config import current_rules as current_grab_rules
 from orders.points_redemption_config import current_rules as current_points_terms
 from stores.context import store_context
 from stores.db import transaction as store_transaction
+from wallet.money import LEGACY_COIN_UNITS
 from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
     save_withdraw_rules, withdrawal_setup_snapshot)
 from wallet.settlement_clocks import current_rules as current_clock_rules
@@ -50,19 +52,23 @@ class SetupError(ValueError):
         self.status, self.code = status, code
 
 
-def _membership_setup_snapshot():
+def _membership_setup_snapshot(*, recharge_units=None):
     from engagement.models import ClubOperationConfig, RechargePackage, VipTier
     from engagement.serializers import PackageSerializer, TierSerializer
     from console.serializers import AdminBossTypeSerializer
     from users.models import BossType
     from django.core.serializers.json import DjangoJSONEncoder
+    units = recharge_package_units() if recharge_units is None else recharge_units
     operation = ClubOperationConfig.objects.filter(pk=1).first()
     data = {'vip_enabled': operation.vip_enabled if operation else None,
             'base_points_rate': operation.base_points_rate if operation else None,
             'birthday_multiplier': operation.birthday_multiplier if operation else None,
             'boss_types': list(AdminBossTypeSerializer(BossType.objects.order_by('sort_order', 'pk'), many=True).data),
-            'recharge_packages': list(PackageSerializer(RechargePackage.objects.order_by('amount', 'pk'), many=True).data),
+            'recharge_packages': list(PackageSerializer(RechargePackage.objects.order_by('amount', 'pk'), many=True,
+                context={'coin_units_per_coin': units}).data),
             'vip_tiers': list(TierSerializer(VipTier.objects.select_related('boss_type').order_by('level', 'pk'), many=True).data)}
+    if units != LEGACY_COIN_UNITS:
+        data['recharge_package_coin_units_per_coin'] = units
     # Canonical JSON provides an optimistic version over both existing lists,
     # without introducing another configuration record.
     encoded = json.dumps(data, cls=DjangoJSONEncoder, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -135,7 +141,7 @@ class PlatformSetupBase(APIView):
             finish_failure('failed', getattr(exc, 'code', 'SETUP_UNAVAILABLE'))
             return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
                              'msg': str(exc)}, status=exc.status)
-        except PassConfigUnitUnavailable as exc:
+        except (PassConfigUnitUnavailable, RechargePackageUnitUnavailable) as exc:
             finish_failure('failed', exc.default_code)
             return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
         except ValueError as exc:
@@ -258,6 +264,8 @@ class PlatformSetupView(PlatformSetupBase):
             return response
         except SetupError as exc:
             return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+        except RechargePackageUnitUnavailable as exc:
+            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店配置暂不可读取，请稍后重试'}, status=503)
 
@@ -599,14 +607,20 @@ class PlatformSetupMembershipView(PlatformSetupBase):
         def change(store, actor, operation_id):
             from club_accounts.models import ClubAccount
             from engagement.models import ClubOperationConfig, RechargePackage, VipTier
-            from engagement.recharge_pricing import lock_recharge_packages
+            from engagement.recharge_pricing import RechargePackageUnitChanged, lock_recharge_packages
             from engagement.serializers import PackageSerializer, TierSerializer
             from console.serializers import AdminBossTypeSerializer
             from users.models import BossType
             from rest_framework.exceptions import ValidationError
             from club_accounts.license_quota import lock_category
+            from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
             if store.status != Store.Status.CONFIGURING:
                 raise SetupError('该入口仅用于门店首次开业前的初始化')
+            if kind == 'recharge-package':
+                try:
+                    admit_wallet_write()
+                except (WalletBookWritePaused, WalletBookGateUnavailable) as exc:
+                    raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             lock_category('BOSS')
             # Structural tier and switch changes use the membership
             # transition and entitlement-preservation workflow below.
@@ -619,7 +633,8 @@ class PlatformSetupMembershipView(PlatformSetupBase):
             operation = ClubOperationConfig.objects.select_for_update().filter(pk=1).first()
             if operation is None:
                 raise SetupError('门店会员基础配置尚未初始化')
-            before, version = _membership_setup_snapshot()
+            units = recharge_package_units()
+            before, version = _membership_setup_snapshot(recharge_units=units)
             if request.data['version'] != version:
                 raise SetupError('配置已变化，请刷新后重新核对', 409, 'CONFIG_CHANGED')
             if kind == 'vip-settings':
@@ -634,7 +649,7 @@ class PlatformSetupMembershipView(PlatformSetupBase):
                     serializer.save()
                 except ValidationError as exc:
                     raise SetupError(str(exc.detail), 400, 'CONFIG_INVALID') from exc
-                after, new_version = _membership_setup_snapshot()
+                after, new_version = _membership_setup_snapshot(recharge_units=units)
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150], method='PUT',
                     path=request.path[:255], resource='initial-vip-settings', object_id='1',
                     request_body={'before': before, 'after': after, 'actor_kind': 'platform',
@@ -650,7 +665,7 @@ class PlatformSetupMembershipView(PlatformSetupBase):
                     change_switch(operation, config['vip_enabled'], locked_accounts, actor, operation_id, request)
                 except ValidationError as exc:
                     raise SetupError(str(exc.detail), 400, 'CONFIG_INVALID') from exc
-                after, new_version = _membership_setup_snapshot()
+                after, new_version = _membership_setup_snapshot(recharge_units=units)
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150], method='PUT',
                     path=request.path[:255], resource='initial-vip-switch', object_id='1',
                     request_body={'before': before, 'after': after, 'actor_kind': 'platform',
@@ -677,7 +692,7 @@ class PlatformSetupMembershipView(PlatformSetupBase):
                 from coupons.notifier import notify_coupon_catalog_changed
                 store_transaction.on_commit(notify_vip_config_changed)
                 store_transaction.on_commit(notify_coupon_catalog_changed)
-                after, new_version = _membership_setup_snapshot()
+                after, new_version = _membership_setup_snapshot(recharge_units=units)
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150], method='PUT',
                     path=request.path[:255], resource='initial-vip-reorder', object_id='',
                     request_body={'before': before, 'after': after, 'actor_kind': 'platform',
@@ -696,7 +711,8 @@ class PlatformSetupMembershipView(PlatformSetupBase):
             row = model.objects.select_for_update().filter(pk=target_id).first() if target_id else None
             if target_id and row is None:
                 raise SetupError('配置记录不存在', 404, 'CONFIG_NOT_FOUND')
-            serializer = serializer_type(row, data=request.data['configuration'], partial=row is not None)
+            serializer = serializer_type(row, data=request.data['configuration'], partial=row is not None,
+                context={'coin_units_per_coin': units} if kind == 'recharge-package' else {})
             try:
                 serializer.is_valid(raise_exception=True)
                 if (kind == 'boss-type' and row and row.is_active
@@ -718,9 +734,11 @@ class PlatformSetupMembershipView(PlatformSetupBase):
                 if kind == 'boss-type':
                     from engagement.notifier import notify_vip_config_changed
                     store_transaction.on_commit(notify_vip_config_changed)
+            except RechargePackageUnitChanged as exc:
+                raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             except ValidationError as exc:
                 raise SetupError(str(exc.detail), 400, 'CONFIG_INVALID') from exc
-            after, new_version = _membership_setup_snapshot()
+            after, new_version = _membership_setup_snapshot(recharge_units=units)
             AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150], method='PUT',
                 path=request.path[:255], resource=f'initial-{kind}', object_id=str(saved.pk),
                 request_body={'before': before, 'after': after, 'actor_kind': 'platform',

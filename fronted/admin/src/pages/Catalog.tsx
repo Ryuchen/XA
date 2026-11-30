@@ -121,6 +121,7 @@ export interface ResourceSpec {
   columns: Column[]
   defaults: Row
   money?: string[]
+  moneyInStoreUnit?: boolean
   transform?: (data: Row, source: Row) => Row
   deletePermission?: string
   archived?: boolean
@@ -1006,8 +1007,9 @@ export function ResourcePage({
         return
       }
     }
+    if (spec.moneyInStoreUnit) initial.coin_units_per_coin = list.data?.coin_units_per_coin
     for (const key of spec.money || [])
-      initial[key] = amountToCoinNumber(initial[key])
+      initial[key] = amountToCoinNumber(initial[key], spec.moneyInStoreUnit ? initial.coin_units_per_coin : COIN_UNIT)
     for (const field of spec.fields)
       if (field.type === "datetime-local" && initial[field.key]) {
         const date = new Date(initial[field.key])
@@ -1050,9 +1052,9 @@ export function ResourcePage({
   const presentation = directoryPresentation[spec.resource]
   const directoryIcon = presentation?.icon || (spec.resource === "boss-types" ? Percent : Boxes)
   const review = useSourceReviewState(`/admin/${spec.resource}/`)
-  const couponUnits = list.data?.coin_units_per_coin
+  const storeUnits = list.data?.coin_units_per_coin
   const locked = list.loading || !!list.error || review.locked ||
-    (spec.resource === "coupons" && couponUnits !== COIN_UNIT && couponUnits !== HUNDREDTH_COIN_UNIT)
+    ((spec.resource === "coupons" || spec.moneyInStoreUnit === true) && storeUnits !== COIN_UNIT && storeUnits !== HUNDREDTH_COIN_UNIT)
   const hasAppliedFilters = Boolean(query.keyword?.trim()) || (query.is_active != null && query.is_active !== "")
   const emptyBossTypes = spec.resource === "boss-types" && list.data?.total === 0
   const clearFilters = () => {
@@ -1788,8 +1790,18 @@ export function ResourceEditor({
             value ??
             (field.type === "boolean" ? false : field.multiple ? [] : "")
         }
-        for (const key of spec.money || [])
-          data[key] = xaCoinToAmount(data[key])
+        if (spec.moneyInStoreUnit) {
+          const units = initial.coin_units_per_coin
+          if (units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT) throw new Error("门店金额单位待核对，请刷新列表。")
+          for (const key of spec.money || []) {
+            const amount = parseRuleCoinAmount(data[key] === "" ? 0 : data[key], units)
+            if (amount === undefined || amount % (units / COIN_UNIT)) throw new Error("请按档位支持的精度填写金额。")
+            data[key] = amount
+          }
+          data.coin_units_per_coin = units
+        } else {
+          for (const key of spec.money || []) data[key] = xaCoinToAmount(data[key])
+        }
         const submitted = spec.resource === "coupons" ? couponAmountPayload(data, initial, editedCouponAmounts) : data
         const payload = spec.transform ? spec.transform(submitted, form) : submitted
         let body: Row | FormData = payload

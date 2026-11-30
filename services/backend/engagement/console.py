@@ -1,4 +1,5 @@
 from stores.db import transaction
+from django.conf import settings
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -9,8 +10,8 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet, GenericViewSet
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.views import APIView
-from console.mixins import EnvelopeViewSetMixin
-from console.permissions import HasConsolePerm
+from console.mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
+from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
     MemberProfile, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
@@ -780,28 +781,52 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
             'unit': row.price_unit} for row in first + extra]})
 
 
-class PackageViewSet(EnvelopeViewSetMixin, ModelViewSet):
+class PackageViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     queryset = RechargePackage.objects.all()
     serializer_class = PackageSerializer
     default_perm = 'engagement:view'
     required_perms = {key: 'engagement:edit' for key in ['create', 'update', 'partial_update', 'destroy']}
 
+    def get_serializer_context(self):
+        from .recharge_pricing import recharge_package_units
+
+        context = super().get_serializer_context()
+        if not hasattr(self, '_package_units'):
+            self._package_units = recharge_package_units()
+        context['coin_units_per_coin'] = self._package_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._package_units
+        return response
+
+    def _lock_package_configuration(self, request):
+        from wallet.book_write_gate import admit_wallet_write
+        from .recharge_pricing import lock_recharge_packages
+
+        admit_wallet_write()
+        lock_recharge_packages()
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                business_cycle=request.account.business_cycle).first()
+            if 'engagement:edit' not in get_account_permissions(actor):
+                raise PermissionDenied('本店充值档位配置权限已变化，请重新登录核对')
+
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        from .recharge_pricing import lock_recharge_packages
-        lock_recharge_packages()
+        self._lock_package_configuration(request)
         return super().create(request, *args, **kwargs)
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
-        from .recharge_pricing import lock_recharge_packages
-        lock_recharge_packages()
+        self._lock_package_configuration(request)
         return super().update(request, *args, **kwargs)
 
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
-        from .recharge_pricing import lock_recharge_packages
-        lock_recharge_packages()
+        self._lock_package_configuration(request)
         return super().destroy(request, *args, **kwargs)
 
 

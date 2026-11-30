@@ -271,11 +271,12 @@ const operationsSpecs: Record<string, ResourceSpec> = {
     resource: "recharge-packages",
     title: "充值档位",
     description:
-      "只在消费此充值批次余额时计算积分，充值本身不加积分；修改仅影响新充值。",
+      "消费积分按付款时的会员等级和本店规则计算。档位修改仅影响新充值。",
     permission: "engagement",
     deletePermission: "engagement:edit",
-    defaults: { amount: 0, gift_amount: 0, points_rate: 100, active: true },
+    defaults: { amount: 0, gift_amount: 0, active: true },
     money: ["amount", "gift_amount"],
+    moneyInStoreUnit: true,
     fields: [
       {
         key: "amount",
@@ -283,6 +284,7 @@ const operationsSpecs: Record<string, ResourceSpec> = {
         type: "number",
         min: 0.1,
         step: 0.1,
+        required: true,
       },
       {
         key: "gift_amount",
@@ -291,30 +293,18 @@ const operationsSpecs: Record<string, ResourceSpec> = {
         min: 0,
         step: 0.1,
       },
-      {
-        key: "points_rate",
-        label: "消费积分倍率（100 表示 1 倍）",
-        type: "number",
-        min: 100,
-        max: 1000,
-      },
       { key: "active", label: "启用", type: "boolean" },
     ],
     columns: [
       {
         key: "amount",
         label: "实充",
-        render: (row) => `${amountToXaCoin(row.amount)} ${coinUnit()}`,
+        render: (row) => `${amountToXaCoin(row.amount, row.coin_units_per_coin)} ${coinUnit()}`,
       },
       {
         key: "gift_amount",
         label: "赠送",
-        render: (row) => `${amountToXaCoin(row.gift_amount)} ${coinUnit()}`,
-      },
-      {
-        key: "points_rate",
-        label: "积分倍率",
-        render: (row) => `${row.points_rate / 100} 倍`,
+        render: (row) => `${amountToXaCoin(row.gift_amount, row.coin_units_per_coin)} ${coinUnit()}`,
       },
       {
         key: "active",

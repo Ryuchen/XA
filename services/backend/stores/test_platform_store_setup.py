@@ -220,6 +220,52 @@ class PlatformSetupTests(TransactionTestCase):
         with store_context(self.original):
             self.assertFalse(SystemConfig.objects.filter(key=PASS_DAILY_PRICE_KEY_PREFIX + 'BLACK').exists())
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_platform_recharge_packages_follow_the_target_store_unit(self):
+        from django.db import connections
+        from engagement.models import ClubOperationConfig, RechargePackage
+        from wallet.models import WALLET_COIN_UNITS_KEY, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        route = self.url + '/membership/recharge-package'
+        with store_context(self.branch):
+            ClubOperationConfig.objects.get_or_create(pk=1)
+        legacy = self.client.get(self.url).data['data']['membership']
+        if settings.ISOLATED_CONTROL_PLANE and connections[self.branch.database_alias].vendor == 'mysql':
+            self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True))
+            pause_id = 'platform-recharge-packages-cutover'
+            with store_context(self.branch):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes(pause_id))
+            blocked = self.client.put(route, {'version': legacy['version'], 'id': None,
+                'configuration': {'amount': 13500, 'gift_amount': 310}}, format='json')
+            self.assertEqual((blocked.status_code, blocked.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            with store_context(self.branch):
+                self.assertFalse(RechargePackage.objects.filter(amount=13500).exists())
+                self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
+                self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+        else:
+            with store_context(self.branch):
+                SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        current = self.client.get(self.url).data['data']['membership']
+        self.assertEqual(current['recharge_package_coin_units_per_coin'], 100)
+        self.assertNotEqual(current['version'], legacy['version'])
+        body = {'version': current['version'], 'id': None,
+                'configuration': {'amount': 135000, 'gift_amount': 3100, 'coin_units_per_coin': 100}}
+        stale = self.client.put(route, {**body, 'version': legacy['version']}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'CONFIG_CHANGED'))
+        old_unit = self.client.put(route, {**body, 'configuration': {'amount': 13500, 'gift_amount': 310}}, format='json')
+        self.assertEqual((old_unit.status_code, old_unit.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        saved = self.client.put(route, body, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        row_id = saved.data['data']['id']
+        row = next(row for row in saved.data['data']['recharge_packages'] if row['id'] == row_id)
+        self.assertEqual((row['amount'], row['gift_amount'], row['coin_units_per_coin']), (135000, 3100, 100))
+        with store_context(self.branch):
+            self.assertEqual(RechargePackage.objects.values_list('amount', 'gift_amount').get(pk=row_id), (13500, 310))
+        with store_context(self.original):
+            self.assertFalse(RechargePackage.objects.filter(amount=13500).exists())
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_reservation_deadlines_are_store_local_visible_and_audited(self):

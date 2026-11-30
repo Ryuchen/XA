@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from html import escape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
@@ -5,9 +6,8 @@ from django.utils import timezone
 from django.db.models import CharField, Exists, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Cast, Concat
 from rest_framework import serializers
-from rest_framework.validators import UniqueValidator
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
-from wallet.money import LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
     LotteryPrize, MemberProfile, MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
 from .services import valid_balance_reward_transaction, validate_template
@@ -288,17 +288,54 @@ class ConfigSerializer(EntityNumberModelSerializer):
 
 
 class PackageSerializer(EntityNumberModelSerializer):
-    amount = serializers.IntegerField(min_value=1, max_value=2147483647,
-        validators=[UniqueValidator(queryset=RechargePackage.objects.all())])
+    amount = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(COIN_HUNDREDTHS))
+    gift_amount = serializers.IntegerField(min_value=0, max_value=coin_amount_limit(COIN_HUNDREDTHS), required=False)
     points_rule = serializers.SerializerMethodField()
 
     def get_points_rule(self, obj):
         return 'VIP_AT_PAYMENT'
 
     def to_internal_value(self, data):
+        from .recharge_pricing import RechargePackageUnitChanged
+
+        if not isinstance(data, Mapping):
+            return super().to_internal_value(data)
         if 'points_rate' in data:
             raise serializers.ValidationError({'points_rate': '预存档位不设置积分倍率；消费积分按付款时会员等级及门店规则计算'})
+        try:
+            units = submitted_coin_units(data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            raise serializers.ValidationError({'coin_units_per_coin': str(exc)}) from exc
+        if units != self.context['coin_units_per_coin']:
+            raise RechargePackageUnitChanged()
         return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        units = self.context['coin_units_per_coin']
+        for field in ('amount', 'gift_amount'):
+            if field not in attrs:
+                continue
+            try:
+                amount = convert_coin_units(attrs[field], units, LEGACY_COIN_UNITS)
+            except ValueError as exc:
+                raise serializers.ValidationError({field: '预存档位金额超出价表精度，请重新填写'}) from exc
+            if amount > coin_amount_limit(LEGACY_COIN_UNITS):
+                raise serializers.ValidationError({field: '预存档位金额超出支持范围'})
+            attrs[field] = amount
+        if 'amount' in attrs:
+            duplicates = RechargePackage.objects.filter(amount=attrs['amount'])
+            if self.instance is not None:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+            if duplicates.exists():
+                raise serializers.ValidationError({'amount': '已存在相同实充金额的预存档位'})
+        return attrs
+
+    def to_representation(self, instance):
+        from .recharge_pricing import project_recharge_package
+
+        units = self.context['coin_units_per_coin']
+        data = project_recharge_package(super().to_representation(instance), units)
+        return {**data, 'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else data
 
     class Meta:
         model = RechargePackage

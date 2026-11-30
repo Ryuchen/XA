@@ -34,6 +34,61 @@ class RechargePricingTest(APITestCase):
         self.assertEqual(response.status_code, 200, response.data)
         return response.data['data']
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_recharge_package_edits_follow_current_wallet_unit_and_quote(self):
+        from wallet.models import WALLET_COIN_UNITS_KEY, SystemConfig
+
+        url = '/api/admin/recharge-packages/'
+        detail = f'{url}{self.high.pk}/'
+        original = self.client.get(detail).data['data']
+        self.assertEqual((original['amount'], original['gift_amount']), (600000, 25000))
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        listing = self.client.get(url).data['data']
+        self.assertEqual(listing.get('coin_units_per_coin'), 100)
+        current = next(entry for entry in listing['list'] if entry['id'] == self.high.pk)
+        self.assertEqual((current['amount'], current['gift_amount'], current['coin_units_per_coin']), (6000000, 250000, 100))
+        self.assertEqual(self.client.get(detail).data['data'], current)
+        active = self.client.get('/api/admin/wallets/recharge-packages/').data['data']
+        self.assertIn({'id': self.high.pk, 'amount': 6000000, 'gift_amount': 250000,
+            'coin_units_per_coin': 100, 'points_rule': 'VIP_AT_PAYMENT'}, active)
+        quote = self.quote(6000000, coin_units_per_coin=100)
+        stale = self.client.patch(detail, {'gift_amount': 26000}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        for amounts in ({'amount': 6010001}, {'gift_amount': 260001}, {'amount': 3000000}):
+            with self.subTest(amounts=amounts):
+                self.assertEqual(self.client.patch(detail, {**amounts, 'coin_units_per_coin': 100}, format='json').status_code, 400)
+        saved = self.client.patch(detail, {'gift_amount': 260000, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual((saved.status_code, saved.data['data']['gift_amount']), (200, 260000))
+        self.high.refresh_from_db()
+        self.assertEqual((self.high.amount, self.high.gift_amount), (600000, 26000))
+        fresh = self.quote(6000000, coin_units_per_coin=100)
+        self.assertNotEqual(fresh['version'], quote['version'])
+        self.assertEqual((quote['gift_amount'], fresh['gift_amount']), (250000, 260000))
+        rejected = self.client.post('/api/admin/wallets/recharge/', {
+            'account_id': self.boss.pk, 'amount': 6000000, 'gift_amount': quote['gift_amount'],
+            'coin_units_per_coin': 100, 'bonus_version': quote['version'],
+            'trade_no': 'old-config-proof', 'client_request_id': 'old-config-proof',
+        }, format='json')
+        self.assertEqual((rejected.status_code, rejected.data['errorCode']), (409, 'RECHARGE_BONUS_CHANGED'))
+        self.assertFalse(Transaction.objects.exists())
+
+    def test_recharge_package_edit_rechecks_permissions_after_acquiring_the_configuration_lock(self):
+        from console.models import AdminMembership
+        from engagement.recharge_pricing import lock_recharge_packages
+
+        def revoke_then_lock():
+            AdminMembership.objects.filter(account=self.staff).update(is_active=False)
+            return lock_recharge_packages()
+
+        with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+              patch('wallet.book_write_gate.admit_wallet_write'),
+              patch('engagement.recharge_pricing.lock_recharge_packages', side_effect=revoke_then_lock)):
+            response = self.client.patch(f'/api/admin/recharge-packages/{self.high.pk}/',
+                                         {'gift_amount': 26000}, format='json')
+        self.assertEqual(response.status_code, 403, response.data)
+        self.high.refresh_from_db()
+        self.assertEqual(self.high.gift_amount, 25000)
+
     def test_hundredths_recharge_preserves_cash_and_original_receipt(self):
         from tempfile import TemporaryDirectory
         from engagement.models import PointFundingLot

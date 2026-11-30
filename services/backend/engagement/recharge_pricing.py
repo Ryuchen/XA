@@ -2,12 +2,41 @@
 import hashlib
 import json
 
+from rest_framework.exceptions import APIException
 from stores.db import transaction
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from wallet.models import SystemConfig
 from .models import RechargePackage
 
 LOCK_KEY = 'recharge_package_config_lock'
+
+
+class RechargePackageUnitChanged(APIException):
+    status_code = 409
+    default_code = 'WALLET_UNIT_CHANGED'
+    default_detail = '门店金额单位已变化，请重新读取预存档位'
+
+
+class RechargePackageUnitUnavailable(APIException):
+    status_code = 503
+    default_code = 'WALLET_BOOK_READ_UNAVAILABLE'
+    default_detail = '门店金额单位暂不可核对，请稍后重试'
+
+
+def recharge_package_units():
+    from orders.amount_contract import order_amount_units
+
+    try:
+        return order_amount_units()
+    except ValueError as exc:
+        raise RechargePackageUnitUnavailable() from exc
+
+
+def project_recharge_package(row, units):
+    if units == LEGACY_COIN_UNITS:
+        return row
+    return {**row, 'amount': convert_coin_units(row['amount'], LEGACY_COIN_UNITS, units),
+            'gift_amount': convert_coin_units(row['gift_amount'], LEGACY_COIN_UNITS, units)}
 
 
 def lock_recharge_packages():
@@ -42,8 +71,7 @@ def recharge_quote(amount, units=LEGACY_COIN_UNITS):
     unit_metadata = {}
     if units != LEGACY_COIN_UNITS:
         unit_metadata = {'coin_units_per_coin': units}
-        rows = [{**row, **{field: convert_coin_units(row[field], LEGACY_COIN_UNITS, units)
-                           for field in ('amount', 'gift_amount')}} for row in rows]
+        rows = [project_recharge_package(row, units) for row in rows]
     version_payload = {**unit_metadata, 'packages': rows} if unit_metadata else rows
     version = hashlib.sha256(json.dumps(version_payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     remaining, gift, matches = amount, 0, []

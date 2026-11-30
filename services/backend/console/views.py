@@ -4253,10 +4253,15 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         return Response({'code': 0, 'data': result, 'msg': '平台资金已登记入账'})
 
     @action(detail=False, methods=['get'], url_path='recharge-packages')
+    @wallet_book_read
     def recharge_packages(self, request):
         from engagement.models import RechargePackage
+        from engagement.recharge_pricing import project_recharge_package, recharge_package_units
+
+        units = recharge_package_units()
         packages = RechargePackage.objects.filter(active=True).values('id', 'amount', 'gift_amount')
-        return Response({'code': 0, 'data': [{**row, 'points_rule': 'VIP_AT_PAYMENT'} for row in packages]})
+        return Response({'code': 0, 'data': [{**project_recharge_package(row, units),
+            'coin_units_per_coin': units, 'points_rule': 'VIP_AT_PAYMENT'} for row in packages]})
 
     @action(detail=False, methods=['get'], url_path='recharge-quote')
     def recharge_quote(self, request):
