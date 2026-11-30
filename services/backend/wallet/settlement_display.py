@@ -279,8 +279,9 @@ def precise_order_income(order):
     from orders.segment_wallet_cutover import POINTS_ADDON_CUTOVER
 
     refund = order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED
+    versions = (2, POINTS_ADDON_CUTOVER) if refund else (POINTS_ADDON_CUTOVER,)
     points_cutover = (OrderSegmentSettlementManifest.objects.filter(order=order, finalized_at__isnull=False,
-                      legacy_wallet_cutover__version=2 if refund else POINTS_ADDON_CUTOVER).first()
+                      legacy_wallet_cutover__version__in=versions).first()
                       if order.settled_at and (refund or order.room_required_snapshot) else None)
     if points_cutover or has_transfer(order):
         from orders.segment_settlement import verify_finalized

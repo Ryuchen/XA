@@ -112,7 +112,7 @@ def _points_room_addon(order, manifest, *, pause_id=None):
 
     terms = manifest.plan.get('points_funding')
     if (not isinstance(terms, dict) or not terms.get('addons') or not order.room_required_snapshot
-            or order.refund_records.exists() or order.prestart_handoffs.exists()):
+            or order.prestart_handoffs.exists()):
         return None
     payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent', 'buyer_transaction')[:2])
     transfers = list(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order)[:2])
@@ -121,11 +121,17 @@ def _points_room_addon(order, manifest, *, pause_id=None):
     payment, transfer = payments[0], transfers[0]
     if payment.coin_units_per_coin != LEGACY_COIN_UNITS:
         return None
-    event = (_room_addon_refund(order, manifest, payment) if order.addon_refunds.exists()
-             else _room_addon_handover(payment, transfer))
+    has_main_refund = order.refund_records.exists()
+    has_addon_refund = order.addon_refunds.exists()
+    if has_main_refund and not has_addon_refund:
+        return None
+    event = (_room_addon_refund(order, manifest, payment) if has_addon_refund else _room_addon_handover(payment, transfer))
     if not event:
         return None
     event_proof, event_at = event
+    if has_main_refund:
+        main_proof, event_at = _room_main_refund(order, manifest, payment, event_proof, event_at)
+        event_proof.update(main_proof)
     receipts = WalletBookPause.objects.filter(conversion_result__changed=True,
         resumed_coin_units=COIN_HUNDREDTHS, resumed_at__isnull=False)
     pauses = list((receipts.filter(pk=pause_id) if pause_id else receipts)[:2])
@@ -165,30 +171,24 @@ def _room_addon_handover(payment, transfer):
     return {'handover_id': handover.pk}, handover.accepted_at
 
 
-def _room_addon_refund(order, manifest, payment):
-    from .addon_funding_release import verify_run
-    from .addon_refund import _execution_receipt, case_opening_records
-    from .addon_refund_execution import _verify_refund_audit
-    from .points_transfer_refund_access import room_direct_addon_refund
+def _room_closed_episode(proposal, payment, *, addon_payment_id, status):
+    from .addon_refund import case_opening_records
 
-    refund = room_direct_addon_refund(order)
-    if not refund or refund.payment_id != payment.pk:
-        return None
-    proposal = refund.proposal
     case, opened_at = proposal.case, proposal.case_opened_at
+    error = '积分加购的原退款、结案或补资凭证待核对'
     try:
-        openings = case_opening_records(case, payment.pk, proposal.case_request_id, opened_at) if opened_at else []
+        openings = case_opening_records(case, addon_payment_id, proposal.case_request_id, opened_at) if opened_at else []
     except ValidationError as exc:
-        raise SettlementError('积分加购的原退款、结案或补资凭证待核对') from exc
+        raise SettlementError(error) from exc
     if (len(openings) != 1 or openings[0].get('affected_segment_ids') != [payment.intent.segment_id]
             or openings[0].get('affected_provider_account_ids') != [payment.intent.provider_id]):
-        raise SettlementError('积分加购的原退款、结案或补资凭证待核对')
+        raise SettlementError(error)
     later = case.history[case.history.index(openings[0]) + 1:]
     next_index = next((index for index, row in enumerate(later) if row.get('status') == 'OPEN'), len(later))
     next_open = later[next_index] if next_index < len(later) else None
-    resolved = [row for row in later[:next_index] if row.get('status') == 'RESOLVED'
+    resolved = [row for row in later[:next_index] if row.get('status') == status
         and row.get('created_at') == opened_at.isoformat() and row.get('client_request_id') == proposal.case_request_id
-        and row.get('addon_payment_id') == payment.pk and row.get('affected_segment_ids') == [payment.intent.segment_id]
+        and row.get('addon_payment_id') == addon_payment_id and row.get('affected_segment_ids') == [payment.intent.segment_id]
         and row.get('affected_provider_account_ids') == [payment.intent.provider_id]
         and type(row.get('operator_id')) is int and row['operator_id'] > 0]
     try:
@@ -196,15 +196,31 @@ def _room_addon_refund(order, manifest, payment):
         next_opened_at = parse_datetime(next_open['created_at']) if next_open is not None else None
     except (KeyError, TypeError, ValueError):
         resolved_at = next_opened_at = None
-    run = refund.funding_release_run
     current_episode = (case.created_at, case.client_request_id) == (opened_at, proposal.case_request_id)
-    if (not resolved_at or resolved_at.utcoffset() is None or not proposal.accepted_at
+    if (not resolved_at or resolved_at.utcoffset() is None
             or (current_episode and (case.status, case.resolved_at, case.operator_id)
-                != ('RESOLVED', resolved_at, resolved[0]['operator_id']))
+                != (status, resolved_at, resolved[0]['operator_id']))
             or (next_open is not None and (not next_opened_at or next_opened_at.utcoffset() is None
                                           or not resolved_at < next_opened_at <= case.created_at))
-            or (not current_episode and not next_opened_at)
-            or not opened_at <= proposal.created_at <= proposal.accepted_at <= refund.buyer_transaction.created_at
+            or (not current_episode and not next_opened_at)):
+        raise SettlementError(error)
+    return resolved_at, resolved[0]['operator_id']
+
+
+def _room_addon_refund(order, manifest, payment):
+    from .addon_funding_release import verify_run
+    from .addon_refund import _execution_receipt
+    from .addon_refund_execution import _verify_refund_audit
+    from .points_transfer_refund_access import room_direct_addon_refund
+
+    refund = room_direct_addon_refund(order)
+    if not refund or refund.payment_id != payment.pk:
+        return None
+    proposal = refund.proposal
+    resolved_at, resolver_id = _room_closed_episode(proposal, payment, addon_payment_id=payment.pk, status='RESOLVED')
+    run = refund.funding_release_run
+    if (not proposal.accepted_at
+            or not proposal.case_opened_at <= proposal.created_at <= proposal.accepted_at <= refund.buyer_transaction.created_at
             <= refund.created_at <= run.created_at <= resolved_at
             or refund.buyer_coin_units_per_coin != LEGACY_COIN_UNITS or refund.rounding_surplus
             or refund.provider_transaction_id or refund.rounding_transaction_id
@@ -219,8 +235,53 @@ def _room_addon_refund(order, manifest, payment):
     except ValidationError as exc:
         raise SettlementError('积分加购的原返款或补资释放待核对') from exc
     return ({'addon_refund_id': refund.pk, 'refund_transaction_id': refund.buyer_transaction_id,
-             'case_id': proposal.case_id, 'case_resolved_at': resolved_at.isoformat(), 'case_resolved_by': resolved[0]['operator_id'],
+             'case_id': proposal.case_id, 'case_resolved_at': resolved_at.isoformat(), 'case_resolved_by': resolver_id,
              'release_id': run.pk, 'release_hash': run.points_addon_hash}, resolved_at)
+
+
+def _room_main_refund(order, manifest, payment, addon_proof, addon_closed_at):
+    from .models import PointsNegotiationPosting
+
+    if order.required_provider_count != 1 or order.refund_records.count() != 1:
+        raise SettlementError('同单主退款与加购退款的结算范围待核对')
+    # The locked points settlement plan verifies the actual refund, releases and completion decisions.
+    posting = PointsNegotiationPosting.objects.select_related('proposal__case', 'points_refund__refund',
+        'points_refund__coin_transaction', 'points_refund__points_ledger', 'funding_release_evidence').filter(
+            pk=manifest.plan['points_funding'].get('refund_posting_id'),
+            points_refund__redemption__order=order, points_refund__refund__order=order,
+            termination_processed_at__isnull=False).first()
+    release = getattr(posting, 'funding_release_evidence', None)
+    if not release or not release.evidence_hash:
+        raise SettlementError('同单主退款、结案或补资释放凭证待核对')
+    main = posting.points_refund
+    proposal = posting.proposal
+    if (proposal.case_id != addon_proof['case_id'] or not proposal.case_opened_at
+            or not addon_closed_at < proposal.case_opened_at <= proposal.created_at <= posting.accepted_at
+            or main.is_final or not main.coin_transaction_id
+            or main.coin_transaction.coin_units_per_coin != LEGACY_COIN_UNITS
+            or not posting.accepted_at <= main.refund.created_at <= main.coin_transaction.created_at
+                <= posting.created_at <= posting.termination_processed_at
+            or (main.points_ledger_id and not main.coin_transaction.created_at <= main.points_ledger.created_at <= posting.created_at)
+            or posting.rounding_to_store_units or posting.rounding_transaction_id
+            or proposal.affected_accounts != [payment.intent.provider_id]
+            or proposal.affected_segment_ids != [payment.intent.segment_id]):
+        raise SettlementError('同单主退款的原范围、返款单位或售后时序待核对')
+    closed_at, _ = _room_closed_episode(proposal, payment, addon_payment_id=None, status='PARTIALLY_REFUNDED')
+    if not posting.created_at <= closed_at <= posting.termination_processed_at:
+        raise SettlementError('同单主退款的结案与实际返还时序待核对')
+    completions = list(payment.completion_requests.filter(points_posting=posting, segment_id=payment.intent.segment_id,
+        provider_id=payment.intent.provider_id, status='ACCEPTED', accepted_at__gte=posting.termination_processed_at)[:2])
+    if len(completions) != 1 or not completions[0].snapshot_hash:
+        raise SettlementError('同单退款的原加购完成凭证待核对')
+    completion = completions[0]
+    if manifest.people.filter(settled_at__lt=completion.accepted_at).exists():
+        raise SettlementError('同单退款的原加购确认晚于实际到账')
+    return ({'main_posting_id': posting.pk, 'main_refund_id': main.refund_id,
+             'main_refund_transaction_id': main.coin_transaction_id, 'main_points_ledger_id': main.points_ledger_id,
+             'main_closed_at': closed_at.isoformat(), 'main_terminated_at': posting.termination_processed_at.isoformat(),
+             'main_release_id': release.pk,
+             'main_release_hash': release.evidence_hash, 'addon_completion_id': completion.pk,
+             'addon_completion_hash': completion.snapshot_hash}, completion.accepted_at)
 
 
 def verify_cutover(order, manifest):

@@ -3313,6 +3313,21 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
         NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_room_main_refund_after_addon_refund_settles_after_wallet_cutover(self):
+        self.room_service = self.room_addon_purchase = True
+
+        @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
+        def exercise():
+            from wallet.models import WalletBookWriteGate
+
+            WalletBookWriteGate.objects.get_or_create(pk=1)
+            self.exercise_room_addon_refund_before_confirmation(refund_main=True, settle_after_cutover=True)
+
+        self.run_in_stores(exercise)
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True,
+        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_room_refunded_addon_completion_waits_and_replays_during_wallet_cutover(self):
         self.room_service = self.room_addon_purchase = self.check_addon_completion_cutover = True
         self.run_in_stores(lambda: self.exercise_room_addon_refund_before_confirmation(refund_main=True))
@@ -3387,7 +3402,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
               f'buyer_refund_transaction={refund.buyer_transaction_id}', flush=True)
         if refund_main:
             self.exercise_room_main_refund_after_addon(staff, message, transfer, refund, execute, posted,
-                                                      other_payment=other_payment)
+                                                      other_payment=other_payment, settle_after_cutover=settle_after_cutover)
             return
         settled = self.settle_consultation_addon_refund(staff, transfer, refund, settle_after_cutover=settle_after_cutover,
                                                        cutover_after_first=cutover_after_first)
@@ -3472,7 +3487,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual(AdminAuditLog.objects.filter(resource='addon-refund', object_id=str(refund.pk)).count(), 1)
 
     def exercise_room_main_refund_after_addon(self, staff, message, transfer, addon_refund, addon_url, addon_receipt,
-                                            *, other_payment=None):
+                                            *, other_payment=None, settle_after_cutover=False):
         order = Order.objects.get(pk=self.order_id)
         affected = self.teammate or self.replacement
         segment = (OrderParticipationSegment.objects.get(attribution__order=order, provider_account=affected)
@@ -3533,9 +3548,26 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             completion_receipt = self.confirm_completed_room_addon(affected_payment, affected)
         reports = [self.approve_report(account, segment_id) for account, segment_id in reporting]
         due = max(report.submitted_at for report in reports) + timedelta(hours=order.service_freeze_hours)
+        units = 10
+        if settle_after_cutover:
+            from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+            pause = 'points-room-main-and-addon-refunds'
+            self.assertTrue(pause_wallet_writes(pause))
+            self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+            self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            units = 100
         with mysql_settlement_time(due):
+            if settle_after_cutover:
+                self.assert_combined_refund_settlement_blocked(order, posting)
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
+            if settle_after_cutover:
+                self.assert_converted_combined_refund_receipts(staff, order, addon_refund, posting, completion_receipt[-1])
+                with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+                      connections['default'].execute_wrapper(self.reject_detail_writes)):
+                    self.assertEqual(self.ok(staff.post(execute, payload, format='json')), recorded)
+                    self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
         order.refresh_from_db()
         provider_income = ([(self.original.pk, 1600), (self.replacement.pk, 2100), (self.teammate.pk, 3000)]
                            if self.teammate else [(self.original.pk, 3200), (self.replacement.pk, 3200)])
@@ -3558,8 +3590,8 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
                           settled_addon.income_transaction.wallet.account_id), (transfer.next_segment_id, 200, self.replacement.pk))
         self.assertEqual((payment.consumption.paid_units, payment.consumption.refunded_units), (1000, 500))
         self.assertCountEqual(order.transactions.filter(tx_type=Transaction.TxType.INCOME)
-                              .values_list('wallet__account_id', 'amount'),
-                              [*provider_income, *addon_income])
+                              .values_list('wallet__account_id', 'amount', 'coin_units_per_coin'),
+                              [(account, amount * units // 10, units) for account, amount in provider_income + addon_income])
         self.assertEqual(self.ok(staff.post(execute, payload, format='json'))['execution_id'], posting.pk)
         self.assertEqual(self.ok(staff.post(addon_url, {}, format='json')), addon_receipt)
         self.assertEqual((order.refund_records.count(), payment.refund_records.count()), (1, 1))
@@ -3570,6 +3602,68 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         print(f'{self.store.slug} room={self.room_id} order={order.pk} addon_refund={addon_refund.pk} '
               f'main_refund={main.refund_id} main_wallet_tx={main.coin_transaction_id} points_tx={main.points_ledger_id} '
               f'settled={[amount for _, amount in provider_income + addon_income]} funding={funding}', flush=True)
+
+    def assert_combined_refund_settlement_blocked(self, order, posting):
+        from engagement.confirmation import process_order
+        from engagement.settlement_lifecycle import capture
+        from orders.settlement import SettlementError
+
+        lifecycle = capture(order.pk)
+        movements = order.transactions.order_by('pk').values_list('pk', flat=True)
+        original = list(movements)
+        cash = Transaction.objects.filter(pk=posting.points_refund.coin_transaction_id)
+        points = PointLedger.objects.filter(pk=posting.points_refund.points_ledger_id)
+        case = posting.proposal.case
+        case_rows = AfterSale.objects.filter(pk=case.pk)
+        early_close = posting.created_at - timedelta(microseconds=1)
+        early_history = [{**row, 'resolved_at': early_close.isoformat()} if row['status'] == 'PARTIALLY_REFUNDED'
+                         and row['client_request_id'] == posting.proposal.case_request_id else row for row in case.history]
+        corruptions = (
+            (cash, {'coin_units_per_coin': 100}, ValidationError, '积分转单到账用途凭证异常'),
+            (cash, {'created_at': posting.termination_processed_at + timedelta(seconds=1)},
+             SettlementError, '同单主退款的原范围、返款单位或售后时序待核对'),
+            (points, {'created_at': posting.termination_processed_at + timedelta(seconds=1)},
+             SettlementError, '同单主退款的原范围、返款单位或售后时序待核对'),
+            (case_rows, {'resolved_at': case.resolved_at + timedelta(seconds=1)},
+             SettlementError, '积分加购的原退款、结案或补资凭证待核对'),
+            (case_rows, {'resolved_at': early_close, 'history': early_history},
+             SettlementError, '同单主退款的结案与实际返还时序待核对'),
+        )
+        for rows, changes, error, message in corruptions:
+            with transaction.atomic(using=self.store.database_alias):
+                rows.update(**changes)
+                with (patch('engagement.settlement_lifecycle.capture', return_value=lifecycle),
+                      self.assertRaisesMessage(error, message)):
+                    process_order(order.pk)
+                self.assertEqual(list(movements.all()), original)
+                self.assertFalse(OrderSegmentSettlementManifest.objects.filter(order=order).exists())
+                transaction.set_rollback(True, using=self.store.database_alias)
+
+    def assert_converted_combined_refund_receipts(self, staff, order, addon, posting, completion):
+        from wallet.models import PreciseEarningsDeposit
+
+        main = posting.points_refund
+        main.coin_transaction.refresh_from_db()
+        self.assertEqual((addon.buyer_transaction.amount, addon.buyer_transaction.coin_units_per_coin,
+                          main.coin_transaction.amount, main.coin_transaction.coin_units_per_coin, main.points_ledger.amount),
+                         (500, 10, 600, 10, 1000))
+        archived = OrderSegmentSettlementManifest.objects.get(order=order).legacy_wallet_cutover['funding']
+        self.assertEqual((archived['addon_refund_id'], archived['main_refund_id'], archived['main_refund_transaction_id'],
+                          archived['main_points_ledger_id'], archived['main_release_hash'], archived['addon_completion_id']),
+                         (addon.pk, main.refund_id, main.coin_transaction_id, main.points_ledger_id,
+                          posting.funding_release_evidence.evidence_hash, completion['id']))
+        deposits = PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
+        self.assertCountEqual(deposits.values_list('income_transaction__amount', 'store_transaction__amount'),
+                              [(32000, 19200), (32000, 19200), (2000, 1200)])
+        detail = f'/api/admin/orders/{order.pk}/'
+        with (connections[self.store.database_alias].execute_wrapper(self.reject_detail_writes),
+              connections['default'].execute_wrapper(self.reject_detail_writes)):
+            self.assertEqual(self.ok(self.api(self.buyer).get(f'/api/orders/orders/{order.pk}/'))['settlement_status'], 'SETTLED')
+            self.assertEqual(self.ok(staff.get(detail))['precise_income'],
+                             {'coin_units_per_coin': 100, 'provider_income': 64000, 'shop_income': 0})
+            breakdown = self.ok(self.api(self.replacement).get(f'/api/orders/orders/{order.pk}/settlement-breakdown/'))
+            self.assertEqual((breakdown['coin_units_per_coin'], breakdown['totals']['posted_income_raw'],
+                              breakdown['totals']['addon_net_income_raw']), (100, 34000, 2000))
 
     def confirm_completed_room_addon(self, payment, provider):
         path = f'/orders/{self.order_id}/addons/payments/{payment.pk}/completion/'

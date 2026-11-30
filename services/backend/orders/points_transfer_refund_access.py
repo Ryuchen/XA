@@ -1076,8 +1076,13 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
     if read_only and phase == 'settlement':
         from .segment_wallet_cutover import POINTS_ADDON_CUTOVER
 
-        if order.refund_records.exists() or not OrderSegmentSettlementManifest.objects.filter(
-                order=order, legacy_wallet_cutover__version=POINTS_ADDON_CUTOVER).exists():
+        manifests = OrderSegmentSettlementManifest.objects.filter(order=order, legacy_wallet_cutover__version=POINTS_ADDON_CUTOVER)
+        refunds = list(order.refund_records.values_list('pk', flat=True)[:2])
+        if len(refunds) > 1:
+            raise ValidationError('积分加购的原钱包换算结算凭证待核对')
+        if refunds:
+            manifests = manifests.filter(legacy_wallet_cutover__funding__main_refund_id=refunds[0])
+        if not manifests.exists():
             raise ValidationError('积分加购的原钱包换算结算凭证待核对')
     if (order.refund_records.count() > 3 and
             (phase == 'settlement' or (phase == 'refund' and allow_addon_completion))):
