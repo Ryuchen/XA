@@ -521,7 +521,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
                                 verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10,
-                                cutover_after_first=None, cutover_before_first=None, cutover_before_last_vote=None):
+                                cutover_after_first=None, cutover_before_first=None, cutover_before_last_vote=None,
+                                return_same_addon=False):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -594,7 +595,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             path = f'/api/orders/orders/{order_id}/addons/intents/'
             intent = self.ok(self.client.post(path, {'addon_id': extra.pk, 'unit': 'HOUR', 'quantity': 1,
                 'configuration_version': 1, 'provider_account_id': (self.accounts[self.provider.pk].pk
-                                                                    if addon_on_affected else second_account.pk),
+                    if addon_on_affected and not return_same_addon else second_account.pk),
                 'request_id': 'zero-addon', 'expected_amount': 1000,
                 'gift_balance_amount': 1000 if addon_after_partial_gift else 500 if addon_after_main or handover_addon_refund or pending_other_addon_refund else 0,
                 'compensation_balance_amount': 0}, format='json'))
@@ -623,7 +624,27 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                 self.assertEqual(verified.status_code, 200, verified.data)
                 allocation_url = f'/api/admin/platform/pass-refund-repayments/{slug}/{claim}/points-allocation'
                 allocation = finance.client.post(allocation_url, {'request_id': str(uuid4()),
-                    'order_id': order_id, 'amount': 1600 if addon_after_partial_gift else 900 if pending_other_addon_refund else 1300 if handover_addon_refund else 1100 if addon_after_main else 600 if multiple_addons else 800}, format='json', HTTP_AUTHORIZATION='Bearer ' + finance.token)
+                    'order_id': order_id, 'amount': 1600 if addon_after_partial_gift else 900 if pending_other_addon_refund else 1300 if handover_addon_refund else 1100 if addon_after_main else 600 if multiple_addons or return_same_addon else 800}, format='json', HTTP_AUTHORIZATION='Bearer ' + finance.token)
+                self.assertEqual(allocation.status_code, 200, allocation.data)
+            if return_same_addon:
+                self.login(self.admin)
+                path = f'/api/admin/orders/{order_id}/addons/payments/{addon_payment}/handovers/'
+                original_handover_payload = {'request_id': 'original-addon-handover',
+                    'target_provider_account_id': self.accounts[self.provider.pk].pk, 'retained_basis_raw': 100,
+                    'completed_work': '原陪玩先完成一部分', 'remaining_work': '转给另一席继续'}
+                original = self.ok(self.client.post(path, original_handover_payload, format='json'))
+                original_handover_id = original['id']
+                vote_path = (f'/api/orders/orders/{order_id}/addons/payments/{addon_payment}/'
+                             f'handovers/{original_handover_id}/decision/')
+                for actor in (self.boss, second, self.provider):
+                    self.login(actor)
+                    original = self.ok(self.client.post(vote_path, {'accepted': True}, format='json'))
+                self.assertEqual((original['status'], original['coin_units_per_coin']), ('ACCEPTED', 10))
+                from orders.models import OrderAddonFundingReleaseRun
+                run = OrderAddonFundingReleaseRun.objects.get(handover_id=original_handover_id)
+                self.assertEqual((run.allocated_before, run.required_amount, run.released_amount), (600, 780, 0))
+                allocation = finance.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
+                    'amount': 180}, format='json', HTTP_AUTHORIZATION='Bearer ' + finance.token)
                 self.assertEqual(allocation.status_code, 200, allocation.data)
             if addon_refund:
                 addon_owner = self.provider if addon_on_affected else second
@@ -683,7 +704,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             self.assertFalse(Order.objects.get(pk=order_id).refund_records.exists())
             self.assertEqual(get_wallet(user=self.boss, account=boss).balance, before)
             return
-        if refund_preallocated and not multiple_addons and not addon_after_main and not handover_addon_refund:
+        if refund_preallocated and not multiple_addons and not addon_after_main and not handover_addon_refund and not return_same_addon:
             from orders.models import OrderAddonFundingReleaseRun
             with patch('orders.ordinary_refunded_addon_release.OrderAddonFundingRelease.objects.bulk_create',
                        side_effect=RuntimeError('refund release write failed')):
@@ -736,7 +757,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             release = OrderAddonFundingReleaseRun.objects.get(negotiation__refund__order_id=order_id)
             expected_release = ((1600, 1300, 300) if addon_after_partial_gift else (1000, 800, 200) if not addon else (900, 600, 300) if pending_other_addon_refund else (1300, 1000, 300) if handover_addon_refund else
                                 (1100, 800, 300) if addon_after_main else (600, 300, 300) if multiple_addons else
-                                (800, 500, 300) if preallocated else (800, 600, 200))
+                                (780, 480, 300) if return_same_addon else (800, 500, 300) if preallocated else (800, 600, 200))
             self.assertEqual((release.allocated_before, release.required_amount, release.released_amount), expected_release)
             self.assertEqual(get_wallet(user=self.boss, account=boss).balance,
                              12000 if not addon else 11000 if not second else 22000 if addon_after_main or handover_addon_refund else 21000 if multiple_addons else 1000)
@@ -1002,7 +1023,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     snapshot.commission_rate += 1
                     snapshot.save(update_fields=['commission_rate'])
                     self.assertNotEqual(self.client.post(url, handover_payload, format='json').status_code, 200)
-                    self.assertFalse(OrderAddonHandover.objects.filter(payment_id=addon_payment).exists())
+                    self.assertFalse(OrderAddonHandover.objects.filter(
+                        payment_id=addon_payment, request_id=handover_payload['request_id']).exists())
                     transaction.set_rollback(True)
             handover_response = (verify_handover_creation(url, handover_payload, order_id) if verify_handover_creation
                                  else self.client.post(url, handover_payload, format='json'))
@@ -1012,6 +1034,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     f'providers={list(OrderProvider.objects.filter(order_id=order_id).values("provider_account_id", "released_at"))}; '
                     f'segments={list(OrderParticipationSegment.objects.filter(attribution__order_id=order_id).values("provider_account_id", "released_at", "started_at", "attribution__status"))}')
             change = self.ok(handover_response)
+            if return_same_addon:
+                self.assertEqual(OrderAddonHandover.objects.get(pk=change['id']).previous_id, original_handover_id)
             if multiple_addons and not mixed_addons:
                 second_url = f'/api/admin/orders/{order_id}/addons/payments/{second_payment}/handovers/'
                 second_change = self.ok(self.client.post(second_url,
@@ -1074,7 +1098,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
             decision_url = f'/api/orders/orders/{order_id}/addons/payments/{addon_payment}/handovers/{change["id"]}/decision/'
             for user in (self.boss, self.provider, second):
                 self.login(user)
-                if preallocated and not increasing and not multiple_addons and not handover_addon_refund and user == second:
+                if preallocated and not increasing and not multiple_addons and not handover_addon_refund and not return_same_addon and user == second:
                     from orders.models import OrderAddonFundingReleaseRun, OrderAddonHandoverDecision
                     with patch('orders.zero_addon_handover_release.OrderAddonFundingRelease.objects.bulk_create',
                                side_effect=RuntimeError('release write failed')):
@@ -1083,8 +1107,10 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     self.assertIsNone(OrderAddonHandoverDecision.objects.get(
                         handover_id=change['id'], account=second_account).accepted)
                     self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=change['id']).exists())
-                response = self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))
-                if settlement_wallet_units == 100 and not (cutover_before_first or cutover_after_first):
+                with (cutover_before_last_vote(original_handover_id, change['id'], decision_url)
+                      if return_same_addon and user == second else nullcontext()):
+                    response = self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))
+                if settlement_wallet_units == 100 and not (cutover_before_first or cutover_after_first or return_same_addon):
                     self.assertEqual((response['coin_units_per_coin'], response['retained_basis_raw']), (100, 4000))
                 if user != second:
                     self.assertEqual(response['status'], 'PENDING')
@@ -1212,7 +1238,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     from stores.db import transaction
                     release = OrderAddonFundingReleaseRun.objects.get(handover_id=change['id'])
                     self.assertEqual((release.allocated_before, release.required_amount, release.released_amount),
-                                     (1000, 880, 120) if handover_addon_refund else (300, 180, 120) if multiple_addons else (500, 380, 120))
+                                     (1000, 880, 120) if handover_addon_refund else (300, 180, 120) if multiple_addons
+                                     else (480, 380, 100) if return_same_addon else (500, 380, 120))
                     with transaction.atomic():
                         verify_run(release)
                 report.refresh_from_db()
@@ -1221,7 +1248,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     cutover_before_first(order_id, report)
                 if cutover_after_first:
                     first_balance = cutover_after_first(order_id, addon_payment, report)
-                elif settlement_wallet_units == 100:
+                elif settlement_wallet_units == 100 and not return_same_addon:
                     from orders.models import OrderAddonSettlement
                     from orders.settlement import SettlementError
                     from users.models import EscortProfile
@@ -1310,6 +1337,9 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                             transaction.set_rollback(True)
                 if verify_handover_cutover is not None:
                     verify_handover_cutover(change['id'], (self.boss, self.provider, second), url, handover_payload)
+                    if return_same_addon:
+                        verify_handover_cutover(original_handover_id, (self.boss, self.provider, second), url,
+                                                original_handover_payload)
                 return
             if preallocated:
                 from orders.addon_funding_release import verify_run

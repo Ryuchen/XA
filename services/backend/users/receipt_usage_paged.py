@@ -127,6 +127,7 @@ def verify_sources(receipt, state):
             if not (getattr(settings, 'SERVICE_POINTS_FIRST_REFUND_USAGE_TESTING', False) or points):
                 raise ValidationError('首次积分退款到账用途试验尚未开放')
             match(source.first_negotiation_release_facts(row))
+    ordinary_handover_orders = set()
     for row in _pages(OrderAddonFundingRelease.objects.filter(allocation__receipt=receipt)
                       .select_related('allocation__redemption', 'run__refund__payment__intent', 'run__refund__proposal')):
         run = row.run
@@ -143,6 +144,11 @@ def verify_sources(receipt, state):
                 (getattr(settings, 'SERVICE_POINTS_ADDON_REFUND_USAGE_TESTING', False) or points)):
             raise ValidationError('加购退款到账用途试验尚未开放')
         match(source._addon_release_facts(row))
+        if is_ordinary and (run.handover_id or run.negotiation_id):
+            ordinary_handover_orders.add(row.allocation.service_order_id)
     if len(seen) != state.version:
         raise ValidationError('到账用途与实际分配凭证不一致，请先核对')
+    if ordinary_handover_orders:
+        from orders.ordinary_refunded_addon_settlement import verify_returned_handover_release_times
+        verify_returned_handover_release_times(ordinary_handover_orders)
     return state

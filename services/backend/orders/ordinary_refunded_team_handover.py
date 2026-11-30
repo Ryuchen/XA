@@ -1,4 +1,4 @@
-"""Proof for a first refund followed by a two-seat add-on handover."""
+"""Proof for ordinary two-seat add-on handovers around a main refund."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from django.core.exceptions import ValidationError
@@ -29,6 +29,29 @@ def is_posting_refund(refund):
     return _posting_refund.get() == (refund.pk, refund.order_id)
 
 
+def legacy_return_pair(order, payment, refund_at, *, allow_pending=False):
+    from wallet.money import LEGACY_COIN_UNITS
+
+    if (not refund_at or payment.intent.order_id != order.pk or payment.coin_units_per_coin != LEGACY_COIN_UNITS
+            or order.addon_refunds.exists() or order.addon_intents.filter(payment__isnull=False).count() != 1):
+        return ()
+    pair = tuple(payment.handovers.order_by('version')[:3])
+    if len(pair) != 2:
+        return ()
+    first, last = pair
+    last_accepted = last.status == 'ACCEPTED' and last.accepted_at is not None
+    last_pending = allow_pending and last.status == 'PENDING' and last.accepted_at is None
+    if (first.version != 1 or last.version != 2 or first.previous_id or last.previous_id != first.pk
+            or any(row.kind != 'STANDARD' or row.request_coin_units_per_coin not in (None, LEGACY_COIN_UNITS)
+                   for row in pair)
+            or first.status != 'ACCEPTED' or not first.accepted_at or not first.created_at
+            or not last.created_at or not first.created_at <= first.accepted_at < refund_at < last.created_at
+            or first.source_segment_id != last.target_segment_id or first.target_segment_id != last.source_segment_id
+            or not (last_accepted or last_pending)):
+        return ()
+    return pair
+
+
 def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion=False):
     """Verify an accepted ordinary handover against its original refund and funding."""
     from wallet.money import LEGACY_COIN_UNITS
@@ -41,6 +64,28 @@ def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion
     if (not execution or payment.coin_units_per_coin != LEGACY_COIN_UNITS
             or handover.payment_id != payment.pk or not handover.accepted_at):
         raise ValidationError('原普通加购接替的主退或金额单位待核对')
+    if handover.previous_id or handover.created_at <= execution.refund.created_at:
+        pair = legacy_return_pair(order, payment, execution.refund.created_at, allow_pending=not verify_completion)
+        if handover not in pair:
+            raise ValidationError('原加购两次接替的付款及先后关系待核对')
+        from .ordinary_refunded_addon_settlement import verify_returned_handover_cutover
+        from .ordinary_team_pre_main_handover import verify as verify_pre_main
+
+        first, last = pair
+        allocations = verify_legacy_addon_refund_origin(order, payment, execution, before=last.created_at)
+        verify_execution(execution)
+        verify_pre_main(first)
+        _verify_legacy_release(first, allocations, refund_at=execution.refund.created_at)
+        if last.status == 'ACCEPTED':
+            verify(last)
+            _verify_legacy_release(last, allocations)
+        else:
+            if OrderAddonFundingReleaseRun.objects.filter(handover=last).exists():
+                raise ValidationError('待签加购接替已出现补资释放')
+            verify_creation_audit(last)
+        if not verify_completion:
+            verify_returned_handover_cutover(order, execution, pair)
+        return
     allocations = verify_legacy_addon_refund_origin(order, payment, execution, before=handover.created_at)
     verify_execution(execution)
     verify(handover)
@@ -83,7 +128,7 @@ def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion
     _verify_legacy_release(handover, allocations)
 
 
-def _verify_legacy_release(handover, allocations):
+def _verify_legacy_release(handover, allocations, *, refund_at=None):
     from .models import OrderAddonFundingReleaseRun
     from .ordinary_refund_addon_payment_release import HANDOVER_KIND, verify as verify_run
 
@@ -92,6 +137,14 @@ def _verify_legacy_release(handover, allocations):
     if bool(run) != before_handover:
         raise ValidationError('原普通加购接替的补资记录待核对')
     if run:
+        if refund_at:
+            from .addon_funding_release import verify_run as verify_pre_main_run
+
+            if (not run.ordinary_prestart_snapshot or not run.ordinary_prestart_hash
+                    or not handover.accepted_at < run.created_at < refund_at):
+                raise ValidationError('主退前的原加购接替补资凭证待核对')
+            verify_pre_main_run(run)
+            return
         snapshot = run.ordinary_refund_snapshot
         if (not isinstance(snapshot, dict) or snapshot.get('kind') != HANDOVER_KIND
                 or run.created_at <= handover.accepted_at):

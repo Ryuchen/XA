@@ -362,9 +362,15 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 if main_refund_at and (proposal.status != 'ACCEPTED'
                         or (proposal.accepted_at and proposal.accepted_at >= main_refund_at)):
                     return None
-            elif (not main_refund_at or proposal.created_at <= main_refund_at or proposal.status != 'ACCEPTED'
-                  or proposal.previous_id or order.addon_intents.filter(payment__isnull=False).count() not in (1, 2)):
-                return None
+            else:
+                from .ordinary_refunded_team_handover import legacy_return_pair, verify_legacy_vote
+
+                if (not main_refund_at or proposal.status != 'ACCEPTED'
+                        or order.addon_intents.filter(payment__isnull=False).count() not in (1, 2)):
+                    return None
+                if ((proposal.created_at <= main_refund_at or proposal.previous_id)
+                        and proposal not in legacy_return_pair(order, payment, main_refund_at, allow_pending=True)):
+                    return None
             _verify_vote_account(vote, order, proposal, request)
             if vote.accepted != request.data['accepted']:
                 raise ValidationError('确认已记录，请联系客服修改方案')
@@ -372,7 +378,6 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 _verify_intent(payment.intent, order)
                 _verify_legacy_points_payment(payment)
             if not points:
-                from .ordinary_refunded_team_handover import verify_legacy_vote
                 verify_legacy_vote(order, payment, proposal, main_refund_id)
             elif proposal.status == 'ACCEPTED':
                 # A recorded main refund verifies the full original funding chain in report scope.
@@ -403,7 +408,7 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
     from .financial_lock import lock_existing_order_money
     from .models import OrderOriginalShareTransfer
     from .ordinary_followup_capability import production_enabled
-    from .ordinary_refunded_team_handover import verify_legacy_vote
+    from .ordinary_refunded_team_handover import legacy_return_pair, verify_legacy_vote
     from .points_funding_plan import PointsFundingPlanError
     from .points_service_payment import needs_integrated_processing
     from .settlement import SettlementError
@@ -413,7 +418,7 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
     if not production_enabled() or not isinstance(key, str) or not 1 <= len(key.strip()) <= 64:
         return None
     proposals = OrderAddonHandover.objects.filter(payment_id=payment_id, payment__intent__order_id=order_id,
-        request_id=key.strip(), kind='STANDARD', status='ACCEPTED', previous_id__isnull=True)
+        request_id=key.strip(), kind='STANDARD', status='ACCEPTED')
     try:
         if not proposals.exists():
             return None
@@ -426,7 +431,10 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
                 return None
             refunds = list(order.refund_records.values_list('pk', 'created_at')[:2])
             proposal = proposals.select_related('payment__intent').first()
-            if len(refunds) != 1 or not proposal or proposal.created_at <= refunds[0][1]:
+            if len(refunds) != 1 or not proposal:
+                return None
+            if ((proposal.created_at <= refunds[0][1] or proposal.previous_id)
+                    and proposal not in legacy_return_pair(order, proposal.payment, refunds[0][1], allow_pending=True)):
                 return None
             _require_handover_staff(request)
             if (proposal.created_by_id != request.account.pk or proposal.request_hash != _fingerprint(dict(body))

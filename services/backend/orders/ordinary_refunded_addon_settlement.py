@@ -128,8 +128,13 @@ def _legacy_payments_for_cutover(order, execution, *, limit=1):
 def _handovers_for_cutover(order, execution):
     from .addon_payment import _verify_intent
     from .models import OrderAddonHandover
+    from .ordinary_refunded_team_handover import legacy_return_pair
 
     payments = _legacy_payments_for_cutover(order, execution, limit=2)
+    if len(payments) == 1:
+        pair = legacy_return_pair(order, payments[0], execution.refund.created_at)
+        if pair:
+            return pair
     accepted = list(OrderAddonHandover.objects.filter(payment__in=payments, status='ACCEPTED')
                     .select_related('payment__intent').order_by('pk')[:len(payments) + 1])
     if (not accepted or len(accepted) != len({row.payment_id for row in accepted})
@@ -145,16 +150,22 @@ def _handovers_for_cutover(order, execution):
     return accepted
 
 
-def _verified_cutover_at(receipt, execution):
+def _verified_cutover_at(receipt, execution, *, allow_paused=False):
     from stores.context import current_store
+    from wallet.models import WalletBookWriteGate
 
     store = current_store()
     result = receipt.conversion_result
     if (not store or not isinstance(result, dict) or result.get('store') != store.slug
             or result.get('coin_units_per_coin') != COIN_HUNDREDTHS or result.get('changed') is not True
-            or receipt.resumed_coin_units != COIN_HUNDREDTHS or not receipt.resumed_at
             or not execution.termination_processed_at
-            or not execution.termination_processed_at < receipt.created_at <= receipt.resumed_at):
+            or execution.termination_processed_at >= receipt.created_at):
+        raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
+    if (allow_paused and receipt.resumed_at is None and receipt.resumed_coin_units is None
+            and WalletBookWriteGate.objects.filter(pk=1, paused=True, pause_request_id=receipt.pk).exists()):
+        return None
+    if (receipt.resumed_coin_units != COIN_HUNDREDTHS or not receipt.resumed_at
+            or receipt.created_at > receipt.resumed_at):
         raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
     return receipt.resumed_at
 
@@ -169,7 +180,9 @@ def _converted_at(order, evidence, *, posting_at=None):
     paused_at = evidence.wallet_cutover.created_at
     if len(handovers) == 2 or OrderAddonPayment.objects.filter(intent__order=order).count() == 2:
         first_paid_at = evidence.settlement.persons.order_by('settled_at').values_list('settled_at', flat=True).first()
-        _verify_cutover_handover_times(handovers, paused_at, resumed_at, first_paid_at or posting_at)
+        return_execution = evidence.execution if len(handovers) == 2 and handovers[-1].previous_id else None
+        _verify_cutover_handover_times(handovers, paused_at, resumed_at, first_paid_at or posting_at,
+                                      return_execution=return_execution)
     prior = evidence.pre_cutover_person
     if prior and (prior.settlement_id != evidence.settlement_id
             or not max(row.accepted_at for row in handovers) <= prior.settled_at < paused_at):
@@ -177,30 +190,49 @@ def _converted_at(order, evidence, *, posting_at=None):
     return resumed_at
 
 
-def _verify_cutover_handover_times(handovers, paused_at, resumed_at, payout_at):
+def _verify_cutover_handover_times(handovers, paused_at, resumed_at, payout_at, *, return_execution=None):
     from users.receipt_usage_models import PassReceiptUsageEvent
     from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun, OrderAddonHandoverDecision
 
     error = '普通退款及加购的原接替或补资释放时点待核对'
+    paused_votes = OrderAddonHandoverDecision.objects.filter(handover__in=handovers, decided_at__gte=paused_at)
+    if resumed_at:
+        paused_votes = paused_votes.filter(decided_at__lt=resumed_at)
     if (any(row.created_at >= paused_at or row.request_coin_units_per_coin not in (None, LEGACY_COIN_UNITS)
-            or paused_at <= row.accepted_at < resumed_at or (payout_at and row.accepted_at > payout_at)
-            for row in handovers) or OrderAddonHandoverDecision.objects.filter(handover__in=handovers,
-                decided_at__gte=paused_at, decided_at__lt=resumed_at).exists()):
+            or (row.accepted_at and ((paused_at <= row.accepted_at and (not resumed_at or row.accepted_at < resumed_at))
+                                    or (payout_at and row.accepted_at > payout_at)))
+            for row in handovers) or paused_votes.exists()):
         raise SettlementError(error)
     runs = {run.pk: run for run in OrderAddonFundingReleaseRun.objects.filter(
         handover__in=handovers).select_related('handover')}
-    if any(run.created_at <= run.handover.accepted_at
+    if any(not run.handover.accepted_at or run.created_at <= run.handover.accepted_at
            or run.handover.accepted_at < paused_at <= run.created_at
            or (payout_at and run.created_at > payout_at) for run in runs.values()):
         raise SettlementError(error)
-    releases = {f'ordinary-refund-addon-handover-release:{pk}': (runs[run_id], receipt_id)
-                for pk, run_id, receipt_id in OrderAddonFundingRelease.objects.filter(run_id__in=runs)
-                .values_list('pk', 'run_id', 'allocation__receipt_id')}
+    release_before = {}
+    if return_execution:
+        release_before.update((run.pk, return_execution.refund.created_at)
+                              for run in runs.values() if run.handover_id == handovers[0].pk)
+        main_run = OrderAddonFundingReleaseRun.objects.filter(negotiation=return_execution).first()
+        if main_run:
+            runs[main_run.pk] = main_run
+            release_before[main_run.pk] = handovers[-1].created_at
+        if any(runs[pk].created_at >= bound for pk, bound in release_before.items()):
+            raise SettlementError(error)
+    releases = {}
+    for pk, run_id, receipt_id in OrderAddonFundingRelease.objects.filter(run_id__in=runs).values_list(
+            'pk', 'run_id', 'allocation__receipt_id'):
+        run = runs[run_id]
+        key = ('ordinary-main-refund-release' if run.negotiation_id else 'ordinary-prestart-addon-release'
+               if run.ordinary_prestart_snapshot else 'ordinary-refund-addon-handover-release')
+        releases[f'{key}:{pk}'] = (run, receipt_id)
     events = {(key, receipt_id): at for key, receipt_id, at in PassReceiptUsageEvent.objects.filter(
         request_key__in=releases, kind='RELEASE').values_list('request_key', 'state_id', 'created_at')}
     for key, (run, receipt_id) in releases.items():
         at = events.get((key, receipt_id))
-        if at is None or at < run.created_at or run.created_at < paused_at <= at or (payout_at and at > payout_at):
+        bound = release_before.get(run.pk)
+        if (at is None or at < run.created_at or run.created_at < paused_at <= at
+                or (payout_at and at > payout_at) or (bound and at >= bound)):
             raise SettlementError(error)
 
 
@@ -212,6 +244,46 @@ def _completed_wallet_cutover():
     if len(receipts) != 1:
         raise SettlementError('普通退款及加购结算缺少原始换算凭证')
     return receipts[0]
+
+
+def verify_returned_handover_cutover(order, execution, handovers):
+    from wallet.models import WalletBookPause, new_wallet_coin_units
+
+    receipts = list(WalletBookPause.objects.filter(conversion_result__changed=True)[:2])
+    if not receipts and new_wallet_coin_units() == LEGACY_COIN_UNITS:
+        return
+    if len(receipts) != 1:
+        raise SettlementError('普通退款及加购结算缺少原始换算凭证')
+    receipt = receipts[0]
+    resumed_at = _verified_cutover_at(receipt, execution, allow_paused=True)
+    payout_at = order.providers.filter(settled_at__isnull=False).order_by(
+        'settled_at').values_list('settled_at', flat=True).first()
+    _verify_cutover_handover_times(handovers, receipt.created_at, resumed_at, payout_at, return_execution=execution)
+
+
+def verify_returned_handover_release_times(order_ids):
+    """Check the wallet pause and use-event clocks without acquiring order locks."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from .ordinary_refunded_team_handover import legacy_return_pair
+
+    payments = OrderAddonPayment.objects.filter(intent__order_id__in=order_ids,
+        handovers__previous_id__isnull=False).select_related('intent__order').distinct()
+    for payment in payments:
+        order = payment.intent.order
+        refunds = list(order.refund_records.filter(amount__gt=0)[:2])
+        if len(refunds) != 1:
+            continue
+        refund = refunds[0]
+        pair = legacy_return_pair(order, payment, refund.created_at, allow_pending=True)
+        if not pair:
+            continue
+        execution = NegotiationExecution.objects.filter(refund=refund).first()
+        if not execution:
+            raise DjangoValidationError('原加购接替缺少主单退款凭证')
+        try:
+            verify_returned_handover_cutover(order, execution, pair)
+        except SettlementError as exc:
+            raise DjangoValidationError(str(exc)) from exc
 
 
 def _require_cash_profiles(profiles, owners):
