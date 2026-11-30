@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from stores.db import transaction
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from rest_framework import serializers
@@ -12,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
+from club_accounts.models import ClubAccount
 from users.models import EscortProfile, ProviderPassPurchase
 from users.pass_repayment import verify_refund_funding
 from wallet.models import (
@@ -136,6 +138,11 @@ class ProviderPassConfigView(APIView):
         with transaction.atomic():
             admit_wallet_write()
             lock_pass_config()
+            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+                actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                    business_cycle=request.account.business_cycle).first()
+                if 'escort:edit' not in get_account_permissions(actor):
+                    return Response({'code': 403, 'msg': '本店通行证配置权限已变化，请重新登录核对'}, status=403)
             before = pass_config_snapshot(lock=True)
             units = before['configuration'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
             serializer = PassConfigInput(data=request.data, context={'coin_units_per_coin': units})

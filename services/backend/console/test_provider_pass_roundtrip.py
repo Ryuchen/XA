@@ -17,6 +17,7 @@ class ProviderPassConfigurationRoundtripTest(APITestCase):
     def setUp(self):
         staff = make_console_user(['escort:view', 'escort:edit'])
         account = get_or_create_account_for_legacy_user(staff)
+        self.account = account
         staff.admin_membership.account = account
         staff.admin_membership.save(update_fields=['account'])
         self.client = APIClient()
@@ -76,6 +77,24 @@ class ProviderPassConfigurationRoundtripTest(APITestCase):
         stale = self.client.put(self.url, {**original, 'no_pass_delay_seconds': 301}, format='json')
         self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'CONFIG_CHANGED'))
         self.assertEqual(self.current(), saved.data['data'])
+
+    def test_price_edit_rechecks_permissions_after_acquiring_the_configuration_lock(self):
+        from unittest.mock import patch
+        from console.models import AdminMembership
+        from users.pass_rules import lock_pass_config
+
+        original = self.current()
+
+        def revoke_then_lock():
+            AdminMembership.objects.filter(account=self.account).update(is_active=False)
+            return lock_pass_config()
+
+        with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+              patch('wallet.book_write_gate.admit_wallet_write'),
+              patch('users.pass_rules.lock_pass_config', side_effect=revoke_then_lock)):
+            response = self.client.put(self.url, {**original, 'no_pass_delay_seconds': 301}, format='json')
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertFalse(SystemConfig.objects.filter(key=PASS_DELAY_SECONDS_KEY_PREFIX + 'NONE').exists())
 
     @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_invalid_wallet_unit_blocks_price_reads_and_writes(self):
