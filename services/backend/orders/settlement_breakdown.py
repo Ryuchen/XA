@@ -14,6 +14,7 @@ from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from club_accounts.authentication import ClubAccountAuthentication
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.context import current_store
@@ -340,7 +341,7 @@ def _manifest_main(order, account, segments, unknowns):
     }
 
 
-def _manifest_addons(order, account, segments, manifest, plan, person_settled, plan_hash_valid, unknowns,
+def _manifest_addons(order, account, segments, manifest, plan, person_settlement, plan_hash_valid, unknowns,
                      *, person_verified=False):
     from .segment_wallet_cutover import POINTS_ADDON_CUTOVER
 
@@ -422,7 +423,8 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
             report_valid = bool(segment_row and row.report.segment_id == segment_id)
             if legacy_row:
                 report_valid = bool(row.report.order_id == order.pk)
-            units = COIN_HUNDREDTHS if verified_handover else LEGACY_COIN_UNITS
+            legacy_posting = verified_handover and person_settlement.pk in cutover['legacy_people']
+            units = COIN_HUNDREDTHS if verified_handover and not legacy_posting else LEGACY_COIN_UNITS
             credit_valid = bool((not converted_handover or verified_handover) and (
                 (amount == 0 and tx is None) or (amount and amount > 0
                     and (not verified_handover or (tx and tx.coin_units_per_coin == units))
@@ -435,7 +437,7 @@ def _manifest_addons(order, account, segments, manifest, plan, person_settled, p
                     payment_id=visible_payment.pk if visible_payment else None))
             if part_valid and credit_valid:
                 posted = amount
-        elif person_settled:
+        elif person_settlement:
             row_unknowns.append(_unknown('ADDON_SETTLEMENT_MISSING',
                 '本人已结算但缺少逐笔加购结算凭证',
                 segment_id=segment.pk if segment else None,
@@ -771,7 +773,7 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
     if manifest:
         main = _manifest_main(order, account, segments, unknowns)
         addons = _manifest_addons(order, account, segments, manifest, main['plan'],
-            person_settled=main['settlement'] is not None,
+            person_settlement=main['settlement'],
             plan_hash_valid=main['hash_valid'], unknowns=unknowns, person_verified=main['record_valid'])
     elif (precise_parts := _precise_addon_parts(order, account, segments, legacy_user, unknowns)) is not None:
         main, addons = precise_parts
@@ -910,4 +912,8 @@ class SettlementBreakdownView(APIView):
             data = build_settlement_breakdown(order, account, legacy_user=legacy_user)
         except PermissionError as exc:
             return _response({'code': 403, 'msg': str(exc)}, status=403)
+        # Settlement verification may wait for other transactions before finishing the read.
+        authenticator = request.successful_authenticator
+        if isinstance(authenticator, ClubAccountAuthentication):
+            authenticator.authenticate(request)
         return _response({'code': 0, 'data': data})

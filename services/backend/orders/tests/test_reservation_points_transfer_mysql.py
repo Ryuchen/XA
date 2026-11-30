@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import DatabaseError, connection, connections, transaction
+from django.db.models import Q
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -2983,6 +2984,14 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
     @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
         ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
     def test_paid_room_addon_handover_settles_after_wallet_cutover(self):
+        self.run_paid_room_addon_settlement_cutover()
+
+    @override_settings(SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+        ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_paid_room_addon_handover_settles_remaining_provider_after_wallet_cutover(self):
+        self.run_paid_room_addon_settlement_cutover(settle_first_before_cutover=True)
+
+    def run_paid_room_addon_settlement_cutover(self, *, settle_first_before_cutover=False):
         self.room_service = self.room_addon_purchase = True
 
         @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
@@ -2990,7 +2999,8 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             from wallet.models import WalletBookWriteGate
 
             WalletBookWriteGate.objects.get_or_create(pk=1)
-            self.exercise_paid_room_addon_handover(settle_after_cutover=True)
+            self.exercise_paid_room_addon_handover(settle_after_cutover=True,
+                settle_first_before_cutover=settle_first_before_cutover)
 
         self.run_in_stores(exercise)
 
@@ -3734,7 +3744,8 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.join_replacement(replacement, change)
         return original, replacement, change
 
-    def exercise_paid_room_addon_handover(self, *, wallet_gate=False, reject=False, settle_after_cutover=False):
+    def exercise_paid_room_addon_handover(self, *, wallet_gate=False, reject=False, settle_after_cutover=False,
+                                         settle_first_before_cutover=False):
         payment = self.pay_consultation_addon(self.original, addon=self.room_addon)
         former, replacement, transfer = self.transfer_and_enter_room()
         path = f'/api/orders/orders/{self.order_id}/'
@@ -3818,26 +3829,64 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertFalse(income.exists())
 
         original_report = self.approve_report(self.original, transfer.previous_segment_id)
-        current_report = self.approve_report(self.replacement, transfer.next_segment_id)
-        due = max(original_report.submitted_at, current_report.submitted_at) + timedelta(hours=order.service_freeze_hours)
+        first_due = original_report.submitted_at + timedelta(hours=order.service_freeze_hours)
+        later_report_time = (mysql_settlement_time(original_report.reviewed_at + timedelta(minutes=15))
+                             if settle_first_before_cutover else nullcontext())
+        with later_report_time:
+            current_report = self.approve_report(self.replacement, transfer.next_segment_id)
+        due = max(first_due, current_report.submitted_at + timedelta(hours=order.service_freeze_hours))
         units = 10
+        prior = None
+        original_ledger = None
+        ledger = order.transactions.filter(Q(wallet__account=self.original) | Q(deposit_owner=self.original)).order_by('pk')
+        ledger_fields = ('pk', 'tx_type', 'amount', 'coin_units_per_coin', 'balance_before', 'balance_after', 'deposit_pair_id')
         if settle_after_cutover:
             from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
             pause = 'paid-points-addon-handover'
-            self.assertTrue(pause_wallet_writes(pause))
-            self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
-            self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            if settle_first_before_cutover:
+                with mysql_settlement_time(first_due + timedelta(seconds=1)):
+                    self.assertEqual(confirm_due_consumption.run(), 0)
+                prior = OrderSegmentPersonSettlement.objects.get(manifest__order=order, account=self.original)
+                original_ledger = list(ledger.values_list(*ledger_fields))
+                self.assertEqual([(kind, amount, unit) for _, kind, amount, unit, *_ in original_ledger],
+                                 [('INCOME', 3200, 10), ('DEPOSIT', -1920, 10), ('DEPOSIT_INCOME', 1920, 10),
+                                  ('INCOME', 320, 10), ('DEPOSIT', -192, 10), ('DEPOSIT_INCOME', 192, 10)])
+                self.assertEqual([original_ledger[i][-1] for i in (2, 5)], [original_ledger[i][0] for i in (1, 4)])
+                self.assertFalse(income.filter(wallet__account=self.replacement).exists())
+            conversion_time = (mysql_settlement_time(first_due + timedelta(minutes=1))
+                               if settle_first_before_cutover else nullcontext())
+            with conversion_time:
+                self.assertTrue(pause_wallet_writes(pause))
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
             units = 100
         with mysql_settlement_time(due):
+            if prior:
+                from engagement.confirmation import process_order
+                from engagement.settlement_lifecycle import capture
+                from orders.settlement import SettlementError
+
+                lifecycle = capture(order.pk)
+                with transaction.atomic(using=self.store.database_alias):
+                    ledger.filter(tx_type='DEPOSIT_INCOME', amount=192).update(deposit_pair=None)
+                    with (patch('engagement.settlement_lifecycle.capture', return_value=lifecycle),
+                          self.assertRaisesMessage(SettlementError, '换算前的逐段收益押金配对待核对')):
+                        process_order(order.pk)
+                    self.assertFalse(income.filter(wallet__account=self.replacement).exists())
+                    self.assertIsNone(OrderSegmentSettlementManifest.objects.get(pk=prior.manifest_id).legacy_wallet_cutover)
+                    transaction.set_rollback(True, using=self.store.database_alias)
             self.assertEqual(confirm_due_consumption.run(), 1)
             self.assertEqual(confirm_due_consumption.run(), 0)
             if settle_after_cutover:
-                self.assert_converted_room_addon_receipts(boss, staff, path, order, payment, handover)
+                self.assert_converted_room_addon_receipts(boss, staff, path, order, payment, handover, prior=prior)
         self.assertCountEqual(payment.segment_settlements.values_list('segment_id', 'amount'), expected_addon)
+        original_units = 10 if prior else units
         self.assertCountEqual(income.values_list('wallet__account_id', 'amount', 'coin_units_per_coin'),
-            [(account.pk, amount * (units // 10), units) for account, amount in (
-                (self.original, 3200), (self.replacement, 4200), (self.original, 320), (self.replacement, 420))])
+            [(self.original.pk, amount * (original_units // 10), original_units) for amount in (3200, 320)] +
+            [(self.replacement.pk, amount * (units // 10), units) for amount in (4200, 420)])
+        if prior:
+            self.assertEqual(list(ledger.values_list(*ledger_fields)), original_ledger)
         order.refresh_from_db()
         self.assertEqual(order.settlement_store_funding, 1140)
         self.assertEqual((payment.consumption.paid_units, payment.consumption.refunded_units), (1000, 0))
@@ -3865,7 +3914,7 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
               f'waiting_session={waited}',
               flush=True)
 
-    def assert_converted_room_addon_receipts(self, boss, staff, path, order, payment, handover):
+    def assert_converted_room_addon_receipts(self, boss, staff, path, order, payment, handover, *, prior=None):
         from wallet.models import PreciseEarningsDeposit, WalletBookPause
 
         self.receipt.refresh_from_db()
@@ -3879,11 +3928,12 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         self.assertEqual((sum(released), released[-1]), (860, 60))
         marker = OrderSegmentSettlementManifest.objects.get(order=order).legacy_wallet_cutover
         self.assertEqual((marker['funding']['handover_id'], marker['funding']['pause_id'], marker['legacy_people']),
-                         (handover.pk, 'paid-points-addon-handover', []))
+                         (handover.pk, 'paid-points-addon-handover', [prior.pk] if prior else []))
         deposits = PreciseEarningsDeposit.objects.filter(income_transaction__order=order)
+        gross_amounts = (42000, 4200) if prior else (32000, 42000, 3200, 4200)
         self.assertCountEqual(deposits.values_list('income_transaction__amount', 'provider_transaction__amount',
                                                   'store_transaction__amount'),
-            [(gross, -(gross * 60 // 100), gross * 60 // 100) for gross in (32000, 42000, 3200, 4200)])
+            [(gross, -(gross * 60 // 100), gross * 60 // 100) for gross in gross_amounts])
         for actor, balance, paid_deposit in ((self.original, 14080, 21120), (self.replacement, 18480, 27720)):
             wallet = Wallet.objects.get(account=actor)
             self.assertEqual((wallet.balance, wallet.coin_units_per_coin), (balance, 100))
@@ -3910,6 +3960,20 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
             self.assertEqual(detail['settlement_status'], 'REVIEW')
             self.assertIsNone(detail['precise_income']['provider_income'])
             transaction.set_rollback(True, using=self.store.database_alias)
+        if prior:
+            from orders.settlement_breakdown import build_settlement_breakdown
+
+            def revoke_during_read(*args, **kwargs):
+                result = build_settlement_breakdown(*args, **kwargs)
+                ClubAccount.objects.filter(pk=self.original.pk).update(can_login=False)
+                return result
+
+            with transaction.atomic(using=self.store.database_alias):
+                with patch('orders.settlement_breakdown.build_settlement_breakdown', side_effect=revoke_during_read):
+                    revoked = self.api(self.original).get(path + 'settlement-breakdown/')
+                self.assertEqual(revoked.status_code, 401, revoked.data)
+                self.assertNotIn('data', revoked.data)
+                transaction.set_rollback(True, using=self.store.database_alias)
 
     def assert_rejected_handover_vote_after_cutover(self, boss, former, replacement, decision, proposal_id):
         from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes

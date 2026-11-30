@@ -19,7 +19,7 @@ def enabled():
     return bool(getattr(settings, 'ADDON_SEGMENT_SETTLEMENT_INTERNAL_TESTING', False) and addon_enabled())
 
 
-def validate_records(order, manifest, people, known, *, clock=None, precise=False, account_id=None):
+def validate_records(order, manifest, people, known, *, clock=None, prior=None, account_id=None):
     clock = require_clock(clock)
     from .segment_settlement import _valid_tx
 
@@ -33,7 +33,6 @@ def validate_records(order, manifest, people, known, *, clock=None, precise=Fals
         query = query.filter(segment__provider_account_id=account_id)
     rows = list(query)
     deposits = set()
-    units = COIN_HUNDREDTHS if precise else LEGACY_COIN_UNITS
     for row in rows:
         part = expected.get((row.payment_id, row.segment_id))
         person = people.get(row.segment.provider_account_id)
@@ -52,11 +51,12 @@ def validate_records(order, manifest, people, known, *, clock=None, precise=Fals
             raise ClockConflict('加购与主单逐段结算未使用同一时钟证据')
         if row.amount:
             income = row.income_transaction
+            units = COIN_HUNDREDTHS if prior is not None and person.pk not in prior else LEGACY_COIN_UNITS
             if not _valid_tx(income, order=order, account_id=person.account_id,
                     amount=convert_coin_units(row.amount, LEGACY_COIN_UNITS, units),
                     kind=Transaction.TxType.INCOME, units=units):
                 raise SettlementError('加购逐段收益流水待核对')
-            if precise:
+            if units == COIN_HUNDREDTHS:
                 from club_accounts.models import LegacyAccountMap
                 from wallet.models import IncomeHold, RefundDepositIncomeApplication
                 from .segment_wallet_cutover import precise_deposit_pair
@@ -73,6 +73,13 @@ def validate_records(order, manifest, people, known, *, clock=None, precise=Fals
                         or application.profile.user_id != income.wallet.user_id or application.repayments.exists()):
                     raise SettlementError('百分位加购逐段收益的押金补差待核对')
                 debit, credit = precise_deposit_pair(order, income, [row.segment_id])
+                if debit:
+                    deposits.update((debit.pk, credit.pk))
+            elif prior is not None and person.pk in prior:
+                from .segment_wallet_cutover import legacy_addon_deposit_pair
+
+                debit, credit = legacy_addon_deposit_pair(order, manifest, income, [row.segment_id],
+                    remark=f'订单收入：{order.order_no} 加购 {row.payment_id}')
                 if debit:
                     deposits.update((debit.pk, credit.pk))
             known.add(row.income_transaction_id)

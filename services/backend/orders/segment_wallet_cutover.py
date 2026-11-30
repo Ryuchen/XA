@@ -146,9 +146,9 @@ def _points_addon_handover(order, manifest, *, pause_id=None):
             raise SettlementError('积分加购的原付款单位待核对')
     except ValidationError as exc:
         raise SettlementError('积分加购的原付款凭证待核对') from exc
-    return {'redemption_id': redemption.pk, 'payment_at': redemption.payment.created_at.isoformat(),
-            'addon_payment_id': payment.pk, 'transfer_id': transfer.pk, 'handover_id': handover.pk,
-            'pause_id': pause.pk, 'resumed_at': pause.resumed_at.isoformat()}
+    return ({'redemption_id': redemption.pk, 'payment_at': redemption.payment.created_at.isoformat(),
+             'addon_payment_id': payment.pk, 'transfer_id': transfer.pk, 'handover_id': handover.pk,
+             'pause_id': pause.pk, 'resumed_at': pause.resumed_at.isoformat()}, pause.created_at)
 
 
 def verify_cutover(order, manifest):
@@ -160,13 +160,15 @@ def verify_cutover(order, manifest):
     if not isinstance(manifest.plan, dict):
         raise SettlementError('逐段结算的原付款与钱包切换凭证待核对')
     points = 'points_funding' in manifest.plan
+    paused_at = None
     if version not in (1, 2, POINTS_ADDON_CUTOVER) or (version != 1) != points:
         raise SettlementError('逐段结算的钱包切换版本待核对')
     if version == POINTS_ADDON_CUTOVER:
         archived = proof.get('funding')
         if not isinstance(archived, dict) or not isinstance(archived.get('pause_id'), str) or not archived['pause_id']:
             raise SettlementError('积分加购缺少本店原钱包换算凭证')
-        funding = _points_addon_handover(order, manifest, pause_id=archived['pause_id'])
+        facts = _points_addon_handover(order, manifest, pause_id=archived['pause_id'])
+        funding, paused_at = facts if facts else (None, None)
     else:
         funding = _points_refund(order, manifest) if points else _original_principal(order)
     if (proof.get('funding') != funding
@@ -183,12 +185,15 @@ def verify_cutover(order, manifest):
     if (not observed or observed.utcoffset() is None or observed < parse_datetime(earliest)
             or observed < parse_datetime(funding['payment_at'])
             or not isinstance(prior, list)
-            or (points and prior)
+            or (version == 2 and prior)
+            or (version == POINTS_ADDON_CUTOVER and len(prior) > 1)
+            or proof.get('legacy_posted_before') != (paused_at.isoformat() if paused_at and prior else None)
             or any(type(pk) is not int or pk <= 0 for pk in prior) or len(set(prior)) != len(prior)):
         raise SettlementError('逐段结算的钱包切换时点或原到账记录待核对')
     rows = manifest.people.order_by('pk').values_list('pk', 'settled_at')
     if ([pk for pk, _ in rows if pk in prior] != prior
-            or any(posted > observed if pk in prior else posted < observed for pk, posted in rows)):
+            or any(posted > observed if pk in prior else posted < observed for pk, posted in rows)
+            or (paused_at and any(posted >= paused_at for pk, posted in rows if pk in prior))):
         raise SettlementError('逐段结算的原到账记录与钱包切换时点不一致')
     verify_clock(order, 'MANIFEST', manifest.pk, 'CUTOVER', observed, require_clock())
     return set(prior)
@@ -205,19 +210,61 @@ def capture_cutover(order, manifest, clock):
     points = 'points_funding' in manifest.plan
     funding = _points_refund(order, manifest) if points else _original_principal(order)
     version = 2 if points else 1
+    paused_at = None
     if points and not funding:
-        funding = _points_addon_handover(order, manifest)
+        facts = _points_addon_handover(order, manifest)
+        funding, paused_at = facts if facts else (None, None)
         version = POINTS_ADDON_CUTOVER
     if not funding:
         return False
     prior = list(manifest.people.order_by('pk').values_list('pk', flat=True))
-    if points and prior:
+    if (version == 2 and prior) or (version == POINTS_ADDON_CUTOVER and len(prior) > 1):
         raise SettlementError('积分转单已有未归属的原到账')
     manifest.legacy_wallet_cutover = {'version': version, 'funding': funding, 'plan_hash': manifest.plan_hash,
         'recorded_at': clock.at.isoformat(), 'legacy_people': prior}
+    if paused_at and prior:
+        manifest.legacy_wallet_cutover['legacy_posted_before'] = paused_at.isoformat()
     manifest.save(update_fields=['legacy_wallet_cutover'])
     record(order, 'MANIFEST', manifest.pk, 'CUTOVER', clock)
     return True
+
+
+def legacy_addon_deposit_pair(order, manifest, income, segment_ids, *, remark):
+    """Prove the pre-pause posting and any adjacent debit in its original unit."""
+    if not income:
+        return None, None
+    from club_accounts.models import LegacyAccountMap
+    from wallet.models import IncomeHold, RefundDepositIncomeApplication
+    from .segment_settlement import _store_wallet_matches, _valid_tx
+
+    cutoff = parse_datetime(manifest.legacy_wallet_cutover['legacy_posted_before'])
+    account_id, user_id = income.wallet.account_id, income.wallet.user_id
+    if (income.remark != remark or income.created_at >= cutoff
+            or not LegacyAccountMap.objects.filter(account_id=account_id, legacy_user_id=user_id).exists()
+            or IncomeHold.objects.filter(income_transaction=income).exists()):
+        raise SettlementError('换算前的逐段收益时点或归属待核对')
+    application = RefundDepositIncomeApplication.objects.filter(source_transaction=income).select_related('profile').first()
+    if application and (application.account_id != account_id or application.profile.account_id != account_id
+            or application.profile.user_id != user_id or application.available_amount != income.amount
+            or application.applied_amount or application.repayments.exists()
+            or not income.created_at <= application.created_at < cutoff):
+        raise SettlementError('换算前的逐段押金补差凭证待核对')
+    debit = income.wallet.transactions.filter(pk__gt=income.pk).order_by('pk').first()
+    if not debit or debit.order_id != order.pk or debit.tx_type != Transaction.TxType.DEPOSIT:
+        return None, None
+    credit = Transaction.objects.filter(deposit_pair=debit).select_related('wallet__user').first()
+    cycles = set(OrderParticipationSegment.objects.filter(pk__in=segment_ids, attribution__order=order,
+        provider_account_id=account_id).values_list('provider_business_cycle', flat=True))
+    cycle = debit.deposit_business_cycle
+    if (not cycle or cycles != {cycle} or not credit or not _store_wallet_matches(credit, cutover=True)
+            or not debit.pk < credit.pk or not income.created_at <= debit.created_at <= credit.created_at < cutoff
+            or debit.deposit_pair_id or debit.balance_before != income.balance_after
+            or not 0 < -debit.amount <= income.amount * order.service_deposit_percent // 100
+            or not _valid_tx(debit, order=order, account_id=account_id, amount=debit.amount, kind=Transaction.TxType.DEPOSIT)
+            or not _valid_tx(credit, order=order, account_id=None, amount=-debit.amount, kind=Transaction.TxType.DEPOSIT_INCOME)
+            or any(tx.deposit_owner_id != account_id or tx.deposit_business_cycle != cycle for tx in (debit, credit))):
+        raise SettlementError('换算前的逐段收益押金配对待核对')
+    return debit, credit
 
 
 def require_recipient(order, person, profile, cycle, *, refund_deficit_id=None):

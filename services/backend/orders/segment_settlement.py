@@ -536,7 +536,7 @@ def _store_wallet_matches(tx, *, cutover):
 
 def _verify_person_credit(order, row, prior):
     from wallet.models import IncomeHold, Transaction
-    from .segment_wallet_cutover import precise_deposit_pair
+    from .segment_wallet_cutover import legacy_addon_deposit_pair, precise_deposit_pair
 
     native = row.manifest.plan.get('native_wallet_transfer', {})
     source_units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
@@ -564,6 +564,11 @@ def _verify_person_credit(order, row, prior):
         debit, credit = precise_deposit_pair(order, row.income_transaction, row.segment_ids)
         if (debit.pk if debit else None, credit.pk if credit else None) != (row.deposit_debit_id, row.deposit_credit_id):
             raise SettlementError('逐段收益抵扣押金缺少配对记录')
+    elif prior is not None and row.pk in prior and row.manifest.legacy_wallet_cutover.get('legacy_posted_before'):
+        debit, credit = legacy_addon_deposit_pair(order, row.manifest, row.income_transaction, row.segment_ids,
+                                                 remark=f'订单收入：{order.order_no}')
+        if (debit.pk if debit else None, credit.pk if credit else None) != (row.deposit_debit_id, row.deposit_credit_id):
+            raise SettlementError('换算前主单收益的押金配对凭证待核对')
     return units
 
 
@@ -625,7 +630,7 @@ def _verify_person_posting(order, row):
         if manifest.plan.get('points_funding', {}).get('addons'):
             from .segment_addon_settlement import validate_records
             deposits = validate_records(order, manifest, {row.account_id: row}, known,
-                                        precise=True, account_id=row.account_id)
+                                        prior=prior, account_id=row.account_id)
             deposits.update(pk for pk in (row.deposit_debit_id, row.deposit_credit_id) if pk)
             actual_deposits = order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
                 Q(wallet__account_id=row.account_id, tx_type=Transaction.TxType.DEPOSIT)
@@ -815,7 +820,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
                                  or manifest.plan.get('ordinary_transfer_funding', {}).get('addons')):
         from .segment_addon_settlement import validate_records
         accounted_deposits.update(validate_records(order, manifest, {row.account_id: row for row in records},
-                                                    known, clock=clock, precise=prior is not None))
+                                                    known, clock=clock, prior=prior))
     elif (snapshot_ids is None and manifest.plan.get('points_funding', {}).get('addon_refund_ids')
           and manifest.addon_settlements.exists()):
         raise SettlementError('全额退款加购存在多余逐段结算记录')
