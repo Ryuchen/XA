@@ -386,6 +386,7 @@ class ReservationReplacementCandidateSerializer(serializers.Serializer):
     order_count = serializers.IntegerField()
     win_rate = serializers.FloatField()
     price_per_hour = serializers.IntegerField()
+    coin_units_per_coin = serializers.IntegerField(required=False)
     qualifications = serializers.ListField(child=serializers.DictField())
     has_reference_hourly_price = serializers.BooleanField()
     bio = serializers.CharField(allow_blank=True)

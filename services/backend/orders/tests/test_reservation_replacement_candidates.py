@@ -21,7 +21,7 @@ from stores.context import resolve_store, store_context
 from stores.display import provider_display_name
 from stores.tests_hosts import xinan_store
 from users.models import EscortLevel, EscortProfile, EscortSchedule
-from wallet.models import Wallet
+from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY, Wallet
 
 
 @override_settings(
@@ -145,6 +145,21 @@ class ReservationReplacementCandidateTests(APITestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         self.assertEqual(response['Cache-Control'], 'no-store')
         return response.data['data']
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_reference_price_follows_the_addressed_wallet_unit(self):
+        for store, price in ((self.first, 205), (self.second, 305)):
+            with store_context(store):
+                EscortProfile.objects.filter(account=self.f(store).providers[2]).update(price_per_hour=price)
+
+        with store_context(self.first):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        first, unset = self.candidates(self.f(self.first))['list']
+        self.assertEqual((first['price_per_hour'], first['coin_units_per_coin']), (2050, 100))
+        self.assertFalse(unset['has_reference_hourly_price'])
+        other = self.candidates(self.f(self.second))['list'][0]
+        self.assertEqual(other['price_per_hour'], 305)
+        self.assertNotIn('coin_units_per_coin', other)
 
     def test_owner_reads_future_eligible_card_fields_and_original_without_store_writes(self):
         fixture = self.f(self.first)

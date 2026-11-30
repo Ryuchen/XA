@@ -42,6 +42,11 @@ def _mask(value):
     return value
 
 
+def masked_audit_body(parsed):
+    body = _mask(parsed) if isinstance(parsed, (dict, list)) else {}
+    return {'_truncated': True} if len(json.dumps(body, ensure_ascii=False)) > MAX_BODY_CHARS else body
+
+
 def _client_ip(request):
     forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
     if forwarded:
@@ -95,9 +100,7 @@ class AdminAuditMiddleware:
         if raw_body:
             try:
                 parsed = json.loads(raw_body.decode('utf-8'))
-                body = _mask(parsed) if isinstance(parsed, (dict, list)) else {}
-                if len(json.dumps(body, ensure_ascii=False)) > MAX_BODY_CHARS:
-                    body = {'_truncated': True}
+                body = masked_audit_body(parsed)
             except (ValueError, UnicodeDecodeError):
                 body = {}
         resource, object_id = _parse_resource(path)

@@ -11,8 +11,9 @@ from common.media import build_media_url
 from stores.context import current_store
 from users.models import EscortProfile, EscortSchedule, ProviderQualification
 from users.qualifications import (
-    qualification_rows, scope_matches, serialize_qualification, service_requirement,
+    project_profile_prices, qualification_rows, scope_matches, serialize_qualification, service_requirement,
 )
+from wallet.config_amounts import config_coin_units
 
 from .models import Reservation, ReservationSeat, ReservationSeatEvent, ServiceItem
 from .reservation_deadlines import due
@@ -113,7 +114,7 @@ def _eligible(profile, booking, now):
     return not _has_conflict(profile.account, booking, now)
 
 
-def _candidate_payload(profile, request, service):
+def _candidate_payload(profile, request, service, units):
     account, user = profile.account, profile.user
     identity = account or user
     nickname = profile.display_name or identity.nickname or identity.username
@@ -128,7 +129,7 @@ def _candidate_payload(profile, request, service):
     prefix = getattr(store, 'provider_name_prefix', '') if store else ''
     from stores.display import provider_display_name
     avatar = bounded_public_image_url(identity.avatar_url or '')
-    return {
+    return project_profile_prices({
         'id': profile.account_id or profile.user_id,
         'account_id': profile.account_id,
         'nickname': nickname,
@@ -156,7 +157,7 @@ def _candidate_payload(profile, request, service):
         'game_category_ids': [row.pk for row in profile.game_categories.all()],
         'game_category_names': [row.name for row in profile.game_categories.all() if row.is_active],
         'service_item_ids': [row.pk for row in profile.service_items.all()],
-    }
+    }, units)
 
 
 def original_provider(booking, seat_number):
@@ -198,9 +199,10 @@ def read_candidates(booking, seat_number, request):
     occupied = {seat.provider_account_id for seat in booking.seats.all() if seat.provider_account_id}
     candidates = []
     if booking.service.fulfillment_provider_count == booking.required_provider_count:
+        units = config_coin_units()
         for profile in _profiles(booking, occupied, now):
             if _eligible(profile, booking, now):
-                candidates.append(_candidate_payload(profile, request, booking.service))
+                candidates.append(_candidate_payload(profile, request, booking.service, units))
     from .reservation_serializers import ReservationReplacementCandidatesSerializer
     return ReservationReplacementCandidatesSerializer({
         'seat_number': seat_number,

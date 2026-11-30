@@ -14,10 +14,11 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
 from orders.models import GameCategory, ServiceItem
-from orders.tests.factories import make_provider, make_service
+from orders.tests.factories import make_console_user, make_provider, make_service
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import StoreDomain
+from users.models import ProviderQualification
 from users.views import ProviderStatsView
 from wallet.models import Transaction, Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
@@ -180,3 +181,54 @@ class ProviderStatsCutoverTests(TransactionTestCase):
         self.assertEqual(read_prices(self.right), (1500, 10, 205, 10))
         left_client = clients[self.left.slug][0]
         self.assertEqual(left_client.get(skill_path, HTTP_HOST=self.hosts[self.right.slug]).status_code, 401)
+
+    def test_profile_prices_can_be_read_during_cutover_and_only_current_units_can_be_saved(self):
+        fixtures = {}
+        for store in (self.left, self.right):
+            with store_context(store):
+                user = make_provider(price_per_hour=205, deposit_mode='EARNINGS')
+                owner = get_or_create_account_for_legacy_user(user)
+                profile = user.escort_profile
+                profile.account = owner
+                profile.save(update_fields=['account'])
+                get_wallet(user=user, account=owner)
+                game = GameCategory.objects.create(pk=63037, name='隔离资格时价')
+                ProviderQualification.objects.create(profile=profile, game_category=game, provider_kind='GUARD',
+                    platform='PC', security_level='CONFIDENTIAL', grade='LEGEND', price_per_hour=215)
+                staff = make_console_user(['escort:view', 'escort:edit'])
+                actor = get_or_create_account_for_legacy_user(staff)
+                staff.admin_membership.account = actor
+                staff.admin_membership.save(update_fields=['account'])
+                fixtures[store.slug] = (self.client_for(store, actor), self.client_for(store, owner), profile)
+
+        staff, owner, profile = fixtures[self.left.slug]
+        other_staff, _, other_profile = fixtures[self.right.slug]
+        path = f'/api/admin/escorts/{profile.pk}/'
+        other_path = f'/api/admin/escorts/{other_profile.pk}/'
+        with store_context(self.left):
+            tx_count = Transaction.objects.count()
+            self.assertTrue(pause_wallet_writes('admin-profile-prices'))
+            self.assertEqual(staff.get(path).data['data']['price_per_hour'], 205)
+            paused = staff.patch(path, {'price_per_hour': 206, 'coin_units_per_coin': 10}, format='json')
+            self.assertEqual((paused.status_code, paused.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            unchanged = staff.patch(path, {'bio': '停写期间更新档案简介'}, format='json')
+            self.assertEqual(unchanged.data['data']['bio'], '停写期间更新档案简介')
+            self.assertTrue(convert_live_wallets(pause_request_id='admin-profile-prices')['changed'])
+            row = staff.get(path).data['data']
+            self.assertEqual((row['price_per_hour'], row['qualifications'][0]['price_per_hour']), (2050, 2150))
+            self.assertEqual(owner.get('/api/users/escorts/me/').data['data']['price_per_hour'], 2050)
+            paused = staff.patch(path, {'qualifications': [], 'coin_units_per_coin': 100}, format='json')
+            self.assertEqual((paused.status_code, paused.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+
+        other = other_staff.patch(other_path, {'price_per_hour': 225, 'coin_units_per_coin': 10}, format='json')
+        self.assertEqual(other.data['data']['price_per_hour'], 225)
+        with store_context(self.left):
+            self.assertTrue(resume_wallet_writes('admin-profile-prices', expected_coin_units=100))
+            stale = staff.patch(path, {'price_per_hour': 225, 'coin_units_per_coin': 10}, format='json')
+            self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+            saved = staff.patch(path, {'price_per_hour': 2060, 'coin_units_per_coin': 100,
+                'qualifications': [{**row['qualifications'][0], 'price_per_hour': 2160}]}, format='json')
+            self.assertEqual(saved.status_code, 200, saved.data)
+            profile.refresh_from_db()
+            self.assertEqual((profile.price_per_hour, profile.qualifications.get().price_per_hour), (206, 216))
+            self.assertEqual(Transaction.objects.count(), tx_count)

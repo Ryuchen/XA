@@ -28,6 +28,7 @@ from club_accounts.authentication import ClubAccountAuthentication
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from club_accounts.tokens import account_for_claims
+from wallet.book_snapshot import wallet_book_read
 from wallet.receipts import fund_success, recover_fund_result
 
 from .models import Reservation, ServiceItem
@@ -673,6 +674,7 @@ class ReservationReplacementCandidatesView(APIView):
         response['Cache-Control'] = 'no-store'
         return response
 
+    @wallet_book_read
     def get(self, request, reservation_id):
         account = request.account
         # Unlike ordinary detail reads, this GET must never expire/refresh rows.

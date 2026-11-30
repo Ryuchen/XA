@@ -63,6 +63,18 @@ def serialize_qualification(row):
         'price_per_hour':row.price_per_hour,'is_active':row.is_active}
     data['label']=context_label(data);return data
 
+
+def project_profile_prices(data, units):
+    from wallet.config_amounts import project_config_amounts
+    from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+
+    if units != LEGACY_COIN_UNITS:
+        for qualification in data['qualifications']:
+            price = qualification['price_per_hour']
+            if price is not None:
+                qualification['price_per_hour'] = convert_coin_units(price, LEGACY_COIN_UNITS, units)
+    return project_config_amounts(data, ('price_per_hour',), units, allow_null=True)
+
 def scope_matches(row, requirement):
     return row.is_active and all(getattr(row,key)==requirement.get(key) for key in ('game_category_id','provider_kind','platform','security_level'))
 

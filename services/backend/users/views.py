@@ -1150,12 +1150,14 @@ class EscortMeView(APIView):
         return build_media_url(request, field)
 
     def _serialize(self, profile, request=None):
-        from .qualifications import qualification_rows,serialize_qualification,notification_options
+        from .qualifications import qualification_rows, serialize_qualification, notification_options, project_profile_prices
         from engagement.models import MemberTag
+        from wallet.config_amounts import config_coin_units
         tags = MemberTag.objects.filter(account=profile.account, is_active=True, reviewed_at__isnull=False, suspended_at__isnull=True).filter(
             Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now())).order_by('-id')[:3]
         from identifiers.services import get_entity_number
-        return {
+        units = config_coin_units()
+        data = {
             'entity_no': get_entity_number(profile.account),
             'display_tags': [{'id': tag.pk, 'title': tag.title, 'highlighted': tag.highlighted, 'expires_at': tag.expires_at} for tag in tags],
             'dispatch_notification_options':notification_options(profile),
@@ -1174,7 +1176,7 @@ class EscortMeView(APIView):
             'bio': profile.bio,
             'city': profile.city,
             'service_area': profile.service_area,
-            'price_per_hour': profile.price_per_hour or 0,
+            'price_per_hour': (profile.price_per_hour or 0) if units == LEGACY_COIN_UNITS else profile.price_per_hour,
             'rank_tier': profile.rank_tier,
             'status': profile.status,
             'is_verified': profile.is_verified,
@@ -1188,7 +1190,9 @@ class EscortMeView(APIView):
             'game_category_ids': list(profile.game_categories.values_list('id', flat=True)),
             'service_item_ids': list(profile.service_items.values_list('id', flat=True)),
         }
+        return project_profile_prices(data, units)
 
+    @wallet_book_read
     def get(self, request):
         profile = self._get_profile(request)
         if profile is None:
@@ -1338,7 +1342,7 @@ class EscortMeView(APIView):
                 profile.service_items.set(items)
                 profile.game_categories.set({item.game_category_id for item in items if item.game_category_id}|set(profile.qualifications.values_list('game_category_id',flat=True)))
 
-        return Response({'code': 0, 'msg': '已更新', 'data': self._serialize(profile, request)})
+            return Response({'code': 0, 'msg': '已更新', 'data': self._serialize(profile, request)})
 
     # Taro.uploadFile 使用 POST 上传 multipart；与 PATCH 共用同一更新逻辑。
     post = patch

@@ -844,7 +844,7 @@ class UserViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
 
 # ---------------- 陪玩 ----------------
-class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
+class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     serializer_class = AdminEscortSerializer
     http_method_names = ['get', 'patch', 'put', 'post', 'head', 'options']
     default_perm = 'escort:view'
@@ -861,6 +861,55 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
         'ban': 'user:ban',
         'unban': 'user:ban',
     }
+
+    def get_paginated_response(self, data):
+        from wallet.config_amounts import config_coin_units
+
+        response = super().get_paginated_response(data)
+        response.data['data']['coin_units_per_coin'] = config_coin_units()
+        return response
+
+    def _require_current_editor(self, request, *, message):
+        from rest_framework.exceptions import PermissionDenied
+
+        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
+                business_cycle=request.account.business_cycle).first()
+            if 'escort:edit' not in get_account_permissions(actor):
+                raise PermissionDenied(message)
+
+    def update(self, request, *args, **kwargs):
+        if not isinstance(request.data, Mapping) or not {'price_per_hour', 'qualifications'}.intersection(request.data):
+            return super().update(request, *args, **kwargs)
+        with transaction.atomic():
+            from wallet.book_write_gate import admit_wallet_write
+
+            admit_wallet_write()
+            self._require_current_editor(request, message='本店陪玩档案编辑权限已变化，请重新登录核对')
+            response = super().update(request, *args, **kwargs)
+            self._record_price_config(request, response.data['data'], response.status_code)
+            return response
+
+    @staticmethod
+    def _record_price_config(request, profile, status_code):
+        from .middleware import masked_audit_body
+        from wallet.money import LEGACY_COIN_UNITS
+
+        json_request = request.content_type.split(';', 1)[0] == 'application/json'
+        values = masked_audit_body(request.data) if json_request else {}
+        values.pop('qualification_prices', None)
+        values.pop('price_per_hour', None)
+        values['coin_units_per_coin'] = profile.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        if request.method != 'POST' and 'price_per_hour' in request.data:
+            values['price_per_hour'] = profile['price_per_hour']
+        if 'qualifications' in request.data:
+            values['qualification_prices'] = [{'id': item['id'], 'price_per_hour': item['price_per_hour']}
+                                              for item in profile['qualifications']]
+        AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
+            operator_name=(request.account.nickname or request.account.username)[:150], method=request.method,
+            path=request.path[:255], resource='escorts', object_id=str(profile['id']), request_body=values,
+            status_code=status_code, ip=request.META.get('REMOTE_ADDR') or None)
+        request._request._business_audit_recorded = True
 
     @action(detail=True, methods=['get'], url_path='ban-history')
     def ban_history(self, request, pk=None):
@@ -1005,25 +1054,20 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         """客服后台为陪玩开户：建 PROVIDER 账号 + 陪玩档案（钱包由信号自动创建）。"""
-        from rest_framework.exceptions import PermissionDenied
         from .closure_recharge_accounts import account_create_closure_refusal
         from wallet.book_write_gate import admit_wallet_write
         denied = account_create_closure_refusal()
         if denied is not None:
             return denied
-        serializer = AdminCreateEscortSerializer(data=request.data, context={'request': request})
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
         with transaction.atomic():
             admit_wallet_write()
-            if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-                actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
-                    business_cycle=request.account.business_cycle).first()
-                if self.required_perms['create'] not in get_account_permissions(actor):
-                    raise PermissionDenied('本店开户权限已变化，请重新登录核对')
+            self._require_current_editor(request, message='本店开户权限已变化，请重新登录核对')
             denied = account_create_closure_refusal()
             if denied is not None:
                 return denied
+            serializer = AdminCreateEscortSerializer(data=request.data, context={'request': request})
+            serializer.is_valid(raise_exception=True)
+            data = serializer.validated_data
             account = ClubAccount.objects.create_account(
                 username=data['username'],
                 password=data['password'],
@@ -1083,10 +1127,10 @@ class EscortViewSet(EnvelopeViewSetMixin, ModelViewSet):
                     'escort_profile', profile.pk, 'PROVIDER_DISPLAY_NAME',
                     display_name_result, actor_account=request.account,
                 )
-        return Response(
-            {'code': 0, 'data': AdminEscortSerializer(profile, context={'request': request}).data},
-            status=201,
-        )
+            result = AdminEscortSerializer(profile, context=serializer.context).data
+            if 'qualifications' in data:
+                self._record_price_config(request, result, 201)
+            return Response({'code': 0, 'data': result}, status=201)
 
     @action(detail=True, methods=['post'])
     def verify(self, request, pk=None):

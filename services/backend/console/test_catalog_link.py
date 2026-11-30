@@ -3,11 +3,12 @@ from django.test import override_settings
 from rest_framework.test import APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from console.models import AdminAuditLog
 from console.permissions import ALL_PERMISSIONS
 from console.serializers import AdminCreateEscortSerializer
 from orders.models import GameCategory, ServiceFavorite
 from orders.tests.factories import make_console_user, make_provider, make_user, make_service, make_service_category
-from users.models import EscortLevel
+from users.models import EscortLevel, EscortProfile, ProviderQualification
 from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
 
 
@@ -133,6 +134,95 @@ class CatalogLinkTests(APITestCase):
         saved = self.client.patch('/api/users/escorts/me/', {'service_items': [item['id']]}, format='json')
         self.assertEqual(saved.data['data']['service_item_ids'], [self.service.pk])
         self.assertEqual(type(self.service).objects.get(pk=self.service.pk).price, legacy['price'])
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_profile_and_qualification_prices_change_units_and_save_exactly(self):
+        qualification = ProviderQualification.objects.create(profile=self.profile, game_category=self.game,
+            provider_kind='GUARD', platform='PC', security_level='CONFIDENTIAL', grade='LEGEND', price_per_hour=215)
+        self.profile.price_per_hour = 205
+        self.profile.service_items.add(self.service)
+        self.profile.save(update_fields=['price_per_hour'])
+        url = f'/api/admin/escorts/{self.profile.pk}/'
+        before = self.client.get(url).data['data']
+        self.assertEqual((before['price_per_hour'], before['qualifications'][0]['price_per_hour']), (205, 215))
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        after = self.client.get(url).data['data']
+        self.assertEqual((after['price_per_hour'], after['qualifications'][0]['price_per_hour'],
+                          after['coin_units_per_coin']), (2050, 2150, 100))
+        listed = self.client.get('/api/admin/escorts/', {'keyword': 'no-such-escort'}).data['data']
+        self.assertEqual((listed['list'], listed['coin_units_per_coin']), ([], 100))
+
+        rows = [{**after['qualifications'][0], 'price_per_hour': 2160}]
+        malformed = self.client.patch(url, [{'price_per_hour': 2060}], format='json')
+        self.assertEqual(malformed.status_code, 400, malformed.data)
+        for payload, expected in (
+            ({'price_per_hour': 206}, 409),
+            ({'coin_units_per_coin': 10, 'qualifications': []}, 409),
+            ({'coin_units_per_coin': 100, 'price_per_hour': 2061}, 400),
+            ({'coin_units_per_coin': 100, 'qualifications': [{**rows[0], 'price_per_hour': 2161}]}, 400),
+        ):
+            refused = self.client.patch(url, {**payload, 'bio': '不得写入'}, format='json')
+            self.assertEqual(refused.status_code, expected, refused.data)
+            qualification.refresh_from_db()
+            self.profile.refresh_from_db()
+            self.assertEqual((self.profile.price_per_hour, qualification.price_per_hour), (205, 215))
+            self.assertNotEqual(self.profile.bio, '不得写入')
+
+        saved = self.client.patch(url, {'coin_units_per_coin': 100, 'price_per_hour': 2060,
+                                      'qualifications': rows, 'bio': '同次更新档案简介'}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        audit = AdminAuditLog.objects.filter(path=url, method='PATCH', object_id=str(self.profile.pk)).first()
+        self.assertEqual(audit.request_body['bio'], '同次更新档案简介')
+        self.assertEqual(audit.request_body['qualifications'][0]['grade'], 'LEGEND')
+        self.assertEqual(audit.request_body['qualification_prices'], [{'id': qualification.pk, 'price_per_hour': 2160}])
+        qualification.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual((self.profile.price_per_hour, qualification.price_per_hour), (206, 216))
+        self.login(self.provider)
+        for result in (self.client.get('/api/users/escorts/me/'),
+                       self.client.patch('/api/users/escorts/me/', {'bio': '本人的档案', 'price_per_hour': 1}, format='json')):
+            self.assertEqual((result.data['data']['price_per_hour'], result.data['data']['qualifications'][0]['price_per_hour'],
+                              result.data['data']['coin_units_per_coin']), (2060, 2160, 100))
+        self.login(self.staff)
+        cleared = self.client.patch(url, {'coin_units_per_coin': '100', 'price_per_hour': ''}, format='multipart')
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        self.assertIsNone(cleared.data['data']['price_per_hour'])
+        audit = AdminAuditLog.objects.filter(path=url, method='PATCH', object_id=str(self.profile.pk)).first()
+        self.assertEqual(audit.operator_account_id, self.accounts[self.staff.pk].pk)
+        self.assertEqual(audit.request_body, {'coin_units_per_coin': 100, 'price_per_hour': None})
+        zero = self.client.patch(url, {'coin_units_per_coin': 100, 'price_per_hour': 0,
+                                      'qualification_prices': [{'id': qualification.pk, 'price_per_hour': 999}]}, format='json')
+        self.assertEqual(zero.data['data']['price_per_hour'], 0)
+        audit = AdminAuditLog.objects.filter(path=url, method='PATCH', object_id=str(self.profile.pk)).first()
+        self.assertEqual(audit.request_body, {'coin_units_per_coin': 100, 'price_per_hour': 0})
+        self.service.refresh_from_db()
+        self.assertEqual(self.service.price, 10000)
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_create_escort_accepts_current_qualification_price_without_setting_profile_price(self):
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        payload = {'username': 'escort-current-rate', 'password': 'test-only-password', 'phone': '13999880001',
+                   'display_name': '新陪玩', 'qualifications': [{
+                       'game_category': self.game.pk, 'provider_kind': 'GUARD', 'platform': 'PC',
+                       'security_level': 'CONFIDENTIAL', 'grade': 'LEGEND', 'price_per_hour': 1330,
+                   }]}
+        refused = self.client.post('/api/admin/escorts/', payload, format='json')
+        self.assertEqual(refused.status_code, 409, refused.data)
+        self.assertFalse(EscortProfile.objects.filter(account__username=payload['username']).exists())
+        created = self.client.post('/api/admin/escorts/', {**payload, 'coin_units_per_coin': 100,
+                                                          'price_per_hour': 999}, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        profile = EscortProfile.objects.get(pk=created.data['data']['id'])
+        self.assertIsNone(profile.price_per_hour)
+        self.assertEqual(profile.qualifications.get().price_per_hour, 133)
+        self.assertEqual(created.data['data']['qualifications'][0]['price_per_hour'], 1330)
+        audit = AdminAuditLog.objects.get(path='/api/admin/escorts/', method='POST', object_id=str(profile.pk))
+        self.assertEqual(audit.request_body['password'], '***')
+        self.assertNotIn('price_per_hour', audit.request_body)
+        self.assertEqual(audit.request_body['coin_units_per_coin'], 100)
+        self.assertEqual(audit.request_body['qualification_prices'], [
+            {'id': profile.qualifications.get().pk, 'price_per_hour': 1330},
+        ])
 
     def test_reassigning_service_updates_provider_game_membership(self):
         self.profile.service_items.add(self.service)

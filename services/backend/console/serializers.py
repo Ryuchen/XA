@@ -11,9 +11,10 @@ from django.db.models import Q
 from stores.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.utils import html
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from wallet.serializers import PointsReportReadMixin
-from wallet.config_amounts import canonical_config_amounts, project_config_amounts
+from wallet.config_amounts import canonical_config_amounts, config_coin_units, project_config_amounts, require_config_coin_units
 from wallet.settlement_display import OrderSettlementListSerializer, ReportSettlementListSerializer
 
 from announcements.models import Announcement
@@ -239,8 +240,24 @@ class EscortRelationsInputMixin:
 
 
 from users.qualification_serializers import QualificationsField, save_qualifications
+from users.qualifications import project_profile_prices
 
-class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializer):
+
+class EscortProfilePricesInputMixin:
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            units = config_coin_units(self.context)
+            if 'qualifications' in data:
+                require_config_coin_units(data, units)
+            if 'price_per_hour' in self.fields and 'price_per_hour' in data:
+                if html.is_html_input(data) and data.get('price_per_hour') == '':
+                    data = data.copy()
+                    data['price_per_hour'] = None
+                data = canonical_config_amounts(data, ('price_per_hour',), units, allow_null=True)
+        return super().to_internal_value(data)
+
+
+class AdminEscortSerializer(EscortProfilePricesInputMixin, EscortRelationsInputMixin, EntityNumberModelSerializer):
     qualifications = QualificationsField(required=False)
     user = serializers.PrimaryKeyRelatedField(source='account', read_only=True)
     username = serializers.CharField(source='account.username', read_only=True, allow_null=True)
@@ -273,7 +290,7 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
                 total_penalty=legacy_coin_units_to_hundredths(instance.total_penalty) + instance.total_penalty_tail_hundredths,
                 dispose_coin_units_per_coin=COIN_HUNDREDTHS,
             )
-        return data
+        return project_profile_prices(data, config_coin_units(self.context))
 
     class Meta:
         model = EscortProfile
@@ -408,7 +425,7 @@ class AdminEscortSerializer(EscortRelationsInputMixin, EntityNumberModelSerializ
         return instance
 
 
-class AdminCreateEscortSerializer(EscortRelationsInputMixin, serializers.Serializer):
+class AdminCreateEscortSerializer(EscortProfilePricesInputMixin, EscortRelationsInputMixin, serializers.Serializer):
     qualifications = QualificationsField(required=False)
     """客服后台开户：创建陪玩登录账号 + 陪玩档案。
 

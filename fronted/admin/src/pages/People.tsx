@@ -63,7 +63,7 @@ import { request, requestId, reviewedFundRequest } from "@/api/request"
 import { parseBossRetirementPreview } from "@/lib/boss-retirement"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseRuleCoinAmount, xaCoinToAmount } from "@/lib/format"
 
 const depositCoins = amountToXaCoin
 
@@ -1037,6 +1037,7 @@ export function EscortsPage() {
           {operation?.kind === "edit" && (
             <EscortEditor
               row={operation.row}
+              storeUnits={list.data?.coin_units_per_coin ?? COIN_UNIT}
               onClose={() => setOperation(null)}
               onSaved={list.reload}
             />
@@ -1138,7 +1139,7 @@ function EscortDetail({
                     [row.rating_avg ?? "—", "综合评分"],
                     [row.completed_order_count ?? "—", "完成订单"],
                     [
-                      row.price_per_hour == null ? "—" : amountToXaCoin(row.price_per_hour),
+                      row.price_per_hour == null ? "—" : amountToXaCoin(row.price_per_hour, row.coin_units_per_coin),
                       coinText("参考时价 · 浪花"),
                     ],
                   ].map(([value, label]) => (
@@ -1223,7 +1224,7 @@ function EscortDetail({
                               <span>
                                 {item.price_per_hour === undefined ? "—" : item.price_per_hour === null
                                   ? "未设参考时价"
-                                  : `${amountToXaCoin(item.price_per_hour)} ${coinUnit()} / 小时`}
+                                  : `${amountToXaCoin(item.price_per_hour, row.coin_units_per_coin)} ${coinUnit()} / 小时`}
                               </span>
                             </div>
                             <dl>
@@ -1493,13 +1494,18 @@ function EscortDetail({
 
 function EscortEditor({
   row,
+  storeUnits,
   onClose,
   onSaved,
 }: {
   row?: Row
+  storeUnits: CoinUnitsPerCoin
   onClose: () => void
   onSaved: () => void
 }) {
+  const units: CoinUnitsPerCoin = row ? row.coin_units_per_coin ?? COIN_UNIT : storeUnits
+  const [priceEdited, setPriceEdited] = useState(false)
+  const [qualificationsEdited, setQualificationsEdited] = useState(false)
   const [form, setForm] = useState<Row>({
     username: "",
     password: "",
@@ -1508,7 +1514,6 @@ function EscortEditor({
     phone: "",
     city: "",
     service_area: "",
-    price_per_hour: 0,
     rank_tier: "",
     win_rate: 0,
     level: null,
@@ -1520,7 +1525,7 @@ function EscortEditor({
     service_items: [],
     qualifications: [],
     ...row,
-    price_per_hour_input: row ? amountToCoinNumber(row.price_per_hour) : 0,
+    price_per_hour_input: row?.price_per_hour == null ? "" : amountToCoinNumber(row.price_per_hour, units),
   })
   const [files, setFiles] = useState<Record<string, File>>({})
   function set(key: string, value: any) {
@@ -1547,14 +1552,13 @@ function EscortEditor({
               gender: form.gender,
               city: form.city,
               service_area: form.service_area,
-              price_per_hour: xaCoinToAmount(form.price_per_hour_input),
               rank_tier: form.rank_tier,
               win_rate: form.win_rate,
               level: form.level || null,
               status: form.status,
               bio: form.bio,
               recommendation_slot: Number(form.recommendation_slot) || null,
-              qualifications: form.qualifications,
+              ...(qualificationsEdited ? { qualifications: form.qualifications } : {}),
               game_categories: form.game_categories,
               service_items: form.service_items,
               ...(form.deposit_mode !== row.deposit_mode
@@ -1574,10 +1578,25 @@ function EscortEditor({
               game_categories: form.game_categories,
               service_items: form.service_items,
             }
+        payload.coin_units_per_coin = units
+        if (row && priceEdited) {
+          const price = form.price_per_hour_input
+          if (price === "") payload.price_per_hour = null
+          else {
+            const rawPrice = parseRuleCoinAmount(price, units)
+            if (rawPrice == null || rawPrice % (units / COIN_UNIT))
+              throw new Error("请输入有效的参考时价，精确到一位小数。")
+            payload.price_per_hour = rawPrice
+          }
+        }
         let data: Row | FormData = payload
         if (Object.keys(files).length || !row) {
           const body = new FormData()
           for (const [key, value] of Object.entries(payload)) {
+            if (key === "price_per_hour" && value === null) {
+              body.append(key, "")
+              continue
+            }
             if (value == null) continue
             if (key === "qualifications")
               body.append(key, JSON.stringify(value))
@@ -1710,9 +1729,13 @@ function EscortEditor({
                     type: "number",
                     min: 0,
                     step: 0.1,
+                    hint: "留空表示未设置。",
                   }}
                   value={form.price_per_hour_input}
-                  onChange={(value) => set("price_per_hour_input", value)}
+                  onChange={(value) => {
+                    setPriceEdited(true)
+                    set("price_per_hour_input", value)
+                  }}
                 />
                 <Field
                   field={{ key: "rank_tier", label: "游戏段位" }}
@@ -1758,7 +1781,10 @@ function EscortEditor({
             <div className="col-span-2">
               <QualificationsEditor
                 value={form.qualifications}
-                onChange={(value) => set("qualifications", value)}
+                onChange={(value) => {
+                  setQualificationsEdited(true)
+                  set("qualifications", value)
+                }}
               />
             </div>
             {[
@@ -1811,7 +1837,7 @@ function EscortEditor({
             ],
             [
               "参考时价",
-              String(form.price_per_hour_input || 0) + coinText(" 浪花"),
+              form.price_per_hour_input === "" ? "—" : `${Math.floor(form.price_per_hour_input)} ${coinUnit()}`,
             ],
           ]}
         />
