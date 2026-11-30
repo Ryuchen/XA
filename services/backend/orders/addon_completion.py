@@ -266,6 +266,10 @@ def verify_accepted(order, payment, execution, responsibility):
             or request.created_at < execution.termination_processed_at or request.accepted_at > timezone.now()
             or min(request.buyer_decided_at, request.provider_decided_at) < request.created_at):
         raise ValidationError('加购完成情况尚未经老板和陪玩确认')
+    if (payment.settlements.filter(segment_id=request.segment_id, settled_at__lt=request.accepted_at).exists()
+            or payment.segment_settlements.filter(segment_id=request.segment_id,
+                                                  settled_at__lt=request.accepted_at).exists()):
+        raise ValidationError('加购的完成确认晚于该履约段实际到账')
     _verify_creation_audit(request, order, payment)
     return request
 
@@ -360,7 +364,7 @@ def _completion_replay_scope(order_id, *, points):
         return
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if (not order or order.refund_records.count() != 1
-            or order.addon_intents.filter(payment__isnull=False).count() != 1 or not eligible(order)):
+            or order.addon_intents.filter(payment__isnull=False).count() not in (1, 2) or not eligible(order)):
         yield None
         return
     lock_existing_order_money()
@@ -402,6 +406,17 @@ def _recover_completion(request, order_id, payment_id, *, decision, completion_i
             item = receipts.select_for_update().filter(pk=hint[0], points_posting_id=hint[1]).first()
             if item is None:
                 return None
+            if not hint[1] and order.addon_intents.filter(payment__isnull=False).count() == 2:
+                from .models import OrderAddonHandover
+                from .ordinary_refunded_team_handover import verify_legacy_vote
+
+                handovers = list(OrderAddonHandover.objects.filter(payment__intent__order=order,
+                    status='ACCEPTED', kind='STANDARD', version=1, previous__isnull=True)
+                    .exclude(payment_id=item.payment_id).select_related('payment__intent')[:2])
+                if item.status != 'ACCEPTED' or len(handovers) != 1:
+                    return None
+                handover = handovers[0]
+                verify_legacy_vote(order, handover.payment, handover, item.execution.refund_id)
             _verify_completion_replay(item, order)
             if decision:
                 account = _current_completion_account(request)

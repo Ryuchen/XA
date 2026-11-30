@@ -1720,6 +1720,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_ordinary_handover_after_main_refund_settles_into_converted_wallets_in_two_stores(self):
         self._exercise_ordinary_addon_cutover(handover=True, settle_after_cutover=True)
 
+    def test_two_ordinary_addons_with_one_handover_settle_after_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, mixed_addons=True)
+
+    def test_two_ordinary_addons_keep_paid_first_seat_across_wallet_cutover(self):
+        self._exercise_ordinary_addon_cutover(handover=True, mixed_addons=True, cutover_after_first=True)
+
     def test_ordinary_handover_settles_remaining_seat_after_wallet_cutover_in_two_stores(self):
         self._exercise_ordinary_addon_cutover(handover=True, cutover_after_first=True)
 
@@ -1737,7 +1743,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                              first_earnings_deposit=True, prior_gap_amounts=(1000,))
 
     def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False, cutover_after_first=False,
-                                        first_earnings_deposit=False, prior_gap_amounts=()):
+                                        first_earnings_deposit=False, prior_gap_amounts=(), mixed_addons=False):
+        from contextlib import nullcontext
         from datetime import timedelta
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
@@ -1774,6 +1781,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             'WALLET_HUNDREDTHS_API_ENABLED': True, 'WALLET_BOOK_WRITE_GATE_ENABLED': False}
         if handover:
             scenario['RECEIPT_USAGE_LEDGER_ENABLED'] = True
+        if mixed_addons:
+            scenario['ORDINARY_REFUNDED_ADDON_HANDOVER_FUNDING_INTERNAL_TESTING'] = False
         self.enterContext(override_settings(**scenario))
         self.enterContext(patch('engagement.confirmation.notify_order_update'))
 
@@ -1978,7 +1987,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual((first.income_transaction.amount, first.income_transaction.coin_units_per_coin,
                                   addon.income_transaction.amount, addon.income_transaction.coin_units_per_coin),
                                  (7000, 10, 320, 10))
-                first_balance = 7320
+                first_balance = 8120 if mixed_addons else 7320
                 repaid = 0
                 if gaps:
                     main_application = RefundDepositIncomeApplication.objects.get(source_transaction=first.income_transaction)
@@ -2026,6 +2035,23 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 original_ids = list(transactions)
                 addon_credit = addon.income_transaction
                 with patch('django.utils.timezone.now', return_value=due + timedelta(hours=4)):
+                    if mixed_addons:
+                        completion = OrderAddonCompletion.objects.get(payment__intent__order=order, status='ACCEPTED')
+                        with transaction.atomic(using=store.database_alias):
+                            late = first.settled_at + timedelta(seconds=1)
+                            OrderAddonCompletion.objects.filter(pk=completion.pk).update(
+                                provider_decided_at=late, accepted_at=late)
+                            with self.assertRaises(SettlementError):
+                                process_order(order_id)
+                            self.assertEqual(list(transactions.all()), original_ids)
+                            transaction.set_rollback(True, using=store.database_alias)
+                        with transaction.atomic(using=store.database_alias):
+                            type(completion.payment.intent).objects.filter(pk=completion.payment.intent_id).update(
+                                request_hash='0' * 64)
+                            with self.assertRaisesMessage(SettlementError, '原加购付款意图待核对'):
+                                process_order(order_id)
+                            self.assertEqual(list(transactions.all()), original_ids)
+                            transaction.set_rollback(True, using=store.database_alias)
                     with transaction.atomic(using=store.database_alias):
                         order.transactions.filter(pk=addon_credit.pk).update(
                             coin_units_per_coin=100, amount=addon_credit.amount * 10,
@@ -2096,6 +2122,51 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                             transaction.set_rollback(True, using=store.database_alias)
                 return first_balance
 
+        def convert_after_handover(order_id, report):
+            from engagement.confirmation import process_order
+            from orders.settlement import SettlementError
+
+            order = report.order
+            self.assertEqual(order.pk, order_id)
+            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+            due = report.submitted_at + timedelta(hours=order.service_freeze_hours, seconds=1)
+            with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                  patch('django.utils.timezone.now', return_value=due - timedelta(minutes=1))):
+                pause = 'ordinary-two-addons-before-first-payout'
+                self.assertTrue(pause_wallet_writes(pause))
+                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100))
+            completion = OrderAddonCompletion.objects.get(payment__intent__order=order, status='ACCEPTED')
+            with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                  patch('django.utils.timezone.now', return_value=due - timedelta(seconds=30))):
+                fixture.login(fixture.admin)
+                completion_path = f'/api/admin/orders/{order_id}/addons/payments/{completion.payment_id}/completion/'
+                revised = fixture.ok(fixture.client.post(completion_path, {
+                    'request_id': 'two-addons-confirmation-correction', 'completed_work': '补记原陪玩已完成的项目'},
+                    format='json'))
+                decision_path = completion_path.replace('/api/admin/orders/', '/api/orders/orders/')
+                for actor in (fixture.boss, fixture.provider):
+                    fixture.login(actor)
+                    fixture.ok(fixture.client.post(f'{decision_path}{revised["id"]}/decision/', {'accepted': True},
+                                                   format='json'))
+            completion.refresh_from_db()
+            self.assertEqual(completion.status, 'SUPERSEDED')
+            completion = OrderAddonCompletion.objects.get(pk=revised['id'], status='ACCEPTED')
+            for model, pk, changes in (
+                (Transaction, completion.payment.buyer_transaction_id, {'coin_units_per_coin': 100}),
+                (type(completion.payment.intent), completion.payment.intent_id, {'request_hash': '0' * 64}),
+                (OrderAddonCompletion, completion.pk, {'snapshot_hash': '0' * 64}),
+            ):
+                with (transaction.atomic(using=store.database_alias),
+                      override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True),
+                      patch('django.utils.timezone.now', return_value=due)):
+                    model.objects.filter(pk=pk).update(**changes)
+                    with self.assertRaises(SettlementError):
+                        process_order(order_id)
+                    self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                    self.assertFalse(type(order).objects.filter(pk=order_id, settled_at__isnull=False).exists())
+                    transaction.set_rollback(True, using=store.database_alias)
+
         def replay_handover(handover_id, actors, staff_path, body):
             expected_unit, expected_retained = (100, 4000) if settle_after_cutover else (10, 400)
             if settle_after_cutover:
@@ -2109,6 +2180,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNotNone(order.settled_at)
             self.assertLess(order.refund_records.get().created_at, record.created_at)
             entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+            if mixed_addons and not cutover_after_first:
+                ledger = order.transactions.filter(tx_type='INCOME')
+                self.assertEqual(sorted(ledger.values_list('amount', 'coin_units_per_coin')),
+                                 [(3200, 100), (3600, 100), (8000, 100), (57000, 100), (60000, 100), (70000, 100)])
+                evidence = order.points_settlement.ordinary_refund_addon_evidence
+                self.assertEqual(evidence.wallet_cutover_id, 'ordinary-two-addons-before-first-payout')
+                self.assertIsNone(evidence.pre_cutover_person_id)
             if settle_after_cutover:
                 ledger = order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME'))
                 self.assertEqual(sorted(ledger.filter(tx_type='INCOME').values_list('amount', 'coin_units_per_coin')),
@@ -2120,8 +2198,11 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(
                     account_id=order.inviter_account_id, source_key=f'negotiation-referral:{evidence.execution_id}'), (57000, 100))
             if cutover_after_first:
+                expected = [(320, 10), (3600, 100), (7000, 10), (57000, 100), (60000, 100)]
+                if mixed_addons:
+                    expected.append((800, 10))
                 self.assertEqual(sorted(order.transactions.filter(tx_type='INCOME').values_list('amount', 'coin_units_per_coin')),
-                                 [(320, 10), (3600, 100), (7000, 10), (57000, 100), (60000, 100)])
+                                 sorted(expected))
                 self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
                 evidence = order.points_settlement.ordinary_refund_addon_evidence
                 self.assertEqual(evidence.wallet_cutover_id, 'ordinary-handover-between-seats')
@@ -2259,11 +2340,13 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         self.assertEqual(order.transactions.count(), len(entries))
                         transaction.set_rollback(True, using=store.database_alias)
             WalletBookWriteGate.objects.get_or_create(pk=1)
-            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            replay_clock = (patch('django.utils.timezone.now', return_value=order.settled_at + timedelta(minutes=1))
+                            if mixed_addons else nullcontext())
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), replay_clock:
                 pause = f'ordinary-handover-cutover-{record.pk}'
                 self.assertTrue(pause_wallet_writes(pause))
                 self.assertEqual(convert_live_wallets(pause_request_id=pause)['changed'],
-                                 not (settle_after_cutover or cutover_after_first))
+                                 not (settle_after_cutover or cutover_after_first or mixed_addons))
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
                     fixture.login(fixture.admin)
@@ -2284,6 +2367,19 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         result = fixture.ok(fixture.client.post(path, {'accepted': True}, format='json'))
                         self.assertEqual((result['id'], result['status'], result['coin_units_per_coin'],
                                           result['accepted_at']), (record.pk, 'ACCEPTED', expected_unit, record.accepted_at))
+                    if mixed_addons:
+                        completion = OrderAddonCompletion.objects.get(payment__intent__order=order, status='ACCEPTED')
+                        completion_path = f'/api/admin/orders/{order.pk}/addons/payments/{completion.payment_id}/completion/'
+                        completion_body = {'request_id': completion.request_id, 'completed_work': completion.completed_work}
+                        fixture.login(fixture.admin)
+                        original = fixture.ok(fixture.client.post(completion_path, completion_body, format='json'))
+                        self.assertEqual((original['id'], original['coin_units_per_coin']), (completion.pk, 10))
+                        decision_path = completion_path.replace('/api/admin/orders/', '/api/orders/orders/')
+                        for actor in actors[:2]:
+                            fixture.login(actor)
+                            result = fixture.ok(fixture.client.post(f'{decision_path}{completion.pk}/decision/',
+                                                                    {'accepted': True}, format='json'))
+                            self.assertEqual(result, original)
                 self.assertEqual(fixture.client.post(path, {'accepted': False}, format='json').status_code, 400)
                 fixture.login(fixture.admin)
                 changed_body = {**body, 'retained_basis_raw': expected_retained + 1}
@@ -2340,10 +2436,12 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                         self.assertEqual(RoiPaymentEventsTest.register_fixture_cash_deposit(fixture).deposit_paid, 40000)
                 fixture.exercise_refund_funding(double=handover, addon=True, addon_on_affected=True, handover=handover,
                     preallocated=handover, refund_preallocated=handover, completion=not handover,
+                    multiple_addons=mixed_addons, mixed_addons=mixed_addons,
                     concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
                     verify_handover_cutover=replay_handover if handover else None,
                     verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance,
-                    settlement_wallet_units=100 if settle_after_cutover or cutover_after_first else 10,
+                    settlement_wallet_units=100 if settle_after_cutover or cutover_after_first or mixed_addons else 10,
+                    cutover_before_first=convert_after_handover if mixed_addons and not cutover_after_first else None,
                     cutover_after_first=convert_between_seats if cutover_after_first else None)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):

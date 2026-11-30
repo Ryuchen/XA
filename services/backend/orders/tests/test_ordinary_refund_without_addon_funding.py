@@ -520,7 +520,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
                                 verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10,
-                                cutover_after_first=None):
+                                cutover_after_first=None, cutover_before_first=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1083,7 +1083,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                         handover_id=change['id'], account=second_account).accepted)
                     self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=change['id']).exists())
                 response = self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))
-                if settlement_wallet_units == 100 and not cutover_after_first:
+                if settlement_wallet_units == 100 and not (cutover_before_first or cutover_after_first):
                     self.assertEqual((response['coin_units_per_coin'], response['retained_basis_raw']), (100, 4000))
                 if user != second:
                     self.assertEqual(response['status'], 'PENDING')
@@ -1214,6 +1214,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                         verify_run(release)
                 report.refresh_from_db()
                 first_balance = None
+                if cutover_before_first:
+                    cutover_before_first(order_id, report)
                 if cutover_after_first:
                     first_balance = cutover_after_first(order_id, addon_payment, report)
                 elif settlement_wallet_units == 100:

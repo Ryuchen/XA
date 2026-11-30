@@ -363,7 +363,7 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                         or (proposal.accepted_at and proposal.accepted_at >= main_refund_at)):
                     return None
             elif (not main_refund_at or proposal.created_at <= main_refund_at or proposal.status != 'ACCEPTED'
-                  or proposal.previous_id or order.addon_intents.filter(payment__isnull=False).count() != 1):
+                  or proposal.previous_id or order.addon_intents.filter(payment__isnull=False).count() not in (1, 2)):
                 return None
             _verify_vote_account(vote, order, proposal, request)
             if vote.accepted != request.data['accepted']:
@@ -422,7 +422,7 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
             if (not order or order.required_provider_count != 2 or order.is_gift_snapshot or order.source_order_id
                     or needs_integrated_processing(order)
                     or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
-                    or order.addon_intents.filter(payment__isnull=False).count() != 1):
+                    or order.addon_intents.filter(payment__isnull=False).count() not in (1, 2)):
                 return None
             refunds = list(order.refund_records.values_list('pk', 'created_at')[:2])
             proposal = proposals.select_related('payment__intent').first()

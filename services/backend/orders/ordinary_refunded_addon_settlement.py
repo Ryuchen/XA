@@ -109,7 +109,7 @@ def _parts(economics):
             for (payment_id, segment_id), (account_id, income) in grouped.items()]
 
 
-def _legacy_payment_for_cutover(order, execution):
+def _legacy_payments_for_cutover(order, execution, *, limit=1):
     from .models import OrderOriginalShareTransfer, OrderPrestartHandoff
     from .points_service_payment import needs_integrated_processing
 
@@ -118,23 +118,31 @@ def _legacy_payment_for_cutover(order, execution):
             or order.refund_records.count() != 1 or order.addon_refunds.exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()):
-        return None
-    payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent')[:2])
-    if len(payments) != 1 or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS:
-        return None
-    return payments[0]
+        return []
+    payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent')[:limit + 1])
+    if len(payments) > limit or any(item.coin_units_per_coin != LEGACY_COIN_UNITS for item in payments):
+        return []
+    return payments
 
 
-def _handover_for_cutover(order, execution):
+def _handover_for_cutover(order, execution, *, paused_at=None):
+    from .addon_payment import _verify_intent
     from .models import OrderAddonHandover
 
-    payment = _legacy_payment_for_cutover(order, execution)
-    if payment is None:
-        return None
-    accepted = list(payment.handovers.filter(status='ACCEPTED')[:2])
+    payments = _legacy_payments_for_cutover(order, execution, limit=2)
+    accepted = list(OrderAddonHandover.objects.filter(payment__in=payments, status='ACCEPTED')
+                    .select_related('payment__intent')[:2])
     if len(accepted) != 1:
         return None
     handover = accepted[0]
+    if len(payments) == 2 and paused_at and (not handover.accepted_at or handover.accepted_at >= paused_at):
+        return None
+    if len(payments) == 2:
+        try:
+            for payment in payments:
+                _verify_intent(payment.intent, order)
+        except ValidationError as exc:
+            raise SettlementError('原加购付款意图待核对') from exc
     if (handover.kind == OrderAddonHandover.Kind.STANDARD and handover.version == 1 and not handover.previous_id
             and handover.created_at > execution.refund.created_at):
         return handover
@@ -158,7 +166,7 @@ def _verified_cutover_at(receipt, execution):
 def _converted_at(order, evidence):
     if not evidence or not evidence.wallet_cutover_id:
         return None
-    handover = _handover_for_cutover(order, evidence.execution)
+    handover = _handover_for_cutover(order, evidence.execution, paused_at=evidence.wallet_cutover.created_at)
     if not handover:
         raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
     prior = evidence.pre_cutover_person
@@ -198,11 +206,11 @@ def verify_converted_handover_submission(order, payment, *, target, proposal=Non
     from .ordinary_refund_receipt_evidence import verified_shares, verify_legacy_addon_refund_origin
 
     execution = NegotiationExecution.objects.filter(refund__order=order, proposal__precise_basis__isnull=True).first()
-    old_payment = _legacy_payment_for_cutover(order, execution) if execution else None
+    old_payments = _legacy_payments_for_cutover(order, execution) if execution else []
     previous = payment.handovers.all()
     if proposal is not None:
         previous = previous.exclude(pk=proposal.pk)
-    if (not old_payment or old_payment.pk != payment.pk or previous.exists() or order.settled_at
+    if (not old_payments or old_payments[0].pk != payment.pk or previous.exists() or order.settled_at
             or OrderPointsSettlement.objects.filter(order=order).filter(
                 Q(persons__isnull=False) | Q(addon_settlements__isnull=False)).exists()
             or order.transactions.filter(tx_type='INCOME', status='SUCCESS').exists()):
@@ -248,7 +256,7 @@ def _capture_cutover(order, evidence, people, now):
     if len(people) > 1:
         raise SettlementError('普通退款及加购结算已有多席原单位到账')
     try:
-        verify_legacy_vote(order, handover.payment, handover, evidence.execution.refund_id)
+        verify_legacy_vote(order, handover.payment, handover, evidence.execution.refund_id, verify_completion=True)
     except (DjangoValidationError, PointsFundingPlanError, ValidationError) as exc:
         raise SettlementError('普通退款及加购的原扣退和接替凭证待核对') from exc
     evidence.wallet_cutover = _completed_wallet_cutover()
