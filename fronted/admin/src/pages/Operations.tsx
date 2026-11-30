@@ -3635,6 +3635,7 @@ export function CheckinPage() {
     async () => (await request({ url: "/config/checkin" })).data
   )
   const [form, setForm] = useState<Row>({})
+  const units: CoinUnitsPerCoin = form.coin_units_per_coin ?? COIN_UNIT
   const [month, setMonth] = useState<Row>({
     year: new Date().getFullYear(),
     month: new Date().getMonth() + 1,
@@ -3647,10 +3648,10 @@ export function CheckinPage() {
         ...config.data,
         daily_coin: config.data.daily_spend_required == null
           ? ""
-          : Number(config.data.daily_spend_required) / 10,
+          : amountToCoinNumber(config.data.daily_spend_required, config.data.coin_units_per_coin),
         makeup_coin: config.data.makeup_card_spend_required == null
           ? ""
-          : Number(config.data.makeup_card_spend_required) / 10,
+          : amountToCoinNumber(config.data.makeup_card_spend_required, config.data.coin_units_per_coin),
       })
   }, [config.data])
   const giftSpec: ResourceSpec = {
@@ -3668,6 +3669,7 @@ export function CheckinPage() {
       is_active: true,
     },
     money: ["reward_amount"],
+    moneyInStoreUnit: true,
     fields: [
       {
         key: "checkin_day",
@@ -3695,7 +3697,7 @@ export function CheckinPage() {
       {
         key: "reward_amount",
         label: "奖励",
-        render: (row) => `${amountToXaCoin(row.reward_amount)} ${coinUnit()}`,
+        render: (row) => `${amountToXaCoin(row.reward_amount, row.coin_units_per_coin)} ${coinUnit()}`,
       },
       {
         key: "is_active",
@@ -3878,14 +3880,17 @@ export function CheckinPage() {
                     !!config.error
                   }
                   onSubmit={async () => {
-                    if (form.makeup_coin < form.daily_coin)
+                    const daily = parseRuleCoinAmount(form.daily_coin, units)
+                    const makeup = parseRuleCoinAmount(form.makeup_coin, units)
+                    if (!daily || !makeup || daily % (units / COIN_UNIT) || makeup % (units / COIN_UNIT))
+                      throw new Error("请填写签到规则支持的消费门槛。")
+                    if (makeup < daily)
                       throw new Error("补签门槛不能低于签到门槛。")
                     const data: Row = {
                       ...form,
-                      daily_spend_required: Math.round(form.daily_coin * 10),
-                      makeup_card_spend_required: Math.round(
-                        form.makeup_coin * 10
-                      ),
+                      daily_spend_required: daily,
+                      makeup_card_spend_required: makeup,
+                      coin_units_per_coin: units,
                     }
                     delete data.daily_coin
                     delete data.makeup_coin

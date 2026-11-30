@@ -10,6 +10,7 @@ from django.db.models import Q
 from stores.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from wallet.serializers import PointsReportReadMixin
 from wallet.settlement_display import OrderSettlementListSerializer, ReportSettlementListSerializer
@@ -1885,7 +1886,67 @@ class AdminAchievementSerializer(EntityNumberModelSerializer):
         return obj.get_metric_display()
 
 
-class AdminCheckinRuleSerializer(EntityNumberModelSerializer):
+class CheckinConfigUnitChanged(APIException):
+    status_code = 409
+    default_code = 'WALLET_UNIT_CHANGED'
+    default_detail = '门店金额单位已变化，请重新读取签到配置'
+
+
+class CheckinConfigUnitUnavailable(APIException):
+    status_code = 503
+    default_code = 'WALLET_BOOK_READ_UNAVAILABLE'
+    default_detail = '门店金额单位暂不可核对，请稍后重新读取签到配置'
+
+
+def checkin_config_units():
+    from orders.amount_contract import order_amount_units
+
+    try:
+        return order_amount_units()
+    except ValueError as exc:
+        raise CheckinConfigUnitUnavailable() from exc
+
+
+class AdminCheckinCoinAmountsMixin:
+    def to_internal_value(self, data):
+        from collections.abc import Mapping
+        from wallet.money import submitted_coin_units
+
+        if not isinstance(data, Mapping) or not any(field in data for field in self.coin_fields):
+            return super().to_internal_value(data)
+        units = self.context.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        try:
+            submitted = submitted_coin_units(data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            raise serializers.ValidationError({'coin_units_per_coin': str(exc)}) from exc
+        if submitted != units:
+            raise CheckinConfigUnitChanged()
+        if units == LEGACY_COIN_UNITS:
+            return super().to_internal_value(data)
+        projected = data.copy()
+        integer = serializers.IntegerField(min_value=0, max_value=coin_amount_limit(units))
+        for field in self.coin_fields:
+            if field in data:
+                raw = integer.run_validation(data[field])
+                try:
+                    projected[field] = convert_coin_units(raw, units, LEGACY_COIN_UNITS)
+                except ValueError as exc:
+                    raise serializers.ValidationError({field: '签到配置金额超出规则精度，请重新填写'}) from exc
+        return super().to_internal_value(projected)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        units = self.context.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+        if units != LEGACY_COIN_UNITS:
+            for field in self.coin_fields:
+                data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
+            data['coin_units_per_coin'] = units
+        return data
+
+
+class AdminCheckinRuleSerializer(AdminCheckinCoinAmountsMixin, EntityNumberModelSerializer):
+    coin_fields = ('daily_spend_required', 'makeup_card_spend_required')
+
     class Meta:
         model = CheckinRuleConfig
         fields = [
@@ -1908,7 +1969,9 @@ class AdminCheckinRuleSerializer(EntityNumberModelSerializer):
         return attrs
 
 
-class AdminCheckinGiftSerializer(EntityNumberModelSerializer):
+class AdminCheckinGiftSerializer(AdminCheckinCoinAmountsMixin, EntityNumberModelSerializer):
+    coin_fields = ('reward_amount',)
+
     class Meta:
         model = CheckinGift
         fields = [

@@ -18,7 +18,7 @@ from orders.tests.factories import make_console_user, make_provider, make_servic
 from orders.tests.test_release_flow import screenshot
 from stores.context import store_context
 from stores.models import StoreDomain
-from users.models import CheckinMonthProgress, CheckinRecord, CheckinRuleConfig
+from users.models import CheckinGift, CheckinMonthProgress, CheckinRecord, CheckinRuleConfig
 from wallet.models import Transaction, Wallet, WalletBookWriteGate
 from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
 
@@ -45,7 +45,7 @@ class CheckinCutoverTest(TransactionTestCase):
         StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
         with store_context(store):
             WalletBookWriteGate.objects.get_or_create(pk=1)
-            buyer, worker, staff = make_user(), make_provider(), make_console_user(['wallet:recharge'])
+            buyer, worker, staff = make_user(), make_provider(), make_console_user(['wallet:recharge', 'checkin:view', 'checkin:edit'])
             buyer_account, worker_account, staff_account = [get_or_create_account_for_legacy_user(user)
                                                              for user in (buyer, worker, staff)]
             for user, account in ((buyer, buyer_account), (worker, worker_account), (staff, staff_account)):
@@ -68,11 +68,11 @@ class CheckinCutoverTest(TransactionTestCase):
                 'expected_amount': 38800, 'client_request_id': 'checkin-cutover-gift',
             }, format='json')
             self.assertEqual(sent.data['code'], 0, sent.data)
-            return buyer_account, client
+            return buyer_account, client, admin
 
     def test_signed_checkin_recovers_original_award_during_and_after_conversion(self):
-        account, client = self.checkin_client(self.left, 'sl.esports.club')
-        other_account, other = self.checkin_client(self.right, 'xa.esports.club')
+        account, client, _ = self.checkin_client(self.left, 'sl.esports.club')
+        other_account, other, _ = self.checkin_client(self.right, 'xa.esports.club')
         today = timezone.localdate()
         payload = {'expected_date': today.isoformat(), 'account_business_cycle': account.business_cycle,
                    'client_request_id': 'original-checkin-before-cutover'}
@@ -117,8 +117,8 @@ class CheckinCutoverTest(TransactionTestCase):
             self.assertEqual(client.post(self.url, payload, format='json').data['data'], first.data['data'])
 
     def test_pause_defers_card_and_reward_writes_while_both_calendars_show_their_own_book(self):
-        left, client = self.checkin_client(self.left, 'sl.esports.club')
-        right, other = self.checkin_client(self.right, 'xa.esports.club')
+        left, client, _ = self.checkin_client(self.left, 'sl.esports.club')
+        right, other, _ = self.checkin_client(self.right, 'xa.esports.club')
         with store_context(self.left):
             empty = ClubAccount.objects.create_account(username='checkin-empty', password='test-only', account_type='BOSS')
             empty_client = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(empty)[0])
@@ -192,3 +192,56 @@ class CheckinCutoverTest(TransactionTestCase):
             calendar = client.get(self.url).data['data']
             self.assertTrue(calendar['today_checked'])
             self.assertEqual(CheckinMonthProgress.objects.get(account=left).card_grant_days, [timezone.localdate().isoformat()])
+
+    def test_checkin_configuration_pause_and_credit_follow_each_store_book(self):
+        account, client, admin = self.checkin_client(self.left, 'sl.esports.club')
+        other_account, other, other_admin = self.checkin_client(self.right, 'xa.esports.club')
+        rule_path, gifts_path = '/api/admin/config/checkin', '/api/admin/checkin-gifts/'
+        original_rules = {'daily_spend_required': 30000, 'makeup_card_spend_required': 38800}
+        original_gift = {'checkin_day': 1, 'name': '隔离首签奖励', 'reward_amount': 23}
+        with store_context(self.left):
+            self.assertTrue(pause_wallet_writes('checkin-staff-config-cutover'))
+        self.assertEqual(admin.get(rule_path).data['data']['daily_spend_required'], 18800)
+        for blocked in (admin.put(rule_path, original_rules, format='json'), admin.post(gifts_path, original_gift, format='json')):
+            self.assertEqual((blocked.status_code, blocked.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+        with store_context(self.left):
+            self.assertFalse(CheckinRuleConfig.objects.exists())
+            self.assertFalse(CheckinGift.objects.filter(name=original_gift['name']).exists())
+            self.assertTrue(convert_live_wallets(pause_request_id='checkin-staff-config-cutover')['changed'])
+            self.assertTrue(resume_wallet_writes('checkin-staff-config-cutover', expected_coin_units=100))
+        self.assertEqual(admin.get(gifts_path).data['data']['coin_units_per_coin'], 100)
+        stale = admin.put(rule_path, original_rules, format='json')
+        self.assertEqual((stale.status_code, stale.data.get('errorCode')), (409, 'WALLET_UNIT_CHANGED'))
+        rules = {'coin_units_per_coin': 100, 'daily_spend_required': 300000, 'makeup_card_spend_required': 388000}
+        self.assertEqual(admin.put(rule_path, rules, format='json').status_code, 200)
+        self.assertEqual(admin.post(gifts_path, {**original_gift, 'reward_amount': 230,
+            'coin_units_per_coin': 100}, format='json').status_code, 201)
+        self.assertEqual(other_admin.put(rule_path, {**original_rules, 'daily_spend_required': 24000}, format='json').status_code, 200)
+        self.assertEqual(other_admin.post(gifts_path, {**original_gift, 'reward_amount': 43}, format='json').status_code, 201)
+        for store, buyer, api, staff_api, amount, units, daily in (
+                (self.left, account, client, admin, 230, 100, 300000),
+                (self.right, other_account, other, other_admin, 43, 10, 24000)):
+            with self.subTest(store=store.slug):
+                calendar = api.get(self.url).data['data']
+                self.assertEqual((calendar['next_reward'], calendar['daily_spend_required'], calendar['coin_units_per_coin']),
+                                 (amount, daily, units))
+                payload = {'expected_date': timezone.localdate().isoformat(), 'account_business_cycle': buyer.business_cycle,
+                           'client_request_id': 'checkin-staff-config-applied'}
+                result = api.post(self.url, payload, format='json')
+                self.assertEqual((result.status_code, result.data['data']['reward_amount']), (200, amount))
+                with store_context(store):
+                    gift_id = CheckinGift.objects.get(checkin_day=1).pk
+                edited = staff_api.patch(f'{gifts_path}{gift_id}/', {
+                    'reward_amount': amount + units, 'coin_units_per_coin': units,
+                }, format='json')
+                self.assertEqual(edited.status_code, 200, edited.data)
+                replay = api.post(self.url, payload, format='json')
+                self.assertTrue(replay.data['replayed'])
+                self.assertEqual(replay.data['data'], result.data['data'])
+                with store_context(store):
+                    record = CheckinRecord.objects.get(account=buyer)
+                    credit = record.reward_transaction
+                    self.assertEqual((record.reward_amount, credit.amount, credit.coin_units_per_coin),
+                                     (amount * 10 // units, amount, units))
+                    lot = PointFundingLot.objects.get(source_key=f'wallet-adjust:{credit.pk}')
+                    self.assertEqual((lot.kind, lot.coin_units_per_coin, lot.remaining), ('GIFT', units, amount))

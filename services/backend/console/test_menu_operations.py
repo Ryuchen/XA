@@ -417,6 +417,47 @@ class MenuOperationsTest(APITestCase):
         self.ok(self.client.patch(f"/api/admin/announcements/{announcement['id']}/", {'is_active': False}, format='json'))
         self.assertNotIn(announcement['id'], [row['id'] for row in self.ok(client.get('/api/announcements/'))])
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_checkin_configuration_follows_the_wallet_unit_without_moving_funds(self):
+        from users.models import CheckinRuleConfig
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+        from wallet.services import get_wallet
+
+        rule_path = '/api/admin/config/checkin'
+        gift_path = '/api/admin/checkin-gifts/'
+        CheckinRuleConfig.objects.filter(pk=1).delete()
+        original = self.ok(self.client.get(rule_path))
+        self.assertFalse(CheckinRuleConfig.objects.filter(pk=1).exists())
+        self.assertEqual(original['daily_spend_required'], 18800)
+        gift, _ = CheckinGift.objects.update_or_create(checkin_day=1, defaults={
+            'name': '首签隔离奖励', 'reward_amount': 23, 'is_active': True,
+        })
+        wallet = get_wallet(account=self.boss_account, user=self.boss)
+        Wallet.objects.filter(pk=wallet.pk).update(coin_units_per_coin=100)
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        rules = self.ok(self.client.get(rule_path))
+        self.assertEqual((rules['daily_spend_required'], rules['makeup_card_spend_required'], rules['coin_units_per_coin']),
+                         (188000, 388000, 100))
+        listing = self.ok(self.client.get(gift_path))
+        self.assertEqual(listing['coin_units_per_coin'], 100)
+        self.assertEqual(next(row for row in listing['list'] if row['id'] == gift.pk)['reward_amount'], 230)
+        stale = self.client.put(rule_path, {'daily_spend_required': 500}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        bad_gift = self.client.patch(f'{gift_path}{gift.pk}/', {'reward_amount': 251, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(bad_gift.status_code, 400, bad_gift.data)
+        self.ok(self.client.put(rule_path, {'daily_spend_required': 5000,
+            'makeup_card_spend_required': 10000, 'coin_units_per_coin': 100}, format='json'))
+        self.ok(self.client.patch(f'{gift_path}{gift.pk}/', {'reward_amount': 250,
+            'coin_units_per_coin': 100}, format='json'))
+        gift.refresh_from_db()
+        rule = CheckinRuleConfig.objects.get(pk=1)
+        self.assertEqual((gift.reward_amount, rule.daily_spend_required, rule.makeup_card_spend_required), (25, 500, 1000))
+        client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
+        calendar = self.ok(client.get('/api/users/checkin/'))
+        self.assertEqual((calendar['daily_spend_required'], calendar['makeup_card_spend_required'],
+                          calendar['next_reward'], calendar['coin_units_per_coin']), (5000, 10000, 250, 100))
+        self.assertFalse(Transaction.objects.filter(wallet=wallet).exists())
+
     def test_audit_tracks_write_operator_and_masks_password(self):
         role = AdminRole.objects.create(code='audit_staff', name='审计客服', permissions=['order:view'])
         self.ok(self.client.post('/api/admin/admins/', {

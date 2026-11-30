@@ -134,6 +134,7 @@ from .serializers import (
     AdminCheckinGiftSerializer,
     AdminCheckinProgressSerializer,
     AdminCheckinRuleSerializer,
+    checkin_config_units,
     AdminCouponSerializer,
     AdminCreateEscortSerializer,
     AdminCreateMembershipSerializer,
@@ -6043,21 +6044,38 @@ class AchievementViewSet(EnvelopeViewSetMixin, ModelViewSet):
         serializer.save()
 
 
+def _confirm_checkin_editor(account):
+    from rest_framework.exceptions import PermissionDenied
+
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        current = ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.STAFF,
+            business_cycle=account.business_cycle).first()
+        if 'checkin:edit' not in get_account_permissions(current):
+            raise PermissionDenied('本店签到配置权限已变化，请重新登录核对')
+
+
 class CheckinRuleConfigView(APIView):
     permission_classes = [IsConsoleUser]
 
+    @wallet_book_read
     def get(self, request):
         if not {'checkin:view', 'checkin:edit'}.intersection(get_account_permissions(request.account)):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
-        rule, _ = CheckinRuleConfig.objects.get_or_create(pk=1)
-        return Response({'code': 0, 'data': AdminCheckinRuleSerializer(rule).data})
+        units = checkin_config_units()
+        rule = CheckinRuleConfig.objects.filter(pk=1).first() or CheckinRuleConfig()
+        return Response({'code': 0, 'data': AdminCheckinRuleSerializer(rule, context={'coin_units_per_coin': units}).data})
 
     @transaction.atomic
     def put(self, request):
+        from wallet.book_write_gate import admit_wallet_write
+
         if 'checkin:edit' not in get_user_permissions(request.account):
             return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+        admit_wallet_write()
+        units = checkin_config_units()
         rule, _ = CheckinRuleConfig.objects.select_for_update().get_or_create(pk=1)
-        serializer = AdminCheckinRuleSerializer(rule, data=request.data, partial=True)
+        _confirm_checkin_editor(request.account)
+        serializer = AdminCheckinRuleSerializer(rule, data=request.data, partial=True, context={'coin_units_per_coin': units})
         serializer.is_valid(raise_exception=True)
         if any(getattr(rule, key) != value for key, value in serializer.validated_data.items()):
             from stores.license_benefits import require_checkin_configuration
@@ -6068,7 +6086,7 @@ class CheckinRuleConfigView(APIView):
         return Response({'code': 0, 'data': serializer.data, 'msg': '签到规则已更新'})
 
 
-class CheckinGiftViewSet(EnvelopeViewSetMixin, ModelViewSet):
+class CheckinGiftViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     serializer_class = AdminCheckinGiftSerializer
     default_perm = 'checkin:view'
     required_perms = {
@@ -6078,16 +6096,48 @@ class CheckinGiftViewSet(EnvelopeViewSetMixin, ModelViewSet):
         'destroy': 'checkin:edit',
     }
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if not hasattr(self, '_checkin_units'):
+            self._checkin_units = checkin_config_units()
+        context['coin_units_per_coin'] = self._checkin_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._checkin_units
+        return response
+
     def get_queryset(self):
         qs = CheckinGift.objects.all()
         return qs.select_for_update() if getattr(self, '_lock_checkin_gift', False) else qs
 
     @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        return super().create(request, *args, **kwargs)
+
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
         self._lock_checkin_gift = True
         return super().update(request, *args, **kwargs)
 
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        admit_wallet_write()
+        self._lock_checkin_gift = True
+        return super().destroy(request, *args, **kwargs)
+
     def perform_create(self, serializer):
+        _confirm_checkin_editor(self.request.account)
         if serializer.validated_data.get('is_active', True):
             from stores.license_benefits import require_checkin_configuration
             require_checkin_configuration(account=self.request.account)
@@ -6096,6 +6146,7 @@ class CheckinGiftViewSet(EnvelopeViewSetMixin, ModelViewSet):
         notify_checkin_config_after_commit()
 
     def perform_update(self, serializer):
+        _confirm_checkin_editor(self.request.account)
         current, values = serializer.instance, serializer.validated_data
         changed = {key: value for key, value in values.items() if getattr(current, key) != value}
         disabling_only = changed == {'is_active': False}
@@ -6107,6 +6158,7 @@ class CheckinGiftViewSet(EnvelopeViewSetMixin, ModelViewSet):
         notify_checkin_config_after_commit()
 
     def perform_destroy(self, instance):
+        _confirm_checkin_editor(self.request.account)
         instance.delete()
         from users.notifier import notify_checkin_config_after_commit
         notify_checkin_config_after_commit()
