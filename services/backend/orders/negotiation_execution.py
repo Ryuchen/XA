@@ -27,10 +27,10 @@ def _allocation_hash(allocations):
     return hashlib.sha256(json.dumps(allocations, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def _lock_reverse_addon_people(order):
-    """Lock existing provider funds in account order for the narrow reverse flow."""
-    if (order.required_provider_count != 2 or not order.addon_intents.filter(
-            payment__refund_records__isnull=False).exists()):
+def _lock_reverse_addon_people(order, *, include_cutover=False):
+    """Lock existing provider profiles and wallets in account order."""
+    if (order.required_provider_count != 2 or (not include_cutover and not order.addon_intents.filter(
+            payment__refund_records__isnull=False).exists())):
         return
     assignments = list(order.providers.order_by('provider_account_id', 'pk'))
     if (not assignments or any(not row.provider_account_id or not row.provider_id for row in assignments)

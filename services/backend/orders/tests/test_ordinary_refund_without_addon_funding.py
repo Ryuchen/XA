@@ -1213,8 +1213,9 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     with transaction.atomic():
                         verify_run(release)
                 report.refresh_from_db()
+                first_balance = None
                 if cutover_after_first:
-                    cutover_after_first(order_id, addon_payment, report)
+                    first_balance = cutover_after_first(order_id, addon_payment, report)
                 elif settlement_wallet_units == 100:
                     from orders.models import OrderAddonSettlement
                     from orders.settlement import SettlementError
@@ -1261,6 +1262,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                         return convert_coin_units(wallet.balance, settlement_wallet_units, 10)
 
                     self.assertEqual(legacy_balance(self.provider, account),
+                                     first_balance if first_balance is not None else
                                      7000 if addon and not addon_on_affected else 7320 if pending_other_addon_refund else 7000 if addon_after_main else 8120 if mixed_addons else 7640 if multiple_addons else 7320 if handover else 7800)
                     if second:
                         self.assertEqual(legacy_balance(second, second_account),

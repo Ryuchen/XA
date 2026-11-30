@@ -257,29 +257,75 @@ def _capture_cutover(order, evidence, people, now):
     converted_at = _converted_at(order, evidence)
     if now < converted_at:
         raise SettlementError('普通退款及加购的到账时点早于钱包换算恢复')
-    evidence.save(update_fields=['wallet_cutover', 'pre_cutover_person', 'updated_at'])
+    if people:
+        person = people[0]
+        deposits = _pre_cutover_deposits(order, evidence.execution, person, evidence.wallet_cutover.created_at)
+        _verify_prior_deposit_inventory(person, deposits)
+        evidence.pre_cutover_deposits = deposits
+    evidence.save(update_fields=['wallet_cutover', 'pre_cutover_person', 'pre_cutover_deposits', 'updated_at'])
     return converted_at
 
 
-def _verify_pre_cutover_income(tx, *, settled_at, paused_at):
+def _pre_cutover_deposits(order, execution, person, paused_at):
     from django.db.models import Q
     from wallet.models import IncomeHold, RefundDepositIncomeApplication, Transaction
+    from .segment_wallet_cutover import legacy_earnings_deposit_pair
 
-    if not tx:
+    addons = person.settlement.addon_settlements.filter(segment_id=person.segment_id).order_by('pk')
+    sources = [person, *addons.select_related('income_transaction__wallet')]
+    account_id = person.segment.provider_account_id
+    pairs = []
+    for source in sources:
+        tx = source.income_transaction
+        if not tx:
+            continue
+        if not source.settled_at <= tx.created_at < paused_at or IncomeHold.objects.filter(income_transaction=tx).exists():
+            raise SettlementError('换算前陪玩的实际到账时点或冻结状态待核对')
+        application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=tx).first()
+        if application and (application.account_id != account_id
+                or application.profile.account_id != account_id or application.profile.user_id != tx.wallet.user_id
+                or application.available_amount != tx.amount or application.applied_amount or application.repayments.exists()
+                or not tx.created_at <= application.created_at < paused_at):
+            raise SettlementError('换算前陪玩的押金补差凭证待核对')
+        debit, credit = legacy_earnings_deposit_pair(order, tx, [person.segment_id], cutoff=paused_at)
+        if debit:
+            if (not debit.remark.startswith(f'订单净收益抵扣押金（{order.service_deposit_percent}%，应缴')
+                    or credit.remark != '订单净收益抵扣押金'):
+                raise SettlementError('换算前陪玩的普通单抵用途待核对')
+            pairs.append([tx.pk, debit.pk, credit.pk, -debit.amount])
+    observed = order.transactions.filter(tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
+    observed = observed.filter(Q(wallet__account_id=account_id) | Q(deposit_owner_id=account_id)
+                               | Q(deposit_pair__wallet__account_id=account_id))
+    # The original refund has already verified any separate debit from the cash deposit.
+    original_refund_debits = execution.shares.filter(account_id=account_id, deposit_deficit__source_kind='DIRECT'
+        ).values('deposit_deficit__source_store_transaction_id')
+    observed = observed.exclude(pk__in=original_refund_debits)
+    if set(observed.values_list('pk', flat=True)) != {pk for _, debit, credit, _ in pairs for pk in (debit, credit)}:
+        raise SettlementError('换算前陪玩存在未归属的押金流水')
+    return pairs
+
+
+def _verify_prior_deposit_inventory(person, deposits):
+    from users.models import EscortProfile
+    from wallet.models import Wallet
+    from wallet.precise_earnings_deposit import verify_earnings_deposit_balance
+
+    account_id = person.segment.provider_account_id
+    profile = EscortProfile.objects.filter(account_id=account_id).first()
+    if not profile or profile.user_id != person.report.provider_id:
+        raise SettlementError('换算前陪玩的押金账号归属待核对')
+    if not deposits and (profile.deposit_mode != 'EARNINGS' or not profile.deposit_paid_hundredths):
         return
-    if not settled_at <= tx.created_at < paused_at or IncomeHold.objects.filter(income_transaction=tx).exists():
-        raise SettlementError('换算前陪玩的实际到账时点或冻结状态待核对')
-    application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=tx).first()
-    if application and (application.account_id != tx.wallet.account_id
-            or application.profile.account_id != tx.wallet.account_id or application.profile.user_id != tx.wallet.user_id
-            or application.available_amount != tx.amount or application.applied_amount or application.repayments.exists()
-            or not tx.created_at <= application.created_at < paused_at):
-        raise SettlementError('换算前陪玩的押金补差凭证待核对')
-    if tx.order.transactions.filter(status=Transaction.Status.SUCCESS).filter(
-            Q(wallet_id=tx.wallet_id, tx_type=Transaction.TxType.DEPOSIT, amount__lt=0)
-            | Q(deposit_owner_id=tx.wallet.account_id, tx_type=Transaction.TxType.DEPOSIT_INCOME, amount__gt=0)
-    ).exists():
-        raise SettlementError('换算前陪玩的收益已抵扣押金')
+    wallet = Wallet.objects.filter(account_id=account_id).first()
+    store_wallet = Wallet.objects.filter(account__isnull=True, user__username=settings.PLATFORM_SYSTEM_USERNAME).first()
+    if (profile.deposit_business_cycle != person.segment.provider_business_cycle
+            or not wallet or wallet.user_id != profile.user_id or wallet.coin_units_per_coin != COIN_HUNDREDTHS
+            or not store_wallet or store_wallet.coin_units_per_coin != COIN_HUNDREDTHS):
+        raise SettlementError('换算前陪玩的押金账号或周期待核对')
+    try:
+        verify_earnings_deposit_balance(profile, wallet, store_wallet, lock=False)
+    except ValueError as exc:
+        raise SettlementError('换算前陪玩的已缴押金与原账待核对') from exc
 
 
 def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=None):
@@ -347,9 +393,6 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
         _check_credit(person.income_transaction, order=order,
                       amount=convert_coin_units(person.amount, LEGACY_COIN_UNITS, person_units),
                       account_id=fact['account_id'], user_id=fact['user_id'], units=person_units)
-        if posted_before_cutover:
-            _verify_pre_cutover_income(person.income_transaction,
-                                       settled_at=person.settled_at, paused_at=evidence.wallet_cutover.created_at)
         from wallet.models import RefundDepositRecoveryPermit
         permit = RefundDepositRecoveryPermit.objects.filter(zero_ordinary_addon_person=person).first()
         if permit and (person.amount or person.income_transaction_id or permit.account_id != fact['account_id']
@@ -375,8 +418,10 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
         if tx and (tx.wallet.user_id != by_segment[row.segment_id]['user_id']
                    or tx.reversal_of_id or tx.reversals.exists()):
             raise SettlementError('普通退款已结算陪玩的加购收益流水异常')
-        if row.segment_id == prior_segment_id:
-            _verify_pre_cutover_income(tx, settled_at=row.settled_at, paused_at=evidence.wallet_cutover.created_at)
+    if prior and any(person.pk == prior.pk for person in people):
+        original = [] if evidence.pre_cutover_deposits is None else evidence.pre_cutover_deposits
+        if _pre_cutover_deposits(order, execution, prior, evidence.wallet_cutover.created_at) != original:
+            raise SettlementError('换算前陪玩的原押金流水与换算凭证不一致')
     if converted_at and segment_ids is None:
         postings = order.transactions.filter(tx_type=Transaction.TxType.INCOME, status=Transaction.Status.SUCCESS)
         recorded = {row.income_transaction_id for row in addon_query if row.income_transaction_id}

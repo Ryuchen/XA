@@ -368,7 +368,6 @@ def legacy_addon_deposit_pair(order, manifest, income, segment_ids, *, remark):
         return None, None
     from club_accounts.models import LegacyAccountMap
     from wallet.models import IncomeHold, RefundDepositIncomeApplication
-    from .segment_settlement import _store_wallet_matches, _valid_tx
 
     cutoff = parse_datetime(manifest.legacy_wallet_cutover['legacy_posted_before'])
     account_id, user_id = income.wallet.account_id, income.wallet.user_id
@@ -382,6 +381,13 @@ def legacy_addon_deposit_pair(order, manifest, income, segment_ids, *, remark):
             or application.applied_amount or application.repayments.exists()
             or not income.created_at <= application.created_at < cutoff):
         raise SettlementError('换算前的逐段押金补差凭证待核对')
+    return legacy_earnings_deposit_pair(order, income, segment_ids, cutoff=cutoff)
+
+
+def legacy_earnings_deposit_pair(order, income, segment_ids, *, cutoff):
+    from .segment_settlement import _store_wallet_matches, _valid_tx
+
+    account_id = income.wallet.account_id
     debit = income.wallet.transactions.filter(pk__gt=income.pk).order_by('pk').first()
     if not debit or debit.order_id != order.pk or debit.tx_type != Transaction.TxType.DEPOSIT:
         return None, None

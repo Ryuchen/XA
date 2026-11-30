@@ -37,7 +37,18 @@ def plan_locked(order_id, *, _allocated_at_boundary=None, _boundary=None, _allow
     from .financial_lock import lock_order_money
     lock_order_money()
     from .negotiation_execution import _lock_reverse_addon_people
-    _lock_reverse_addon_people(order)
+    from wallet.models import new_wallet_coin_units
+    from wallet.money import COIN_HUNDREDTHS
+    include_cutover = False
+    if (_allow_settled and not order.settled_at and order.required_provider_count == 2
+            and new_wallet_coin_units() == COIN_HUNDREDTHS):
+        from .models import OrderOrdinaryRefundAddonSettlementEvidence
+        from .ordinary_refunded_addon_settlement import _handover_for_cutover
+
+        evidence = OrderOrdinaryRefundAddonSettlementEvidence.objects.select_related('execution').filter(
+            settlement__order=order, settlement__persons__isnull=False, wallet_cutover__isnull=True).first()
+        include_cutover = bool(evidence and _handover_for_cutover(order, evidence.execution))
+    _lock_reverse_addon_people(order, include_cutover=include_cutover)
     from .points_service_payment import needs_integrated_processing
     addons = list(OrderAddonPayment.objects.select_for_update().filter(intent__order=order)
                   .select_related('intent').order_by('pk'))
