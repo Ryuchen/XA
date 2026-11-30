@@ -15,7 +15,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions, is_console_account
 from stores.db import transaction
 from wallet.book_snapshot import wallet_book_read
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .addon_intents import _commission
 from .aftersale_scope import applies_to
 from .amount_contract import order_amount_units
@@ -429,13 +429,16 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
             if len(refunds) != 1 or not proposal or proposal.created_at <= refunds[0][1]:
                 return None
             _require_handover_staff(request)
-            if proposal.created_by_id != request.account.pk or proposal.request_hash != _fingerprint(dict(body)):
+            if (proposal.created_by_id != request.account.pk or proposal.request_hash != _fingerprint(dict(body))
+                    or proposal.request_coin_units_per_coin != body.get('coin_units_per_coin')):
                 raise HandoverRequestConflict()
+            original_units = proposal.request_coin_units_per_coin or LEGACY_COIN_UNITS
             terms = {'target_provider_account_id': proposal.target_segment.provider_account_id,
-                     'retained_basis_raw': proposal.retained_basis, 'completed_work': proposal.completed_work,
+                     'retained_basis_raw': convert_coin_units(proposal.retained_basis, LEGACY_COIN_UNITS, original_units),
+                     'completed_work': proposal.completed_work,
                      'remaining_work': proposal.remaining_work, 'kind': proposal.kind}
             submitted = {name: body.get(name, 'STANDARD' if name == 'kind' else None) for name in terms}
-            if (set(body) - terms.keys() - {'request_id'}
+            if (set(body) - terms.keys() - {'request_id', 'coin_units_per_coin'}
                     or any(type(submitted[name]) is not int for name in ('target_provider_account_id', 'retained_basis_raw'))):
                 raise HandoverRequestConflict()
             for name in ('completed_work', 'remaining_work'):
@@ -1110,9 +1113,11 @@ def _eligible(order, payment, *, affected_accounts=()):
         raise ValidationError('受影响陪玩仍有未结售后，请先处理')
 
 
-def _data(handover, *, account, units=LEGACY_COIN_UNITS):
+def _data(handover, *, account, units=None):
     decisions = list(handover.decisions.order_by('pk'))
     shares = handover.shares.select_related('segment').order_by('position')
+    if units is None:
+        units = handover.request_coin_units_per_coin or LEGACY_COIN_UNITS
     scale = convert_coin_units(1, LEGACY_COIN_UNITS, units)
     # Prior, unaffected stints stay in the ledger but are not disclosed to other players.
     visible = {handover.source_segment.provider_account_id, handover.target_segment.provider_account_id}
@@ -1135,9 +1140,20 @@ def _data(handover, *, account, units=LEGACY_COIN_UNITS):
 def _handover_creation_receipt(request, proposal):
     if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
         _require_handover_staff(request)
+    _verify_hundredths_handover_audit(proposal)
     data = _data(proposal, account=request.account)
     request._request._business_audit_recorded = True
     return Response({'code': 0, 'data': data})
+
+
+def _verify_hundredths_handover_audit(proposal):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from .ordinary_refunded_team_handover import verify_creation_audit
+
+    try:
+        verify_creation_audit(proposal, hundredths_only=True)
+    except DjangoValidationError as exc:
+        raise ValidationError('原加购接替金额或经办凭证待核对') from exc
 
 
 def _fingerprint(body):
@@ -1165,15 +1181,18 @@ class StaffAddonHandoverView(APIView):
         if 'order:dispatch' not in get_account_permissions(request.account):
             return Response({'code': 403, 'msg': '无权安排加购负责人'}, status=403)
         body = request.data
-        if not isinstance(body, Mapping) or set(body) not in ({
-                'request_id', 'target_provider_account_id', 'retained_basis_raw', 'completed_work', 'remaining_work'}, {
-                'request_id', 'target_provider_account_id', 'retained_basis_raw', 'completed_work', 'remaining_work', 'kind'}):
+        required = {'request_id', 'target_provider_account_id', 'retained_basis_raw', 'completed_work', 'remaining_work'}
+        if not isinstance(body, Mapping) or not required <= set(body) <= required | {'kind', 'coin_units_per_coin'}:
             raise ValidationError('请填写接替人、完成内容和收益分配')
         kind = body.get('kind', 'STANDARD')
         if kind not in ('STANDARD', 'VOLUNTARY'):
             raise ValidationError('接替类型无效')
         request_id, target_id, retained = body['request_id'], body['target_provider_account_id'], body['retained_basis_raw']
         completed, remaining = body['completed_work'], body['remaining_work']
+        submitted_units = body.get('coin_units_per_coin')
+        if 'coin_units_per_coin' in body and (type(submitted_units) is not int
+                or submitted_units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)):
+            raise ValidationError('店币金额单位无效，请重新载入加购')
         if (not isinstance(request_id, str) or not 1 <= len(request_id.strip()) <= 64
                 or type(target_id) is not int or target_id <= 0 or type(retained) is not int or retained < 0
                 or not isinstance(completed, str) or len(completed.strip()) > 500
@@ -1190,13 +1209,22 @@ class StaffAddonHandoverView(APIView):
                 or previous_request.kind != 'STANDARD' or order.refund_records.exists()):
             raise ValidationError('原加购接替方案已变化，请先核对')
         if previous_request:
-            if previous_request.created_by_id != request.account.pk or previous_request.request_hash != body_hash:
-                if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+            if (previous_request.created_by_id != request.account.pk or previous_request.request_hash != body_hash
+                    or previous_request.request_coin_units_per_coin != submitted_units):
+                if settings.WALLET_BOOK_WRITE_GATE_ENABLED or submitted_units is not None:
                     raise HandoverRequestConflict()
                 raise ValidationError('请求编号已用于其他换人方案')
             if replay_only:
                 verify_transferred_handover_funding(order, payment, previous_request)
             return _handover_creation_receipt(request, previous_request)
+        units = order_amount_units()
+        if units != (submitted_units or LEGACY_COIN_UNITS):
+            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                             'msg': '店币金额单位已变化，请刷新后重新填写接替份额'}, status=409)
+        try:
+            retained = convert_coin_units(retained, units, LEGACY_COIN_UNITS)
+        except ValueError as exc:
+            raise ValidationError('原加购的接替份额须能按十分位准确记账') from exc
         from .ordinary_transfer_capability import permits as transferred_permits
         from .ordinary_refunded_team_handover import permits as ordinary_team_permits
         from .ordinary_team_pre_main_handover import permits as pre_main_team_permits
@@ -1262,6 +1290,12 @@ class StaffAddonHandoverView(APIView):
         if retained >= source['basis']:
             raise ValidationError('接替份额须大于零')
         target = _active_target(order, target_id)
+        if units == COIN_HUNDREDTHS:
+            if kind != 'STANDARD' or not ordinary_team:
+                raise ValidationError('这笔加购暂不支持百分位接替')
+            from .ordinary_refunded_addon_settlement import verify_converted_handover_submission
+
+            verify_converted_handover_submission(order, payment, target=target)
         _check_successive_transfer_target(order, prior, source['segment_id'], target.pk)
         if zero_team:
             from .negotiation_zero import marked_execution_id
@@ -1338,6 +1372,7 @@ class StaffAddonHandoverView(APIView):
         transfer = source['basis'] - retained
         proposal = OrderAddonHandover.objects.create(payment=payment, previous=prior, version=version, kind=kind,
             request_id=request_id.strip(), request_hash=body_hash, created_by=request.account,
+            request_coin_units_per_coin=submitted_units,
             source_segment_id=source['segment_id'], target_segment=target, source_basis_before=source['basis'],
             retained_basis=retained, transferred_basis=transfer, completed_work=completed.strip(),
             remaining_work=remaining.strip())
@@ -1364,12 +1399,12 @@ class StaffAddonHandoverView(APIView):
             OrderAddonHandoverDecision(handover=proposal, account_id=target_id, role='PROVIDER'),
         ])
         from console.models import AdminAuditLog
+        from .ordinary_refunded_team_handover import creation_audit_body
+
         AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
             operator_name=(request.account.nickname or request.account.username)[:150], method='POST',
             path=request.path[:255], resource='addon-handover', object_id=str(proposal.pk),
-            request_body={'order_id': order.pk, 'payment_id': payment.pk, 'source_provider': source['provider_id'],
-                          'target_provider': target_id, 'retained_basis': retained,
-                          'completed_work': completed.strip(), 'remaining_work': remaining.strip()}, status_code=200)
+            request_body=creation_audit_body(proposal), status_code=200)
         request._request._business_audit_recorded = True
         from site_messages.addon_handover_proposal_notice import record_all as record_proposal_notices
         record_proposal_notices(proposal)
@@ -1423,6 +1458,7 @@ class UserAddonHandoverDecisionView(APIView):
             return Response({'code': 404, 'msg': '换人方案不存在'}, status=404)
         decision = proposal.decisions.select_for_update().get(account=request.account)
         _verify_vote_account(decision, order, proposal, request)
+        _verify_hundredths_handover_audit(proposal)
         ordinary_team = ordinary_team_permits(order)
         pre_main_team = pre_main_team_permits(order)
         from .ordinary_zero_post_addon import handover_permitted as zero_handover_permitted
@@ -1532,6 +1568,11 @@ class UserAddonHandoverDecisionView(APIView):
                         target, pending_handover=proposal)):
                 raise ValidationError('加购负责人或抽成依据已变化，请重新确认')
             _check_successive_transfer_target(order, prior, source['segment_id'], target.pk)
+            if (proposal.request_coin_units_per_coin == COIN_HUNDREDTHS
+                    and not proposal.decisions.filter(accepted__isnull=True).exclude(pk=decision.pk).exists()):
+                from .ordinary_refunded_addon_settlement import verify_converted_handover_submission
+
+                verify_converted_handover_submission(order, payment, target=target, proposal=proposal)
         third_capture = None
         if (accepted and order.refund_records.count() >= 3 and
                 _points_scope_permits(order, phase='handover', kind='transfer_addon') and

@@ -151,6 +151,18 @@ class AddonHandoverTests(TestCase):
         self.assertEqual(response.status_code, 403, response.data)
         self.assertIsNone(OrderAddonHandover.objects.get(pk=proposal['id']).decisions.get(account=buyer).accepted)
 
+    def test_vote_rejects_loss_of_the_unit_recorded_in_the_original_audit(self):
+        from console.models import AdminAuditLog
+
+        proposal = self.create()
+        audit = AdminAuditLog.objects.get(resource='addon-handover', object_id=str(proposal['id']))
+        audit.request_body.update(coin_units_per_coin=100, retained_basis_raw=6000)
+        audit.save(update_fields=['request_body'])
+
+        response, = self.agree(proposal['id'], (self.fixture.client,))
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(OrderAddonHandover.objects.get(pk=proposal['id']).decisions.exclude(accepted__isnull=True).exists())
+
     def test_refund_basis_remainder_never_exceeds_any_person_or_segment(self):
         from orders.addon_refund import _allocate_refund_basis, _allocate_segment_burden
         # Naively giving the entire tail to ID 3 produces 2 against its

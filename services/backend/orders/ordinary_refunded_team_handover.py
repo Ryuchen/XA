@@ -56,11 +56,38 @@ def verify_legacy_vote(order, payment, handover, refund_id):
         verify_run(run)
 
 
+def creation_audit_body(handover):
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+    body = {'order_id': handover.payment.intent.order_id, 'payment_id': handover.payment_id,
+            'source_provider': handover.source_segment.provider_account_id,
+            'target_provider': handover.target_segment.provider_account_id, 'retained_basis': handover.retained_basis,
+            'completed_work': handover.completed_work, 'remaining_work': handover.remaining_work}
+    if handover.request_coin_units_per_coin == COIN_HUNDREDTHS:
+        body.update(coin_units_per_coin=COIN_HUNDREDTHS,
+                    retained_basis_raw=convert_coin_units(handover.retained_basis, LEGACY_COIN_UNITS, COIN_HUNDREDTHS))
+    return body
+
+
+def verify_creation_audit(handover, *, hundredths_only=False):
+    from console.models import AdminAuditLog
+    from wallet.money import COIN_HUNDREDTHS
+
+    order_id = handover.payment.intent.order_id
+    audits = list(AdminAuditLog.objects.filter(resource='addon-handover', object_id=str(handover.pk),
+        path=f'/api/admin/orders/{order_id}/addons/payments/{handover.payment_id}/handovers/', method='POST', status_code=200)[:2])
+    if (hundredths_only and handover.request_coin_units_per_coin != COIN_HUNDREDTHS
+            and not any(isinstance(row.request_body, dict) and 'coin_units_per_coin' in row.request_body for row in audits)):
+        return
+    if (len(audits) != 1 or audits[0].operator_account_id != handover.created_by_id
+            or audits[0].request_body != creation_audit_body(handover)):
+        raise ValidationError('加购接替审计异常')
+
+
 def verify(handover):
     if handover.previous_id:
         from .ordinary_team_later_handover import verify as verify_later
         return verify_later(handover)
-    from console.models import AdminAuditLog
     from .addon_handover import _income
     from .addon_payment import verify_receipt
     from .addon_intents import _commission
@@ -162,13 +189,7 @@ def verify(handover):
     if ([(row.segment_id, row.basis, row.income, row.commission_snapshot, row.is_current) for row in rows] != expected_rows
             or [row.position for row in rows] != list(range(len(rows)))):
         raise ValidationError('加购接替逐段收益异常')
-    audit = list(AdminAuditLog.objects.filter(resource='addon-handover', object_id=str(handover.pk),
-        path=f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/handovers/', method='POST', status_code=200))
-    body = {'order_id': order.pk, 'payment_id': payment.pk, 'source_provider': source.provider_account_id,
-            'target_provider': target.provider_account_id, 'retained_basis': handover.retained_basis,
-            'completed_work': handover.completed_work, 'remaining_work': handover.remaining_work}
-    if len(audit) != 1 or audit[0].operator_account_id != handover.created_by_id or audit[0].request_body != body:
-        raise ValidationError('加购接替审计异常')
+    verify_creation_audit(handover)
     return handover
 
 

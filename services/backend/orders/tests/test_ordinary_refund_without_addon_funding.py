@@ -1082,6 +1082,8 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                         handover_id=change['id'], account=second_account).accepted)
                     self.assertFalse(OrderAddonFundingReleaseRun.objects.filter(handover_id=change['id']).exists())
                 response = self.ok(self.client.post(decision_url, {'accepted': True}, format='json'))
+                if settlement_wallet_units == 100:
+                    self.assertEqual((response['coin_units_per_coin'], response['retained_basis_raw']), (100, 4000))
                 if user != second:
                     self.assertEqual(response['status'], 'PENDING')
                     from orders.points_funding_plan import PointsFundingPlanError

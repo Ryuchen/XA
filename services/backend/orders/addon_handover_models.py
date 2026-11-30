@@ -1,5 +1,6 @@
 """Agreed, versioned changes to the people responsible for a paid add-on."""
 from django.db import models
+from wallet.money import COIN_UNIT_CHOICES
 
 
 class OrderAddonHandover(models.Model):
@@ -13,6 +14,8 @@ class OrderAddonHandover(models.Model):
     version = models.PositiveIntegerField()
     request_id = models.CharField(max_length=64)
     request_hash = models.CharField(max_length=64)
+    request_coin_units_per_coin = models.PositiveSmallIntegerField(null=True, blank=True, editable=False,
+                                                                 choices=COIN_UNIT_CHOICES)
     created_by = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     source_segment = models.ForeignKey('orders.OrderParticipationSegment', on_delete=models.PROTECT, related_name='+')
     target_segment = models.ForeignKey('orders.OrderParticipationSegment', on_delete=models.PROTECT, related_name='+')
@@ -30,6 +33,8 @@ class OrderAddonHandover(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['payment', 'version'], name='addon_handover_version_unique'),
             models.UniqueConstraint(fields=['payment', 'request_id'], name='addon_handover_request_unique'),
+            models.CheckConstraint(condition=models.Q(request_coin_units_per_coin__isnull=True)
+                | models.Q(request_coin_units_per_coin__in=(10, 100)), name='addon_handover_request_coin_unit'),
             models.CheckConstraint(condition=models.Q(source_basis_before=models.F('retained_basis') +
                                                        models.F('transferred_basis')),
                                    name='addon_handover_basis_balanced'),

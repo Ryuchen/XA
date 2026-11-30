@@ -109,8 +109,8 @@ def _parts(economics):
             for (payment_id, segment_id), (account_id, income) in grouped.items()]
 
 
-def _handover_for_cutover(order, execution):
-    from .models import OrderAddonHandover, OrderOriginalShareTransfer, OrderPrestartHandoff
+def _legacy_payment_for_cutover(order, execution):
+    from .models import OrderOriginalShareTransfer, OrderPrestartHandoff
     from .points_service_payment import needs_integrated_processing
 
     if (order.required_provider_count != 2 or not execution.refund_id or not execution.refund.amount
@@ -122,7 +122,16 @@ def _handover_for_cutover(order, execution):
     payments = list(OrderAddonPayment.objects.filter(intent__order=order).select_related('intent')[:2])
     if len(payments) != 1 or payments[0].coin_units_per_coin != LEGACY_COIN_UNITS:
         return None
-    accepted = list(payments[0].handovers.filter(status='ACCEPTED')[:2])
+    return payments[0]
+
+
+def _handover_for_cutover(order, execution):
+    from .models import OrderAddonHandover
+
+    payment = _legacy_payment_for_cutover(order, execution)
+    if payment is None:
+        return None
+    accepted = list(payment.handovers.filter(status='ACCEPTED')[:2])
     if len(accepted) != 1:
         return None
     handover = accepted[0]
@@ -132,26 +141,98 @@ def _handover_for_cutover(order, execution):
     return None
 
 
-def _converted_at(order, evidence):
-    if not evidence or not evidence.wallet_cutover_id:
-        return None
+def _verified_cutover_at(receipt, execution):
     from stores.context import current_store
 
-    receipt, store = evidence.wallet_cutover, current_store()
+    store = current_store()
     result = receipt.conversion_result
     if (not store or not isinstance(result, dict) or result.get('store') != store.slug
             or result.get('coin_units_per_coin') != COIN_HUNDREDTHS or result.get('changed') is not True
             or receipt.resumed_coin_units != COIN_HUNDREDTHS or not receipt.resumed_at
-            or not _handover_for_cutover(order, evidence.execution)
-            or not evidence.execution.termination_processed_at
-            or not evidence.execution.termination_processed_at < receipt.created_at <= receipt.resumed_at):
+            or not execution.termination_processed_at
+            or not execution.termination_processed_at < receipt.created_at <= receipt.resumed_at):
         raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
     return receipt.resumed_at
 
 
+def _converted_at(order, evidence):
+    if not evidence or not evidence.wallet_cutover_id:
+        return None
+    if not _handover_for_cutover(order, evidence.execution):
+        raise SettlementError('普通退款及加购结算的钱包换算凭证待核对')
+    return _verified_cutover_at(evidence.wallet_cutover, evidence.execution)
+
+
+def _completed_wallet_cutover():
+    from wallet.models import WalletBookPause
+
+    receipts = list(WalletBookPause.objects.filter(conversion_result__changed=True,
+        resumed_coin_units=COIN_HUNDREDTHS, resumed_at__isnull=False)[:2])
+    if len(receipts) != 1:
+        raise SettlementError('普通退款及加购结算缺少原始换算凭证')
+    return receipts[0]
+
+
+def _require_cash_profiles(profiles, owners):
+    from wallet.deposit_amounts import precise_cash_deposit_ready
+
+    for user_id, account_id in owners:
+        profile = profiles.get(user_id)
+        if not profile or profile.account_id != account_id or not precise_cash_deposit_ready(profile):
+            raise SettlementError('跨单位普通退款及加购结算的现金押金待核对')
+
+
+def verify_converted_handover_submission(order, payment, *, target, proposal=None):
+    """Preflight the legacy funding scope that can later settle in the converted wallet."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db.models import Q
+    from django.utils import timezone
+    from club_accounts.models import LegacyAccountMap
+    from users.models import EscortProfile
+    from wallet.services import WalletAddressingError, get_wallet
+    from .ordinary_refund_receipt_evidence import verified_shares, verify_legacy_addon_refund_origin
+
+    execution = NegotiationExecution.objects.filter(refund__order=order, proposal__precise_basis__isnull=True).first()
+    old_payment = _legacy_payment_for_cutover(order, execution) if execution else None
+    previous = payment.handovers.all()
+    if proposal is not None:
+        previous = previous.exclude(pk=proposal.pk)
+    if (not old_payment or old_payment.pk != payment.pk or previous.exists() or order.settled_at
+            or OrderPointsSettlement.objects.filter(order=order).filter(
+                Q(persons__isnull=False) | Q(addon_settlements__isnull=False)).exists()
+            or order.transactions.filter(tx_type='INCOME', status='SUCCESS').exists()):
+        raise ValidationError('这笔加购暂不支持百分位接替')
+    now = timezone.now()
+    try:
+        converted_at = _verified_cutover_at(_completed_wallet_cutover(), execution)
+        if now < converted_at or (proposal is not None and proposal.created_at < converted_at):
+            raise SettlementError('接替申请时点早于钱包换算恢复')
+        verify_legacy_addon_refund_origin(order, payment, execution, before=proposal.created_at if proposal else now)
+        shares = verified_shares(execution)
+        if len(shares) != 1 or shares[0].account_id != payment.intent.provider_id:
+            raise SettlementError('原主退的加购负责人待核对')
+        seats = list(order.providers.select_for_update().order_by('provider_account_id', 'pk'))
+        if (len(seats) != 2 or any(not seat.provider_id or seat.settled_at for seat in seats)
+                or {seat.provider_account_id for seat in seats} != {payment.intent.provider_id, target.provider_account_id}
+                or target.provider_account_id == payment.intent.provider_id):
+            raise SettlementError('原两席的加购接替角色或到账状态待核对')
+        profiles = {row.user_id: row for row in EscortProfile.objects.select_for_update().filter(
+            user_id__in=[seat.provider_id for seat in seats]).order_by('account_id', 'pk')}
+        _require_cash_profiles(profiles, ((seat.provider_id, seat.provider_account_id) for seat in seats))
+        for seat in seats:
+            if not LegacyAccountMap.objects.filter(account_id=seat.provider_account_id, legacy_user_id=seat.provider_id).exists():
+                raise SettlementError('接替陪玩的原账号映射待核对')
+            wallet = get_wallet(account_id=seat.provider_account_id, user_id=seat.provider_id,
+                                for_update=True, create=False, bind_missing=False)
+            if wallet is not None and (not wallet.is_active or wallet.coin_units_per_coin != COIN_HUNDREDTHS):
+                raise SettlementError('接替陪玩现有钱包与换算凭证不一致')
+    except (DjangoValidationError, PointsFundingPlanError, SettlementError, WalletAddressingError) as exc:
+        raise ValidationError('原扣退、钱包换算或两席现金押金待核对') from exc
+
+
 def _capture_cutover(order, settlement, evidence, now):
     from django.core.exceptions import ValidationError as DjangoValidationError
-    from wallet.models import WalletBookPause, new_wallet_coin_units
+    from wallet.models import new_wallet_coin_units
     from .ordinary_refunded_team_handover import verify_legacy_vote
 
     if evidence.wallet_cutover_id or new_wallet_coin_units() == LEGACY_COIN_UNITS:
@@ -159,15 +240,13 @@ def _capture_cutover(order, settlement, evidence, now):
     handover = _handover_for_cutover(order, evidence.execution)
     if not handover:
         return None
-    receipts = list(WalletBookPause.objects.filter(conversion_result__changed=True,
-        resumed_coin_units=COIN_HUNDREDTHS, resumed_at__isnull=False)[:2])
-    if len(receipts) != 1 or settlement.persons.exists() or settlement.addon_settlements.exists():
-        raise SettlementError('普通退款及加购结算缺少原始换算凭证或已有到账')
+    if settlement.persons.exists() or settlement.addon_settlements.exists():
+        raise SettlementError('普通退款及加购结算已有原单位到账')
     try:
         verify_legacy_vote(order, handover.payment, handover, evidence.execution.refund_id)
     except (DjangoValidationError, PointsFundingPlanError, ValidationError) as exc:
         raise SettlementError('普通退款及加购的原扣退和接替凭证待核对') from exc
-    evidence.wallet_cutover = receipts[0]
+    evidence.wallet_cutover = _completed_wallet_cutover()
     converted_at = _converted_at(order, evidence)
     if now < converted_at:
         raise SettlementError('普通退款及加购的到账时点早于钱包换算恢复')
@@ -562,12 +641,7 @@ def settle_due_locked(order, *, trace_id=None):
     profiles = {row.user_id: row for row in EscortProfile.objects.select_for_update().filter(
         user_id__in=[fact['user_id'] for fact in profile_facts]).order_by('account_id', 'pk')}
     if converted_at and eligible:
-        from wallet.deposit_amounts import precise_cash_deposit_ready
-
-        for fact in profile_facts:
-            profile = profiles.get(fact['user_id'])
-            if not profile or profile.account_id != fact['account_id'] or not precise_cash_deposit_ready(profile):
-                raise SettlementError('跨单位普通退款及加购结算的现金押金待核对')
+        _require_cash_profiles(profiles, ((fact['user_id'], fact['account_id']) for fact in profile_facts))
         _verify_paid_people(order, settlement, execution, economics)
     settled = []
     for fact, assignment, snapshot, report, share in eligible:
