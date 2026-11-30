@@ -144,7 +144,7 @@ def project_amounts(result, basis, *, api_units=None, amount_fields=(), row_fiel
 
 
 def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transactions=(), proposal_at=None, scope=(),
-              previous=None, returned_total=None):
+              previous=None, returned_total=None, team_case=None):
     """Return the signed original inputs, before posting or on receipt recovery."""
     from .models import OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog
     from .precise_discount import requires_proof, verify_terms as verify_discount
@@ -159,11 +159,12 @@ def basis_for(order, *, lock, refund=None, refund_amount=None, settlement_transa
         from .precise_team_negotiation import basis_for as team_basis, is_followup_order, previous_for_case
 
         if not refund and is_followup_order(order):
-            previous = previous_for_case(order, order.aftersales.filter(status='OPEN').first())
+            team_case = order.aftersales.filter(status='OPEN').first()
+            previous = previous_for_case(order, team_case)
         return team_basis(order, plan, assignments, scope, refund=refund,
                           requested=refund.amount if refund else refund_amount or 0, lock=lock, previous=previous,
                           returned_total=returned_total if returned_total is not None else refund.amount if refund else None,
-                          proposal_at=proposal_at)
+                          proposal_at=proposal_at, case=team_case)
     if (not plan or len(assignments) != 1 or order.required_provider_count != 1
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -447,10 +448,16 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
             raise ValidationError('陪玩百分位退款承担记录待核对')
         share = shares[0]
         settlement_transactions = tuple(pk for pk in (execution.shop_transaction_id, share.income_transaction_id) if pk)
+    episode = None
+    if link and execution.pk == link.execution_id:
+        from copy import copy
+        episode = copy(proposal.case)
+        episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
     basis = basis_for(order, lock=lock_sources, refund=refund, settlement_transactions=settlement_transactions,
                       proposal_at=proposal.created_at, scope=proposal.affected_accounts,
                       previous=link.previous if link and execution.pk == link.execution_id else None,
-                      returned_total=link.prior_refund_units + link.execution.refund.amount if link else None)
+                      returned_total=link.prior_refund_units + link.execution.refund.amount if link else None,
+                      team_case=episode)
     paid = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     fixed = bool(basis.get('fixed_commission'))
     selected = basis.get('selected_principal')

@@ -80,6 +80,17 @@ def _natural_completion(order, case, work, *, before):
             'stints': [[row.pk, row.completed_at.isoformat()] for row in work]}
 
 
+def _staff_followup_completion(order, case, stint, *, before):
+    completion = _natural_completion(order, case, [stint], before=before)
+    openings = [entry for entry in case.history if isinstance(entry, dict) and entry.get('status') == 'OPEN'
+                and entry.get('client_request_id') == completion['case_request_id']] if isinstance(case.history, list) else []
+    if (len(openings) != 1 or openings[0].get('created_at') != completion['case_opened_at']
+            or openings[0].get('affected_provider_account_ids') != [stint.account_id]
+            or openings[0].get('addon_payment_id') is not None):
+        raise ValidationError('双陪二轮原开案记录待核对')
+    return completion
+
+
 def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, refund, before):
     from club_accounts.models import LegacyAccountMap
     from wallet.models import PreciseEarningsDeposit, ProviderReport
@@ -117,7 +128,8 @@ def _prior_paid_evidence(order, plan, assignment, share, seat, work, scope, *, r
     return completion, evidence
 
 
-def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None, proposal_at=None):
+def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previous=None, returned_total=None,
+              proposal_at=None, case=None):
     from wallet.settlement_clocks import receipt
     from .staff_grab_funding import marked, team_agreement_basis, verified_shortfall
 
@@ -127,6 +139,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     full = staff and len(scope) == 2 and requested == order.amount and previous is None
     prior_paid = (not staff and previous is None and len(scope) == 1 and order.status == order.Status.COMPLETED
                   and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
+    completed_followup = (staff and previous is not None and len(scope) == 1 and order.status == order.Status.COMPLETED
+                          and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
     if (not _ordinary_service(order) or (order.funding_terms is not None and not staff) or not order.requires_boss_selection
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -145,7 +159,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         raise ValidationError('当前双陪百分位订单的原指定席位或资金待核对')
     if not refund:
         if (order.settled_at or order.consumption_confirmed_at or (not prior_paid and (
-                order.status != order.Status.IN_SERVICE or any(row.settled_at for row in assignments)))):
+                (order.status != order.Status.IN_SERVICE and not completed_followup)
+                or any(row.settled_at for row in assignments)))):
             raise ValidationError('双陪首次部分退款须核对未结算的原席位')
         if previous is None:
             try:
@@ -201,7 +216,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     if (len(shares) != 2 or len(work) != 2 or {w.account_id for w in work} != {r.provider_account_id for r in assignments}
             or any(not w.started_at or w.started_at < payment.created_at or w.incoming_id for w in work)
             or max(w.started_at for w in work) > order.in_service_at
-            or not refund and not prior_paid and any(w.completed_at or not previous and w.released_at for w in work)):
+            or not refund and not (prior_paid or completed_followup)
+               and any(w.completed_at or not previous and w.released_at for w in work)):
         raise ValidationError('双陪原履约或分账席位待核对')
     started = {w.account_id: w.started_at.isoformat() for w in work}
     seats = []
@@ -311,6 +327,10 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 or (cumulative == order.amount and not staff)):
             raise ValidationError('双陪第二次协商须核对原终止席位及剩余可退额')
         team.update(version=2, previous=round_facts(previous))
+        if completed_followup:
+            remaining_stint = next(row for row in work if row.account_id == scope[0])
+            team['natural_completion'] = _staff_followup_completion(order, case, remaining_stint,
+                before=proposal_at or timezone.now())
     return {**common, 'share_id': affected['share_id'], 'scope': scope[0],
             'team': team,
             'partial_refund': {'commission_rate': affected['rate'], 'provider_income': affected['income'],
@@ -336,16 +356,23 @@ def previous_for_case(order, case):
 
     if (not followup_enabled() or not case or case.status != 'OPEN' or case.account_id != order.customer_account_id
             or not case.client_request_id or not case.created_at or case.created_at > timezone.now()
-            or order.status != order.Status.IN_SERVICE or order.settled_at):
+            or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED) or order.settled_at):
         raise ValidationError('当前双陪追加协商不可使用，须核对原案和履约状态')
     lock_existing_order_money()
-    previous = continuing_team(order, verify=True)
+    previous = continuing_team(order, verify=True, allow_completed=True)
     active = list(order.providers.filter(released_at__isnull=True, settled_at__isnull=True)
                   .values_list('provider_account_id', flat=True))
     if (not previous or (previous.proposal.precise_basis or {}).get('team', {}).get('version') != 1
             or case.created_at <= previous.termination_processed_at or len(active) != 1
             or case.affected_provider_account_ids != active or order.providers.filter(settled_at__isnull=False).exists()):
         raise ValidationError('双陪第二次协商只能处理尚在履约的另一原席位')
+    if order.status == order.Status.COMPLETED:
+        if not staff_team_basis(previous.proposal.precise_basis):
+            raise ValidationError('当前双陪追加协商不可使用，须核对原案和履约状态')
+        stint = OrderWorkStint.objects.filter(order=order, account_id=active[0]).first()
+        if not stint:
+            raise ValidationError('双陪原履约或分账席位待核对')
+        _staff_followup_completion(order, case, stint, before=timezone.now())
     return previous
 
 
@@ -555,14 +582,32 @@ def verify_termination(order, execution, basis):
     link = linked_rounds(execution)
     if link:
         terminal_team = link.execution.proposal.precise_basis
+        completion = terminal_team['team'].get('natural_completion')
         for seat in seats:
             last = link.execution if seat['account_id'] == terminal_team['scope'] else link.previous
             stint = stints.get(seat['account_id'])
             row = assignments.get(seat['assignment_id'])
+            if completion and last.pk == link.execution_id:
+                from copy import copy
+                proposal = link.execution.proposal
+                episode = copy(proposal.case)
+                episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
+                if (not stint or not row or row.released_at or not stint.started_at
+                        or stint.started_at.isoformat() != seat['started_at']
+                        or _staff_followup_completion(order, episode, stint, before=proposal.created_at) != completion):
+                    raise ValidationError('双陪两轮的原履约结束凭证待核对')
+                continue
             if (not stint or not row or not stint.started_at or stint.started_at.isoformat() != seat['started_at']
                     or stint.completed_at or stint.released_at != last.accepted_at or row.released_at != last.accepted_at
                     or last.refund.benefit_effects.get('preexisting_completion_at') is not None):
                 raise ValidationError('双陪两轮的原履约结束凭证待核对')
+        if completion:
+            if (len(stints) != 2 or len(assignments) != 2 or link.previous.completed_by_negotiation
+                    or link.execution.completed_by_negotiation or not link.execution.termination_processed_at
+                    or order.status != order.Status.COMPLETED or order.provider_account_id != terminal_team['scope']
+                    or link.execution.refund.benefit_effects.get('preexisting_completion_at') != completion['completed_at']):
+                raise ValidationError('双陪两轮的原自然完工待核对')
+            return
         if (len(stints) != 2 or len(assignments) != 2 or link.previous.completed_by_negotiation
                 or not link.execution.completed_by_negotiation or not link.execution.termination_processed_at
                 or order.status != order.Status.COMPLETED or order.completed_at != link.execution.accepted_at
