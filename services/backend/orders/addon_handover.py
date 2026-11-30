@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from functools import wraps
 
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -13,8 +14,11 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions, is_console_account
 from stores.db import transaction
+from wallet.book_snapshot import wallet_book_read
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .addon_intents import _commission
 from .aftersale_scope import applies_to
+from .amount_contract import order_amount_units
 from .models import (Order, OrderAddonHandover, OrderAddonHandoverDecision, OrderAddonHandoverShare,
                      OrderAddonPayment, OrderParticipationSegment, OrderProvider)
 
@@ -312,7 +316,6 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
     from django.core.exceptions import ValidationError as DjangoValidationError
     from django.db import DatabaseError
     from wallet.book_write_gate import WalletBookGateUnavailable
-    from wallet.money import LEGACY_COIN_UNITS
     from .addon_payment import _verify_intent, _verify_legacy_points_payment, verify_receipt
     from .financial_lock import lock_existing_order_money
     from .models import OrderOriginalShareTransfer, OrderPointsFundingAllocation
@@ -386,7 +389,6 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 _verify_rejected(payment, proposal, pending=proposal.status == 'PENDING')
             _verify_vote_account(vote, order, proposal, request)
             data = _data(proposal, account=request.account)
-            data['coin_units_per_coin'] = LEGACY_COIN_UNITS
     except (DjangoValidationError, PointsFundingPlanError, SettlementError) as exc:
         raise ValidationError('原加购接替资金或签字凭证待核对') from exc
     except (DatabaseError, ValueError) as exc:
@@ -398,7 +400,6 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
     from django.core.exceptions import ValidationError as DjangoValidationError
     from django.db import DatabaseError
     from wallet.book_write_gate import WalletBookGateUnavailable
-    from wallet.money import LEGACY_COIN_UNITS
     from .financial_lock import lock_existing_order_money
     from .models import OrderOriginalShareTransfer
     from .ordinary_followup_capability import production_enabled
@@ -444,7 +445,7 @@ def _recover_ordinary_handover_creation(request, order_id, payment_id):
                 raise HandoverRequestConflict()
             lock_existing_order_money()
             verify_legacy_vote(order, proposal.payment, proposal, refunds[0][0])
-            return _handover_creation_receipt(request, proposal, units=LEGACY_COIN_UNITS)
+            return _handover_creation_receipt(request, proposal)
     except DatabaseError as exc:
         raise WalletBookGateUnavailable() from exc
     except (DjangoValidationError, PointsFundingPlanError, SettlementError) as exc:
@@ -1109,20 +1110,21 @@ def _eligible(order, payment, *, affected_accounts=()):
         raise ValidationError('受影响陪玩仍有未结售后，请先处理')
 
 
-def _data(handover, *, account=None):
+def _data(handover, *, account, units=LEGACY_COIN_UNITS):
     decisions = list(handover.decisions.order_by('pk'))
     shares = handover.shares.select_related('segment').order_by('position')
+    scale = convert_coin_units(1, LEGACY_COIN_UNITS, units)
     # Prior, unaffected stints stay in the ledger but are not disclosed to other players.
     visible = {handover.source_segment.provider_account_id, handover.target_segment.provider_account_id}
     return {'id': handover.pk, 'payment_id': handover.payment_id, 'version': handover.version, 'kind': handover.kind,
             'source_provider_account_id': handover.source_segment.provider_account_id,
             'target_provider_account_id': handover.target_segment.provider_account_id,
-            'source_basis_before_raw': handover.source_basis_before,
-            'retained_basis_raw': handover.retained_basis, 'transferred_basis_raw': handover.transferred_basis,
+            'coin_units_per_coin': units, 'source_basis_before_raw': handover.source_basis_before * scale,
+            'retained_basis_raw': handover.retained_basis * scale, 'transferred_basis_raw': handover.transferred_basis * scale,
             'completed_work': handover.completed_work, 'remaining_work': handover.remaining_work,
             'shares': [{'segment_id': row.segment_id, 'provider_account_id': row.segment.provider_account_id,
-                        'basis_raw': row.basis, 'income_raw': row.income, 'is_current': row.is_current}
-                       for row in shares if account is None or account.account_type == 'STAFF'
+                        'basis_raw': row.basis * scale, 'income_raw': row.income * scale, 'is_current': row.is_current}
+                       for row in shares if account.account_type == 'STAFF'
                        or row.segment.provider_account_id in visible],
             'decisions': [{'account_id': row.account_id, 'role': row.role, 'accepted': row.accepted,
                            'decided_at': row.decided_at} for row in decisions],
@@ -1130,12 +1132,10 @@ def _data(handover, *, account=None):
             'settlement_available': False}
 
 
-def _handover_creation_receipt(request, proposal, *, units=None):
+def _handover_creation_receipt(request, proposal):
     if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
         _require_handover_staff(request)
     data = _data(proposal, account=request.account)
-    if units is not None:
-        data['coin_units_per_coin'] = units
     request._request._business_audit_recorded = True
     return Response({'code': 0, 'data': data})
 
@@ -1148,12 +1148,14 @@ def _fingerprint(body):
 class StaffAddonHandoverView(APIView):
     permission_classes = [IsConsoleUser]
 
+    @wallet_book_read
     def get(self, request, order_id, payment_id):
         if not {'order:view', 'order:dispatch'}.intersection(get_account_permissions(request.account)):
             return Response({'code': 403, 'msg': '无权查看加购负责人变更'}, status=403)
         rows = OrderAddonHandover.objects.select_related('source_segment', 'target_segment').filter(
             payment_id=payment_id, payment__intent__order_id=order_id).order_by('-version')
-        return Response({'code': 0, 'data': [_data(row, account=request.account) for row in rows]})
+        units = order_amount_units()
+        return Response({'code': 0, 'data': [_data(row, account=request.account, units=units) for row in rows]})
 
     @_handover_creation_lifecycle
     @transaction.atomic
@@ -1379,11 +1381,25 @@ class StaffAddonHandoverView(APIView):
 class UserAddonHandoverListView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
+    @wallet_book_read
     def get(self, request, order_id, payment_id):
+        account = _current_handover_account(request)
+        if (not account or not account.license_membership_active or not account.business_cycle
+                or account.business_cycle != request.account.business_cycle):
+            return Response({'code': 0, 'data': []})
+        if account.account_type == 'BOSS':
+            origin = Q(payment__intent__buyer=account, payment__intent__order__customer_account=account,
+                       payment__intent__order__business_cycle=account.business_cycle)
+        elif account.account_type == 'PROVIDER':
+            origin = (Q(source_segment__provider_account=account, source_segment__provider_business_cycle=account.business_cycle)
+                      | Q(target_segment__provider_account=account, target_segment__provider_business_cycle=account.business_cycle))
+        else:
+            return Response({'code': 0, 'data': []})
         rows = OrderAddonHandover.objects.select_related('source_segment', 'target_segment').filter(
-            payment_id=payment_id, payment__intent__order_id=order_id,
-            decisions__account=request.account).order_by('-version')
-        return Response({'code': 0, 'data': [_data(row, account=request.account) for row in rows]})
+            origin, payment_id=payment_id, payment__intent__order_id=order_id,
+            decisions__account=account, decisions__role=account.account_type).order_by('-version')
+        units = order_amount_units()
+        return Response({'code': 0, 'data': [_data(row, account=account, units=units) for row in rows]})
 
 
 class UserAddonHandoverDecisionView(APIView):
@@ -1406,8 +1422,7 @@ class UserAddonHandoverDecisionView(APIView):
         if proposal is None:
             return Response({'code': 404, 'msg': '换人方案不存在'}, status=404)
         decision = proposal.decisions.select_for_update().get(account=request.account)
-        if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-            _verify_vote_account(decision, order, proposal, request)
+        _verify_vote_account(decision, order, proposal, request)
         ordinary_team = ordinary_team_permits(order)
         pre_main_team = pre_main_team_permits(order)
         from .ordinary_zero_post_addon import handover_permitted as zero_handover_permitted
@@ -1467,6 +1482,7 @@ class UserAddonHandoverDecisionView(APIView):
                     verify_handover(payment, proposal)
                 else:
                     verify_run(run)
+            _verify_vote_account(decision, order, proposal, request)
             return Response({'code': 0, 'data': _data(proposal, account=request.account)})
         lifecycle = getattr(request, '_addon_handover_lifecycle', None)
         if lifecycle:
@@ -1522,6 +1538,7 @@ class UserAddonHandoverDecisionView(APIView):
                 not proposal.decisions.filter(accepted__isnull=True).exclude(pk=decision.pk).exists()):
             from .points_third_addon_handover import capture_locked
             third_capture = capture_locked(order, payment)
+        _verify_vote_account(decision, order, proposal, request)
         decision.accepted, decision.decided_at = accepted, timezone.now()
         decision.save(update_fields=['accepted', 'decided_at'])
         if not accepted:

@@ -1825,6 +1825,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             run = OrderAddonFundingReleaseRun.objects.get(handover=record)
             path = (f'/api/orders/orders/{order.pk}/addons/payments/{record.payment_id}/'
                     f'handovers/{record.pk}/decision/')
+            user_list = path.removesuffix(f'{record.pk}/decision/')
             self.assertIsNotNone(order.settled_at)
             self.assertLess(order.refund_records.get().created_at, record.created_at)
             entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
@@ -1836,11 +1837,20 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
                     fixture.login(fixture.admin)
+                    listed, = fixture.ok(fixture.client.get(staff_path))
+                    self.assertEqual((listed['id'], listed['coin_units_per_coin'], listed['source_basis_before_raw'],
+                                      listed['retained_basis_raw'], listed['transferred_basis_raw']),
+                                     (record.pk, 100, 10000, 4000, 6000))
+                    self.assertEqual([(item['basis_raw'], item['income_raw']) for item in listed['shares']],
+                                     [(4000, 3200), (6000, 3600)])
                     staff_result = fixture.ok(fixture.client.post(staff_path, body, format='json'))
                     self.assertEqual((staff_result['id'], staff_result['status'], staff_result['coin_units_per_coin'],
                                       staff_result['retained_basis_raw']), (record.pk, 'ACCEPTED', 10, 400))
                     for actor in actors:
                         fixture.login(actor)
+                        listed, = fixture.ok(fixture.client.get(user_list))
+                        self.assertEqual((listed['id'], listed['coin_units_per_coin'], listed['retained_basis_raw']),
+                                         (record.pk, 100, 4000))
                         result = fixture.ok(fixture.client.post(path, {'accepted': True}, format='json'))
                         self.assertEqual((result['id'], result['status'], result['coin_units_per_coin'],
                                           result['accepted_at']), (record.pk, 'ACCEPTED', 10, record.accepted_at))

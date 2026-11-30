@@ -10,6 +10,7 @@ from orders.tests import test_addon_intents
 from orders.tests.factories import make_provider
 from orders.tests.test_addon_configuration import staff_client
 from orders.tests.test_addon_offers import authenticated
+from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
 from wallet.services import get_wallet
 
 
@@ -30,7 +31,8 @@ class AddonHandoverTests(TestCase):
         fixture.order.required_provider_count = 2
         fixture.order.save(update_fields=['escort_mode', 'required_provider_count'])
         fixture.segment.original_share = 5000
-        fixture.segment.save(update_fields=['original_share'])
+        fixture.segment.provider_business_cycle = fixture.provider.business_cycle
+        fixture.segment.save(update_fields=['original_share', 'provider_business_cycle'])
         OrderProvider.objects.filter(order=fixture.order, provider_account=fixture.provider).update(
             settlement_base=5000, provider_income=4000)
         OrderSegmentFinancialSnapshot.objects.filter(segment=fixture.segment).update(incoming_basis=5000, income_at_entry=4000)
@@ -41,7 +43,8 @@ class AddonHandoverTests(TestCase):
         OrderProvider.objects.create(order=fixture.order, provider=second_user, provider_account=self.second,
                                      settlement_base=5000, commission_rate=30, provider_income=3500)
         self.second_segment = OrderParticipationSegment.objects.create(attribution=fixture.segment.attribution,
-            provider_account=self.second, slot=2, original_share=5000, accepted_at=timezone.now(), started_at=timezone.now())
+            provider_account=self.second, provider_business_cycle=self.second.business_cycle,
+            slot=2, original_share=5000, accepted_at=timezone.now(), started_at=timezone.now())
         OrderSegmentFinancialSnapshot.objects.create(segment=self.second_segment, incoming_basis=5000,
             commission_type='PERCENT', commission_rate=30, commission_fixed=0, income_at_entry=3500)
         response = fixture.client.post(fixture.url, fixture.payload, format='json')
@@ -69,6 +72,84 @@ class AddonHandoverTests(TestCase):
     def agree(self, proposal_id, clients):
         url = self.user_url + f'{proposal_id}/decision/'
         return [client.post(url, {'accepted': True}, format='json') for client in clients]
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_list_projection_preserves_original_creation_and_vote_receipts(self):
+        original = self.create()
+        self.assertEqual(original['retained_basis_raw'], 600)
+        actors = (self.fixture.client, self.fixture.provider_client, self.second_client)
+        for vote in self.agree(original['id'], actors):
+            self.assertEqual(vote.status_code, 200, vote.data)
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+
+        old_number = self.create()
+        self.assertEqual((old_number['id'], old_number.get('coin_units_per_coin'), old_number['retained_basis_raw']),
+                         (original['id'], 10, 600))
+        views = [(self.staff, self.staff_url), (self.fixture.client, self.user_url),
+                 (self.fixture.provider_client, self.user_url), (self.second_client, self.user_url)]
+        for client, url in views:
+            result = client.get(url)
+            self.assertEqual(result.status_code, 200, result.data)
+            item, = result.data['data']
+            self.assertEqual((item['id'], item['coin_units_per_coin'], item['source_basis_before_raw'],
+                              item['retained_basis_raw'], item['transferred_basis_raw']), (original['id'], 100, 15000, 6000, 9000))
+            self.assertEqual([(row['basis_raw'], row['income_raw']) for row in item['shares']], [(6000, 4800), (9000, 6300)])
+        for result in self.agree(original['id'], actors):
+            self.assertEqual(result.status_code, 200, result.data)
+            item = result.data['data']
+            self.assertEqual((item['id'], item['coin_units_per_coin'], item['retained_basis_raw']), (original['id'], 10, 600))
+        row = OrderAddonHandover.objects.get(pk=original['id'])
+        self.assertEqual((row.retained_basis, row.transferred_basis, row.status), (600, 900, 'ACCEPTED'))
+
+    def test_only_original_buyer_and_participation_cycles_can_list_proposal(self):
+        from club_accounts.tokens import issue_account_tokens
+
+        proposal = self.create()
+        for account, client in ((self.fixture.boss, self.fixture.client),
+                                (self.fixture.provider, self.fixture.provider_client), (self.second, self.second_client)):
+            response = client.get(self.user_url)
+            self.assertEqual([row['id'] for row in response.data['data']], [proposal['id']])
+            type(account).objects.filter(pk=account.pk).update(business_cycle=account.business_cycle + 1)
+            account.refresh_from_db()
+            token, _ = issue_account_tokens(account)
+            response = client.get(self.user_url, HTTP_AUTHORIZATION=f'Bearer {token}')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['data'], [])
+            decision_url = self.user_url + f"{proposal['id']}/decision/"
+            rejected = client.post(decision_url, {'accepted': True}, format='json', HTTP_AUTHORIZATION=f'Bearer {token}')
+            self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertFalse(OrderAddonHandover.objects.get(pk=proposal['id']).decisions.exclude(accepted__isnull=True).exists())
+        self.assertEqual([row['id'] for row in self.staff.get(self.staff_url).data['data']], [proposal['id']])
+
+    def test_unknown_buyer_cycle_does_not_authorize_listing(self):
+        from club_accounts.tokens import issue_account_tokens
+
+        self.create()
+        account = self.fixture.boss
+        type(account).objects.filter(pk=account.pk).update(business_cycle=0)
+        Order.objects.filter(pk=self.fixture.order.pk).update(business_cycle=0)
+        account.refresh_from_db()
+        token, _ = issue_account_tokens(account)
+        response = self.fixture.client.get(self.user_url, HTTP_AUTHORIZATION=f'Bearer {token}')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data'], [])
+
+    def test_vote_rechecks_identity_after_rebuilding_the_proposal(self):
+        from unittest.mock import patch
+        from orders.addon_handover import current_responsibilities
+
+        proposal = self.create()
+        buyer = self.fixture.boss
+
+        def retire_while_checking_payment(*args, **kwargs):
+            result = current_responsibilities(*args, **kwargs)
+            type(buyer).objects.filter(pk=buyer.pk).update(business_cycle=buyer.business_cycle + 1)
+            return result
+
+        with patch('orders.addon_handover.current_responsibilities', side_effect=retire_while_checking_payment):
+            response, = self.agree(proposal['id'], (self.fixture.client,))
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertIsNone(OrderAddonHandover.objects.get(pk=proposal['id']).decisions.get(account=buyer).accepted)
 
     def test_refund_basis_remainder_never_exceeds_any_person_or_segment(self):
         from orders.addon_refund import _allocate_refund_basis, _allocate_segment_burden
