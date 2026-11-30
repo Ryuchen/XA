@@ -100,6 +100,8 @@ class WithdrawConfigRealTest(APITestCase):
         wallet.save(update_fields=['balance'])
         missing_quote = client.post(endpoint, {**payload, 'expected_config_version': None}, format='json')
         self.assertEqual(missing_quote.data['errorCode'], 'WITHDRAW_QUOTE_CHANGED')
+        below_minimum = client.post(endpoint, {**payload, 'amount': 1250}, format='json')
+        self.assertEqual(below_minimum.data['msg'], '申请金额低于本店单笔最低提现额，请重新试算')
         wallet.refresh_from_db()
         self.assertEqual((wallet.balance, wallet.frozen_amount), (5001, 0))
         accepted = client.post(endpoint, payload, format='json')

@@ -585,7 +585,9 @@ class WithdrawView(APIView):
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
             threshold = rules['balance_threshold']
             if threshold is not None and wallet.balance <= threshold:
-                return Response({'code': 400, 'msg': f'可用余额须大于 {threshold // units} {current_currency_name()}才可提现'})
+                message = ('可用余额未超过本店提现门槛' if threshold % units else
+                           f'可用余额须大于 {threshold // units} {current_currency_name()}才可提现')
+                return Response({'code': 400, 'msg': message})
             if wallet.balance < amount:
                 return Response({'code': 400, 'msg': f'{current_currency_name()}余额不足'})
 
@@ -600,7 +602,9 @@ class WithdrawView(APIView):
             # 与用户看到的试算不一致时不占幂等键、不冻结余额。
             min_amount = rules['min_amount']
             if amount < min_amount:
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': f'最低提现为 {min_amount // units} {current_currency_name()}，请重新确认'})
+                message = ('申请金额低于本店单笔最低提现额，请重新试算' if min_amount % units else
+                           f'最低提现为 {min_amount // units} {current_currency_name()}，请重新确认')
+                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': message})
             tax_rate = rules['tax_rate']
             quote = _withdraw_quote(amount, tax_rate, units)
             tax_amount, actual_amount, payout_fen = quote['tax_amount'], quote['actual_amount'], quote['payout_fen']
