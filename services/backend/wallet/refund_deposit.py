@@ -286,9 +286,11 @@ def _verify_direct_deficit(deficit, platform, *, lock=True, mixed_origin_already
     return paid
 
 
-def _repaid_hundredths(deficit, platform):
-    repayments = deficit.repayments.select_for_update().select_related('application__source_transaction')
-    return sum(income_repayment_hundredths(row) for row in repayments) + _cash_repaid(deficit, platform)
+def _repaid_hundredths(deficit, platform, *, lock=True):
+    repayments = deficit.repayments.select_related('application__source_transaction')
+    if lock:
+        repayments = repayments.select_for_update()
+    return sum(income_repayment_hundredths(row) for row in repayments) + _cash_repaid(deficit, platform, lock=lock)
 
 
 def verify_income_repayment(row, platform, *, lock=False):
@@ -784,20 +786,22 @@ def _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operat
         remaining_coin_units_per_coin=COIN_HUNDREDTHS, source_store_transaction=debit, source_kind='DIRECT', direct_key=key)
 
 
-def _verify_application(application, *, source, profile):
+def _verify_application(application, *, source, profile, lock=True):
     if (application.profile_id != profile.pk or application.account_id != profile.account_id
             or application.available_amount != source.amount):
         raise ValueError('收益补押金记录与原流水不一致')
-    rows = list(application.repayments.select_related('provider_transaction', 'store_transaction', 'deficit'))
+    rows = list(application.repayments.select_related('provider_transaction', 'store_transaction__wallet__user', 'deficit'))
     if sum(row.amount for row in rows) != application.applied_amount:
         raise ValueError('收益补押金汇总与明细不一致')
-    platform = get_platform_wallet(for_update=True) if rows else None
+    platform = None
+    if rows:
+        platform = get_platform_wallet(for_update=True) if lock else rows[0].store_transaction.wallet
     for row in rows:
         if row.deficit.source_kind == 'DIRECT':
-            _verify_direct_deficit(row.deficit, platform)
+            _verify_direct_deficit(row.deficit, platform, lock=lock)
         else:
-            verify_income_repayment(row, platform, lock=True)
-            paid = _repaid_hundredths(row.deficit, platform)
+            verify_income_repayment(row, platform, lock=lock)
+            paid = _repaid_hundredths(row.deficit, platform, lock=lock)
             if (paid + row.deficit.remaining_hundredths != row.deficit.amount_hundredths
                     or bool(row.deficit.closed_at) != (row.deficit.remaining == 0)):
                 raise ValueError('退款押金缺口余额与还款流水不一致')

@@ -278,7 +278,7 @@ def _report_income(report, *, display_only=False):
 
 
 def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INCOME', platform=False,
-                  units=LEGACY_COIN_UNITS):
+                  units=LEGACY_COIN_UNITS, lock_legacy_application=True):
     if not amount:
         if tx is not None:
             raise SettlementError('零收益却存在结算流水')
@@ -304,7 +304,7 @@ def _check_credit(tx, *, order, amount, account_id=None, user_id=None, kind='INC
                 if application.profile.account_id != account_id or application.profile.user_id != user_id:
                     raise SettlementError('收益补押金账户不一致')
                 try:
-                    _verify_application(application, source=tx, profile=application.profile)
+                    _verify_application(application, source=tx, profile=application.profile, lock=lock_legacy_application)
                 except ValueError as exc:
                     raise SettlementError('收益补押金流水异常') from exc
             elif RefundDepositDeficit.objects.filter(account_id=account_id, created_at__lte=tx.created_at).exists():

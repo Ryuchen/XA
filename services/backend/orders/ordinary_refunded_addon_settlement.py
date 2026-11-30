@@ -284,8 +284,13 @@ def _pre_cutover_deposits(order, execution, person, paused_at):
         application = RefundDepositIncomeApplication.objects.select_related('profile').filter(source_transaction=tx).first()
         if application and (application.account_id != account_id
                 or application.profile.account_id != account_id or application.profile.user_id != tx.wallet.user_id
-                or application.available_amount != tx.amount or application.applied_amount or application.repayments.exists()
+                or application.available_amount != tx.amount
                 or not tx.created_at <= application.created_at < paused_at):
+            raise SettlementError('换算前陪玩的押金补差凭证待核对')
+        if application and application.applied_amount and source is person:
+            pairs.append(_pre_cutover_gap_repayment(person, application, paused_at))
+            continue
+        if application and (application.applied_amount or application.repayments.exists()):
             raise SettlementError('换算前陪玩的押金补差凭证待核对')
         debit, credit = legacy_earnings_deposit_pair(order, tx, [person.segment_id], cutoff=paused_at)
         if debit:
@@ -300,13 +305,59 @@ def _pre_cutover_deposits(order, execution, person, paused_at):
     original_refund_debits = execution.shares.filter(account_id=account_id, deposit_deficit__source_kind='DIRECT'
         ).values('deposit_deficit__source_store_transaction_id')
     observed = observed.exclude(pk__in=original_refund_debits)
-    if set(observed.values_list('pk', flat=True)) != {pk for _, debit, credit, _ in pairs for pk in (debit, credit)}:
+    if set(observed.values_list('pk', flat=True)) != {pk for pair in pairs for pk in pair[1:3]}:
         raise SettlementError('换算前陪玩存在未归属的押金流水')
     return pairs
 
 
+def _pre_cutover_gap_repayment(person, application, paused_at):
+    from wallet.refund_deposit import direct_deficit_debit, verify_income_repayment
+    from .ordinary_refund_receipt_evidence import verified_shares
+
+    rows = list(application.repayments.select_related('deficit__refund__order', 'deficit__source_store_transaction',
+        'provider_transaction', 'store_transaction__wallet__user')[:2])
+    error = '换算前陪玩的原退款押金补回凭证待核对'
+    if len(rows) != 1 or not person.segment.provider_business_cycle:
+        raise SettlementError(error)
+    row = rows[0]
+    gap, debit, credit = row.deficit, row.provider_transaction, row.store_transaction
+    source, refund, original = application.source_transaction, gap.refund, gap.source_store_transaction
+    prior_execution = getattr(refund, 'negotiation_execution', None)
+    buyer_return = prior_execution.customer_transaction if prior_execution else None
+    if (not refund or gap.source_kind != 'DIRECT' or gap.addon_refund_id
+            or gap.account_business_cycle != person.segment.provider_business_cycle
+            or refund.order_id == source.order_id or refund.order.required_provider_count != 1
+            or not buyer_return or prior_execution.proposal.precise_basis is not None
+            or buyer_return.coin_units_per_coin != LEGACY_COIN_UNITS
+            or credit.wallet.coin_units_per_coin != COIN_HUNDREDTHS
+            or not (source.coin_units_per_coin == gap.coin_units_per_coin == LEGACY_COIN_UNITS)
+            or gap.amount != application.applied_amount or gap.amount != row.amount or gap.remaining
+            or gap.repayments.count() != 1 or gap.cash_repayments.exists()
+            or not gap.closed_at or not source.created_at <= gap.closed_at < paused_at
+            or not refund.created_at <= original.created_at <= gap.created_at < source.created_at
+            or not application.created_at <= debit.created_at <= credit.created_at <= row.created_at < paused_at
+            or original.pk >= source.pk or debit.balance_before != source.balance_after
+            or source.wallet.transactions.filter(pk__gt=source.pk).order_by('pk').values_list('pk', flat=True).first() != debit.pk):
+        raise SettlementError(error)
+    try:
+        direct_deficit_debit(gap, credit.wallet)
+        verify_income_repayment(row, credit.wallet)
+        shares = verified_shares(prior_execution)
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise SettlementError(error) from exc
+    if (len(shares) != 1 or shares[0].deposit_deficit_id != gap.pk
+            or shares[0].coin_units_per_coin != LEGACY_COIN_UNITS):
+        raise SettlementError(error)
+    wallet_debit = shares[0].wallet_transaction
+    if wallet_debit and wallet_debit.coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise SettlementError(error)
+    # Keep the original income/debit/credit/amount prefix used by ordinary deposit pairs.
+    return [source.pk, debit.pk, credit.pk, row.amount, application.pk, row.pk, gap.pk, original.pk]
+
+
 def _verify_prior_deposit_inventory(person, deposits):
     from users.models import EscortProfile
+    from wallet.cash_deposits import verify_cash_deposit_balance
     from wallet.models import Wallet
     from wallet.precise_earnings_deposit import verify_earnings_deposit_balance
 
@@ -323,7 +374,12 @@ def _verify_prior_deposit_inventory(person, deposits):
             or not store_wallet or store_wallet.coin_units_per_coin != COIN_HUNDREDTHS):
         raise SettlementError('换算前陪玩的押金账号或周期待核对')
     try:
-        verify_earnings_deposit_balance(profile, wallet, store_wallet, lock=False)
+        if any(len(pair) > 4 for pair in deposits):
+            if profile.deposit_mode != 'CASH':
+                raise ValueError('原退款补差及普通收益抵扣的合并押金待核对')
+            verify_cash_deposit_balance(profile, wallet, store_wallet)
+        else:
+            verify_earnings_deposit_balance(profile, wallet, store_wallet, lock=False)
     except ValueError as exc:
         raise SettlementError('换算前陪玩的已缴押金与原账待核对') from exc
 
@@ -392,7 +448,7 @@ def _verify_paid_people(order, settlement, execution, economics, *, segment_ids=
             raise SettlementError('普通退款已结算陪玩的主单流水异常')
         _check_credit(person.income_transaction, order=order,
                       amount=convert_coin_units(person.amount, LEGACY_COIN_UNITS, person_units),
-                      account_id=fact['account_id'], user_id=fact['user_id'], units=person_units)
+                      account_id=fact['account_id'], user_id=fact['user_id'], units=person_units, lock_legacy_application=False)
         from wallet.models import RefundDepositRecoveryPermit
         permit = RefundDepositRecoveryPermit.objects.filter(zero_ordinary_addon_person=person).first()
         if permit and (person.amount or person.income_transaction_id or permit.account_id != fact['account_id']
