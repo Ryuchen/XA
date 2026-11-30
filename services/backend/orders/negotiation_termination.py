@@ -16,6 +16,11 @@ def _capture_prior_unaffected_settlements(order, receipt, shares):
     The caller holds the order and money locks and the enclosing transaction;
     failure therefore rolls back the refund as well as this evidence.
     """
+    from .precise_team_negotiation import previous_paid_seat
+
+    if previous_paid_seat(receipt.proposal.precise_basis):
+        # verify_execution already reconciled this credit against the first round.
+        return
     prior_paid = (receipt.proposal.precise_basis or {}).get('team', {}).get('prior_paid')
     if prior_paid:
         # The signed evidence has already been rechecked by verify_execution.
@@ -252,7 +257,7 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     from .negotiation_followup_accounting import (marked_followup_id, terminate_followup_internal,
                                                   verify_followup_accounting, verify_followup_termination)
     from .negotiation_followup import followup_enabled
-    from .precise_team_negotiation import staff_prior_paid_team, team_rebalances_funding, verify_team_funding_posted
+    from .precise_team_negotiation import previous_paid_seat, staff_prior_paid_team, team_rebalances_funding, verify_team_funding_posted
     from .models import NegotiationFollowupLink
     followup_id = marked_followup_id(order)
     if followup_id is not None:
@@ -494,7 +499,7 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
         from .precise_team_funding_release import post_locked as release_team_funding
 
         release_team_funding(receipt)
-    if staff_prior_paid_team(receipt.proposal.precise_basis):
+    if staff_prior_paid_team(receipt.proposal.precise_basis) or previous_paid_seat(receipt.proposal.precise_basis):
         verify_team_funding_posted(order, receipt)
     from .precise_discount_funding_release import negotiated_release, post_locked as release_precise_funding
     if negotiated_release(order):

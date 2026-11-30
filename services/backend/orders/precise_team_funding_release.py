@@ -10,7 +10,10 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import NegotiationExecution, OrderPreciseFundingRelease
 from .points_funding_allocation import PointsFundingAllocationError, plan_rebalance
-from .precise_team_negotiation import basis_for, required_team_funding, round_facts, staff_prior_paid_team, team_rebalances_funding
+from .precise_team_negotiation import (
+    basis_for, previous_paid_seat, required_team_funding, round_facts, staff_prior_paid_team, team_rebalances_funding,
+    verify_linked_payout,
+)
 
 
 SNAPSHOT_KEY = 'precise_team_funding_release'
@@ -91,12 +94,23 @@ def _facts(execution, earlier):
         raise ValidationError('双陪本轮释放缺少原预留清单')
     # The use ledger scanner calls this proof. It may check original control
     # operations, but must never call back into the use ledger scanner.
-    if staff_prior_paid_team(basis):
+    if staff_prior_paid_team(basis) or previous_paid_seat(basis):
+        previous = _previous(execution)
+        episode = copy(execution.proposal.case)
+        episode.created_at = execution.proposal.case_opened_at
+        episode.client_request_id = execution.proposal.case_request_id
         original = basis_for(order, getattr(order, 'precise_settlement', None), list(order.providers.order_by('pk')),
             execution.proposal.affected_accounts, refund=refund, requested=refund.amount, lock=False,
-            returned_total=refund.amount, proposal_at=execution.proposal.created_at, verify_usage=False)
+            previous=previous, returned_total=refund.amount + (previous.refund.amount if previous else 0),
+            proposal_at=execution.proposal.created_at, case=episode, verify_usage=False)
         if original != basis:
             raise ValidationError('双陪原到账或补资凭证待核对')
+        if previous_paid_seat(basis):
+            shares = list(execution.shares.select_related('assignment', 'settled_report', 'income_transaction__wallet')[:2])
+            if len(shares) != 1 or shares[0].account_id != basis['scope']:
+                raise ValidationError('双陪本轮承担席位待核对')
+            verify_linked_payout(order, execution, shares[0], earliest=execution.termination_processed_at,
+                                 finalized_at=execution.finalized_at)
     else:
         verify_original_allocations_for_read(order, allocations, cutoff=refund.created_at, verify_usage=False)
     required = required_team_funding(basis)

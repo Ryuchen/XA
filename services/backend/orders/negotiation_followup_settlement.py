@@ -66,7 +66,7 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
             or order.service_freeze_hours is None or order.service_deposit_percent is None
             or not 0 <= order.service_deposit_percent <= 100):
         raise SettlementError('追加协商结算快照待核对')
-    from .negotiation_settlement import _check_credit, _credit, _verify_settled_assignment
+    from .negotiation_settlement import _check_credit, _credit, _verify_settled_assignment, negotiated_aftersale_start
     from .aftersale_scope import applies_to
     from .services import missing_report_evidence, refresh_escort_status
     from wallet.income import hold_provider_income
@@ -94,8 +94,11 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
             raise SettlementError('追加协商陪玩结算状态不一致')
         # A post-completion agreement cannot restart B's service-completion
         # clock; the independent first termination retains its original clock.
-        aftersale_start = (order.completed_at if receipt.pk == current.pk
-                           and link.projected_ledger.get('completion_evidence') is not None else receipt.accepted_at)
+        if precise:
+            aftersale_start = negotiated_aftersale_start(order, receipt, assignment, share)
+        else:
+            aftersale_start = (order.completed_at if receipt.pk == current.pk
+                               and link.projected_ledger.get('completion_evidence') is not None else receipt.accepted_at)
         if aftersale_start + timedelta(hours=order.service_aftersale_hours) > now:
             continue
         if any(applies_to(case, account_id) for case in open_cases):

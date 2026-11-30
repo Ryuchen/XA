@@ -30,6 +30,10 @@ def staff_prior_paid_team(basis):
     return staff_team_basis(basis) and basis['team'].get('version') == 4
 
 
+def previous_paid_seat(basis):
+    return ((basis or {}).get('team') or {}).get('previous_paid')
+
+
 def required_team_funding(basis):
     if not staff_team_basis(basis):
         return 0
@@ -53,7 +57,7 @@ def verify_team_funding_posted(order, latest):
         from .precise_team_funding_release import verified_released
 
         releases = verified_released(latest)
-        if staff_prior_paid_team(basis) and not latest.termination_processed_at:
+        if (staff_prior_paid_team(basis) or previous_paid_seat(basis)) and not latest.termination_processed_at:
             # The agreement already proves the original allocation at the
             # paid seat's PERSON clock. The new release has not posted yet.
             return
@@ -61,6 +65,54 @@ def verify_team_funding_posted(order, latest):
             'settled_at', flat=True).first()
         if first_payout and (required_team_funding(basis) or team_rebalances_funding(basis)):
             verify_staff_retained_for_read(order, latest, cutoff=first_payout, releases=releases)
+
+
+def _previous_payout(order, previous, case, account_id, *, before, verify_usage):
+    """Bind a payout made under the first refund while the second case was open."""
+    from wallet.settlement_clocks import receipt
+    from .models import OrderPreciseFundingRelease
+    from .negotiation_settlement import _verify_settled_assignment
+    from .precise_discount_funding_release import verify_original_allocations_for_read
+    from .precise_team_funding_release import verified_released
+
+    basis = previous.proposal.precise_basis
+    shares = list(previous.shares.select_related('assignment', 'income_transaction__wallet', 'settled_report')[:2])
+    if len(shares) != 1:
+        raise ValidationError('双陪首轮实际到账凭证待核对')
+    share = shares[0]
+    assignment, credit, report = share.assignment, share.income_transaction, share.settled_report
+    if not assignment.settled_at or assignment.settled_at >= before:
+        return None
+    paid_at = assignment.settled_at
+    if (not staff_team_basis(basis) or basis['team']['version'] != 1 or not case or not credit or not report
+            or assignment.order_id != order.pk or share.account_id != basis['scope']
+            or share.coin_units_per_coin != COIN_HUNDREDTHS or not share.retained_income
+            or share.retained_income != basis['partial_refund']['retained_income']
+            or not previous.termination_processed_at or not case.created_at or not order.completed_at
+            or not previous.termination_processed_at < case.created_at <= order.completed_at <= paid_at
+            or not previous.customer_transaction_id or not previous.customer_transaction_id < credit.pk
+            or not report.audited_at or not report.submitted_at
+            or not report.submitted_at <= report.audited_at <= paid_at or credit.created_at != paid_at
+            or OrderPreciseFundingRelease.objects.filter(refund_id=previous.refund_id, created_at__gt=paid_at).exists()):
+        raise ValidationError('双陪首轮实际到账凭证待核对')
+    _verify_staff_opening(case, {'case_request_id': case.client_request_id,
+                                'case_opened_at': case.created_at.isoformat()}, account_id)
+    try:
+        _verify_settled_assignment(order, previous, assignment, share, report)
+    except SettlementError as exc:
+        raise ValidationError('双陪首轮实际到账凭证待核对') from exc
+    clock = receipt(order, 'PRECISE_SHARE', basis['share_id'], 'PERSON')
+    releases = verified_released(previous)
+    allocations = list(order.service_funding_allocations.select_related('receipt').order_by('pk'))
+    if (not clock or [[row.pk, row.amount] for row in allocations] != basis['team']['staff_grab'].get('reserved', [])
+            or sum(row.amount for row in allocations) - sum(releases.values()) != required_team_funding(basis)):
+        raise ValidationError('双陪首轮到账前的原补资待核对')
+    verify_original_allocations_for_read(order, allocations, cutoff=paid_at, verify_usage=verify_usage)
+    return {'assignment_id': assignment.pk, 'share_id': share.pk, 'account_id': share.account_id,
+            'cycle': assignment.provider_business_cycle, 'settled_at': paid_at.isoformat(),
+            'income_transaction_id': credit.pk, 'retained': share.retained_income,
+            'report_id': report.pk, 'clock_id': clock.pk,
+            'funding': [[row.pk, row.receipt_id, row.amount, releases.get(row.pk, 0)] for row in allocations]}
 
 
 def requires_both_seats_refund_proof(refund):
@@ -171,10 +223,13 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 operator_account_id=order.customer_account_id, from_status=order.Status.PENDING,
                 to_status=order.Status.GRABBED, reason='老板指定陪玩').exists()):
         raise ValidationError('当前双陪百分位订单的原指定席位或资金待核对')
+    previous_paid = (_previous_payout(order, previous, case, scope[0], before=proposal_at or timezone.now(),
+                                      verify_usage=verify_usage) if completed_followup else None)
     if not refund:
         if (order.settled_at or order.consumption_confirmed_at or (not prior_paid and (
                 (order.status != order.Status.IN_SERVICE and not completed_followup)
-                or any(row.settled_at for row in assignments)))):
+                or any(row.settled_at and (not previous_paid or row.pk != previous_paid['assignment_id'])
+                       for row in assignments)))):
             raise ValidationError('双陪首次部分退款须核对未结算的原席位')
         if previous is None:
             try:
@@ -240,8 +295,9 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     for assignment, share in zip(assignments, shares, strict=True):
         base = convert_coin_units(assignment.settlement_base, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         old_seat = prior_paid and assignment.provider_account_id not in scope
+        previous_seat = previous_paid and assignment.pk == previous_paid['assignment_id']
         if (share.assignment_id != assignment.pk or not old_seat and (share.posted_at or share.income_transaction_id
-                                                                       or not refund and assignment.settled_at)
+                                                     or not refund and assignment.settled_at and not previous_seat)
                 or prior_paid and not old_seat and not assignment.settled_at
                    and receipt(order, 'PRECISE_SHARE', share.pk, 'PERSON')
                 or share.version != 0 or share.handoff_id or share.transfer_event_id
@@ -336,7 +392,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                 'retained_income': sum(row['retained_units'] for row in provider_terms),
                 'refund_hundredths': returned, **revision}}
     affected = next((seat for seat in seats if seat['account_id'] == scope[0]), None)
-    if not affected or (not staff or prior_paid) and returned > affected['income']:
+    if not affected or (not staff or prior_paid or previous_paid) and returned > affected['income']:
         raise ValidationError('双陪退款须由所选席位的原待结收益全额承担')
     if staff:
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
@@ -356,6 +412,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             remaining_stint = next(row for row in work if row.account_id == scope[0])
             team['natural_completion'] = _staff_followup_completion(order, case, remaining_stint,
                 before=proposal_at or timezone.now())
+            if previous_paid:
+                team['previous_paid'] = previous_paid
     return {**common, 'share_id': affected['share_id'], 'scope': scope[0],
             'team': team,
             'partial_refund': {'commission_rate': affected['rate'], 'provider_income': affected['income'],
@@ -389,7 +447,8 @@ def previous_for_case(order, case):
                   .values_list('provider_account_id', flat=True))
     if (not previous or (previous.proposal.precise_basis or {}).get('team', {}).get('version') != 1
             or case.created_at <= previous.termination_processed_at or len(active) != 1
-            or case.affected_provider_account_ids != active or order.providers.filter(settled_at__isnull=False).exists()):
+            or case.affected_provider_account_ids != active
+            or order.status != order.Status.COMPLETED and order.providers.filter(settled_at__isnull=False).exists()):
         raise ValidationError('双陪第二次协商只能处理尚在履约的另一原席位')
     if order.status == order.Status.COMPLETED:
         if not staff_team_basis(previous.proposal.precise_basis):
@@ -500,9 +559,9 @@ def linked_rounds(execution):
 
 
 def verify_linked_money(order, link):
+    from copy import copy
     from django.conf import settings
     from wallet.settlement_clocks import receipt, require_clock, verify
-    from .negotiation_settlement import _verify_settled_assignment
     from .precise_negotiation import _exact_credit
     from .precise_team_recovery import verify_recovery
 
@@ -511,6 +570,15 @@ def verify_linked_money(order, link):
             or not first.customer_transaction_id or not second.customer_transaction_id
             or order.consumption_confirmed_at and not second.finalized_at):
         raise ValidationError('双陪两次协商的整单结算状态待核对')
+    prior_payout = previous_paid_seat(second.proposal.precise_basis)
+    if prior_payout:
+        case = copy(second.proposal.case)
+        case.created_at = second.proposal.case_opened_at
+        case.client_request_id = second.proposal.case_request_id
+        if (_previous_payout(order, first, case, second.proposal.precise_basis['scope'],
+                             before=second.proposal.created_at, verify_usage=False) != prior_payout
+                or prior_payout['income_transaction_id'] >= second.customer_transaction_id):
+            raise ValidationError('双陪两轮的首轮到账凭证待核对')
     expected_transactions = {second.proposal.precise_basis.get('payment_id')}
     last_id = second.customer_transaction_id
     for this in (first, second):
@@ -535,16 +603,11 @@ def verify_linked_money(order, link):
             debits = verify_recovery(this, [share])
             expected_transactions.update(debits)
             last_id = max(last_id, *debits) if debits else last_id
-        if share.settled_at:
-            if (not second.termination_processed_at or share.settled_at < second.termination_processed_at
-                    or second.finalized_at and share.settled_at > second.finalized_at):
-                raise ValidationError('双陪两轮入账早于最后一次结案或晚于整单结算')
-            _verify_settled_assignment(order, this, share.assignment, share, share.settled_report)
-            if share.income_transaction_id:
-                expected_transactions.add(share.income_transaction_id)
-                last_id = max(last_id, share.income_transaction_id)
-        elif second.finalized_at or share.income_transaction_id or share.assignment.settled_at:
-            raise ValidationError('双陪两轮的逐席成熟状态待核对')
+        earliest = this.termination_processed_at if prior_payout and this.pk == first.pk else second.termination_processed_at
+        verify_linked_payout(order, this, share, earliest=earliest, finalized_at=second.finalized_at)
+        if share.income_transaction_id:
+            expected_transactions.add(share.income_transaction_id)
+            last_id = max(last_id, share.income_transaction_id)
     if second.finalized_at:
         shop = second.shop_transaction
         amount = link.projected_ledger['store_income_units']
@@ -560,6 +623,23 @@ def verify_linked_money(order, link):
         raise ValidationError('双陪两轮尚未成熟，门店结算待核对')
     if order.transactions.exclude(pk__in=expected_transactions).exists():
         raise ValidationError('双陪两轮存在未核对资金流水')
+
+
+def verify_linked_payout(order, execution, share, *, earliest, finalized_at):
+    from wallet.settlement_clocks import receipt
+    from .negotiation_settlement import _verify_settled_assignment
+
+    if share.settled_at:
+        if (not earliest or share.settled_at < earliest or finalized_at and share.settled_at > finalized_at
+                or share.income_transaction and share.income_transaction.created_at != share.settled_at):
+            raise ValidationError('双陪两轮的实际收益时点待核对')
+        try:
+            _verify_settled_assignment(order, execution, share.assignment, share, share.settled_report)
+        except SettlementError as exc:
+            raise ValidationError('双陪两轮的实际收益凭证待核对') from exc
+    elif (finalized_at or share.income_transaction_id or share.assignment.settled_at
+          or receipt(order, 'PRECISE_SHARE', execution.proposal.precise_basis['share_id'], 'PERSON')):
+        raise ValidationError('双陪两轮的逐席成熟状态待核对')
 
 
 def original_income(basis, assignment):
