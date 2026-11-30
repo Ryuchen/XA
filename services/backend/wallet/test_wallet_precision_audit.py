@@ -1717,7 +1717,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
     def test_ordinary_handover_after_main_refund_replays_under_the_wallet_gate_in_two_stores(self):
         self._exercise_ordinary_addon_cutover(handover=True)
 
-    def _exercise_ordinary_addon_cutover(self, *, handover=False):
+    def test_ordinary_handover_after_main_refund_settles_into_converted_wallets_in_two_stores(self):
+        self._exercise_ordinary_addon_cutover(handover=True, settle_after_cutover=True)
+
+    def _exercise_ordinary_addon_cutover(self, *, handover=False, settle_after_cutover=False):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
         from uuid import uuid4
@@ -1815,7 +1818,9 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                                      (503, 'WALLET_BOOK_WRITE_PAUSED'), response.data)
                 self.assertFalse(OrderAddonHandover.objects.filter(request_id=body['request_id']).exists())
                 self.assertEqual(Transaction.objects.count(), ledger)
-                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=10))
+                if settle_after_cutover:
+                    self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                self.assertTrue(resume_wallet_writes(pause, expected_coin_units=100 if settle_after_cutover else 10))
                 with override_settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True):
                     return fixture.client.post(path, body, format='json')
 
@@ -1829,11 +1834,21 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertIsNotNone(order.settled_at)
             self.assertLess(order.refund_records.get().created_at, record.created_at)
             entries = list(order.transactions.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin'))
+            if settle_after_cutover:
+                ledger = order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME'))
+                self.assertEqual(sorted(ledger.filter(tx_type='INCOME').values_list('amount', 'coin_units_per_coin')),
+                                 [(3200, 100), (3600, 100), (57000, 100), (60000, 100), (70000, 100)])
+                self.assertFalse(ledger.exclude(coin_units_per_coin=100).exists())
+                self.assertFalse(ledger.filter(tx_type='SHOP_INCOME').exists())
+                evidence = order.points_settlement.ordinary_refund_addon_evidence
+                self.assertEqual(evidence.wallet_cutover_id, 'ordinary-handover-create-pause')
+                self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(
+                    account_id=order.inviter_account_id, source_key=f'negotiation-referral:{evidence.execution_id}'), (57000, 100))
             WalletBookWriteGate.objects.get_or_create(pk=1)
             with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
                 pause = f'ordinary-handover-cutover-{record.pk}'
                 self.assertTrue(pause_wallet_writes(pause))
-                self.assertTrue(convert_live_wallets(pause_request_id=pause)['changed'])
+                self.assertEqual(convert_live_wallets(pause_request_id=pause)['changed'], not settle_after_cutover)
                 with (connections[store.database_alias].execute_wrapper(reject_writes),
                       connections['default'].execute_wrapper(reject_writes)):
                     fixture.login(fixture.admin)
@@ -1895,7 +1910,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     preallocated=handover, refund_preallocated=handover, completion=not handover,
                     concurrent_completion=not handover, verify_completion_cutover=None if handover else replay,
                     verify_handover_cutover=replay_handover if handover else None,
-                    verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance)
+                    verify_handover_creation=verify_handover_creation if handover else None, funding_finance=finance,
+                    settlement_wallet_units=100 if settle_after_cutover else 10)
 
     def test_unpaid_team_seat_refund_replays_under_the_wallet_gate_in_two_stores(self):
         from tempfile import TemporaryDirectory

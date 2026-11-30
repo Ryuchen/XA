@@ -2,12 +2,13 @@
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
+from stores.db import transaction
 from .addon_funding import CombinedAddonFunding, include_paid_addons
 from .models import OrderAddonPayment, OrderAddonSettlement
 from .points_funding_plan import PointsFundingPlanError
 from .settlement import SettlementError
 from wallet.models import Transaction
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
 def enabled(order=None):
@@ -70,7 +71,7 @@ def settlement_facts(main, combined):
             combined.store_income_units)
 
 
-def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None):
+def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None, legacy_posting_units=LEGACY_COIN_UNITS):
     """Already posted earnings must still equal the current payment facts."""
     expected = {(part.payment_id, part.segment_id): part for part in parts}
     query = settlement.addon_settlements.select_for_update().select_related(
@@ -85,7 +86,8 @@ def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None)
             raise SettlementError('已结算加购缺少原付款和履约段')
         native = part.wallet_income is not None
         amount = part.wallet_income if native else part.provider_income_units
-        units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
+        units = COIN_HUNDREDTHS if native else legacy_posting_units
+        credit_amount = amount if native else convert_coin_units(amount, LEGACY_COIN_UNITS, units)
         if (row.amount != amount or row.report_id not in main_by_report
                 or row.report.order_id != order.pk or row.report.provider_account_id != part.provider_account_id
                 or main_by_report[row.report_id].segment_id != part.segment_id
@@ -96,16 +98,22 @@ def verify_addon_records(order, settlement, parts, persons, *, segment_ids=None)
                     or tx.wallet.user_id != row.report.provider_id or tx.coin_units_per_coin != units
                     or tx.tx_type != Transaction.TxType.INCOME or tx.status != Transaction.Status.SUCCESS
                     or tx.remark != f'订单收入：{order.order_no} 加购 {part.payment_id}'
-                    or tx.amount != row.amount or tx.balance_after != tx.balance_before + tx.amount
-                    or (native and not row.payment.paid_at <= row.settled_at <= tx.created_at)
+                    or tx.amount != credit_amount or tx.balance_after != tx.balance_before + tx.amount
+                    or (units == COIN_HUNDREDTHS and not row.payment.paid_at <= row.settled_at <= tx.created_at)
                     or tx.reversal_of_id or tx.reversals.exists()):
                 raise SettlementError('加购收益流水待核对')
+            if not native and units == COIN_HUNDREDTHS:
+                from wallet.models import RefundDepositIncomeApplication
+
+                if RefundDepositIncomeApplication.objects.filter(source_transaction=tx).exists():
+                    raise SettlementError('跨单位加购收入存在未授权的押金补差')
         elif tx:
             raise SettlementError('零收益加购不应产生收入流水')
     return {(row.payment_id, row.segment_id) for row in rows}
 
 
-def settle_person_addons(order, settlement, parts, *, snapshot, assignment, report, profile, now, trace_id):
+def settle_person_addons(order, settlement, parts, *, snapshot, assignment, report, profile, now, trace_id,
+                        legacy_posting_units=LEGACY_COIN_UNITS):
     """Pay the person's add-ons only after the same report and clocks mature."""
     from .services import _credit_wallet
     from wallet.income import hold_provider_income
@@ -117,14 +125,20 @@ def settle_person_addons(order, settlement, parts, *, snapshot, assignment, repo
             raise SettlementError('加购履约段与陪玩报单不一致')
         native = part.wallet_income is not None
         amount = part.wallet_income if native else part.provider_income_units
-        units = COIN_HUNDREDTHS if native else LEGACY_COIN_UNITS
-        income = _credit_wallet(order=order, amount=amount, tx_type=Transaction.TxType.INCOME,
+        units = COIN_HUNDREDTHS if native else legacy_posting_units
+        credit_amount = amount if native else convert_coin_units(amount, LEGACY_COIN_UNITS, units)
+        income = _credit_wallet(order=order, amount=credit_amount, tx_type=Transaction.TxType.INCOME,
             remark=f'订单收入：{order.order_no} 加购 {part.payment_id}', event='order.addon_settle.provider',
             trace_id=trace_id, user_id=assignment.provider_id, account_id=assignment.provider_account_id,
             log_after_commit=True, coin_units_per_coin=units)
         if income:
-            hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
-                                 apply_without_hold=True, allow_precise_earnings_deposit=native)
+            if not native and units == COIN_HUNDREDTHS:
+                from wallet.notifier import notify_wallet_update
+
+                transaction.on_commit(lambda wallet=income.wallet: notify_wallet_update(wallet), robust=True)
+            else:
+                hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
+                                     apply_without_hold=True, allow_precise_earnings_deposit=native)
         from .models import OrderPointsRefundSettlement
         parent = ({'refund_settlement': settlement} if isinstance(settlement, OrderPointsRefundSettlement)
                   else {'order_settlement': settlement})

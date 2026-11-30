@@ -105,6 +105,8 @@ class OrderOrdinaryRefundAddonSettlementEvidence(models.Model):
     facts_hash = models.CharField(max_length=64)
     rounding_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT,
                                                 related_name='+', null=True, blank=True)
+    wallet_cutover = models.ForeignKey('wallet.WalletBookPause', on_delete=models.PROTECT,
+                                      related_name='+', null=True, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

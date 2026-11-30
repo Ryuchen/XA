@@ -4,6 +4,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from unittest import skipUnless
+from django.conf import settings
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase, APITransactionTestCase
@@ -518,7 +519,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 achievement_vip_disabled=False, concurrent_refund=False, expect_rejected=False,
                                 concurrent_addon_refund=False, addon_after_partial=False, addon_after_partial_gift=False,
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
-                                verify_handover_creation=None, funding_finance=None):
+                                verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1209,16 +1210,58 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                     with transaction.atomic():
                         verify_run(release)
                 report.refresh_from_db()
-                with patch('django.utils.timezone.now', return_value=report.submitted_at + timedelta(hours=77)):
+                if settlement_wallet_units == 100:
+                    from orders.models import OrderAddonSettlement
+                    from orders.settlement import SettlementError
+                    from users.models import EscortProfile
+                    from wallet.models import Transaction
+
+                    order = Order.objects.get(pk=order_id)
+                    first_due = report.submitted_at + timedelta(hours=order.service_freeze_hours, seconds=1)
+                    with (override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True),
+                          patch('django.utils.timezone.now', return_value=first_due)):
+                        with transaction.atomic():
+                            EscortProfile.objects.filter(account=second_account).update(deposit_mode='EARNINGS')
+                            with self.assertRaisesMessage(SettlementError, '跨单位普通退款及加购结算的现金押金待核对'):
+                                process_order(order_id)
+                            self.assertFalse(order.transactions.filter(tx_type='INCOME').exists())
+                            transaction.set_rollback(True)
+                        process_order(order_id)
+                    self.assertIsNone(Order.objects.get(pk=order_id).settled_at)
+                    first_credit = OrderAddonSettlement.objects.get(payment_id=addon_payment).income_transaction
+                    self.assertEqual((first_credit.amount, first_credit.coin_units_per_coin), (3200, 100))
+                    before = list(order.transactions.order_by('pk').values_list('pk', flat=True))
+                    with (transaction.atomic(), override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True,
+                                                                   REFUND_DEPOSIT_DEFICIT_ENABLED=True),
+                          patch('django.utils.timezone.now', return_value=first_due + timedelta(hours=4))):
+                        Transaction.objects.filter(pk=first_credit.pk).update(coin_units_per_coin=10,
+                            amount=first_credit.amount // 10, balance_before=first_credit.balance_before // 10,
+                            balance_after=first_credit.balance_after // 10)
+                        with self.assertRaisesMessage(SettlementError, '加购收益流水待核对'):
+                            process_order(order_id)
+                        self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', flat=True)), before)
+                        transaction.set_rollback(True)
+                with (override_settings(
+                        WALLET_BOOK_WRITE_GATE_ENABLED=settings.WALLET_BOOK_WRITE_GATE_ENABLED or settlement_wallet_units == 100,
+                        REFUND_DEPOSIT_DEFICIT_ENABLED=settings.REFUND_DEPOSIT_DEFICIT_ENABLED or settlement_wallet_units == 100),
+                      patch('django.utils.timezone.now', return_value=report.submitted_at + timedelta(hours=77))):
                     process_order(order_id)
                     process_order(order_id)
                     self.assertIsNotNone(Order.objects.get(pk=order_id).settled_at)
-                    self.assertEqual(get_wallet(user=self.provider, account=account).balance,
+                    from wallet.money import convert_coin_units
+
+                    def legacy_balance(user, wallet_account):
+                        wallet = get_wallet(user=user, account=wallet_account)
+                        self.assertEqual(wallet.coin_units_per_coin, settlement_wallet_units)
+                        return convert_coin_units(wallet.balance, settlement_wallet_units, 10)
+
+                    self.assertEqual(legacy_balance(self.provider, account),
                                      7000 if addon and not addon_on_affected else 7320 if pending_other_addon_refund else 7000 if addon_after_main else 8120 if mixed_addons else 7640 if multiple_addons else 7320 if handover else 7800)
                     if second:
-                        self.assertEqual(get_wallet(user=second, account=second_account).balance,
+                        self.assertEqual(legacy_balance(second, second_account),
                                          (6000 if addon_after_partial else 5600) if addon_after_main else 8800 if addon and not addon_on_affected else 5960 if pending_other_addon_refund else 5760 if handover_addon_refund else 6360 if mixed_addons else 6720 if multiple_addons else 6360 if handover else 8000)
-                    self.assertEqual(get_wallet(user=inviter_user, account=inviter).balance, 1800 if not second else 5700 if handover or addon_after_main or pending_other_addon_refund else 3800)
+                    self.assertEqual(legacy_balance(inviter_user, inviter),
+                                     1800 if not second else 5700 if handover or addon_after_main or pending_other_addon_refund else 3800)
                     if multiple_addons and not pending_other_addon_refund:
                         from orders.models import OrderAddonSettlement
                         self.assertEqual(sorted(OrderAddonSettlement.objects.filter(payment_id=addon_payment)
