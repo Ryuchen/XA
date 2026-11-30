@@ -6,6 +6,7 @@ from django.utils import timezone
 from django.db.models import CharField, Exists, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Cast, Concat
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
@@ -376,6 +377,53 @@ class VipUpgradeReviewSerializer(serializers.ModelSerializer):
         return issuance_policy(review.tier)['companion_quantity']
 
 
+VIP_THRESHOLD_FIELDS = ('consumption_threshold', 'recharge_threshold')
+
+
+class VipThresholdUnitChanged(APIException):
+    status_code = 409
+    default_code = 'WALLET_UNIT_CHANGED'
+    default_detail = '门店金额单位已变化，请重新读取会员门槛'
+
+
+class VipThresholdUnitUnavailable(APIException):
+    status_code = 503
+    default_code = 'WALLET_BOOK_READ_UNAVAILABLE'
+    default_detail = '门店金额单位暂不可核对，请稍后重新读取会员门槛'
+
+
+def current_vip_threshold_units():
+    from orders.amount_contract import order_amount_units
+
+    try:
+        return order_amount_units()
+    except ValueError as exc:
+        raise VipThresholdUnitUnavailable() from exc
+
+
+def canonical_vip_thresholds(data, units):
+    if not isinstance(data, Mapping) or not any(field in data for field in VIP_THRESHOLD_FIELDS):
+        return data
+    try:
+        submitted = submitted_coin_units(data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+    except ValueError as exc:
+        raise serializers.ValidationError({'coin_units_per_coin': str(exc)}) from exc
+    if submitted != units:
+        raise VipThresholdUnitChanged()
+    if units == LEGACY_COIN_UNITS:
+        return data
+    values = data.copy()
+    integer = serializers.IntegerField(min_value=0, max_value=coin_amount_limit(units))
+    for field in VIP_THRESHOLD_FIELDS:
+        if field in values:
+            raw = integer.run_validation(values[field])
+            try:
+                values[field] = convert_coin_units(raw, units, LEGACY_COIN_UNITS)
+            except ValueError as exc:
+                raise serializers.ValidationError({field: '会员消费门槛须能准确换算到人民币分'}) from exc
+    return values
+
+
 class TierSerializer(EntityNumberModelSerializer):
     name = serializers.CharField(source='boss_type.name', read_only=True)
     discount_rate = serializers.IntegerField(source='boss_type.discount_rate', read_only=True)
@@ -385,6 +433,20 @@ class TierSerializer(EntityNumberModelSerializer):
     class Meta:
         model = VipTier
         fields = '__all__'
+
+    def to_internal_value(self, data):
+        units = self.context.get('threshold_units', LEGACY_COIN_UNITS)
+        return super().to_internal_value(canonical_vip_thresholds(data, units))
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        units = self.context.get('threshold_units', LEGACY_COIN_UNITS)
+        if units != LEGACY_COIN_UNITS:
+            for field in VIP_THRESHOLD_FIELDS:
+                data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
+            data['coin_units_per_coin'] = units
+        return data
+
     def _binding(self, value, kind):
         if value is None or value == []:
             return []

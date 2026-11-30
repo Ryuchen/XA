@@ -20,7 +20,7 @@ import {
   Crown,
   Settings2,
 } from "@/components/ui/icons"
-import { coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, type CoinUnitsPerCoin } from "@xa/shared"
 import {
   CheckCircle2,
   Clock3,
@@ -70,7 +70,7 @@ import {
 } from "@/pages/Catalog"
 import { errorMessage, request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseRuleCoinAmount } from "@/lib/format"
 import { enumLabel } from "@/lib/labels"
 import OperationConfigFields from "@/components/OperationConfigFields"
 import PointsRedemptionConfig from "@/components/PointsRedemptionConfig"
@@ -1212,7 +1212,8 @@ function TiersPage() {
   const canConfigurePoints = typeof pointsConfig.data?.base_points_rate === "number"
   const auth = useAdminAuth()
   const review = useSourceReviewState("/admin/vip-tiers/")
-  const locked = list.loading || !!list.error || review.locked
+  const units = list.data?.coin_units_per_coin
+  const locked = list.loading || !!list.error || review.locked || (units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT)
   const [editing, setEditing] = useState<Row | null>(null)
   return (
     <DataPageState
@@ -1238,6 +1239,7 @@ function TiersPage() {
                     boss_type: null,
                     level: 1,
                     consumption_threshold: 0,
+                    coin_units_per_coin: units,
                     benefits: {},
                     upgrade_rewards: [],
                     companion_service_ids: [],
@@ -1274,7 +1276,7 @@ function TiersPage() {
                 key: "consumption_threshold",
                 label: "累计确认消费门槛",
                 render: (row) =>
-                  `${amountToXaCoin(row.consumption_threshold ?? row.recharge_threshold)} ${coinUnit()}`,
+                  `${amountToXaCoin(row.consumption_threshold ?? row.recharge_threshold, row.coin_units_per_coin)} ${coinUnit()}`,
               },
               {
                 key: "monthly_discount",
@@ -1417,9 +1419,10 @@ function TierEditor({
   onClose: () => void
   onSaved: () => void
 }) {
+  const units: CoinUnitsPerCoin = row.coin_units_per_coin ?? COIN_UNIT
   const [form, setForm] = useState<Row>({
     ...row,
-    threshold: amountToCoinNumber(row.consumption_threshold ?? row.recharge_threshold ?? 0),
+    threshold: amountToCoinNumber(row.consumption_threshold ?? row.recharge_threshold ?? 0, units),
     upgrade_rewards: [...(row.upgrade_rewards || [])],
   })
   const [initialDraft] = useState(() => JSON.stringify(form))
@@ -1431,8 +1434,11 @@ function TierEditor({
   const retiring = Boolean(row.id && row.active && !form.active)
   const reactivating = Boolean(row.id && !row.active && form.active)
   const creatingActive = Boolean(!row.id && form.active)
-  const thresholdValue = Math.round(Number(form.threshold) * 10)
-  const thresholdChanged = Boolean(row.id && thresholdValue !== Number(row.consumption_threshold ?? row.recharge_threshold))
+  const thresholdValue = parseRuleCoinAmount(form.threshold, units)
+  const originalThreshold = Number(row.consumption_threshold ?? row.recharge_threshold ?? 0)
+  const thresholdChanged = Boolean(row.id && thresholdValue !== originalThreshold)
+  const submitsThreshold = !row.id || thresholdChanged
+  const thresholdValid = !submitsThreshold || (thresholdValue !== undefined && thresholdValue > 0 && thresholdValue % (units / COIN_UNIT) === 0)
   const needsRecalculation = thresholdChanged || reactivating || creatingActive
   const couponSettingsValid = !canConfigureCouponTerms || [
     [form.monthly_coupon_count, 0, 32767], [form.monthly_discount, 1, 100], [form.season_discount, 0, 100],
@@ -1440,7 +1446,7 @@ function TierEditor({
   const tierData = {
     boss_type: form.boss_type,
     level: form.level,
-    consumption_threshold: thresholdValue,
+    ...(submitsThreshold ? { consumption_threshold: thresholdValue, coin_units_per_coin: units } : {}),
     benefits: form.benefits || {},
     upgrade_rewards: form.upgrade_rewards,
     companion_service_ids: form.companion_service_ids || [],
@@ -1465,15 +1471,15 @@ function TierEditor({
     let current = true
     setRecalculation(null)
     setRecalculationError("")
-    if (needsRecalculation && canRecalculateThreshold && !retiring && !(reactivating && thresholdChanged) && Number.isInteger(thresholdValue) && thresholdValue > 0 && (!creatingActive || !!form.boss_type)) {
-      const data = creatingActive ? JSON.parse(creationPayload) : reactivating ? { active: true } : { consumption_threshold: thresholdValue }
+    if (needsRecalculation && canRecalculateThreshold && !retiring && !(reactivating && thresholdChanged) && thresholdValid && (!creatingActive || !!form.boss_type)) {
+      const data = creatingActive ? JSON.parse(creationPayload) : reactivating ? { active: true } : { consumption_threshold: thresholdValue, coin_units_per_coin: units }
       const url = creatingActive ? "/vip-tiers/creation-preview/" : `/vip-tiers/${row.id}/recalculation-preview/`
       request({ url, method: "POST", data })
         .then((result) => { if (current) setRecalculation(result.data) })
         .catch((error) => { if (current) setRecalculationError(errorMessage(error)) })
     }
     return () => { current = false }
-  }, [needsRecalculation, thresholdChanged, reactivating, creatingActive, creationPayload, canRecalculateThreshold, retiring, row.id, thresholdValue, form.boss_type])
+  }, [needsRecalculation, thresholdChanged, reactivating, creatingActive, creationPayload, canRecalculateThreshold, retiring, row.id, thresholdValue, thresholdValid, units, form.boss_type])
   const availability = (key: string) => (ready: boolean) =>
     setOptionReady((old) =>
       old[key] === ready ? old : { ...old, [key]: ready }
@@ -1485,7 +1491,7 @@ function TierEditor({
       contentClassName="sm:max-w-4xl"
       confirmDiscard
       readOnly={locked}
-      disabled={!couponSettingsValid || Object.values(optionReady).some((ready) => !ready) || (retiring && (!canRetireSafely || !retirement)) ||
+      disabled={!thresholdValid || !couponSettingsValid || Object.values(optionReady).some((ready) => !ready) || (retiring && (!canRetireSafely || !retirement)) ||
         (needsRecalculation && (!canRecalculateThreshold || !recalculation?.executable || !recalculation?.token || (reactivating && thresholdChanged)))}
       description="按本店配置等级权益，服务绑定必须符合权益类型。"
       onClose={onClose}
@@ -1512,7 +1518,7 @@ function TierEditor({
           : "正在核对受影响的老板和已发券…")}
       </p>}
       {needsRecalculation && !retiring && <p className="rounded border p-3 text-sm" role="status">
-        {creatingActive && (!form.boss_type || thresholdValue <= 0) ? "请选择老板分级并填写消费门槛后核对影响。" : reactivating && thresholdChanged ? "启用等级前请先单独保存门槛修改。" : !canRecalculateThreshold ? "等级变更后的会员重算尚未就绪，暂不能保存此修改。" : recalculationError || (recalculation
+        {creatingActive && (!form.boss_type || !thresholdValid) ? "请选择老板分级并填写消费门槛后核对影响。" : reactivating && thresholdChanged ? "启用等级前请先单独保存门槛修改。" : !canRecalculateThreshold ? "等级变更后的会员重算尚未就绪，暂不能保存此修改。" : recalculationError || (recalculation
           ? recalculation.executable
             ? recalculation.deferred
               ? `${recalculation.notice}本次修改预计影响 ${recalculation.affected_count} 位老板，最终以重新启用时的核对为准。`
@@ -1545,7 +1551,7 @@ function TierEditor({
             key: "vip-threshold",
             label: coinText("累计确认消费门槛（浪花）"),
             type: "number",
-            min: 0.1,
+            min: row.id && originalThreshold === 0 ? 0 : 0.1,
             step: 0.1,
           }}
           value={form.threshold}

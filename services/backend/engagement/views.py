@@ -76,7 +76,7 @@ def member_data(account):
         'birthday_public': profile.birthday_public, 'selected_tags': selected,
         'tags': tags, 'display_tags': preferred or tags[:3], 'recharge_amount': recharge,
         'recharge_coin_units_per_coin': units,
-        'consumption_amount': consumption, 'upgrade_basis':'CONFIRMED_CONSUMPTION',
+        'consumption_amount': consumption, 'consumption_currency_unit': 'CNY_FEN', 'upgrade_basis':'CONFIRMED_CONSUMPTION',
         'business_cycle': account.business_cycle,
         'pending_consumption_amount': with_net_amount(Order.objects.filter(customer_account=account,business_cycle=account.business_cycle,
             status='COMPLETED',payment_status__in=['PAID','PARTIALLY_REFUNDED'],is_gift_snapshot=False,

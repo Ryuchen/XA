@@ -56,6 +56,55 @@ class VipThresholdChangeTest(APITestCase):
     def change(self, threshold, token):
         return self.client.patch(self.url, {'consumption_threshold': threshold, 'recalculation_token': token}, format='json')
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_precise_admin_threshold_preview_and_apply_use_the_original_growth_unit(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
+        self.high.recharge_threshold = 9000
+        self.high.save(update_fields=['recharge_threshold'])
+        self.confirmation.amount = 1000
+        self.confirmation.save(update_fields=['amount'])
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        result = self.client.get(self.url)
+        self.assertEqual(result.status_code, 200, result.data)
+        tier = result.data['data']
+        self.assertEqual((tier.get('coin_units_per_coin'), tier['consumption_threshold'], tier['recharge_threshold']),
+                         (100, 90000, 90000))
+
+        stale = self.client.post(self.url + 'recalculation-preview/', {'consumption_threshold': 900}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        same = self.client.post(self.url + 'recalculation-preview/', {
+            'consumption_threshold': 90000, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual((same.status_code, same.data['data']['executable']), (200, False))
+        tail = self.client.post(self.url + 'recalculation-preview/', {
+            'consumption_threshold': 9001, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(tail.status_code, 400, tail.data)
+        terms = {'consumption_threshold': 9000, 'coin_units_per_coin': 100}
+        preview = self.client.post(self.url + 'recalculation-preview/', terms, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertTrue(preview.data['data']['executable'])
+        applied = self.client.patch(self.url, {**terms, 'recalculation_token': preview.data['data']['token']}, format='json')
+        self.assertEqual(applied.status_code, 200, applied.data)
+        self.assertEqual(applied.data['data']['consumption_threshold'], 9000)
+        self.account.refresh_from_db()
+        self.high.refresh_from_db()
+        self.assertEqual((self.high.recharge_threshold, self.account.boss_type_id), (900, self.high.boss_type_id))
+        self.assertEqual(MemberBenefitGrant.objects.filter(account=self.account, tier=self.high).count(), 1)
+        self.monthly.refresh_from_db()
+        self.assertTrue(self.monthly.vip_terms_locked_by_downgrade)
+        buyer = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+        profile = buyer.get('/api/club/me/').data['data']
+        self.assertEqual((profile['consumption_currency_unit'], profile['consumption_amount'],
+                          profile['vip']['consumption_threshold']), ('CNY_FEN', 1000, 900))
+
+    def test_vip_switch_waits_for_the_wallet_book_gate(self):
+        from wallet.book_write_gate import WalletBookWritePaused
+
+        with patch('wallet.book_write_gate.admit_wallet_write', side_effect=WalletBookWritePaused):
+            response = self.client.put('/api/admin/club-config/', {'vip_enabled': False}, format='json')
+        self.assertEqual((response.status_code, response.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+        self.assertTrue(config().vip_enabled)
+
     @skipUnless(os.environ.get('XA_VIP_BENEFIT_FORMAL') == '1',
                 'VIP 门槛调整与升级权益配额发放属 VIP 权益正式契约深水区（18-盘点 VIP 等级停用和门槛调整待联调）；最终联调启用')
     def test_recalculate_upgrade_issues_new_rights_and_preserves_old_monthly_terms(self):

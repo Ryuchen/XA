@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from stores.db import transaction
 from django.conf import settings
 from django.db.models import Q
@@ -17,7 +19,8 @@ from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, Lot
     MemberProfile, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
 from .serializers import (BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
     ClaimSerializer, ConfigSerializer, ContentSerializer, PackageSerializer, RewardSerializer,
-    TierSerializer, VipUpgradeReviewSerializer, GiftBenefitSerializer, with_claim_return_status)
+    TierSerializer, VipUpgradeReviewSerializer, GiftBenefitSerializer, canonical_vip_thresholds,
+    current_vip_threshold_units, with_claim_return_status)
 from .services import (ClaimDetailsChanged, ClaimReceiptReview, ClaimStatusChanged, ClaimTermsChanged,
                        config, process_claim, record_external_points, validate_campaign)
 from .provider_entitlement_lifecycle import staff_provider_claim_edit, staff_provider_naming_edit
@@ -419,7 +422,15 @@ def _vip_recalculation_available():
     return resume_guard_available()
 
 
-class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
+def _confirm_vip_editor(account):
+    if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        actor = ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.STAFF,
+            business_cycle=account.business_cycle).first()
+        if 'engagement:edit' not in get_account_permissions(actor):
+            raise PermissionDenied('本店会员等级配置权限已变化，请重新登录核对')
+
+
+class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     queryset = VipTier.objects.select_related('boss_type').all()
     serializer_class = TierSerializer
     default_perm = 'engagement:view'
@@ -429,6 +440,21 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
     required_perms['creation_preview'] = 'engagement:edit'
     required_perms['reorder_preview'] = 'engagement:edit'
     required_perms['reorder'] = 'engagement:edit'
+
+    def _threshold_units(self):
+        if not hasattr(self, '_current_tier_units'):
+            self._current_tier_units = current_vip_threshold_units()
+        return self._current_tier_units
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), 'threshold_units': self._threshold_units()}
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if response.data.get('code') == 0:
+            response.data['data']['coin_units_per_coin'] = self._threshold_units()
+        return response
+
     def _lock_vip_config(self):
         from .models import ClubOperationConfig
         config()
@@ -447,7 +473,11 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
     @api_lock_conflict
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        from django.conf import settings
+        from wallet.book_write_gate import admit_wallet_write
+
+        if not isinstance(request.data, Mapping):
+            raise serializers.ValidationError('请提供等级配置对象')
+        admit_wallet_write()
         self._recalculation_locked_accounts = None
         self._empty_vip_setup_scope = (not _vip_recalculation_available()
                                        and _lock_empty_vip_setup_scope())
@@ -457,19 +487,25 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
             from .vip_threshold_change import lock_all_boss_wallets
             self._recalculation_locked_accounts = lock_all_boss_wallets()
         self._lock_vip_config()
+        _confirm_vip_editor(request.account)
         return super().create(request, *args, **kwargs)
 
     @api_lock_conflict
     @transaction.atomic
     def update(self, request, *args, **kwargs):
-        from django.conf import settings
+        from wallet.book_write_gate import admit_wallet_write
+
+        if not isinstance(request.data, Mapping):
+            raise serializers.ValidationError('请提供等级配置对象')
+        admit_wallet_write()
         self._recalculation_locked_accounts = None
         self._empty_vip_setup_scope = (not _vip_recalculation_available()
                                        and _lock_empty_vip_setup_scope())
         if _vip_recalculation_available():
             old = VipTier.objects.filter(pk=kwargs.get('pk')).values('recharge_threshold', 'active', 'level').first()
-            has_threshold = 'consumption_threshold' in request.data or 'recharge_threshold' in request.data
-            proposed = request.data.get('consumption_threshold', request.data.get('recharge_threshold'))
+            values = canonical_vip_thresholds(request.data, self._threshold_units())
+            has_threshold = 'consumption_threshold' in values or 'recharge_threshold' in values
+            proposed = values.get('consumption_threshold', values.get('recharge_threshold'))
             needs_wallets = (has_threshold and (type(proposed) is not int or not old or proposed != old['recharge_threshold']))
             needs_wallets |= bool(old and old['active'] != request.data.get('active', old['active']))
             if 'level' in request.data:
@@ -482,6 +518,7 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
                 self._recalculation_locked_accounts = lock_all_boss_wallets()
         self._lock_vip_config()
         self._lock_tier_types(request, kwargs.get('pk'))
+        _confirm_vip_editor(request.account)
         return super().update(request, *args, **kwargs)
 
     @api_lock_conflict
@@ -667,15 +704,17 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
     @action(detail=False, methods=['post'], url_path='reorder')
     @transaction.atomic
     def reorder(self, request):
-        from django.conf import settings
+        from wallet.book_write_gate import admit_wallet_write
         from .vip_transition import resume_guard_available as transition_guard_available
         if not _vip_recalculation_available() or not transition_guard_available():
             raise serializers.ValidationError('等级顺序重算尚未开放')
+        admit_wallet_write()
         from club_accounts.license_quota import lock_category
         lock_category('BOSS')
         from .vip_threshold_change import lock_all_boss_wallets
         accounts = lock_all_boss_wallets()
         self._lock_vip_config()
+        _confirm_vip_editor(request.account)
         from .vip_reorder import apply
         result = apply(request.data.get('mapping'), request.data.get('recalculation_token'), request, accounts)
         from .notifier import notify_vip_config_changed
@@ -685,7 +724,6 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
     @action(detail=True, methods=['post'], url_path='recalculation-preview')
     def recalculation_preview(self, request, pk=None):
         """Advisory impact only; it does not authorize or apply the change."""
-        from collections.abc import Mapping
         from dataclasses import replace
         from .models import ClubOperationConfig
         from .vip_recalculation_plan import plan_changes, read_store_snapshot
@@ -693,7 +731,8 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
         if not isinstance(request.data, Mapping):
             raise serializers.ValidationError('请提供等级配置对象')
-        if set(request.data) - {'consumption_threshold', 'level', 'active'}:
+        changes_requested = set(request.data) - {'coin_units_per_coin'}
+        if changes_requested - {'consumption_threshold', 'level', 'active'}:
             raise serializers.ValidationError('只能预览等级、消费门槛或启用状态')
         tier = self.get_object()
         serializer = self.get_serializer(tier, data=request.data, partial=True)
@@ -722,7 +761,7 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
             'notice': notice}
         from django.conf import settings
         if (_vip_recalculation_available() and transition_guard_available() and
-                set(request.data) == {'consumption_threshold'} and
+                changes_requested == {'consumption_threshold'} and
                 changes.get('recharge_threshold') != tier.recharge_threshold):
             from .vip_threshold_change import preview
             result.update(preview(tier, changes['recharge_threshold']))
@@ -730,14 +769,14 @@ class TierViewSet(EnvelopeViewSetMixin, ModelViewSet):
                           notice='VIP 停用中，门槛变更将在重新启用时统一重算。' if not operation.vip_enabled
                                  else '保存后立即重算本店会员并按新达等级发放权益。')
         elif (_vip_recalculation_available() and transition_guard_available() and
-              set(request.data) == {'level'} and changes.get('level') != tier.level):
+              changes_requested == {'level'} and changes.get('level') != tier.level):
             from .vip_threshold_change import preview
             result.update(preview(tier, tier.recharge_threshold, new_level=changes['level']))
             result.update(executable=True, deferred=not operation.vip_enabled,
                           notice='VIP 停用中，等级顺序将在重新启用时统一重算。' if not operation.vip_enabled
                                  else '保存后立即按新顺序重算本店会员。')
         elif (_vip_recalculation_available() and transition_guard_available() and
-              set(request.data) == {'active'} and changes.get('active') is True and not tier.active):
+              changes_requested == {'active'} and changes.get('active') is True and not tier.active):
             if not tier.boss_type.is_active:
                 raise serializers.ValidationError('请先启用该等级关联的老板分级')
             from .vip_threshold_change import preview
@@ -918,10 +957,15 @@ class OperationConfigView(APIView):
                                 'epoch': deferred.epoch} if deferred else None
         return Response({'code': 0, 'data': data})
     def put(self, request):
-        from django.conf import settings
+        from wallet.book_write_gate import admit_wallet_write
         from .models import ClubOperationConfig
         from .vip_transition import freeze_existing_vip_terms, transition_guard_available, transition_guard_enabled
+        if not isinstance(request.data, Mapping):
+            raise serializers.ValidationError('请提供运营配置对象')
+        changes_vip_switch = 'vip_enabled' in request.data
         with transaction.atomic():
+            if changes_vip_switch:
+                admit_wallet_write()
             locked_accounts = None
             if request.data.get('vip_enabled') is True:
                 # Account admission and retirement take this lock before a
@@ -934,6 +978,8 @@ class OperationConfigView(APIView):
                     locked_accounts = lock_all_boss_wallets()
             config()
             current = ClubOperationConfig.objects.select_for_update().get(pk=1)
+            if changes_vip_switch:
+                _confirm_vip_editor(request.account)
             serializer = ConfigSerializer(current, data=request.data, partial=True)
             serializer.is_valid(raise_exception=True)
             if not current.vip_enabled and serializer.validated_data.get('vip_enabled') is True:

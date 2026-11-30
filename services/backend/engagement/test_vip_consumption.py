@@ -129,13 +129,17 @@ class ConsumptionVipConcurrencyTests(TransactionTestCase):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
         from django.db import close_old_connections, connections
+        from stores.context import current_store, store_context
         barrier = Barrier(2)
+        store = current_store()
+        self.assertIsNotNone(store)
 
         def worker(index):
             close_old_connections()
             try:
-                barrier.wait(timeout=10)
-                return callback(index)
+                with store_context(store):
+                    barrier.wait(timeout=10)
+                    return callback(index)
             finally:
                 connections.close_all()
 

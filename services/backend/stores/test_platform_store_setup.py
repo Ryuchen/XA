@@ -266,6 +266,60 @@ class PlatformSetupTests(TransactionTestCase):
         with store_context(self.original):
             self.assertFalse(RechargePackage.objects.filter(amount=13500).exists())
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_platform_vip_thresholds_follow_the_target_store_unit(self):
+        from django.db import connections
+        from engagement.models import ClubOperationConfig, VipTier
+        from orders.tests.factories import make_boss_type
+        from wallet.models import WALLET_COIN_UNITS_KEY, WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        route = self.url + '/membership/vip-tier'
+        with store_context(self.branch):
+            ClubOperationConfig.objects.get_or_create(pk=1)
+            boss_type = make_boss_type()
+        legacy = self.client.get(self.url).data['data']['membership']
+        if settings.ISOLATED_CONTROL_PLANE and connections[self.branch.database_alias].vendor == 'mysql':
+            self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True))
+            pause_id = 'platform-vip-threshold-cutover'
+            with store_context(self.branch):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes(pause_id))
+            paused = self.client.put(route, {'version': legacy['version'], 'id': None, 'configuration': {
+                'boss_type': boss_type.pk, 'level': 5, 'consumption_threshold': 1230, 'active': False,
+            }}, format='json')
+            self.assertEqual((paused.status_code, paused.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            for kind, configuration in (('vip-switch', {'vip_enabled': False}), ('vip-reorder', {'mapping': []})):
+                held = self.client.put(self.url + f'/membership/{kind}', {
+                    'version': legacy['version'], 'id': None, 'configuration': configuration,
+                }, format='json')
+                self.assertEqual((held.status_code, held.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'))
+            with store_context(self.branch):
+                self.assertFalse(VipTier.objects.filter(boss_type=boss_type).exists())
+                self.assertTrue(ClubOperationConfig.objects.get(pk=1).vip_enabled)
+                self.assertTrue(convert_live_wallets(pause_request_id=pause_id)['changed'])
+                self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+        else:
+            with store_context(self.branch):
+                SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        current = self.client.get(self.url).data['data']['membership']
+        self.assertEqual(current['vip_threshold_coin_units_per_coin'], 100)
+        body = {'version': current['version'], 'id': None, 'configuration': {
+            'boss_type': boss_type.pk, 'level': 5, 'consumption_threshold': 12300,
+            'coin_units_per_coin': 100, 'active': False,
+        }}
+        stale = self.client.put(route, {**body, 'version': legacy['version']}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'CONFIG_CHANGED'))
+        saved = self.client.put(route, body, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        row_id = saved.data['data']['id']
+        row = next(row for row in saved.data['data']['vip_tiers'] if row['id'] == row_id)
+        self.assertEqual((row['consumption_threshold'], row['coin_units_per_coin']), (12300, 100))
+        with store_context(self.branch):
+            self.assertEqual(VipTier.objects.get(pk=row_id).recharge_threshold, 1230)
+        with store_context(self.original):
+            self.assertFalse(VipTier.objects.filter(level=5, recharge_threshold=1230).exists())
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_reservation_deadlines_are_store_local_visible_and_audited(self):
