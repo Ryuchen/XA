@@ -8,6 +8,7 @@ from console.serializers import AdminCreateEscortSerializer
 from orders.models import GameCategory, ServiceFavorite
 from orders.tests.factories import make_console_user, make_provider, make_user, make_service, make_service_category
 from users.models import EscortLevel
+from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
@@ -115,6 +116,24 @@ class CatalogLinkTests(APITestCase):
         self.assertEqual(rows[1]['items'][0]['price_unit'], '小时')
         self.assertIn('required_level_name', rows[1]['items'][0])
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_provider_skill_options_use_the_current_catalog_amount_unit(self):
+        self.profile.service_items.add(self.service)
+        self.login(self.provider)
+        url = '/api/users/escorts/skill-options/'
+        legacy = self.client.get(url).data['data'][0]['items'][0]
+        self.assertEqual(legacy['price'], self.service.price)
+        self.assertNotIn('coin_units_per_coin', legacy)
+
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        result = self.client.get(url)
+        self.assertEqual(result.status_code, 200, result.data)
+        item = result.data['data'][0]['items'][0]
+        self.assertEqual(item, {**legacy, 'price': self.service.price * 10, 'coin_units_per_coin': 100})
+        saved = self.client.patch('/api/users/escorts/me/', {'service_items': [item['id']]}, format='json')
+        self.assertEqual(saved.data['data']['service_item_ids'], [self.service.pk])
+        self.assertEqual(type(self.service).objects.get(pk=self.service.pk).price, legacy['price'])
+
     def test_reassigning_service_updates_provider_game_membership(self):
         self.profile.service_items.add(self.service)
         self.profile.game_categories.add(self.game)
@@ -126,20 +145,32 @@ class CatalogLinkTests(APITestCase):
 
     def test_pending_pool_and_grab_share_skill_guard(self):
         from datetime import timedelta
+        from tempfile import TemporaryDirectory
         from django.utils import timezone
         from orders.tests.factories import make_order
         from orders.models import Order
+        from users.test_voice_recordings import audio_file
         order = make_order(self.boss, service=self.service, customer_account=self.accounts[self.boss.pk],
-            payment_status=Order.PaymentStatus.PAID)
-        Order.objects.filter(pk=order.pk).update(created_at=timezone.now() - timedelta(hours=1))
+            payment_status=Order.PaymentStatus.PAID, requires_boss_selection=True,
+            pool_entered_at=timezone.now() - timedelta(hours=1))
         self.login(self.provider)
         result = self.client.get('/api/orders/orders/', {'status': 'pending'})
         self.assertNotIn(order.pk, [row['id'] for row in result.data['data']])
         result = self.client.post(f'/api/orders/orders/{order.pk}/grab/', {}, format='json')
-        self.assertNotEqual(result.data['code'], 0)
+        self.assertEqual(result.data['code'], 400, result.data)
+        self.assertIn('技能', result.data['msg'])
         self.profile.service_items.add(self.service)
         result = self.client.get('/api/orders/orders/', {'status': 'pending'})
         self.assertIn(order.pk, [row['id'] for row in result.data['data']])
+        media = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
+        recording = self.client.post('/api/users/recordings/', {'audio': audio_file(), 'title': '本人技能试音',
+            'client_request_id': 'catalog-skill-audition'}, format='multipart')
+        self.assertEqual(recording.data['code'], 0, recording.data)
+        result = self.client.post(f'/api/orders/orders/{order.pk}/grab/', {
+            'recording_id': recording.data['data']['id'],
+        }, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
 
     def test_category_counts_filter_and_delete_guard(self):
         self.profile.game_categories.add(self.game)

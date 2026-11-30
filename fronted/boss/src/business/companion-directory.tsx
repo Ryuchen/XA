@@ -95,8 +95,8 @@ export function DirectoryCard({ item, to, activeVoiceId, onVoiceChange }: { item
       <span className="boss-directory-games">{(item.game_category_names || []).join("、")}</span>
     </div>
     <div className="boss-companion-prices">
-      <div><small>本月接单额</small><strong>{item.monthly_order_amount != null ? <>{money(item.monthly_order_amount)} <small>{coinUnit()}</small></> : "—"}</strong></div>
-      <div className="right"><small>参考时价</small><strong className="boss-link-color">{item.hasReferenceHourlyPrice ? <>{money(item.pricePerHour)} <small>{coinUnit()}/小时</small></> : "详询"}</strong></div>
+      <div><small>本月接单额</small><strong>{item.monthly_order_amount != null ? <>{money(item.monthly_order_amount, item.coin_units_per_coin)} <small>{coinUnit()}</small></> : "—"}</strong></div>
+      <div className="right"><small>参考时价</small><strong className="boss-link-color">{item.hasReferenceHourlyPrice ? <>{money(item.pricePerHour, item.coin_units_per_coin)} <small>{coinUnit()}/小时</small></> : "详询"}</strong></div>
     </div>
   </article>
 }

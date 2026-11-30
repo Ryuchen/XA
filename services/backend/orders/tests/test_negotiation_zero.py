@@ -47,6 +47,25 @@ class ZeroNegotiationPreparationTests(APITestCase):
         share = receipt.shares.get()
         self.assertEqual((share.original_income, share.retained_income, share.burden), (4000, 4000, 0))
 
+    @override_settings(NEGOTIATION_ZERO_EXECUTION_ENABLED=True)
+    def test_original_amount_read_rejects_damaged_followup_without_locking_it(self):
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+        from orders.grab_refunded_facts import zero_refund_terminations
+        from orders.models import OrdinaryTransferFollowupRound
+        from orders.negotiation_zero import terminate_zero_internal
+
+        if transaction.get_connection().vendor != 'mysql':
+            self.skipTest('MySQL is required to observe row lock SQL')
+        case, proposal = self.accepted(amount=0)
+        receipt = terminate_zero_internal(case.pk, proposal.pk, operator=self.operator_account,
+                                          legacy_operator=self.operator, request_id='zero-before-read')
+        OrdinaryTransferFollowupRound.objects.create(order=self.order, previous=receipt, execution=receipt,
+            proposal=proposal, sequence=1, facts={}, facts_hash='damaged')
+        with CaptureQueriesContext(transaction.get_connection()) as queries:
+            self.assertEqual(zero_refund_terminations([self.order.pk], as_of=timezone.now()), {})
+        self.assertFalse(any('FOR UPDATE' in entry['sql'].upper() for entry in queries.captured_queries))
+
     def test_changed_receipt_or_request_cannot_be_replayed(self):
         case, proposal = self.accepted(amount=0)
         receipt = self.apply(case, proposal)

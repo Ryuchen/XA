@@ -210,12 +210,12 @@ def apply_zero(case_id, proposal_id, *, operator, legacy_operator, request_id):
     return receipt
 
 
-def verify_zero_termination(execution):
+def verify_zero_termination(execution, *, lock=True):
     """Verify scoped termination, marker and its single business audit."""
     from .models import OrdinaryTransferFollowupRound
     if OrdinaryTransferFollowupRound.objects.filter(execution=execution).exists():
         from .ordinary_transfer_followup_zero import verify_termination
-        return verify_termination(execution)
+        return verify_termination(execution, lock=lock)
     from console.models import AdminAuditLog
     if not execution.termination_processed_at or execution.termination_processed_at < execution.accepted_at:
         raise ValidationError('零退款协商终止记录待核对')

@@ -414,7 +414,7 @@ class EscortProfile(models.Model):
     def order_acceptance_error(self, service=None, *, club_rules_enabled=None, provider_gender="ANY", allow_refund_recovery=False,
                                refund_recovery_order_id=None, deposit_required_override=None, reservation_confirmed_at=None,
                                lock_refund_recovery=False, require_current_schedule=True, refund_deficits=None,
-                               recovery_offer_read=None):
+                               recovery_offer_read=None, roster_recruitment_error=None):
         """老板指定、客服派单和抢单共用准入；BUSY 不替代并发名额校验。"""
         account = self.account if self.account_id else None
         if (account and (not account.is_active or not account.can_login)) or not self.user.is_active:
@@ -426,8 +426,10 @@ class EscortProfile(models.Model):
         if account and not account.license_membership_active and reservation_confirmed_at is None:
             return '陪玩已退出门店，请重新入驻后接单'
         if account and reservation_confirmed_at is None:
-            from .recruitment_eligibility import recruitment_acceptance_error
-            reason = recruitment_acceptance_error(account)
+            reason = roster_recruitment_error
+            if reason is None:
+                from .recruitment_eligibility import recruitment_acceptance_error
+                reason = recruitment_acceptance_error(account)
             if reason:
                 return reason
         if not self.is_verified:

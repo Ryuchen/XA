@@ -53,7 +53,7 @@ def facts(order, *, as_of):
                 verify_termination_evidence(execution)
                 refunds_seen.add(execution.refund_id)
             elif execution.pk == first_zero_id:
-                verify_zero_termination(execution)
+                verify_zero_termination(execution, lock=False)
                 from copy import copy
                 from .negotiation_execution import _allocation_hash
                 from .negotiation_proposals import _decisions, _verified

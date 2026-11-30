@@ -39,7 +39,7 @@ export function ProviderPickerCard({
         <small>{item.gender === "MALE" ? "男陪" : item.gender === "FEMALE" ? "女陪" : ""}</small>
       </span>
       <span className="boss-picker-card-level">{item.level_name || item.rank || "查看接单资格"}</span>
-      {item.monthly_order_amount != null && <span className="boss-picker-monthly"><small>本月接单额</small><strong>{money(item.monthly_order_amount)} <small>{coinUnit()}</small></strong></span>}
+      {item.monthly_order_amount != null && <span className="boss-picker-monthly"><small>本月接单额</small><strong>{money(item.monthly_order_amount, item.coin_units_per_coin)} <small>{coinUnit()}</small></strong></span>}
       {!item.can_order && <span className="boss-picker-unavailable">{item.order_unavailable_reason || "暂不可约"}</span>}
     </button>
     {item.voice_card_url && <audio className="boss-picker-audio" controls preload="none" src={item.voice_card_url} aria-label={name + "的语音介绍"} />}

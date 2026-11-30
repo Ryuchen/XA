@@ -270,10 +270,15 @@ class ProviderRegistrationTests(APITestCase):
         with override_settings(PROVIDER_WECHAT_GATE_ENABLED=False):
             self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), '')
             validate_reservation_provider_availability(profile)
+            directory_url = f'/api/users/escorts/{account.pk}/'
+            self.assertTrue(self.client.get(directory_url).data['data']['can_order'])
             ClubAccount.objects.filter(pk=account.pk).update(business_cycle=account.business_cycle + 1)
             profile.refresh_from_db()
             reason = '本店招聘录取凭证待核对，请完成当前周期录取'
             self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), reason)
+            detail = self.client.get(directory_url).data['data']
+            self.assertFalse(detail['can_order'])
+            self.assertEqual(detail['order_unavailable_reason'], reason)
             with self.assertRaisesMessage(ReservationError, reason):
                 validate_reservation_provider_availability(profile)
             self.assertEqual(profile.order_acceptance_error(reservation_confirmed_at=time,

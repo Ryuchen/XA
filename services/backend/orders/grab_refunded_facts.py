@@ -168,7 +168,7 @@ def zero_refund_terminations(order_ids, *, as_of):
         try:
             _verified(episode, proposal)
             _decisions(episode, proposal)
-            verify_zero_termination(execution)
+            verify_zero_termination(execution, lock=False)
             terms = {item['account_id']: item for item in proposal.provider_terms}
             if (proposal.status != 'ACCEPTED' or proposal.refund_units != 0 or proposal.case.order_id != order.pk
                     or execution.terms_hash != proposal.terms_hash or execution.accepted_at != proposal.accepted_at

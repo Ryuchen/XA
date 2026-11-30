@@ -13,7 +13,8 @@ from orders.models import (GameCategory, Order, OrderProvider, OrderRefund,
                            OrderOriginalAttribution, OrderParticipationSegment)
 from orders.tests.factories import make_order, make_provider, make_service, make_service_category, make_user
 from users.companion_picker import companion_service_amounts, recent_service_amounts
-from users.models import EscortLevel, EscortProfile, EscortSchedule
+from users.models import EscortLevel, EscortProfile, EscortSchedule, ProviderQualification
+from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
 
 
 @override_settings(KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
@@ -253,3 +254,29 @@ class CompanionPickerTest(APITestCase):
         self.assertEqual(self.rows()[0]['monthly_order_amount'], 3210)
         Order.objects.filter(pk=order.pk).update(payment_status='REFUNDED')
         self.assertIsNone(self.rows()[0]['monthly_order_amount'])
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_directory_detail_and_picker_preserve_amounts_in_the_current_wallet_unit(self):
+        profile = self.provider(price_per_hour=205, recommendation_slot=1)
+        game = GameCategory.objects.create(name='资料时价游戏')
+        qualification = ProviderQualification.objects.create(profile=profile, game_category=game,
+            provider_kind='GUARD', platform='PC', security_level='CONFIDENTIAL', grade='LEGEND', price_per_hour=215)
+        order = self.order(profile, 3210)
+        legacy = self.rows()[0]
+        self.assertEqual((legacy['pricePerHour'], legacy['monthly_order_amount']), (215, 3210))
+        self.assertNotIn('coin_units_per_coin', legacy)
+
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        detail_url = f'/api/users/escorts/{profile.account_id}/'
+        for row in (
+            self.rows()[0], self.client.get('/api/users/escorts/', {'directory': 1}).data['data'][0],
+            self.client.get(detail_url).data['data'],
+            self.client.get('/api/users/escorts/', {'shortcuts': 1}).data['data']['recommended'][0],
+        ):
+            self.assertEqual((row['pricePerHour'], row['monthly_order_amount'], row['coin_units_per_coin']),
+                             (2150, 32100, 100))
+            self.assertEqual(row['qualifications'][0]['price_per_hour'], 2150)
+        Order.objects.filter(pk=order.pk).update(payment_status='REFUNDED')
+        self.assertIsNone(self.client.get(detail_url).data['data']['monthly_order_amount'])
+        qualification.refresh_from_db()
+        self.assertEqual(qualification.price_per_hour, 215)

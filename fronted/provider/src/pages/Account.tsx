@@ -1176,6 +1176,7 @@ type Skill = {
   id: number
   name: string
   price: number
+  coin_units_per_coin?: CoinUnitsPerCoin
   price_unit: string
   required_level_name: string
   platform: string
@@ -1465,7 +1466,7 @@ export function SkillsPage() {
                       </span>
                     </span>
                     <span className="shrink-0 text-right text-xs font-medium">
-                      {money(row.price)} {coinText(" 浪花/")}{row.price_unit || "份"}
+                      {money(row.price, row.coin_units_per_coin)} {coinText(" 浪花/")}{row.price_unit || "份"}
                     </span>
                   </label>
                 ))}

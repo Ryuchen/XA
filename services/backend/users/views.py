@@ -390,7 +390,10 @@ class EscortProfileListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, provider_id=None):
-        account = resolve_club_account(request)
+        return self._get(request, resolve_club_account(request), provider_id)
+
+    @wallet_book_read
+    def _get(self, request, account, provider_id):
         game = request.query_params.get('game', '').strip()
         game_category_id = request.query_params.get('game_category', '').strip()
         service_item_id = request.query_params.get('service_item', '').strip()
@@ -541,6 +544,10 @@ class EscortProfileListView(APIView):
                 eligible_variants = [service]
         from stores.context import current_store
         from stores.display import provider_display_name
+        from .recruitment_eligibility import roster_recruitment_errors
+
+        profiles = list(profiles)
+        recruitment_errors = roster_recruitment_errors([p.account for p in profiles])
         store = current_store()
         store_prefix = getattr(store, 'provider_name_prefix', '') if store else ''
         data = []
@@ -553,7 +560,8 @@ class EscortProfileListView(APIView):
             acceptance_error = p.order_acceptance_error(service, provider_gender=gender,
                                                        deposit_required_override=cash_target,
                                                        recovery_offer_read=recovery_offer,
-                                                       allow_refund_recovery=allow_refund_recovery)
+                                                       allow_refund_recovery=allow_refund_recovery,
+                                                       roster_recruitment_error=recruitment_errors[p.account_id])
             if not acceptance_error and p.active_order_count >= capacity_limit:
                 acceptance_error = '该陪玩当前接单已满，请稍后再约'
             if detail and not acceptance_error and p.status == EscortProfile.Status.OFFLINE:
@@ -609,17 +617,30 @@ class EscortProfileListView(APIView):
                         and p.active_order_count < capacity_limit
                         and not p.order_acceptance_error(variant, provider_gender=gender,
                                                          recovery_offer_read=recovery_offer,
-                                                         allow_refund_recovery=allow_refund_recovery)]
+                                                         allow_refund_recovery=allow_refund_recovery,
+                                                         roster_recruitment_error=recruitment_errors[p.account_id])]
             data.append(item)
             listed_profiles.append(p)
 
         from .companion_picker import companion_service_amounts, order_service_companions
+        from wallet.config_amounts import config_coin_units, project_config_amounts
+
         naming_map, tag_map = _provider_display_labels([p.account_id for p in listed_profiles])
         amounts = companion_service_amounts(listed_profiles, include_recent=picker)
+        units = config_coin_units()
         for item in data:
             item['namings'] = naming_map.get(item['id'], [])
             item['display_tags'] = tag_map.get(item['id'], [])
             item['monthly_order_amount'] = amounts['monthly'].get(item['id'], 0)
+            project_config_amounts(item, ('pricePerHour',), units)
+            if units != LEGACY_COIN_UNITS:
+                monthly = item['monthly_order_amount']
+                if monthly is not None:
+                    item['monthly_order_amount'] = convert_coin_units(monthly, LEGACY_COIN_UNITS, units)
+                for qualification in item['qualifications']:
+                    price = qualification['price_per_hour']
+                    if price is not None:
+                        qualification['price_per_hour'] = convert_coin_units(price, LEGACY_COIN_UNITS, units)
 
         if detail:
             if not data:
@@ -1327,7 +1348,11 @@ class EscortSkillOptionsView(APIView):
     """陪玩「我的技能」可选项树：按游戏分组返回其下启用的服务项，供陪玩勾选可接项目。"""
     permission_classes = [IsClubAccountAuthenticated]
 
+    @wallet_book_read
     def get(self, request):
+        from wallet.config_amounts import config_coin_units, project_config_amounts
+
+        units = config_coin_units()
         items = (
             ServiceItem.objects.filter(skill_service_q())
             .select_related('game_category', 'required_level')
@@ -1346,7 +1371,7 @@ class EscortSkillOptionsView(APIView):
                     'items': [],
                 }
                 order.append(game.id)
-            groups[game.id]['items'].append({
+            groups[game.id]['items'].append(project_config_amounts({
                 'id': item.id,
                 'name': item.name,
                 'price': item.price,
@@ -1358,7 +1383,7 @@ class EscortSkillOptionsView(APIView):
                 'platform_name': item.get_platform_display() if item.platform else '',
                 'security_level': item.security_level,
                 'security_level_name': item.get_security_level_display() if item.security_level else '',
-            })
+            }, ('price',), units))
         return Response({'code': 0, 'data': [groups[gid] for gid in order]})
 
 
