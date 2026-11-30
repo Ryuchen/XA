@@ -6,6 +6,13 @@ export function serviceQuoteUnits(units: unknown): CoinUnitsPerCoin {
   throw new Error("报价的钱包单位待核对，请重新获取报价")
 }
 
+export function legacyServiceUnitPrice(amount: unknown, units: unknown): number {
+  const factor = serviceQuoteUnits(units) / COIN_UNIT
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount <= 0 || amount % factor)
+    throw new Error("商品单价待核对，请重新获取报价")
+  return amount / factor
+}
+
 export function serviceFundingSelection(gift: string | number, compensation: string | number, units: CoinUnitsPerCoin) {
   const amounts = [gift, compensation].map(value => {
     const text = String(value)

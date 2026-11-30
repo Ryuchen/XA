@@ -223,7 +223,7 @@ export function CatalogPage() {
         <div className="boss-catalog-list">{visible.map(item => <article className="boss-service-card" key={item.id}>
           <Link className="boss-service-card-main" aria-label={`查看${item.catalog_family || item.name}详情`} to={queryUrl("/service", { id: item.id, provider_id: providerId, coupon_id: couponId })}>
             {item.cover_url || item.gameplay_cover_url ? <Image src={item.cover_url || item.gameplay_cover_url} alt={item.catalog_family || item.name} className="boss-service-thumb" /> : <div className="boss-catalog-service-art" aria-hidden="true"><span /><span /><Gamepad2 size={32} strokeWidth={1.4} /><small>{store.name}</small></div>}
-            <div className="boss-service-card-content"><div className="boss-service-card-title"><div><h3>{item.catalog_family || item.name}</h3><p>{item.description}</p></div><ArrowRight size={16} /></div><div className="boss-actions">{item.purchase_mode === "CONSULT" && providerLimit(item) !== 2 && <Badge variant="outline" className="boss-catalog-consult-badge">需客服确认</Badge>}{(item.platform_name || item.platform) && <Badge variant="secondary" title={String(item.platform_name || item.platform)}>{item.platform_name || item.platform}</Badge>}{item.game_category_name && <Badge variant="secondary" title={item.game_category_name}>{item.game_category_name}</Badge>}{item.variantsCount > 1 && <Badge variant="outline">{item.variantsCount} 个规格</Badge>}</div><span className="boss-price">{money(item.price)} <small>{coinText("浪花 / ")}{item.price_unit || "份"}{item.variantsCount > 1 ? " 起" : ""}</small></span></div>
+            <div className="boss-service-card-content"><div className="boss-service-card-title"><div><h3>{item.catalog_family || item.name}</h3><p>{item.description}</p></div><ArrowRight size={16} /></div><div className="boss-actions">{item.purchase_mode === "CONSULT" && providerLimit(item) !== 2 && <Badge variant="outline" className="boss-catalog-consult-badge">需客服确认</Badge>}{(item.platform_name || item.platform) && <Badge variant="secondary" title={String(item.platform_name || item.platform)}>{item.platform_name || item.platform}</Badge>}{item.game_category_name && <Badge variant="secondary" title={item.game_category_name}>{item.game_category_name}</Badge>}{item.variantsCount > 1 && <Badge variant="outline">{item.variantsCount} 个规格</Badge>}</div><span className="boss-price">{money(item.price, item.coin_units_per_coin)} <small>{coinText("浪花 / ")}{item.price_unit || "份"}{item.variantsCount > 1 ? " 起" : ""}</small></span></div>
           </Link>
         </article>)}</div>
       </State>
@@ -356,7 +356,7 @@ export function ServicePage() {
                 <div className="boss-service-hero-heading"><div><p>{service.game_category_name}</p><span>{service.gameplay_name}</span></div><span className="boss-service-hero-icon"><Gamepad2 size={24} /></span></div>
                 <h1 id="service-detail-title">{service.catalog_family || service.name}</h1>
                 {service.description && <p className="boss-service-hero-description">{service.description}</p>}
-                <div className="boss-service-hero-price"><p>{money(service.price)}<span>{coinUnit()} / {service.price_unit || "份"}</span></p><Badge variant="outline">{[service.platform_name, service.security_level_name].filter(Boolean).join(" · ") || "以套餐要求为准"}</Badge></div>
+                <div className="boss-service-hero-price"><p>{money(service.price, service.coin_units_per_coin)}<span>{coinUnit()} / {service.price_unit || "份"}</span></p><Badge variant="outline">{[service.platform_name, service.security_level_name].filter(Boolean).join(" · ") || "以套餐要求为准"}</Badge></div>
               </div>
             </div>
             <div className="boss-service-fidelity-facts">
@@ -367,7 +367,7 @@ export function ServicePage() {
           <div className="boss-service-information-grid">
             {regular.length > 1 && <section className="boss-service-info-card is-wide boss-service-variants" aria-labelledby="service-variants-title">
               <div className="boss-service-card-heading"><div><h2 id="service-variants-title">选择套餐</h2><p>切换档位后同步核对价格</p></div><Badge variant="secondary">{regular.length} 个档位</Badge></div>
-              <div className="boss-service-fidelity-variants">{regular.map(item => <button type="button" key={item.id} aria-pressed={item.id === service.id} disabled={busy} onClick={() => choose(String(item.id))}><span>{[item.platform_name, item.security_level_name, item.catalog_variant || item.name].filter(Boolean).join(" · ")}</span><strong>{money(item.price)}<small>{coinUnit()} / {item.price_unit || "份"}</small></strong></button>)}</div>
+              <div className="boss-service-fidelity-variants">{regular.map(item => <button type="button" key={item.id} aria-pressed={item.id === service.id} disabled={busy} onClick={() => choose(String(item.id))}><span>{[item.platform_name, item.security_level_name, item.catalog_variant || item.name].filter(Boolean).join(" · ")}</span><strong>{money(item.price, item.coin_units_per_coin)}<small>{coinUnit()} / {item.price_unit || "份"}</small></strong></button>)}</div>
             </section>}
             <ServiceDetailCard title="服务亮点" icon={<Sparkles size={16} />}>
               {highlights.length ? <div className="boss-service-highlights">{highlights.map((item, index) => <p key={index}><Check size={16} /><span>{item}</span></p>)}</div> : <p className="boss-service-card-copy">服务亮点待补充，具体内容可查看服务规则或联系客服确认。</p>}
@@ -375,7 +375,7 @@ export function ServicePage() {
             {consult && <ServiceDetailCard title="下单前确认" icon={<MessageCircleMore size={16} />} className="boss-service-consult-card"><p className="boss-service-card-copy">{service.purchase_note || "该服务需由客服确认目标、陪玩安排与最终方案，请先联系客服核对。"}</p></ServiceDetailCard>}
             <ServiceDetailCard title="附加项目" icon={<PackageCheck size={16} />}>
               <p className="boss-service-card-note">需关联主套餐，由客服确认办理</p>
-              {addons.length ? <div className="boss-service-addons">{addons.map(item => <Link key={item.id} to={queryUrl("/support", { service_id: item.id })}><span>{item.catalog_variant || item.name}</span><strong>{money(item.price)} {coinUnit()} / {item.price_unit || "份"}</strong><ChevronRight size={16} /></Link>)}</div> : <div className="boss-service-addons-empty"><PackageCheck size={18} /><p>当前套餐暂无附加项目</p></div>}
+              {addons.length ? <div className="boss-service-addons">{addons.map(item => <Link key={item.id} to={queryUrl("/support", { service_id: item.id })}><span>{item.catalog_variant || item.name}</span><strong>{money(item.price, item.coin_units_per_coin)} {coinUnit()} / {item.price_unit || "份"}</strong><ChevronRight size={16} /></Link>)}</div> : <div className="boss-service-addons-empty"><PackageCheck size={18} /><p>当前套餐暂无附加项目</p></div>}
             </ServiceDetailCard>
             <ServiceDetailCard title="服务规则" icon={<ShieldCheck size={16} />}>
               <p className="boss-service-card-copy">{service.rules || service.purchase_note || "下单前可联系客服核对服务内容及时间安排。"}</p>
@@ -394,7 +394,7 @@ export function ServicePage() {
             <ServiceReviews key={service.id} serviceId={service.id} />
           </div>
           <div className="boss-service-fidelity-actionbar" aria-label="服务价格与下单操作"><div>
-            <div className="boss-service-action-summary"><p>{service.catalog_variant || service.name}{service.platform_name ? ` · ${service.platform_name}` : ""}</p><strong>{money(service.price)}<span>{coinUnit()} / {service.price_unit || "份"}</span></strong></div>
+            <div className="boss-service-action-summary"><p>{service.catalog_variant || service.name}{service.platform_name ? ` · ${service.platform_name}` : ""}</p><strong>{money(service.price, service.coin_units_per_coin)}<span>{coinUnit()} / {service.price_unit || "份"}</span></strong></div>
             <div className={`boss-service-action-buttons${consult || service.is_gift ? " is-consult" : ""}`}>
               <Button variant="ghost" className="h-12 boss-service-favorite" disabled={actionDisabled} aria-label={service.is_favorited ? "取消收藏" : "收藏服务"} aria-pressed={!!service.is_favorited} onClick={toggleFavorite}>
                 <Heart size={16} fill={service.is_favorited ? "currentColor" : "none"} />{service.is_favorited ? "已收藏" : "收藏"}
@@ -634,7 +634,7 @@ export function CompanionPage() {
             <Panel className="boss-companion-voice"><div className="boss-companion-section-heading"><span><AudioLines size={20} /></span><div><h2><ProviderName value={provider.nickname} />的语音房间</h2><p>试听声音，了解 TA 的风格</p></div></div>{provider.voice_card_url ? <audio controls preload="none" src={provider.voice_card_url} aria-label={`${formatProviderName(provider.nickname, store.provider_name_prefix)}的声音`} /> : <p className="boss-muted">TA 还没有上传声音名片</p>}</Panel>
           <Panel className="boss-companion-price-card">
             {service && <div className="boss-companion-current-service"><div><p>当前选择的服务</p><h2>{service.name}</h2></div><Badge variant="secondary">{providerLimit(service) === 2 ? "多人服务" : "单人服务"}</Badge></div>}
-            <div className="boss-companion-reference-price"><div><p>{service ? "当前服务价格" : "参考时价"}</p><small>{service ? "下单前再次确认服务与价格" : "具体服务价格以选择为准"}</small></div><strong>{service ? <>{money(service.price)}<small>{coinText("浪花 / ")}{service.price_unit}</small></> : provider.hasReferenceHourlyPrice ? <>{money(provider.pricePerHour)}<small>{coinText("浪花 / 小时")}</small></> : <small>选择服务后确认</small>}</strong></div>
+            <div className="boss-companion-reference-price"><div><p>{service ? "当前服务价格" : "参考时价"}</p><small>{service ? "下单前再次确认服务与价格" : "具体服务价格以选择为准"}</small></div><strong>{service ? <>{money(service.price, service.coin_units_per_coin)}<small>{coinText("浪花 / ")}{service.price_unit}</small></> : provider.hasReferenceHourlyPrice ? <>{money(provider.pricePerHour)}<small>{coinText("浪花 / 小时")}</small></> : <small>选择服务后确认</small>}</strong></div>
           </Panel>
           <Panel className="boss-companion-about"><div className="boss-companion-section-heading"><Sparkles size={16} /><h2>关于 TA</h2></div><p>{provider.bio || "TA 还没有填写个人介绍"}</p></Panel>
           <Panel className="boss-companion-work"><div className="boss-companion-section-heading"><BadgeCheck size={16} /><h2>接单信息</h2></div><div className="boss-companion-work-amount"><div><p>本月接单额</p><strong>{money(provider.monthly_order_amount)}<small>{coinUnit()}</small></strong></div><div><PendingFeature label="擅长位置">常用游戏位置尚未开放展示。擅长游戏与接单资格已按真实资料显示，可在下单前与客服沟通位置要求。</PendingFeature></div></div><div className="boss-companion-qualifications">{rows(provider.qualifications).filter(item => item.is_active).map(item => <p key={item.id}><Check size={14} />{item.label}</p>)}</div></Panel>

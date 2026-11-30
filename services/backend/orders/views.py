@@ -60,6 +60,7 @@ from .services import (
     sync_single_provider_share,
 )
 from .settlement import SettlementError, assert_order_conserved, compute_split
+from .amount_contract import order_amount_units
 from .serializers import (
     CreateEvaluationSerializer,
     CreateOrderSerializer,
@@ -137,7 +138,7 @@ class ServiceListView(APIView):
             if not coupon:
                 return Response({'code': 400, 'msg': '优惠券已不可用，请返回我的券重新查看'})
             services = [service for service in services if applies_to(coupon.coupon, service)]
-        serializer = ServiceItemSerializer(services, many=True)
+        serializer = ServiceItemSerializer(services, many=True, context={'catalog_coin_units': order_amount_units()})
         return Response({'code': 0, 'data': serializer.data})
 
 
@@ -183,7 +184,9 @@ class ServiceDetailView(APIView):
                 return Response({'code': 400, 'msg': '优惠券已不可用或不适用于此套餐，请返回重新选择'})
         return Response({
             'code': 0,
-            'data': ServiceItemDetailSerializer(service, context={'request': request, 'selected_coupon': coupon}).data,
+            'data': ServiceItemDetailSerializer(service, context={
+                'request': request, 'selected_coupon': coupon, 'catalog_coin_units': order_amount_units(),
+            }).data,
         })
 
 
@@ -200,12 +203,13 @@ class FavoriteListView(APIView):
             favorited_by__account=request.account,
         ).values_list('id', flat=True))
         data = []
+        context = {'catalog_coin_units': order_amount_units()}
         for fav in favorites:
             if fav.service_id in available_ids:
-                item = dict(ServiceItemSerializer(fav.service).data, available=True)
+                item = dict(ServiceItemSerializer(fav.service, context=context).data, available=True)
             else:
                 item = {'id': fav.service_id, 'name': fav.service.name, 'description': '',
-                        'price': 0, 'available': False}
+                        'price': None, 'available': False}
             data.append(item)
         return Response({'code': 0, 'data': data})
 

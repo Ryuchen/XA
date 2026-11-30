@@ -54,6 +54,11 @@ class ServiceItemSerializer(EntityNumberModelSerializer):
     def to_representation(self, instance):
         from common.catalog_images import catalog_display_url
         data = super().to_representation(instance)
+        units = self.context.get('catalog_coin_units', LEGACY_COIN_UNITS)
+        if units != LEGACY_COIN_UNITS:
+            data['coin_units_per_coin'] = units
+            for field in ('price', 'unit_price'):
+                data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, units)
         for field in ('cover_url', 'gameplay_cover_url'):
             if field in data:
                 data[field] = catalog_display_url(data[field])

@@ -12,6 +12,12 @@ class CatalogUnavailable(APIException):
     default_code = 'CATALOG_UNAVAILABLE'
 
 
+class CatalogCoinUnitChanged(APIException):
+    status_code = 409
+    default_detail = '门店金额单位已变化，请重新读取商品后提交'
+    default_code = 'WALLET_UNIT_CHANGED'
+
+
 def lock_catalog():
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('商品目录修改必须在门店事务内进行')

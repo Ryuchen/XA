@@ -53,7 +53,8 @@ from wallet.models import (
     WithdrawRequest,
     get_commission_rate,
 )
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, legacy_coin_units_to_hundredths
+from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units,
+                          legacy_coin_units_to_hundredths)
 from common.media import build_media_url
 
 from .models import AccountBan, AdminAuditLog, AdminMembership, AdminRole
@@ -1979,9 +1980,22 @@ class AdminServiceCategorySerializer(EntityNumberModelSerializer):
 
 
 class AdminServiceItemSerializer(EntityNumberModelSerializer):
-    price = serializers.IntegerField(min_value=1, max_value=2147483647, error_messages={
+    price = serializers.IntegerField(min_value=1, max_value=coin_amount_limit(COIN_HUNDREDTHS), error_messages={
         'min_value': '商品价格必须大于 0', 'max_value': '商品价格超出允许范围',
     })
+    commission_fixed = serializers.IntegerField(min_value=0, max_value=coin_amount_limit(COIN_HUNDREDTHS), required=False)
+
+    @property
+    def coin_units(self):
+        return self.context.get('catalog_coin_units', LEGACY_COIN_UNITS)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if self.coin_units != LEGACY_COIN_UNITS:
+            data['coin_units_per_coin'] = self.coin_units
+            for field in ('price', 'commission_fixed'):
+                data[field] = convert_coin_units(data[field], LEGACY_COIN_UNITS, self.coin_units)
+        return data
 
     @transaction.atomic
     def update(self, instance, validated_data):
@@ -2031,6 +2045,26 @@ class AdminServiceItemSerializer(EntityNumberModelSerializer):
 
     def validate(self, attrs):
         from orders.gameplay import validate_pool
+
+        amounts = ('price', 'commission_fixed')
+        if any(field in attrs for field in amounts):
+            from wallet.money import LEGACY_AMOUNT_LIMIT, submitted_coin_units
+            from .catalog_write_lock import CatalogCoinUnitChanged
+
+            try:
+                submitted = submitted_coin_units(self.initial_data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+            except ValueError as exc:
+                raise serializers.ValidationError({'coin_units_per_coin': str(exc)}) from exc
+            if submitted != self.coin_units:
+                raise CatalogCoinUnitChanged()
+            for field in amounts:
+                if field in attrs:
+                    try:
+                        attrs[field] = convert_coin_units(attrs[field], submitted, LEGACY_COIN_UNITS)
+                    except ValueError as exc:
+                        raise serializers.ValidationError({field: str(exc)}) from exc
+                    if attrs[field] > LEGACY_AMOUNT_LIMIT:
+                        raise serializers.ValidationError({field: '金额超出允许范围'})
         get = lambda key, default=None: attrs.get(key, getattr(self.instance, key, default))
         from users.qualifications import grade_options
         provider_kind, grade = get('provider_kind',''), get('provider_grade','')

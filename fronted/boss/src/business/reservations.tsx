@@ -9,6 +9,7 @@ import {
   executeReservationRequest,
   getSession,
   getStoreSlug,
+  legacyServiceUnitPrice,
   matchesReservationPayment,
   readReservationRequest,
   reservationRebookTarget,
@@ -212,7 +213,9 @@ export function ReservationPage() {
         ? serviceFundingSelection(giftBalance, compensationBalance, fundingUnits) : undefined
       const latest = await api.get<any>(quoteUrl(selected)),
         service = await api.get<any>(`/orders/services/${reservation.service.id}/`)
-      if (Object.entries(latest.service || {}).some(([key, value]) => service[key] !== value))
+      const unitPrice = legacyServiceUnitPrice(service.unit_price, service.coin_units_per_coin)
+      if (Object.entries(latest.service || {}).some(([key, value]) =>
+        (key === "unit_price" ? unitPrice : service[key]) !== value))
         throw new Error("商品信息已变化，请重新获取报价")
       const units = serviceQuoteUnits(latest.coin_units_per_coin)
       if (quoteScope.current === id) {
@@ -736,7 +739,7 @@ export function ReservationCreatePage() {
                 void run(submit, "").catch(() => {})
               }}
             >
-              <section className="boss-reservation-context"><Image src={load.data.provider.avatar} alt={load.data.provider.nickname} className="boss-avatar" /><div><p>本次预约</p><h2>{load.data.service.name}</h2><p><ProviderName value={load.data.provider.nickname} /> · {money(load.data.service.price)} {coinUnit()} / {load.data.service.price_unit || "份"}</p></div><StatusBadge status="PENDING">待提交</StatusBadge></section>
+              <section className="boss-reservation-context"><Image src={load.data.provider.avatar} alt={load.data.provider.nickname} className="boss-avatar" /><div><p>本次预约</p><h2>{load.data.service.name}</h2><p><ProviderName value={load.data.provider.nickname} /> · {money(load.data.service.price, load.data.service.coin_units_per_coin)} {coinUnit()} / {load.data.service.price_unit || "份"}</p></div><StatusBadge status="PENDING">待提交</StatusBadge></section>
               <div><Panel icon={CalendarClock} number="01" title="选择时间" note="按你的方便时间安排">
               <div className="boss-form-grid">
                 <Field disabled={busy || hasPending}

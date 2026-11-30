@@ -48,7 +48,12 @@ def current_price_rules(row):
 
 def store_price_references():
     """Expose approved references and the current tenant's independently set prices."""
+    from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+    from .amount_contract import order_amount_units
     from .models import ServiceItem
+
+    units = order_amount_units()
+    unit_marker = {'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}
     existing = {item.catalog_key: item for item in ServiceItem.objects.filter(
         catalog_key__in=APPROVED_INITIAL_PRICES).select_related('game_category')}
     result = []
@@ -57,10 +62,12 @@ def store_price_references():
         identity_matches = bool(item and item.is_addon and item.game_category_id
             and item.game_category.name == '三角洲行动' and item.platform == platform
             and item.security_level == difficulty)
-        result.append({'catalog_key': key, 'reference_name': REFERENCE_NAMES[family],
-            'platform': platform, 'security_level': difficulty, 'reference_price': price,
+        result.append({'catalog_key': key, 'reference_name': REFERENCE_NAMES[family], **unit_marker,
+            'platform': platform, 'security_level': difficulty,
+            'reference_price': convert_coin_units(price, LEGACY_COIN_UNITS, units),
             'status': 'NOT_CREATED' if not item else 'FOUND' if identity_matches else 'IDENTITY_REVIEW',
-            'current': None if not item else {'id': item.pk, 'name': item.name, 'price': item.price,
+            'current': None if not item else {'id': item.pk, 'name': item.name,
+                'price': convert_coin_units(item.price, LEGACY_COIN_UNITS, units),
                 'is_active': item.is_active, 'is_addon': item.is_addon, 'platform': item.platform,
                 'security_level': item.security_level,
                 'game_name': item.game_category.name if item.game_category_id else ''}})

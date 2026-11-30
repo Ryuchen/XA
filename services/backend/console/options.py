@@ -132,4 +132,13 @@ class FormOptionsView(APIView):
             } for profile in page]
         else:
             data = [{field: getattr(item, field) for field in fields} for item in page]
+        if resource == 'service-items':
+            from orders.amount_contract import order_amount_units
+            from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+
+            units = order_amount_units()
+            if units != LEGACY_COIN_UNITS:
+                for row in data:
+                    row['price'] = convert_coin_units(row['price'], LEGACY_COIN_UNITS, units)
+                    row['coin_units_per_coin'] = units
         return pagination.get_paginated_response(data)

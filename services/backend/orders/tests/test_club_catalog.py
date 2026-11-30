@@ -9,15 +9,15 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
 from django.test import override_settings
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from announcements.models import Announcement
 from console.serializers import AdminServiceItemSerializer
 from orders.management.commands.seed_club_catalog import CATALOG
 from orders.catalog_initial_prices import approved_initial_prices
 from orders.models import Order, ServiceItem
-from orders.tests.factories import make_service, make_user
-from wallet.models import Transaction, Wallet
+from orders.tests.factories import make_console_user, make_service, make_user
+from wallet.models import SystemConfig, Transaction, WALLET_COIN_UNITS_KEY, Wallet
 
 
 @override_settings(DEBUG=True)
@@ -174,6 +174,57 @@ class ClubCatalogTest(APITestCase):
         consult=self.find('变废为宝',level='')
         serializer=AdminServiceItemSerializer(consult,data={'description':'展示价'},partial=True)
         self.assertTrue(serializer.is_valid(),serializer.errors)
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_admin_price_edit_uses_the_same_book_units_as_the_buyer_quote(self):
+        service = self.find('常规物资单')
+        admin = APIClient()
+        admin.force_authenticate(make_console_user(['service:view', 'service:edit']))
+        url = f'/api/admin/service-items/{service.pk}/'
+        self.assertEqual(admin.get(url).data['data']['price'], 18800)
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        Wallet.objects.filter(user=self.boss).update(coin_units_per_coin=100)
+        data = admin.get(url).data['data']
+        self.assertEqual((data['price'], data['coin_units_per_coin']), (188000, 100))
+        empty = admin.get('/api/admin/service-items/', {'keyword': '无匹配的测试价格项'}).data['data']
+        self.assertEqual((empty['total'], empty['coin_units_per_coin']), (0, 100))
+        stale = admin.patch(url, {'price': 22000}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        invalid = admin.patch(url, {'price': 220001, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(ServiceItem.objects.get(pk=service.pk).price, 18800)
+        saved = admin.patch(url, {'price': 220000, 'commission_fixed': 2500, 'coin_units_per_coin': 100}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual((saved.data['data']['price'], saved.data['data']['commission_fixed']), (220000, 2500))
+        service.refresh_from_db()
+        self.assertEqual((service.price, service.commission_fixed), (22000, 250))
+        options = admin.get('/api/admin/options/service-items/', {'keyword': service.name}).data['data']['list']
+        option = next(item for item in options if item['id'] == service.pk)
+        self.assertEqual((option['price'], option['coin_units_per_coin']), (220000, 100))
+        quote = self.client.post('/api/orders/quote/', {'service_id': service.pk, 'game_rounds': 2,
+            'game_region': '国服', 'game_nickname': '测试'}, format='json').data
+        self.assertEqual(quote['code'], 0, quote)
+        self.assertEqual((quote['data']['original_amount'], quote['data']['coin_units_per_coin']), (440000, 100))
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_catalog_favorites_and_gameplay_starting_prices_switch_together(self):
+        service = self.find('常规物资单')
+        ServiceItem.objects.filter(pk=service.pk).update(billing_provider_count=2, fulfillment_provider_count=2)
+        added = self.client.post('/api/orders/favorites/toggle/', {'service_id': service.pk}, format='json')
+        self.assertEqual(added.data['code'], 0, added.data)
+        gameplay = next(row for row in self.client.get('/api/orders/gameplays/').data['data'] if row['id'] == service.gameplay_id)
+        SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        detail = self.client.get(f'/api/orders/services/{service.pk}/').data['data']
+        self.assertEqual((detail['unit_price'], detail['price'], detail['coin_units_per_coin']), (188000, 376000, 100))
+        for rows in (detail['variants'], self.client.get('/api/orders/services/', {'gameplay': service.gameplay_id}).data['data'],
+                     self.client.get('/api/orders/favorites/').data['data']):
+            row = next(item for item in rows if item['id'] == service.pk)
+            self.assertEqual((row['unit_price'], row['price'], row['coin_units_per_coin']), (188000, 376000, 100))
+        now = next(row for row in self.client.get('/api/orders/gameplays/').data['data'] if row['id'] == service.gameplay_id)
+        self.assertEqual((now['starting_price'], now['coin_units_per_coin']), (gameplay['starting_price'] * 10, 100))
+        ServiceItem.objects.filter(pk=service.pk).update(is_active=False)
+        closed = next(row for row in self.client.get('/api/orders/favorites/').data['data'] if row['id'] == service.pk)
+        self.assertEqual((closed['available'], closed['price']), (False, None))
 
     def test_hiding_demo_is_scoped_and_preserves_references(self):
         regular=make_service(name='人工维护服务')

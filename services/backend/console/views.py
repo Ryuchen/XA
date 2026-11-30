@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, time, timedelta
 
@@ -6137,6 +6138,39 @@ class ServiceItemViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewSe
         'partial_update': 'service:edit',
         'destroy': 'service:delete',
     }
+
+    def get_serializer_context(self):
+        from orders.amount_contract import order_amount_units
+
+        context = super().get_serializer_context()
+        if not hasattr(self, '_catalog_coin_units'):
+            self._catalog_coin_units = order_amount_units()
+        context['catalog_coin_units'] = self._catalog_coin_units
+        return context
+
+    def list(self, request, *args, **kwargs):
+        from wallet.money import LEGACY_COIN_UNITS
+
+        response = super().list(request, *args, **kwargs)
+        units = self.get_serializer_context()['catalog_coin_units']
+        if units != LEGACY_COIN_UNITS:
+            response.data['data']['coin_units_per_coin'] = units
+        return response
+
+    def create(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        with transaction.atomic():
+            admit_wallet_write()
+            return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        from wallet.book_write_gate import admit_wallet_write
+
+        with transaction.atomic():
+            if isinstance(request.data, Mapping) and {'price', 'commission_fixed'}.intersection(request.data):
+                admit_wallet_write()
+            return super().update(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         from .serializers import _record_content_field

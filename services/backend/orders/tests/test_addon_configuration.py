@@ -131,7 +131,10 @@ class AddonConfigurationTests(APITestCase):
 class AddonConfigurationStoreTests(APITestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_matching_ids_are_independent_under_store_bound_tokens(self):
+        from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+
         stores = (resolve_store(), xinan_store())
         rows = []
         for store in stores:
@@ -159,3 +162,31 @@ class AddonConfigurationStoreTests(APITestCase):
                 self.assertEqual(AdminAuditLog.objects.filter(resource='service-addon-configuration').count(), 1)
         self.assertEqual(rows[0][0].get(options_url).data['data']['options'][0]['price'], 500)
         self.assertEqual(rows[1][0].get(options_url).data['data']['options'][0]['price'], 600)
+
+        with store_context(stores[0]):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        converted_client = rows[0][0]
+        preview = converted_client.get(options_url).data['data']
+        self.assertEqual((preview['coin_units_per_coin'], preview['options'][0]['price'], preview['version']),
+                         (100, 5000, 2))
+        listing = converted_client.get(url).data['data']
+        self.assertEqual(listing['coin_units_per_coin'], 100)
+        with store_context(stores[0]):
+            self.assertEqual(listing['items'][0]['price'], ServiceAddonConfiguration.objects.get().addon.price * 10)
+        stale = {'version': 2, 'options': [{'unit': 'HOUR', 'price': 700, 'enabled': True}]}
+        response = converted_client.put(options_url, stale, format='json')
+        self.assertEqual((response.status_code, response.data['errorCode']), (409, 'CONFIG_CHANGED'))
+        payload = {**stale, 'coin_units_per_coin': 100, 'options': [{**stale['options'][0], 'price': 7000}]}
+        saved = converted_client.put(options_url, payload, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual((saved.data['data']['version'], saved.data['data']['coin_units_per_coin'],
+                          saved.data['data']['options'][0]['price']), (3, 100, 7000))
+        invalid = {**payload, 'version': 3, 'options': [{**payload['options'][0], 'price': 7500}]}
+        self.assertEqual(converted_client.put(options_url, invalid, format='json').status_code, 400)
+        with store_context(stores[0]):
+            self.assertEqual(ServiceAddonConfiguration.objects.get().price_options.get().price, 700)
+            audit = AdminAuditLog.objects.filter(resource='service-addon-price-options').latest('pk')
+            self.assertEqual(audit.request_body['after']['options'][0]['price'], 700)
+        other = rows[1][0].get(options_url).data['data']
+        self.assertEqual((other['version'], other['options'][0]['price']), (2, 600))
+        self.assertNotIn('coin_units_per_coin', other)

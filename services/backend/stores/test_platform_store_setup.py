@@ -26,7 +26,11 @@ class PlatformSetupTests(TransactionTestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
-        self.original = resolve_store(publish_snapshot=False)
+        if settings.ISOLATED_CONTROL_PLANE and 'store_a' in self.databases:
+            self.original, _ = Store.objects.get_or_create(database_alias='store_a', defaults={
+                'slug': 'shenglang', 'name': '声浪电竞', 'status': Store.Status.ACTIVE, 'initialized_at': timezone.now()})
+        else:
+            self.original = resolve_store(publish_snapshot=False)
         setup = {'name': '待配置隔离店', 'status': Store.Status.CONFIGURING, 'initialized_at': timezone.now()}
         self.branch, _ = Store.objects.update_or_create(database_alias='store_b',
             defaults=setup, create_defaults={**setup, 'slug': 'setup-platform-branch', 'entity_prefix': 'PS'})
@@ -100,9 +104,35 @@ class PlatformSetupTests(TransactionTestCase):
                     self.assertEqual(ContentComplianceReceipt.objects.filter(
                         content_type=content_type, object_id=object_id).count(), 4)
 
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
+    def test_initial_service_price_and_fixed_commission_follow_the_target_store_unit(self):
+        from orders.models import ServiceItem
+        from wallet.models import WALLET_COIN_UNITS_KEY
+
+        with store_context(self.branch):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        route = f'{self.url}/catalog/service'
+        current = self.client.get(route).data['data']
+        self.assertEqual(current['coin_units_per_coin'], 100)
+        raw = {'name': '开业标准项目', 'price': 1000, 'commission_fixed': 250}
+        stale = self.client.put(route, {'id': None, 'version': current['version'], 'configuration': raw}, format='json')
+        self.assertEqual((stale.status_code, stale.data['errorCode']), (409, 'WALLET_UNIT_CHANGED'))
+        values = {**raw, 'price': 10000, 'commission_fixed': 2500, 'coin_units_per_coin': 100}
+        saved = self.client.put(route, {'id': None, 'version': current['version'], 'configuration': values}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.data)
+        item = saved.data['data']['item']
+        self.assertEqual((item['price'], item['commission_fixed'], item['coin_units_per_coin']), (10000, 2500, 100))
+        with store_context(self.branch):
+            actual = ServiceItem.objects.get(pk=item['id'])
+            self.assertEqual((actual.price, actual.commission_fixed), (1000, 250))
+            audit = AdminAuditLog.objects.get(resource='initial-catalog-service', object_id=str(actual.pk))
+            self.assertEqual(audit.request_body['configuration_fields'], sorted(values))
+
+    @override_settings(WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_approved_price_references_show_only_the_selected_store_current_values(self):
         from orders.models import GameCategory
         from orders.tests.factories import make_service
+        from wallet.models import WALLET_COIN_UNITS_KEY
         key = 'xa-price-817e8f1e23d0dd5ba034ab1c'
         for store, price in ((self.original, 500), (self.branch, 700)):
             with store_context(store):
@@ -125,6 +155,18 @@ class PlatformSetupTests(TransactionTestCase):
         result = self.client.get(self.url).data['data']['catalog_price_references']
         row = next(item for item in result if item['catalog_key'] == key)
         self.assertEqual((row['status'], row['current']['price']), ('IDENTITY_REVIEW', 700))
+        with store_context(self.branch):
+            SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
+        result = self.client.get(self.url).data['data']['catalog_price_references']
+        row = next(item for item in result if item['catalog_key'] == key)
+        self.assertEqual((row['coin_units_per_coin'], row['reference_price'], row['current']['price']), (100, 4000, 7000))
+        missing = next(item for item in result if item['catalog_key'] == 'xa-price-048fb2e82e25ca1ad3fd98fc')
+        self.assertEqual((missing['coin_units_per_coin'], missing['reference_price'], missing['current']), (100, 108000, None))
+        own_url = f'/api/admin/platform/store-management/{self.original.pk}/setup'
+        original = self.client.get(own_url).data['data']['catalog_price_references']
+        row = next(item for item in original if item['catalog_key'] == key)
+        self.assertEqual(row['current']['price'], 500)
+        self.assertNotIn('coin_units_per_coin', row)
         _, finance = self.platform('price-reference-finance', 'FINANCE')
         self.assertEqual(finance.get(self.url).status_code, 403)
 

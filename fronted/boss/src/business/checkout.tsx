@@ -1,4 +1,4 @@
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, useCurrentStore, type CoinUnitsPerCoin } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, legacyServiceUnitPrice, useCurrentStore, type CoinUnitsPerCoin } from "@xa/shared"
 import { getStoreSlug } from "@xa/shared"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
@@ -38,7 +38,6 @@ import { requiredAccountFields, validateAccountFields } from "./account-fields"
 
 const serviceTerms = [
   "name",
-  "unit_price",
   "price_unit",
   "service_type",
   "game_category",
@@ -395,8 +394,10 @@ export function CheckoutPage() {
     if (JSON.stringify(current.account_fields) !== JSON.stringify(service.account_fields))
       throw new Error("游戏资料要求已变化，请刷新页面重新核对")
     validateAccountFields(current, { game_region: String(form.region), game_nickname: String(form.nickname), game_uid: String(form.uid) })
+    const unitPrice = legacyServiceUnitPrice(current.unit_price, current.coin_units_per_coin)
     if (
       providerLimit(current) !== limit ||
+      unitPrice !== legacyServiceUnitPrice(service.unit_price, service.coin_units_per_coin) ||
       serviceTerms.some((key) => current[key] !== service[key])
     )
       throw new Error("套餐内容已变化，请刷新报价后重新确认")
@@ -428,7 +429,7 @@ export function CheckoutPage() {
       service_type: current.service_type,
       game_category: current.game_category,
       billing_provider_count: providerLimit(current),
-      unit_price: current.unit_price,
+      unit_price: unitPrice,
     }
     for (const key of serviceTerms)
       if (current[key] !== undefined) expectedService[key] = current[key]
@@ -515,7 +516,7 @@ export function CheckoutPage() {
       <State {...load}>
         {service && (
           <div className="boss-columns boss-checkout-layout">
-            <section className="boss-checkout-service-context"><div className="boss-section-heading"><div><h2>本单服务</h2><p>服务与规格来自上一步选择</p></div></div><div className="boss-checkout-service-card"><span><Gamepad2 size={24} /></span><div><h3>{service.name}</h3><p>{[service.catalog_variant, service.platform_name, service.security_level_name, service.provider_requirement?.label || service.required_level_name].filter(Boolean).join(" · ")}</p></div><strong>{money(service.price)}<small>{coinUnit()} / {service.price_unit || "份"}</small></strong></div></section>
+            <section className="boss-checkout-service-context"><div className="boss-section-heading"><div><h2>本单服务</h2><p>服务与规格来自上一步选择</p></div></div><div className="boss-checkout-service-card"><span><Gamepad2 size={24} /></span><div><h3>{service.name}</h3><p>{[service.catalog_variant, service.platform_name, service.security_level_name, service.provider_requirement?.label || service.required_level_name].filter(Boolean).join(" · ")}</p></div><strong>{money(service.price, service.coin_units_per_coin)}<small>{coinUnit()} / {service.price_unit || "份"}</small></strong></div></section>
             <div>
               <Panel title="服务与安排">
                 <Info

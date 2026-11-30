@@ -8,7 +8,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from stores.db import transaction
+from orders.amount_contract import order_amount_units
 from orders.models import ServiceItem, ServiceAddonConfiguration, ServiceAddonPriceOption
+from wallet.book_write_gate import admit_wallet_write
+from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -41,9 +44,12 @@ class ServiceAddonConfigurationView(APIView):
         rows = ServiceAddonConfiguration.objects.filter(service_id=service_id).select_related('addon').order_by('addon_id')
         if addon_id is not None:
             rows = rows.filter(addon_id=addon_id)
+        units = order_amount_units()
         return Response({'code': 0, 'data': {'service_id': service_id, 'status': 'CONFIGURATION_ONLY',
+            **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {}),
             'items': [{**_item(row), 'addon_name': row.addon.name, 'addon_active': row.addon.is_active,
-                       'price': row.addon.price, 'price_unit': row.addon.price_unit} for row in rows]}})
+                       'price': convert_coin_units(row.addon.price, LEGACY_COIN_UNITS, units),
+                       'price_unit': row.addon.price_unit} for row in rows]}})
 
     def put(self, request, service_id, addon_id=None):
         if 'service:edit' not in get_account_permissions(request.account):
@@ -64,6 +70,7 @@ class ServiceAddonConfigurationView(APIView):
         conditions = conditions.strip()
         try:
             with transaction.atomic():
+                admit_wallet_write()
                 # Stable order avoids lock inversion when two staff edit crossed pairs.
                 items = {row.pk: row for row in ServiceItem.objects.select_for_update().filter(
                     pk__in=[service_id, addon_id]).select_related('service_category').order_by('pk')}
@@ -102,6 +109,14 @@ def _price_options(configuration):
     return list(configuration.price_options.order_by('unit').values('unit', 'price', 'enabled'))
 
 
+def _price_options_response(snapshot, units):
+    if units == LEGACY_COIN_UNITS:
+        return {**snapshot, 'status': 'CONFIGURATION_ONLY'}
+    return {**snapshot, 'status': 'CONFIGURATION_ONLY', 'coin_units_per_coin': units,
+            'options': [{**row, 'price': convert_coin_units(row['price'], LEGACY_COIN_UNITS, units)}
+                        for row in snapshot['options']]}
+
+
 class ServiceAddonPriceOptionsView(APIView):
     permission_classes = [IsConsoleUser]
 
@@ -113,30 +128,39 @@ class ServiceAddonPriceOptionsView(APIView):
         configuration = ServiceAddonConfiguration.objects.filter(service_id=service_id, addon_id=addon_id).first()
         if not configuration:
             return Response({'code': 404, 'msg': '请先配置主服务与加购关系'}, status=404)
-        return Response({'code': 0, 'data': {'version': configuration.version,
-            'options': _price_options(configuration), 'status': 'CONFIGURATION_ONLY'}})
+        snapshot = {'version': configuration.version, 'options': _price_options(configuration)}
+        return Response({'code': 0, 'data': _price_options_response(snapshot, order_amount_units())})
 
     def put(self, request, service_id, addon_id):
         if 'service:edit' not in get_account_permissions(request.account):
             return Response({'code': 403, 'msg': '无权修改加购计价配置'}, status=403)
         if not (0 < service_id <= 9223372036854775807 and 0 < addon_id <= 9223372036854775807):
             return Response({'code': 400, 'msg': '服务编号无效'}, status=400)
-        if not isinstance(request.data, dict) or set(request.data) != {'version', 'options'}:
+        if not isinstance(request.data, dict) or set(request.data) - {'coin_units_per_coin'} != {'version', 'options'}:
             return Response({'code': 400, 'msg': '请提供配置版本及计价单位列表'}, status=400)
+        try:
+            coin_units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
+        except ValueError as exc:
+            return Response({'code': 400, 'msg': str(exc)}, status=400)
         version, options = request.data['version'], request.data['options']
         if type(version) is not int or not 1 <= version < 2147483647 or not isinstance(options, list) or len(options) > 4:
             return Response({'code': 400, 'msg': '配置版本或计价单位列表无效'}, status=400)
-        clean, units = [], set()
+        clean, option_units = [], set()
         for row in options:
             if (not isinstance(row, dict) or set(row) != {'unit', 'price', 'enabled'}
                     or not isinstance(row['unit'], str) or row['unit'] not in ServiceAddonPriceOption.Unit.values
-                    or row['unit'] in units or type(row['price']) is not int or not 0 < row['price'] <= 2147483600
-                    or row['price'] % 100 or type(row['enabled']) is not bool):
+                    or row['unit'] in option_units or type(row['price']) is not int
+                    or not 0 < row['price'] <= coin_amount_limit(coin_units)
+                    or row['price'] % (10 * coin_units) or type(row['enabled']) is not bool):
                 return Response({'code': 400, 'msg': '单位不能重复，单价须为大于零的 10 店币整数倍'}, status=400)
-            units.add(row['unit'])
-            clean.append({'unit': row['unit'], 'price': row['price'], 'enabled': row['enabled']})
+            option_units.add(row['unit'])
+            clean.append({'unit': row['unit'], 'price': convert_coin_units(row['price'], coin_units, LEGACY_COIN_UNITS),
+                          'enabled': row['enabled']})
         clean.sort(key=lambda row: row['unit'])
         with transaction.atomic():
+            admit_wallet_write()
+            if coin_units != order_amount_units():
+                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '门店金额单位已变化，请刷新后重试'}, status=409)
             # Follow the same service-then-configuration lock order as relationship edits.
             items = {row.pk: row for row in ServiceItem.objects.select_for_update().filter(
                 pk__in=[service_id, addon_id]).select_related('service_category').order_by('pk')}
@@ -163,5 +187,5 @@ class ServiceAddonPriceOptionsView(APIView):
                 path=request.path[:255], resource='service-addon-price-options', object_id=str(configuration.pk),
                 request_body={'before': before, 'after': after}, status_code=200)
         request._request._business_audit_recorded = True
-        return Response({'code': 0, 'data': {**after, 'status': 'CONFIGURATION_ONLY'},
+        return Response({'code': 0, 'data': _price_options_response(after, coin_units),
                          'msg': '计价单位已保存，具体订单的加购可用性以实际报价为准'})

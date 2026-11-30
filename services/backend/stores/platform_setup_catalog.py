@@ -14,9 +14,12 @@ from console.dictionary_models import BusinessDictionaryItem
 from console.gameplay import GameplaySerializer
 from console.serializers import (AdminGameCategorySerializer, AdminServiceCategorySerializer,
                                  AdminServiceItemSerializer, AdminEscortLevelSerializer)
+from orders.amount_contract import order_amount_units
 from orders.models import GameCategory, Gameplay, ServiceCategory, ServiceItem
 from users.models import EscortLevel
 from stores.context import store_context
+from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
+from wallet.money import LEGACY_COIN_UNITS
 from .models import Store
 from .platform_store_setup import PlatformSetupBase, SetupError, _store
 
@@ -65,10 +68,12 @@ class PlatformSetupCatalogView(PlatformSetupBase):
             store = _store(pk)
             model, serializer_type = KINDS[kind]
             with store_context(store):
+                units = order_amount_units() if kind == 'service' else LEGACY_COIN_UNITS
                 version = _snapshot()
                 rows = serializer_type(model.objects.order_by('pk'), many=True,
-                                       context={'request': request}).data
-            response = Response({'code': 0, 'data': {'kind': kind, 'version': version, 'items': rows}})
+                                       context={'request': request, 'catalog_coin_units': units}).data
+            response = Response({'code': 0, 'data': {'kind': kind, 'version': version, 'items': rows,
+                **({'coin_units_per_coin': units} if units != LEGACY_COIN_UNITS else {})}})
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
@@ -90,11 +95,16 @@ class PlatformSetupCatalogView(PlatformSetupBase):
         def change(store, actor, operation_id):
             if store.status != Store.Status.CONFIGURING:
                 raise SetupError('此入口仅用于门店首次开业前的目录配置')
-            from console.catalog_write_lock import CatalogUnavailable, lock_catalog
+            from console.catalog_write_lock import CatalogCoinUnitChanged, CatalogUnavailable, lock_catalog
+            configuration = request.data['configuration']
             try:
+                if kind == 'service' and (request.data['id'] is None or {'price', 'commission_fixed'}.intersection(configuration)):
+                    admit_wallet_write()
                 lock_catalog()
             except CatalogUnavailable as exc:
                 raise SetupError('门店目录暂不可编辑，请稍后重试或联系平台', 503, 'CATALOG_UNAVAILABLE') from exc
+            except (WalletBookWritePaused, WalletBookGateUnavailable) as exc:
+                raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             before = _snapshot()
             if request.data['version'] != before:
                 raise SetupError('目录已变化，请刷新后重新核对', 409, 'CONFIG_CHANGED')
@@ -105,6 +115,7 @@ class PlatformSetupCatalogView(PlatformSetupBase):
                 raise SetupError('目录记录不存在', 404, 'CONFIG_NOT_FOUND')
             serializer = serializer_type(row, data=request.data['configuration'], partial=row is not None,
                                          context={'request': request,
+                                                  'catalog_coin_units': order_amount_units() if kind == 'service' else LEGACY_COIN_UNITS,
                                                   'compliance_receipts_recorded_externally': True})
             try:
                 serializer.is_valid(raise_exception=True)
@@ -113,6 +124,8 @@ class PlatformSetupCatalogView(PlatformSetupBase):
                 }
                 saved = serializer.save()
                 _record_catalog_text_receipts(serializer, kind, previous, saved)
+            except CatalogCoinUnitChanged as exc:
+                raise SetupError(str(exc), exc.status_code, exc.default_code) from exc
             except ValidationError as exc:
                 raise SetupError(str(exc.detail), 400, 'CONFIG_INVALID') from exc
             after = _snapshot()

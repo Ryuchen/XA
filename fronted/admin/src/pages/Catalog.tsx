@@ -1,6 +1,6 @@
 import { AdminFilters } from "@/components/AdminFilters"
 import { DataValue, PageDataContext, ReadErrorNotice, TablePlaceholder, usePageDataState } from "@/components/page-data-state"
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, type CoinUnitsPerCoin } from "@xa/shared"
 import {
   AdminPageSkeleton,
   resourceSkeleton,
@@ -99,7 +99,7 @@ import QualificationFilters from "@/components/QualificationFilters"
 import RichTextEditor from "@/components/RichTextEditor"
 import { useAdminAuth } from "@/lib/auth"
 import { couponAmountDraft, couponAmountFields, couponAmountPayload } from "@/lib/coupon-amounts"
-import { amountToCoinNumber, amountToXaCoin, formatDateTime, xaCoinToAmount } from "@/lib/format"
+import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseRuleCoinAmount, xaCoinToAmount } from "@/lib/format"
 
 export interface ResourceField extends FormField {
   file?: string
@@ -2940,7 +2940,7 @@ export function ServicesPage() {
       render: (row) => (
         <div>
           <p className="text-sm font-semibold tabular-nums">
-            {amountToXaCoin(row.price)} {coinUnit()}
+            {amountToXaCoin(row.price, row.coin_units_per_coin)} {coinUnit()}
           </p>
           <p className="mt-1 text-[11px] text-muted-foreground">
             / {row.price_unit || "份"}
@@ -2948,7 +2948,7 @@ export function ServicesPage() {
           </p>
           {row.billing_provider_count === 2 && (
             <p className="mt-1 text-[11px] text-primary">
-              双陪合计 {amountToXaCoin(row.price * 2)} {coinUnit()}
+              双陪合计 {amountToXaCoin(row.price * 2, row.coin_units_per_coin)} {coinUnit()}
             </p>
           )}
         </div>
@@ -2982,7 +2982,7 @@ export function ServicesPage() {
           {row.commission_override && (
             <p className="mt-1 text-[11px] text-muted-foreground">
               {row.commission_type === "FIXED"
-                ? `固定 ${amountToXaCoin(row.commission_fixed)} ${coinUnit()}`
+            ? `固定 ${amountToXaCoin(row.commission_fixed, row.coin_units_per_coin)} ${coinUnit()}`
                 : `比例 ${row.commission_rate}%`}
             </p>
           )}
@@ -3162,6 +3162,7 @@ export function ServicesPage() {
         {editing && (
           <ServiceEditor
             row={editing}
+            priceUnits={list.data?.coin_units_per_coin ?? COIN_UNIT}
             locked={locked}
             onClose={() => setEditing(null)}
             onSaved={list.reload}
@@ -3211,15 +3212,18 @@ export function ServicesPage() {
 
 function ServiceEditor({
   row,
+  priceUnits,
   locked,
   onClose,
   onSaved,
 }: {
   row: Row
+  priceUnits: CoinUnitsPerCoin
   locked: boolean
   onClose: () => void
   onSaved: () => void
 }) {
+  const [units] = useState<CoinUnitsPerCoin>(() => row.coin_units_per_coin ?? priceUnits)
   const [form, setForm] = useState<Row>({
     name: "",
     description: "",
@@ -3263,8 +3267,8 @@ function ServiceEditor({
     sort_order: 0,
     is_active: true,
     ...row,
-    price_input: row.id ? amountToCoinNumber(row.price) : "",
-    fixed_input: amountToCoinNumber(row.commission_fixed || 0),
+    price_input: row.id ? amountToCoinNumber(row.price, units) : "",
+    fixed_input: amountToCoinNumber(row.commission_fixed || 0, units),
   })
   const [initialDraft] = useState(() => JSON.stringify(form))
   const [tab, setTab] = useState("main")
@@ -3501,12 +3505,16 @@ function ServiceEditor({
           .some((field) => optionReady[field.key] === false)
       }
       onSubmit={async () => {
-        if (!form.name.trim() || !(Number(form.price_input) > 0))
+        const price = parseRuleCoinAmount(form.price_input, units)
+        const fixed = parseRuleCoinAmount(form.fixed_input === "" ? 0 : form.fixed_input, units)
+        if (!form.name.trim() || price == null || price <= 0)
           throw new Error("请填写商品名称与有效价格。")
+        if (fixed == null) throw new Error("请填写有效的固定抽成。")
         const payload: Row = {
           ...form,
-          price: xaCoinToAmount(form.price_input),
-          commission_fixed: xaCoinToAmount(form.fixed_input),
+          price,
+          commission_fixed: fixed,
+          coin_units_per_coin: units,
           required_level: form.provider_kind
             ? null
             : form.required_level || null,
