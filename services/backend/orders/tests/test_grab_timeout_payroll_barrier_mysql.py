@@ -180,6 +180,10 @@ class GrabTimeoutPayrollBarrierMySQLTest(TransactionTestCase):
                 self.assertEqual(credited.data['code'], 0, credited.data)
             args = {'customer_id': flow.boss_account.pk, 'service_id': flow.service.pk, 'coin_units_per_coin': 100,
                     'gift_balance_amount': 100, 'compensation_balance_amount': 100}
+            discovery = flow.client.get('/api/admin/orders/dispatch-quote/',
+                {key: args[key] for key in ('customer_id', 'service_id')})
+            self.assertEqual(discovery.data['code'], 0, discovery.data)
+            self.assertEqual(discovery.data['data']['coin_units_per_coin'], 100)
             quote = flow.client.get('/api/admin/orders/dispatch-quote/', args)
             self.assertEqual(quote.data['code'], 0, quote.data)
             self.assertEqual((quote.data['data']['amount'], quote.data['data']['coin_units_per_coin'],

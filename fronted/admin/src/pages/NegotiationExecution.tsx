@@ -3,10 +3,11 @@ import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, coinUnit, formatMoney, getSes
 import { Button } from "@/components/ui/button"
 import { Feedback, MutationDialog, useLoad, type Row } from "@/components/business"
 import { request, requestId } from "@/api/request"
+import { matchesPreciseNegotiationReceipt } from "@/lib/negotiation-receipt"
 import { clearReview, reviewActive } from "@/lib/reviews"
 import { toast } from "sonner"
 
-type Intent = { proposal_id: number; client_request_id: string; refund_units?: number; coin_units_per_coin?: 100 }
+type Intent = { proposal_id: number; client_request_id: string; refund_units?: number; coin_units_per_coin?: 100; points_only_hundredths?: number }
 type FundingPreview = {
   refund_units: number
   coin_units_per_coin?: 100
@@ -27,7 +28,9 @@ function readIntent(key: string): Intent | "invalid" | null {
     return value && Number.isSafeInteger(value.proposal_id) && value.proposal_id > 0 &&
       typeof value.client_request_id === "string" && value.client_request_id.length > 0 &&
       value.client_request_id.length <= 64 && (value.coin_units_per_coin === undefined ? value.refund_units === undefined :
-        value.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(value.refund_units) && value.refund_units > 0)
+        value.coin_units_per_coin === HUNDREDTH_COIN_UNIT && Number.isSafeInteger(value.refund_units) && value.refund_units > 0) &&
+      (value.points_only_hundredths === undefined || (value.coin_units_per_coin === HUNDREDTH_COIN_UNIT &&
+        Number.isSafeInteger(value.points_only_hundredths) && value.points_only_hundredths >= 0))
       ? value : "invalid"
   } catch { return "invalid" }
 }
@@ -74,6 +77,8 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
   const matches = proposal && (!pending || (pending !== "invalid" && proposal.id === pending.proposal_id))
   const zero = proposal?.refund_units === 0
   const precise = proposal?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
+  const pointsOnly = precise && proposal?.refund_coin_units === 0 &&
+    Number.isSafeInteger(proposal.refund_points_hundredths) && proposal.refund_points_hundredths > 0
   const units = precise ? HUNDREDTH_COIN_UNIT : COIN_UNIT
   const money = (value: number) => formatMoney(value, units)
   const canCheck = !pending && proposal?.status === "ACCEPTED" && ticket.status === "OPEN" &&
@@ -103,6 +108,7 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
     : "账面金额可覆盖，实际执行时重新核验资金与凭证。"
   return <MutationDialog title={pending ? "核对协商处理" : zero ? "确认协商终止" : "确认执行协商退款"}
     description={pending && !proposal ? "请先核对原操作结果，系统只会使用原凭证重试。" : zero ? "核对双方已确认的方案。执行后终止受影响陪玩的服务，订单付款与约定收益保持不变。" :
+      pointsOnly ? "核对双方已确认的方案。执行后按原支付构成退还老板积分。" :
       "核对双方已确认的方案。执行后退还老板余额，并按约定处理受影响陪玩的收益、钱包和押金。"}
     onClose={onClose} submitText={pending ? "查询并重试原请求" : zero ? "确认终止" : "确认退款"} submitVariant="destructive"
     disabled={!reviewed || !ready}
@@ -111,7 +117,8 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
       if (!intent) {
         if (!canStart || !proposal) throw new Error("请先核对方案和资金。")
         intent = { proposal_id: proposal.id, client_request_id: requestId("negotiation-refund"),
-          ...(precise ? {refund_units: proposal.refund_units, coin_units_per_coin: HUNDREDTH_COIN_UNIT} : {}) }
+          ...(precise ? {refund_units: proposal.refund_units, coin_units_per_coin: HUNDREDTH_COIN_UNIT,
+            points_only_hundredths: pointsOnly ? proposal.refund_points_hundredths : 0} : {}) }
         try { localStorage.setItem(intentKey, JSON.stringify(intent)) }
         catch { throw new Error("无法保存协商操作凭证，请检查浏览器存储。") }
         setPending(intent)
@@ -121,11 +128,8 @@ export function NegotiationExecutionDialog({ ticket, proposal, onClose, onSaved 
       const payload = {proposal_id: submitted.proposal_id, client_request_id: submitted.client_request_id}
       const reviewKey = `/admin${path(ticket.id)}`
       function finish(result: Row) {
-        if (submitted.coin_units_per_coin !== undefined && (result.status !== "COMPLETED" ||
-          result.proposal_id !== submitted.proposal_id || result.client_request_id !== submitted.client_request_id ||
-          result.order_id !== ticket.order || result.coin_units_per_coin !== submitted.coin_units_per_coin ||
-          result.refund_units !== submitted.refund_units || !Number.isSafeInteger(result.customer_transaction_id) ||
-          result.customer_transaction_id <= 0)) throw new Error("原退款回执待核对，请保留原请求。")
+        if (submitted.coin_units_per_coin !== undefined && !matchesPreciseNegotiationReceipt(result, submitted, ticket.order))
+          throw new Error("原退款回执待核对，请保留原请求。")
         clearIntent(intentKey, submitted)
         toast.success(result.refund_units === 0 ? "协商终止已完成" : "协商退款已完成")
         onSaved()

@@ -1,4 +1,5 @@
 import {
+  ApiError,
   COIN_UNIT,
   HUNDREDTH_COIN_UNIT,
   coinText,
@@ -14,7 +15,10 @@ import {
   reservationRequestActionLabel,
   reservationRequestNotice,
   reservationRequestStorageKey,
+  serviceFundingSelection,
+  serviceQuoteUnits,
   useCurrentStore,
+  type CoinUnitsPerCoin,
   type ReservationRequestIntent,
   type ReservationRequestSnapshot,
 } from "@xa/shared"
@@ -160,6 +164,7 @@ export function ReservationPage() {
       return api.get<any>(`/orders/reservations/${id}/`)
     }, [id]),
     [quote, setQuote] = useState<Row | null>(null),
+    [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(),
     [quoteLoading, setQuoteLoading] = useState(false),
     [fundingEnabled, setFundingEnabled] = useState(false),
     [discountOptions, setDiscountOptions] = useState<Row[]>([]),
@@ -182,50 +187,52 @@ export function ReservationPage() {
     operationPending = !!intent || !!cancelSnapshot.intent || !!cancelSnapshot.error
   quoteScope.current = id
   useEffect(() => {
-    setQuote(null); setQuoteLoading(false); setFundingEnabled(false); setDiscountOptions([]); setDiscountSelection(""); setGiftBalance(""); setCompensationBalance("")
+    setQuote(null); setQuoteLoading(false); resetQuoteFunding(); setDiscountOptions([]); setDiscountSelection("")
     setIntent(readIntent("reservation-convert-" + id))
     setCancelSnapshot(owner && reservationId ? readReservationRequest(localStorage, cancelRequestKey) : { intent: null, error: "" })
     setOperationNotice("")
   }, [id, cancelRequestKey])
-  function fundingSelection() {
-    const values = [giftBalance, compensationBalance]
-    if (values.some(value => !/^\d*$/.test(value) || !Number.isSafeInteger(Number(value || 0) * 10) || Number(value || 0) * 10 > 2147483647))
-      throw new Error("赠送和赔付余额须填写非负整数店币")
-    return { gift_balance_amount: Number(giftBalance || 0) * 10,
-      compensation_balance_amount: Number(compensationBalance || 0) * 10 }
+  function resetQuoteFunding() {
+    setFundingUnits(undefined)
+    setFundingEnabled(false)
+    setGiftBalance("")
+    setCompensationBalance("")
   }
-  function quoteUrl() {
+  function quoteUrl(selected?: ReturnType<typeof serviceFundingSelection>, token = discountSelection) {
     return queryUrl(`/orders/reservations/${id}/quote/`, {
-      ...(fundingEnabled ? fundingSelection() : {}),
-      ...(discountSelection ? {discount_selection_token: discountSelection} : {}),
+      ...selected,
+      ...(token ? {discount_selection_token: token} : {}),
     })
   }
   async function readQuote() {
     setQuote(null)
     setQuoteLoading(true)
     try {
-    const selected = fundingEnabled ? fundingSelection() : {gift_balance_amount: 0, compensation_balance_amount: 0}
-    const latest = await api.get<any>(quoteUrl()),
-      service = await api.get<any>(
-        `/orders/services/${reservation.service.id}/`,
-      )
-    if (
-      Object.entries(latest.service || {}).some(
-        ([key, value]) => service[key] !== value,
-      )
-    )
-      throw new Error("商品信息已变化，请重新获取报价")
-    if (quoteScope.current === id) {
-      setFundingEnabled(latest.funding_selection_enabled === true)
-      setDiscountOptions((latest.discount_options || []).map((item: Row) =>
-        ({ ...item, coin_units_per_coin: latest.coin_units_per_coin })))
-      setDiscountSelection(latest.discount_selection_token || "")
-      setQuote({ ...latest, serviceDisplay: service, selected })
-    }
+      const selected = fundingEnabled && fundingUnits
+        ? serviceFundingSelection(giftBalance, compensationBalance, fundingUnits) : undefined
+      const latest = await api.get<any>(quoteUrl(selected)),
+        service = await api.get<any>(`/orders/services/${reservation.service.id}/`)
+      if (Object.entries(latest.service || {}).some(([key, value]) => service[key] !== value))
+        throw new Error("商品信息已变化，请重新获取报价")
+      const units = serviceQuoteUnits(latest.coin_units_per_coin)
+      if (quoteScope.current === id) {
+        setFundingUnits(units)
+        setFundingEnabled(latest.funding_selection_enabled === true)
+        setDiscountOptions((latest.discount_options || []).map((item: Row) =>
+          ({ ...item, coin_units_per_coin: units })))
+        setDiscountSelection(latest.discount_selection_token || "")
+        setQuote({ ...latest, coin_units_per_coin: units, serviceDisplay: service,
+          selected: selected ?? serviceFundingSelection(0, 0, units) })
+      }
     } catch (error) {
-      if (quoteScope.current === id) { setDiscountOptions([]); setDiscountSelection("") }
+      if (quoteScope.current === id) {
+        if (error instanceof ApiError && error.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
+        setDiscountOptions([]); setDiscountSelection("")
+      }
       throw error
-    } finally { if (quoteScope.current === id) setQuoteLoading(false) }
+    } finally {
+      if (quoteScope.current === id) setQuoteLoading(false)
+    }
   }
   async function convert(original: Intent) {
     const originalWithDecision = {
@@ -245,6 +252,7 @@ export function ReservationPage() {
       else load.reload()
     } catch (error) {
       const notice = reservationRequestNotice(error)
+      if (error instanceof ApiError && error.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
       if (notice.kind === "expired" || ["WALLET_UNIT_CHANGED", "PRICE_CHANGED", "SERVICE_CHANGED"]
         .includes((error as { errorCode?: string })?.errorCode || ""))
         storeIntent("reservation-convert-" + id, null)
@@ -305,19 +313,25 @@ export function ReservationPage() {
               reservation.provider?.display_name || reservation.provider?.name} />
             。
           </p>
-          {approved.funding_selection_enabled && <p>其中本金 {money(approved.amount - approved.selected.gift_balance_amount - approved.selected.compensation_balance_amount)}、赠送 {money(approved.selected.gift_balance_amount)}、赔付 {money(approved.selected.compensation_balance_amount)} {coinUnit()}。</p>}
+          {approved.funding_selection_enabled && <p>其中本金 {money(approved.amount - approved.selected.gift_balance_amount - approved.selected.compensation_balance_amount, approved.coin_units_per_coin)}、赠送 {money(approved.selected.gift_balance_amount, approved.coin_units_per_coin)}、赔付 {money(approved.selected.compensation_balance_amount, approved.coin_units_per_coin)} {coinUnit()}。</p>}
         </>
       ),
       confirm: "确认成单",
       action: async () => {
-        const current = await api.get<any>(quoteUrl())
+        const current = await api.get<any>(quoteUrl(approved.funding_selection_enabled ? approved.selected : undefined,
+          approved.discount_selection_token || "")).catch(error => {
+          if (error instanceof ApiError && error.errorCode === "WALLET_UNIT_CHANGED") {
+            resetQuoteFunding()
+            setQuote(null)
+          }
+          throw error
+        })
         if (
           current.amount !== approved.amount ||
-          current.coin_units_per_coin !== approved.coin_units_per_coin ||
+          serviceQuoteUnits(current.coin_units_per_coin) !== approved.coin_units_per_coin ||
           current.funding_selection_enabled !== approved.funding_selection_enabled ||
           current.discount_option_key !== approved.discount_option_key ||
           !current.balance_sufficient ||
-          JSON.stringify(fundingEnabled ? fundingSelection() : {gift_balance_amount: 0, compensation_balance_amount: 0}) !== JSON.stringify(approved.selected) ||
           JSON.stringify(current.service) !== JSON.stringify(approved.service)
         ) {
           setQuote(null)
@@ -470,8 +484,8 @@ export function ReservationPage() {
                   </select>
                 </label>}
                 {fundingEnabled && <div className="boss-form-grid">
-                  <Field label={`使用赠送（${coinUnit()}）`} value={giftBalance} onChange={value => {setGiftBalance(value); setQuote(null)}} inputMode="numeric" />
-                  <Field label={`使用赔付（${coinUnit()}）`} value={compensationBalance} onChange={value => {setCompensationBalance(value); setQuote(null)}} inputMode="numeric" />
+                  <Field label={`使用赠送（${coinUnit()}）`} value={giftBalance} onChange={value => {setGiftBalance(value); setQuote(null)}} inputMode="numeric" disabled={quoteLoading || busy} />
+                  <Field label={`使用赔付（${coinUnit()}）`} value={compensationBalance} onChange={value => {setCompensationBalance(value); setQuote(null)}} inputMode="numeric" disabled={quoteLoading || busy} />
                   <p className="boss-muted">默认不使用赠送和赔付，剩余金额由本金支付；调整后请重新报价。</p>
                 </div>}
                 {!quote && !quoteLoading && <div className="boss-reservation-quote-intro"><ShieldCheck size={24} /><p>获取实时价格后再决定是否成单，此步骤不会扣款。</p></div>}

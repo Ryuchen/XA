@@ -741,6 +741,12 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             ok(client.post(f'/api/orders/orders/{order.pk}/negotiation-proposal/',
                 {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
         self.assertTrue(ok(staff.get(path + 'negotiation-proposal/'))['execution_available'])
+        entry = ok(staff.get(path + 'negotiation-execution/'))
+        self.assertTrue(entry['execution_enabled'])
+        accepted = entry['proposal']
+        self.assertEqual((accepted['id'], accepted['coin_units_per_coin'], accepted['refund_units'],
+                          accepted['refund_coin_units'], accepted['refund_points_hundredths']),
+                         (proposal['id'], 100, refund_units, cash, points_returned))
         funding = ok(staff.get(path + 'negotiation-funding/', terms))
         self.assertTrue(funding['executable'])
         if external_recovery:
@@ -752,6 +758,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
         opening_lot, wallet_before, points_before = allocation.lot.remaining, self.wallet.balance, self.profile.points_balance
         payload = {'proposal_id': proposal['id'], 'client_request_id': 'native-transfer-points-refund-execute',
                    **terms}
+        original_ids = {key: payload[key] for key in ('proposal_id', 'client_request_id')}
         if external_recovery:
             from wallet.models import Wallet
             finance = self.native_points_staff('wallet:adjust')
@@ -785,7 +792,7 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
                 result = ok(staff.post(path + 'negotiation-execution/', payload, format='json'))
             due += timedelta(seconds=1)
         else:
-            result = ok(staff.post(path + 'negotiation-execution/', payload, format='json'))
+            result = ok(staff.post(path + 'negotiation-execution/', original_ids if not cash else payload, format='json'))
         self.assertEqual((result['wallet_refund_amount'], result['wallet_coin_units_per_coin']), (cash, 100))
         if external_recovery:
             refund = order.refund_records.get()
@@ -813,6 +820,9 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             self.assertIsNone(share.deposit_deficit_id)
         self.assertTrue(pause_wallet_writes('native-transfer-refund-replay'))
         self.assertEqual(ok(staff.post(path + 'negotiation-execution/', payload, format='json')), result)
+        if not cash:
+            self.assertEqual(ok(staff.get(path + 'negotiation-execution/', original_ids)), result)
+            self.assertEqual(ok(staff.post(path + 'negotiation-execution/', original_ids, format='json')), result)
         admin_path = f'/api/admin/orders/{order.pk}/'
         self.assertEqual(ok(staff.post(admin_path + 'transfer/', transfer_body, format='json'))[
             'native_transfer_receipt'], transfer_receipt)

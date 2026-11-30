@@ -19,6 +19,7 @@ export * from "./addon-refund-proposals";
 export * from "./order-lifecycle";
 export * from "./order-journey";
 export * from "./reservation-requests";
+export * from "./service-funding";
 export { readFundMarker, updateFundMarker } from "./fund-marker-storage";
 export * from "./saas";
 export * from "@xa/money";

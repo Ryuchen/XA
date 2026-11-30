@@ -2157,6 +2157,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     'coin_units_per_coin': data.get('coin_units_per_coin', 10), 'boss_confirmation': '老板已确认三种余额'}
 
         left, boss, owner, operator, companion, (old_path, new_path, service_path) = cases[0]
+        self.assertNotIn('coin_units_per_coin', ok(owner.get(old_path + 'quote/')))
         legacy_quote = ok(owner.get(old_path + 'quote/', old_choices))
         old_payload = payload(legacy_quote, 'reservation-funding-original', old_choices)
         old_paid = owner.post(old_path + 'convert/', old_payload, format='json')
@@ -2175,6 +2176,8 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             self.assertEqual(owner.post(old_path + 'convert/', old_payload, format='json').data['fundResult'], old_paid.data)
 
         exact_choices = {'gift_balance_amount': 200, 'compensation_balance_amount': 100, 'coin_units_per_coin': 100}
+        for client in (owner, operator):
+            self.assertEqual(ok(client.get(new_path + 'quote/'))['coin_units_per_coin'], 100)
         buyer_quote = ok(owner.get(new_path + 'quote/', exact_choices))
         quote = ok(operator.get(new_path + 'quote/', exact_choices))
         for data in (buyer_quote, quote):

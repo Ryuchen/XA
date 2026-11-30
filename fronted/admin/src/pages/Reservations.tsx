@@ -1,6 +1,6 @@
 import { DataRegion, DataValue } from "@/components/page-data-state"
 import { RecordHeading as PageHeader, RecordNotice } from "./OrderRecordVisual"
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit } from "@xa/shared"
+import { ApiError, COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, serviceFundingSelection, serviceQuoteUnits } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
@@ -107,16 +107,25 @@ export default function ReservationsPage() {
     original.client_request_id === (pending || undefined)?.requestId && Number.isSafeInteger(original.expected_amount)
     ? original : null
   const recoveringConversion = action === "convert" && pendingConversion !== null
+  function showQuote(value: Row, selected?: ReturnType<typeof serviceFundingSelection>) {
+    const units = serviceQuoteUnits(value.coin_units_per_coin)
+    setQuote({ ...value, reservationId: id, coin_units_per_coin: units,
+      selected: selected ?? serviceFundingSelection(0, 0, units) })
+    setDiscountToken(value.discount_selection_token || "")
+    setFundingDirty(false)
+    setReviewed(false)
+  }
+  async function readInitialQuote() {
+    const value = (await api(`${id}/quote/`)).data
+    setGiftBalance(0); setCompensationBalance(0); setBossConfirmation("")
+    showQuote(value)
+  }
   async function conversion() {
     if (quoteLoading) return
     setQuoteLoading(true)
     setError("")
     try {
-      const value = (await api(`${id}/quote/`)).data
-      setGiftBalance(0); setCompensationBalance(0); setBossConfirmation(""); setFundingDirty(false)
-      setQuote(value)
-      setDiscountToken(value.discount_selection_token || "")
-      setReviewed(false)
+      await readInitialQuote()
       setUnknown(false)
       setAction("convert")
     } catch (cause: any) {
@@ -126,16 +135,24 @@ export default function ReservationsPage() {
     }
   }
   async function refreshFundingQuote() {
-    if ([giftBalance, compensationBalance].some(value => !Number.isSafeInteger(value) || value < 0 || value * 10 > 2147483647))
-      throw new Error("赠送与赔付须填写非负整数店币")
+    if (quote?.reservationId !== id) throw new Error("请先获取当前预约的报价")
+    const selected = quote.funding_selection_enabled
+      ? serviceFundingSelection(giftBalance, compensationBalance, quote.coin_units_per_coin) : undefined
     setQuoteLoading(true)
     setError("")
     try {
       const value = (await api(`${id}/quote/`, "GET", undefined, {
-        gift_balance_amount: giftBalance * 10, compensation_balance_amount: compensationBalance * 10,
+        ...selected,
         ...(discountToken ? {discount_selection_token: discountToken} : {}),
       })).data
-      setQuote(value); setFundingDirty(false); setReviewed(false)
+      if (serviceQuoteUnits(value.coin_units_per_coin) !== quote.coin_units_per_coin) {
+        await readInitialQuote()
+        throw new Error("钱包单位已变化，请按最新报价重新选择资金来源。")
+      }
+      showQuote(value, selected)
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") await readInitialQuote()
+      throw cause
     } finally { setQuoteLoading(false) }
   }
   return (
@@ -490,7 +507,7 @@ export default function ReservationsPage() {
               disabled={
                 !recoveringConversion && (unknown ||
                 (action === "convert" &&
-                  (!quote?.balance_sufficient || !reviewed || quoteLoading || fundingDirty ||
+                  (quote?.reservationId !== id || !quote?.balance_sufficient || !reviewed || quoteLoading || fundingDirty ||
                     ((quote?.funding_selection_enabled || quote?.discount_selection_enabled) && bossConfirmation.trim().length < 2))))
               }
               submitText={action === "convert" ? (pendingConversion ? "核对并恢复原付款" : "确认扣款并转单") : "确认处理"}
@@ -511,14 +528,23 @@ export default function ReservationsPage() {
                 const latest = (await api(`${id}/`)).data
                 if (!latest.allowed_actions.includes(action))
                   throw new Error("预约状态已变化，请重新读取。")
-                const precise = action === "convert" && quote?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
-                if (precise && quote) {
-                  const currentQuote = (await api(`${id}/quote/`, "GET", undefined,
-                    quote.discount_selection_enabled ? { discount_selection_token: quote.discount_selection_token } : {})).data
-                  if (currentQuote.amount !== quote.amount || currentQuote.coin_units_per_coin !== quote.coin_units_per_coin ||
+                if (action === "convert" && quote) {
+                  if (quote.reservationId !== id) throw new Error("请先获取当前预约的报价")
+                  const currentQuote = (await api(`${id}/quote/`, "GET", undefined, {
+                    ...(quote.funding_selection_enabled ? quote.selected : {}),
+                    ...(quote.discount_selection_enabled ? { discount_selection_token: quote.discount_selection_token } : {}),
+                  }).catch(async cause => {
+                    if (cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") await readInitialQuote()
+                    throw cause
+                  })).data
+                  if (serviceQuoteUnits(currentQuote.coin_units_per_coin) !== quote.coin_units_per_coin ||
+                      currentQuote.funding_selection_enabled !== quote.funding_selection_enabled) {
+                    await readInitialQuote()
+                    throw new Error("钱包或资金选择已变化，请按最新报价重新确认。")
+                  }
+                  if (currentQuote.amount !== quote.amount || currentQuote.discount_option_key !== quote.discount_option_key ||
                       !currentQuote.balance_sufficient || JSON.stringify(currentQuote.service) !== JSON.stringify(quote.service)) {
-                    setQuote(currentQuote)
-                    setReviewed(false)
+                    showQuote(currentQuote, quote.selected)
                     throw new Error("预约报价已变化，请核对后重新确认。")
                   }
                 }
@@ -530,10 +556,9 @@ export default function ReservationsPage() {
                         expected_amount: quote!.amount,
                         expected_service: quote!.service,
                         client_request_id: requestId("reservation"),
-                        ...(precise ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT } : {}),
+                        ...(quote!.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? { coin_units_per_coin: HUNDREDTH_COIN_UNIT } : {}),
                         ...(quote!.discount_selection_enabled ? {discount_selection_token: quote!.discount_selection_token} : {}),
-                        ...(quote!.funding_selection_enabled ? {gift_balance_amount: giftBalance * 10,
-                          compensation_balance_amount: compensationBalance * 10} : {}),
+                        ...(quote!.funding_selection_enabled ? quote!.selected : {}),
                         ...((quote!.funding_selection_enabled || quote!.discount_selection_enabled)
                           ? {boss_confirmation: bossConfirmation.trim()} : {}),
                       },
@@ -549,6 +574,8 @@ export default function ReservationsPage() {
                   void list.reload()
                   void current.reload()
                 } catch (cause: any) {
+                  if (action === "convert" && cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED")
+                    await readInitialQuote()
                   if (!cause.status || cause.status >= 500) setUnknown(true)
                   throw cause
                 }
@@ -576,9 +603,10 @@ export default function ReservationsPage() {
                   </label>}
                   {quote.funding_selection_enabled && <div className="grid grid-cols-2 gap-3">
                     <Field field={{key:"reservation-gift-balance", label:`使用赠送（${coinUnit()}）`, type:"number", min:0, step:1}}
-                      value={giftBalance} onChange={value => {setGiftBalance(value); setFundingDirty(true); setReviewed(false)}} />
+                      value={giftBalance} disabled={quoteLoading} onChange={value => {setGiftBalance(value); setFundingDirty(true); setReviewed(false)}} />
                     <Field field={{key:"reservation-compensation-balance", label:`使用赔付（${coinUnit()}）`, type:"number", min:0, step:1}}
-                      value={compensationBalance} onChange={value => {setCompensationBalance(value); setFundingDirty(true); setReviewed(false)}} />
+                      value={compensationBalance} disabled={quoteLoading} onChange={value => {setCompensationBalance(value); setFundingDirty(true); setReviewed(false)}} />
+                    <p className="col-span-2 text-sm">本次报价：本金 {amountToXaCoin(quote.amount - quote.selected.gift_balance_amount - quote.selected.compensation_balance_amount, quote.coin_units_per_coin)} · 赠送 {amountToXaCoin(quote.selected.gift_balance_amount, quote.coin_units_per_coin)} · 赔付 {amountToXaCoin(quote.selected.compensation_balance_amount, quote.coin_units_per_coin)} {coinUnit()}</p>
                     <p className="col-span-2 text-xs text-muted-foreground">本金余额 {amountToXaCoin(quote.prepaid_balance, quote.coin_units_per_coin)} · 赠送余额 {amountToXaCoin(quote.gift_balance, quote.coin_units_per_coin)} · 赔付余额 {amountToXaCoin(quote.compensation_balance, quote.coin_units_per_coin)} {coinUnit()}</p>
                   </div>}
                   {(quote.funding_selection_enabled || quote.discount_selection_enabled) && <>

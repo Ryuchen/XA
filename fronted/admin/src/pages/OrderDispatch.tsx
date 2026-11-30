@@ -1,7 +1,6 @@
 import { RecordSection as FormSection } from "./OrderRecordVisual"
-import { COIN_UNIT, coinText, coinUnit } from "@xa/shared"
+import { ApiError, COIN_UNIT, coinText, coinUnit, getSession, serviceFundingSelection, serviceQuoteUnits, type CoinUnitsPerCoin } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
-import { getSession } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -41,6 +40,7 @@ export default function DispatchDialog({
   })
   const [service, setService] = useState<Row | null>(null)
   const [quote, setQuote] = useState<Row | null>(null)
+  const [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>()
   const [fundingEnabled, setFundingEnabled] = useState(false)
   const [discountOptions, setDiscountOptions] = useState<Row[]>([])
   const [discountToken, setDiscountToken] = useState("")
@@ -49,7 +49,6 @@ export default function DispatchDialog({
   const [reviewed, setReviewed] = useState(false)
   const [originalReview] = useState(pendingDispatch)
   const [unknown, setUnknown] = useState(!!originalReview)
-  const [intent] = useState(() => requestId("dispatch"))
   const pending = useRef<Row | null>(originalReview?.originalPayload ?? null)
   const sequence = useRef(0)
   const alive = useRef(true)
@@ -68,11 +67,17 @@ export default function DispatchDialog({
   const fixed = quote?.commission_type === "FIXED"
   const count = Number(service?.fulfillment_provider_count ?? service?.billing_provider_count ?? 1)
   const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
+  function resetQuoteFunding() {
+    setFundingUnits(undefined)
+    setFundingEnabled(false)
+    setForm(old => ({ ...old, giftBalance: 0, compensationBalance: 0, bossConfirmation: "" }))
+  }
   function change(patch: Row) {
     ++sequence.current
     if (["customer_id", "service_id", "game_rounds"].some(key => Object.prototype.hasOwnProperty.call(patch, key))) {
       setDiscountOptions([]); setDiscountToken("")
     }
+    if ("customer_id" in patch || "service_id" in patch) resetQuoteFunding()
     setForm((old) => ({ ...old, bossConfirmation: "", ...patch }))
     setQuote(null)
     setReviewed(false)
@@ -92,9 +97,8 @@ export default function DispatchDialog({
         form.game_rounds < 1
       )
         throw new Error("请选择老板、套餐和有效整数数量。")
-      if (fundingEnabled && [form.giftBalance, form.compensationBalance].some(value =>
-        !Number.isSafeInteger(value) || value < 0 || value * 10 > 2147483647))
-        throw new Error("赠送与赔付须填写非负整数店币。")
+      const selected = fundingEnabled && fundingUnits
+        ? serviceFundingSelection(form.giftBalance, form.compensationBalance, fundingUnits) : undefined
       const data = (
         await request({
           url: "/orders/dispatch-quote/",
@@ -103,18 +107,22 @@ export default function DispatchDialog({
             service_id: form.service_id,
             game_rounds: form.game_rounds,
             ...(discountToken ? {discount_selection_token: discountToken} : {}),
-            ...(fundingEnabled ? {gift_balance_amount: form.giftBalance * 10,
-              compensation_balance_amount: form.compensationBalance * 10} : {}),
+            ...selected,
           },
         })
       ).data
       if (!current(id)) return
+      const units = serviceQuoteUnits(data.coin_units_per_coin)
+      setFundingUnits(units)
       setFundingEnabled(data.funding_selection_enabled === true)
       setDiscountOptions(data.discount_options || [])
       setDiscountToken(data.discount_selection_token || "")
-      setQuote(data)
+      setQuote({ ...data, coin_units_per_coin: units, selected: selected ?? serviceFundingSelection(0, 0, units) })
     } catch (cause: any) {
-      if (current(id)) { setDiscountOptions([]); setDiscountToken(""); setError(cause.message || "试算未完成，请重试。") }
+      if (current(id)) {
+        if (cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
+        setDiscountOptions([]); setDiscountToken(""); setError(cause.message || "试算未完成，请重试。")
+      }
     } finally {
       if (current(id)) setQuoting(false)
     }
@@ -148,7 +156,7 @@ export default function DispatchDialog({
             throw new Error("有一笔代下单结果待核对，请先查看原请求。")
           }
           pending.current = {
-            client_request_id: intent,
+            client_request_id: requestId("dispatch"),
             customer_id: form.customer_id,
             service_id: form.service_id,
             game_rounds: form.game_rounds,
@@ -161,8 +169,7 @@ export default function DispatchDialog({
             game_nickname: String(form.game_nickname).trim(),
             game_uid: String(form.game_uid).trim(),
             remark: form.remark,
-            ...(fundingEnabled ? {gift_balance_amount: form.giftBalance * COIN_UNIT,
-              compensation_balance_amount: form.compensationBalance * COIN_UNIT} : {}),
+            ...(quote.funding_selection_enabled ? quote.selected : {}),
             ...((fundingEnabled || quote.discount_selection_enabled)
               ? {boss_confirmation: String(form.bossConfirmation).trim()} : {}),
           }
@@ -180,6 +187,7 @@ export default function DispatchDialog({
             setUnknown(false)
             setQuote(null)
             setReviewed(false)
+            if (cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
           } else {
             setUnknown(true)
           }
@@ -197,7 +205,7 @@ export default function DispatchDialog({
               resource="users"
               label="下单老板"
               value={form.customer_id}
-              onChange={(value) => change({ customer_id: value, giftBalance: 0, compensationBalance: 0 })}
+              onChange={(value) => change({ customer_id: value })}
             />
             <OptionPicker
               resource="service-items"
@@ -266,7 +274,7 @@ export default function DispatchDialog({
               <select aria-label="优惠组合" className="min-h-10 rounded-md border bg-background px-3" value={discountToken}
                 onChange={event => {setDiscountToken(event.target.value); change({})}}>
                 {discountOptions.map((item, index) => <option key={item.key} value={item.selection_token}>
-                  {item.label} · 实付 {amountToXaCoin(item.amount)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
+                  {item.label} · 实付 {amountToXaCoin(item.amount, fundingUnits)} {coinUnit()}{index === 0 ? "（推荐）" : ""}
                 </option>)}
               </select>
             </label>}
@@ -300,7 +308,7 @@ export default function DispatchDialog({
               </p>
               <p className="text-sm">游戏资料：{Object.entries(accountLabels).map(([key, label]) => `${label} ${String(form[key] || "").trim() || "未填"}`).join(" · ")}</p>
               {quote.funding_selection_enabled && <>
-                <p className="text-sm">本金 {amountToXaCoin(quote.amount - form.giftBalance * COIN_UNIT - form.compensationBalance * COIN_UNIT, quoteUnits)} · 赠送 {form.giftBalance} · 赔付 {form.compensationBalance} {coinUnit()}</p>
+                <p className="text-sm">本金 {amountToXaCoin(quote.amount - quote.selected.gift_balance_amount - quote.selected.compensation_balance_amount, quoteUnits)} · 赠送 {amountToXaCoin(quote.selected.gift_balance_amount, quoteUnits)} · 赔付 {amountToXaCoin(quote.selected.compensation_balance_amount, quoteUnits)} {coinUnit()}</p>
                 <p className="text-xs text-muted-foreground">余额：本金 {amountToXaCoin(quote.prepaid_balance, quoteUnits)} · 赠送 {amountToXaCoin(quote.gift_balance, quoteUnits)} · 赔付 {amountToXaCoin(quote.compensation_balance, quoteUnits)} {coinUnit()}</p>
                 {!quote.balance_sufficient && <Feedback message="所选资金来源余额不足，请调整后重新试算。" />}
               </>}
