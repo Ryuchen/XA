@@ -85,14 +85,15 @@ export type H5ComplianceReceipt = {
   createdAt: string
 }
 
-export type H5PublishPayload = {
+type H5WritePayload = {
   client_request_id: string
   expected_version: number
+  expected_published?: boolean
+}
+export type H5PublishPayload = H5WritePayload & {
   copyright_confirmed: true
 }
-export type H5WithdrawPayload = {
-  client_request_id: string
-  expected_version: number
+export type H5WithdrawPayload = H5WritePayload & {
   reason: string
 }
 export type H5WriteIntent = {
@@ -408,20 +409,20 @@ export function parseH5MutationResult(value: unknown, intent: H5WriteIntent): H5
 
 export function createH5WriteIntent(
   context: { storeSlug: string; sessionId: string },
-  kindValue: H5PageKind,
+  page: Pick<H5PageSummary, "kind" | "revision" | "published">,
   operation: "publish" | "withdraw",
-  expectedVersion: number,
   clientRequestId: string,
   reason = "",
 ): H5WriteIntent {
   if (!STORE_SLUG.test(context.storeSlug) || !context.sessionId || context.sessionId.length > 128 ||
-      !kind(kindValue) || !integer(expectedVersion) || !clientRequestId.trim() ||
+      !kind(page.kind) || !integer(page.revision) || typeof page.published !== "boolean" || !clientRequestId.trim() ||
       clientRequestId.trim() !== clientRequestId || clientRequestId.length > 64) invalid("H5 写入身份或请求编号无效")
-  const base = { version: 1 as const, storeSlug: context.storeSlug, sessionId: context.sessionId, kind: kindValue }
-  if (operation === "publish") return { ...base, operation, payload: { client_request_id: clientRequestId, expected_version: expectedVersion, copyright_confirmed: true } }
+  const base = { version: 1 as const, storeSlug: context.storeSlug, sessionId: context.sessionId, kind: page.kind }
+  const payload = { client_request_id: clientRequestId, expected_version: page.revision, expected_published: page.published }
+  if (operation === "publish") return { ...base, operation, payload: { ...payload, copyright_confirmed: true } }
   const trimmed = reason.trim()
   if (!trimmed || trimmed.length > 255) invalid("请填写 255 字以内的撤回原因")
-  return { ...base, operation, payload: { client_request_id: clientRequestId, expected_version: expectedVersion, reason: trimmed } }
+  return { ...base, operation, payload: { ...payload, reason: trimmed } }
 }
 
 export function parseH5WriteIntent(raw: string | null, context: { storeSlug: string; sessionId: string }): H5WriteIntent | null {
@@ -436,13 +437,21 @@ export function parseH5WriteIntent(raw: string | null, context: { storeSlug: str
     if (typeof payload.client_request_id !== "string" || !payload.client_request_id.trim() ||
         payload.client_request_id.trim() !== payload.client_request_id || payload.client_request_id.length > 64 ||
         !integer(payload.expected_version)) invalid("invalid")
-    if (value.operation === "publish") {
-      if (!exactKeys(payload, "client_request_id,copyright_confirmed,expected_version") || payload.copyright_confirmed !== true) invalid("invalid")
-      return { ...base, operation: "publish", payload: { client_request_id: payload.client_request_id, expected_version: payload.expected_version, copyright_confirmed: true } }
+    const published = payload.expected_published
+    const hasPublished = typeof published === "boolean"
+    const stateKeys = hasPublished ? "expected_published,expected_version" : "expected_version"
+    const request = {
+      client_request_id: payload.client_request_id,
+      expected_version: payload.expected_version,
+      ...(hasPublished ? { expected_published: published } : {}),
     }
-    if (value.operation === "withdraw" && exactKeys(payload, "client_request_id,expected_version,reason") &&
+    if (value.operation === "publish") {
+      if (!exactKeys(payload, `client_request_id,copyright_confirmed,${stateKeys}`) || payload.copyright_confirmed !== true) invalid("invalid")
+      return { ...base, operation: "publish", payload: { ...request, copyright_confirmed: true } }
+    }
+    if (value.operation === "withdraw" && exactKeys(payload, `client_request_id,${stateKeys},reason`) &&
         typeof payload.reason === "string" && payload.reason.trim() && payload.reason.trim() === payload.reason && payload.reason.length <= 255) {
-      return { ...base, operation: "withdraw", payload: { client_request_id: payload.client_request_id, expected_version: payload.expected_version, reason: payload.reason } }
+      return { ...base, operation: "withdraw", payload: { ...request, reason: payload.reason } }
     }
     invalid("invalid")
   } catch {
@@ -501,8 +510,8 @@ export function h5WriteMessage(cause: unknown, recovering = false): string {
   const error = cause as { status?: number; errorCode?: string; body?: { errorCode?: string } } | null
   const code = error?.errorCode || error?.body?.errorCode
   const failure = h5WriteFailure(cause, recovering)
-  if (code === "H5_REVISION_CONFLICT") return "页面版本已变化，本次写入未执行。请核对刷新后的内容，再重新确认。"
-  if (code === "H5_PAGE_NOT_PUBLISHED") return "页面当前已未发布，本次撤回未重复执行。请刷新核对。"
+  if (code === "H5_REVISION_CONFLICT") return "页面版本或发布状态已变化，本次操作未执行。请核对刷新后的页面，再重新确认。"
+  if (code === "H5_PAGE_NOT_PUBLISHED") return "页面当前没有在线版本。请核对刷新后的页面。"
   if (code === "REQUEST_ID_CONFLICT") return "请求编号已用于其他操作，不能生成新发布掩盖结果；请联系管理员核对原请求。"
   if (code === "H5_RESULT_UNAVAILABLE") return "服务端已受理原请求但回执暂不可用，请继续使用同号恢复或联系管理员。"
   if (failure.kind === "denied") return `操作被权限策略拒绝。${h5ErrorMessage(cause)}${recovering ? " 原请求仍保留，恢复权限后继续同号核对。" : ""}`

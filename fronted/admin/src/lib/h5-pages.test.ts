@@ -78,10 +78,10 @@ function preview(kind: H5PageKind, snapshot: H5Snapshot) {
   return { kind, publishable: true, issues: [], draftDigest: sha, snapshot }
 }
 function publishIntent(): H5WriteIntent {
-  return createH5WriteIntent(identity, "INTRODUCTION", "publish", 0, "h5-publish-fixed")
+  return createH5WriteIntent(identity, summary("INTRODUCTION"), "publish", "h5-publish-fixed")
 }
 function withdrawIntent(): H5WriteIntent {
-  return createH5WriteIntent(identity, "INTRODUCTION", "withdraw", 1, "h5-withdraw-fixed", "内容需要更新")
+  return createH5WriteIntent(identity, publishedSummary(), "withdraw", "h5-withdraw-fixed", "内容需要更新")
 }
 function publishResult(overrides: Record<string, unknown> = {}) {
   return {
@@ -204,6 +204,29 @@ test("公开链接只使用当前门店 boss_url 源站", () => {
   ]) assert.throws(() => h5PublicUrl(path, { ...store, bossUrl }), /源站|公开路径/)
 })
 
+test("新操作使用同一目录条目的版本和状态，撤回前后的同一版本状态可区分", () => {
+  const rows = directory()
+  const online = parseH5PageDirectory(rows).list[2]
+  rows.list[2] = { ...publishedSummary(), published: false, currentVersion: null }
+  const offline = parseH5PageDirectory(rows).list[2]
+
+  for (const [page, expectedPublished] of [[online, true], [offline, false]] as const) {
+    const intent = createH5WriteIntent(identity, page, "publish", "h5-publish-fixed")
+    assert.equal(intent.kind, "INTRODUCTION")
+    assert.deepEqual(intent.payload, {
+      client_request_id: "h5-publish-fixed", expected_version: 1,
+      expected_published: expectedPublished, copyright_confirmed: true,
+    })
+    assert.deepEqual(parseH5WriteIntent(JSON.stringify(intent), identity), intent)
+  }
+  const withdraw = createH5WriteIntent(identity, online, "withdraw", "h5-withdraw-fixed", "  内容需要更新  ")
+  assert.deepEqual(withdraw.payload, {
+    client_request_id: "h5-withdraw-fixed", expected_version: 1,
+    expected_published: true, reason: "内容需要更新",
+  })
+  assert.deepEqual(parseH5WriteIntent(JSON.stringify(withdraw), identity), withdraw)
+})
+
 test("请求写前持久化，网络未知后恢复完全相同的门店、版本、内容和请求号", async () => {
   let saved: string | null = null
   const sent: H5WriteIntent[] = []
@@ -239,16 +262,43 @@ test("请求写前持久化，网络未知后恢复完全相同的门店、版�
   for (const value of sent) assert.deepEqual(value, intent)
 })
 
+test("旧发布和撤回按原请求体恢复，回执重放不补发布状态字段", async () => {
+  const base = { version: 1 as const, ...identity, kind: "INTRODUCTION" as const }
+  const intents: H5WriteIntent[] = [
+    { ...base, operation: "publish", payload: { client_request_id: "old-publish", expected_version: 0, copyright_confirmed: true } },
+    { ...base, operation: "withdraw", payload: { client_request_id: "old-withdraw", expected_version: 1, reason: "旧撤回原因" } },
+  ]
+  for (const original of intents) {
+    const stored = JSON.stringify(original)
+    let saved: string | null = stored
+    const result = await submitH5Write(parseH5WriteIntent(stored, identity)!, {
+      save(value) { saved = JSON.stringify(value) },
+      clear() { saved = null },
+      async send(value) {
+        assert.equal(saved, stored)
+        assert.deepEqual(value, original)
+        assert.equal(Object.hasOwn(value.payload, "expected_published"), false)
+        const receipt = value.operation === "publish" ? publishResult({ replayed: true }) : withdrawResult({ replayed: true })
+        return parseH5MutationResult(receipt, value)
+      },
+    }, { recovering: true })
+    assert.equal(result.replayed, true)
+    assert.equal(saved, null)
+  }
+})
+
 test("409 版本冲突不会自动换号重试；首次 403 与恢复中 403 分别处理", async () => {
   for (const [recovering, code] of [[false, "H5_REVISION_CONFLICT"], [true, "H5_REVISION_CONFLICT"], [false, "H5_PAGE_NOT_PUBLISHED"]] as const) {
     let cleared = 0
     let calls = 0
+    const conflict = new ApiError("冲突", 409, { code: 409, msg: "冲突", errorCode: code })
     await assert.rejects(submitH5Write(code === "H5_PAGE_NOT_PUBLISHED" ? withdrawIntent() : publishIntent(), {
       save() {}, clear() { cleared++ },
-      async send() { calls++; throw new ApiError("冲突", 409, { code: 409, msg: "冲突", errorCode: code }) },
+      async send() { calls++; throw conflict },
     }, { recovering }), /冲突/)
     assert.equal(calls, 1)
     assert.equal(cleared, 1)
+    if (code === "H5_REVISION_CONFLICT") assert.match(h5WriteMessage(conflict, recovering), /发布状态已变化.*重新确认/)
   }
   assert.deepEqual(h5WriteFailure(new ApiError("拒绝", 403), false), { kind: "denied", clear: true })
   assert.deepEqual(h5WriteFailure(new ApiError("拒绝", 403), true), { kind: "denied", clear: false })
@@ -277,7 +327,7 @@ test("存储失败时不发送，撤回必须保留原原因且版权确认只�
     async send() { sent = true; return publishResult() as H5MutationResult },
   }), /存储不可用/)
   assert.equal(sent, false)
-  assert.throws(() => createH5WriteIntent(identity, "INTRODUCTION", "withdraw", 1, "fixed", "  "), /撤回原因/)
+  assert.throws(() => createH5WriteIntent(identity, publishedSummary(), "withdraw", "fixed", "  "), /撤回原因/)
   const withdrawn = withdrawIntent()
   assert.equal(withdrawn.operation, "withdraw")
   assert.equal(withdrawn.payload.reason, "内容需要更新")
@@ -287,4 +337,9 @@ test("存储失败时不发送，撤回必须保留原原因且版权确认只�
   assert.throws(() => parseH5WriteIntent(JSON.stringify({
     ...published, payload: { ...published.payload, copyright_confirmed: false },
   }), identity), /已阻止新写入/)
+  for (const intent of [published, withdrawn]) {
+    assert.throws(() => parseH5WriteIntent(JSON.stringify({
+      ...intent, payload: { ...intent.payload, expected_published: "false" },
+    }), identity), /已阻止新写入/)
+  }
 })

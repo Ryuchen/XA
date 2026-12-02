@@ -517,3 +517,32 @@ class H5PublishingTests(APITestCase):
             self.assertEqual(second_version.pk, first_version.pk)
             self.assertEqual(second_version.snapshot['store']['name'], '分店电竞')
             self.assertEqual(second_version.version, 1)
+
+    def test_guarded_publish_can_retry_after_rejection_but_not_rewrite_completed_intent(self):
+        request_id = 'guarded-h5-retry'
+        kind = 'INTRODUCTION'
+        bad = self.publish(kind, request_id=request_id, expected_published='false')
+        self.assertEqual(bad.status_code, 400, bad.content)
+        with store_context(self.first):
+            Store.objects.filter(pk=self.first.pk).update(introduction='全网最低')
+        denied = self.publish(kind, request_id=request_id, expected_published=False)
+        self.assertEqual(denied.status_code, 400, denied.content)
+        self.assertEqual(denied.data.get('errorCode'), 'CONTENT_COMPLIANCE_VIOLATION')
+        self.assertFalse(H5Page.objects.exists())
+        self.assertFalse(IdempotencyKey.objects.filter(request_id=request_id).exists())
+        self.assertFalse(AdminAuditLog.objects.filter(resource='h5-page-publish').exists())
+
+        with store_context(self.first):
+            Store.objects.filter(pk=self.first.pk).update(introduction='合成门店介绍')
+        created = self.publish(kind, request_id=request_id, expected_published=False)
+        self.assertEqual(created.status_code, 201, created.content)
+        exact = self.publish(kind, request_id=request_id, expected_published=False)
+        self.assertEqual(exact.status_code, 200, exact.content)
+        self.assertTrue(exact.data['data']['replayed'])
+        for modified in ({}, {'expected_published': True}):
+            conflict = self.publish(kind, request_id=request_id, **modified)
+            self.assertEqual(conflict.status_code, 409, conflict.content)
+            self.assertEqual(conflict.data.get('errorCode'), 'REQUEST_ID_CONFLICT')
+        self.assertEqual(H5PageVersion.objects.count(), 1)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='h5-page-publish').count(), 1)
+        self.assertEqual(IdempotencyKey.objects.filter(request_id=request_id).count(), 1)

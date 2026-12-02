@@ -53,7 +53,7 @@ import {
 import { errorMessage, request, requestId, reviewedFundRequest } from "@/api/request"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
-import { downloadOrderExport } from "@/lib/order-export"
+import { canExportOrders, downloadOrderExport } from "@/lib/order-export"
 import {
   amountToCoinNumber,
   amountToXaCoin,
@@ -189,7 +189,7 @@ export default function OrdersPage() {
             description="客服代下单与老板 H5 下单统一追踪，按本店权限处理派单、履约和售后。"
           >
             <RefreshButton loading={result.loading} reload={result.reload} />
-            {auth.hasPerm("order:export") && (
+            {canExportOrders(auth.user) && (
               <Button
                 size="sm"
                 variant="outline"

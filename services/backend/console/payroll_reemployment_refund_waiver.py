@@ -6,6 +6,7 @@ from rest_framework.exceptions import ValidationError
 
 from orders.models import OrderAddonPayment, OrderAddonRefund, OrderRefund
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .payroll_calculation import raw_to_fen
 from .payroll_models import (PayrollReemploymentPlan, PayrollReemploymentRefundWaiver, PayrollRun,
                              PayrollSeparationSettlement)
@@ -26,9 +27,11 @@ def _payment(source):
                 or tx.tx_type != 'PAY' or tx.status != 'SUCCESS' or tx.amount >= 0
                 or tx.reversal_of_id or tx.reversals.exists()
                 or tx.wallet.account_id != tx.order.customer_account_id
-                or tx.amount != -tx.order.amount or tx.balance_after != tx.balance_before + tx.amount):
+                or tx.amount != -convert_coin_units(
+                    tx.order.amount, LEGACY_COIN_UNITS, tx.coin_units_per_coin)
+                or tx.balance_after != tx.balance_before + tx.amount):
             raise ValidationError('已确认工资主单付款凭证待核对')
-        moment, amount = tx.created_at, raw_to_fen(-tx.amount)
+        moment, amount = tx.created_at, raw_to_fen(-tx.amount, tx.coin_units_per_coin)
         refunds = OrderRefund.objects.filter(order_id=tx.order_id, amount__gt=0)
     elif origin == 'ADDON':
         payment = OrderAddonPayment.objects.select_related('intent__order', 'buyer_transaction__wallet').filter(pk=source_id).first()

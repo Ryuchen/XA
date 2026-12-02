@@ -47,7 +47,7 @@ class H5SourceUnavailable(APIException):
 class H5RevisionConflict(APIException):
     status_code = 409
     default_code = 'H5_REVISION_CONFLICT'
-    default_detail = 'H5 页面版本已变化，请刷新后重试'
+    default_detail = 'H5 页面版本或发布状态已变化，请刷新后重试'
 
 
 class H5NotPublished(APIException):
@@ -285,7 +285,7 @@ def _compliance_values(snapshot):
 def _validate_payload(data, allowed):
     if not isinstance(data, dict):
         raise ValidationError('请求正文必须是 JSON 对象')
-    unknown = sorted(set(data) - set(allowed))
+    unknown = sorted(set(data) - set(allowed) - {'expected_published'})
     if unknown:
         raise ValidationError({'unknown_fields': unknown})
     request_id = data.get('client_request_id')
@@ -298,7 +298,10 @@ def _validate_payload(data, allowed):
     expected = data.get('expected_version')
     if type(expected) is not int or expected < 0:
         raise ValidationError({'expected_version': '必须是非负整数'})
-    return normalize_request_id(request_id), expected
+    expected_published = data.get('expected_published')
+    if 'expected_published' in data and type(expected_published) is not bool:
+        raise ValidationError({'expected_published': '必须是布尔值'})
+    return normalize_request_id(request_id), expected, expected_published
 
 
 def _receipt_replay(request, scope):
@@ -335,9 +338,10 @@ def _locked_page(kind, *, create):
     return H5Page.objects.select_for_update().get(pk=page.pk)
 
 
-def _check_revision(page, expected):
+def _check_revision(page, expected, expected_published):
     revision = page.revision if page is not None else 0
-    if revision != expected:
+    published = bool(page and page.current_version_id)
+    if revision != expected or (expected_published is not None and published != expected_published):
         raise H5RevisionConflict()
 
 
@@ -393,7 +397,7 @@ def record_audit(request, *, resource, page, body):
 
 
 def publish_page(request, kind):
-    _, expected = _validate_payload(request.data, {'client_request_id', 'expected_version', 'copyright_confirmed'})
+    _, expected, expected_published = _validate_payload(request.data, {'client_request_id', 'expected_version', 'copyright_confirmed'})
     if request.data.get('copyright_confirmed') is not True:
         raise ValidationError({'copyright_confirmed': '发布前须确认页面文字素材权利'})
     with transaction.atomic():
@@ -402,7 +406,7 @@ def publish_page(request, kind):
         if replay is not None:
             return replay
         page = _locked_page(kind, create=True)
-        _check_revision(page, expected)
+        _check_revision(page, expected, expected_published)
         snapshot, issues = build_draft(kind)
         if issues:
             raise H5SourceUnavailable('；'.join(issues))
@@ -453,7 +457,7 @@ def publish_page(request, kind):
 
 
 def withdraw_page(request, kind):
-    request_id, expected = _validate_payload(request.data, {'client_request_id', 'expected_version', 'reason'})
+    request_id, expected, expected_published = _validate_payload(request.data, {'client_request_id', 'expected_version', 'reason'})
     reason = request.data.get('reason')
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
         raise ValidationError({'reason': '请填写 255 字以内的撤回原因'})
@@ -464,7 +468,7 @@ def withdraw_page(request, kind):
         if replay is not None:
             return replay
         page = _locked_page(kind, create=True)
-        _check_revision(page, expected)
+        _check_revision(page, expected, expected_published)
         if page.current_version_id is None:
             raise H5NotPublished()
         withdrawn = page.current_version

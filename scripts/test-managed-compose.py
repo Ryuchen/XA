@@ -2,8 +2,8 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
-import tempfile
 import unittest
 
 
@@ -11,23 +11,24 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class ManagedComposeTests(unittest.TestCase):
-    def model(self, *files, omit=()):
-        env = {key: value for key, value in os.environ.items() if not key.startswith(('MYSQL_', 'XA_', 'WECHAT_', 'DJANGO_', 'KOOK_', 'WECOM_'))}
+    def model(self, *files, omit=(), extra_env=None):
+        env = {'PATH': os.environ.get('PATH', os.defpath)}
         values = {'DJANGO_SECRET_KEY': 'compose-test-only-not-a-real-key-00000000',
                   'DJANGO_ALLOWED_HOSTS': 'api.test', 'XA_API_DOMAIN': 'api.test', 'XA_ADMIN_DOMAIN': 'admin.test',
                   'XA_SL_DOMAIN': 'sl.esports.club', 'XA_XA_DOMAIN': 'xa.esports.club',
                   'MYSQL_HOST': 'mysql.internal.test', 'MYSQL_PORT': '3307',
                   'MYSQL_USER': 'xa_test', 'MYSQL_PASSWORD': 'compose-test-only', 'MYSQL_DATABASE': 'xa_test',
-                  'MYSQL_SSL_CA_FILE': '/dev/null', 'WECHAT_APPID': 'wx0000000000000000', 'WECHAT_SECRET': 'compose-test-only'}
+                  'MYSQL_SSL_CA_FILE': '/dev/null'}
         if 'deploy/compose/docker-compose.remote.yml' in files:
             values['MYSQL_ROOT_PASSWORD'] = 'compose-test-root-only'
+        values.update(extra_env or {})
         values = {key: value for key, value in values.items() if key not in omit}
         env.update(values)
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.env') as empty:
-            command = ['docker', 'compose', '--env-file', empty.name]
-            for file in files:
-                command += ['-f', str(ROOT / file)]
-            run = subprocess.run(command + ['config', '--format', 'json'], env=env, capture_output=True, text=True)
+        command = ['docker', 'compose', '--env-file', '/dev/null']
+        for file in files:
+            command += ['-f', str(ROOT / file)]
+        run = subprocess.run(command + ['config', '--no-env-resolution', '--format', 'json'],
+                             env=env, capture_output=True, text=True)
         if omit:
             self.assertNotEqual(run.returncode, 0, 'Missing required setting was accepted')
             return
@@ -73,6 +74,26 @@ class ManagedComposeTests(unittest.TestCase):
         for key in ['MYSQL_HOST', 'MYSQL_USER', 'MYSQL_PASSWORD', 'MYSQL_DATABASE', 'MYSQL_SSL_CA_FILE']:
             with self.subTest(key=key):
                 self.model('deploy/compose/docker-compose.managed.yml', omit=(key,))
+
+    def test_wechat_h5_configuration_is_opt_in_and_backend_only(self):
+        settings = {'WECHAT_H5_APPID': 'wx0000000000000000',
+                    'WECHAT_H5_SECRET': secrets.token_hex(16),
+                    'WECHAT_H5_ALLOWED_ORIGINS': 'https://boss.test,https://admin.test'}
+        for files in [('deploy/compose/docker-compose.managed.yml',),
+                      ('deploy/compose/docker-compose.remote.yml', 'deploy/compose/docker-compose.release.yml')]:
+            for configured in (False, True):
+                with self.subTest(files=files, configured=configured):
+                    injected = settings if configured else {}
+                    services = self.model(*files, extra_env=injected)['services']
+                    for name in ['migrate', 'web', 'celery-worker', 'celery-beat']:
+                        environment = services[name]['environment']
+                        self.assertEqual(environment['WECHAT_MOCK_LOGIN'], 'false')
+                        for key in settings:
+                            self.assertTrue(environment.get(key) == injected.get(key, ''),
+                                            f'{name} has unexpected {key} configuration')
+                    for name in ['admin-web', 'provider-h5', 'boss-web', 'gateway']:
+                        self.assertTrue(settings.keys().isdisjoint(services[name].get('environment', {})))
+                        self.assertTrue(settings.keys().isdisjoint(services[name].get('build', {}).get('args', {})))
 
     def test_release_build_paths_and_three_store_entries_resolve(self):
         for files in [('deploy/compose/docker-compose.managed.yml',),

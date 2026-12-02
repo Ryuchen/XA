@@ -9,10 +9,11 @@ from engagement.models import ConsumptionConfirmation, PointLedger
 from engagement.services import completed_consumption
 from engagement import test_confirmation_realtime as confirmation_fixture
 from orders.models import Order
-from orders.settlement import SettlementError
-from wallet.models import ProviderReport, Transaction, get_platform_wallet
 from orders.service_settlement import legacy_report_next_subject_id
-from wallet.settlement_clocks import ClockUnavailable, record, trusted_test_clock
+from orders.settlement import SettlementError
+from orders.tests.test_release_flow import settlement_time
+from wallet.models import ProviderReport, Transaction, get_platform_wallet
+from wallet.settlement_clocks import ClockUnavailable, record, sample
 
 
 @override_settings(
@@ -32,19 +33,21 @@ class LegacyServiceTrustedClockTest(TestCase):
         order.refresh_from_db()
         return order
 
-    def attest_report(self, order):
-        report = order.provider_reports.get()
+    def attest_report(self, order, report=None):
+        if report is None:
+            report = order.provider_reports.get()
         report.commission_rate = order.commission_rate
         report.audited_at = report.submitted_at
         report.auditor = self.provider
         report.save(update_fields=['commission_rate', 'audited_at', 'auditor'])
-        clock = trusted_test_clock(report.submitted_at)
         subject_id = legacy_report_next_subject_id(order, report.pk)
-        record(order, 'SUBMISSION', subject_id, 'SUBMIT', clock)
-        record(order, 'SUBMISSION', subject_id, 'REVIEW', clock)
+        with settlement_time(report.submitted_at):
+            clock = sample()
+            record(order, 'SUBMISSION', subject_id, 'SUBMIT', clock)
+            record(order, 'SUBMISSION', subject_id, 'REVIEW', clock)
 
     def process_at(self, order, at):
-        with patch('django.utils.timezone.now', return_value=at):
+        with settlement_time(at):
             return process_order(order.pk)
 
     def assert_no_money_or_confirmation(self, order):
@@ -67,7 +70,9 @@ class LegacyServiceTrustedClockTest(TestCase):
         self.assert_no_money_or_confirmation(order)
 
     def test_aftersale_and_report_boundaries_then_exact_money_membership_and_retry(self):
-        order = self.modern(self.order(report_age=1))
+        # 公用订单夹具默认用 SQLite 测试时钟记录初次报单。
+        with patch.object(confirmation_fixture, 'attest_legacy_report', self.attest_report):
+            order = self.modern(self.order(report_age=1))
         submitted = self.now + timedelta(hours=10)
         aftersale_deadline = self.now + timedelta(hours=72)
         report_deadline = submitted + timedelta(hours=72)

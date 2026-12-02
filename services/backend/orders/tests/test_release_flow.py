@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.test import APITestCase
 
@@ -15,6 +16,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.models import Order, OrderProvider
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user
+from stores.db import connection
 from support.models import SupportContactCard
 from wallet.models import ProviderReport, RechargeRecord, Transaction, Wallet
 
@@ -23,6 +25,13 @@ def screenshot():
     output = io.BytesIO()
     Image.new('RGB', (4, 4), 'white').save(output, format='PNG')
     return SimpleUploadedFile('evidence.png', output.getvalue(), content_type='image/png')
+
+
+def settlement_time(instant):
+    if connection.vendor == 'mysql':
+        from common.mysql_test_support import mysql_settlement_time
+        return mysql_settlement_time(instant)
+    return patch('django.utils.timezone.now', return_value=instant)
 
 
 @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
@@ -87,14 +96,15 @@ class ReleaseFlowTest(APITestCase):
         return ProviderReport.objects.get(order=order, provider=self.provider)
 
     def settle_after_window(self):
-        from datetime import timedelta
-        from django.utils import timezone
         from engagement.confirmation import process_order
-        with patch('django.utils.timezone.now', return_value=timezone.now()+timedelta(hours=73)):
+
+        with settlement_time(timezone.now() + timedelta(hours=73)):
             for pk in Order.objects.filter(status='COMPLETED',payment_status='PAID').values_list('pk',flat=True):
                 process_order(pk)
 
     def test_manual_receipt_to_order_to_report_to_wallet(self):
+        from engagement.confirmation import aftersale_deadline, process_order
+
         order = self.new_order()
         report = self.finish(order)
         self.assertEqual(report.status, 'DRAFT')
@@ -106,11 +116,23 @@ class ReleaseFlowTest(APITestCase):
         self.assertEqual(report.commission_rate, 20)
         self.login(self.admin)
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
-        self.settle_after_window()
         order.refresh_from_db()
-        self.assertIsNotNone(order.settled_at)
+        deadline = max(aftersale_deadline(order), order.consumption_ready_at)
+        with settlement_time(deadline - timedelta(seconds=1)):
+            self.assertFalse(process_order(order.pk))
+        order.refresh_from_db()
+        self.assertIsNone(order.settled_at)
+        self.assertEqual(Wallet.objects.get(user=self.provider).balance, 0)
+        with settlement_time(deadline):
+            self.assertTrue(process_order(order.pk))
+            self.assertFalse(process_order(order.pk))
+        order.refresh_from_db()
+        self.assertEqual(order.settled_at, deadline)
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 8000)
-        self.assertEqual(sum(Transaction.objects.filter(order=order).values_list('amount', flat=True)), 0)
+        entries = Transaction.objects.filter(order=order)
+        self.assertEqual(list(entries.filter(tx_type='INCOME').values_list('amount', flat=True)), [8000])
+        self.assertEqual(list(entries.filter(tx_type='SHOP_INCOME').values_list('amount', flat=True)), [2000])
+        self.assertEqual(sum(entries.values_list('amount', flat=True)), 0)
         repeated = self.client.post(f'/api/admin/reports/{report.pk}/approve/')
         self.assertNotEqual(repeated.data['code'], 0)
         self.assertEqual(Wallet.objects.get(user=self.provider).balance, 8000)
@@ -229,7 +251,7 @@ class ReleaseFlowTest(APITestCase):
         self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
         self.login(self.boss)
         opened = self.ok(self.client.post(f'/api/orders/orders/{order.pk}/aftersale/', {'reason': '服务问题请核对'}, format='json'))
-        with patch('django.utils.timezone.now', return_value=timezone.now() + timedelta(hours=73)):
+        with settlement_time(timezone.now() + timedelta(hours=73)):
             self.assertFalse(process_order(order.pk))
             detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
             self.assertEqual(detail['aftersale_status'], 'OPEN')

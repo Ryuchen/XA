@@ -39,8 +39,9 @@ def publish_broadcast(pk):
         now = timezone.now()
         if row.is_visible and row.starts_at <= now < row.expires_at:
             layer = get_channel_layer()
-            if layer:
-                async_to_sync(layer.group_send)('club_bosses', {'type': 'club_feed_update', 'data': {'id': row.pk}})
+            if layer is None:
+                raise RuntimeError('站内喜报通知服务暂不可用')
+            async_to_sync(layer.group_send)('club_bosses', {'type': 'club_feed_update', 'data': {'id': row.pk}})
         row.notified_at = now
         row.save(update_fields=['notified_at'])
     return True

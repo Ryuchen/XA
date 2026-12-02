@@ -11,6 +11,7 @@ import {
   createH5WriteIntent,
   h5ErrorMessage,
   h5PublicUrl,
+  h5WriteFailure,
   h5WriteMessage,
   parseH5MutationResult,
   parseH5PageDirectory,
@@ -25,7 +26,6 @@ import {
   type H5Snapshot,
   type H5StoreContext,
   type H5VersionSummary,
-  type H5WithdrawResult,
   type H5WriteIntent,
 } from "@/lib/h5-pages"
 import { Feedback, LoadingPanel, PageHeader, ReadOnlyNotice } from "@/components/business"
@@ -125,22 +125,20 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState("")
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null)
-  const [confirmedWithdrawal, setConfirmedWithdrawal] = useState<H5WithdrawResult | null>(null)
   const writeLock = useRef(false)
 
   const directory = useResource(() => fetchH5PageDirectory(), [])
   const preview = useResource(() => fetchH5Preview(selectedKind, store.name), [selectedKind])
-  const directoryRows = directory.data?.list.map(item =>
-    confirmedWithdrawal && item.kind === confirmedWithdrawal.kind &&
-    item.revision === confirmedWithdrawal.revision && item.currentVersion === confirmedWithdrawal.withdrawnVersion
-      ? { ...item, published: false, currentVersion: null }
-      : item,
-  )
+  const directoryRows = directory.data?.list
   const page = directoryRows?.find(item => item.kind === selectedKind)
   const currentPreview = preview.data?.kind === selectedKind ? preview.data : undefined
   const hasDirectory = !!directory.data
-  const fresh = !directory.error && !preview.error
+  const directoryReady = !directory.loading && !directory.error
+  const previewReady = !preview.loading && !preview.error
   const blocked = !!pending || !!recoveryError
+  const canWrite = canEdit && directoryReady && !blocked && !busy
+  const canPublish = canWrite && previewReady && page?.sourceStatus === "READY" && currentPreview?.publishable
+  const canWithdraw = canWrite && page?.published
 
   function saveIntent(intent: H5WriteIntent) {
     sessionStorage.setItem(storageKey, JSON.stringify(intent))
@@ -151,10 +149,14 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
     sessionStorage.removeItem(storageKey)
     setPending(null)
   }
-  async function refresh() {
-    setActionError("")
-    const [rows] = await Promise.all([directory.reload(), preview.reload()])
-    if (rows) setConfirmedWithdrawal(null)
+  async function refresh(kind = selectedKind) {
+    if (kind !== selectedKind) {
+      setSelectedKind(kind)
+      setSelectedVersion(null)
+      await directory.reload()
+      return
+    }
+    await Promise.all([directory.reload(), preview.reload()])
   }
   async function runWrite(intent: H5WriteIntent, recovering = false) {
     if (writeLock.current) return
@@ -168,51 +170,41 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
         clear: clearIntent,
       }, { recovering })
       setDialog(null)
-      setSelectedKind(intent.kind)
-      if ("withdrawnVersion" in result) setConfirmedWithdrawal(result)
-      toast.success(
-        intent.operation === "publish"
-          ? `${H5_PAGE_LABELS[intent.kind]} v${result.version} 已发布${result.replayed ? "（恢复原回执）" : ""}`
-          : `${H5_PAGE_LABELS[intent.kind]} v${"withdrawnVersion" in result ? result.withdrawnVersion : "待核对"} 已撤回${result.replayed ? "（恢复原回执）" : ""}`,
-      )
-      const refreshed = await directory.reload()
-      if (refreshed) setConfirmedWithdrawal(null)
-      if (selectedKind === intent.kind) await preview.reload()
+      const action = intent.operation === "publish" ? "发布" : "撤回"
+      const version = "withdrawnVersion" in result ? result.withdrawnVersion : result.version
+      const label = `${H5_PAGE_LABELS[intent.kind]} v${version}`
+      toast.success(result.replayed ? `已核对${label}的原${action}回执` : `${label} 已${action}`)
+      await refresh(intent.kind)
     } catch (cause) {
       setDialog(null)
       setActionError(h5WriteMessage(cause, recovering))
-      const code = (cause as { errorCode?: string; body?: { errorCode?: string } })?.errorCode ||
-        (cause as { body?: { errorCode?: string } })?.body?.errorCode
-      if (code === "H5_REVISION_CONFLICT" || code === "H5_PAGE_NOT_PUBLISHED") {
-        await directory.reload()
-        if (selectedKind === intent.kind) await preview.reload()
-      }
+      if (h5WriteFailure(cause, recovering).kind === "conflict") await refresh(intent.kind)
     } finally {
       writeLock.current = false
       setBusy(false)
     }
   }
   function openPublish() {
-    if (!page || !currentPreview || blocked || busy || !fresh) return
+    if (!canPublish) return
     setCopyrightConfirmed(false)
     setActionError("")
     setDialog("publish")
   }
   function openWithdraw() {
-    if (!page || blocked || busy || directory.error) return
+    if (!canWithdraw) return
     setReason("")
     setActionError("")
     setDialog("withdraw")
   }
   async function confirmPublish() {
-    if (!page || !currentPreview?.publishable || !copyrightConfirmed || blocked || busy || !fresh) return
-    const intent = createH5WriteIntent(identity, selectedKind, "publish", page.revision, requestId("h5-publish"))
+    if (!canPublish || !page || !copyrightConfirmed) return
+    const intent = createH5WriteIntent(identity, page, "publish", requestId("h5-publish"))
     await runWrite(intent)
   }
   async function confirmWithdraw() {
-    if (!page || !reason.trim() || blocked || busy || directory.error) return
+    if (!canWithdraw || !page || !reason.trim()) return
     try {
-      const intent = createH5WriteIntent(identity, selectedKind, "withdraw", page.revision, requestId("h5-withdraw"), reason)
+      const intent = createH5WriteIntent(identity, page, "withdraw", requestId("h5-withdraw"), reason)
       await runWrite(intent)
     } catch (cause) {
       setActionError(h5ErrorMessage(cause))
@@ -231,12 +223,12 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
     try { publicUrl = h5PublicUrl(page.publicPath, storeContext) }
     catch (cause) { publicUrlError = h5ErrorMessage(cause) }
   }
-  const publicActionsEnabled = !!publicUrl && !directory.error && !busy
+  const publicActionsEnabled = !!publicUrl && directoryReady && !busy
 
   return (
     <div className="space-y-6">
       <PageHeader title="H5 内容发布" tag={store.name}>
-        <Button type="button" variant="outline" onClick={() => void refresh()} disabled={busy || directory.loading || preview.loading}>
+        <Button type="button" variant="outline" onClick={() => { setActionError(""); void refresh() }} disabled={busy || directory.loading || preview.loading}>
           <RefreshCw className={directory.loading || preview.loading ? "animate-spin" : ""} />
           刷新内容
         </Button>
@@ -293,7 +285,7 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
                 <TabsTrigger key={item.kind} value={item.kind} disabled={busy} className="min-w-0 px-3 py-2">
                   <span className="truncate">{item.label}</span>
                   <Badge variant="outline" className="ml-1 text-[10px]">
-                    {directory.error ? "待核对" : item.published ? `在线 v${item.currentVersion}` : item.revision ? "已撤回" : "未发布"}
+                    {!directoryReady ? "待核对" : item.published ? `在线 v${item.currentVersion}` : item.revision ? "已撤回" : "未发布"}
                   </Badge>
                 </TabsTrigger>
               ))}
@@ -330,12 +322,12 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
                 </>
               ) : null}
               <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-                <p className="text-xs text-muted-foreground">写入基于 revision {page.revision}；版本冲突不会被自动重试。</p>
+                <p className="text-xs text-muted-foreground">提交时核对版本号和发布状态。发生冲突后需重新确认。</p>
                 <div className="flex flex-wrap gap-2">
-                  <Button type="button" variant="destructive" onClick={openWithdraw} disabled={!canEdit || !page.published || blocked || busy || !!directory.error} title={!page.published ? "当前没有可撤回的在线版本" : blocked ? "请先核对原请求" : undefined}>
+                  <Button type="button" variant="destructive" onClick={openWithdraw} disabled={!canWithdraw} title={!directoryReady ? "请先核对最新目录" : !page.published ? "当前没有可撤回的在线版本" : blocked ? "请先核对原请求" : undefined}>
                     撤回当前版本
                   </Button>
-                  <Button type="button" onClick={openPublish} disabled={!canEdit || !currentPreview?.publishable || page.sourceStatus !== "READY" || blocked || busy || !fresh} title={!currentPreview?.publishable ? "请先处理来源内容问题" : blocked ? "请先核对原请求" : !fresh ? "旧快照不可用于发布" : undefined}>
+                  <Button type="button" onClick={openPublish} disabled={!canPublish} title={!directoryReady || !previewReady ? "请先核对最新内容" : !currentPreview?.publishable ? "请先处理来源内容问题" : blocked ? "请先核对原请求" : undefined}>
                     <Send />发布新版本
                   </Button>
                 </div>
@@ -345,12 +337,12 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
             <aside className="min-w-0 space-y-4 rounded-xl border bg-card p-5" aria-labelledby="h5-public-status">
               <div className="flex items-center justify-between gap-3">
                 <h2 id="h5-public-status" className="font-semibold">公开状态</h2>
-                <Badge variant={page.published && !directory.error ? "secondary" : "outline"}>
-                  {directory.error ? "状态已过期" : page.published ? "在线" : page.revision ? "已撤回" : "未发布"}
+                <Badge variant={page.published && directoryReady ? "secondary" : "outline"}>
+                  {directory.loading ? "核对中" : directory.error ? "状态已过期" : page.published ? "在线" : page.revision ? "已撤回" : "未发布"}
                 </Badge>
               </div>
               <dl className="space-y-3 text-sm">
-                <div className="flex justify-between gap-3"><dt className="text-muted-foreground">当前版本</dt><dd>{page.published ? `v${page.currentVersion}` : "无在线版本"}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-muted-foreground">当前版本</dt><dd>{!directoryReady ? "待核对" : page.published ? `v${page.currentVersion}` : "无在线版本"}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-muted-foreground">写入版本号</dt><dd>revision {page.revision}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-muted-foreground">来源状态</dt><dd>{page.sourceStatus === "READY" ? "可发布" : "需处理"}</dd></div>
               </dl>
@@ -370,7 +362,7 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
                   </div>
                   <p className="break-all text-xs text-muted-foreground">公开 JSON：{page.jsonPath}</p>
                 </div>
-              ) : (
+              ) : directoryReady && (
                 <div className="rounded-lg bg-muted/20 p-4 text-sm text-muted-foreground">
                   {page.revision ? "当前版本已撤回，旧公开地址已失效。历史快照只读保留，再次发布会形成新版本。" : "尚未发布，没有可公开访问的页面。"}
                 </div>
@@ -391,7 +383,7 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>确认发布{H5_PAGE_LABELS[selectedKind]}？</AlertDialogTitle>
-            <AlertDialogDescription>将以当前门店 {store.name} 的 revision {page?.revision} 发布新版本。发布后内容不可修改，只能再次发布或撤回。</AlertDialogDescription>
+            <AlertDialogDescription>门店 {store.name} 当前{page?.published ? `在线版本为 v${page.currentVersion}` : "无在线版本"}。确认后将生成不可修改的新版本并公开。</AlertDialogDescription>
           </AlertDialogHeader>
           <div className="space-y-4">
             <div className="rounded-lg bg-muted/20 p-3 text-xs text-muted-foreground">草稿摘要：{currentPreview?.draftDigest || "未读取"}</div>
@@ -402,7 +394,7 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
           </div>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
-            <AlertDialogAction disabled={!copyrightConfirmed || busy || !currentPreview?.publishable} onClick={event => { event.preventDefault(); void confirmPublish() }}>
+            <AlertDialogAction disabled={!copyrightConfirmed || !canPublish} onClick={event => { event.preventDefault(); void confirmPublish() }}>
               {busy ? "正在发布…" : "确认发布"}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -421,7 +413,7 @@ function H5PagesContent({ store, sessionId, canEdit, canViewReceipts }: {
           </label>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>保留在线</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={!reason.trim() || busy} onClick={event => { event.preventDefault(); void confirmWithdraw() }}>
+            <AlertDialogAction variant="destructive" disabled={!reason.trim() || !canWithdraw} onClick={event => { event.preventDefault(); void confirmWithdraw() }}>
               {busy ? "正在撤回…" : "确认撤回"}
             </AlertDialogAction>
           </AlertDialogFooter>

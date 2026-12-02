@@ -1,7 +1,18 @@
 /// <reference types="node" />
 import { afterEach, test } from "node:test"
 import assert from "node:assert/strict"
+import { clearSession, getSession, persistSession, updateProfile } from "@xa/shared"
+import { downloadOrderExport } from "./order-export.ts"
 import { orderExportFilename, orderExportQuery, requestOrderExport, type OrderExportSession } from "./order-export-request.ts"
+
+const savedSession = new Map<string, string>()
+Object.assign(globalThis, {
+  localStorage: {
+    getItem: (key: string) => savedSession.get(key) ?? null,
+    setItem: (key: string, value: string) => savedSession.set(key, value),
+    removeItem: (key: string) => savedSession.delete(key),
+  },
+})
 
 const originalFetch = globalThis.fetch
 const exportId = "123e4567-e89b-42d3-a456-426614174000"
@@ -13,7 +24,10 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(data),
 function session(overrides: Partial<OrderExportSession> = {}): OrderExportSession {
   return { token: "access", store: "shenglang", refresh: async () => "renewed", assertActive: () => {}, ...overrides }
 }
-afterEach(() => { globalThis.fetch = originalFetch })
+afterEach(() => {
+  clearSession("admin")
+  globalThis.fetch = originalFetch
+})
 
 test("导出只携带已提交筛选，数组可重复并排除分页", () => {
   assert.equal(orderExportQuery({ keyword: "A B", status: "PAID", page: 2, page_size: 20 }), "/api/admin/orders/export/?keyword=A+B&status=PAID")
@@ -82,6 +96,39 @@ test("成功状态缺少附件、凭证、正确类型或 BOM 均拒绝下载", 
 test("下载期间门店或登录变化时丢弃响应", async () => {
   globalThis.fetch = (async () => csv()) as typeof fetch
   await assert.rejects(requestOrderExport({}, session({ assertActive: () => { throw Object.assign(new Error("changed"), { code: "SESSION_CHANGED" }) } })), (error: any) => error.code === "SESSION_CHANGED")
+})
+
+test("后台超管资料也须具有独立导出权限", async () => {
+  persistSession("admin", { token: "access", user: { id: 7, is_superuser: true, permissions: ["order:view"] } })
+  let requests = 0
+  globalThis.fetch = async () => { requests++; return csv() }
+
+  await assert.rejects(downloadOrderExport({}), { status: 403, message: "无订单导出权限" })
+  assert.equal(requests, 0)
+})
+
+test("同一登录撤销导出权限后丢弃尚未读完的附件", async () => {
+  persistSession("admin", { token: "access", user: { id: 7, permissions: ["order:view", "order:export"] } })
+  const { revision } = getSession("admin")
+  const response = csv()
+  const readBody = response.arrayBuffer.bind(response)
+  let markReading!: () => void
+  let releaseBody!: () => void
+  const reading = new Promise<void>(resolve => { markReading = resolve })
+  const held = new Promise<void>(resolve => { releaseBody = resolve })
+  response.arrayBuffer = async () => {
+    markReading()
+    await held
+    return readBody()
+  }
+  globalThis.fetch = async () => response
+
+  const pending = downloadOrderExport({ keyword: "QA-ORDER" })
+  await reading
+  updateProfile("admin", { permissions: ["order:view"] })
+  assert.equal(getSession("admin").revision, revision)
+  releaseBody()
+  await assert.rejects(pending, { status: 403, message: "无订单导出权限" })
 })
 
 test("网络失败明确提示且不把 GET 说成结果未知", async () => {
