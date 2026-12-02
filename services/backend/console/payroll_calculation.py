@@ -233,11 +233,15 @@ def calculate_payroll(month):
     assignments = list(SalaryAssignment.objects.filter(month=month).select_related('account', 'plan'))
     store_by_day = defaultdict(int)
     refund_accounting = bool(refund_accounting_enabled())
+    refund_waivers = {}
     personal_events_by_day = defaultdict(lambda: defaultdict(int))
     addon_sources_by_account = defaultdict(list)
     if refund_accounting:
+        from .payroll_reemployment_refund_waiver import reemployment_refund_waivers
         from .payroll_refund_performance import monthly_performance_bases
         monthly = monthly_performance_bases(month)
+        refund_waivers = reemployment_refund_waivers(monthly['events'], {row.account_id for row in assignments},
+                                                   period_end=end, cutoff=timezone.now())
         paid_orders = {event['order_id'] for event in monthly['events']
                        if event['kind'] == 'PAYMENT' and event['origin'] == 'ORDER'}
         activities = [row for row in activities if row.kind != 'DISPATCH' or row.recognition_month] + list(
@@ -271,7 +275,6 @@ def calculate_payroll(month):
             direct_payment__isnull=True, is_gift_snapshot=False)))
         for order in store_orders:
             store_by_day[timezone.localdate(order.created_at).isoformat()] += raw_to_fen(order._net_paid_amount)
-    store_amount = sum(store_by_day.values())
     by_person = defaultdict(list)
     for row in activities:
         by_person[row.account_id].append(row)
@@ -470,17 +473,25 @@ def calculate_payroll(month):
             effective_day = min(max(timezone.localdate(), month), month.replace(day=calendar.monthrange(month.year, month.month)[1]))
             daily_costs[effective_day.isoformat()] = add_known(daily_costs[effective_day.isoformat()], source['amount_fen'])
         line['base_fen'] = plan['base_fen']
-        personal = (sum(personal_by_day.values()) if refund_accounting else
-                    line['dispatch_day_amount_fen'] + line['dispatch_night_amount_fen']
-                    + line['dispatch_unclassified_amount_fen'])
-        line['performance_basis_fen'] = store_amount if plan['target_scope'] == 'STORE' else personal
+        store_scope = plan['target_scope'] == 'STORE'
+        basis_by_day = store_by_day if store_scope else personal_by_day
+        exclusions = [(waiver_id, event) for waiver_id, event in refund_waivers.get(assignment.account_id, [])
+                      if store_scope or event['account_id'] == assignment.account_id]
+        if exclusions:
+            basis_by_day = basis_by_day.copy()
+            line['performance_refund_waivers'] = []
+            for waiver_id, event in exclusions:
+                day = timezone.localdate(event['occurred_at']).isoformat()
+                basis_by_day[day] -= event['amount_fen']
+                line['performance_refund_waivers'].append({'waiver_id': waiver_id, 'refund_origin': event['origin'],
+                                                           'refund_id': event['id'], 'amount_fen': -event['amount_fen']})
+        line['performance_basis_fen'] = sum(basis_by_day.values())
         if plan['performance_fen']:
             if plan['target_fen'] <= 0:
                 line['warnings'].append('绩效金额大于0时必须配置正数业绩目标')
             else:
                 line['performance_fen'] = round_ratio(plan['performance_fen'],
                     max(0, min(plan['target_fen'], line['performance_basis_fen'])), plan['target_fen'])
-                basis_by_day = store_by_day if plan['target_scope'] == 'STORE' else personal_by_day
                 cumulative, previous = 0, 0
                 for day, amount in sorted(basis_by_day.items()):
                     cumulative += amount

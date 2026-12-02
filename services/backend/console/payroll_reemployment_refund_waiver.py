@@ -1,6 +1,7 @@
-"""Recover post-closeout refund facts from confirmed versioned payroll sources."""
+"""Recover and verify post-closeout refunds from confirmed versioned payroll sources."""
 import logging
 from django.db import DatabaseError
+from django.db.models import F, Q
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
@@ -11,7 +12,7 @@ from .payroll_calculation import raw_to_fen
 from .payroll_models import (PayrollReemploymentPlan, PayrollReemploymentRefundWaiver, PayrollRun,
                              PayrollSeparationSettlement)
 from .payroll_refund_performance import addon_payment_time, refund_event_time
-from .payroll_refund_ledger import _lock
+from .payroll_refund_ledger import _line, _lock
 from stores.db import transaction
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,92 @@ def _payment(source):
     return refunds
 
 
+def _payment_in_plan(payment, source, plan):
+    moment = parse_datetime(payment.get('occurred_at', ''))
+    start = parse_datetime(source.get('period_start', ''))
+    end = parse_datetime(source.get('period_end', ''))
+    if not moment or not start or not end or start != plan.effective_at or not start <= moment < end:
+        raise ValidationError('已确认工资的付款区间待核对')
+    return moment, _payment(payment)
+
+
+def _first_closeout(account_id, plan, moment, refund_at):
+    return PayrollSeparationSettlement.objects.filter(
+        account_id=account_id, final_run__month__gte=plan.reemployment.separation.final_run.month,
+        confirmed_at__gt=moment, confirmed_at__lt=refund_at).order_by('confirmed_at', 'pk').first()
+
+
+def _matches_waiver(waiver, event):
+    plan, settlement, run = waiver.plan, waiver.settlement, waiver.source_run
+    old_entry = plan.reemployment
+    account_id = settlement.account_id
+    scope = plan.plan_snapshot.get('target_scope')
+    if (old_entry.separation.account_id != account_id
+            or scope not in ('PERSON', 'STORE')
+            or not old_entry.separation.confirmed_at <= old_entry.created_at <= plan.effective_at
+            or run.month > settlement.final_run.month or run.confirmed_at > settlement.confirmed_at
+            or settlement.final_run.confirmed_at > settlement.confirmed_at
+            or not settlement.confirmed_at < event['occurred_at'] <= waiver.created_at
+            or not waiver.reason.strip()
+            or _line(settlement.final_run, account_id).get('total_fen') != settlement.settled_fen):
+        return False
+    versions = [source for source in _line(run, account_id).get('reemployment_performance_sources', [])
+                if source.get('plan_id') == plan.pk and source.get('reemployment_id') == old_entry.pk
+                and source.get('plan_snapshot') == plan.plan_snapshot]
+    if len(versions) != 1:
+        return False
+    version = versions[0]
+    payments = [payment for payment in version.get('sources', []) if payment.get('kind') == 'PAYMENT'
+                and payment.get('origin') == event['origin'] and payment.get('id') == waiver.source_payment_id
+                and payment.get('order_id') == event['order_id']]
+    if len(payments) != 1:
+        return False
+    payment = payments[0]
+    if scope == 'PERSON' and payment.get('account_id') != account_id:
+        return False
+    moment, refunds = _payment_in_plan(payment, version, plan)
+    if moment > run.confirmed_at or not refunds.filter(pk=event['id']).exists():
+        return False
+    closeout = _first_closeout(account_id, plan, moment, event['occurred_at'])
+    return closeout is not None and closeout.pk == settlement.pk
+
+
+def reemployment_refund_waivers(events, account_ids, *, period_end, cutoff):
+    """Find employee-specific exclusions among this period's verified refund events."""
+    refunds = {(event['origin'], event['id']): event for event in events
+               if event['kind'] == 'REFUND' and event['amount_fen'] < 0 and event['occurred_at'] <= cutoff}
+    if not refunds or not account_ids:
+        return {}
+    candidates = PayrollReemploymentRefundWaiver.objects.select_related(
+        'plan__reemployment__separation__final_run', 'settlement__final_run', 'source_run').filter(
+        Q(refund_id__in=[pk for origin, pk in refunds if origin == 'ORDER']) |
+        Q(addon_refund_id__in=[pk for origin, pk in refunds if origin == 'ADDON']),
+        plan__reemployment__account_id__in=account_ids,
+        settlement__account_id=F('plan__reemployment__account_id'),
+        settlement__reemployment__account_id=F('settlement__account_id'),
+        settlement__reemployment__created_at__gte=F('settlement__confirmed_at'),
+        settlement__reemployment__created_at__lt=period_end,
+        settlement__reemployment__created_at__lte=cutoff,
+        created_at__lte=cutoff,
+    ).order_by('pk')
+    results = {}
+    seen = set()
+    for waiver in candidates:
+        key = ('ORDER', waiver.refund_id) if waiver.refund_id else ('ADDON', waiver.addon_refund_id)
+        event = refunds[key]
+        identity = (waiver.settlement.account_id, key)
+        if identity in seen:
+            continue
+        try:
+            matches = _matches_waiver(waiver, event)
+        except (ValidationError, AttributeError, TypeError, ValueError):
+            continue
+        if matches:
+            seen.add(identity)
+            results.setdefault(waiver.settlement.account_id, []).append((waiver.pk, event))
+    return results
+
+
 def capture_reemployment_refund_waivers(separation):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('重入绩效免追须在工资事务内记录')
@@ -68,12 +155,8 @@ def capture_reemployment_refund_waivers(separation):
                     continue
                 try:
                     with transaction.atomic():
-                        moment = parse_datetime(payment.get('occurred_at', ''))
-                        start = parse_datetime(source.get('period_start', ''))
-                        end = parse_datetime(source.get('period_end', ''))
-                        if not moment or not start or not end or not start <= moment < end or start != plan.effective_at:
-                            raise ValidationError('已确认工资的付款区间待核对')
-                        refunds = list(_payment(payment).order_by('pk'))
+                        moment, original_refunds = _payment_in_plan(payment, source, plan)
+                        refunds = list(original_refunds.order_by('pk'))
                 except (ValidationError, DatabaseError, TypeError, ValueError):
                     logger.exception('重入免追付款来源待重试 settlement_id=%s run_id=%s payment_id=%s',
                                      separation.pk, run.pk, payment.get('id'))
@@ -88,11 +171,7 @@ def capture_reemployment_refund_waivers(separation):
                             # of an earlier employment period's confirmed sale.
                             # Use the first closeout after this source and its
                             # confirmed salary, before the actual refund event.
-                            chosen = PayrollSeparationSettlement.objects.filter(
-                                account_id=separation.account_id,
-                                final_run__month__gte=plan.reemployment.separation.final_run.month,
-                                confirmed_at__gt=moment,
-                                confirmed_at__lt=refund_at).order_by('confirmed_at', 'pk').first()
+                            chosen = _first_closeout(separation.account_id, plan, moment, refund_at)
                             if not chosen or chosen.pk != separation.pk or chosen.confirmed_at < run.confirmed_at:
                                 continue
                             field = 'addon_refund' if isinstance(refund, OrderAddonRefund) else 'refund'
