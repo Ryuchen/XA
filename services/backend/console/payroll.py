@@ -667,6 +667,14 @@ def confirm_payroll_locked(month, supplied, *, local_actor=None, platform_id=Non
         from .payroll_event_barrier import lock_payroll_events
         lock_payroll_events()
     costing_lock()
+    if local_actor is not None:
+        # A store role can change while the confirmation waits for these locks.
+        local_actor = ClubAccount.objects.filter(
+            pk=local_actor.pk, account_type=ClubAccount.AccountType.STAFF,
+            business_cycle=local_actor.business_cycle,
+        ).first()
+        if 'salary:confirm' not in get_account_permissions(local_actor):
+            raise PermissionDenied('无操作权限')
     if platform_id is not None and PayrollRun.objects.filter(platform_request_id=request_id).exclude(month=month).exists():
         raise PayrollConflict('请求编号已用于其他工资月份')
     existing = PayrollRun.objects.filter(month=month).first()

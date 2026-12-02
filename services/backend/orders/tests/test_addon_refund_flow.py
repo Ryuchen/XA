@@ -1,8 +1,10 @@
-from django.test import TestCase, override_settings
 from django.conf import settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from unittest import skipUnless
 
+from common.mysql_test_support import require_disposable_mysql
 from console.models import AdminAuditLog
 from orders import addon_payment
 from orders.aftersale import append_history
@@ -13,6 +15,7 @@ from orders.tests.test_addon_configuration import staff_client
 from orders.tests.test_addon_offers import authenticated
 from orders.tests.test_addon_payment import prepare
 from stores.context import resolve_store, store_context
+from stores.models import Store
 from stores.tests_hosts import xinan_store
 from site_messages.models import AddonRefundProposalNotice
 from wallet.models import Transaction, Wallet
@@ -221,15 +224,33 @@ class AddonRefundFlowTests(TestCase):
 
 @skipUnless('store_b' in settings.DATABASES, 'requires isolated two-store databases')
 @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
-class AddonRefundStoresTests(TestCase):
+class AddonRefundStoresTests(TransactionTestCase):
     databases = {'default', 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
+    if settings.ISOLATED_CONTROL_PLANE:
+        databases.add('store_a')
+    # TestMulti reuses schemas, so both stores need the same starting IDs.
+    reset_sequences = True
+
+    @classmethod
+    def setUpClass(cls):
+        if connections['default'].vendor == 'mysql':
+            for alias in cls.databases:
+                require_disposable_mysql(connections[alias])
+        super().setUpClass()
 
     def test_same_identifiers_keep_refund_proposals_in_their_own_store(self):
+        if settings.ISOLATED_CONTROL_PLANE:
+            Store.objects.update_or_create(slug='shenglang', defaults={
+                'name': '声浪电竞', 'database_alias': 'store_a',
+                'status': Store.Status.ACTIVE, 'initialized_at': timezone.now(),
+            })
+        second_store = xinan_store()
         records = []
-        for index, store in enumerate((resolve_store(), xinan_store())):
+        stores = ((resolve_store('shenglang'), 'sl.esports.club'), (second_store, 'xa.esports.club'))
+        for index, (store, host) in enumerate(stores):
             with store_context(store):
                 fixture = test_addon_intents.AddonIntentTests(methodName='test_boss_intent_records_sources_snapshot_and_idempotency_without_payment')
-                intent_id, _ = prepare(fixture, host='xa.esports.club' if index else None)
+                intent_id, _ = prepare(fixture, host=host)
                 payment = addon_payment.pay(intent_id, actor=fixture.boss)
                 AfterSale.objects.create(order=fixture.order, account=fixture.boss, reason='加购退款')
                 staff = staff_client(['order:refund'])

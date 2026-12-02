@@ -953,3 +953,100 @@ class PlatformWithdrawalCommitRecoveryTest(TransactionTestCase):
             self.assertEqual(WithdrawalPlatformEvent.objects.filter(withdrawal=row).count(), 1)
             self.assertEqual(Message.objects.filter(recipient_account=self.account, title='提现审核未通过',
                 action_url=f'/pages/wallet/index?withdraw_id={pk}').count(), 1)
+
+    def test_closure_preflight_keeps_unknown_payout_frozen_after_original_request_retry(self):
+        from club_accounts.models import ClubAccount
+        from engagement.models import MemberProfile
+        from stores.closure_clock import CLOCK_SOURCE, ControlClockEvidence
+        from stores.models import PlatformAuditEvent, PlatformWithdrawalAuditReceipt
+        from wallet.models import Wallet
+
+        pk = self.apply('closure-withdraw-apply')
+        self.initial(pk)
+        approved = self.action(pk, 'approve', client_request_id='closure-withdraw-approved')
+        self.assertEqual(approved.data['data']['status'], 'PLATFORM_APPROVED')
+
+        store = self.second
+        with store_context(store):
+            boss = ClubAccount.objects.create_account(
+                username='closure-withdraw-zero-balance', account_type='BOSS', account_no='XA809110',
+            )
+            Wallet.objects.create(account=boss)
+            MemberProfile.objects.create(account=boss, points_balance=0)
+
+        operator = PlatformAccount.objects.create(
+            username='closure-withdraw-operator', phone='13800009811', is_phone_verified=True,
+        )
+        PlatformRoleGrant.objects.create(account=operator, role='SUPER_ADMIN', scope_slug=store.slug)
+        token, _ = issue_tokens(operator, 'SMS', operator.phone)
+        manager = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+        closure = f'/api/admin/platform/store-management/{store.pk}/closure'
+        preflight = f'{closure}/settlement-readiness'
+        payload = {'client_request_id': 'closure-withdraw-unknown', 'reason': '隔离测试打款结果待核'}
+
+        def snapshot():
+            response = self.f.get(preflight)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response['Cache-Control'], 'no-store')
+            data = response.data['data']
+            self.assertFalse(data['can_finalize'])
+            self.assertEqual(data['funds']['status'], 'CLEAR')
+            self.assertIn('BUSINESS_OBLIGATIONS', data['blocking_reasons'])
+            self.assertIn({'code': 'WITHDRAWALS', 'count': 1}, data['obligations']['metrics'])
+            self.assertIn({'code': 'WITHDRAWALS_IN_FLIGHT', 'resource': 'withdrawal', 'reference': f'withdrawal:{pk}'},
+                          data['obligations']['blockers'])
+            for private_value in ('qa-only', '测试收款人', payload['client_request_id'], payload['reason']):
+                self.assertNotIn(private_value, str(data))
+            return data['snapshot_sha256']
+
+        started_at = timezone.now()
+        with patch('stores.closure.read_control_clock') as clock:
+            clock.return_value = ControlClockEvidence(started_at, CLOCK_SOURCE, 'sqlite-test:closure-withdraw')
+            notice = manager.post(closure, {
+                'reason_category': 'OPERATOR_REQUEST', 'reason': '隔离闭店公示',
+                'client_request_id': 'closure-withdraw-notice',
+            }, format='json')
+            self.assertEqual(notice.status_code, 201, notice.data)
+            clock.return_value = ControlClockEvidence(started_at + timedelta(days=30), CLOCK_SOURCE,
+                                                      'sqlite-test:closure-withdraw')
+            expired = manager.post(f'{closure}/confirm-expiry', {
+                'reason': '隔离公示期届满', 'client_request_id': 'closure-withdraw-expiry',
+            }, format='json')
+            self.assertEqual(expired.status_code, 201, expired.data)
+            before = snapshot()
+
+            unavailable = self.lose_commit_confirmation(lambda: self.action(pk, 'mark-unknown', **payload))
+            self.assertEqual((unavailable.status_code, unavailable.data['errorCode']), (503, 'WITHDRAWAL_UNAVAILABLE'))
+            with store_context(store):
+                event = WithdrawalPlatformEvent.objects.get(withdrawal_id=pk, request_id=payload['client_request_id'])
+                self.assertEqual((event.from_status, event.to_status), ('PLATFORM_APPROVED', 'PAYMENT_UNKNOWN'))
+            receipt = PlatformWithdrawalAuditReceipt.objects.filter(store=store, tenant_event_id=event.pk)
+            after = snapshot()
+            self.assertNotEqual(before, after)
+            self.assertFalse(receipt.exists())
+
+            replayed = self.action(pk, 'mark-unknown', **payload)
+            self.assertEqual(replayed.data['data'], {
+                'id': pk, 'status': 'PAYMENT_UNKNOWN', 'replayed': True, 'audit_status': 'RECORDED',
+            })
+            self.assertEqual(receipt.get().audit.account_id, self.finance.pk)
+            conflict = self.action(pk, 'mark-unknown', **{**payload, 'reason': '不同待核原因'})
+            self.assertEqual((conflict.status_code, conflict.data['errorCode']), (409, 'REQUEST_ID_CONFLICT'))
+            other_closure = f'/api/admin/platform/store-management/{self.first.pk}/closure/settlement-readiness'
+            self.assertEqual(self.f.get(other_closure).status_code, 403)
+            self.assertEqual(snapshot(), after)
+            self.assertEqual(self.p.get('/api/stores/closure/').data['data']['status'], 'SETTLEMENT_PENDING')
+
+        store.refresh_from_db()
+        self.assertEqual(store.status, Store.Status.ACTIVE)
+        self.assertEqual(PlatformAuditEvent.objects.filter(
+            action='withdraw.mark-unknown', target_store_slug=store.slug, target_id=str(pk),
+        ).count(), 1)
+        with store_context(store):
+            row = WithdrawRequest.objects.select_related('transaction__wallet').get(pk=pk)
+            wallet = row.transaction.wallet
+            self.assertEqual((row.status, row.transaction.status, wallet.balance, wallet.frozen_amount),
+                             ('PAYMENT_UNKNOWN', 'PENDING', 80000, 20000))
+            self.assertIsNone(row.paid_at)
+            self.assertFalse(WithdrawalRelease.objects.filter(withdrawal_id=pk).exists())
+            self.assertEqual(WithdrawalPlatformEvent.objects.filter(withdrawal_id=pk, action='mark-unknown').count(), 1)

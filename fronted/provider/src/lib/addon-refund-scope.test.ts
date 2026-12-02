@@ -66,7 +66,7 @@ function clientWith(getProposal: () => Proposal | Promise<Proposal>, postProposa
   }
 }
 
-const implementations: [string, ScopeModule][] = [
+const implementations: [providerScope.AddonRefundRole, ScopeModule][] = [
   ["boss", bossScope],
   ["provider", providerScope],
 ]
@@ -237,6 +237,63 @@ for (const [name, scope] of implementations) {
     assert.equal(fake.gets.length, 1)
     assert.equal(fake.posts.length, 0)
     assert.equal(scope.readPendingAddonRefundDecision(storage, "decision"), null)
+  })
+
+  test(`${name}: 核对第二笔付款的原决定只读，明确重试才提交原内容`, async () => {
+    const role = name
+    const accountId = role === "boss" ? 1 : 7
+    const pending = proposal({ id: 22, payment_id: 12, case_id: 32 })
+    const recorded = { ...pending, decisions: pending.decisions.map(row => row.account_id === accountId
+      ? { ...row, accepted: true, decided_at: "2026-11-24T10:00:00Z" } : row) }
+    const scopeKey = scope.proposalScopeKey(scope.proposalScope(pending, role, accountId))
+    const decision = { paymentId: 12, proposalId: 22, caseId: 32, accepted: true, scopeKey }
+    const original = JSON.stringify(decision)
+    const path = "/orders/orders/5/addons/payments/12/refund-proposals/22/"
+    const storage = memoryStorage({ decision: original })
+    const fake = clientWith(() => pending, () => recorded)
+    const args = { client: fake.client, storage, key: "decision", orderId: 5, accountId, role, decision, scopeKey }
+
+    const unchecked = await scope.recordAddonRefundDecision({ ...args, mode: "check" })
+    assert.equal(scope.ownAddonRefundDecision(unchecked, accountId, role), null)
+    assert.deepEqual(fake.gets, [path])
+    assert.equal(fake.posts.length, 0)
+    assert.equal(storage.getItem("decision"), original)
+
+    await scope.recordAddonRefundDecision({ ...args, mode: "retry" })
+    assert.deepEqual(fake.gets, [path, path])
+    assert.deepEqual(fake.posts, [{ path, payload: { accepted: true } }])
+    assert.equal(storage.getItem("decision"), null)
+
+    const committed = clientWith(() => recorded)
+    const refreshedStorage = memoryStorage({ decision: original })
+    const restored = await scope.recordAddonRefundDecision({ ...args, client: committed.client,
+      storage: refreshedStorage, scopeKey: undefined, mode: "check" })
+    assert.equal(scope.ownAddonRefundDecision(restored, accountId, role), true)
+    assert.deepEqual(committed.gets, [path])
+    assert.equal(committed.posts.length, 0)
+    assert.equal(refreshedStorage.getItem("decision"), null)
+  })
+
+  test(`${name}: 核对拒绝错付款、错工单、异店和无权并保留原凭证`, async () => {
+    const original = { paymentId: 12, proposalId: 22, caseId: 32, accepted: true }
+    const pending = proposal({ id: 22, payment_id: 12, case_id: 32 })
+    const accountId = name === "boss" ? 1 : 7
+    const rejected: [() => Proposal, RegExp][] = [
+      [() => ({ ...pending, payment_id: 11 }), /无法核对/],
+      [() => ({ ...pending, case_id: 31 }), /工单轮次/],
+      [() => ({ ...pending, decisions: [] }), /本人确认记录/],
+      [() => { throw Object.assign(new Error("门店不一致"), { status: 401 }) }, /门店不一致/],
+      [() => { throw Object.assign(new Error("无权查看"), { status: 403 }) }, /无权查看/],
+      [() => { throw Object.assign(new Error("方案不存在"), { status: 404 }) }, /方案不存在/],
+    ]
+    for (const [get, message] of rejected) {
+      const fake = clientWith(get)
+      const storage = memoryStorage({ decision: JSON.stringify(original) })
+      await assert.rejects(scope.recordAddonRefundDecision({ client: fake.client, storage, key: "decision", orderId: 5,
+        accountId, role: name, decision: original, mode: "check" }), message)
+      assert.equal(fake.posts.length, 0)
+      assert.deepEqual(pendingDecision(scope, storage, "decision"), original)
+    }
   })
 
   test(`${name}: 原付款、方案或决定不同不能覆盖待核对凭证`, async () => {

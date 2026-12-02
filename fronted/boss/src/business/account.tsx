@@ -89,6 +89,7 @@ import { WechatBindingButton } from "./wechat-binding"
 import { OtpSetupPanel } from "@xa/shared"
 import { PasswordSecurityForm } from "./password-security"
 import { StoreGuaranteeCard } from "./guarantee-card"
+import { StoreFollow } from "./store-follow"
 
 export function LoginPage() {
   const store = useCurrentStore()
@@ -394,6 +395,7 @@ export function HomePage() {
       {data && <HomeCarousel announcements={data.announcements} activities={data.activities} content={data.content} />}
       {!!data?.banners.length && <section className="boss-home-banners" aria-label="门店推荐">{data.banners.map((item: Row) => <button key={item.id} type="button" onClick={() => void banner(item)} aria-label={item.title || "查看活动"}><Image src={item.image_url} alt={item.title || "活动"} className="boss-banner" /></button>)}</section>}
       <div className="boss-home-body">
+        <StoreFollow storeSlug={store.slug} />
         {data && (load.error || data.contentError) && <section className="boss-home-refresh-error" role="alert"><AlertCircle size={20} /><div><h2>{load.error ? "首页暂时无法更新" : "入场说明暂时没有加载成功"}</h2><p>{load.error ? "当前显示上次读取的内容。" : "入场说明尚未读取完整。"}{load.error || data.contentError}</p></div><Button variant="outline" disabled={load.loading} onClick={load.reload}>重新读取</Button></section>}
         {!session?.token && <section className="boss-home-guest"><UserRound size={24} /><div><h2>登录，继续你的游戏生活</h2><p>查看钱包、服务进度与专属权益</p></div><Button asChild><Link to="/login">微信登录</Link></Button></section>}
         {session?.token && initial && <section className="boss-home-progress-skeleton" aria-busy="true" aria-label="正在加载服务进度"><Skeleton className="h-5 w-40" /><Skeleton className="h-4 w-52" /><div>{[1, 2, 3].map(key => <Skeleton className="h-14 w-full" key={key} />)}</div></section>}

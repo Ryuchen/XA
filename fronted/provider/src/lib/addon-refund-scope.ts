@@ -255,12 +255,8 @@ export async function loadAddonRefundProposal(
   return proposal
 }
 
-/**
- * Preserve the immutable payment, proposal, decision and fulfillment scope across uncertain results.
- * The current user decision endpoint accepts only `accepted`; its idempotency key is the account and
- * proposal. A case-opening client_request_id requires the backend contract described in the handoff.
- */
-export async function recordAddonRefundDecision({ client, storage, key, orderId, accountId, role, decision, scopeKey }: {
+/** The server stores one decision per account and original proposal. */
+export async function recordAddonRefundDecision({ client, storage, key, orderId, accountId, role, decision, scopeKey, mode }: {
   client: DecisionClient
   storage: DecisionStorage
   key: string
@@ -269,11 +265,13 @@ export async function recordAddonRefundDecision({ client, storage, key, orderId,
   role: AddonRefundRole
   decision: AddonRefundDecision
   scopeKey?: string
+  mode?: "check" | "retry"
 }) {
   if (!positiveId(decision.paymentId) || !positiveId(decision.proposalId) || typeof decision.accepted !== "boolean")
     throw new Error("原加购退款决定暂无法核对，请联系客服。")
   const saved = readPendingAddonRefundDecision(storage, key)
   if (saved === "invalid") throw new Error("原确认凭证无法读取，请联系客服核对。")
+  if (mode && !saved) throw new Error("原确认凭证已清除，请刷新所选方案。")
   if (saved && (saved.paymentId !== decision.paymentId || saved.proposalId !== decision.proposalId || saved.accepted !== decision.accepted))
     throw new Error("请先核对原付款、原方案和原决定。")
   if (saved?.scopeKey && scopeKey && saved.scopeKey !== scopeKey)
@@ -307,6 +305,7 @@ export async function recordAddonRefundDecision({ client, storage, key, orderId,
     storage.removeItem(key)
     throw new Error("原方案已结束或被替换，请查看当前方案。")
   }
+  if (mode === "check") return proposal
   if (!addonRefundAmountsKnown(proposal, role))
     throw new Error("方案金额暂无法核对，请联系客服。")
   const rows = proposalScope(proposal, role, accountId)

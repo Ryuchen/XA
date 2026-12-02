@@ -103,8 +103,7 @@ function ScopedAddonRefundProposals({ role, orderId, accountId, scope, initialPa
       </div>
     })}
     {pending === "invalid" ? <p role="alert" className="text-destructive">原确认凭证无法读取，请联系客服核对。</p> : pendingDecision && <div className="space-y-2 rounded-md border p-3">
-      <p>原付款 {pendingDecision.paymentId}、方案 {pendingDecision.proposalId} 的{pendingDecision.accepted ? "同意" : "异议"}结果待核对。</p>
-      <p className="text-muted-foreground">刷新或重试会继续核对原付款、原方案和已保存的履约段，不会改用其他目标。</p>
+      <p>原付款 {pendingDecision.paymentId}、方案 {pendingDecision.proposalId}{pendingDecision.caseId ? `、售后工单 ${pendingDecision.caseId}` : ""} 的{pendingDecision.accepted ? "同意" : "异议"}结果待核对。</p>
       <button type="button" className={buttonClass} disabled={busy} onClick={() => setTarget(pendingDecision)}>查看原决定</button>
     </div>}
     {target && <SelectedAddonRefundProposal key={`${target.paymentId}:${target.proposalId}`} api={api} role={role} orderId={orderId} accountId={accountId}
@@ -153,10 +152,10 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
   const scopeReady = scopeSelectionComplete(scopeRows, selectedScope)
   const editable = !!proposal && proposal.status === "PENDING" && !proposal.refund_executed && own === null && amountsKnown && !scopeError
   const canChoose = editable && !pending
-  const recoveringRecorded = !!original && typeof own === "boolean"
 
-  async function submit(decision: AddonRefundDecision) {
-    if (submitting.current || !proposal || (!recoveringRecorded && !scopeReady) || load.loading || load.error) return
+  async function submit(decision: AddonRefundDecision, mode?: "check" | "retry") {
+    const checking = mode === "check"
+    if (submitting.current || load.loading || (!checking && (!editable || !scopeReady || load.error))) return
     submitting.current = true
     setBusy(true)
     onBusy(true)
@@ -164,11 +163,15 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
     setNotice("")
     try {
       const recorded = await recordAddonRefundDecision({ client: api, storage, key: storageKey, orderId, accountId, role, decision,
-        scopeKey: recoveringRecorded ? original.scopeKey : proposalScopeKey(scopeRows) })
+        mode, scopeKey: checking ? undefined : proposalScopeKey(scopeRows) })
       setChoice(null)
-      setNotice(recoveringRecorded
-        ? `原决定已核对。${recorded.refund_executed ? "退款已由客服执行，实际到账请查看钱包流水。" : "退款尚未执行。"}`
-        : recorded.refund_executed ? "原决定已核对。退款已由客服执行，实际到账请查看钱包流水。" : "确认已记录，退款尚未执行。")
+      if (checking && ownAddonRefundDecision(recorded, accountId, role) === null) {
+        setNotice("暂未查到原决定。")
+      } else if (recorded.refund_executed) {
+        setNotice("原决定已核对。退款已由客服执行，实际到账请查看钱包流水。")
+      } else {
+        setNotice(checking ? "原决定已核对。退款尚未执行。" : "确认已记录，退款尚未执行。")
+      }
     } catch (cause) {
       setIssue(cause instanceof Error ? cause.message : "确认结果尚待核对，请重试原决定。")
     } finally {
@@ -244,11 +247,12 @@ function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, st
     </article>}
     {pendingDecision && <div className="space-y-2 rounded-md border p-3">
       {original ? <>
-        <p>将先读取原方案的本人决定，再核对{original.accepted ? "同意" : "异议"}结果。</p>
-        <p className="text-muted-foreground">{recoveringRecorded
-          ? "服务端已记录本人决定，将只核对并清除原凭证，不重新提交或改用其他履约段。"
-          : "请重新勾选当前方案列出的受影响履约段；提交仍使用原付款、原方案和原决定。"}</p>
-        <button type="button" className={buttonClass} disabled={busy || load.loading || !!load.error || (!recoveringRecorded && (!!scopeError || !scopeReady))} onClick={() => void submit(original)}>{busy ? "正在核对…" : "核对原决定"}</button>
+        {typeof own === "boolean" && <p className="text-muted-foreground">查到同一决定时，只核对并清除原凭证。</p>}
+        {editable && <p className="text-muted-foreground">重试前请勾选上方列出的全部履约段。</p>}
+        <div className="flex flex-wrap gap-2" aria-busy={busy}>
+          <button type="button" className={buttonClass} disabled={busy || load.loading} onClick={() => void submit(original, "check")}>核对原决定</button>
+          {editable && <button type="button" className={buttonClass} disabled={busy || load.loading || !!load.error || !scopeReady} onClick={() => void submit(original, "retry")}>重试原决定</button>}
+        </div>
       </> : <p>当前查看的不是待核对的原付款/方案，请点击“查看原决定”。</p>}
     </div>}
     {notice && <p role="status" className="text-muted-foreground">{notice}</p>}
