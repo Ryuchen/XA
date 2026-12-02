@@ -23,6 +23,14 @@ test("external point operators can register points without seeing VIP or integra
   assert.equal(resolveOperationLocation("", only("engagement:points"))?.pathname, "/external-points")
 })
 
+test("the store follower list uses its dedicated permission under membership", () => {
+  const menu = buildNavigation(routes, only("store_follow:view"))
+  assert.deepEqual(menu.map(domain => domain.id), ["customers"])
+  assert.deepEqual(menu[0].centers.map(center => center.id), ["customers-vip"])
+  assert.deepEqual(searchNavigation(menu, "").map(page => page.path), ["store-followers"])
+  assert.deepEqual(searchNavigation(buildNavigation(routes, only("engagement:view")), "关注名单"), [])
+})
+
 test("queue links keep status, search and other task filters after entering the independent page", () => {
   const target = resolveOperationLocation("?tab=claims&status=PENDING&search=VIP&needs_tag_review=1", only("engagement:fulfill"))!
   assert.equal(target.pathname, "/club-claims")

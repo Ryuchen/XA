@@ -161,6 +161,7 @@ export const navigationDomains: DomainDefinition[] = [
         features: [
           operationFeature("tiers"),
           operationFeature("settings"),
+          operationFeature("followers"),
           operationFeature("external"),
         ],
       },

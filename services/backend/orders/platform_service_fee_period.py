@@ -136,6 +136,13 @@ def _period_candidates(complete_months, start, end):
     charge_orders = {row[0] for group in (charges, recorded, cancellations, team_addons, team_seats) for row in group}
     refund_review_orders = {row[0] for events in (late[1], late[3], team_wallet_debits, team_deposit_debits)
                             for row in events} | set(unlinked)
+    # A reversal booked in this period must not disappear behind the history cutoff.
+    zone = timezone.get_default_timezone()
+    refund_review_orders.update(
+        order_id for order_id, _, refund_month, refunded_at, _ in adjustments
+        if refund_month in complete_months and (refunded_at is None
+            or timezone.localdate(refunded_at, zone).replace(day=1) != refund_month)
+    )
     returned_orders = {row[0] for events in (*late, adjustments) for row in events} | refund_review_orders
     return charge_orders, returned_orders, refund_review_orders, (charges, recorded, cancellations, team_addons,
         team_seats, late, adjustments, unlinked, team_wallet_debits, team_deposit_debits)

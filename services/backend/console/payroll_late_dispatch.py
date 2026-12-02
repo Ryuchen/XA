@@ -7,6 +7,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from wallet.models import Transaction
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from .payroll_calculation import is_night, month_bounds, raw_to_fen, refund_accounting_enabled, round_ratio
 from .payroll_models import PayrollRun, SalaryActivity
 
@@ -23,7 +24,8 @@ def activity_payroll_month(activity):
 def payment_for_dispatch(order):
     payments = list(Transaction.objects.filter(order=order, tx_type='PAY', status='SUCCESS', amount__lte=0)
                     .select_related('wallet'))
-    if (len(payments) != 1 or payments[0].amount != -order.amount
+    if (len(payments) != 1 or payments[0].amount != -convert_coin_units(
+            order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
             or payments[0].wallet.account_id != order.customer_account_id
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount
             or payments[0].reversal_of_id or payments[0].reversals.exists()):

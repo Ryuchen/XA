@@ -7,8 +7,9 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
-from console.permissions import IsConsoleUser, get_account_permissions
+from console.permissions import IsConsoleUser, get_account_permissions, is_console_account
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .aftersale_scope import applies_to, normalize_scope
@@ -855,27 +856,36 @@ class StaffAddonRefundExecutionReceiptView(APIView):
     permission_classes = [IsConsoleUser]
 
     def get(self, request, order_id, payment_id, proposal_id):
-        if {'order:view', 'order:refund'}.isdisjoint(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购退款凭证'}, status=403)
+        read_permissions = {'order:view', 'order:refund'}
+        denied = {'code': 403, 'msg': '无权查看加购退款凭证'}
+        if read_permissions.isdisjoint(get_account_permissions(request.account)):
+            return Response(denied, status=403)
         proposal = None
         if all(0 < value <= 9223372036854775807 for value in (order_id, payment_id, proposal_id)):
             proposal = OrderAddonRefundProposal.objects.select_related(
                 'case', 'payment__intent__order', 'payment__buyer_transaction__wallet',
                 'refund__buyer_transaction__wallet',
             ).filter(pk=proposal_id, payment_id=payment_id, payment__intent__order_id=order_id).first()
-        if proposal is None:
-            return Response({'code': 404, 'msg': '加购退款方案不存在'}, status=404)
+        data = None
+        if proposal is not None:
+            refund = getattr(proposal, 'refund', None)
+            data = {
+                'order_id': order_id,
+                'payment_id': payment_id,
+                'proposal_id': proposal.pk,
+                'case_id': proposal.case_id,
+                'case_request_id': proposal.case_request_id,
+                'refund_executed': refund is not None,
+                'execution_receipt': _execution_receipt(proposal, refund),
+            }
 
-        refund = getattr(proposal, 'refund', None)
-        return Response({'code': 0, 'data': {
-            'order_id': order_id,
-            'payment_id': payment_id,
-            'proposal_id': proposal.pk,
-            'case_id': proposal.case_id,
-            'case_request_id': proposal.case_request_id,
-            'refund_executed': refund is not None,
-            'execution_receipt': _execution_receipt(proposal, refund),
-        }})
+        # The request account may still cache its membership from the entry check.
+        account = ClubAccount.objects.select_related('admin_membership').filter(pk=request.account.pk).first()
+        if not is_console_account(account) or read_permissions.isdisjoint(get_account_permissions(account)):
+            return Response(denied, status=403)
+        if data is None:
+            return Response({'code': 404, 'msg': '加购退款方案不存在'}, status=404)
+        return Response({'code': 0, 'data': data})
 
 
 class StaffAddonRefundExecuteView(APIView):

@@ -674,6 +674,30 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             self.assertEqual((missing['status'], missing['net_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
 
+    def test_period_fee_rechecks_a_later_reversal_booked_in_an_earlier_month(self):
+        from stores.db import transaction
+
+        fee, charge_month, first_month = self.exercise_late_legacy_refund(
+            separate_refund_month=True, renewed_license=True)
+        later = fee.reversals.order_by('refunded_at').last()
+        url = '/api/admin/orders/platform-service-fees/'
+        for month, accrued, reversed_amount in (
+            (charge_month, 1010, 0), (first_month, 0, 400), (later.refund_month, 0, 610),
+        ):
+            report = self.ok(self.client.get(url, {'month': month.strftime('%Y-%m')}))
+            self.assertEqual((report['status'], report['accrued_coin_hundredths'], report['reversed_coin_hundredths']),
+                             ('VERIFIED', accrued, reversed_amount), report)
+
+        with transaction.atomic():
+            fee.reversals.filter(pk=later.pk).update(refund_month=first_month)
+            for month in (first_month, later.refund_month):
+                report = self.ok(self.client.get(url, {'month': month.strftime('%Y-%m')}))
+                self.assertEqual((report['status'], report['reversed_coin_hundredths'], report['net_coin_hundredths'],
+                                  report['pending_refund_order_ids']), ('REVIEW', None, None, [fee.order_id]), report)
+            original = self.ok(self.client.get(url, {'month': charge_month.strftime('%Y-%m')}))
+            self.assertEqual((original['status'], original['net_coin_hundredths']), ('VERIFIED', 1010), original)
+            transaction.set_rollback(True)
+
     def test_operating_roi_includes_authorized_fee_after_summing_period_hundredths(self):
         self.exercise_operating_fee_cost()
 

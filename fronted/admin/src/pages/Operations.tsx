@@ -34,6 +34,7 @@ import {
 import { useEffect, useState } from "react"
 import { Navigate, useSearchParams } from "react-router"
 import { operationPages, resolveOperationLocation, type OperationSection } from "@/lib/operation-navigation"
+import StoreFollowersPage from "@/pages/StoreFollowers"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { AdminFilters } from "@/components/AdminFilters"
@@ -498,6 +499,8 @@ export function OperationPage({ section }: { section: OperationSection }) {
         <ClaimsPage />
       ) : section === "tiers" ? (
         <TiersPage />
+      ) : section === "followers" ? (
+        <StoreFollowersPage key={auth.revision} />
       ) : section === "lotteries" ? (
         <LotteriesPage />
       ) : section === "feed" || section === "namings" ? (

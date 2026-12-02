@@ -3,6 +3,7 @@ export const operationPages = [
   { section: "rewards", path: "club-rewards", title: "积分礼品", permission: "engagement:view", keywords: ["兑换", "库存", "积分商城"] },
   { section: "claims", path: "club-claims", title: "权益交付", permission: "engagement:fulfill", keywords: ["领取", "交付", "待处理", "履约"] },
   { section: "tiers", path: "vip-tiers", title: "VIP 等级", permission: "engagement:view", keywords: ["会员", "折扣", "升级权益"] },
+  { section: "followers", path: "store-followers", title: "关注名单", permission: "store_follow:view", keywords: ["门店关注", "本店关注", "关注记录"] },
   { section: "packages", path: "recharge-packages", title: "充值档位", permission: "engagement:view", keywords: ["预存", "充值赠送", "档位配置"] },
   { section: "lotteries", path: "lotteries", title: "幸运转盘", permission: "engagement:view", keywords: ["积分抽奖", "奖池", "中奖"] },
   { section: "giftBenefits", path: "gift-benefits", title: "赠礼附送", permission: "engagement:view", keywords: ["礼物", "赠送权益", "累计赠礼"] },
