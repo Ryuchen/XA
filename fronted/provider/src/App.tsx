@@ -43,6 +43,7 @@ import { PointsPage } from "./pages/Points"
 import { useOrderAlerts } from "./lib/alerts"
 import { client } from "./lib/provider"
 import { AuditionsPage } from "./pages/Auditions"
+import { StaffAuditionDetailPage, StaffAuditionsPage } from "./pages/StaffAuditions"
 import "./layout.css"
 
 const links = [
@@ -103,6 +104,7 @@ function Workspace() {
   }, [dark])
   const section =
     location.pathname.startsWith("/applications") ||
+    location.pathname.startsWith("/staff-auditions") ||
     location.pathname === "/reservations"
       ? "/orders"
       : location.pathname === "/withdraw-accounts"
@@ -179,6 +181,8 @@ export default function App() {
         <Route element={<Guard />}>
           <Route index element={<Navigate to="/orders" replace />} />
           <Route path="/orders" element={<OrdersPage />} />
+          <Route path="/staff-auditions" element={<StaffAuditionsPage />} />
+          <Route path="/staff-auditions/:auditionId" element={<StaffAuditionDetailPage />} />
           <Route path="/auditions" element={<AuditionsPage />} />
           <Route path="/applications" element={<ApplicationsPage />} />
           <Route

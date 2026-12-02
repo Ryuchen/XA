@@ -1,0 +1,89 @@
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, type CoinUnitsPerCoin } from "@xa/shared"
+
+export const staffAuditionsPath = "/admin/staff-auditions/"
+
+export type StaffAuditionStatus = "REQUESTED" | "OPEN" | "CONFIRMED" | "EXECUTED" | "CANCELLED" | "EXPIRED"
+
+export interface StaffAuditionRow {
+  id: number
+  status: StaffAuditionStatus
+  group_id: number | null
+  session_id: number
+  service: { name: string; fulfillment_provider_count: number }
+  expires_at: string
+  order_id: number | null
+}
+
+export interface StaffAuditionDetail extends StaffAuditionRow {
+  boss_id: number
+  details: { game_rounds: number; remark?: string }
+  candidates: Array<{
+    id: number
+    ready: boolean
+    withdrawn: boolean
+    members: Array<{ account_id: number; nickname: string }>
+  }>
+  confirmation: {
+    id: number
+    candidate_id: number
+    confirmed_at: string
+    quote: {
+      amount: number
+      coin_units_per_coin?: CoinUnitsPerCoin
+      payment_method: "WALLET"
+    } | null
+  } | null
+}
+
+export interface StaffAuditionReview {
+  confirmationId: number
+  candidateId: number
+  amount: number
+  units: CoinUnitsPerCoin
+}
+
+export interface StaffAuditionReceipt {
+  id: number
+  status: "EXECUTED"
+  order_id: number
+  payment?: { amount: number; coin_units_per_coin: CoinUnitsPerCoin; transaction_id: number }
+}
+
+const positiveId = (id: number) => Number.isSafeInteger(id) && id > 0
+
+export function parseStaffAuditionGroup(groupName: string, memberInput: string) {
+  const name = groupName.trim()
+  if (!name || name.length > 80) throw new Error("组名须为 1–80 个字符。")
+  const parts = memberInput.split(/[\s,，、]+/).filter(Boolean)
+  if (!parts.length || parts.some(part => !/^\d+$/.test(part) || !positiveId(Number(part)))) {
+    throw new Error("成员账号 ID 须为正整数。")
+  }
+  const member_ids = [...new Set(parts.map(Number))]
+  if (member_ids.length > 50) throw new Error("派单组最多登记 50 名成员。")
+  return { name, member_ids }
+}
+
+export function reviewStaffAudition(confirmation: StaffAuditionDetail["confirmation"]): StaffAuditionReview | null {
+  const quote = confirmation?.quote
+  if (!confirmation || !quote || quote.payment_method !== "WALLET") return null
+  const units = quote.coin_units_per_coin === undefined ? COIN_UNIT : quote.coin_units_per_coin
+  if ((units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT) || !Number.isSafeInteger(quote.amount) || quote.amount < 0 ||
+      !positiveId(confirmation.id) || !positiveId(confirmation.candidate_id)) return null
+  return { confirmationId: confirmation.id, candidateId: confirmation.candidate_id, amount: quote.amount, units }
+}
+
+export function sameStaffAuditionReview(reviewed: StaffAuditionReview, current: StaffAuditionReview | null) {
+  return current?.confirmationId === reviewed.confirmationId && current.candidateId === reviewed.candidateId &&
+    current.amount === reviewed.amount && current.units === reviewed.units
+}
+
+export function matchesStaffAuditionReceipt(
+  result: StaffAuditionReceipt | null, auditionId: number, orderId: number | null, review: StaffAuditionReview,
+) {
+  if (result?.id !== auditionId || result.status !== "EXECUTED" || !positiveId(result.order_id) ||
+      (orderId !== null && result.order_id !== orderId)) return false
+  const payment = result.payment
+  if (payment === undefined) return review.units === COIN_UNIT
+  return !!payment && payment.amount === review.amount && payment.coin_units_per_coin === review.units &&
+    positiveId(payment.transaction_id)
+}

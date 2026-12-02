@@ -1145,6 +1145,9 @@ export function OrdersPage() {
   return (
     <div className="space-y-6">
       <PageHeader title="接单工作台">
+        <Button variant="outline" className="h-11 rounded-[8px]" asChild>
+          <Link to="/staff-auditions">代派试音</Link>
+        </Button>
         <Button
           variant="outline"
           size="icon"

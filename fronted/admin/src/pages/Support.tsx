@@ -60,6 +60,7 @@ import {
 } from "@/components/business"
 import PrivateImage from "@/components/PrivateImage"
 import ConsultationAddonCase from "@/components/ConsultationAddonCase"
+import StaffAuditionDesk from "@/components/StaffAuditionDesk"
 import ManualPushCenter from "@/components/ManualPushCenter"
 import { request, requestId } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
@@ -808,6 +809,9 @@ export function ChatPage() {
         description="客服领取后接待，主管可查看和分配会话。"
         metrics={[{ label: "当前筛选会话", value: list.data ? list.total : "—" }, { label: "本页待回复", value: list.data ? list.rows.reduce((sum, row) => sum + Number(row.unread_support || 0), 0) : "—" }]}
       >
+        {auth.profile && auth.hasPerm("chat:view") && auth.hasPerm("order:dispatch") && (
+          <StaffAuditionDesk key={`${getStoreSlug()}:${auth.revision}`} staffId={auth.profile.id} />
+        )}
         <RefreshButton loading={list.loading} reload={list.reload} />
       </SupportHeader>
       <ReadOnlyNotice canEdit={auth.hasPerm("chat:reply")} subject="客服会话" />

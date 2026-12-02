@@ -37,8 +37,12 @@ import {
   useQuery,
   type Row,
 } from "./ui"
+import { delegationDetailPath, delegationListPath, StaffDelegation } from "./staff-delegation"
 
-const destination = bossMessageDestination
+function destination(message: Row) {
+  const delegation = /^\/staff-auditions\/([1-9]\d*)$/.exec(String(message.action_url || ""))
+  return bossMessageDestination(message) || (delegation ? delegationDetailPath(delegation[1]) : "")
+}
 const noticeLabels: Row = { ORDER: "订单", SYSTEM: "系统", SUPPORT: "客服", PROMOTION: "活动" }
 const contentIcon = (kind: string) => kind === "HOT" ? Trophy : kind === "RIGHTS" ? Crown : kind === "POINT_RULES" ? Trophy : kind === "ORDER_RULES" ? FileCheck2 : kind === "PROVIDER_RULES" ? Headphones : kind === "RULES" || kind === "AFTERSALE_RULES" ? ShieldCheck : BookOpenText
 const contentKindLabels: Row = { ORDER_RULES: "下单规范", PROVIDER_RULES: "陪玩规范", AFTERSALE_RULES: "售后规范" }
@@ -308,8 +312,14 @@ function mergeMessages(first: Row[], second: Row[]) {
   )
 }
 export function ChatPage() {
+  const { sessionId } = useSession("boss")
+  return <ChatConversation key={sessionId} />
+}
+
+function ChatConversation() {
   const query = useQuery(),
     navigate = useNavigate(),
+    delegation = query.get("delegation"),
     orderId = query.get("order_id"),
     guest = useGuestData(),
     draftKey = guest ? "boss-guest" : chatDraftKey("boss", orderId || "")
@@ -363,7 +373,7 @@ export function ChatPage() {
   }, [load.data])
   useEffect(() => {
     if (
-      !items.length ||
+      delegation || !items.length ||
       !mayMarkMessagesRead({
         hidden: document.hidden,
         focused: document.hasFocus(),
@@ -390,7 +400,7 @@ export function ChatPage() {
           )
         )
       })().catch(() => {})
-  }, [items, historyBrowsing])
+  }, [items, historyBrowsing, delegation])
   async function older() {
     if (!historyCursor) return
     const result = await api.get<any>(
@@ -505,9 +515,21 @@ export function ChatPage() {
       setAttachmentError("有图片暂不可读取，请稍后刷新会话重试")
     }
   }
+  const sessionId = load.data?.session?.id
+  const hasConsultation = !guest && Number.isSafeInteger(sessionId) && sessionId > 0
+  if (delegation) {
+    return hasConsultation ? (
+      <StaffDelegation key={`${sessionId}:${delegation}`} view={delegation} sessionId={sessionId} />
+    ) : (
+      <><BackLink to="/chat">平台客服会话</BackLink><State {...load} empty={!load.loading && !load.error}
+        emptyTitle="暂无可用咨询会话" emptyDescription="请先登录并打开本店客服会话。">{null}</State></>
+    )
+  }
   return (
     <>
-      <header className="boss-chat-header"><BackLink to="/messages">消息中心</BackLink><span className="boss-chat-support-avatar"><Headphones size={20} /></span><div><h1>平台客服</h1><p>支持文字与图片 · 回复以实际会话为准</p></div></header>
+      <header className="boss-chat-header"><BackLink to="/messages">消息中心</BackLink><span className="boss-chat-support-avatar"><Headphones size={20} /></span><div><h1>平台客服</h1><p>支持文字与图片 · 回复以实际会话为准</p></div>
+        {hasConsultation && !orderId && <Button asChild variant="outline"><Link to={delegationListPath}>代派试音</Link></Button>}
+      </header>
       <section className="boss-chat-room">
         {orderId && (
           <div className="boss-feedback">

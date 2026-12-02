@@ -1,0 +1,381 @@
+import { useEffect, useRef, useState } from "react"
+import { Link } from "react-router"
+import { toast } from "sonner"
+import {
+  coinUnit,
+  fundRequest,
+  getSession,
+  getStoreSlug,
+  listCoordinatedPendingFundRequests,
+  retryPendingFundRequest,
+  type PendingFundRequest,
+} from "@xa/shared"
+import { errorMessage, request } from "@/api/request"
+import { DataTable, Details, Feedback, FormSection, Status, useLoad } from "@/components/business"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Textarea } from "@/components/ui/textarea"
+import { useAdminAuth } from "@/lib/auth"
+import { amountToXaCoin, formatDateTime } from "@/lib/format"
+import {
+  matchesStaffAuditionReceipt,
+  parseStaffAuditionGroup,
+  reviewStaffAudition,
+  sameStaffAuditionReview,
+  staffAuditionsPath,
+  type StaffAuditionDetail,
+  type StaffAuditionReceipt,
+  type StaffAuditionReview,
+  type StaffAuditionRow,
+  type StaffAuditionStatus,
+} from "@/lib/staff-auditions"
+
+type Group = { id: number; name: string }
+type Session = { id: number; user_name: string; can_read: boolean; claimed_by: number | null; claimed_by_name: string }
+const groupsPath = `${staffAuditionsPath}groups/`
+
+const statusNames: Record<StaffAuditionStatus, string> = {
+  REQUESTED: "待开放试音",
+  OPEN: "征集试音中",
+  CONFIRMED: "老板已确认",
+  EXECUTED: "已成交",
+  CANCELLED: "已撤回",
+  EXPIRED: "已超时",
+}
+
+function AuditionStatus({ value }: { value: StaffAuditionStatus }) {
+  return <Status value={value} label={statusNames[value]} tone={value === "EXECUTED" ? "success" : undefined} />
+}
+
+export default function StaffAuditionDesk({ staffId }: { staffId: number | string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild><Button type="button" variant="outline">站内委托</Button></DialogTrigger>
+      <DialogContent className="sm:max-w-[920px]">
+        <DialogHeader>
+          <DialogTitle>站内委托</DialogTitle>
+          <DialogDescription>核对老板委托、派单组和确认记录。</DialogDescription>
+        </DialogHeader>
+        {open && <AuditionBoard staffId={staffId} close={() => setOpen(false)} />}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function AuditionBoard({ staffId, close }: { staffId: number | string; close: () => void }) {
+  const auth = useAdminAuth()
+  const list = useLoad(async () => (await request<StaffAuditionRow[]>({ url: staffAuditionsPath })).data)
+  const groups = useLoad(async () => (await request<Group[]>({ url: groupsPath })).data)
+  const [selectedId, setSelectedId] = useState<number | null>(null)
+  const selected = list.data?.find(row => row.id === selectedId)
+  const auditions = (
+    <div className="grid gap-6 grid-cols-[250px_minmax(0,1fr)]">
+      <section aria-label="委托列表" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-semibold">委托列表</h3>
+          <Button type="button" size="sm" variant="ghost" disabled={list.loading} onClick={() => void list.reload()}>刷新列表</Button>
+        </div>
+        <Feedback message={list.error} retry={list.reload} />
+        {list.loading && !list.data && <Skeleton className="h-24" aria-label="正在读取委托" />}
+        {!list.loading && !list.error && list.data?.length === 0 && <p className="text-muted-foreground">暂无可查看的站内委托。</p>}
+        <div className="max-h-[56vh] space-y-1 overflow-y-auto">
+          {list.data?.map(row => (
+            <Button
+              key={row.id}
+              type="button"
+              size="sm"
+              variant={row.id === selectedId ? "secondary" : "ghost"}
+              className="h-auto min-h-14 w-full items-start justify-between gap-2 p-2 text-left"
+              aria-pressed={row.id === selectedId}
+              onClick={() => setSelectedId(row.id)}
+            >
+              <span className="min-w-0">
+                <span className="block truncate">{row.service.name}</span>
+                <span className="block text-xs text-muted-foreground">委托 #{row.id}</span>
+              </span>
+              <AuditionStatus value={row.status} />
+            </Button>
+          ))}
+        </div>
+      </section>
+      {selected ? <AuditionDetail key={selected.id} row={selected} staffId={staffId} groups={groups} close={close} refreshList={list.reload} />
+        : <p className="border-l pl-6 pt-2 text-muted-foreground">{selectedId ? "该委托已不在可查看的列表中。" : "选择一笔委托查看详情。"}</p>}
+    </div>
+  )
+  const canRegister = auth.hasPerm("order:dispatch") && auth.hasPerm("chat:view") && auth.hasPerm("chat:supervise")
+  return (
+    <Tabs defaultValue="auditions">
+      <TabsList aria-label="站内委托工作区">
+        <TabsTrigger value="auditions">委托</TabsTrigger>
+        <TabsTrigger value="groups">派单组</TabsTrigger>
+      </TabsList>
+      <TabsContent value="auditions">{auditions}</TabsContent>
+      <TabsContent value="groups"><DispatchGroups groups={groups} canRegister={canRegister} /></TabsContent>
+    </Tabs>
+  )
+}
+
+type GroupRead = { data: Group[] | null; loading: boolean; error: string; reload: () => Promise<void> }
+
+function DispatchGroups({ groups, canRegister }: { groups: GroupRead; canRegister: boolean }) {
+  const [creating, setCreating] = useState(false)
+  const [name, setName] = useState("")
+  const [members, setMembers] = useState("")
+  const [error, setError] = useState("")
+  const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
+  const ready = canRegister && groups.data !== null && !groups.loading && !groups.error
+
+  async function register() {
+    if (!ready || inFlight.current) return
+    inFlight.current = true
+    setSaving(true)
+    setError("")
+    try {
+      const data = parseStaffAuditionGroup(name, members)
+      const result = await request<Group>({ url: groupsPath, method: "POST", data })
+      setCreating(false)
+      toast.success(`已登记派单组「${result.data.name}」`)
+      void groups.reload()
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      inFlight.current = false
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <DataTable
+        title="派单组列表"
+        description={canRegister ? undefined : "当前账号所属派单组"}
+        rows={groups.data ?? []}
+        columns={[{ key: "name", label: "组名" }, { key: "id", label: "组编号" }]}
+        snapshotAvailable={groups.data !== null}
+        loading={groups.loading}
+        error={groups.error}
+        retry={groups.reload}
+        empty="暂无可查看的派单组"
+        emptyDescription="主管登记派单组后，可在这里查看。"
+        toolbar={<div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" disabled={saving || groups.loading} onClick={() => void groups.reload()}>刷新派单组</Button>
+          {canRegister && !creating && <Button type="button" disabled={!ready} onClick={() => {
+            setName("")
+            setMembers("")
+            setError("")
+            setCreating(true)
+          }}>登记派单组</Button>}
+        </div>}
+      />
+      {canRegister && creating && <FormSection
+        title="登记派单组"
+        note="同名登记会提交整组成员名单。当前委托处理完毕后才能调整成员。"
+      >
+        <form className="space-y-4" onSubmit={event => { event.preventDefault(); void register() }}>
+          <div className="space-y-2">
+            <Label htmlFor="staff-audition-group-name">组名</Label>
+            <Input id="staff-audition-group-name" value={name} onChange={event => setName(event.target.value)} maxLength={80} required disabled={saving} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="staff-audition-group-members">成员账号 ID</Label>
+            <Textarea id="staff-audition-group-members" aria-describedby="staff-audition-member-help" value={members}
+              onChange={event => setMembers(event.target.value)} required disabled={saving} />
+            <p id="staff-audition-member-help" className="text-xs text-muted-foreground">输入本店后台账号 ID，用逗号或换行分隔，最多 50 人。</p>
+          </div>
+          <Feedback message={error} />
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="ghost" disabled={saving} onClick={() => setCreating(false)}>取消</Button>
+            <Button type="submit" disabled={!ready || saving}>{saving ? "正在登记…" : "提交登记"}</Button>
+          </div>
+        </form>
+      </FormSection>}
+    </div>
+  )
+}
+
+function AuditionDetail({ row, staffId, groups, close, refreshList }: {
+  row: StaffAuditionRow
+  staffId: number | string
+  groups: GroupRead
+  close: () => void
+  refreshList: () => Promise<void>
+}) {
+  const path = `${staffAuditionsPath}${row.id}/`
+  const executionPath = `${path}execute/`
+  async function loadDetail() {
+    const [item, chat] = await Promise.all([
+      request<StaffAuditionDetail>({ url: path }),
+      request<Session>({ url: `/chat-sessions/${row.session_id}/` }),
+    ])
+    if (item.data.id !== row.id || item.data.session_id !== row.session_id || chat.data.id !== row.session_id) {
+      throw new Error("委托与原会话不一致，请刷新核对。")
+    }
+    return { item: item.data, chat: chat.data }
+  }
+  const detail = useLoad(loadDetail, [row.session_id])
+  const pending = useLoad(() => listCoordinatedPendingFundRequests("admin", candidate => candidate === executionPath))
+  const [groupId, setGroupId] = useState("")
+  const [reviewed, setReviewed] = useState<StaffAuditionReview | null>(null)
+  const [receipt, setReceipt] = useState<StaffAuditionReceipt | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const inFlight = useRef(false)
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const item = detail.data?.item
+  const chat = detail.data?.chat
+  const currentReview = reviewStaffAudition(item?.confirmation ?? null)
+  const group = groups.data?.find(group => group.id === item?.group_id)
+  const openGroup = groups.data?.find(group => String(group.id) === groupId)
+  const mine = (chat: Session) => chat.can_read && String(chat.claimed_by) === String(staffId)
+  const fresh = !detail.loading && !detail.error && !groups.loading && !groups.error
+  const canWrite = fresh && !!chat && mine(chat) && !busy
+  const confirming = reviewed && sameStaffAuditionReview(reviewed, currentReview)
+  const canRecover = item?.status === "CONFIRMED" || item?.status === "EXECUTED"
+  const saved = canRecover && currentReview && pending.data?.find(intent =>
+    Object.keys(intent.payload).length === 1 && intent.payload.confirmation_id === currentReview.confirmationId)
+
+  function refresh() {
+    setReviewed(null)
+    void detail.reload()
+    void groups.reload()
+    void pending.reload()
+    void refreshList()
+  }
+
+  async function mutate(work: (active: () => boolean) => Promise<void>) {
+    if (!canWrite || inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    setError("")
+    const revision = getSession("admin").revision
+    const store = getStoreSlug()
+    const active = () => mounted.current && getStoreSlug() === store && getSession("admin").revision === revision
+    try {
+      await work(active)
+    } catch (cause) {
+      if (active()) setError(errorMessage(cause))
+    } finally {
+      inFlight.current = false
+      if (active()) {
+        setBusy(false)
+        refresh()
+      }
+    }
+  }
+
+  function openAudition() {
+    if (item?.status !== "REQUESTED" || !openGroup) return
+    void mutate(async () => {
+      await request({ url: `${path}open/`, method: "POST", data: { group_id: openGroup.id } })
+    })
+  }
+
+  function execute(approval: StaffAuditionReview, original?: PendingFundRequest) {
+    if (!group || pending.loading || pending.error) return
+    void mutate(async active => {
+      const current = await loadDetail()
+      if (!active()) return
+      if (!mine(current.chat) || current.item.group_id !== group.id) {
+        throw new Error("当前接待人或派单组已变化，请刷新后核对。")
+      }
+      if (!sameStaffAuditionReview(approval, reviewStaffAudition(current.item.confirmation))) {
+        throw new Error("老板确认已变化或暂不可核对，请重新查看最新记录。")
+      }
+      if (original ? !["CONFIRMED", "EXECUTED"].includes(current.item.status) : current.item.status !== "CONFIRMED") {
+        throw new Error("委托状态已变化，请核对最新记录。")
+      }
+      const acceptsResult = (result: StaffAuditionReceipt) =>
+        matchesStaffAuditionReceipt(result, row.id, current.item.order_id, approval)
+      const result = original
+        ? await retryPendingFundRequest("admin", original, acceptsResult, { coordinateAcrossTabs: true })
+        : await fundRequest("admin", executionPath, { confirmation_id: approval.confirmationId },
+          { acceptsResult, coordinateAcrossTabs: true })
+      if (active()) setReceipt(result)
+    })
+  }
+
+  const offer = currentReview && item?.candidates.find(candidate => candidate.id === currentReview.candidateId)
+  const orderId = receipt?.order_id ?? item?.order_id
+  return (
+    <section aria-label="委托详情" className="min-w-0 space-y-4 border-l pl-6">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">委托 #{row.id}</h3>
+        <Button type="button" size="sm" variant="ghost" disabled={busy || detail.loading} onClick={refresh}>刷新详情</Button>
+      </div>
+      <Feedback message={detail.error} retry={detail.reload} />
+      {detail.loading && !item && <Skeleton className="h-32" aria-label="正在读取委托详情" />}
+      {!detail.error && item && chat && <>
+        <div className="flex flex-wrap items-center gap-2">
+          <AuditionStatus value={item.status} />
+          <span className="font-medium">{item.service.name}</span>
+        </div>
+        <Details data={{
+          boss: chat.user_name || `老板 #${item.boss_id}`,
+          receiver: chat.claimed_by_name || "待领取",
+          group: group?.name || (item.group_id ? `#${item.group_id}` : "待选择"),
+          expires_at: item.expires_at,
+          seats: item.service.fulfillment_provider_count,
+          rounds: item.details.game_rounds,
+        }} fields={[["boss", "老板"], ["receiver", "当前接待人"], ["group", "派单组"], ["expires_at", "截止时间"], ["seats", "陪玩席数"], ["rounds", "购买数量"]]} />
+        <Button variant="link" size="sm" className="px-0" asChild><Link to={`/chat?session_id=${item.session_id}`} onClick={close}>查看原会话</Link></Button>
+        {item.details.remark && <p className="text-muted-foreground break-words">委托备注 · {item.details.remark}</p>}
+        {item.candidates.length > 0 && <div>
+          <h4 className="mb-2 font-medium">试音报名</h4>
+          <ul className="space-y-2" aria-label="试音报名">
+            {item.candidates.map(candidate => <li key={candidate.id} className="rounded-md border px-3 py-2">
+              <span>报名 #{candidate.id} · {candidate.members.map(member => member.nickname || `#${member.account_id}`).join("、")}</span>
+              <span className="ml-2 text-xs text-muted-foreground">{candidate.withdrawn ? "已撤回" : candidate.ready ? "试音已交齐" : "等待录音"}</span>
+            </li>)}
+          </ul>
+        </div>}
+        {item.confirmation && <div className="space-y-1 rounded-md border p-3">
+          <h4 className="font-medium">老板最新确认 #{item.confirmation.id}</h4>
+          <p>报名 #{item.confirmation.candidate_id}{offer ? ` · ${offer.members.map(member => member.nickname || `#${member.account_id}`).join("、")}` : ""}</p>
+          <p className="text-muted-foreground">{formatDateTime(item.confirmation.confirmed_at)}</p>
+          <p>确认金额 {currentReview ? `${amountToXaCoin(currentReview.amount, currentReview.units)} ${coinUnit()}` : "待核对"}</p>
+        </div>}
+        {orderId && <div role="status" className="space-y-2">
+          {receipt && <p>{receipt.payment ? `原付款流水 #${receipt.payment.transaction_id}` : "已核对原订单"}</p>}
+          <Button variant="outline" size="sm" asChild><Link to={`/orders?detail=${orderId}`} onClick={close}>查看订单 #{orderId}</Link></Button>
+        </div>}
+        <Feedback message={groups.error} retry={groups.reload} />
+        <Feedback message={pending.error} retry={pending.reload} />
+        <Feedback message={error} />
+        {!mine(chat) && ["REQUESTED", "OPEN", "CONFIRMED"].includes(item.status) && <p className="text-muted-foreground">由当前接待客服处理此委托。</p>}
+        {mine(chat) && item.status === "REQUESTED" && <div className="flex flex-wrap items-end gap-3">
+          <div className="space-y-1">
+            <Label htmlFor="staff-audition-group">派单组</Label>
+            <select id="staff-audition-group" value={groupId} onChange={event => setGroupId(event.target.value)} disabled={!canWrite}
+              className="h-10 min-w-40 rounded-md border bg-background px-3">
+              <option value="">选择派单组</option>
+              {groups.data?.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+            </select>
+          </div>
+          <Button type="button" disabled={!canWrite || !openGroup} onClick={openAudition}>开放试音</Button>
+          {!groups.loading && !groups.error && groups.data?.length === 0 && <p className="text-muted-foreground">当前账号没有可选派单组。</p>}
+        </div>}
+        {mine(chat) && group && currentReview && (saved ? <div className="space-y-2">
+          <p className="text-muted-foreground">原执行请求已保留。请求号 <span className="break-all">{saved.requestId}</span></p>
+          <Button type="button" variant="outline" disabled={!canWrite || pending.loading} onClick={() => execute(currentReview, saved)}>按原号找回订单</Button>
+        </div> : item.status === "CONFIRMED" && (confirming && reviewed ? <div className="space-y-2 rounded-md border p-3">
+          <p>将按上方的老板确认扣款并生成订单。</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" disabled={!canWrite || pending.loading || !!pending.error} onClick={() => execute(reviewed)}>确认扣款并生成订单</Button>
+            <Button type="button" variant="ghost" disabled={busy} onClick={() => setReviewed(null)}>取消</Button>
+          </div>
+        </div> : <Button type="button" disabled={!canWrite || pending.loading || !!pending.error} onClick={() => setReviewed(currentReview)}>核对并执行</Button>))}
+      </>}
+    </section>
+  )
+}

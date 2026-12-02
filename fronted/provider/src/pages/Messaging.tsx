@@ -72,6 +72,11 @@ type MessagePage = {
   unread: number
   next_before: number | null
 }
+const messageDestination = (row: SiteMessage) =>
+  /^\/staff-auditions\/[1-9]\d*$/.test(row.action_url)
+    ? row.action_url
+    : providerMessageDestination(row)
+
 const messageTypeLabel = (type: string) =>
   ({
     SYSTEM: "系统通知",
@@ -168,7 +173,7 @@ export function MessagesPage() {
     }
   }
   function related(row: SiteMessage) {
-    const destination = providerMessageDestination(row)
+    const destination = messageDestination(row)
     if (destination) {
       setTarget(null)
       setDetail(null)
@@ -348,7 +353,7 @@ export function MessagesPage() {
             </DialogClose>
             <Button
               className="h-10 rounded-[8px]"
-              disabled={!detail || !providerMessageDestination(detail)}
+              disabled={!detail || !messageDestination(detail)}
               onClick={() => detail && related(detail)}
             >
               查看相关内容
