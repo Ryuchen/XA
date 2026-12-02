@@ -68,7 +68,7 @@ def _read_failure(store):
     }
 
 
-def _common_case_errors(case):
+def _common_case_errors(case, *, refund_observed_after=None):
     errors = []
     freeze = case.freeze_transaction
     if (freeze is None or freeze.wallet_id != case.wallet_id or freeze.tx_type != 'CLOSURE_FREEZE'
@@ -87,7 +87,7 @@ def _common_case_errors(case):
         return errors + ['FROZEN_SNAPSHOT_INVALID']
     _, verified, reasons = verified_source_balances(
         case.account, [row.source_lot for row in snapshots], business_cycle=case.business_cycle,
-        units=COIN_HUNDREDTHS,
+        units=COIN_HUNDREDTHS, refund_observed_after=refund_observed_after,
         snapshot_principal_hundredths={
             row.source_lot_id: convert_coin_units(row.principal_units, case.coin_units_per_coin, COIN_HUNDREDTHS)
             for row in snapshots
@@ -328,9 +328,13 @@ def _release_errors(case, events):
     return list(dict.fromkeys(errors))
 
 
-def closure_return_event_verified(event):
+def closure_return_event_verified(event, *, allow_later_refund_observation=False):
     """Recompute the original response from the case and its immutable money facts."""
     case = event.case
+    if allow_later_refund_observation and (event.kind != 'PREPARED' or case.status != 'FROZEN'
+                                          or case.account.business_cycle != case.business_cycle):
+        return False
+    refund_observed_after = event.created_at if allow_later_refund_observation else None
     detail, response = event.detail, event.response
     if (case.migration_review_required or case.wallet.account_id != case.account_id
             or case.freeze_transaction.reversal_of_id
@@ -340,9 +344,11 @@ def closure_return_event_verified(event):
             or type(response.get('wallet_balance')) is not int or type(response.get('wallet_frozen_units')) is not int
             or response.get('wallet_balance') != response.get('wallet_units')
             or response.get('wallet_frozen_units') != response.get('frozen_units')
-            or _common_case_errors(case)):
+            or _common_case_errors(case, refund_observed_after=refund_observed_after)):
         return False
     events = {row.kind: row for row in case.events.all()}
+    if allow_later_refund_observation and len(events) != 1:
+        return False
     if event.kind == 'PREPARED':
         freeze, units = case.freeze_transaction, case.coin_units_per_coin
         return (not _prepare_errors(case, events)

@@ -1594,14 +1594,16 @@ class PlatformClosureReturnTests(TransactionTestCase):
             self.second, account, balance=1310, principal=1230, reason='CASH_RECEIPT_MISMATCH',
         )
 
-    def test_mixed_wechat_and_offline_recharges_remain_pending(self):
+    def test_verified_mixed_recharge_sources_keep_legacy_units(self):
         account, _record = self.wechat_recharge(self.second, units=10)
         with store_context(self.second):
             self.verified_recharge(self.second, account, Wallet.objects.get(account=account), 100)
         self.enter_settlement(self.second)
-        self.assert_wechat_return_pending(
-            self.second, account, balance=231, principal=223, reason='MIXED_RECHARGE_SOURCES', units=10,
-        )
+        response, row = self.listed(self.second, account.pk)
+        fields = ('status', 'wallet_units', 'principal_units', 'gift_units', 'refund_fen')
+        self.assertEqual(tuple(row[key] for key in fields), ('READY_TO_PREPARE', 231, 223, 8, 223), row)
+        self.assertTrue(response.data['data']['summary']['complete'])
+        self.assertNotIn('coin_units_per_coin', row)
 
     def test_wechat_refund_observed_after_prepare_preserves_freeze(self):
         from django.db import connections

@@ -367,20 +367,10 @@ def closure_return_detail(case_id):
         row = closure_return_row(account, case=case)
     events = list(case.events.order_by('created_at', 'id'))
     if settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-        from .closure_return_audit import already_recorded
-
         if not events:
             raise ClosureReturnError('原返还事件待核对', 409, 'CLOSURE_RETURN_HISTORY_INVALID')
         for event in events:
-            _verify_return_event(event)
-            try:
-                recorded = already_recorded(current_store(), event.pk)
-            except ValueError as exc:
-                raise ClosureReturnError('原返还审计待核对，请保留原请求编号', 503,
-                                         'CLOSURE_RETURN_AUDIT_REVIEW') from exc
-            if not recorded:
-                raise ClosureReturnError('返还金额已登记，平台审计待补，请保留原请求编号', 503,
-                                         'CLOSURE_RETURN_AUDIT_UNAVAILABLE')
+            _verify_return_event(event, require_recorded_audit=True)
     return {**row, 'channel_status': 'NOT_REQUESTED', 'events': [{
         'event_id': str(event.pk), 'kind': event.kind,
         'client_request_id': event.client_request_id, 'platform_actor_id': str(event.platform_actor_id),
@@ -444,11 +434,25 @@ def _prior(request_id, fingerprint, kind, *, actor, case_id=None, account_id=Non
     return {**prior.response, 'replayed': True}, False, prior.pk
 
 
-def _verify_return_event(event, *, status=409):
+def _verify_return_event(event, *, status=409, require_recorded_audit=False):
     from .closure_settlement_readiness import closure_return_event_verified
 
     if not closure_return_event_verified(event):
-        raise ClosureReturnError('原返还流水或回执待核对，请保留原请求编号', status, 'CLOSURE_RETURN_HISTORY_INVALID')
+        # A later refund observation blocks the current funds, while a delivered freeze receipt can still be read.
+        if not closure_return_event_verified(event, allow_later_refund_observation=True):
+            raise ClosureReturnError('原返还流水或回执待核对，请保留原请求编号', status, 'CLOSURE_RETURN_HISTORY_INVALID')
+        require_recorded_audit = True
+    if require_recorded_audit:
+        from .closure_return_audit import already_recorded
+
+        try:
+            recorded = already_recorded(current_store(), event.pk)
+        except ValueError as exc:
+            raise ClosureReturnError('原返还审计待核对，请保留原请求编号', 503,
+                                     'CLOSURE_RETURN_AUDIT_REVIEW') from exc
+        if not recorded:
+            raise ClosureReturnError('返还金额已登记，平台审计待补，请保留原请求编号', 503,
+                                     'CLOSURE_RETURN_AUDIT_UNAVAILABLE')
 
 
 def _read_prior(request_id, fingerprint, kind, *, actor, **scope):

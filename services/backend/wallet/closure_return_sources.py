@@ -5,6 +5,7 @@ from collections import defaultdict
 import re
 
 from django.db.models import Q, Sum
+from django.utils.dateparse import parse_datetime
 
 from engagement.models import PointFundingLot
 from stores.context import current_database, current_store
@@ -23,7 +24,7 @@ def _reason(code):
     return None, code
 
 
-def _cash_receipt_error(record, wechat_receipt):
+def _cash_receipt_error(record, wechat_receipt, *, refund_observed_after):
     trade_no = (record.trade_no or '').strip()
     if not trade_no or (wechat_receipt is None and not record.proof_image):
         return 'CASH_RECEIPT_MISSING'
@@ -39,13 +40,19 @@ def _cash_receipt_error(record, wechat_receipt):
         return None
 
     intent = wechat_receipt.intent
-    if (intent.refund_observation or intent.refund_transaction_id or hasattr(wechat_receipt, 'closure_refund')
-            or wechat_receipt.external_refunds.exists() or wechat_receipt.refund_requests.exists()):
-        return 'CASH_RECEIPT_MISMATCH'
-
-    from .wechat_recharge_posting import _verify_posted, _verify_receipt
+    from .wechat_recharge_posting import _verify_posted, _verify_receipt, verified_refund_observation
 
     try:
+        if intent.refund_observation or intent.refund_transaction_id:
+            if refund_observed_after is None or intent.refund_transaction_id != wechat_receipt.transaction_id:
+                return 'CASH_RECEIPT_MISMATCH'
+            facts = verified_refund_observation(intent)
+            if (not facts or not refund_observed_after < parse_datetime(facts['checked_at'])
+                    <= parse_datetime(facts['trade_checked_at'])):
+                return 'CASH_RECEIPT_MISMATCH'
+        if (hasattr(wechat_receipt, 'closure_refund')
+                or wechat_receipt.external_refunds.exists() or wechat_receipt.refund_requests.exists()):
+            return 'CASH_RECEIPT_MISMATCH'
         _verify_receipt(wechat_receipt)
         _verify_posted(record, wechat_receipt)
     except (ValueError, KeyError, TypeError):
@@ -53,7 +60,7 @@ def _cash_receipt_error(record, wechat_receipt):
     return None
 
 
-def _record_for_lot(account, lot, business_cycle):
+def _record_for_lot(account, lot, business_cycle, *, refund_observed_after):
     match = RECHARGE_KEY.fullmatch(lot.source_key or '')
     if match is None:
         return _reason('CASH_SOURCE_UNVERIFIED')
@@ -70,7 +77,7 @@ def _record_for_lot(account, lot, business_cycle):
         not current_store() or account._state.db != current_database() or lot._state.db != current_database()
     ):
         return _reason('CASH_SOURCE_UNVERIFIED')
-    if error := _cash_receipt_error(record, wechat_receipt):
+    if error := _cash_receipt_error(record, wechat_receipt, refund_observed_after=refund_observed_after):
         return _reason(error)
     tx = record.recharge_tx
     if (tx is None or tx.wallet.account_id != account.pk or tx.tx_type != Transaction.TxType.TOPUP
@@ -122,11 +129,14 @@ def _record_for_lot(account, lot, business_cycle):
 
 
 def verified_source_balances(account, lots, *, business_cycle=None,
-                             snapshot_principal_hundredths=None, units=LEGACY_COIN_UNITS):
+                             snapshot_principal_hundredths=None, units=LEGACY_COIN_UNITS,
+                             refund_observed_after=None):
     """Return known source amounts and independent blocking reasons.
 
     Any unproved positive source makes all cash-source totals unknown. Dedicated
     gift/compensation lots remain non-cash facts, never inferred cash principal.
+    Cash and WeChat lots each require their own original receipt and posting.
+    Only original freeze history supplies a time for comparing later signed observations.
     """
     if business_cycle is None:
         business_cycle = account.business_cycle
@@ -134,7 +144,6 @@ def verified_source_balances(account, lots, *, business_cycle=None,
     values = {'PREPAID': 0, 'GIFT': 0, 'COMPENSATION': 0}
     reasons = []
     unknown = False
-    recharge_channels = set()
     cash_lot_ids = [lot.pk for lot in lots if lot.kind in CASH_LOT_KINDS]
     returned_or_frozen = defaultdict(int)
     captures = (
@@ -160,13 +169,12 @@ def verified_source_balances(account, lots, *, business_cycle=None,
             unknown = True
             reasons.append('UNRECOGNIZED_FUNDING_SOURCE')
             continue
-        evidence, error = _record_for_lot(account, lot, business_cycle)
+        evidence, error = _record_for_lot(account, lot, business_cycle, refund_observed_after=refund_observed_after)
         if error:
             unknown = True
             reasons.append(error)
             continue
         record, approval = evidence
-        recharge_channels.add('WECHAT' if hasattr(record, 'wechat_receipt') else 'OFFLINE')
         principal = amount
         gift = 0
         if lot.kind == PointFundingLot.Kind.RECHARGE:
@@ -191,9 +199,6 @@ def verified_source_balances(account, lots, *, business_cycle=None,
             reasons.append('PENDING_GIFT_APPROVAL')
         values['GIFT'] += gift
         values['PREPAID'] += principal
-    if len(recharge_channels) > 1:
-        unknown = True
-        reasons.append('MIXED_RECHARGE_SOURCES')
     if unknown:
         return {'PREPAID': None, 'GIFT': None, 'COMPENSATION': None}, False, list(dict.fromkeys(reasons))
     try:

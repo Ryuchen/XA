@@ -13,7 +13,7 @@ from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
 
 from console.payroll_models import PayrollRun
-from engagement.models import MemberBenefitGrant, RewardClaim
+from engagement.models import MemberBenefitGrant, MemberTag, PointLedger, RewardClaim, RewardItem
 from orders.models import AfterSale, Order, OrderContinuation, OrderProvider, Reservation
 from wallet.models import (
     IncomeHold, ProviderReport, RechargeGiftApproval, WithdrawRequest,
@@ -330,6 +330,74 @@ def _paid_continuation_is_verified(claim, alias):
         return False
 
 
+def _completed_tags_without_delivery_evidence(alias):
+    claims = list(
+        RewardClaim.objects.using(alias)
+        .filter(status=RewardClaim.Status.COMPLETED, kind_snapshot=RewardItem.Kind.TAG)
+        .order_by('pk')
+        .only('id', 'account', 'operator', 'created_at', 'completed_at', 'expires_at', 'details')
+    )
+    tags = MemberTag.objects.using(alias).only(
+        'event_key', 'account', 'title', 'expires_at', 'created_at', 'reviewed_at', 'reviewed_by', 'suspended_at',
+    ).in_bulk([f'claim:{claim.pk}:tag' for claim in claims], field_name='event_key')
+    unverified = []
+    for claim in claims:
+        tag = tags.get(f'claim:{claim.pk}:tag')
+        title = claim.details.get('tag') if isinstance(claim.details, dict) else None
+        if (tag is None or tag.account_id != claim.account_id or tag.expires_at != claim.expires_at
+                or not claim.operator_id or not claim.completed_at or claim.completed_at < claim.created_at
+                or not tag.reviewed_by_id or not tag.reviewed_at or tag.reviewed_at < claim.completed_at
+                or tag.created_at < claim.completed_at or not tag.title.strip()):
+            unverified.append(claim.pk)
+        # A suspended tag can retain the title delivered before a member requests an edit.
+        elif tag.suspended_at is None and (not isinstance(title, str) or title.strip() != tag.title):
+            unverified.append(claim.pk)
+    return unverified
+
+
+def _lottery_points_receipt_is_verified(claim, ledgers):
+    from engagement.services import LotteryReceiptReview, _lottery_points_after_draw
+
+    draw = getattr(claim, 'lotterydraw', None)
+    if (draw is None or draw.account_id != claim.account_id or draw.business_cycle < 1
+            or draw.event_key != claim.event_key
+            or not draw.event_key.startswith(f'draw:{claim.account_id}:{draw.business_cycle}:')):
+        return False
+    prize = getattr(draw, 'prize', None)
+    if prize is None or prize.reward_id != claim.reward_id or prize.campaign_id != draw.campaign_id:
+        return False
+
+    batch = draw.batch
+    if batch is None:
+        # A legacy single draw has no batch or recorded rarity.
+        if draw.batch_id is not None or draw.draw_index != 1 or draw.rarity:
+            return False
+    else:
+        expected_key = batch.event_key if batch.count == 1 else f'{batch.event_key}:{draw.draw_index}'
+        if ((batch.account_id, batch.business_cycle, batch.campaign_id, batch.campaign_version)
+                != (draw.account_id, draw.business_cycle, draw.campaign_id, draw.campaign_version)
+                or not 1 <= draw.draw_index <= batch.count or draw.event_key != expected_key
+                or batch.total_point_cost != draw.point_cost * batch.count):
+            return False
+    try:
+        points_after = _lottery_points_after_draw(draw, ledgers, previous=None)
+    except LotteryReceiptReview:
+        return False
+    return batch is None or draw.draw_index != batch.count or points_after == batch.points_balance
+
+
+def _completed_lottery_points_without_receipt(alias):
+    claims = list(
+        RewardClaim.objects.using(alias)
+        .filter(status=RewardClaim.Status.COMPLETED, kind_snapshot=RewardItem.Kind.POINTS, source='LOTTERY')
+        .select_related('lotterydraw__batch', 'lotterydraw__prize')
+        .order_by('pk')
+    )
+    keys = [key for claim in claims for key in (claim.event_key, f'{claim.event_key}:award')]
+    ledgers = PointLedger.objects.using(alias).in_bulk(keys, field_name='event_key')
+    return [claim.pk for claim in claims if not _lottery_points_receipt_is_verified(claim, ledgers)]
+
+
 def _read_reward_claims(store):
     alias = store.database_alias
     count, facts, blockers, _state = _status_rows(
@@ -339,6 +407,14 @@ def _read_reward_claims(store):
         resource='reward_claim', blocker_code='REWARD_CLAIMS_OUTSTANDING',
         amounts=('points_spent', 'balance_amount'), kind_field='kind_snapshot',
     )
+    unverified_claims = [(pk, RewardItem.Kind.TAG) for pk in _completed_tags_without_delivery_evidence(alias)]
+    unverified_claims.extend((pk, RewardItem.Kind.POINTS) for pk in _completed_lottery_points_without_receipt(alias))
+    for claim_id, kind in unverified_claims:
+        facts.append({
+            'id': claim_id, 'type': 'reward_claim', 'status': RewardClaim.Status.COMPLETED,
+            'kind': kind, 'receipt_state': 'REVIEW',
+        })
+        blockers.append(_record_blocker('REWARD_CLAIMS_OUTSTANDING', 'reward_claim', claim_id))
     claims = list(
         OrderContinuation.objects.using(alias)
         .filter(
@@ -366,6 +442,8 @@ def _read_reward_claims(store):
             'REWARD_CLAIMS_OUTSTANDING', 'order_continuation', claim.pk,
         ))
         count += 1
+    if unverified_claims:
+        return None, facts, blockers, 'UNVERIFIABLE'
     return count, facts, blockers, 'VERIFIED'
 
 

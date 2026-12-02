@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone as datetime_timezone
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import DatabaseError, connections
 from django.test import TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -15,7 +16,7 @@ from stores.context import resolve_store, store_context
 from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant
 from stores.platform_auth import issue_tokens
 from stores.tests_hosts import xinan_store
-from wallet.models import ClosureReturnOutbox, Wallet
+from wallet.models import ClosureReturnOutbox, Wallet, WithdrawRequest
 
 
 OBLIGATION_CODES = (
@@ -76,11 +77,21 @@ def funds_result(store, *, complete=True, blocked=True, digest='a'):
 )
 class PlatformClosureReadinessTests(TransactionTestCase):
     databases = {'default', 'store_b'}
+    if settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES:
+        databases.add('store_a')
 
     def setUp(self):
-        self.first = resolve_store()
-        self.first.status = self.first.Status.ACTIVE
-        self.first.save(update_fields=['status', 'updated_at'])
+        if 'store_a' in self.databases:
+            from stores.models import Store
+
+            self.first, _ = Store.objects.update_or_create(slug='shenglang', defaults={
+                'name': '声浪电竞', 'database_alias': 'store_a', 'status': Store.Status.ACTIVE,
+                'initialized_at': datetime.now(datetime_timezone.utc),
+            })
+        else:
+            self.first = resolve_store()
+            self.first.status = self.first.Status.ACTIVE
+            self.first.save(update_fields=['status', 'updated_at'])
         self.second = xinan_store()
         self.super = self.actor('readiness-api-super', 'SUPER_ADMIN', '*', '13800009801')
         self.finance = self.actor('readiness-api-finance', 'FINANCE', '*', '13800009802')
@@ -282,6 +293,101 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         self.assertEqual(response.status_code, 503, response.content)
         self.assertEqual(response.data['errorCode'], 'CLOSURE_READINESS_UNAVAILABLE')
 
+    def test_completed_lottery_points_require_the_original_same_store_receipt(self):
+        from engagement.models import LotteryCampaign, LotteryDraw, LotteryPrize, PointLedger, RewardClaim, RewardItem
+        from wallet.models import Transaction
+
+        account_id, claim_id = 809141, 809142
+        request_id = 'closure-lottery-points'
+        scenarios = ((self.first, 'sl.esports.club', 3), (self.second, 'xa.esports.club', 7))
+        proofs = {}
+        create_claim = RewardClaim.objects.create
+        for store, host, points in scenarios:
+            with store_context(store):
+                account = ClubAccount.objects.create_account(
+                    id=account_id, username='closure-lottery-owner', account_type='BOSS', account_no='XA809141',
+                )
+                Wallet.objects.create(account=account)
+                MemberProfile.objects.create(account=account, points_balance=1000)
+                campaign = LotteryCampaign.objects.create(
+                    id=809143, name='隔离积分奖池', point_cost=10, enabled=True, pity_enabled=False,
+                )
+                reward = RewardItem.objects.create(
+                    code='closure-lottery-points', name='隔离抽奖积分', kind='POINTS',
+                    point_value=points, is_active=True, in_shop=False,
+                )
+                LotteryPrize.objects.create(campaign=campaign, reward=reward, probability=10000)
+                token, _ = issue_account_tokens(account)
+            boss = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+            with patch.object(RewardClaim.objects, 'create', side_effect=lambda **fields: create_claim(id=claim_id, **fields)):
+                issued = boss.post('/api/club/lottery/', {
+                    'campaign_id': campaign.pk, 'version': campaign.version, 'client_request_id': request_id,
+                }, format='json')
+            self.assertEqual(issued.status_code, 200, issued.data)
+            with store_context(store):
+                claim = RewardClaim.objects.get(pk=claim_id, account=account, status='COMPLETED')
+                draw = LotteryDraw.objects.get(claim=claim)
+                cost = PointLedger.objects.get(event_key=draw.event_key, kind='LOTTERY_COST')
+                award = PointLedger.objects.get(event_key=f'{draw.event_key}:award', kind='LOTTERY_AWARD')
+                self.assertEqual((cost.amount, cost.balance_after, award.amount, award.balance_after),
+                                 (-1000, 0, points * 100, points * 100))
+                self.assertEqual((draw.business_cycle, draw.batch.business_cycle), (account.business_cycle,) * 2)
+                proofs[store.slug] = (draw, cost, award)
+            self.enter_settlement(store)
+
+        self.assertEqual(proofs[self.first.slug][-1].event_key, proofs[self.second.slug][-1].event_key)
+        finance = self.platform_client(self.finance)
+        blocker = {'code': 'REWARD_CLAIMS_OUTSTANDING', 'resource': 'reward_claim',
+                   'reference': f'reward_claim:{claim_id}'}
+
+        def preflight(store):
+            response = finance.get(self.url(store))
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response['Cache-Control'], 'no-store')
+            data = response.data['data']
+            self.assertEqual((data['status'], data['complete'], data['can_finalize']), ('UNKNOWN', False, False))
+            counts = {row['code']: row['count'] for row in data['obligations']['metrics']}
+            return data['snapshot_sha256'], counts['REWARD_CLAIMS'], data['obligations']['blockers']
+
+        draw, cost, award = proofs[self.second.slug]
+        with store_context(self.second):
+            other_owner = ClubAccount.objects.create_account(
+                username='closure-lottery-other-owner', account_type='BOSS', account_no='XA809149',
+            )
+        neighbor = preflight(self.first)
+        cleared = preflight(self.second)
+        for result in (neighbor, cleared):
+            self.assertEqual(result[1], 0)
+            self.assertNotIn(blocker, result[2])
+
+        for row, field, invalid in (
+            (award, 'event_key', 'detached-closure-lottery-credit'),
+            (cost, 'event_key', 'detached-closure-lottery-debit'),
+            (award, 'account_id', other_owner.pk),
+            (award, 'amount', award.amount + 100),
+            (draw, 'business_cycle', draw.business_cycle + 1),
+            (draw, 'batch_id', None),
+        ):
+            with self.subTest(evidence=field):
+                with store_context(self.second):
+                    type(row).objects.filter(pk=row.pk).update(**{field: invalid})
+                try:
+                    unproven = preflight(self.second)
+                    self.assertIsNone(unproven[1])
+                    self.assertIn(blocker, unproven[2])
+                    self.assertNotEqual(unproven[0], cleared[0])
+                    self.assertEqual(preflight(self.first), neighbor)
+                finally:
+                    with store_context(self.second):
+                        type(row).objects.filter(pk=row.pk).update(**{field: getattr(row, field)})
+
+        self.assertEqual(preflight(self.second), cleared)
+        with store_context(self.second):
+            self.assertEqual(RewardClaim.objects.get(pk=claim_id).status, 'COMPLETED')
+            self.assertEqual(MemberProfile.objects.get(account_id=account_id).points_balance, 700)
+            self.assertEqual(PointLedger.objects.filter(account_id=account_id).count(), 2)
+            self.assertFalse(Transaction.objects.filter(wallet__account_id=account_id).exists())
+
     def test_get_has_no_business_or_audit_writes(self):
         self.enter_settlement(self.first)
         with store_context(self.first):
@@ -317,3 +423,201 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         self.assertEqual(PlatformAuditEvent.objects.count(), audits)
         with store_context(self.first):
             self.assertEqual(ClosureReturnOutbox.objects.count(), outboxes)
+
+    def test_same_account_id_and_changed_clearance_are_isolated_between_stores(self):
+        self.enter_settlement(self.first)
+        self.enter_settlement(self.second)
+
+        def snapshot(store):
+            response = self.client.get(self.url(store))
+            self.assertEqual(response.status_code, 200, response.content)
+            return response.data['data']
+
+        def add_boss(store):
+            with store_context(store):
+                account = ClubAccount.objects.create_account(
+                    id=807001, username='same-id-readiness', account_type='BOSS',
+                    account_no='XA807001', nickname='隔离账号',
+                )
+                Wallet.objects.create(account=account, balance=0, frozen_amount=0)
+                MemberProfile.objects.create(account=account, points_balance=0)
+
+        add_boss(self.first)
+        first_before, second_before = snapshot(self.first), snapshot(self.second)
+        add_boss(self.second)
+        first_after, second_after = snapshot(self.first), snapshot(self.second)
+        self.assertEqual(first_before['funds']['account_count'], second_after['funds']['account_count'])
+        self.assertEqual(first_before['snapshot_sha256'], first_after['snapshot_sha256'])
+        self.assertNotEqual(second_before['snapshot_sha256'], second_after['snapshot_sha256'])
+        self.assertEqual(second_after['funds']['account_count'], second_before['funds']['account_count'] + 1)
+        self.assertFalse(first_after['can_finalize'])
+        self.assertFalse(second_after['can_finalize'])
+
+    def test_unknown_withdrawal_blocks_latest_snapshot_and_preflight_never_writes(self):
+        self.enter_settlement(self.first)
+        url = self.url(self.first)
+        before = self.client.get(url)
+        self.assertEqual(before.status_code, 200, before.content)
+        with store_context(self.first):
+            provider = ClubAccount.objects.create_account(
+                username='readiness-unknown-withdrawal', account_type='PROVIDER',
+                account_no='XA809100', nickname='隔离陪玩',
+            )
+            withdrawal = WithdrawRequest.objects.create(
+                account=provider, amount=100, tax_amount=0, payee_method='WECHAT',
+                payee_account='synthetic-private-account', payee_name='synthetic-private-name',
+                status=WithdrawRequest.Status.PAYMENT_UNKNOWN,
+            )
+        audits = PlatformAuditEvent.objects.count()
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.data['data']
+        self.assertFalse(data['can_finalize'])
+        self.assertIn('BUSINESS_OBLIGATIONS', data['blocking_reasons'])
+        counts = {row['code']: row['count'] for row in data['obligations']['metrics']}
+        self.assertEqual(counts['WITHDRAWALS'], 1)
+        self.assertNotEqual(data['snapshot_sha256'], before.data['data']['snapshot_sha256'])
+        self.assertNotIn('synthetic-private', str(data))
+
+        stale_confirmation = self.client.post(url, {
+            'snapshot_sha256': before.data['data']['snapshot_sha256'], 'confirm': True,
+        }, format='json')
+        self.assertEqual(stale_confirmation.status_code, 405, stale_confirmation.content)
+        self.first.refresh_from_db()
+        self.assertEqual(self.first.status, self.first.Status.ACTIVE)
+        self.assertEqual(PlatformAuditEvent.objects.count(), audits)
+        with store_context(self.first):
+            withdrawal.refresh_from_db()
+            self.assertEqual(withdrawal.status, WithdrawRequest.Status.PAYMENT_UNKNOWN)
+
+    def test_tag_claim_delivery_clears_only_the_own_store_obligation(self):
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from engagement.models import MemberTag, PointLedger, RewardClaim, RewardItem
+        from orders.tests.factories import make_console_user
+
+        claim_id, account_id = 809122, 809121
+        own_tag = '兴安隔离权益'
+        tag_key = f'claim:{claim_id}:tag'
+        neighbor_tag = '声浪隔离权益'
+        for store, tag in ((self.first, neighbor_tag), (self.second, own_tag)):
+            with store_context(store):
+                account = ClubAccount.objects.create_account(
+                    id=account_id, username='closure-tag-owner', account_type='BOSS', account_no='XA809121',
+                )
+                Wallet.objects.create(account=account)
+                MemberProfile.objects.create(account=account, points_balance=0)
+                reward = RewardItem.objects.create(code='closure-tag', name='隔离标签权益', kind='TAG', point_cost=10)
+                event_key = f'redeem:{account_id}:{account.business_cycle}:closure-tag'
+                PointLedger.objects.create(account=account, event_key=event_key, kind='REDEMPTION',
+                                           amount=-1000, balance_after=0, remark='隔离原兑换')
+                RewardClaim.objects.create(
+                    id=claim_id, account=account, reward=reward, event_key=event_key, name_snapshot=reward.name,
+                    kind_snapshot=reward.kind, points_spent=10, details={'tag': tag},
+                )
+            self.enter_settlement(store)
+
+        def delivery_client(store):
+            with store_context(store):
+                user = make_console_user(['engagement:fulfill'])
+                operator = get_or_create_account_for_legacy_user(user)
+                user.admin_membership.account = operator
+                user.admin_membership.save(update_fields=['account'])
+                token, _ = issue_account_tokens(operator)
+            return operator, APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+
+        operator, staff = delivery_client(self.second)
+        finance = self.platform_client(self.finance)
+
+        def preflight(store):
+            response = finance.get(self.url(store))
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response['Cache-Control'], 'no-store')
+            data = response.data['data']
+            counts = {row['code']: row['count'] for row in data['obligations']['metrics']}
+            self.assertEqual((data['status'], data['complete'], data['can_finalize']), ('UNKNOWN', False, False))
+            self.assertIsNone(counts['OTHER_RIGHTS'])
+            self.assertNotIn(own_tag, str(data))
+            return data['snapshot_sha256'], counts['REWARD_CLAIMS'], data['obligations']['blockers']
+
+        blocker = {'code': 'REWARD_CLAIMS_OUTSTANDING', 'resource': 'reward_claim',
+                   'reference': f'reward_claim:{claim_id}'}
+        neighbor = preflight(self.first)
+        initial = preflight(self.second)
+        for result in (neighbor, initial):
+            self.assertEqual(result[1], 1)
+            self.assertIn(blocker, result[2])
+
+        process = f'/api/admin/club-claims/{claim_id}/process/'
+        delivery = {'status': 'COMPLETED', 'expected_status': 'PENDING', 'expected_details': {'tag': own_tag},
+                    'note': '隔离审核通过并发放'}
+        denied = staff.post(process, delivery, format='json')
+        self.assertEqual(denied.status_code, 400, denied.data)
+        self.assertEqual(preflight(self.second), initial)
+        with store_context(self.second):
+            self.assertFalse(MemberTag.objects.filter(event_key=tag_key).exists())
+
+        done = staff.post(process, {**delivery, 'tag_reviewed': True}, format='json')
+        self.assertEqual(done.status_code, 200, done.data)
+        with store_context(self.second):
+            claim = RewardClaim.objects.get(pk=claim_id)
+            tag = MemberTag.objects.get(account_id=account_id, event_key=tag_key)
+            self.assertEqual((claim.status, claim.operator_id, tag.reviewed_by_id, tag.title),
+                             ('COMPLETED', operator.pk, operator.pk, own_tag))
+            self.assertIsNotNone(claim.completed_at)
+            self.assertIsNotNone(tag.reviewed_at)
+        cleared = preflight(self.second)
+        self.assertNotEqual(cleared[0], initial[0])
+        self.assertEqual(cleared[1], 0)
+        self.assertNotIn(blocker, cleared[2])
+        self.assertEqual(preflight(self.first), neighbor)
+
+        def unavailable_claims(execute, sql, params, many, context):
+            if sql.lstrip().upper().startswith('SELECT') and 'engagement_rewardclaim' in sql.lower():
+                raise DatabaseError('隔离权益凭证读取失败')
+            return execute(sql, params, many, context)
+
+        with connections[self.second.database_alias].execute_wrapper(unavailable_claims):
+            unreadable = preflight(self.second)
+        self.assertIsNone(unreadable[1])
+        self.assertIn('REWARD_CLAIMS_READ_FAILED', {row['code'] for row in unreadable[2]})
+        with store_context(self.first):
+            self.assertEqual(RewardClaim.objects.get(pk=claim_id).status, 'PENDING')
+            self.assertFalse(MemberTag.objects.filter(event_key=tag_key).exists())
+
+        _, neighbor_staff = delivery_client(self.first)
+        delivered = neighbor_staff.post(process, {
+            **delivery, 'expected_details': {'tag': neighbor_tag}, 'tag_reviewed': True,
+        }, format='json')
+        self.assertEqual(delivered.status_code, 200, delivered.data)
+        neighbor_cleared = preflight(self.first)
+        self.assertEqual(neighbor_cleared[1], 0)
+        self.assertNotIn(blocker, neighbor_cleared[2])
+
+        for invalid, original in (
+            ({'event_key': 'detached-closure-tag'}, {'event_key': tag_key}),
+            ({'account_id': operator.pk}, {'account_id': account_id}),
+            ({'reviewed_at': None}, {'reviewed_at': tag.reviewed_at}),
+            ({'reviewed_by_id': None}, {'reviewed_by_id': operator.pk}),
+            ({'title': '错误交付标签'}, {'title': own_tag}),
+        ):
+            with self.subTest(evidence=tuple(invalid)):
+                with store_context(self.second):
+                    MemberTag.objects.filter(pk=tag.pk).update(**invalid)
+                try:
+                    unproven = preflight(self.second)
+                    self.assertIsNone(unproven[1])
+                    self.assertIn(blocker, unproven[2])
+                    self.assertNotEqual(unproven[0], cleared[0])
+                    self.assertEqual(preflight(self.first), neighbor_cleared)
+                finally:
+                    with store_context(self.second):
+                        MemberTag.objects.filter(pk=tag.pk).update(**original)
+
+        with store_context(self.second):
+            RewardClaim.objects.filter(pk=claim_id).update(completed_at=None)
+        self.assertIsNone(preflight(self.second)[1])
+        with store_context(self.second):
+            claim.refresh_from_db()
+            wallet = Wallet.objects.get(account_id=account_id)
+            self.assertEqual((claim.status, wallet.balance, wallet.frozen_amount), ('COMPLETED', 0, 0))
+            self.assertEqual(PointLedger.objects.filter(account_id=account_id).count(), 1)
