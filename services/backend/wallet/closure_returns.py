@@ -21,6 +21,7 @@ from django.utils import timezone
 
 from club_accounts.models import ClubAccount
 from engagement.models import MemberProfile, PointFundingLot, PointLedger
+from engagement.recharge_pricing import lock_recharge_packages
 from orders.financial_lock import lock_order_money
 from stores.closure import ClosureError, read_platform_closure
 from stores.context import current_store, store_context
@@ -217,6 +218,13 @@ def _frozen_issues(case, account, wallet, lots):
                 or snapshot.principal_units != snapshot.remaining_units):
             issues.append('FROZEN_SOURCE_MISMATCH')
             break
+    if not issues:
+        # A fully frozen lot has no remaining balance but still needs valid source evidence.
+        frozen_lots = [by_id[snapshot.source_lot_id] for snapshot in snapshots]
+        _, _, source_reasons = verified_source_balances(
+            account, frozen_lots, business_cycle=case.business_cycle, units=wallet.coin_units_per_coin,
+        )
+        issues.extend(source_reasons)
     return list(dict.fromkeys(issues))
 
 
@@ -234,7 +242,7 @@ def _frozen_row(case, account, wallet, lots, points):
     status = 'REVIEW_REQUIRED' if serious else 'FROZEN'
     principal = values['PREPAID']
     units = wallet.coin_units_per_coin if wallet else case.coin_units_per_coin
-    frozen_principal = case.principal_in(units) if units >= case.coin_units_per_coin else None
+    frozen_principal = case.principal_in(units) if not issues else None
     return {
         'case_id': str(case.pk), 'account_id': account.pk, 'business_cycle': case.business_cycle,
         'account_label': account.nickname or account.username, 'status': status,
@@ -472,6 +480,9 @@ def _return_mutation(actor, store, request_id, fingerprint, kind, **scope):
             except WalletBookGateUnavailable as exc:
                 raise ClosureReturnError(str(exc.detail), exc.status_code, exc.default_code) from exc
             else:
+                if not ClosureReturnEvent.objects.filter(client_request_id=request_id).exists():
+                    # Payment and refund evidence may change without taking the wallet lock.
+                    lock_recharge_packages()
                 _revalidate_control(actor, store)
                 yield _prior(request_id, fingerprint, kind, actor=actor, lock=True, **scope)
                 return

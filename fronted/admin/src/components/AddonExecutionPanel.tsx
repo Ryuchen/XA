@@ -49,8 +49,13 @@ function AddonExactReceiptLookup({ target, history }: { target: AddonProposalTar
       const outcome = lookupExactAddonReceipt(data, proposalId, target, history)
       setReadState(outcome.status)
       if (outcome.status === "verified") setReceipt(outcome.receipt)
-    } catch (cause) { setReadState("idle"); setError((cause as { body?: { msg?: string } } | null)?.body?.msg || errorMessage(cause)) }
-    finally { inFlight.current = false; setBusy(false) }
+    } catch (cause) {
+      const failure = cause as { status?: number; body?: { msg?: string } } | null
+      setReadState("idle")
+      setError(failure?.status === 404 && failure.body?.msg === "加购退款方案不存在"
+        ? `未查到付款 #${target.paymentId} 对应的方案 #${proposalId}。请核对原付款和方案编号。`
+        : failure?.body?.msg || errorMessage(cause))
+    } finally { inFlight.current = false; setBusy(false) }
   }
   return <section className="space-y-3 rounded-lg border p-4 text-sm">
     <h3 id={`${id}-title`} className="font-medium">按已知原方案号只读核对退款</h3>

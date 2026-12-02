@@ -179,6 +179,44 @@ class PlatformClosureReturnTests(TransactionTestCase):
         )
         return record, lot
 
+    def wechat_recharge(self, store, *, amount_fen=123, gift=8, units=100):
+        from django.utils import timezone
+
+        from club_accounts.models import WechatIdentity
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from engagement.models import RechargePackage
+        from integrations.test_wechatpay_payment_evidence import PaymentEvidenceTest
+        from integrations.wechatpay_payment_evidence import query_payment_evidence
+        from orders.tests.factories import make_console_user
+        from wallet.wechat_recharge import prepare_recharge
+        from wallet.wechat_recharge_posting import post_verified_recharge, register_verified_receipt
+
+        PaymentEvidenceTest.setUpClass()
+        channel = PaymentEvidenceTest()
+        channel.setUp()
+        with store_context(store):
+            account = self.boss(807107, 'return-wechat', '微信充值返还')
+            Wallet.objects.create(account=account, coin_units_per_coin=units)
+            self.points(account, 321)
+            WechatIdentity.objects.create(account=account, channel='OFFICIAL_H5', appid='wx-test', openid='test-openid')
+            RechargePackage.objects.create(amount=amount_fen, gift_amount=gift, points_rate=120, active=True)
+            staff_user = make_console_user(['wallet:recharge'])
+            staff = get_or_create_account_for_legacy_user(staff_user)
+            staff_user.admin_membership.account = staff
+            staff_user.admin_membership.save(update_fields=['account'])
+            intent = prepare_recharge(
+                account, appid='wx-test', mchid='123456', amount_fen=amount_fen, client_request_id='wechat-closure-topup',
+            )
+            channel.set_response({
+                **channel.payload(), 'out_trade_no': intent.merchant_order_no, 'success_time': timezone.now().isoformat(),
+                'amount': {'total': amount_fen, 'payer_total': amount_fen, 'currency': 'CNY', 'payer_currency': 'CNY'},
+                'promotion_detail': [],
+            })
+            register_verified_receipt(query_payment_evidence(
+                channel.gateway, intent_mchid=intent.mchid, intent_appid=intent.appid, out_trade_no=intent.merchant_order_no,
+            ))
+            return account, post_verified_recharge(intent.pk, actor=staff)
+
     def url(self, store, suffix=''):
         return f'/api/admin/platform/store-management/{store.pk}/closure/returns{suffix}'
 
@@ -1413,3 +1451,207 @@ class PlatformClosureReturnTests(TransactionTestCase):
             self.assertEqual(ClosureReturnOutbox.objects.filter(event__case=case).count(), 1)
             self.assertEqual(Transaction.objects.filter(
                 wallet=wallet, tx_type__startswith='CLOSURE_').count(), 1)
+
+    def test_confirmed_return_updates_only_its_store_and_never_opens_final_stop(self):
+        for store in (self.first, self.second):
+            self.enter_settlement(store)
+
+        def preflight(store):
+            response = self.client.get(
+                f'/api/admin/platform/store-management/{store.pk}/closure/settlement-readiness',
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+            return response.data['data']
+
+        neighbor_before = preflight(self.first)['snapshot_sha256']
+        prepared = self.prepare(self.second)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        case_id = prepared.data['data']['case_id']
+        frozen = preflight(self.second)
+        self.assertIn('FROZEN', {row['code'] for row in frozen['funds']['blockers']})
+        self.assertEqual(frozen['funds']['totals']['frozen_units'], 7700)
+
+        paid = self.payment(self.second, case_id, amount_fen=7700)
+        self.assertEqual(paid.status_code, 200, paid.content)
+        self.assertEqual(paid.data['data']['channel_status'], 'NOT_REQUESTED')
+        verified = preflight(self.second)
+        self.assertEqual((verified['funds']['completed_count'], verified['funds']['totals']['frozen_units']), (1, 0))
+        self.assertEqual(verified['funds']['totals']['paid_fen'], 7700)
+        self.assertNotIn('FROZEN', {row['code'] for row in verified['funds']['blockers']})
+        self.assertNotEqual(verified['snapshot_sha256'], frozen['snapshot_sha256'])
+        self.assertFalse(verified['can_finalize'])
+        self.assertEqual(preflight(self.first)['snapshot_sha256'], neighbor_before)
+        self.second.refresh_from_db()
+        self.assertEqual(self.second.status, Store.Status.ACTIVE)
+
+    def test_signed_wechat_recharge_can_freeze_principal_and_record_zero_fee(self):
+        for store, amount_fen, gift_fen in ((self.second, 123, 8), (self.first, 8000, 1000)):
+            with self.subTest(store=store.slug):
+                account, record = self.wechat_recharge(store, amount_fen=amount_fen, gift=gift_fen)
+                self.assertFalse(record.proof_image)
+                self.assertEqual(record.paid_fen, amount_fen)
+                self.enter_settlement(store)
+
+                principal, gift = amount_fen * 10, gift_fen * 10
+                _, row = self.listed(store, account.pk)
+                self.assertEqual((row['status'], row['principal_units'], row['gift_units'], row['refund_fen']),
+                                 ('READY_TO_PREPARE', principal, gift, amount_fen), row)
+                prepared = self.prepare(
+                    store, account, coin_units_per_coin=100, expected_wallet_units=principal + gift,
+                    expected_principal_units=principal,
+                )
+                self.assertEqual(prepared.status_code, 201, prepared.content)
+                self.assertEqual((prepared.data['data']['wallet_balance'], prepared.data['data']['wallet_frozen_units']),
+                                 (gift, principal))
+                case_id = prepared.data['data']['case_id']
+                paid = self.payment(store, case_id, amount_fen=amount_fen)
+                self.assertEqual(paid.status_code, 200, paid.content)
+                self.assertEqual(
+                    tuple(paid.data['data'][key] for key in ('paid_fen', 'fee_fen', 'fee_policy', 'channel_status')),
+                    (amount_fen, 0, 'SA02_PRINCIPAL_ZERO_V1', 'NOT_REQUESTED'),
+                )
+                replayed = self.payment(store, case_id, amount_fen=amount_fen)
+                self.assertEqual(replayed.status_code, 200, replayed.content)
+                self.assertEqual(replayed.data['data'], {**paid.data['data'], 'replayed': True})
+                with store_context(store):
+                    wallet = Wallet.objects.get(account=account)
+                    lot = PointFundingLot.objects.get(source_key=f'recharge:{record.pk}')
+                    self.assertEqual((wallet.balance, wallet.frozen_amount, lot.remaining, lot.gift_remaining),
+                                     (gift, 0, gift, gift))
+                    self.assertEqual(MemberProfile.objects.get(account=account).points_balance, 321)
+                    self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type__startswith='CLOSURE_').count(), 2)
+
+    def assert_wechat_return_pending(self, store, account, *, balance, principal, reason, units=100):
+        response, row = self.listed(store, account.pk)
+        self.assertEqual((row['status'], row['principal_units'], row['refund_fen']), ('REVIEW_REQUIRED', None, None), row)
+        self.assertIn(reason, row['blocking_reasons'])
+        self.assertFalse(response.data['data']['summary']['complete'])
+        self.assertIsNone(response.data['data']['summary']['totals'])
+        prepared = self.prepare(
+            store, account, coin_units_per_coin=units, expected_wallet_units=balance, expected_principal_units=principal,
+        )
+        self.assertEqual((prepared.status_code, prepared.data['errorCode']), (409, 'CLOSURE_RETURN_REVIEW_REQUIRED'))
+        with store_context(store):
+            wallet = Wallet.objects.get(account=account)
+            self.assertEqual((wallet.balance, wallet.frozen_amount), (balance, 0))
+            self.assertFalse(ClosureReturnCase.objects.filter(account=account).exists())
+            self.assertFalse(Transaction.objects.filter(wallet=wallet, tx_type__startswith='CLOSURE_').exists())
+
+    def test_signed_wechat_recharge_requires_same_store_and_exact_credit(self):
+        from wallet.closure_returns import closure_return_row
+        from wallet.wechat_recharge_models import WeChatRechargeReceipt
+
+        other_account, other_record = self.wechat_recharge(self.first)
+        account, record = self.wechat_recharge(self.second)
+        self.assertEqual((account.pk, record.trade_no), (other_account.pk, other_record.trade_no))
+        with store_context(self.first):
+            foreign_signature = other_record.wechat_receipt.evidence_signature
+        self.enter_settlement(self.second)
+        with store_context(self.second):
+            misrouted = closure_return_row(other_account)
+            self.assertIsNone(misrouted['principal_units'])
+            self.assertIn('CASH_SOURCE_UNVERIFIED', misrouted['blocking_reasons'])
+            original_receipt = record.wechat_receipt
+            receipts = WeChatRechargeReceipt.objects.filter(pk=original_receipt.pk)
+            receipts.update(evidence_signature=foreign_signature)
+        self.assert_wechat_return_pending(
+            self.second, account, balance=1310, principal=1230, reason='CASH_RECEIPT_MISMATCH',
+        )
+
+        # A balanced local posting for 124 fen still cannot prove the signed 123 fen.
+        with store_context(self.second):
+            receipts.update(evidence_signature=original_receipt.evidence_signature)
+            RechargeRecord.objects.filter(pk=record.pk).update(
+                amount=1240, bonus_snapshot={**record.bonus_snapshot, 'amount': 1240},
+            )
+            Transaction.objects.filter(pk=record.recharge_tx_id).update(amount=1240, balance_after=1240)
+            Transaction.objects.filter(pk=record.gift_tx_id).update(balance_before=1240, balance_after=1320)
+            PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}').update(remaining=1320)
+            Wallet.objects.filter(account=account).update(balance=1320, total_recharge=1240)
+            self.assertEqual(RechargeRecord.objects.get(pk=record.pk).paid_fen, 124)
+        self.assert_wechat_return_pending(
+            self.second, account, balance=1320, principal=1240, reason='CASH_RECEIPT_MISMATCH',
+        )
+
+    def test_missing_wechat_proof_or_unposted_refund_cannot_use_an_image_as_fallback(self):
+        from wallet.wechat_recharge_models import WeChatRechargeIntent, WeChatRechargeReceipt
+
+        account, record = self.wechat_recharge(self.second)
+        self.enter_settlement(self.second)
+        with store_context(self.second):
+            receipt = record.wechat_receipt
+            RechargeRecord.objects.filter(pk=record.pk).update(proof_image='recharges/unverified-image.jpg')
+            WeChatRechargeReceipt.objects.filter(pk=receipt.pk).update(evidence_signature='')
+        self.assert_wechat_return_pending(
+            self.second, account, balance=1310, principal=1230, reason='CASH_RECEIPT_MISMATCH',
+        )
+        with store_context(self.second):
+            WeChatRechargeReceipt.objects.filter(pk=receipt.pk).update(
+                recharge=None, evidence_signature=receipt.evidence_signature,
+            )
+            WeChatRechargeIntent.objects.filter(pk=receipt.intent_id).update(refund_transaction_id=receipt.transaction_id)
+        self.assert_wechat_return_pending(
+            self.second, account, balance=1310, principal=1230, reason='CASH_RECEIPT_MISMATCH',
+        )
+
+    def test_mixed_wechat_and_offline_recharges_remain_pending(self):
+        account, _record = self.wechat_recharge(self.second, units=10)
+        with store_context(self.second):
+            self.verified_recharge(self.second, account, Wallet.objects.get(account=account), 100)
+        self.enter_settlement(self.second)
+        self.assert_wechat_return_pending(
+            self.second, account, balance=231, principal=223, reason='MIXED_RECHARGE_SOURCES', units=10,
+        )
+
+    def test_wechat_refund_observed_after_prepare_preserves_freeze(self):
+        from django.db import connections
+        from engagement.recharge_pricing import lock_recharge_packages
+        from wallet.wechat_recharge_models import WeChatRechargeIntent
+
+        account, record = self.wechat_recharge(self.second)
+        self.enter_settlement(self.second)
+        prepared = self.prepare(
+            self.second, account, coin_units_per_coin=100, expected_wallet_units=1310, expected_principal_units=1230,
+        )
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        case_id = prepared.data['data']['case_id']
+
+        def record_pending_observation():
+            WeChatRechargeIntent.objects.filter(channel_receipt__recharge=record).update(
+                refund_observation='test-refund-not-yet-verified',
+            )
+
+        if connections[self.second.database_alias].vendor == 'mysql':
+            waiting = Event()
+            client = self.platform_client(self.super)
+
+            def wait_for_recharge_lock():
+                waiting.set()
+                return lock_recharge_packages()
+
+            def submit_payment():
+                close_old_connections()
+                try:
+                    return self.payment(self.second, case_id, client=client, amount_fen=123)
+                finally:
+                    close_old_connections()
+
+            with patch('wallet.closure_returns.lock_recharge_packages', side_effect=wait_for_recharge_lock):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with store_context(self.second), transaction.atomic():
+                        lock_recharge_packages()
+                        submitted = pool.submit(submit_payment)
+                        self.assertTrue(waiting.wait(timeout=10))
+                        record_pending_observation()
+                    paid = submitted.result(timeout=10)
+        else:
+            with store_context(self.second):
+                record_pending_observation()
+            paid = self.payment(self.second, case_id, amount_fen=123)
+
+        self.assertEqual((paid.status_code, paid.data['errorCode']), (409, 'CLOSURE_RETURN_LOT_MISMATCH'))
+        with store_context(self.second):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            wallet = Wallet.objects.get(account=account)
+            self.assertEqual((case.status, wallet.balance, wallet.frozen_amount), ('FROZEN', 80, 1230))
+            self.assertEqual(list(case.events.values_list('kind', flat=True)), ['PREPARED'])
