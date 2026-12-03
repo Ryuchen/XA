@@ -59,25 +59,20 @@ class PlatformH5PaymentView(PlatformH5ContractBase):
 
 class PlatformH5RequestReceiptView(PlatformH5ContractBase):
     def get(self, request, store_slug, client_request_id):
-        from engagement.h5_branding import PLATFORM_ACCOUNT, read_receipt
-        from .context import store_context
-
         store = h5_contracts.platform_store(store_slug)
         result = h5_contracts.read_request(store, client_request_id)
-        if store.initialized_at is not None:
-            try:
-                with store_context(store):
-                    brand = read_receipt(store, client_request_id, actor_type=PLATFORM_ACCOUNT)
-            except (DatabaseError, InterfaceError, ValueError) as exc:
-                if result['status'] == 'NOT_FOUND':
+        try:
+            brand = h5_contracts.read_platform_brand_receipt(store, client_request_id)
+        except h5_contracts.H5ContractError as exc:
+            if exc.default_code != 'H5_BRAND_UNAVAILABLE' or result['status'] == 'NOT_FOUND':
+                raise
+        else:
+            if brand is not None:
+                if result['status'] != 'NOT_FOUND':
                     raise h5_contracts.H5ContractError(
-                        '暂时无法核对本店品牌回执', 503, 'H5_BRAND_UNAVAILABLE',
-                    ) from exc
-            else:
-                if brand['status'] != 'NOT_FOUND':
-                    if result['status'] != 'NOT_FOUND':
-                        raise h5_contracts.H5ContractError('请求编号同时对应合同和品牌操作', 409, 'REQUEST_ID_CONFLICT')
-                    result = brand
+                        '请求编号同时对应合同和品牌操作，请核对原记录', 409, 'REQUEST_ID_CONFLICT',
+                    )
+                result = brand
         return Response({'code': 0, 'data': result})
 
 

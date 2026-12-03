@@ -9,9 +9,11 @@ from datetime import timezone as utc_timezone
 from django.db import DatabaseError, InterfaceError, transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.connection import ConnectionDoesNotExist
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import APIException
 
+from .context import store_context
 from .guarantee import MAX_FEN, GuaranteeError, _evidence
 from .models import (
     PlatformAuditEvent, Store, StoreH5Authorization, StoreH5Contract, StoreH5ContractRequest, StoreH5PaymentReceipt,
@@ -134,10 +136,27 @@ def _request_data(store, key, row):
     return result
 
 
+def read_platform_brand_receipt(store, key):
+    from engagement.h5_branding import PLATFORM_ACCOUNT, read_receipt
+
+    # Before first issuance a store without tenant data cannot have published a brand.
+    if store.initialized_at is None and not StoreH5Authorization.objects.filter(contract__store=store).exists():
+        return None
+    try:
+        with store_context(store):
+            receipt = read_receipt(store, key, actor_type=PLATFORM_ACCOUNT)
+    except (DatabaseError, InterfaceError, ConnectionDoesNotExist, ValueError) as exc:
+        raise H5ContractError('暂时无法核对本店品牌回执', 503, 'H5_BRAND_UNAVAILABLE') from exc
+    return receipt if receipt['status'] != 'NOT_FOUND' else None
+
+
 def _existing_request(store, key, signature):
+    # All callers hold the target Store row lock shared with platform brand writes.
     row = StoreH5ContractRequest.objects.select_for_update().filter(store=store, client_request_id=key.lower()).first()
     if row is not None and row.fingerprint != signature:
         raise H5ContractError('请求编号已用于其他内容', 409, 'REQUEST_ID_CONFLICT')
+    if row is None and read_platform_brand_receipt(store, key) is not None:
+        raise H5ContractError('请求编号已用于平台品牌操作', 409, 'REQUEST_ID_CONFLICT')
     return row
 
 

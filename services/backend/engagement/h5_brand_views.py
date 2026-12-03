@@ -95,12 +95,9 @@ class PlatformH5ModulesView(H5BrandResponseMixin, PlatformH5ContractBase):
 
 class PlatformH5BrandView(H5BrandResponseMixin, PlatformH5ContractBase):
     def post(self, request, store_slug):
-        key = h5_contracts._require_fields(request.data, {'expected_version', 'branding'})
         with transaction.atomic(using='default'):
             actor = _locked_actor(request.auth)
             store = h5_contracts.platform_store(store_slug, lock=True)
-            if h5_contracts.read_request(store, key)['status'] != 'NOT_FOUND':
-                raise h5_contracts.H5ContractError('请求编号已用于合同操作', 409, 'REQUEST_ID_CONFLICT')
             with store_context(store):
                 change = h5_branding.publish(request, store, platform_actor=actor)
         with store_context(store):

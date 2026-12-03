@@ -170,6 +170,8 @@ def publish(request, store, *, platform_actor=None):
             prior = H5BrandChange.objects.select_for_update().filter(client_request_id=key).first()
             if prior is not None:
                 return _prior(prior, signature, actor_type, actor_id)
+            if platform_actor is not None and h5_contracts.read_request(store, key)['status'] != 'NOT_FOUND':
+                raise h5_contracts.H5ContractError('请求编号已用于合同操作', 409, 'REQUEST_ID_CONFLICT')
             current = _latest(lock=True)
             _require_entitlement(store)
             revision = current.version if current else 0
