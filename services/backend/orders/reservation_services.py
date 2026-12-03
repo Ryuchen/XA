@@ -44,6 +44,7 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet, peek_fund_write
 
+from .h5_order_admission import require_h5_order_entitlement
 from .models import Order, OrderStatusLog, Reservation, ReservationStatusLog
 from .reservation_state_machine import (
     log_reservation_event,
@@ -471,6 +472,7 @@ def create_reservation(
         # Match conversion/replacement: take the buyer row after booking and
         # provider locks, and persist only the cycle read while holding it.
         customer_account = lock_reservation_customer(customer_account)
+        require_h5_order_entitlement(actor_account)
         reservation = Reservation.objects.create(
             customer=customer,
             customer_account=customer_account,
@@ -1027,6 +1029,8 @@ def convert_reservation_to_order(
             )
             return 409, reason, None
 
+        # The H5 term can end while the payment request row is being claimed.
+        require_h5_order_entitlement(request.account)
         # Claiming the idempotency row and adjacent locks may wait. Recheck the
         # locked DB clock immediately before the irreversible debit; on failure
         # roll back only the claim and leave no wallet mutation or order.

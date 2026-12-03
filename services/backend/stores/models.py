@@ -1014,3 +1014,96 @@ class StoreClosureEvent(DirectoryModel):
     def delete(self, *args, **kwargs):
         from django.core.exceptions import ValidationError
         raise ValidationError('闭店到期事件不可删除')
+
+
+class H5ContractFactQuerySet(DirectoryQuerySet):
+    def update(self, **kwargs):
+        from django.core.exceptions import ValidationError
+        raise ValidationError('H5 合同和回执记录不可修改')
+
+    def delete(self):
+        from django.core.exceptions import ValidationError
+        raise ValidationError('H5 合同和回执记录不可删除')
+
+
+class H5ContractFact(DirectoryModel):
+    objects = DirectoryManager.from_queryset(H5ContractFactQuerySet)()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            from django.core.exceptions import ValidationError
+            raise ValidationError('H5 合同和回执记录不可修改')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        from django.core.exceptions import ValidationError
+        raise ValidationError('H5 合同和回执记录不可删除')
+
+
+class StoreH5Contract(H5ContractFact):
+    """The signed, store-specific annual price and term, in CNY fen."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    store = models.ForeignKey(Store, on_delete=models.PROTECT, related_name='h5_contracts')
+    contract_number = models.CharField(max_length=80)
+    contract_version = models.PositiveIntegerField()
+    amount_due_fen = models.PositiveBigIntegerField()
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    quoted_by = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['store', 'ends_at'], name='h5_contract_store_end_idx')]
+        constraints = [
+            models.UniqueConstraint(fields=['store', 'contract_number', 'contract_version'],
+                                    name='h5_contract_number_version_uniq'),
+            models.CheckConstraint(condition=models.Q(contract_version__gt=0, amount_due_fen__gt=0),
+                                   name='h5_contract_terms_positive'),
+            models.CheckConstraint(condition=models.Q(ends_at__gt=models.F('starts_at')),
+                                   name='h5_contract_term_order'),
+        ]
+
+
+class StoreH5PaymentReceipt(H5ContractFact):
+    """An independently checked payment to the platform for one H5 contract."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    contract = models.ForeignKey(StoreH5Contract, on_delete=models.PROTECT, related_name='payments')
+    client_request_id = models.CharField(max_length=64)
+    amount_fen = models.PositiveBigIntegerField()
+    received_at = models.DateTimeField()
+    evidence_ref = models.CharField(max_length=200, unique=True)
+    evidence_sha256 = models.CharField(max_length=64, unique=True)
+    verified_by = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    verified_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(amount_fen__gt=0), name='h5_payment_amount_positive')]
+
+
+class StoreH5Authorization(H5ContractFact):
+    """One issuance receipt tied to the contract and the payment completing it."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    contract = models.OneToOneField(StoreH5Contract, on_delete=models.PROTECT, related_name='authorization')
+    final_payment = models.OneToOneField(StoreH5PaymentReceipt, on_delete=models.PROTECT, related_name='+')
+    issued_by = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    issued_at = models.DateTimeField()
+
+
+class StoreH5ContractRequest(H5ContractFact):
+    """The result at commit time, so later payments or expiry cannot change replay."""
+
+    store = models.ForeignKey(Store, on_delete=models.PROTECT, related_name='+')
+    client_request_id = models.CharField(max_length=64)
+    fingerprint = models.CharField(max_length=64)
+    result = models.JSONField()
+    actor = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['store', 'client_request_id'], name='h5_contract_request_uniq')]

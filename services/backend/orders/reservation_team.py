@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from users.qualifications import service_skill
+from .h5_order_admission import require_h5_order_entitlement
 from .models import Reservation, ReservationSeat, ReservationSeatEvent, ReservationStatusLog, ServiceItem
 from .reservation_deadlines import confirmation_snapshot, payment_snapshot, required_rules
 from .reservation_pricing import HOURLY_UNITS, hourly_purchase_minutes, original_amount
@@ -168,6 +169,7 @@ def create_team_reservation(*, customer_account, customer, providers, service, s
             raise ReservationError(str(exc)) from exc
         from .reservation_services import lock_reservation_customer
         customer_account = lock_reservation_customer(customer_account)
+        require_h5_order_entitlement(actor_account)
         booking = Reservation.objects.create(customer=customer, customer_account=customer_account,
             customer_business_cycle=customer_account.business_cycle if customer_account else None,
             provider=legacy[0], provider_account=providers[0], provider_business_cycle=providers[0].business_cycle,

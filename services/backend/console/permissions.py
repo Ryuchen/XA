@@ -59,6 +59,10 @@ PERMISSION_GROUPS = [
         ('engagement:fulfill', '处理积分奖品交付'), ('engagement:points', '核对外部积分'),
         ('store_follow:view', '查看本店关注名单'),
     ]},
+    {'group': 'module', 'label': '模块与品牌', 'permissions': [
+        ('module:view', '查看本店模块授权、品牌和回执'),
+        ('module:manage', '管理本店模块与标准品牌'),
+    ]},
     {
         'group': 'dashboard',
         'label': '仪表盘',

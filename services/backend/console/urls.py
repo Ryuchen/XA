@@ -39,6 +39,9 @@ from stores.platform_license_views import (PlatformStoreLicensesView, PlatformLi
                                            PlatformLicenseReissueView, PlatformLicenseNoticesView, PlatformLicenseNoticeReadView)
 from stores.license_activation_views import StoreLicenseActivationView
 from stores.platform_license_billing_views import PlatformLicenseContractView, PlatformLicenseReceiptView, PlatformLicenseReceiptVoidView
+from stores.platform_h5_contracts import (PlatformH5ContractView, PlatformH5EntitlementView, PlatformH5PaymentView,
+                                         PlatformH5QuoteView, PlatformH5RequestReceiptView)
+from engagement.h5_brand_views import PlatformH5BrandView, PlatformH5ModulesView
 from stores.platform_license_points import (PlatformLicenseAddonResolutionView, PlatformLicensePointsResolutionView,
                                             PlatformLicensePointsReviewView)
 from stores.platform_store_setup import PlatformSetupView, PlatformSetupCapacityView, PlatformSetupGrabWindowView, PlatformSetupClocksView, PlatformSetupDepositView, PlatformSetupWithdrawalView, PlatformSetupConfirmView, PlatformSetupMonthlyCutoverView, PlatformOpeningReadinessView
@@ -348,6 +351,13 @@ urlpatterns = [
     path('platform/license-contracts/<uuid:contract_id>', PlatformLicenseContractView.as_view()),
     path('platform/license-contracts/<uuid:contract_id>/receipts', PlatformLicenseReceiptView.as_view()),
     path('platform/license-receipts/<uuid:receipt_id>/void', PlatformLicenseReceiptVoidView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>', PlatformH5ModulesView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/branding', PlatformH5BrandView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-contracts', PlatformH5QuoteView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-contracts/<uuid:contract_id>', PlatformH5ContractView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-contracts/<uuid:contract_id>/receipts', PlatformH5PaymentView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/receipts/<str:client_request_id>', PlatformH5RequestReceiptView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-entitlement', PlatformH5EntitlementView.as_view()),
     path('license/activate', StoreLicenseActivationView.as_view()),
     path('platform/store-management/<int:pk>/initialize', PlatformStoreManagementResumeView.as_view()),
     path('platform/store-management/<int:pk>/setup', PlatformSetupView.as_view()),

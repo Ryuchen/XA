@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.urls import path, include
 from common.private_media import private_media, public_media, RenewPrivateMediaView
 from common.health import readiness
+from engagement.h5_brand_views import store_urlpatterns as h5_brand_urlpatterns
 from engagement.h5_public import PublicH5HTMLView
 from stores.platform_guarantee import PlatformStoreGuaranteeEventView, PlatformStoreGuaranteeView
 from stores.platform_closure import PlatformStoreClosureExpiryView, PlatformStoreClosureView
@@ -18,6 +19,7 @@ urlpatterns = [
     path('api/admin/platform/store-management/<int:pk>/guarantee/events', PlatformStoreGuaranteeEventView.as_view()),
     path('api/health/', readiness),
     path('api/stores/', include('stores.urls')),
+    path('api/saas/modules/', include(h5_brand_urlpatterns)),
     path('api/media/renew/', RenewPrivateMediaView.as_view()),
     path('api/media/private/<str:ticket>/', private_media, name='private-media'),
     path('media/<path:path>', public_media, name='public-media'),

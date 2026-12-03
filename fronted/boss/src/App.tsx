@@ -34,6 +34,7 @@ import {
   ReservationPage,
   ReservationCreatePage,
 } from "./business/commerce"
+import { CheckoutReceiptRecovery } from "./business/checkout"
 import {
   MembershipPage,
   CheckinPage,
@@ -301,7 +302,7 @@ function BossApp() {
             <Route path="/companions" element={<CompanionsPage />} />
             <Route path="/companion-picker" element={<CompanionsPage picker />} />
             <Route path="/companion-detail" element={<CompanionPage />} />
-            <Route path="/checkout" element={guarded(<H5OrderGate><CheckoutPage /></H5OrderGate>)} />
+            <Route path="/checkout" element={guarded(<H5OrderGate checkout recovery={<CheckoutReceiptRecovery />}><CheckoutPage /></H5OrderGate>)} />
             <Route path="/orders" element={guarded(<OrdersPage />)} />
             <Route path="/order-detail" element={guarded(<OrderPage />)} />
             <Route path="/gifts" element={guarded(<H5OrderGate><GiftsPage /></H5OrderGate>)} />

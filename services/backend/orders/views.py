@@ -36,6 +36,7 @@ from common.media import build_media_url
 
 from .traffic import OrderTrafficThrottle
 from .capacity import current_capacity_limit
+from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
 
 from .models import (
     Evaluation, GameCategory, KookDispatchRecord, Order, OrderProvider, OrderStatusLog,
@@ -601,11 +602,13 @@ class CreateOrderView(APIView):
     throttle_scope = 'order_write'
 
     @recover_fund_result('order.create')
+    @h5_order_entitlement_response
     def post(self, request):
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from stores.closure import closure_refusal_response
         from stores.context import current_store
         from wallet.book_write_gate import admit_wallet_write
+        require_h5_order_entitlement(request.account)
         if request.account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.STAFF):
             denied = closure_refusal_response(current_store())
             if denied is not None:
@@ -1105,6 +1108,8 @@ class CreateOrderView(APIView):
                     request.account, service, game_rounds, locked_coupon,
                     serializer.validated_data['pricing']) != safe_box_subsidy_basis:
                 raise rest_serializers.ValidationError('安全箱券或补贴条件已变化，请重新报价')
+            # A request can cross the contract end while waiting for store locks.
+            require_h5_order_entitlement(request.account)
             # 下单是出账动作。幂等键在「校验全过、即将扣款」这一刻抢占：
             # 弱网重试的第二个请求会在这里被拦下，而不是变成两笔扣款 + 两张单。
             # 放在校验之后，是因为视图里的 `return Response(400)` 属于正常返回，

@@ -36,6 +36,7 @@ import { providerIds, providerLimit } from "./commerce"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { requiredAccountFields, validateAccountFields } from "./account-fields"
 
+const createOrderPath = "/orders/create/"
 const serviceTerms = [
   "name",
   "price_unit",
@@ -66,6 +67,77 @@ function storedDraft(key: string) {
   } catch {
     return {}
   }
+}
+
+function checkoutReceiptMatches(original: Intent, result: Row | null | undefined) {
+  if (!Number.isSafeInteger(result?.id) || Number(result?.id) <= 0) return false
+  if (original.payload.coin_units_per_coin !== HUNDREDTH_COIN_UNIT) return true
+  const payment = result?.payment
+  return payment?.coin_units_per_coin === HUNDREDTH_COIN_UNIT && payment.amount === original.payload.expected_amount &&
+    Number.isSafeInteger(payment.transaction_id) && payment.transaction_id > 0
+}
+
+async function resolveCheckoutRequest(intent: Intent): Promise<number | null> {
+  const result = await api.post<any>(`${createOrderPath}resolve/`, {
+    client_request_id: intent.id,
+    payload: { ...intent.payload, client_request_id: intent.id },
+  })
+  if (
+    result.status === "COMMITTED" &&
+    result.fundResult?.code === 0 &&
+    checkoutReceiptMatches(intent, result.fundResult.data)
+  ) return result.fundResult.data.id
+  if (result.status === "SEALED") return null
+  throw new Error("结果仍待核对，请保留原凭证并联系客服")
+}
+
+function readSubmittedCheckoutIntent() {
+  const intent = readIntent("order")
+  return intent?.attempted === true && intent.path === createOrderPath && intent.id ? intent : null
+}
+
+export function CheckoutReceiptRecovery() {
+  const navigate = useNavigate()
+  const [intent, setIntent] = useState(readSubmittedCheckoutIntent)
+  const [sealed, setSealed] = useState(false)
+  const { confirm, dialog } = useConfirm()
+
+  async function resolve(requestId: string) {
+    const original = readSubmittedCheckoutIntent()
+    if (original?.id !== requestId) {
+      setIntent(original)
+      throw new Error("原请求记录已变化，请重新核对")
+    }
+    const orderId = await resolveCheckoutRequest(original)
+    if (readSubmittedCheckoutIntent()?.id === original.id) storeIntent("order", null)
+    setIntent(readSubmittedCheckoutIntent())
+    if (orderId === null) setSealed(true)
+    else navigate("/order-detail?id=" + orderId)
+  }
+
+  if (!intent) return sealed ? (
+    <p className="boss-feedback" role="status">已核实原请求未扣款，系统已停止该请求。</p>
+  ) : null
+
+  return (
+    <>
+      <section className="boss-feedback boss-pending-operation" role="alert">
+        <strong>上次下单结果待核对</strong>
+        <p className="break-all">原请求编号 {intent.id}</p>
+        <div className="boss-actions">
+          <Button type="button" onClick={() => confirm({
+            title: "核对上次下单",
+            description: "若已生成订单，将打开原订单。若原请求尚未提交成功，系统会停止该请求。",
+            confirm: "确认核对",
+            action: () => resolve(intent.id),
+          })}>
+            核对原请求
+          </Button>
+        </div>
+      </section>
+      {dialog}
+    </>
+  )
 }
 
 export function CheckoutPage() {
@@ -341,7 +413,12 @@ export function CheckoutPage() {
       sessionStorage.removeItem(draftKey)
       navigate("/order-detail?id=" + result.id, { replace: true })
     } catch (error) {
-      if (["WALLET_UNIT_CHANGED", "WALLET_PAYMENT_UNAVAILABLE"].includes((error as {errorCode?: string})?.errorCode || "")) {
+      const code = (error as { errorCode?: string })?.errorCode
+      if (code === "H5_ORDER_NOT_ALLOWED" || code === "H5_ENTITLEMENT_UNAVAILABLE") {
+        setQuote(null)
+        window.dispatchEvent(new Event("xa:store-updated"))
+      }
+      if (code === "WALLET_UNIT_CHANGED" || code === "WALLET_PAYMENT_UNAVAILABLE") {
         storeIntent("order", null)
         setQuote(null)
         load.reload()
@@ -351,32 +428,13 @@ export function CheckoutPage() {
       syncIntent()
     }
   }
-  function checkoutReceiptMatches(original: Intent, result: Row | null | undefined) {
-    if (!Number.isSafeInteger(result?.id) || Number(result?.id) <= 0) return false
-    if (original.payload.coin_units_per_coin !== HUNDREDTH_COIN_UNIT) return true
-    const payment = result?.payment
-    return payment?.coin_units_per_coin === HUNDREDTH_COIN_UNIT && payment.amount === original.payload.expected_amount &&
-      Number.isSafeInteger(payment.transaction_id) && payment.transaction_id > 0
-  }
   async function resolve() {
     if (!intent) return
-    const result = await api.post<any>("/orders/create/resolve/", {
-      client_request_id: intent.id,
-      payload: { ...intent.payload, client_request_id: intent.id },
-    })
-    if (
-      result.status === "COMMITTED" &&
-      result.fundResult?.code === 0 &&
-      checkoutReceiptMatches(intent, result.fundResult.data)
-    ) {
-      storeIntent("order", null)
-      syncIntent()
-      navigate("/order-detail?id=" + result.fundResult.data.id)
-    } else if (result.status === "SEALED") {
-      storeIntent("order", null)
-      syncIntent()
-      load.reload()
-    } else throw new Error("结果仍待核对，请保留原凭证并联系客服")
+    const orderId = await resolveCheckoutRequest(intent)
+    storeIntent("order", null)
+    syncIntent()
+    if (orderId === null) load.reload()
+    else navigate("/order-detail?id=" + orderId)
   }
   async function prepare() {
     if (!service || !quote || !load.data) return
@@ -478,7 +536,7 @@ export function CheckoutPage() {
         if (readIntent("order")) throw new Error("请先核对上次订单")
         const original = {
           id: requestId("order"),
-          path: "/orders/create/",
+          path: createOrderPath,
           payload: finalPayload,
         }
         storeIntent("order", original)

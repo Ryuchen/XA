@@ -986,4 +986,30 @@ class H5PageVersion(models.Model):
         raise ValidationError('H5 历史发布版本不可删除')
 
 
+class H5BrandChange(models.Model):
+    """Store-local published brand version or a confirmed stale-write receipt."""
+
+    client_request_id = models.CharField(max_length=64, unique=True)
+    fingerprint = models.CharField(max_length=64)
+    actor_type = models.CharField(max_length=20)
+    actor_id = models.CharField(max_length=100)
+    version = models.PositiveIntegerField(unique=True, null=True)
+    branding = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=(
+            models.Q(version__isnull=True, branding__isnull=True)
+            | models.Q(version__gt=0, version__isnull=False, branding__isnull=False)
+        ), name='h5_brand_change_has_published_snapshot')]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError('H5 品牌发布和回执不可修改')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('H5 品牌发布和回执不可删除')
+
+
 from .refunded_points_models import RefundedPointsConsumptionEvidence, TransferRefundPointsConsumptionEvidence  # noqa: E402,F401

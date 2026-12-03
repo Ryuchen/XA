@@ -50,29 +50,33 @@ export function BossModuleNotice() {
   )
 }
 /** Only new-order entry points are gated. Historical fulfillment and money remain reachable. */
-export function H5OrderGate({ children }: { children: ReactNode }) {
+export function H5OrderGate({ children, recovery, checkout }: {
+  children: ReactNode
+  recovery?: ReactNode
+  checkout?: boolean
+}) {
   const store = useCurrentStore()
-  const integrated = store.capabilities?.includes(SAAS_CAPABILITIES.modules)
-  if (!integrated) return children
-  if (
-    store.boss_h5?.entitlement &&
-    !h5OrderingBlocked(store.boss_h5.entitlement)
-  )
+  const integrated = store.capabilities?.includes(SAAS_CAPABILITIES.modules) ||
+    (checkout && store.boss_h5 != null)
+  if (!integrated || store.boss_h5?.entitlement?.can_create_order === true)
     return children
   return (
-    <section className="boss-panel space-y-4">
-      <h1 className="text-xl font-semibold">自主下单暂未开放</h1>
-      <p className="text-sm leading-7 text-muted-foreground">
-        请联系{store.name}客服安排服务。你的既有订单、售后与权益仍可查看。
-      </p>
-      <div className="flex flex-wrap gap-3">
-        <Button asChild>
-          <Link to="/support">联系客服</Link>
-        </Button>
-        <Button variant="outline" asChild>
-          <Link to="/orders">查看我的订单</Link>
-        </Button>
-      </div>
-    </section>
+    <>
+      <section className="boss-panel space-y-4">
+        <h1 className="text-xl font-semibold">自主下单暂未开放</h1>
+        <p className="text-sm leading-7 text-muted-foreground">
+          请联系{store.name}客服安排服务。你的既有订单、售后与权益仍可查看。
+        </p>
+        <div className="flex flex-wrap gap-3">
+          <Button asChild>
+            <Link to="/support">联系客服</Link>
+          </Button>
+          <Button variant="outline" asChild>
+            <Link to="/orders">查看我的订单</Link>
+          </Button>
+        </div>
+      </section>
+      {recovery}
+    </>
   )
 }

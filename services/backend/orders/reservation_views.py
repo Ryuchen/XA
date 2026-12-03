@@ -31,6 +31,7 @@ from club_accounts.tokens import account_for_claims
 from wallet.book_snapshot import wallet_book_read
 from wallet.receipts import fund_success, recover_fund_result
 
+from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
 from .models import Reservation, ServiceItem
 from .notifier import notify_order_update
 from .reservation_notifier import notify_reservation_after_commit
@@ -258,6 +259,7 @@ class ReservationListCreateView(APIView):
             },
         })
 
+    @h5_order_entitlement_response
     def post(self, request):
         account = request.account
         if account.account_type not in (
@@ -1036,8 +1038,10 @@ class ReservationConvertView(APIView):
         return result
 
     @recover_fund_result(RESERVATION_CONVERT_SCOPE)
+    @h5_order_entitlement_response
     def _convert(self, request, reservation):
         account = request.account
+        require_h5_order_entitlement(account)
         if 'preview_points_hundredths' in request.data:
             return Response({'code': 400, 'msg': '积分数量需先报价并使用报价凭据确认'})
         if 'points_checkout_test_token' in request.data and not request.data.get('points_checkout_test_token'):

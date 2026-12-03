@@ -28,6 +28,9 @@ CELERY_RESULT_BACKEND = 'cache+memory://'
 LICENSE_NOTICE_DISPATCH_ENABLED = False
 LICENSE_ACCOUNT_ADMISSION_ENABLED = False
 LICENSE_BENEFIT_ENFORCEMENT_ENABLED = False
+# Historical checkout fixtures predate the separate H5 contract. Its integration
+# suite enables admission and opens the contract through the platform API.
+H5_ORDER_ENTITLEMENT_ENABLED = False
 STORE_CERTIFICATE_ENFORCEMENT_ENABLED = False
 LICENSE_SNAPSHOT_CACHE_ENABLED = False
 

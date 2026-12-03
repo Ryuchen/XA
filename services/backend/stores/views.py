@@ -53,13 +53,31 @@ class CurrentStoreView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        from engagement.h5_branding import published_branding
+        from .h5_contracts import H5EntitlementUnavailable, entitlement_for_store
         from .permissions import is_platform_session
         store = current_store()
         allowed = may_manage_stores(getattr(request, 'account', None)) or is_platform_session(request)
-        return Response({'code': 0, 'data': {
+        try:
+            entitlement = entitlement_for_store(store)
+        except H5EntitlementUnavailable as exc:
+            boss_h5 = {'entitlement': None, 'errorCode': exc.default_code}
+        else:
+            fields = ('status', 'starts_at', 'ends_at', 'can_create_order', 'can_customize')
+            boss_h5 = {'entitlement': {field: entitlement[field] for field in fields if field in entitlement}}
+        data = {
             **public_store(store, request), 'can_manage_stores': allowed,
-            'is_platform_admin': allowed,
-        }})
+            'is_platform_admin': allowed, 'boss_h5': boss_h5,
+        }
+        try:
+            branding = published_branding(store)
+        except (DatabaseError, InterfaceError):
+            boss_h5.setdefault('errorCode', 'H5_BRAND_UNAVAILABLE')
+        else:
+            if branding is not None:
+                boss_h5['branding'] = branding
+                data.setdefault('capabilities', []).append('BOSS_H5_BRANDING_V1')
+        return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'no-store'})
 
 
 class AvailableStoresView(APIView):
