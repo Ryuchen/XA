@@ -218,6 +218,51 @@ class StoreGroupAuthorityTests(GroupAuthorityCase):
                 'operator_id', 'enabled', 'changed',
             )), [(7100, True, True), (second.pk, False, True), (second.pk, True, True)])
 
+    def test_readmitted_boss_keeps_delivered_notice_without_receiving_old_pending_campaign(self):
+        superuser, employee, operator, boss, reader = self.staff_fixture(self.store, 'sl.esports.club')
+        self.access(self.store, 'open-store')
+        self.grant(superuser, employee, 'grant-employee')
+        group = self.group(operator)
+        admitted = self.add_member(operator, group, boss, 'join-before-removal')['member_id']
+        with store_context(self.store):
+            delivered_activity = make_activity('reentry-delivered', '移除前已收到的合成活动')
+            pending_activity = make_activity('reentry-pending', '移除前待投递的合成活动')
+        delivered_id = self.campaign(operator, group, delivered_activity, 'deliver-before-removal')
+        with store_context(self.store):
+            self.assertEqual(drain_group_campaign.run(delivered_id), 1)
+        original, = self.read(reader)['activity_receipts']['items']
+        self.assertEqual(original['title'], delivered_activity.title)
+        pending_id = self.campaign(operator, group, pending_activity, 'queue-before-removal')
+        remove_url = f'{ADMIN}{group}/members/{admitted}/remove/'
+        removed = self.post(operator, remove_url, 'remove-original-admission')
+        readmitted = self.add_member(operator, group, boss, 'join-after-removal')['member_id']
+        self.assertNotEqual(readmitted, admitted)
+        self.assertEqual(self.post(operator, remove_url, 'remove-original-admission'), removed)
+
+        with store_context(self.store):
+            self.assertEqual(drain_group_campaign.run(pending_id), 1)
+            pending = StoreUserGroupCampaign.objects.get(pk=pending_id).recipients.get()
+            self.assertEqual((pending.member_id, pending.skipped_reason, pending.message_id),
+                             (admitted, 'MEMBERSHIP_CHANGED', None))
+            self.assertIsNotNone(pending.completed_at)
+            self.assertEqual(drain_group_campaign.run(pending_id), 0)
+            message = Message.objects.get(recipient_account=boss)
+            self.assertEqual(message.pk, original['message_id'])
+
+        activity_url = f'/api/club/content/{delivered_activity.pk}/'
+        self.assertEqual(reader.get(activity_url).status_code, 200)
+        editor = f'/api/admin/club-content/{delivered_activity.pk}/'
+        self.assertEqual(operator.patch(editor, {'is_active': False}, format='json').status_code, 200)
+        self.assertEqual(reader.get(activity_url).status_code, 404)
+        current = self.read(reader)
+        self.assertEqual([item['id'] for item in current['groups']['items']], [group])
+        self.assertEqual(current['activity_receipts']['items'], [original])
+        response = reader.get(f'/api/messages/{message.pk}/')
+        self.assertEqual(response.status_code, 200, response.content)
+        detail = response.json()['data']
+        self.assertEqual((detail['id'], detail['title'], parse_datetime(detail['created_at']), detail['cycle_relation']),
+                         (original['message_id'], original['title'], message.created_at, 'CURRENT'))
+
     def test_member_exit_account_cycle_and_withdrawal_leave_only_original_receipt(self):
         superuser, employee, operator, boss, reader = self.staff_fixture(self.store, 'sl.esports.club')
         self.access(self.store, 'open-store')
