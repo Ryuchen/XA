@@ -60,7 +60,7 @@
 
 {$XA_SL_DOMAIN}, {$XA_XA_DOMAIN} {
 	encode gzip
-	@backend path /api/* /ws/*
+	@backend path /api/* /ws/* /h5/pages/*
 	handle @backend {
 		import backend
 	}
