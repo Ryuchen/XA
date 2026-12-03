@@ -267,6 +267,7 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
   const [receipt, setReceipt] = useState<StaffAuditionReceipt | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [executionRejection, setExecutionRejection] = useState<{ confirmationId: number; message: string } | null>(null)
   const inFlight = useRef(false)
   const mounted = useRef(false)
   useEffect(() => {
@@ -277,6 +278,11 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
   const item = detail.data?.item
   const chat = detail.data?.chat
   const currentReview = reviewStaffAudition(item?.confirmation ?? null)
+  const confirmationId = item?.confirmation?.id
+  const currentRejection = executionRejection?.confirmationId === confirmationId ? executionRejection : null
+  const previousRejection = executionRejection && confirmationId !== undefined && executionRejection.confirmationId < confirmationId
+    ? executionRejection
+    : null
   const group = groups.data?.find(group => group.id === item?.group_id)
   const openGroup = groups.data?.find(group => String(group.id) === groupId)
   const mine = (chat: Session) => chat.can_read && String(chat.claimed_by) === String(staffId)
@@ -295,11 +301,12 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
     void refreshList()
   }
 
-  async function mutate(work: (active: () => boolean) => Promise<void>) {
+  async function mutate(work: (active: () => boolean) => Promise<void>, attemptedConfirmationId?: number) {
     if (!canWrite || inFlight.current) return
     inFlight.current = true
     setBusy(true)
     setError("")
+    setExecutionRejection(previous => previous?.confirmationId === attemptedConfirmationId ? null : previous)
     const revision = getSession("admin").revision
     const store = getStoreSlug()
     const active = () => mounted.current && getStoreSlug() === store && getSession("admin").revision === revision
@@ -311,9 +318,14 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
         if (isAccessDenied(cause)) {
           detail.discard()
           setReceipt(null)
+          setExecutionRejection(null)
           if (cause.status !== 404) discardBoard(message)
         }
-        setError(message)
+        if (attemptedConfirmationId !== undefined && cause instanceof ApiError && cause.status === 409) {
+          setExecutionRejection({ confirmationId: attemptedConfirmationId, message })
+        } else {
+          setError(message)
+        }
       }
     } finally {
       inFlight.current = false
@@ -352,7 +364,7 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
         : await fundRequest("admin", executionPath, { confirmation_id: approval.confirmationId },
           { acceptsResult, coordinateAcrossTabs: true })
       if (active()) setReceipt(result)
-    })
+    }, approval.confirmationId)
   }
 
   const offer = currentReview && item?.candidates.find(candidate => candidate.id === currentReview.candidateId)
@@ -401,7 +413,7 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
         </div>}
         <Feedback message={groups.error} retry={groups.reload} />
         <Feedback message={pending.error} retry={pending.reload} />
-        <Feedback message={error} />
+        <Feedback message={error || currentRejection?.message} />
         {!mine(chat) && ["REQUESTED", "OPEN", "CONFIRMED"].includes(item.status) && <p className="text-muted-foreground">由当前接待客服处理此委托。</p>}
         {mine(chat) && item.status === "REQUESTED" && <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1">
@@ -425,6 +437,10 @@ function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard
             <Button type="button" variant="ghost" disabled={busy} onClick={() => setReviewed(null)}>取消</Button>
           </div>
         </div> : <Button type="button" disabled={!canWrite || pending.loading || !!pending.error} onClick={() => setReviewed(currentReview)}>核对并执行</Button>))}
+        {previousRejection && <details className="text-sm text-muted-foreground">
+          <summary className="cursor-pointer">查看确认 #{previousRejection.confirmationId} 的拒绝原因</summary>
+          <p>{previousRejection.message}</p>
+        </details>}
       </>}
     </section>
   )
