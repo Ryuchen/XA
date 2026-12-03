@@ -1,0 +1,127 @@
+from datetime import timedelta
+from unittest import skipUnless
+
+from django.conf import settings
+from django.db import connections
+from django.test import override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient, APITestCase
+
+from club_accounts.models import ClubAccount
+from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
+from club_accounts.tokens import issue_account_tokens
+from console.reservation_deadlines import save_deadlines
+from orders.models import Order, Reservation, ReservationClockReceipt, ReservationStatusLog
+from orders.tests.factories import make_service, make_user, make_wallet
+from orders.tests.test_reservation_api import LIST_URL, prepare_reservation_payment, slot
+from stores.context import store_context
+from stores.models import Store
+from stores.tests_hosts import xinan_store
+from users import test_recruitment_order_entry_mysql as order_entry
+from users import test_recruitment_readmission as recruitment
+from users.models import EscortProfile, ProviderRegistration, RecruitmentAdmission, RecruitmentResult
+from users.recruitment_eligibility import (
+    MISSING_CURRENT_ADMISSION, recruitment_acceptance_error, roster_recruitment_errors,
+)
+
+
+@skipUnless(settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES and 'store_b' in settings.DATABASES
+            and all(connections[alias].vendor == 'sqlite' for alias in ('default', 'store_a', 'store_b')),
+            'Requires two isolated SQLite stores and a separate control database')
+@override_settings(
+    PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'], LEGACY_FORCE_AUTH_COMPAT=False,
+    WECHAT_MOCK_LOGIN=False, WECHAT_H5_APPID='wx-test', WECHAT_H5_SECRET='test-secret',
+    WECHAT_H5_ALLOWED_ORIGINS=['https://sl.esports.club'], WECHAT_H5_AVATAR_SYNC_ENABLED=True,
+    PROVIDER_WECHAT_GATE_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+)
+class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
+    databases = {'default', 'store_a', 'store_b'}
+    retire_and_rejoin = recruitment.RecruitmentReadmissionTests.retire_and_rejoin
+    success = order_entry.ReadmittedOrderEntryTests.success
+    wechat_callback = order_entry.ReadmittedOrderEntryTests.wechat_callback
+
+    def setUp(self):
+        store, _ = Store.objects.update_or_create(slug='shenglang', defaults={
+            'name': '声浪隔离复验', 'database_alias': 'store_a', 'status': Store.Status.ACTIVE,
+            'initialized_at': timezone.now(),
+        })
+        self.enterContext(store_context(store))
+        self.host = 'sl.esports.club'
+        self.client = APIClient(HTTP_HOST=self.host)
+        super().setUp()
+
+    def test_detached_application_blocks_new_decision_but_keeps_confirmed_reservation(self):
+        self.seed_retired()
+        current = self.submit_reentry()
+        _, assessment = self.record_pair('current-affiliation', reentry=current)
+        admission_body = self.admission_body(current, assessment['id'])
+        admitted = self.accepted(self.client.post(self.admit, admission_body, format='json'))
+        self.assertEqual(admitted['business_cycle'], self.account.business_cycle)
+        profile = EscortProfile.objects.get(account=self.account)
+        self.wechat_callback('bind_wechat', profile)
+        self.wechat_callback('sync_avatar', profile)
+        self.success(self.owner.post('/api/users/escorts/status/', {'status': 'AVAILABLE'}, format='json'))
+
+        buyer = make_user()
+        buyer_account = get_or_create_account_for_legacy_user(buyer)
+        link_legacy_relations(buyer, buyer_account)
+        wallet = make_wallet(buyer, balance=100000)
+        wallet.account = buyer_account
+        wallet.save(update_fields=['account'])
+        prepare_reservation_payment(buyer_account)
+        boss = APIClient(HTTP_HOST=self.host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(buyer_account)[0])
+        service = make_service(price=1000)
+        save_deadlines(30, 60, 0, lambda *_: None)
+
+        def invite(day):
+            start = slot(days_ahead=day)
+            response = boss.post(LIST_URL, {'provider_account_id': self.account.pk, 'service_id': service.pk,
+                                          'start_time': start.isoformat(),
+                                          'end_time': (start + timedelta(hours=1)).isoformat(), 'game_rounds': 1},
+                                 format='json')
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']['id']
+
+        prior_id, pending_id = invite(1), invite(2)
+        prior_confirm = f'{LIST_URL}{prior_id}/confirm/'
+        pending_confirm = f'{LIST_URL}{pending_id}/confirm/'
+        self.success(self.owner.post(prior_confirm, {'decision_key': 'prior-confirmation'}, format='json'))
+        decision = {'decision_key': 'pending-confirmation'}
+
+        original = ProviderRegistration.objects.filter(pk=self.original.pk)
+        # Simulate the missing link in this disposable store. Both admissions stay on file.
+        original.update(account=None)
+        denied = self.owner.post(pending_confirm, decision, format='json')
+        self.assertEqual((denied.status_code, denied.data.get('code'), denied.data.get('msg')),
+                         (400, 400, MISSING_CURRENT_ADMISSION))
+        pending = Reservation.objects.get(pk=pending_id)
+        self.assertEqual((pending.status, pending.confirmed_at), (Reservation.Status.PENDING, None))
+        self.assertFalse(ReservationStatusLog.objects.filter(reservation=pending, action='CONFIRM').exists())
+        self.assertFalse(ReservationClockReceipt.objects.filter(reservation=pending, action='CONFIRM').exists())
+        self.assertFalse(Order.objects.exists())
+        self.assertIsNone(original.get().account_id)
+        profile.refresh_from_db()
+        self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), MISSING_CURRENT_ADMISSION)
+        self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: MISSING_CURRENT_ADMISSION})
+        with store_context(xinan_store()):
+            neighbour = ClubAccount.objects.create(pk=self.account.pk, username='legacy-provider', account_type='PROVIDER',
+                                                   business_cycle=self.account.business_cycle)
+            self.assertEqual(recruitment_acceptance_error(neighbour), '')
+            self.assertEqual(roster_recruitment_errors([neighbour]), {neighbour.pk: ''})
+
+        converted = self.success(boss.post(f'{LIST_URL}{prior_id}/convert/',
+                                           {'client_request_id': 'prior-confirmed-conversion'}, format='json'))
+        order = Order.objects.get(pk=converted['order']['id'])
+        self.assertEqual((order.provider_account_id, order.payment_status, order.status),
+                         (self.account.pk, Order.PaymentStatus.PAID, Order.Status.GRABBED))
+
+        # Restore the original relationship, then recover the existing recruitment receipt.
+        original.update(account=self.account)
+        self.assertEqual(self.accepted(self.client.post(self.admit, admission_body, format='json')), admitted)
+        confirmed = self.success(self.owner.post(pending_confirm, decision, format='json'))
+        self.assertEqual(confirmed['status'], Reservation.Status.CONFIRMED)
+        self.assertEqual(self.success(self.owner.post(pending_confirm, decision, format='json')), confirmed)
+        self.assertEqual(ReservationClockReceipt.objects.filter(reservation=pending, action='CONFIRM').count(), 1)
+        self.assertEqual(ReservationStatusLog.objects.filter(reservation=pending, action='CONFIRM').count(), 1)
+        self.assertEqual(RecruitmentAdmission.objects.filter(account=self.account).count(), 2)
+        self.assertTrue(RecruitmentResult.objects.filter(pk=self.original_results[1]['id'], passed=True).exists())
