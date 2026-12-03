@@ -180,7 +180,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual((debit.amount, debit.coin_units_per_coin), (-amount, 10))
         return order, debit
 
-    def exercise(self, *, live):
+    def exercise(self, *, live, late_addon=False):
         self.plan.aftersale_fee_fen = 75
         self.plan.save(update_fields=['aftersale_fee_fen'])
         with self.on(self.earliest.replace(day=5)):
@@ -311,6 +311,9 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertNotIn('performance_refund_waivers', after)
         self.assertEqual(after['refund_deduction_plan']['entries'], [])
 
+        if late_addon:
+            return self.exercise_late_addon(run, next_month, colleague)
+
         with patch('django.utils.timezone.now', return_value=current_debit.created_at):
             case = AfterSale.objects.create(order=current_order, account=self.orders.account,
                 reason='另一原单的已完成售后', status='RESOLVED', resolved_at=current_debit.created_at)
@@ -341,6 +344,158 @@ class PayrollReentryLiveTest(TransactionTestCase):
                               adjustment['amount_fen'], following_line['total_fen']),
                              (activity['id'], activity['source_key'], confirmed['run_id'], 75, 1075))
             self.assertEqual(self.data(self.confirm(next_month, following)), following)
+
+    @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
+                       BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=False)
+    def exercise_late_addon(self, original, next_month, colleague):
+        from common.mysql_test_support import mysql_settlement_time
+        from engagement.models import PointFundingLot
+        from orders.models import AfterSale, OrderAddonPayment
+        from orders.tests.test_addon_intents import AddonIntentTests
+        from console.payroll_refund_performance import verify_addon_refund_wallet_event
+        from wallet.services import get_wallet
+
+        slug = current_store().slug
+        host = 'sl.esports.club' if slug == 'shenglang' else 'xa.esports.club'
+        unit_price = 50 if slug == 'shenglang' else 60
+        amount = unit_price * 3
+        addon = AddonIntentTests()
+        # Reuse the already paid service fixture. Its main order predates the payrolls under test.
+        with self.on(self.earliest - timedelta(days=1)):
+            addon.setUp()
+            addon.client.defaults['HTTP_HOST'] = addon.provider_client.defaults['HTTP_HOST'] = host
+            addon.config.condition_mode = 'NONE'
+            addon.config.conditions = ''
+            addon.config.save(update_fields=['condition_mode', 'conditions'])
+            addon.config.price_options.filter(unit='HOUR').update(price=unit_price)
+            profile = addon.provider_user.escort_profile
+            profile.account = addon.provider
+            profile.save(update_fields=['account'])
+            wallet = get_wallet(account=addon.boss, user=addon.boss_user)
+            wallet.balance = 3000
+            wallet.save(update_fields=['balance'])
+            PointFundingLot.objects.create(account=addon.boss, source_key='reentry-late-addon-principal',
+                                           kind='PREPAID', remaining=3000)
+            Transaction.objects.create(wallet=wallet, order=addon.order, tx_type='PAY',
+                amount=-addon.order.amount, balance_before=addon.order.amount + 3000, balance_after=3000)
+
+        paid_at = original.confirmed_at + timedelta(minutes=1)
+        with mysql_settlement_time(paid_at):
+            payload = {**addon.payload, 'request_id': 'reentry-late-addon', 'expected_amount': amount,
+                       'gift_balance_amount': 0, 'compensation_balance_amount': 0}
+            intent = self.data(addon.client.post(addon.url, payload, format='json'))
+            pay_url = f"{addon.url}{intent['id']}/pay/"
+            paid = self.data(addon.client.post(pay_url, {}, format='json'))
+            self.assertEqual(self.data(addon.client.post(pay_url, {}, format='json'))['payment_id'],
+                             paid['payment_id'])
+
+        payment = OrderAddonPayment.objects.get(pk=paid['payment_id'])
+        debit = payment.buyer_transaction
+        self.assertEqual((debit.amount, debit.balance_after - debit.balance_before, debit.coin_units_per_coin),
+                         (-amount, -amount, 10))
+        self.assertGreater(debit.created_at, original.confirmed_at)
+        with mysql_settlement_time(paid_at + timedelta(minutes=1)):
+            staff = staff_client(['order:refund'])
+            AfterSale.objects.create(order=addon.order, account=addon.boss, reason='晚核加购实退对账',
+                                     affected_provider_account_ids=[addon.provider.pk])
+            path = f'orders/{addon.order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+            proposal = self.data(staff.post(f'/api/admin/{path}', {
+                'request_id': 'reentry-late-addon-refund', 'amount_raw': 50,
+                'explanation': '按协商原路退回部分实付',
+            }, format='json'))
+            for participant in (addon.client, addon.provider_client):
+                self.data(participant.post(f'/api/orders/{path}{proposal["id"]}/',
+                                           {'accepted': True}, format='json'))
+            execute = f'/api/admin/{path}{proposal["id"]}/execute/'
+            receipt = self.data(staff.post(execute, {}, format='json'))['execution_receipt']
+            self.assertEqual(self.data(staff.post(execute, {}, format='json'))['execution_receipt'], receipt)
+
+        refund = payment.refund_records.get()
+        credit = verify_addon_refund_wallet_event(refund)
+        self.assertEqual((receipt['refund_id'], refund.amount, credit.amount, credit.coin_units_per_coin,
+                          credit.balance_before, credit.balance_after),
+                         (refund.pk, 50, 50, 10, debit.balance_after, 3000 - amount + 50))
+
+        query = {'month': original.month.strftime('%Y-%m')}
+        history_url = '/api/admin/payroll/runs/'
+        original_replay = self.data(self.confirm(original.month, original.snapshot))
+        next_time = timezone.make_aware(datetime.combine(next_month.replace(day=5), time(12)))
+        with mysql_settlement_time(next_time.astimezone(original.confirmed_at.tzinfo)):
+            self.assign(next_month, account=colleague)
+            ready = self.preview(next_month)
+            self.assertTrue(ready['can_confirm'], ready['warnings'])
+            with transaction.atomic():
+                Transaction.objects.filter(pk=debit.pk).update(status='PENDING')
+                for response in (
+                    self.payroll.get('/api/admin/payroll/preview/', {'month': next_month.strftime('%Y-%m')}),
+                    self.confirm(next_month, ready),
+                ):
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn('加购实付流水待核对', response.data['msg'])
+                    self.assertIsNone(response.data.get('data'))
+                self.assertFalse(PayrollRun.objects.filter(month=next_month).exists())
+                with patch('console.payroll.calculate_payroll') as calculate:
+                    self.assertEqual(self.data(self.confirm(original.month, original.snapshot)), original_replay)
+                    history = self.payroll.get(history_url, query)
+                calculate.assert_not_called()
+                row, = self.data(history)['list']
+                self.assertEqual((history['X-Store-Slug'], row['id'], row['fingerprint'], row['snapshot']),
+                                 (slug, original.pk, original.fingerprint, original.snapshot))
+                transaction.set_rollback(True)
+
+            self.assertEqual(self.preview(next_month), ready)
+            confirmed = self.data(self.confirm(next_month, ready))
+            line = self.employee_line(confirmed)
+            source, = line['late_addon_sources']
+            self.assertEqual((source['payment_id'], source['original_run_id'], source['performance_fen'],
+                              source['commission_fen'], line['total_fen']),
+                             (payment.pk, original.pk, amount // 2, 0, 1000 + (amount - 50) // 2))
+            self.assertEqual(self.data(self.confirm(next_month, ready)), confirmed)
+            self.assertCountEqual(PayrollRefundPerformanceApplication.objects.values_list(
+                'adjustment__account_id', 'adjustment__addon_refund_id', 'adjustment__original_run_id',
+                'run_id', 'amount_fen'), [
+                    (account.pk, refund.pk, original.pk, confirmed['run_id'], 25)
+                    for account in (self.employee, colleague)
+                ])
+
+        following = (next_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+        with self.on(following.replace(day=5)):
+            self.assign(following)
+            line = self.employee_line(self.preview(following))
+            self.assertEqual((line['late_addon_sources'], line['refund_deduction_plan']['entries'], line['total_fen']),
+                             ([], [], 1000))
+        self.assertEqual(PayrollRun.objects.get(pk=original.pk).snapshot, original.snapshot)
+        self.assertEqual(self.employee_line(original.snapshot)['total_fen'], 1400)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 3000 - amount + 50)
+        self.assertEqual(list(wallet.transactions.filter(order__isnull=True).order_by('pk')
+                              .values_list('pk', flat=True)), [debit.pk, credit.pk])
+        return confirmed
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires registered MySQL payroll and payment locks')
+    def test_confirmed_waiver_retained_with_late_addon_refund(self):
+        from datetime import UTC
+
+        if self.other_store is None:
+            self.skipTest('Requires two registered store databases')
+        self.today = self.current.replace(day=10)
+        primary_client = self.payroll
+        confirmation_time = timezone.make_aware(datetime.combine(self.today, time(12))).astimezone(UTC)
+        with patch('django.utils.timezone.now', return_value=confirmation_time):
+            primary = self.exercise(live=True, late_addon=True)
+            with store_context(self.other_store):
+                self.prepare_store('xa.esports.club')
+                secondary = self.exercise(live=True, late_addon=True)
+                denied = primary_client.get('/api/admin/payroll/runs/', HTTP_HOST='xa.esports.club')
+                self.assertEqual(denied.status_code, 401, denied.content)
+        for client, slug, confirmed in (
+            (primary_client, 'shenglang', primary), (self.payroll, 'xinan', secondary),
+        ):
+            response = client.get('/api/admin/payroll/runs/', {'month': confirmed['month']})
+            row, = self.data(response)['list']
+            self.assertEqual((response['X-Store-Slug'], row['id'], row['fingerprint']),
+                             (slug, confirmed['run_id'], confirmed['fingerprint']))
+        self.assertNotEqual(primary['fingerprint'], secondary['fingerprint'])
 
     def exercise_deferred_waiver(self, *, live):
         colleague, _ = self.staff([])
