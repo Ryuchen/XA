@@ -5,18 +5,22 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from django.core.exceptions import RequestDataTooBig
-from django.db import DatabaseError
+from django.db import DatabaseError, InterfaceError
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import AccessToken
 
+from club_accounts.authentication import ClubAccountAuthenticationUnavailable
 from club_accounts.models import ClubAccount, WechatIdentity
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.tokens import account_for_claims
 from integrations.wechatpay_callback_headers import MAX_BODY_BYTES, raw_signed_headers
 from integrations.wechatpay_gateway import WeChatPayGateway, WeChatPayInputError, WeChatPayOutcomeUnknown, WeChatPayResponseError
 from integrations.wechatpay_payment_evidence import parse_payment_notification, payment_from_authenticated_query
@@ -45,6 +49,20 @@ def _reply(intent, status, *, payment=None):
             'expires_at': intent.payment_expires_at, 'payment': payment}
     return Response({'code': 0, 'data': data}, status=202 if status == 'PENDING' else 200,
                     headers={'Cache-Control': 'no-store'})
+
+
+def _buyer_reply(request, response):
+    if response.data.get('data', {}).get('status') == 'POSTED':
+        # The session may have been revoked while the read was verifying the receipt.
+        if not isinstance(request.auth, AccessToken):
+            raise AuthenticationFailed('请重新登录后查询原充值')
+        try:
+            account_for_claims(request.auth)
+        except TokenError as exc:
+            raise AuthenticationFailed(str(exc)) from exc
+        except (DatabaseError, InterfaceError) as exc:
+            raise ClubAccountAuthenticationUnavailable() from exc
+    return response
 
 
 def _receipt_reply(intent, *, verify_funding_lot=False):
@@ -200,16 +218,20 @@ def _require_current_payer(intent):
         raise RechargeIntentConflict('原付款人的在店周期或微信绑定已变化')
 
 
+def _checkout_previous_reply(intent):
+    return _receipt_reply(intent, verify_funding_lot=True) or _closed_reply(intent)
+
+
 def _admit_checkout(request, pk, notify_url, enabled):
     intent = _owned_intent(request.account, pk)
-    if receipt := _receipt_reply(intent) or _closed_reply(intent):
+    if receipt := _checkout_previous_reply(intent):
         return intent, receipt, False
     if not enabled:
         raise MerchantUnavailable('本店暂不受理新的微信支付')
     with transaction.atomic():
         admit_wallet_write()
         intent = _owned_intent(request.account, pk, lock=True)
-        if receipt := _receipt_reply(intent) or _closed_reply(intent):
+        if receipt := _checkout_previous_reply(intent):
             return intent, receipt, False
         if _missing_send_lease(intent):
             return intent, _reply(intent, 'PENDING'), False
@@ -233,14 +255,14 @@ def _admit_checkout(request, pk, notify_url, enabled):
 
 def _present_checkout(request, intent, protocol):
     intent = _owned_intent(request.account, intent.pk)
-    if receipt := _receipt_reply(intent) or _closed_reply(intent):
+    if receipt := _checkout_previous_reply(intent):
         return receipt
     if not intent.prepay_id:
         return _reply(intent, 'PENDING')
     with transaction.atomic():
         admit_wallet_write()
         intent = _owned_intent(request.account, intent.pk, lock=True)
-        if receipt := _receipt_reply(intent) or _closed_reply(intent):
+        if receipt := _checkout_previous_reply(intent):
             return receipt
         _require_current_payer(intent)
         assert_new_activity_allowed(request.store)
@@ -273,7 +295,7 @@ class WeChatRechargeCheckoutView(APIView):
             raise PermissionDenied('仅老板可发起本店充值')
         try:
             if receipt := _posted_checkout_reply(request):
-                return receipt
+                return _buyer_reply(request, receipt)
             protocol, enabled, notify_url = load_merchant(request.store)
             if not enabled and not WeChatRechargeIntent.objects.filter(buyer=request.account,
                     client_request_id=request.data.get('client_request_id')).exists():
@@ -282,17 +304,17 @@ class WeChatRechargeCheckoutView(APIView):
                 amount_fen=request.data.get('amount_fen'), client_request_id=request.data.get('client_request_id'))
             intent, response, recovery = _admit_checkout(request, intent.pk, notify_url, enabled)
             if response:
-                return response
+                return _buyer_reply(request, response)
             if intent.prepay_id:
-                return _present_checkout(request, intent, protocol)
+                return _buyer_reply(request, _present_checkout(request, intent, protocol))
             gateway = WeChatPayGateway(protocol)
             if recovery and _query_original(intent, gateway) not in ('ABSENT', 'NOTPAY'):
-                return _present_checkout(request, intent, protocol)
+                return _buyer_reply(request, _present_checkout(request, intent, protocol))
             prepay_id = gateway.create_jsapi(intent.merchant_order_no, DESCRIPTION, intent.amount_fen,
                 intent.openid, intent.notify_url, time_expire=intent.payment_expires_at)['prepay_id']
             WeChatRechargeIntent.objects.filter(pk=intent.pk, last_submit_at=intent.last_submit_at,
                 channel_closed_at__isnull=True, channel_close_evidence='', prepay_id='').update(prepay_id=prepay_id)
-            return _present_checkout(request, intent, protocol)
+            return _buyer_reply(request, _present_checkout(request, intent, protocol))
         except (WeChatPayOutcomeUnknown, WeChatPayResponseError, WeChatPayInputError):
             return _reply(intent, 'PENDING')
         except ClosureError as error:
@@ -379,7 +401,7 @@ class WeChatRechargeStatusView(APIView):
         if account.account_type != ClubAccount.AccountType.BOSS:
             raise PermissionDenied('仅充值老板可查询')
         intent = get_object_or_404(_current_buyer_intents(account), pk=pk, buyer_cycle=account.business_cycle)
-        return reconcile_wechat_recharge(intent, request.store, verify_funding_lot=True)
+        return _buyer_reply(request, reconcile_wechat_recharge(intent, request.store, verify_funding_lot=True))
 
 
 @csrf_exempt

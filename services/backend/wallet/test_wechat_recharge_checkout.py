@@ -9,7 +9,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.core.handlers.asgi import ASGIRequest
-from django.db import DatabaseError
+from django.db import DatabaseError, InterfaceError
 from django.test import override_settings
 from django.urls import resolve
 from django.utils import timezone
@@ -638,6 +638,174 @@ class WeChatRechargeCheckoutTest(APITestCase):
         self.assertEqual(WeChatRechargeIntent.objects.count(), 2)
         self.assertEqual(list(Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.TOPUP)
                               .values_list('pk', 'amount')), [(record.recharge_tx_id, 123)])
+
+    def test_checkout_verifies_funding_if_recharge_posts_after_original_lookup(self):
+        from engagement.models import PointFundingLot
+        from stores.db import transaction
+
+        from .models import Transaction
+        from .wechat_recharge_views import _owned_intent, _receipt_reply
+
+        admin, wallet = self.recharge_operator()
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            paid = self.paid_payload(intent)
+            self.responses.reset_mock()
+            for lookup in (1, 2, 3, 4):
+                for damaged in (False, True):
+                    with self.subTest(lookup=lookup, damaged=damaged), transaction.atomic():
+                        self.assertFalse(WeChatRechargeReceipt.objects.exists())
+                        lookups = 0
+
+                        def publish_original_receipt():
+                            self.assertEqual(self.notify(paid).status_code, 204)
+                            posted = admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/', {})
+                            self.assertEqual(posted.status_code, 200, posted.content)
+                            record = RechargeRecord.objects.get()
+                            self.assertEqual(record.amount, 123)
+                            if damaged:
+                                self.assertEqual(PointFundingLot.objects.filter(
+                                    source_key=f'recharge:{record.pk}', remaining=123).update(remaining=124), 1)
+
+                        def read_intent(*args, **kwargs):
+                            nonlocal lookups
+                            lookups += 1
+                            if lookups == lookup and lookup % 2:
+                                publish_original_receipt()
+                            return _owned_intent(*args, **kwargs)
+
+                        def read_receipt(*args, **kwargs):
+                            result = _receipt_reply(*args, **kwargs)
+                            # Publish between the unlocked read and the next atomic block.
+                            if lookups == lookup - 1 and lookup % 2 == 0:
+                                self.assertIsNone(result)
+                                publish_original_receipt()
+                            return result
+
+                        with (patch('wallet.wechat_recharge_views._owned_intent', side_effect=read_intent),
+                              patch('wallet.wechat_recharge_views._receipt_reply', side_effect=read_receipt)):
+                            first = self.checkout()
+                        self.assertEqual(lookups, lookup)
+                        status = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+                        retry = self.checkout()
+                        expected = 409 if damaged else 200
+                        self.assertEqual((first.status_code, status.status_code, retry.status_code),
+                                         (expected, expected, expected), (first.data, status.data, retry.data))
+                        self.assertEqual(first.data, status.data)
+                        self.assertEqual(first.data, retry.data)
+                        if not damaged:
+                            self.assertEqual((first.data['data']['status'], first.data['data']['payment']),
+                                             ('POSTED', None))
+                        wallet.refresh_from_db()
+                        self.assertEqual(wallet.balance, 123)
+                        self.assertEqual(list(Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.TOPUP)
+                                              .values_list('amount', flat=True)), [123])
+                        transaction.set_rollback(True)
+        self.responses.assert_not_called()
+
+    def test_posted_owner_receipts_recheck_current_payment_session(self):
+        from django.db.models import F
+        from stores.db import transaction
+
+        from .models import Transaction
+        from .wechat_recharge_views import _verify_posted_funding_lot
+
+        admin, wallet = self.recharge_operator()
+        self.boss.phone = '13800000401'
+        self.boss.is_phone_verified = True
+        self.boss.save(update_fields=['phone', 'is_phone_verified'])
+
+        def use_phone_session(buyer):
+            token, _ = issue_account_tokens(buyer, auth_method='password_sms')
+            self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
+
+        use_phone_session(self.boss)
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.real_credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            self.accept(self.paid_payload(intent))
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').data['data']['status'],
+                             'AWAITING_STAFF')
+            posted = admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/', {})
+            self.assertEqual(posted.status_code, 200, posted.content)
+
+        def status():
+            return self.client.post(status_url, HTTP_HOST='sl.esports.club')
+
+        def replies():
+            return status(), self.checkout()
+
+        def assert_denied(response, status_code):
+            self.assertEqual(response.status_code, status_code, response.content)
+            self.assertNotIn('data', response.data)
+
+        def assert_posted():
+            first, retry = replies()
+            self.assertEqual((first.status_code, retry.status_code), (200, 200))
+            self.assertEqual(first.data, retry.data)
+            self.assertEqual((first.data['data']['id'], first.data['data']['status'], first.data['data']['payment']),
+                             (intent.pk, 'POSTED', None))
+
+        accounts = type(self.boss).objects
+        self.responses.reset_mock()
+        with override_settings(WECHAT_RECHARGE_CREDENTIALS_FILE=''):
+            assert_posted()
+            for entry in (status, self.checkout):
+                for error in (DatabaseError, InterfaceError):
+                    with self.subTest(entry=entry.__name__, error=error.__name__):
+                        with patch('wallet.wechat_recharge_views.account_for_claims', side_effect=error) as resolve:
+                            unavailable = entry()
+                        resolve.assert_called_once()
+                        assert_denied(unavailable, 503)
+                        self.assertEqual(unavailable.data['errors']['detail'].code, 'club_account_auth_unavailable')
+                for changes in ({'boss_session_generation': F('boss_session_generation') + 1},
+                                {'phone': '13800000402'}):
+                    with self.subTest(entry=entry.__name__, change=next(iter(changes))), transaction.atomic():
+                        def revoke_after_proof(*args):
+                            _verify_posted_funding_lot(*args)
+                            accounts.filter(pk=self.boss.pk).update(**changes)
+
+                        with patch('wallet.wechat_recharge_views._verify_posted_funding_lot',
+                                   side_effect=revoke_after_proof) as verified:
+                            assert_denied(entry(), 401)
+                        verified.assert_called_once()
+                        for rejected in replies():
+                            assert_denied(rejected, 401)
+                        transaction.set_rollback(True)
+
+            self.boss.phone = '13800000402'
+            self.boss.save(update_fields=['phone'])
+            for rejected in replies():
+                assert_denied(rejected, 401)
+            use_phone_session(self.boss)
+            assert_posted()
+
+            other = get_or_create_account_for_legacy_user(make_user())
+            other.phone, other.is_phone_verified = '13800000401', True
+            other.save(update_fields=['phone', 'is_phone_verified'])
+            use_phone_session(other)
+            for rejected, expected in zip(replies(), (404, 503), strict=True):
+                assert_denied(rejected, expected)
+
+            use_phone_session(self.boss)
+            accounts.filter(pk=self.boss.pk).update(business_cycle=F('business_cycle') + 1)
+            for rejected in replies():
+                assert_denied(rejected, 401)
+            self.boss.refresh_from_db()
+            use_phone_session(self.boss)
+            for rejected, expected in zip(replies(), (404, 409), strict=True):
+                assert_denied(rejected, expected)
+        self.responses.assert_not_called()
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 123)
+        self.assertEqual(RechargeRecord.objects.count(), 1)
+        self.assertEqual(list(Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.TOPUP)
+                              .values_list('amount', flat=True)), [123])
 
     def test_owner_can_read_verified_deferred_gift_in_separate_lot(self):
         from engagement.models import PointFundingLot, RechargePackage
