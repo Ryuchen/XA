@@ -4,6 +4,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
@@ -143,10 +144,21 @@ def permits_order_funding(order):
     if not (recorded(order) or needs_shortfall_evidence(order)):
         return False
     if order.payment_status == order.PaymentStatus.PAID:
+        if order.status not in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED):
+            return False
         from .precise_discount_addon_funding import funded_payment
+        from .precise_team_retained_addon import original_terms, staff_order
+
         addon = funded_payment(order)
-        return (order.status in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
-                and matches_simple_ordinary_funding_order(order, allow_open_case=True, paid_addon_id=addon.pk if addon else None))
+        plan = getattr(order, 'precise_settlement', None)
+        allowed_addon_id = addon.pk if addon else None
+        if staff_order(order, plan) and order.addon_intents.filter(payment__isnull=False).exists():
+            try:
+                terms = original_terms(order, plan, None, before=timezone.now(), lock=False, staff=True)
+            except ValidationError:
+                return False
+            allowed_addon_id = terms['sources']['payment_id']
+        return matches_simple_ordinary_funding_order(order, allow_open_case=True, paid_addon_id=allowed_addon_id)
     return _funded_team_execution(order) is not None or _funded_partial_execution(order) is not None
 
 
@@ -333,7 +345,6 @@ def funding_status_locked(order, *, allow_finalized):
     from .precise_discount_funding_release import negotiated_release, verify_complete_release
     from .precise_settlement import verify_plan
     from .precise_settlement_models import OrderPreciseSettlement
-    from .points_checkout_test import matches_simple_ordinary_funding_order
     from .precise_addon_store_funding import recorded_payment
     from .staff_grab_funding import needs_shortfall_evidence
 
@@ -390,9 +401,8 @@ def funding_status_locked(order, *, allow_finalized):
         except (SettlementError, ValidationError, ValueError) as exc:
             raise PointsFundingPlanError('原补资型协商退款及到账待核对') from exc
     if (not (recorded(order) or needs_shortfall_evidence(order))
-            or not matches_simple_ordinary_funding_order(order, allow_open_case=True)
             or order.status not in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED)
-            or order.payment_status != order.PaymentStatus.PAID):
+            or order.payment_status != order.PaymentStatus.PAID or not permits_order_funding(order)):
         raise PointsFundingPlanError('百分位优惠订单补资状态待核对')
     plan = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
     if not plan:

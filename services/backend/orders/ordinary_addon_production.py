@@ -5,10 +5,12 @@ def eligible(order, *, allow_unpaid=False, proposal=None, allow_open=False, paym
     from django.conf import settings
     from .points_checkout_test import ordinary_production_enabled
     from .points_service_payment import needs_integrated_processing
+    from .staff_grab_funding import marked, recorded_shortfall
     from .models import (NegotiationExecution, OrderAddonHandover, OrderAddonPayment,
                          OrderOriginalShareTransfer, OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog)
     if (not ordinary_production_enabled() or not order or order.is_gift_snapshot or order.source_order_id
             or not order.customer_account_id or order.funding_terms is None or not order.funding_allocations.exists()
+            or order.required_provider_count == 2 and marked(order) and recorded_shortfall(order)
             or needs_integrated_processing(order) or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):

@@ -257,7 +257,9 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     from .negotiation_followup_accounting import (marked_followup_id, terminate_followup_internal,
                                                   verify_followup_accounting, verify_followup_termination)
     from .negotiation_followup import followup_enabled
-    from .precise_team_negotiation import previous_paid_seat, staff_prior_paid_team, team_rebalances_funding, verify_team_funding_posted
+    from .precise_team_negotiation import (
+        previous_paid_seat, staff_prior_paid_team, staff_team_basis, team_rebalances_funding, verify_team_funding_posted,
+    )
     from .models import NegotiationFollowupLink
     followup_id = marked_followup_id(order)
     if followup_id is not None:
@@ -342,7 +344,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
             from .ordinary_addon_production import eligible as ordinary_addon_eligible
             if (not proposal or not 0 < proposal.refund_units <= order.amount
                     or (order.addon_intents.filter(payment__isnull=False).exists() and not ordinary_addon_eligible(order, proposal=proposal)
-                        and not ordinary_transfer_permits(order))
+                        and not ordinary_transfer_permits(order)
+                        and not (staff_team_basis(proposal.precise_basis) and proposal.precise_basis['team'].get('retained_addon')))
                     or order.settled_at or (order.providers.filter(settled_at__isnull=False).exists()
                         and not (staff_prior_paid_team(proposal.precise_basis)
                                  or proposal.ordinary_paid_settlement_snapshot and ordinary_transfer_permits(order)))

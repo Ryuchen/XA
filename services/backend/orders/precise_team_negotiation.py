@@ -217,8 +217,8 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             or plan.finalized_at or plan.shop_transaction_id
             or hasattr(order, 'reservation') or order.room_required_snapshot
             or order.source_order_id
-            or (paid_addon and (staff or len(scope) != 1 or previous or prior_paid
-                or not refund and (order.status != order.Status.IN_SERVICE or order.refund_records.exists())))
+            or (paid_addon and (len(scope) != 1 or prior_paid or previous and not completed_followup
+                or not previous and not refund and (order.status != order.Status.IN_SERVICE or order.refund_records.exists())))
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
@@ -402,10 +402,17 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': affected['cycle'], **staff_terms}
     if paid_addon:
-        from .precise_team_retained_addon import original_terms
+        from .precise_team_retained_addon import original_terms, staff_order
 
-        team['retained_addon'] = original_terms(order, plan, affected['account_id'],
-                                               before=proposal_at or timezone.now(), lock=lock)
+        if staff and (not staff_order(order, plan) or returned >= affected['income'] or previous_paid
+                      or before_round + returned >= paid or not 0 < promo_returned < shortfall):
+            raise ValidationError('客服双陪保留加购时须核对本席剩余收益及本轮可释放的部分补资')
+        excluded = previous.proposal.precise_basis['scope'] if previous else affected['account_id']
+        retained = original_terms(order, plan, excluded, before=proposal_at or timezone.now(), lock=lock, staff=staff)
+        if previous and (retained != previous.proposal.precise_basis['team'].get('retained_addon')
+                         or retained['provider_id'] != affected['account_id']):
+            raise ValidationError('第二轮须核对同一原加购及负责席位')
+        team['retained_addon'] = retained
     if prior_paid:
         if not prior:
             raise ValidationError('双陪未受影响席位缺少原到账')
@@ -434,11 +441,11 @@ def is_followup_order(order):
 
     if order.required_provider_count != 2 or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED:
         return False
-    receipts = order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1).exclude(
-        negotiation_execution__proposal__precise_basis__team__has_key='retained_addon')
+    receipts = order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1)
     if marked(order):
         return receipts.filter(negotiation_execution__proposal__precise_basis__team__staff_grab__isnull=False).exists()
-    return order.funding_terms is None and receipts.exists()
+    return order.funding_terms is None and receipts.exclude(
+        negotiation_execution__proposal__precise_basis__team__has_key='retained_addon').exists()
 
 
 def previous_for_case(order, case):
@@ -553,6 +560,7 @@ def linked_rounds(execution):
             or after.get('previous') != round_facts(link.previous) or first.case_id != second.case_id
             or first.affected_accounts == second.affected_accounts or before.get('seats') != after.get('seats')
             or before.get('staff_grab') != after.get('staff_grab')
+            or before.get('retained_addon') != after.get('retained_addon')
             or any(first_basis.get(key) != second_basis.get(key) for key in ('plan_id', 'payment_id', 'wallet_id', 'sources'))
             or first.affected_accounts != [first_basis.get('scope')] or second.affected_accounts != [second_basis.get('scope')]
             or not link.previous.termination_processed_at
@@ -589,6 +597,11 @@ def verify_linked_money(order, link):
                 or prior_payout['income_transaction_id'] >= second.customer_transaction_id):
             raise ValidationError('双陪两轮的首轮到账凭证待核对')
     expected_transactions = {second.proposal.precise_basis.get('payment_id')}
+    retained = second.proposal.precise_basis['team'].get('retained_addon')
+    if retained:
+        from .precise_team_retained_addon import verified_credit_ids
+
+        expected_transactions.update(verified_credit_ids(order, second, retained))
     last_id = second.customer_transaction_id
     for this in (first, second):
         tx, refund = this.customer_transaction, this.refund

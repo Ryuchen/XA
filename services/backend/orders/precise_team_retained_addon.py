@@ -1,15 +1,47 @@
-"""Original add-on payment retained by the unaffected seat of a first main refund."""
+"""Verify the independently paid add-on retained alongside a team main refund."""
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
+from wallet.money import COIN_HUNDREDTHS
 from .addon_payment import verify_order_debit_links
 from .models import OrderAddonPayment, OrderAddonSettlement
-from .precise_addon import AddonAmounts, _payment_amounts, _principal_intent, _verified_receipt_credits
+from .precise_addon import AddonAmounts, _hundredths, _payment_amounts, _principal_intent, _verified_receipt_credits
 from .precise_addon_store_funding import PRINCIPAL_SOURCES
 from .settlement import SettlementError
 
 
-def original_terms(order, plan, affected_account_id, *, before, lock):
+def staff_order(order, plan):
+    from .precise_settlement import _ordinary_service
+    from .staff_grab_funding import deferred_commission, marked, recorded_shortfall
+
+    return (plan is not None and plan.coin_units_per_coin == COIN_HUNDREDTHS and order.required_provider_count == 2
+            and marked(order) and recorded_shortfall(order)
+            and not deferred_commission(order) and _ordinary_service(order) and not plan.discount_terms
+            and not plan.vip_discount_terms and not plan.finalized_handoff_id
+            and not order.room_required_snapshot and not hasattr(order, 'reservation'))
+
+
+def independent_staff_intent(intent):
+    rate = intent.commission_snapshot.get('rate') if isinstance(intent.commission_snapshot, dict) else None
+    return (intent.confirmation_coin_units_per_coin == COIN_HUNDREDTHS and type(rate) is int
+            and intent.commission_snapshot.get('type') == 'PERCENT'
+            and 0 < rate < 100 and intent.compensation == 0 and intent.gift > 0
+            and intent.amount * rate == intent.gift * 100 and intent.principal == intent.amount - intent.gift)
+
+
+def verify_staff_reservation(order, plan, *, cutoff, verify_usage):
+    from .precise_discount_funding_release import verify_original_allocations_for_read
+    from .staff_grab_funding import SHORTFALL_KEY
+
+    rows = list(order.service_funding_allocations.select_related('receipt').order_by('pk')[:2])
+    original = order.funding_terms.get(SHORTFALL_KEY)
+    if (len(rows) != 1 or not isinstance(original, dict) or original.get('payment_id') != plan.payment_id
+            or rows[0].amount != original.get('amount') or rows[0].amount <= 0):
+        raise ValidationError('客服双陪加购须核实主单原缺口及足额的同笔到账')
+    verify_original_allocations_for_read(order, rows, cutoff=cutoff, verify_usage=verify_usage)
+
+
+def original_terms(order, plan, affected_account_id, *, before, lock, staff=False):
     payments = OrderAddonPayment.objects.filter(intent__order=order).order_by('pk')
     if lock:
         payments = payments.select_for_update()
@@ -19,9 +51,10 @@ def original_terms(order, plan, affected_account_id, *, before, lock):
         raise ValidationError('双陪主退须核对唯一保留的加购付款')
     payment = payments[0]
     intent, debit = payment.intent, payment.buyer_transaction
-    if (intent.provider_id == affected_account_id or not _principal_intent(intent)
+    if (intent.provider_id == affected_account_id
+            or not (independent_staff_intent(intent) if staff else _principal_intent(intent))
             or payment.funding_required or debit.wallet_id != plan.payment.wallet_id
-            or debit.pk <= plan.payment_id or not order.in_service_at <= debit.created_at <= before
+            or debit.pk <= plan.payment_id or not order.in_service_at or not order.in_service_at <= debit.created_at <= before
             or order.addon_refunds.exists() or payment.refund_earning_deductions.exists()
             or payment.allocations.filter(refunded_amount__gt=0).exists()):
         raise ValidationError('双陪主退须核对未受影响席位的原加购付款')
@@ -29,10 +62,16 @@ def original_terms(order, plan, affected_account_id, *, before, lock):
         line = _payment_amounts(order, plan, payment)
     except SettlementError as exc:
         raise ValidationError(str(exc)) from exc
-    if line.main_deduction or line.provider + line.shop != -debit.amount:
+    if staff:
+        verify_staff_reservation(order, plan, cutoff=payment.paid_at, verify_usage=False)
+        split_matches = line.shop == 0 and line.provider == _hundredths(intent.principal)
+    else:
+        split_matches = line.provider + line.shop == -debit.amount
+    if line.main_deduction or not split_matches:
         raise ValidationError('双陪保留加购的原分账待核对')
     return {'intent_id': intent.pk, 'segment_id': intent.segment_id, 'provider_id': intent.provider_id,
-            'sources': payment.benefit_terms[PRINCIPAL_SOURCES], 'paid_at': debit.created_at.isoformat(),
+            'sources': payment.benefit_terms['mixed_precise_sources' if staff else PRINCIPAL_SOURCES],
+            'paid_at': debit.created_at.isoformat(),
             'provider_income': line.provider, 'shop_income': line.shop}
 
 
@@ -64,9 +103,18 @@ def verified_credit_ids(order, execution, terms):
     at = original.assignment.settled_at
     if not at and not rows:
         return set()
-    report = execution.unaffected_report_evidence.get(str(original.assignment_id), {})
+    if (at and execution.proposal.precise_basis['team']['version'] == 1
+            and not execution.unaffected_report_evidence and order.refund_records.exclude(pk=execution.refund_id).exists()):
+        from .precise_team_negotiation import linked_rounds
+
+        execution = linked_rounds(execution).execution
+    if execution.proposal.precise_basis['team']['version'] == 2:
+        report_id = (execution.shares.filter(assignment_id=original.assignment_id)
+                     .values_list('settled_report_id', flat=True).first())
+    else:
+        report_id = execution.unaffected_report_evidence.get(str(original.assignment_id), {}).get('report_id')
     if (not at or len(rows) != 1 or rows[0].precise_settlement_id != plan.pk or rows[0].payment_id != line.payment.pk
-            or rows[0].report_id != report.get('report_id')):
+            or rows[0].report_id != report_id):
         raise ValidationError('双陪保留加购缺少原席位收益回执')
     try:
         return _verified_receipt_credits(order, line, rows[0], original, settled_at=at, multiple=False)

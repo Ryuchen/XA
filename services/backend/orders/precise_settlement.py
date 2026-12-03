@@ -308,7 +308,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             verify_winning_team(order)
         except ValidationError as exc:
             raise SettlementError('客服双陪的原胜出队伍及席位待核对') from exc
-        if order.addon_intents.filter(payment__isnull=False).exists():
+        if not team_addons and order.addon_intents.filter(payment__isnull=False).exists():
             raise SettlementError('客服双陪混合主单的加购分账待核对')
     if team_period_end is not None and not (team_addons or staff_team):
         raise SettlementError('逐席费用须核对原双陪结算')

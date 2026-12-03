@@ -313,7 +313,10 @@ def verify_pending_plan(proposal, *, refunded_before=None):
 
 def team_addons_supported(order, plan):
     from .precise_settlement import _ordinary_service
+    from .precise_team_retained_addon import staff_order
 
+    if staff_order(order, plan):
+        return order.addon_intents.filter(payment__isnull=False).exists()
     return (order.required_provider_count == 2 and _ordinary_service(order)
             and order.funding_terms is None and plan.discount_terms is None and plan.vip_discount_terms is None
             and not plan.finalized_handoff_id and not hasattr(order, 'reservation'))
@@ -329,9 +332,13 @@ def is_precise_team_payment(payment):
 
 def _original_provider(order, intent, plan, *, own_funding=False):
     from .precise_discount_funding import recorded
+    from .precise_team_retained_addon import independent_staff_intent, staff_order
 
     funded = recorded(order)
-    team = team_addons_supported(order, plan)
+    staff = staff_order(order, plan)
+    if staff and not independent_staff_intent(intent):
+        raise SettlementError('客服双陪的加购本金与本人原收益待核对')
+    team = staff or team_addons_supported(order, plan)
     if order.refund_records.exists():
         from .precise_team_retained_addon import matches_original_intent
 
@@ -347,7 +354,7 @@ def _original_provider(order, intent, plan, *, own_funding=False):
             or (funded and (not plan.discount_terms or _principal_intent(intent)))
             or (not funded and plan.discount_terms is not None)
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
-            or (not funded and not own_funding and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
+            or (not funded and not own_funding and not staff and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or len(shares) != 1 or shares[0].provider_account_id != intent.provider_id
             or shares[0].commission_type != 'PERCENT'
@@ -364,8 +371,17 @@ def _original_provider(order, intent, plan, *, own_funding=False):
     share = shares[0]
     if team and (share.version or share.handoff_id or share.transfer_event_id or share.assignment.order_id != order.pk
             or share.assignment.released_at or intent.segment.released_at or not intent.segment.started_at
-            or intent.segment.original_share != share.assignment.settlement_base):
+            or (not staff and intent.segment.original_share != share.assignment.settlement_base)):
         raise SettlementError('加购与原双陪席位待核对')
+    if staff:
+        from .staff_grab_funding import team_agreement_basis
+
+        assignments = list(order.providers.order_by('pk'))
+        work = list(order.work_stints.order_by('account_id'))
+        if (len(work) != 2 or any(not row.started_at for row in work)
+                or {row.account_id for row in work} != {row.provider_account_id for row in assignments}):
+            raise SettlementError('客服双陪的原履约席位待核对')
+        team_agreement_basis(order, plan, assignments, work, lock=False)
     return share
 
 
@@ -507,6 +523,7 @@ def verify_purchase(order, intent, wallet, *, lock):
     from .precise_discount_funding import recorded, supported_at_checkout, verified_capacity_locked
     from .precise_addon_store_funding import has_funding_terms, principal_group_payment, quote as funding_quote
     from .points_funding_plan import PointsFundingPlanError
+    from .precise_team_retained_addon import independent_staff_intent, staff_order, verify_staff_reservation
 
     if (not getattr(settings, 'ORDINARY_SERVICE_FUNDING_ENABLED', False)
             or order.status != order.Status.IN_SERVICE or order.settled_at
@@ -522,7 +539,13 @@ def verify_purchase(order, intent, wallet, *, lock):
     discount_funded = recorded(order)
     already_funded = any(has_funding_terms(row) for row in existing)
     had_refunds = order.addon_refunds.exists()
-    team = team_addons_supported(order, plan)
+    staff = staff_order(order, plan)
+    team = staff or team_addons_supported(order, plan)
+    if staff and (existing or not independent_staff_intent(intent) or order.refund_records.exists()
+                  or order.payment_status != order.PaymentStatus.PAID
+                  or order.work_stints.filter(Q(completed_at__isnull=False) | Q(released_at__isnull=False)).exists()
+                  or order.providers.filter(settled_at__isnull=False).exists()):
+        raise ValidationError('客服双陪须核对唯一一笔本金恰能支付本人收益的加购')
     terms = None
     try:
         if funding.additional_store_funding_units and supported_at_checkout(funding.additional_store_funding_units):
@@ -556,6 +579,10 @@ def verify_purchase(order, intent, wallet, *, lock):
                         raise ValidationError('请先核对主单足额到账补资')
                 else:
                     verify_purchase_funding(order)
+            elif staff:
+                if not all(sources[kind] > 0 for kind in ('PREPAID', 'GIFT', 'COMPENSATION')):
+                    raise ValidationError('客服双陪保留加购须核实主单原本金、赠送和赔付')
+                verify_staff_reservation(order, plan, cutoff=timezone.now(), verify_usage=True)
             elif not discount_funded and sources['PREPAID'] != -plan.payment.amount:
                 raise ValidationError('主单原本金来源待核对')
         else:
@@ -969,6 +996,15 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
         if settlements.exists():
             raise SettlementError('缺少已结算加购的原付款')
         return None
+    from .precise_team_retained_addon import staff_order, verify_staff_reservation
+
+    if staff_order(order, plan):
+        if len(payments) != 1 or refunds.exists():
+            raise SettlementError('客服双陪须核对唯一一笔原加购付款')
+        try:
+            verify_staff_reservation(order, plan, cutoff=payments[0].paid_at, verify_usage=False)
+        except ValidationError as exc:
+            raise SettlementError('客服双陪加购前的主单补资待核对') from exc
     funded = any(has_funding_terms(payment) for payment in payments)
     team = team_addons_supported(order, plan)
     if len(payments) > 1:
@@ -1126,6 +1162,10 @@ def refundable(order, payment, *, case=None):
     if uses_native_payment(order):
         from .points_native_addon import refundable as native_refundable
         return native_refundable(order, payment, case=case)
+    from .staff_grab_funding import marked, recorded_shortfall
+
+    if order.required_provider_count == 2 and marked(order) and recorded_shortfall(order):
+        return False
     team = is_precise_team_payment(payment)
     if order.required_provider_count == 2 and (not team
             or not pending_refund_deductions(payment, LEGACY_COIN_UNITS)):
