@@ -8,6 +8,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import account_for_claims
 from wallet.models import BossCard
 from wallet.money import COIN_HUNDREDTHS
+from wallet.store_card_history import checked_store_card_receipts
 
 
 def _owned_cards(token):
@@ -56,15 +57,7 @@ def read_owned_store_card(token, card_id):
     card = cards.get(pk=card_id)
     result = _card_snapshot(card)
     result['receipts'] = [
-        {
-            'receipt_id': receipt.pk,
-            'kind': receipt.kind,
-            'trade_no': receipt.trade_no,
-            'recorded_paid_fen': receipt.paid_fen,
-            # The retained record does not attest to channel settlement.
-            'received_fen': None,
-            'recorded_at': receipt.recorded_at,
-        }
-        for receipt in card.receipts.order_by('recorded_at', 'pk')
+        {'kind': receipt.kind, 'received_fen': receipt.paid_fen if verified else None}
+        for receipt, _, verified in checked_store_card_receipts(card)
     ]
     return result

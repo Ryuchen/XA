@@ -24,7 +24,6 @@ def _card_data(card):
         },
         'consumed_amount': card['consumed_hundredths'],
         'refunded_amount': card['refunded_hundredths'],
-        # The card records have no independently verified cash totals.
         'received_fen': None,
         'payment_verification_status': 'UNVERIFIED',
     }
@@ -47,4 +46,7 @@ class StoreCardOwnerView(APIView):
                 {'kind': receipt['kind'], 'received_fen': receipt['received_fen']}
                 for receipt in card['receipts']
             ]
+            amounts = [payment['received_fen'] for payment in data['payments']]
+            if amounts and None not in amounts:
+                data.update(received_fen=sum(amounts), payment_verification_status='VERIFIED')
         return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'no-store'})

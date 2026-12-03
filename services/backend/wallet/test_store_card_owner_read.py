@@ -74,8 +74,7 @@ class StoreCardOwnerReadTest(TestCase):
             self.assertEqual(detail['opening_terms'], {'tier_id': card.product_id, 'tier_version': 1,
                                                        'price_rate': 99, 'eligible_service_ids': [31]})
             self.assertEqual(detail['receipts'], [
-                {'receipt_id': row.pk, 'kind': row.kind, 'trade_no': row.trade_no,
-                 'recorded_paid_fen': row.paid_fen, 'received_fen': None, 'recorded_at': row.recorded_at}
+                {'kind': row.kind, 'received_fen': None}
                 for row in (opening, renewal)
             ])
             self.assertEqual(BossCard.objects.values().get(pk=card.pk), before_card)
@@ -143,22 +142,24 @@ class StoreCardOwnerReadTest(TestCase):
                                      status=Store.Status.ACTIVE, initialized_at=timezone.now())
         with store_context(self.store):
             first = self.make_card(self.boss)
-            self.record(first, 'OPENING', 1_200)
+            first_receipt = self.record(first, 'OPENING', 1_200)
         with store_context(other):
             boss, token = self.make_account('other-store-boss', pk=self.boss.pk)
             clerk = ClubAccount.objects.create(username='other-clerk', account_no='other-clerk', account_type='STAFF')
             second = self.make_card(boss, principal=9_000)
             self.assertEqual(first.pk, second.pk)
-            self.record(second, 'OPENING', 900, operator=clerk)
+            second_receipt = self.record(second, 'OPENING', 900, operator=clerk)
+            self.assertEqual(first_receipt.trade_no, second_receipt.trade_no)
             with self.assertRaises(PermissionDenied):
                 list_owned_store_cards(self.token)
             with self.assertRaises(PermissionDenied):
                 read_owned_store_card(self.token, second.pk)
             second_detail = read_owned_store_card(token, second.pk)
-            self.assertEqual(second_detail['receipts'][0]['recorded_paid_fen'], 900)
+            self.assertEqual(second_detail['principal_hundredths'], 9_000)
+            self.assertEqual(second_detail['receipts'], [{'kind': 'OPENING', 'received_fen': None}])
         with store_context(self.store):
             first_detail = read_owned_store_card(self.token, first.pk)
-            self.assertEqual(first_detail['receipts'][0]['recorded_paid_fen'], 1_200)
-            self.assertEqual(first_detail['receipts'][0]['trade_no'], second_detail['receipts'][0]['trade_no'])
+            self.assertEqual(first_detail['principal_hundredths'], 15_019)
+            self.assertEqual(first_detail['receipts'], [{'kind': 'OPENING', 'received_fen': None}])
             with self.assertRaises(PermissionDenied):
                 read_owned_store_card(token, first.pk)
