@@ -17,6 +17,7 @@ export * from "./skip-link";
 export * from "./negotiation-proposal";
 export * from "./addon-refund-proposals";
 export * from "./order-lifecycle";
+export * from "./dual-hourly-completion";
 export * from "./order-journey";
 export * from "./reservation-requests";
 export * from "./service-funding";

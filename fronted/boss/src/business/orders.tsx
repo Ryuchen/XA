@@ -1,4 +1,4 @@
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
 import { AddonRefundProposals } from "./addon-refund-proposals"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { RoomCompletionPanel } from "./room-completion"
@@ -127,6 +127,7 @@ export function OrdersPage() {
 
 export function OrderPage() {
   const store = useCurrentStore()
+  const session = useSession("boss")
   const query = useQuery(),
     id = query.get("id"),
     addonPaymentId = Number(query.get("addon_payment_id")) || null,
@@ -159,7 +160,7 @@ export function OrderPage() {
         aftersaleError = error.message
       }
     return { order, aftersale, aftersaleError }
-  }, [id])
+  }, [id, store.slug, session.revision])
   const order = load.data?.order,
     details = orderBusinessDetails(order || {}, "boss"),
     giftOrder = !!(order?.is_gift_snapshot ?? order?.service?.is_gift),
@@ -477,7 +478,7 @@ export function OrderPage() {
                     <p>
                       {order.team_progress.stage === "ENTRY" ? "入队" : "结单"}
                       截图：{order.team_progress.submitted_count} /{" "}
-                      {order.team_progress.required_count}
+                      {order.team_progress.total_count}
                     </p>
                     {rows(order.team_progress.members).map((item) => (
                       <div
@@ -494,6 +495,7 @@ export function OrderPage() {
                     ))}
                   </Panel>
                 )}
+                {!isUnconfirmed(order) && <DualHourlyCompletion role="boss" order={order} Button={Button} onChanged={load.reload} />}
                 {can("EVALUATE") && (
                   <Panel icon={Star} title="评价本次服务">
                     <form

@@ -2,6 +2,7 @@ import {
   coinText,
   coinUnit,
   createReservationRequest,
+  DualHourlyCompletion,
   executeReservationRequest,
   NegotiationProposalPanel,
   OrderJourney,
@@ -51,7 +52,7 @@ import {
   ShieldCheck,
   UsersRound,
 } from "lucide-react"
-import { useSession } from "@xa/shared"
+import { useCurrentStore, useSession } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { VoicePicker } from "@/components/VoicePicker"
@@ -153,6 +154,7 @@ type Order = {
   order_no: string
   entity_no?: string
   status: string
+  escort_mode?: string
   amount: number
   order_source?: string
   payment_status?: string
@@ -478,15 +480,21 @@ function ProviderOrderDetail({
   onClose,
   addonPaymentId,
   addonProposalId,
+  onComplete,
+  onChanged,
 }: {
   orderId: number
   onClose: () => void
+  onComplete: (order: Order) => void
+  onChanged: () => void
   addonPaymentId?: number | null
   addonProposalId?: number | null
 }) {
+  const store = useCurrentStore()
+  const session = useSession("provider")
   const detail = useLoad(
     () => api<Order>(`/orders/orders/${orderId}/`),
-    [orderId]
+    [orderId, store.slug, session.revision]
   )
   const order = detail.data
   const presentation = order ? providerOrderPresentation(order) : null
@@ -711,6 +719,9 @@ function ProviderOrderDetail({
                   : order.report_entry.reason || "当前不可创建报单"}
               </p>
             )}
+            <DualHourlyCompletion role="provider" order={order} Button={Button}
+              onChanged={() => { void detail.reload().catch(() => {}); onChanged() }}
+              onComplete={() => onComplete(order)} />
             {order.room_required_snapshot === true && <RoomCompletionPanel orderId={order.id} status={order.status} onSaved={detail.reload} />}
             {!!order.my_participation_segments?.length && (
               <section className="space-y-3">
@@ -819,6 +830,7 @@ function ProviderOrderDetail({
 }
 
 export function OrdersPage() {
+  const store = useCurrentStore()
   const guardView = useViewGuard()
   const session = useSession("provider"),
     [params, setParams] = useSearchParams(),
@@ -838,6 +850,7 @@ export function OrdersPage() {
       order: Order
       application?: Application
       requestId: string
+      returnToDetail?: boolean
     } | null>(null),
     [file, setFile] = useState<File | null>(null),
     [recording, setRecording] = useState<number | null>(null),
@@ -870,7 +883,7 @@ export function OrdersPage() {
     return api(
       `/orders/orders/?status=${tab}&role=provider&page=${page}&page_size=20&q=${encodeURIComponent(query)}`
     )
-  }, [focus, tab, page, query])
+  }, [focus, tab, page, query, store.slug, session.revision])
   useEffect(() => {
     if (data.data != null) setPageReady(true)
   }, [data.data])
@@ -1023,12 +1036,14 @@ export function OrdersPage() {
   async function open(
     kind: NonNullable<typeof action>["kind"],
     order: Order,
-    application?: Application
+    application?: Application,
+    returnToDetail = false,
   ) {
     if (busy || availabilityBusy || data.loading || data.error) {
       setNotice("请先刷新订单并核对最新状态。")
       return
     }
+    if (returnToDetail) setDetailId(null)
     setNotice("")
     setFile(null)
     setRecording(null)
@@ -1039,6 +1054,7 @@ export function OrdersPage() {
       kind,
       order,
       application,
+      returnToDetail,
       requestId: requestId(kind === "grab" ? "grab" : "fulfillment"),
     })
     if (
@@ -1131,6 +1147,7 @@ export function OrdersPage() {
       if (outcome.error) throw outcome.error
       setNotice(successNotice)
       setAction(null)
+      if (action.returnToDetail) setDetailId(order.id)
     } catch (cause) {
       setNotice(
         uncertain(cause)
@@ -1847,6 +1864,8 @@ export function OrdersPage() {
           key={`${detailId}:${addonPaymentId || ""}:${addonProposalId || ""}`}
           orderId={detailId}
           onClose={() => setDetailId(null)}
+          onComplete={order => void open("complete", order, undefined, true)}
+          onChanged={() => void data.reload().catch(() => {})}
           addonPaymentId={addonPaymentId}
           addonProposalId={addonProposalId}
         />
