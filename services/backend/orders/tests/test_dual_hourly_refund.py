@@ -456,6 +456,92 @@ class DualHourlyRefundTest(APITransactionTestCase):
         self.assert_mature_settlement(other_first=False)
 
     @override_settings(PLATFORM_IDENTITY_ENABLED=True)
+    def test_maturity_scan_resumes_after_original_review_clock_is_restored(self):
+        from engagement.confirmation import aftersale_deadline
+        from engagement.tasks import confirm_due_consumption
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from wallet.models import SettlementClockEvidence
+        from wallet.settlement_clocks import ClockConflict
+
+        self.store = resolve_store()
+        PlatformServiceFeeTests.authorize_store(self)
+        order = self.ready_order(public=True)
+        with flow.settlement_time(self.at + timedelta(seconds=1)):
+            data = self.ok(self.refund_by_http(order, self.provider))
+        refund = order.refund_records.get(pk=data['refund_id'])
+        self.submit_completion(order, self.other, order.in_service_at + timedelta(hours=2))
+        order.refresh_from_db()
+
+        first = order.provider_reports.get(provider=self.provider)
+        last = order.provider_reports.get(provider=self.other)
+        self.approve_original_report(first, self.provider, order.completed_at + timedelta(minutes=5))
+        self.approve_original_report(last, self.other, order.completed_at + timedelta(minutes=10))
+        freeze = timedelta(hours=order.service_freeze_hours)
+        deadline = aftersale_deadline(order)
+        first_due = max(deadline, first.submitted_at + freeze)
+        last_due = max(deadline, last.submitted_at + freeze)
+        self.assertLess(first_due, last_due)
+
+        def scan(at):
+            with store_context(self.store), flow.settlement_time(at):
+                confirm_due_consumption.apply(headers={'store_slug': self.store.slug}, throw=True)
+
+        scan(first_due)
+        first_credit = order.transactions.get(tx_type=Transaction.TxType.INCOME)
+        self.assertEqual((first_credit.wallet.account_id, first_credit.amount, first_credit.created_at),
+                         (self.affected_account.pk, 12000, first_due))
+
+        def ledger_rows():
+            return list(order.transactions.order_by('pk').values_list(
+                'pk', 'wallet_id', 'tx_type', 'amount', 'created_at', 'balance_before', 'balance_after'))
+
+        original_ledger = ledger_rows()
+        self.assertEqual(len(original_ledger), 3)
+        self.assertFalse(order.platform_service_fees.exists())
+
+        reviews = SettlementClockEvidence.objects.filter(order=order, subject_type='SUBMISSION',
+                                                         operation='REVIEW', observed_at=last.audited_at)
+        review = reviews.values().get()
+        with transaction.atomic():
+            deleted, _ = reviews.delete()
+            self.assertEqual(deleted, 1)
+            with self.assertLogs('engagement.tasks', level='ERROR') as blocked:
+                scan(last_due)
+            (failure,) = blocked.records
+            self.assertIsInstance(failure.exc_info[1], ClockConflict)
+            self.assertIn('原审核通过回执缺失', str(failure.exc_info[1]))
+            self.assertEqual(ledger_rows(), original_ledger)
+            order.refresh_from_db()
+            self.assertIsNone(order.settled_at)
+            self.assertIsNone(order.providers.get(provider_account=self.other_account).settled_at)
+            self.assertFalse(order.platform_service_fees.exists())
+            with store_context(self.store), flow.settlement_time(last_due):
+                self.assert_seat_display(order, self.other, status='REVIEW', expected=None, posted_at=None)
+            # Restore the original database receipt by rolling back only the test's deletion.
+            transaction.set_rollback(True)
+
+        self.assertEqual(reviews.values().get(), review)
+        restored_at = last_due + timedelta(seconds=1)
+        scan(restored_at)
+        order.refresh_from_db()
+        last.refresh_from_db()
+        last_credit = order.transactions.get(tx_type=Transaction.TxType.INCOME, wallet__account=self.other_account)
+        shop_credit = order.transactions.get(tx_type=Transaction.TxType.SHOP_INCOME)
+        self.assertEqual((last_credit.amount, shop_credit.amount), (16000, 7000))
+        self.assertEqual((last_credit.created_at, shop_credit.created_at, order.settled_at), (restored_at,) * 3)
+        self.assertEqual(last.audited_at, review['observed_at'])
+        settled_ledger = ledger_rows()
+        self.assertEqual(len(settled_ledger), len(original_ledger) + 2)
+        self.assertEqual(settled_ledger[:len(original_ledger)], original_ledger)
+
+        scan(restored_at)
+        self.assertEqual(ledger_rows(), settled_ledger)
+        self.assertEqual(list(order.refund_records.values_list('pk', 'customer_transaction_id', 'client_request_id')),
+                         [(refund.pk, refund.customer_transaction_id, 'dual-seat-refund')])
+        self.assertEqual(reviews.values().get(), review)
+        self.assertEqual(order.platform_service_fees.count(), 1)
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True)
     def test_other_seat_can_finish_first_and_both_reports_still_settle(self):
         self.assert_mature_settlement(other_first=True)
 
