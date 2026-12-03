@@ -444,7 +444,7 @@ class WeChatRechargeCheckoutTest(APITestCase):
             WeChatRechargeReceipt.objects.filter(intent=intents[0]).update(evidence_signature='damaged-evidence')
             self.assertEqual(self.capabilities().json()['data']['pending']['id'], intents[0].pk)
 
-    def real_credentials(self):
+    def real_credentials(self, **merchant_changes):
         root = Path(self.enterContext(TemporaryDirectory()))
         private_key, platform_key = root / 'merchant.pem', root / 'platform.pem'
         private_key.write_bytes(self.channel.merchant.private_bytes(serialization.Encoding.PEM,
@@ -455,7 +455,7 @@ class WeChatRechargeCheckoutTest(APITestCase):
         merchant = {'appid': self.protocol.app_id, 'mchid': self.protocol.merchant_id,
             'serial': self.protocol.merchant_serial, 'api_v3_key': self.channel.key.decode(),
             'private_key_file': str(private_key), 'platform_key_files': {'PUB_KEY_ID_test': str(platform_key)},
-            'enabled': True}
+            'enabled': True, **merchant_changes}
         config.write_text(json.dumps({'shenglang': merchant}), encoding='utf-8')
         return override_settings(WECHAT_RECHARGE_CREDENTIALS_FILE=str(config), WECHAT_H5_APPID=self.protocol.app_id)
 
@@ -555,19 +555,89 @@ class WeChatRechargeCheckoutTest(APITestCase):
                         self.assertEqual((status.status_code, checkout.status_code), (200, 200))
                         self.assertEqual(status.data, checkout.data)
                         self.assertEqual(status.data['data']['status'], 'POSTED')
-                    for balance in ({'remaining': remaining, 'gift_remaining': gift_limit + 1},
-                                    {'remaining': limit + 1, 'gift_remaining': gift_limit}):
-                        with self.subTest(batch=balance):
-                            lots.update(**balance)
+                    for invalid in ({'remaining': remaining, 'gift_remaining': gift_limit + 1},
+                                    {'remaining': limit + 1, 'gift_remaining': gift_limit},
+                                    {'kind': PointFundingLot.Kind.GIFT, 'gift_remaining': None},
+                                    {'kind': PointFundingLot.Kind.COMPENSATION, 'gift_remaining': None}):
+                        with self.subTest(batch=invalid), transaction.atomic():
+                            lots.update(**invalid)
                             status, checkout = replies()
                             self.assertEqual((status.status_code, checkout.status_code), (409, 409))
                             self.assertEqual(status.data, checkout.data)
+                            transaction.set_rollback(True)
                     transaction.set_rollback(True)
             self.responses.assert_not_called()
         self.assertEqual(lots.get().remaining, 93)
         wallet.refresh_from_db()
         self.assertEqual(wallet.balance, 93)
         self.assertEqual(RechargeRecord.objects.count(), 1)
+
+    def test_owner_reads_posted_recharge_after_merchant_changes(self):
+        from stores.db import transaction
+
+        from .models import Transaction
+        from .wechat_recharge_gateway import load_merchant
+
+        admin, wallet = self.recharge_operator()
+        unpaid_key = 'original-unpaid-recharge'
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.real_credentials():
+            self.assertEqual(self.checkout(client_request_id=unpaid_key).status_code, 200)
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get(client_request_id=self.request['client_request_id'])
+            status_url = f'{self.path}{intent.pk}/status/'
+            self.accept(self.paid_payload(intent))
+            status = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+            self.assertEqual(status.data['data']['status'], 'AWAITING_STAFF')
+            posted = admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/', {})
+            self.assertEqual(posted.status_code, 200, posted.content)
+            original = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+        self.assertEqual((original.status_code, original.data['data']['status']), (200, 'POSTED'))
+        self.assertIsNone(original.data['data']['payment'])
+        record = RechargeRecord.objects.get()
+        wallet.refresh_from_db()
+        balance = wallet.balance
+        self.responses.reset_mock()
+
+        for changes, expected_enabled, unpaid_status in (
+            ({'mchid': '9876543210'}, True, 409),
+            ({'appid': 'wx-rotated-recharge'}, False, 409),
+            ({'enabled': False}, False, 503),
+        ):
+            with self.subTest(merchant=changes), self.real_credentials(**changes):
+                protocol, enabled, _ = load_merchant(resolve_store())
+                self.assertEqual(protocol.merchant_id, changes.get('mchid', intent.mchid))
+                self.assertEqual(protocol.app_id, changes.get('appid', intent.appid))
+                self.assertEqual(enabled, expected_enabled)
+                status = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+                retry = self.checkout()
+                self.assertEqual((status.status_code, retry.status_code), (200, 200), retry.content)
+                self.assertEqual(status.data, original.data)
+                self.assertEqual(retry.data, original.data)
+                self.assertEqual(self.checkout(amount_fen=124).status_code, 409)
+                unpaid = self.checkout(client_request_id=unpaid_key)
+                self.assertEqual(unpaid.status_code, unpaid_status, unpaid.content)
+                if not enabled:
+                    self.assertEqual(self.checkout(client_request_id='new-after-disabled').status_code, 503)
+                for rows, damage in (
+                    (WeChatRechargeReceipt.objects.filter(intent=intent), {'evidence_signature': 'damaged'}),
+                    (Transaction.objects.filter(pk=record.recharge_tx_id), {'amount': record.amount + 1}),
+                ):
+                    with self.subTest(damage=damage), transaction.atomic():
+                        self.assertEqual(rows.update(**damage), 1)
+                        status = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+                        retry = self.checkout()
+                        self.assertEqual((status.status_code, retry.status_code), (409, 409))
+                        self.assertEqual(status.data, retry.data)
+                        transaction.set_rollback(True)
+        self.responses.assert_not_called()
+        wallet.refresh_from_db()
+        self.assertEqual((wallet.balance, balance), (123, 123))
+        self.assertEqual(RechargeRecord.objects.count(), 1)
+        self.assertEqual(WeChatRechargeReceipt.objects.count(), 1)
+        self.assertEqual(WeChatRechargeIntent.objects.count(), 2)
+        self.assertEqual(list(Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.TOPUP)
+                              .values_list('pk', 'amount')), [(record.recharge_tx_id, 123)])
 
     def test_owner_can_read_verified_deferred_gift_in_separate_lot(self):
         from engagement.models import PointFundingLot, RechargePackage

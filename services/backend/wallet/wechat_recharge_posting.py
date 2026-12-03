@@ -171,6 +171,13 @@ def record_authenticated_refund(intent_id, payload):
     except IntegrityError as exc:
         raise RechargeIntentConflict('该微信交易已关联另一笔充值或退款状态') from exc
 
+def _posted_funding_lots(intent, record):
+    return PointFundingLot.objects.filter(
+        source_key=f'recharge:{record.pk}', account_id=intent.buyer_id, points_rate=intent.points_rate,
+        kind__in=(PointFundingLot.Kind.PREPAID, PointFundingLot.Kind.RECHARGE),
+    )
+
+
 def _verify_posted(record, receipt):
     intent = receipt.intent
     try:
@@ -182,8 +189,7 @@ def _verify_posted(record, receipt):
             or record.account_id != intent.buyer_id or record.account_business_cycle != intent.buyer_cycle
             or record.paid_fen != intent.amount_fen or gift != intent.recharge_quote['gift_amount']
             or RechargeGiftApproval.objects.filter(recharge=record, status=RechargeGiftApproval.Status.PENDING).exists()
-            or not PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}', account_id=intent.buyer_id,
-                                                  points_rate=intent.points_rate).exists()):
+            or not _posted_funding_lots(intent, record).exists()):
         raise RechargeIntentConflict('原微信收款已登记，归属、实收或赠送待核对')
     return record
 
