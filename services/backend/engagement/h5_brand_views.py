@@ -88,7 +88,9 @@ class PlatformH5ModulesView(H5BrandResponseMixin, PlatformH5ContractBase):
     def get(self, request, store_slug):
         store = h5_contracts.platform_store(store_slug)
         with store_context(store):
-            return _result(store, can_publish=True)
+            contract = h5_branding.module_contract(store, can_publish=True)
+            contract['requests'] = h5_purchase_applications.list_applications(store)
+            return Response({'code': 0, 'data': contract})
 
 
 class PlatformH5BrandView(H5BrandResponseMixin, PlatformH5ContractBase):
