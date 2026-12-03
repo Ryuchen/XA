@@ -1,11 +1,13 @@
 from contextlib import nullcontext
 from datetime import timedelta
+from unittest import skipUnless
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import InterfaceError
 from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
-from rest_framework.test import APITransactionTestCase
+from rest_framework.test import APIClient, APITransactionTestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
 from engagement.confirmation import process_order
@@ -14,7 +16,7 @@ from orders.tests import test_provider_aftersale_status as fixture
 from orders.tests.factories import make_boss_type
 from stores.context import resolve_store, store_context
 from stores.license_codes import _activate_after_verified_store_auth, issue
-from stores.models import PlatformAccount, PlatformRoleGrant
+from stores.models import PlatformAccount, PlatformRoleGrant, Store
 from stores.platform_auth import issue_tokens
 from stores.tests_foundation import admin
 from wallet.models import Transaction, Wallet
@@ -545,6 +547,14 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             self.assertEqual((data['status'], data['fee_coins'], data['fee_coin_hundredths']),
                              ('ACCRUED', retained // 100, retained))
             with transaction.atomic():
+                credit = refund.customer_transaction
+                Transaction.objects.filter(pk=credit.pk).update(
+                    amount=credit.amount + 1, balance_after=credit.balance_after + 1)
+                data = self.ok(self.client.get(base + 'platform-service-fee/'))
+                self.assertEqual((data['status'], data['fee_coin_hundredths'], data['review_reason']),
+                                 ('REVIEW', None, 'REFUND_EVIDENCE_UNVERIFIED'))
+                transaction.set_rollback(True)
+            with transaction.atomic():
                 fee.reversals.filter(pk=reversal.pk).update(refund_month=fee_month.date())
                 data = self.ok(self.client.get(base + 'platform-service-fee/'))
                 self.assertEqual((data['status'], data['fee_coin_hundredths']), ('REVIEW', None))
@@ -845,3 +855,68 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         report = self.ok(self.client.get(path, {'month': month}))
         self.assertEqual((report['status'], report['snapshot_changed'], report['net_coin_hundredths']),
                          ('VERIFIED', False, 1000))
+
+
+@skipUnless({'store_a', 'store_b'}.issubset(settings.DATABASES), 'Requires two isolated store databases')
+@override_settings(ISOLATED_CONTROL_PLANE=True, LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                   REQUIRE_ORDER_EVIDENCE_IMAGES=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+                   CELERY_TASK_ALWAYS_EAGER=False, PLATFORM_IDENTITY_ENABLED=True,
+                   ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+class PlatformServiceFeeDetailIsolationTests(APITransactionTestCase):
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
+    reset_sequences = True
+    login = PlatformServiceFeeTests.login
+    ok = PlatformServiceFeeTests.ok
+    prepare = PlatformServiceFeeTests.prepare
+    settle = PlatformServiceFeeTests.settle
+    authorize_store = PlatformServiceFeeTests.authorize_store
+
+    def test_unverified_original_payment_keeps_verified_subtotal_and_same_id_in_other_store(self):
+        mature_at = timezone.now() + timedelta(days=4)
+
+        def settle_orders(slug, alias, host, price, count):
+            self.store, _ = Store.objects.update_or_create(slug=slug, defaults={
+                'name': slug, 'database_alias': alias, 'status': Store.Status.ACTIVE,
+            })
+            self.client = APIClient(HTTP_HOST=host)
+            with store_context(self.store):
+                fixture.ProviderAfterSaleStatusTest.setUp(self)
+                self.authorize_store()
+                self.service.price = price
+                self.service.save(update_fields=['price'])
+                role = self.staff.admin_membership.roles.get()
+                role.permissions = [*role.permissions, 'order:platform_fee_view']
+                role.save(update_fields=['permissions'])
+                orders = []
+                for _ in range(count):
+                    order_id, _ = self.prepare()
+                    self.settle(order_id, mature_at=mature_at)
+                    orders.append(Order.objects.get(pk=order_id))
+                self.login(self.staff)
+                return self.store, self.client, orders
+
+        first, local, (affected, sibling) = settle_orders('shenglang', 'store_a', 'sl.esports.club', 2560, 2)
+        _, neighbor, (remote,) = settle_orders('xinan', 'store_b', 'xa.esports.club', 5120, 1)
+        self.assertEqual(affected.pk, remote.pk)
+        path = f'/api/admin/orders/{affected.pk}/platform-service-fee/'
+        initial = self.ok(local.get(path))
+        self.assertEqual((initial['status'], initial['fee_coin_hundredths']), ('ACCRUED', 256))
+        with store_context(first):
+            self.assertFalse(affected.refund_records.exists())
+            self.assertFalse(affected.transactions.filter(tx_type='REFUND').exists())
+            payment = affected.transactions.get(tx_type='PAY')
+            Transaction.objects.filter(pk=payment.pk).update(
+                amount=payment.amount + 1, balance_after=payment.balance_after + 1)
+        detail = self.ok(local.get(path))
+        period = self.ok(local.get('/api/admin/orders/platform-service-fees/', {
+            'month': timezone.localtime(affected.settled_at).strftime('%Y-%m'),
+        }))
+        good = self.ok(local.get(f'/api/admin/orders/{sibling.pk}/platform-service-fee/'))
+        other = self.ok(neighbor.get(path))
+        self.assertEqual((detail['status'], detail['fee_coin_hundredths'], detail['fee_coins'], detail['review_reason']),
+                         ('REVIEW', None, None, 'ACCRUAL_EVIDENCE_UNVERIFIED'))
+        self.assertEqual((period['status'], period['net_coin_hundredths'], period['verified_accrued_coin_hundredths'],
+                          period['pending_accrual_order_ids'], period['pending_refund_order_ids']),
+                         ('REVIEW', None, 256, [affected.pk], []))
+        self.assertEqual((good['status'], good['fee_coin_hundredths'], good['review_reason']), ('ACCRUED', 256, None))
+        self.assertEqual((other['status'], other['fee_coin_hundredths'], other['review_reason']), ('ACCRUED', 512, None))

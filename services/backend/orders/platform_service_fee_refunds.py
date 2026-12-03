@@ -303,10 +303,20 @@ def fee_after_refunds(fee):
 
     try:
         original_fee = accrued_amount(fee)
-        if original_fee is None:
-            return None, 'ACCRUAL_EVIDENCE_UNVERIFIED'
-        if fee.cancellation_refund_id:
-            return original_fee, None
+    except (SettlementError, ValidationError, ValueError):
+        # The original net basis can itself depend on refunds posted before settlement.
+        if fee.cancellation_refund_id or (
+            not fee.addon_settlement_id and fee.order.refund_records.filter(
+                Q(created_at__lte=fee.settled_at) | Q(customer_transaction__created_at__lte=fee.settled_at)
+            ).exists()
+        ):
+            return None, 'REFUND_EVIDENCE_UNVERIFIED'
+        return None, 'ACCRUAL_EVIDENCE_UNVERIFIED'
+    if original_fee is None:
+        return None, 'ACCRUAL_EVIDENCE_UNVERIFIED'
+    if fee.cancellation_refund_id:
+        return original_fee, None
+    try:
         facts, complete = _verified_history(fee)
     except (SettlementError, ValidationError, ValueError):
         return None, 'REFUND_EVIDENCE_UNVERIFIED'
