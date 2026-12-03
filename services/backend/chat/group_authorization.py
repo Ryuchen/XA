@@ -1,4 +1,6 @@
 """Store-local access and staff delegations for the user group module."""
+from contextlib import contextmanager
+
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 from club_accounts.models import ClubAccount
@@ -95,6 +97,16 @@ def require_staff_grant(operator, current):
     if grant is None:
         raise PermissionDenied('缺少当前门店的群操作授权')
     return grant
+
+
+@contextmanager
+def authorized_group_read(operator):
+    check_staff_origin(operator)
+    with transaction.atomic():
+        require_open_policy(lock_policy())
+        current = lock_accounts(operator.pk).get(operator.pk)
+        require_staff_grant(operator, current)
+        yield
 
 
 def change_staff_grant(operator, staff, client_request_id, *, enabled, account_no, business_cycle):

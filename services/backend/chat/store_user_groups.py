@@ -11,8 +11,9 @@ from club_accounts.models import ClubAccount
 from engagement.models import ClubContent
 from stores.db import transaction
 
-from .group_authorization import (GroupRequestConflict, active_account, check_staff_origin, identity_matches, is_local,
-                                  lock_accounts, lock_policy, request_value, require_open_policy, require_staff_grant)
+from .group_authorization import (GroupRequestConflict, active_account, authorized_group_read, check_staff_origin,
+                                  identity_matches, is_local, lock_accounts, lock_policy, request_value,
+                                  require_open_policy, require_staff_grant)
 from .group_campaign_delivery import lock_published_activity
 from .group_models import (StoreUserGroup, StoreUserGroupCampaign, StoreUserGroupCampaignRecipient,
                            StoreUserGroupChange, StoreUserGroupMember)
@@ -131,7 +132,7 @@ def remove_group_member(operator, group, member, client_request_id):
         return _record(current, grant, request_id, fingerprint, action, group, member=member, changed=changed)
 
 
-def _current_members(group):
+def current_group_members(group):
     return StoreUserGroupMember.objects.filter(
         group=group, removed_at__isnull=True, account__business_cycle=F('business_cycle'),
         account_type=ClubAccount.AccountType.BOSS, account__account_type=F('account_type'),
@@ -143,19 +144,15 @@ def _current_members(group):
 def is_current_group_member(group, account):
     """Check the authenticated account snapshot against its current admission."""
     return (is_local(group, StoreUserGroup) and is_local(account, ClubAccount)
-            and _current_members(group).filter(account=account, business_cycle=account.business_cycle,
-                                               account_no=account.account_no, account_type=account.account_type).exists())
+            and current_group_members(group).filter(account=account, business_cycle=account.business_cycle,
+                                                    account_no=account.account_no, account_type=account.account_type).exists())
 
 
 def list_current_group_members(operator, group):
-    check_staff_origin(operator)
-    with transaction.atomic():
-        require_open_policy(lock_policy())
-        current = lock_accounts(operator.pk).get(operator.pk)
-        require_staff_grant(operator, current)
+    with authorized_group_read(operator):
         if not is_local(group, StoreUserGroup):
             raise NotFound('本店找不到该群')
-        return list(_current_members(group).order_by('pk'))
+        return list(current_group_members(group).order_by('pk'))
 
 
 def group_member_target(operator, group, account_id):
@@ -169,7 +166,7 @@ def group_member_target(operator, group, account_id):
         if (group is None or not active_account(account)
                 or account.account_type != ClubAccount.AccountType.BOSS):
             raise NotFound('本店找不到该群或有效老板账号')
-        member_id = _current_members(group).filter(account=account).values_list('pk', flat=True).first()
+        member_id = current_group_members(group).filter(account=account).values_list('pk', flat=True).first()
         return account, member_id
 
 
@@ -204,7 +201,7 @@ def stage_activity_campaign(operator, group, activity, client_request_id):
         )
         StoreUserGroupCampaignRecipient.objects.bulk_create([
             StoreUserGroupCampaignRecipient(campaign=campaign, member_id=member_id, account_id=account_id)
-            for member_id, account_id in _current_members(group).values_list('pk', 'account_id')
+            for member_id, account_id in current_group_members(group).values_list('pk', 'account_id')
         ])
         transaction.on_commit(lambda: drain_group_campaign.delay(campaign.pk), robust=True)
         return campaign

@@ -2,8 +2,9 @@
 from collections.abc import Mapping
 
 from django.db import DatabaseError, InterfaceError
+from django.db.models import F
 from rest_framework import serializers
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -11,17 +12,18 @@ from rest_framework.views import APIView
 from club_accounts.authentication import ClubAccountAuthentication
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from console.pagination import ConsolePagination
 from console.permissions import IsConsoleUser
 from engagement.models import ClubContent
 from stores.hosts import is_admin_host
 from stores.platform_accounts import AccountChangeError
 from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 
-from .group_authorization import change_staff_grant, staff_grant_target
+from .group_authorization import authorized_group_read, change_staff_grant, staff_grant_target
 from .group_models import StoreUserGroup, StoreUserGroupMember
 from .group_platform_access import GroupAccessUnavailable, change_store_access
-from .store_user_groups import (add_group_member, create_group, group_member_target, remove_group_member,
-                                stage_activity_campaign)
+from .store_user_groups import (add_group_member, create_group, current_group_members, group_member_target,
+                                remove_group_member, stage_activity_campaign)
 
 
 class GroupRequest(serializers.Serializer):
@@ -65,6 +67,14 @@ def _account_identity(account, **fields):
     return Response({'code': 0, 'data': {'account_id': account.pk, 'account_no': account.account_no,
                                         'business_cycle': account.business_cycle, **fields}},
                     headers={'Cache-Control': 'private, no-store'})
+
+
+def _group_page(request, rows):
+    paginator = ConsolePagination()
+    page = paginator.paginate_queryset(rows, request)
+    response = paginator.get_paginated_response(page)
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 class IsCurrentGroupStaff(IsConsoleUser):
@@ -116,6 +126,11 @@ class StaffGroupGrantView(StoreGroupWriteView):
 
 
 class GroupCreateView(StoreGroupWriteView):
+    def get(self, request):
+        with authorized_group_read(request.account):
+            groups = StoreUserGroup.objects.order_by('-pk').values('id', 'name')
+            return _group_page(request, groups)
+
     def post(self, request):
         result = create_group(request.account, **_validated(request, GroupCreateRequest))
         return Response({'code': 0, 'data': {'group_id': result.group_id, 'id': result.pk}})
@@ -124,6 +139,15 @@ class GroupCreateView(StoreGroupWriteView):
 class GroupMemberAddView(StoreGroupWriteView):
     def get(self, request, group_id):
         ids = request.query_params.getlist('account_id')
+        if not ids:
+            with authorized_group_read(request.account):
+                group = StoreUserGroup.objects.filter(pk=group_id).first()
+                if group is None:
+                    raise NotFound('本店找不到该群')
+                members = current_group_members(group).order_by('pk').values(
+                    'account_id', 'account_no', 'business_cycle', member_id=F('pk'),
+                )
+                return _group_page(request, members)
         if len(ids) != 1:
             raise ValidationError({'account_id': '请指定一个老板账号'})
         account_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(ids[0])
