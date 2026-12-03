@@ -1,9 +1,21 @@
 """Serialize room completion requests and reviews with provider retirement."""
+from contextlib import contextmanager
 from functools import wraps
 
 from django.conf import settings
+from django.db import DatabaseError, InterfaceError
 from rest_framework.response import Response
+
+from club_accounts.authentication import ClubAccountAuthenticationUnavailable
 from stores.db import transaction
+
+
+@contextmanager
+def review_lookup():
+    try:
+        yield
+    except (DatabaseError, InterfaceError) as exc:
+        raise ClubAccountAuthenticationUnavailable() from exc
 
 
 def _run(fn, view, request, order_id, args, kwargs, replay):
@@ -69,9 +81,10 @@ def review(fn):
                 or type(completion_id) is not int or not 0 < completion_id <= 9223372036854775807):
             return fn(view, request, completion_id)
         from .room_objections import _authorized
-        if not _authorized(request.account):
-            return fn(view, request, completion_id)
-        initial = OrderRoomCompletionRequest.objects.filter(pk=completion_id).values('room__order_id').first()
+        with review_lookup():
+            allowed = _authorized(request.account)
+            initial = (OrderRoomCompletionRequest.objects.filter(pk=completion_id).values('room__order_id').first()
+                       if allowed else None)
         if not initial:
             return fn(view, request, completion_id)
         order_id = initial['room__order_id']
@@ -79,8 +92,9 @@ def review(fn):
         # conflict responses without requiring a still-active membership.
         def replay():
             with transaction.atomic():
-                Order.objects.select_for_update().filter(pk=order_id).first()
-                row = OrderRoomCompletionRequest.objects.filter(pk=completion_id, room__order_id=order_id).first()
+                with review_lookup():
+                    Order.objects.select_for_update().filter(pk=order_id).first()
+                    row = OrderRoomCompletionRequest.objects.filter(pk=completion_id, room__order_id=order_id).first()
                 if row and row.status != 'PENDING':
                     return fn(view, request, completion_id)
             return None

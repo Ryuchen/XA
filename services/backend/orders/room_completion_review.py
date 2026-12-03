@@ -4,13 +4,16 @@ from django.utils import timezone
 from django.conf import settings
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
+from club_accounts.authentication import ClubAccountAuthentication
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.tokens import account_for_claims
 from stores.db import transaction
 from .models import Order, OrderRoom, OrderRoomCompletionRequest, OrderRoomConfirmation
 from .room_objections import _authorized, _valid_text, _notify_store_support
 from .rooms import message_role
-from .room_review_lifecycle import submit as protect_submit, review as protect_review
+from .room_review_lifecycle import submit as protect_submit, review as protect_review, review_lookup
 
 
 def _formal_points_transfer(order):
@@ -310,6 +313,19 @@ class RoomConfirmationProblemQueueView(APIView):
         return paginator.get_paginated_response([_data(row) for row in page])
 
 
+def _manual_review_receipt(row, order_id):
+    if row.status != 'REJECTED' or row.review_request_id not in (
+            f'auto:transfer:{row.pk}', f'auto:negotiated_termination:{row.pk}'):
+        return True
+    # Automatic invalidation has no review audit. The same key could also have
+    # been submitted through the review endpoint before the transfer.
+    from console.models import AdminAuditLog
+    return AdminAuditLog.objects.filter(resource='room-completion-review', method='POST',
+        object_id=str(row.pk), operator_account_id=row.reviewed_by_id, status_code=200,
+        request_body={'order_id': order_id, 'decision': row.status, 'note': row.review_note,
+                      'client_request_id': row.review_request_id}).exists()
+
+
 class RoomCompletionReviewView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
@@ -318,8 +334,9 @@ class RoomCompletionReviewView(APIView):
     def post(self, request, completion_id):
         if not getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False):
             return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
-        if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+        with review_lookup():
+            if not _authorized(request.account):
+                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
         if not 0 < completion_id <= 9223372036854775807:
             return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
         if (not isinstance(request.data, dict) or set(request.data) != {'decision', 'note', 'client_request_id'}
@@ -327,17 +344,33 @@ class RoomCompletionReviewView(APIView):
                 or not _valid_text(request.data['note'], 1000)
                 or not _valid_text(request.data['client_request_id'], 64)):
             return Response({'code': 400, 'msg': '请填写核实结果、说明及有效请求编号'}, status=400)
-        initial = OrderRoomCompletionRequest.objects.filter(pk=completion_id).values('room__order_id').first()
-        if not initial:
-            return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
-        order = Order.objects.select_for_update().get(pk=initial['room__order_id'])
-        room = OrderRoom.objects.select_for_update().get(order=order)
-        row = OrderRoomCompletionRequest.objects.select_for_update().select_related('room').get(pk=completion_id, room=room)
+        with review_lookup():
+            initial = OrderRoomCompletionRequest.objects.filter(pk=completion_id).values('room__order_id').first()
+            if not initial:
+                return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
+            order = Order.objects.select_for_update().get(pk=initial['room__order_id'])
+            room = OrderRoom.objects.select_for_update().get(order=order)
+            row = OrderRoomCompletionRequest.objects.select_for_update().select_related('room').get(pk=completion_id, room=room)
         decision, note, key = request.data['decision'], request.data['note'], request.data['client_request_id']
         if row.status != 'PENDING':
             if (row.status == decision and row.reviewed_by_id == request.account.pk
                     and row.review_note == note and row.review_request_id == key):
-                return Response({'code': 0, 'data': _data(row)})
+                with review_lookup():
+                    if _manual_review_receipt(row, order.pk):
+                        wait = getattr(row, 'confirmation', None)
+                        if (wait and wait.status == 'INVALIDATED'
+                                and isinstance(request.successful_authenticator, ClubAccountAuthentication)):
+                            # Reuse the verified token with the current time and store account.
+                            try:
+                                request.auth.check_exp(current_time=timezone.now())
+                                current = account_for_claims(request.auth)
+                            except TokenError:
+                                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+                            if (current.pk != row.reviewed_by_id
+                                    or current.business_cycle != request.account.business_cycle
+                                    or not _authorized(current)):
+                                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+                        return Response({'code': 0, 'data': _data(row)})
             return Response({'code': 409, 'msg': '该申请已核实'}, status=409)
         if order.status != Order.Status.IN_SERVICE:
             return Response({'code': 409, 'msg': '订单状态已变化，请核对'}, status=409)

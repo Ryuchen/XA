@@ -1,12 +1,17 @@
 import json
-from unittest.mock import patch
+from datetime import timedelta
+from unittest.mock import PropertyMock, patch
 
+from django.db import DatabaseError, InterfaceError
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.tokens import issue_account_tokens
+from console.models import AdminAuditLog
 from orders.models import (Order, OrderParticipationSegment, OrderRoom, OrderRoomCompletionRequest,
                            OrderRoomConfirmation)
+from orders.room_objections import _authorized
 from orders.tests import test_prestart_handoff as handoff_fixture
 from orders.tests import test_release_flow as flow
 from orders.tests import test_room_objections
@@ -125,6 +130,146 @@ class RoomTransferConfirmationTest(APITransactionTestCase):
             format='multipart'))
         self.ok(client.post(self.order_url + 'complete/',
             {'completion_image': flow.screenshot()}, format='multipart'))
+
+    def test_original_review_receipt_rechecks_staff_membership_after_transfer(self):
+        wait = self.verify_application()
+        self.ok(self.transfer())
+        self.application.refresh_from_db()
+        membership = self.application.reviewed_by.admin_membership
+        path = f'/api/admin/room-completion-requests/{self.application.pk}/review/'
+        payload = {'decision': 'VERIFIED', 'note': '核实原履约段', 'client_request_id': 'review'}
+        receipt = self.ok(self.staff_client.post(path, payload, format='json'))
+        self.assertEqual(receipt['confirmation']['status'], 'INVALIDATED')
+        for account, allowed in ((self.old_account, False), (self.new_account, True)):
+            client = APIClient(HTTP_HOST='sl.esports.club',
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+            response = client.get(self.application_url)
+            if allowed:
+                self.assertEqual(self.ok(response)['list'], [receipt])
+            else:
+                self.assertEqual(response.status_code, 404, response.data)
+
+        select_for_update = OrderRoomCompletionRequest.objects.select_for_update
+
+        def lock_receipt_after_revocation():
+            type(membership).objects.filter(pk=membership.pk).update(is_active=False)
+            return select_for_update()
+
+        with patch.object(OrderRoomCompletionRequest.objects, 'select_for_update',
+                          side_effect=lock_receipt_after_revocation):
+            denied = self.staff_client.post(path, payload, format='json')
+        self.assertEqual(denied.status_code, 403, denied.data)
+        self.assertNotIn('data', denied.data)
+        type(membership).objects.filter(pk=membership.pk).update(is_active=True)
+        self.assertEqual(self.ok(self.staff_client.post(path, payload, format='json')), receipt)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='room-completion-review',
+                                                      object_id=str(self.application.pk)).count(), 1)
+        self.assertEqual(OrderRoomConfirmation.objects.get(request=self.application).pk, wait.pk)
+
+    def test_receipt_rechecks_expiry_and_fails_closed_on_independent_database_errors(self):
+        self.verify_application()
+        self.ok(self.transfer())
+        path = f'/api/admin/room-completion-requests/{self.application.pk}/review/'
+        payload = {'decision': 'VERIFIED', 'note': '核实原履约段', 'client_request_id': 'review'}
+        receipt = self.ok(self.staff_client.post(path, payload, format='json'))
+        now = timezone.now()
+        select_for_update = OrderRoomCompletionRequest.objects.select_for_update
+        with patch('orders.room_completion_review.timezone.now', return_value=now) as clock:
+            def wait_past_token_expiry():
+                clock.return_value = now + timedelta(days=1)
+                return select_for_update()
+
+            with patch.object(OrderRoomCompletionRequest.objects, 'select_for_update',
+                              side_effect=wait_past_token_expiry):
+                denied = self.staff_client.post(path, payload, format='json')
+        self.assertEqual(denied.status_code, 403, denied.data)
+        self.assertNotIn('data', denied.data)
+
+        permission_path = 'orders.room_objections.staff_can'
+        for error in (DatabaseError, InterfaceError):
+            for lifecycle in (False, True):
+                with self.subTest(stage='initial permission', error=error.__name__, lifecycle=lifecycle), \
+                        self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=lifecycle), \
+                        patch(permission_path, side_effect=error('initial permission')):
+                    response = self.staff_client.post(path, payload, format='json')
+                    self.assert_review_unavailable(response)
+            with self.subTest(stage='confirmation', error=error.__name__), \
+                    patch.object(OrderRoomCompletionRequest, 'confirmation', new_callable=PropertyMock,
+                                 side_effect=error('confirmation')):
+                self.assert_review_unavailable(self.staff_client.post(path, payload, format='json'))
+            def authorize_once(account):
+                if authorize.call_count > 1:
+                    raise error('final permission')
+                return _authorized(account)
+
+            with self.subTest(stage='final permission', error=error.__name__), \
+                    self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=False), \
+                    patch('orders.room_completion_review._authorized', side_effect=authorize_once) as authorize:
+                self.assert_review_unavailable(self.staff_client.post(path, payload, format='json'))
+        self.assertEqual(self.ok(self.staff_client.post(path, payload, format='json')), receipt)
+
+    def assert_review_unavailable(self, response):
+        self.assertEqual(response.status_code, 503, response.data)
+        self.assertEqual(response.data['msg'], '门店账号服务暂不可用，请稍后重试')
+        self.assertNotIn('data', response.data)
+
+    def test_original_review_lookup_failures_do_not_return_receipts(self):
+        self.verify_application()
+        self.ok(self.transfer())
+        path = f'/api/admin/room-completion-requests/{self.application.pk}/review/'
+        payload = {'decision': 'VERIFIED', 'note': '核实原履约段', 'client_request_id': 'review'}
+        receipt = self.ok(self.staff_client.post(path, payload, format='json'))
+        for error in (DatabaseError, InterfaceError):
+            for lifecycle, stage, model, method in (
+                    (False, 'locate', OrderRoomCompletionRequest, 'filter'),
+                    (False, 'lock order', Order, 'select_for_update'),
+                    (False, 'lock room', OrderRoom, 'select_for_update'),
+                    (False, 'lock request', OrderRoomCompletionRequest, 'select_for_update'),
+                    (True, 'lifecycle locate', OrderRoomCompletionRequest, 'filter'),
+                    (True, 'lifecycle lock order', Order, 'select_for_update')):
+                with self.subTest(stage=stage, error=error.__name__), \
+                        self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=lifecycle), \
+                        patch.object(model.objects, method, side_effect=error(stage)):
+                    self.assert_review_unavailable(self.staff_client.post(path, payload, format='json'))
+
+            filter_requests = OrderRoomCompletionRequest.objects.filter
+
+            def lookup_terminal_request(**kwargs):
+                if 'room__order_id' in kwargs:
+                    raise error('lifecycle terminal lookup')
+                return filter_requests(**kwargs)
+
+            with self.subTest(stage='lifecycle terminal lookup', error=error.__name__), \
+                    self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True), \
+                    patch.object(OrderRoomCompletionRequest.objects, 'filter', side_effect=lookup_terminal_request):
+                self.assert_review_unavailable(self.staff_client.post(path, payload, format='json'))
+
+        with self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True):
+            self.assertEqual(self.ok(self.staff_client.post(path, payload, format='json')), receipt)
+
+    def test_automatic_invalidation_has_no_manual_receipt(self):
+        dispatcher = test_room_objections.RoomObjectionTests.staff_client.__get__(self)(
+            ['order:view', 'order:dispatch', 'support:edit'])
+        self.dispatcher = dispatcher
+        self.ok(self.transfer())
+        self.application.refresh_from_db()
+        self.assertEqual(self.application.status, 'REJECTED')
+        self.assertFalse(OrderRoomConfirmation.objects.filter(request=self.application).exists())
+        response = dispatcher.post(f'/api/admin/room-completion-requests/{self.application.pk}/review/',
+            {'decision': 'REJECTED', 'note': self.application.review_note,
+             'client_request_id': self.application.review_request_id}, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertNotIn('data', response.data)
+        self.assertFalse(AdminAuditLog.objects.filter(resource='room-completion-review',
+                                                       object_id=str(self.application.pk)).exists())
+
+    def test_manual_rejection_using_an_automatic_key_keeps_its_receipt(self):
+        path = f'/api/admin/room-completion-requests/{self.application.pk}/review/'
+        payload = {'decision': 'REJECTED', 'note': '客服已人工核对',
+                   'client_request_id': f'auto:transfer:{self.application.pk}'}
+        original = self.ok(self.staff_client.post(path, payload, format='json'))
+        self.ok(self.transfer())
+        self.assertEqual(self.ok(self.staff_client.post(path, payload, format='json')), original)
 
     def test_transfer_invalidates_pending_application_and_new_provider_can_resubmit(self):
         self.set_confirmation_rule(20, 2)
