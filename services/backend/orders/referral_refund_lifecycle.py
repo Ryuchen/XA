@@ -2,14 +2,49 @@
 from functools import wraps
 
 from django.conf import settings
-from django.db import DatabaseError
+from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework_simplejwt.exceptions import TokenError
 
+from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
+from club_accounts.tokens import account_for_claims
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS
 from .refunds import current_refund_staff
+
+
+def recheck_ordinary_receipt_staff(order, receipt, request):
+    """Revalidate the session only for the approved original principal refund."""
+    from .legacy_negotiation_wallet import supports_original_order
+
+    if (receipt.proposal.precise_basis is not None or not receipt.customer_transaction_id
+            or not 0 < receipt.refund.amount < order.amount or not supports_original_order(order)
+            or set(order.funding_allocations.values_list('kind', flat=True)) != {'PREPAID'}
+            or list(order.refund_records.values_list('pk', flat=True)[:2]) != [receipt.refund_id]
+            or not _single_pending_refund_share(receipt, receipt.refund.amount)):
+        return False
+    actor = request.account
+    try:
+        if isinstance(request.successful_authenticator, ClubAccountAuthentication):
+            current = account_for_claims(request.auth)
+            if (current.pk, current.business_cycle) != (actor.pk, actor.business_cycle):
+                raise PermissionDenied('账号状态已变化，请重新登录')
+        current_refund_staff(actor)
+    except TokenError as exc:
+        raise PermissionDenied('账号状态已变化，请重新登录') from exc
+    except (DatabaseError, InterfaceError) as exc:
+        raise ClubAccountAuthenticationUnavailable() from exc
+    return True
+
+
+def _single_pending_refund_share(receipt, amount, *, lock=False):
+    shares = receipt.shares.all()
+    if lock:
+        shares = shares.select_for_update()
+    return (not receipt.rounding_to_store_units and list(shares.values_list(
+        'pending_deduction', 'wallet_deduction', 'deposit_deduction')[:2]) == [(amount, 0, 0)])
 
 
 def _recover_signed_principal(case_id, proposal_id, request_id, request):
@@ -75,11 +110,13 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
                 verify_execution(receipt)
                 verify_termination_evidence(receipt)
             response = execution_response(receipt)
+            session_checked = legacy and recheck_ordinary_receipt_staff(order, receipt, request)
     except (SettlementError, ValueError) as exc:
         raise ValidationError('协商退款凭证待核对') from exc
     except DatabaseError as exc:
         raise WalletBookGateUnavailable() from exc
-    current_refund_staff(request.account)
+    if not session_checked:
+        current_refund_staff(request.account)
     request._request._business_audit_recorded = True
     return response
 
@@ -87,10 +124,7 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
 def _verify_legacy_principal(order, receipt, refund):
     from wallet.models import Transaction
 
-    share = list(receipt.shares.select_for_update().values(
-        'pending_deduction', 'wallet_deduction', 'deposit_deduction')[:2])
-    if (len(share) != 1 or share[0]['wallet_deduction'] or share[0]['deposit_deduction']
-            or share[0]['pending_deduction'] != refund.amount or receipt.rounding_to_store_units):
+    if not _single_pending_refund_share(receipt, refund.amount, lock=True):
         return False
     credit = receipt.customer_transaction
     payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY)[:2])
@@ -181,7 +215,10 @@ def protect_execution(method):
             return protected(self, request, *args, **kwargs)
         from .negotiation_execution import parse_execution_request
         from .points_native_transfer_refund import applies
-        current_refund_staff(request.account)
+        try:
+            current_refund_staff(request.account)
+        except (DatabaseError, InterfaceError) as exc:
+            raise ClubAccountAuthenticationUnavailable() from exc
         case = self.get_object()
         proposal_id, request_id = parse_execution_request(request.data, post=True, amount_confirmation=applies(case.order))
         def recover():

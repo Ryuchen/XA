@@ -253,7 +253,7 @@ def continuing_team(order, *, verify=False, allow_completed=False):
 
 
 @transaction.atomic
-def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, request_id):
+def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, request_id, check_replay=None):
     """Post refund and termination together, rolling both back on failure."""
     if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
         from console.payroll_event_barrier import lock_payment_refund_events
@@ -372,6 +372,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     shares = verify_execution(receipt)
     if receipt.termination_processed_at:
         verify_termination_evidence(receipt)
+        if check_replay is not None:
+            check_replay(order, receipt)
         return receipt
     accepted_at = receipt.accepted_at
     if (case.status != 'OPEN' or case.client_request_id != receipt.proposal.case_request_id

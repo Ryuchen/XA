@@ -3435,11 +3435,152 @@ class MaturedSettlementRealTest(APITestCase):
     def test_legacy_payment_new_proposal_accepts_the_switched_api_amounts(self):
         self.exercise_legacy_partial_refund_after_cutover(propose_after_cutover=True)
 
-    def open_legacy_partial_refund_case(self):
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_legacy_partial_refund_rechecks_current_staff_on_receipt(self):
+        from console.models import AdminAuditLog
+        from orders import negotiation_termination
+
+        order, payment, url, payload, receipt = self.completed_legacy_partial_refund()
+        role = self.admin.admin_membership.roles.first()
+        rows = type(role).objects.filter(pk=role.pk)
+        limited = [permission for permission in role.permissions if permission != 'order:refund']
+        verify = negotiation_termination.verify_termination_evidence
+
+        def verify_then_revoke(execution):
+            verify(execution)
+            rows.update(permissions=limited)
+
+        for send, options in ((self.client.get, {}), (self.client.post, {'format': 'json'})):
+            with self.subTest(method=send.__name__):
+                rows.update(permissions=limited)
+                self.assertEqual(send(url, payload, **options).status_code, 403)
+                rows.update(permissions=role.permissions)
+                try:
+                    with patch.object(negotiation_termination, 'verify_termination_evidence', verify_then_revoke):
+                        response = send(url, payload, **options)
+                    self.assertEqual(response.status_code, 403, response.data)
+                finally:
+                    rows.update(permissions=role.permissions)
+                self.assertEqual(self.ok(send(url, payload, **options)), receipt)
+
+        for change in ({'refund_units': 10}, {'client_request_id': 'new-staff-refund'}):
+            self.assertEqual(self.client.post(url, {**payload, **change}, format='json').status_code, 400)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('wallet_id', 'amount')),
+                         [(payment.wallet_id, -150), (payment.wallet_id, 20)])
+        self.assertEqual(AdminAuditLog.objects.filter(path=url, method='POST', status_code=200).count(), 1)
+        self.assertEqual(order.refund_records.count(), 1)
+
+    @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+                       NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
+    def test_legacy_partial_refund_rechecks_original_staff_sms_session(self):
+        from console.models import AdminAuditLog
+        from django.db import DatabaseError, InterfaceError
+        from orders import negotiation_termination
+        from stores.context import resolve_store
+        from stores.db import transaction
+        from users.models import PasswordLoginChallenge
+
+        order, payment, url, payload, receipt = self.completed_legacy_partial_refund()
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'admin:edit']
+        role.save(update_fields=['permissions'])
+        membership_url = f'/api/admin/admins/{self.admin.admin_membership.pk}/'
+        account = self.accounts[self.admin.pk]
+        old_phone, new_phone = '13800001123', '13800001124'
+        self.ok(self.client.patch(membership_url, {'phone': old_phone}, format='json'))
+        auth_url = '/api/admin/auth/password-login'
+        credentials = {'username': f'{resolve_store().slug}/{account.username}', 'password': 'pass1234'}
+        login = APIClient(HTTP_HOST='admin.esports.club')
+
+        def sms_session(phone):
+            with patch('users.password_login.send_verification_code') as send:
+                challenge = self.ok(login.post(auth_url, credentials, format='json'))['smsChallenge']
+            send.assert_called_once()
+            sent_phone, code = send.call_args.args
+            self.assertEqual(sent_phone, phone)
+            signed = self.ok(login.post(auth_url, {**credentials, 'smsChallenge': challenge, 'smsCode': code},
+                                        format='json'))
+            return APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + signed['token'])
+
+        old_session = sms_session(old_phone)
+        verify = negotiation_termination.verify_termination_evidence
+
+        def verify_then_change_phone(execution):
+            verify(execution)
+            self.ok(self.client.patch(membership_url, {'phone': new_phone}, format='json'))
+
+        receipt_routes = ((False, 'get'), (False, 'post'), (True, 'post'))
+        for book_enabled, method in receipt_routes:
+            with self.subTest(method=method, book_enabled=book_enabled), override_settings(
+                    WALLET_BOOK_WRITE_GATE_ENABLED=book_enabled), transaction.atomic():
+                options = {'format': 'json'} if method == 'post' else {}
+                with patch.object(negotiation_termination, 'verify_termination_evidence', verify_then_change_phone):
+                    denied = getattr(old_session, method)(url, payload, **options)
+                self.assertEqual(denied.status_code, 403, denied.data)
+                transaction.set_rollback(True)
+
+        self.ok(self.client.patch(membership_url, {'phone': new_phone}, format='json'))
+        self.assertEqual(old_session.get(url, payload).status_code, 401)
+        self.assertEqual(old_session.post(url, payload, format='json').status_code, 401)
+        PasswordLoginChallenge.objects.filter(account=account).update(sms_sent_at=timezone.now() - timedelta(seconds=61))
+        current_session = sms_session(new_phone)
+        self.assertEqual(self.ok(current_session.get(url, payload)), receipt)
+        self.assertEqual(self.ok(current_session.post(url, payload, format='json')), receipt)
+        for book_enabled, method in receipt_routes:
+            options = {'format': 'json'} if method == 'post' else {}
+            for error in (DatabaseError, InterfaceError):
+                with self.subTest(method=method, book_enabled=book_enabled, error=error.__name__), override_settings(
+                        WALLET_BOOK_WRITE_GATE_ENABLED=book_enabled), patch(
+                            'orders.referral_refund_lifecycle.account_for_claims', side_effect=error, create=True):
+                    unavailable = getattr(current_session, method)(url, payload, **options)
+                    self.assertEqual(unavailable.status_code, 503, unavailable.data)
+                    self.assertEqual(unavailable.data['msg'], '门店账号服务暂不可用，请稍后重试')
+                with self.subTest(method=method, book_enabled=book_enabled, fault='permissions',
+                                  error=error.__name__), override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=book_enabled), patch(
+                        'orders.referral_refund_lifecycle.current_refund_staff', side_effect=error):
+                    unavailable = getattr(current_session, method)(url, payload, **options)
+                    self.assertEqual(unavailable.status_code, 503, unavailable.data)
+                    self.assertEqual(unavailable.data['msg'], '门店账号服务暂不可用，请稍后重试')
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('wallet_id', 'amount')),
+                         [(payment.wallet_id, -150), (payment.wallet_id, 20)])
+        self.assertEqual(AdminAuditLog.objects.filter(path=url, method='POST', status_code=200).count(), 1)
+
+    def completed_legacy_partial_refund(self):
+        from orders.models import NegotiationProposal, OrderRefund
+        from .confirmation import aftersale_deadline
+
+        order, profile, payment, prefix, endpoint = self.open_legacy_partial_refund_case(aftersale_hours=1)
+        self.login(self.provider)
+        self.ok(self.client.post(prefix + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
+        order.refresh_from_db()
+        deadline = aftersale_deadline(order)
+        self.login(self.admin)
+        proposal = self.sign_legacy_partial_refund(endpoint, prefix,
+            self.legacy_partial_refund_body(profile, 20, 120, {}))
+        signed = NegotiationProposal.objects.get(pk=proposal['id'])
+        self.assertLessEqual(signed.case_opened_at, order.completed_at)
+        self.assertLess(signed.accepted_at, deadline)
+        url = endpoint + 'negotiation-execution/'
+        payload = {'proposal_id': signed.pk, 'client_request_id': 'original-staff-refund'}
+        executed_at = deadline + timedelta(seconds=1)
+        with flow.settlement_time(executed_at), patch.object(
+                OrderRefund._meta.get_field('created_at'), 'get_default', return_value=executed_at):
+            receipt = self.ok(self.client.post(url, payload, format='json'))
+        self.assertEqual(receipt['refund_units'], 20)
+        self.assertGreater(order.refund_records.get().created_at, deadline)
+        return order, payment, url, payload, receipt
+
+    def open_legacy_partial_refund_case(self, *, aftersale_hours=0):
+        from json import dumps
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=CONFIG_KEY, defaults={
-            'value': '{"aftersale_hours": 0, "income_freeze_hours": 0, "version": 1}',
+            'value': dumps({'aftersale_hours': aftersale_hours, 'income_freeze_hours': 0, 'version': 1}),
         })
         self.service.price, self.service.commission_rate = 150, 7
         self.service.save(update_fields=['price', 'commission_rate'])

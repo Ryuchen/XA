@@ -1,5 +1,6 @@
 from .points_business_access import scoped_refund_case_action, scoped_transfer_open_action, scoped_customer_aftersale_action
 from .referral_refund_lifecycle import protect_execution as protect_referral_execution
+from .referral_refund_lifecycle import recheck_ordinary_receipt_staff
 from .gift_refund_lifecycle import protect_gift_refund
 from .aftersale_open_lifecycle import protect_open
 from stores.db import transaction
@@ -1390,7 +1391,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from .settlement import SettlementError
             try:
                 receipt = execute_and_terminate(initial.pk, proposal_id, operator=request.account,
-                                               legacy_operator=request.legacy_user, request_id=request_id)
+                    legacy_operator=request.legacy_user, request_id=request_id,
+                    check_replay=lambda order, replay: recheck_ordinary_receipt_staff(order, replay, request))
             except (SettlementError, WalletAddressingError, ValueError) as exc:
                 raise serializers.ValidationError('退款资金或押金凭证待核对') from exc
             request._request._business_audit_recorded = True
@@ -1454,6 +1456,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             raise serializers.ValidationError('协商退款尚待核对')
                         from .negotiation_termination import verify_termination_evidence
                         verify_termination_evidence(receipt)
+                        recheck_ordinary_receipt_staff(order, receipt, request)
                 except (SettlementError, ValueError) as exc:
                     raise serializers.ValidationError('协商退款凭证待核对') from exc
         return execution_response(receipt)
