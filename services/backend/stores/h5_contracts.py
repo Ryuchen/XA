@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import timezone as utc_timezone
 
 from django.db import DatabaseError, InterfaceError, transaction
-from django.db.models import Q
+from django.db.models import F, Q, Sum
 from django.utils import timezone
 from django.utils.connection import ConnectionDoesNotExist
 from django.utils.dateparse import parse_datetime
@@ -264,10 +264,30 @@ def read_contract(store, contract_id):
         }
 
 
+def contract_rows(store):
+    return StoreH5Contract.objects.filter(store=store).annotate(
+        received_fen=Sum('payments__amount_fen', default=0),
+        authorization_issued_at=F('authorization__issued_at'),
+    ).order_by('-created_at', '-pk')
+
+
+def contract_summary(row, now):
+    status = 'NOT_PURCHASED'
+    if row.authorization_issued_at is not None and row.authorization_issued_at <= now:
+        status = _issued_contract_status(row, now)
+    return {**_contract_data(row, row.received_fen), 'status': status}
+
+
 def read_request(store, client_request_id):
     key = _request_id(client_request_id)
     row = StoreH5ContractRequest.objects.filter(store=store, client_request_id=key.lower()).first()
     return _request_data(store, key, row)
+
+
+def _issued_contract_status(contract, now):
+    if now < contract.starts_at:
+        return 'SCHEDULED'
+    return 'ACTIVE' if now < contract.ends_at else 'EXPIRED'
 
 
 def entitlement_for_store(store, *, now=None):
@@ -284,8 +304,8 @@ def entitlement_for_store(store, *, now=None):
         raise H5EntitlementUnavailable() from exc
     if contract is None:
         return {'status': 'NOT_PURCHASED', 'can_create_order': False, 'can_customize': False}
-    active = contract.starts_at <= now < contract.ends_at
-    status = 'ACTIVE' if active else ('SCHEDULED' if now < contract.starts_at else 'EXPIRED')
+    status = _issued_contract_status(contract, now)
+    active = status == 'ACTIVE'
     return {
         'status': status, 'starts_at': contract.starts_at.isoformat(), 'ends_at': contract.ends_at.isoformat(),
         'can_create_order': active, 'can_customize': active,

@@ -1,13 +1,18 @@
 """Independent platform routes for H5 contracts and receipt recovery."""
 
 from django.db import DatabaseError, IntegrityError, InterfaceError
+from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt import utils as jwt_utils
+from rest_framework_simplejwt.exceptions import TokenError
+
+from console.pagination import ConsolePagination
 
 from . import h5_contracts
 from .hosts import is_admin_host
 from .platform_accounts import AccountChangeError
-from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
+from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
 from .platform_permissions import platform_may
 
 
@@ -40,6 +45,22 @@ class PlatformH5ContractBase(APIView):
 
 
 class PlatformH5QuoteView(PlatformH5ContractBase):
+    def get(self, request, store_slug):
+        store = h5_contracts.platform_store(store_slug)
+        paginator = ConsolePagination()
+        page = paginator.paginate_queryset(h5_contracts.contract_rows(store), request, view=self)
+        now = timezone.now()
+        response = paginator.get_paginated_response([h5_contracts.contract_summary(row, now) for row in page])
+        try:
+            actor = account_for_token(request.auth)
+            allowed = platform_may(actor, 'stores:manage')
+            request.auth.check_exp(current_time=jwt_utils.aware_utcnow())
+        except TokenError as exc:
+            raise AccountChangeError('平台登录已失效，请重新登录', 401) from exc
+        if not allowed:
+            raise h5_contracts.H5ContractError('需要平台超级管理员权限', 403, 'PLATFORM_FORBIDDEN')
+        return response
+
     def post(self, request, store_slug):
         result, created = h5_contracts.record_quote(request.auth, store_slug, request.data)
         return Response({'code': 0, 'data': result}, status=201 if created else 200)

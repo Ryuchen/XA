@@ -1,12 +1,14 @@
 """Annual H5 contract acceptance through the platform and existing order APIs."""
 
 import hashlib
+from contextlib import ExitStack
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.conf import settings
-from django.db import DatabaseError, connections
+from django.db import DatabaseError, InterfaceError, OperationalError, connections
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -97,6 +99,172 @@ class H5AnnualContractTests(TestCase):
             tier='ULTRA', kind='INITIAL', starts_at=starts, ends_at=starts + timedelta(days=365),
             activated_at=starts, activated_by_id=1, created_by=self.staff)
 
+    def test_list_reads_one_stores_contracts_without_business_writes(self):
+        path = self.base(self.first) + '/h5-contracts'
+        self.assertEqual(self.data(self.platform.get(path)), {'list': [], 'total': 0, 'page': 1, 'page_size': 10})
+        first = self.quote(self.first)
+        second = self.quote(self.second)
+        renewal = self.quote(self.first, client_request_id='qa-renewal', contract_version=2,
+            starts_at=(self.now + timedelta(days=335)).isoformat(),
+            ends_at=(self.now + timedelta(days=700)).isoformat())
+        first_url = self.contract_url(self.first, first)
+        self.data(self.platform.post(first_url + '/receipts', self.payment('qa-part', 3_000), format='json'), 201)
+        partial_list = self.data(self.platform.get(path))
+        partial = next(row for row in partial_list['list'] if row['id'] == first['result']['contract']['id'])
+        self.assertEqual((partial['amount_received_fen'], partial['amount_remaining_fen'], partial['status']),
+                         (3_000, 7_000, 'NOT_PURCHASED'))
+        self.data(self.platform.post(first_url + '/receipts', self.payment('qa-balance', 7_000), format='json'), 201)
+        self.data(self.platform.post(self.contract_url(self.first, renewal) + '/receipts',
+                                    self.payment('qa-renewal-full', 10_000), format='json'), 201)
+        first_detail = self.data(self.platform.get(first_url))
+        self.assertCountEqual([row['amount_fen'] for row in first_detail['receipts']], [3_000, 7_000])
+        self.assertEqual(first_detail['contract']['amount_received_fen'], 10_000)
+
+        with ExitStack() as checks:
+            queries = checks.enter_context(CaptureQueriesContext(connections['default']))
+            for alias in self.databases - {'default'}:
+                checks.enter_context(self.assertNumQueries(0, using=alias))
+            page = self.data(self.platform.get(path, {'page_size': 1}))
+            next_page = self.data(self.platform.get(path, {'page_size': 1, 'page': 2}))
+            other = self.data(self.platform.get(self.base(self.second) + '/h5-contracts'))
+            missing = self.platform.get('/api/admin/platform/saas/modules/qa-missing/h5-contracts')
+            boundary = self.now + timedelta(days=335)
+            for instant, statuses in ((boundary - timedelta(microseconds=1), ['SCHEDULED', 'ACTIVE']),
+                                      (boundary, ['ACTIVE', 'EXPIRED'])):
+                with patch('stores.platform_h5_contracts.timezone.now', return_value=instant):
+                    rows = self.data(self.platform.get(path))['list']
+                self.assertEqual([(row['id'], row['status'], row['amount_received_fen']) for row in rows],
+                                 [(renewal['result']['contract']['id'], statuses[0], 10_000),
+                                  (first_detail['contract']['id'], statuses[1], 10_000)])
+        self.assertTrue(all(query['sql'].lstrip().upper().startswith(('SELECT', 'SAVEPOINT', 'RELEASE SAVEPOINT'))
+                            for query in queries), queries.captured_queries)
+        self.assertEqual(page, {'list': [{**renewal['result']['contract'], 'amount_received_fen': 10_000,
+            'amount_remaining_fen': 0, 'status': 'SCHEDULED'}], 'total': 2, 'page': 1, 'page_size': 1})
+        self.assertEqual(next_page['list'], [{**first_detail['contract'], 'status': 'ACTIVE'}])
+        self.assertEqual(other['list'], [{**second['result']['contract'], 'status': 'NOT_PURCHASED'}])
+        self.assertEqual((missing.status_code, missing.data['errorCode']), (404, 'STORE_NOT_FOUND'))
+        PlatformRoleGrant.objects.filter(pk=self.grant.pk).update(is_active=False)
+        self.assertEqual(self.platform.get(path).status_code, 401)
+
+    def test_list_discards_loaded_amounts_after_platform_authority_changes(self):
+        from .h5_contracts import contract_summary
+
+        quote = self.quote(self.first)
+        path = self.base(self.first) + '/h5-contracts'
+        url = self.contract_url(self.first, quote)
+        self.data(self.platform.post(url + '/receipts', self.payment('qa-list-changed', 3_000), format='json'), 201)
+        PlatformRoleGrant.objects.create(account=self.staff, role='FINANCE', scope_slug=self.first.slug)
+        original_page = self.data(self.platform.get(path))
+
+        def revoke_management():
+            PlatformRoleGrant.objects.filter(pk=self.grant.pk).update(is_active=False)
+
+        def invalidate_session():
+            PlatformAccount.objects.filter(pk=self.staff.pk).update(phone='13800008309')
+
+        for change, status, code in ((revoke_management, 403, 'PLATFORM_FORBIDDEN'),
+                                     (invalidate_session, 401, 'PLATFORM_AUTHORITY_CHANGED')):
+            with self.subTest(change=change.__name__), ExitStack() as checks:
+                PlatformRoleGrant.objects.filter(pk=self.grant.pk).update(is_active=True)
+                for alias in self.databases - {'default'}:
+                    checks.enter_context(self.assertNumQueries(0, using=alias))
+
+                def summarize_then_change(row, now):
+                    summary = contract_summary(row, now)
+                    self.assertEqual(summary, original_page['list'][0])
+                    change()
+                    return summary
+
+                with patch('stores.h5_contracts.contract_summary', side_effect=summarize_then_change) as summary:
+                    response = self.platform.get(path)
+                summary.assert_called_once()
+                self.assertEqual((response.status_code, response.data.get('errorCode')), (status, code))
+                self.assertNotIn('data', response.data)
+                self.assertEqual(response['Cache-Control'], 'no-store')
+
+        self.staff.refresh_from_db()
+        self.assertEqual(self.data(self.platform_client(self.staff).get(path)), original_page)
+
+    def test_list_checks_original_token_expiration_after_loading_amounts(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        from rest_framework_simplejwt.utils import datetime_from_epoch
+
+        from .h5_contracts import contract_summary
+
+        quote = self.quote(self.first)
+        path = self.base(self.first) + '/h5-contracts'
+        url = self.contract_url(self.first, quote)
+        self.data(self.platform.post(url + '/receipts', self.payment('qa-list-expiry', 3_000), format='json'), 201)
+        original_page = self.data(self.platform.get(path))
+        token = AccessToken(self.platform.defaults['HTTP_AUTHORIZATION'].removeprefix('Bearer '))
+        expires_at = datetime_from_epoch(token['exp'])
+        self.assertLess(token.current_time, expires_at)
+
+        for delivered_at, status in ((expires_at - timedelta(microseconds=1), 200), (expires_at, 401)):
+            with self.subTest(delivered_at=delivered_at), ExitStack() as checks:
+                for alias in self.databases - {'default'}:
+                    checks.enter_context(self.assertNumQueries(0, using=alias))
+                response_clock = checks.enter_context(patch('rest_framework_simplejwt.utils.aware_utcnow'))
+                response_clock.return_value = token.current_time
+
+                def summarize_then_advance(row, now):
+                    summary = contract_summary(row, now)
+                    self.assertEqual(summary['amount_received_fen'], 3_000)
+                    response_clock.return_value = delivered_at
+                    return summary
+
+                with patch('stores.h5_contracts.contract_summary', side_effect=summarize_then_advance) as summary:
+                    response = self.platform.get(path)
+                summary.assert_called_once()
+                self.assertEqual(response.status_code, status, response.data)
+                self.assertEqual(response['Cache-Control'], 'no-store')
+                if status == 200:
+                    self.assertEqual(self.data(response), original_page)
+                else:
+                    self.assertEqual(response.data['errorCode'], 'PLATFORM_AUTHORITY_CHANGED')
+                    self.assertNotIn('data', response.data)
+                    self.assertNotIn('total', response.data)
+
+    def test_list_returns_unavailable_if_read_or_final_authority_query_fails(self):
+        from .h5_contracts import contract_summary
+
+        quote = self.quote(self.first)
+        path = self.base(self.first) + '/h5-contracts'
+        url = self.contract_url(self.first, quote)
+        self.data(self.platform.post(url + '/receipts', self.payment('qa-list-outage', 3_000), format='json'), 201)
+        control = connections['default']
+        for target in (StoreH5Contract, PlatformAccount, PlatformRoleGrant):
+            for error in (OperationalError, InterfaceError):
+                with self.subTest(model=target.__name__, error=error.__name__), ExitStack() as checks:
+                    loaded, failures = [], []
+                    for alias in self.databases - {'default'}:
+                        checks.enter_context(self.assertNumQueries(0, using=alias))
+
+                    def track_summary(row, now):
+                        summary = contract_summary(row, now)
+                        loaded.append(summary['amount_received_fen'])
+                        return summary
+
+                    def fail_control_query(execute, sql, params, many, context):
+                        if (target._meta.db_table in sql and (target == StoreH5Contract or loaded)
+                                and (target != PlatformRoleGrant or 'SUPER_ADMIN' in (params or ()))):
+                            failures.append(True)
+                            raise error('isolated control database unavailable')
+                        return execute(sql, params, many, context)
+
+                    with (patch('stores.h5_contracts.contract_summary', side_effect=track_summary),
+                          control.execute_wrapper(fail_control_query)):
+                        response = self.platform.get(path)
+                    self.assertEqual((response.status_code, response.data.get('errorCode')),
+                                     (503, 'H5_CONTRACT_UNAVAILABLE'))
+                    self.assertEqual(failures, [True])
+                    self.assertEqual(loaded, [] if target == StoreH5Contract else [3_000])
+                    self.assertNotIn('data', response.data)
+                    self.assertNotIn('total', response.data)
+                    self.assertEqual(response['Cache-Control'], 'no-store')
+
+        self.assertEqual(self.data(self.platform.get(path))['list'][0]['amount_received_fen'], 3_000)
+
     def test_only_confirmed_total_can_issue_authorization(self):
         self.valid_license(self.first)
         self.assertEqual(status_for_store(self.first)['tier'], 'ULTRA')
@@ -141,8 +309,10 @@ class H5AnnualContractTests(TestCase):
         PlatformRoleGrant.objects.create(account=finance, role='FINANCE', scope_slug='*')
         quotes = self.base(self.first) + '/h5-contracts'
         self.assertEqual(self.platform_client(finance).post(quotes, self.quote_body(), format='json').status_code, 403)
+        self.assertEqual(self.platform_client(finance).get(quotes).status_code, 403)
         self.assertEqual(self.platform_client(self.staff, host='sl.esports.club').post(
             quotes, self.quote_body(), format='json').status_code, 403)
+        self.assertEqual(self.platform_client(self.staff, host='sl.esports.club').get(quotes).status_code, 403)
         self.assertEqual(APIClient(HTTP_HOST='admin.esports.club').post(quotes, self.quote_body(), format='json').status_code, 401)
         self.assertFalse(StoreH5Contract.objects.exists())
 
