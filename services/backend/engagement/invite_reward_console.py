@@ -16,9 +16,12 @@ from wallet.models import IdempotencyKey, Transaction
 from wallet.money import COIN_HUNDREDTHS, coin_amount_limit
 from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key
+from wallet.store_card_payment import StoreCardOrderPayment
 
 from .db_conflict import api_lock_conflict
-from .invite_reward import PAYMENT_CUTOFF, RULE_SCOPE as SCOPE, InviteRewardConflict, rule_data
+from .invite_reward import (
+    CARD_PAYMENT_CUTOFF, PAYMENT_CUTOFF, RULE_SCOPE as SCOPE, InviteRewardConflict, _published_cutoffs, rule_data,
+)
 from .models import ClubOperationConfig, InviteRewardRuleVersion
 from .services import config
 
@@ -83,16 +86,11 @@ class InviteRewardRuleView(APIView):
         requests = IdempotencyKey.objects.filter(account=current_actor, request_id=key)
         previous = requests.select_for_update().first()
         if previous is not None:
-            rule = InviteRewardRuleVersion.objects.filter(request=previous).first()
-            data = rule_data(rule)
-            saved = previous.response.copy() if isinstance(previous.response, dict) else {}
-            if PAYMENT_CUTOFF in saved:
-                cutoff = saved.pop(PAYMENT_CUTOFF)
-                if type(cutoff) is not int or cutoff < 0:
-                    raise InviteRewardConflict('原配置生效时的流水待核对')
+            rule = InviteRewardRuleVersion.objects.select_related('request').filter(request=previous).first()
             if (previous.scope != SCOPE or previous.request_fingerprint != fingerprint
-                    or rule is None or saved != data):
+                    or rule is None or _published_cutoffs(rule) is None):
                 raise InviteRewardConflict('操作编号已使用或原配置回执待核对')
+            data = rule_data(rule)
             request._request._business_audit_recorded = True
             return Response({'code': 0, 'data': {**data, 'client_request_id': key, 'replayed': True}})
 
@@ -112,17 +110,19 @@ class InviteRewardRuleView(APIView):
         receipt = requests.get()
         rule = InviteRewardRuleVersion.objects.create(request=receipt, effective_at=now, **requested)
         data = rule_data(rule)
-        # All eligible main-wallet payments take this store's operation-config lock
-        # before inserting PAY. The committed ledger boundary also disambiguates equal clocks.
-        cutoff = Transaction.objects.order_by('-pk').values_list('pk', flat=True).first() or 0
+        # Both payment channels hold the operation-config lock through their original debit.
+        cutoffs = {
+            PAYMENT_CUTOFF: Transaction.objects.order_by('-pk').values_list('pk', flat=True).first() or 0,
+            CARD_PAYMENT_CUTOFF: StoreCardOrderPayment.objects.order_by('-pk').values_list('pk', flat=True).first() or 0,
+        }
         receipt.request_fingerprint = fingerprint
-        receipt.response = {**data, PAYMENT_CUTOFF: cutoff}
+        receipt.response = {**data, **cutoffs}
         receipt.save(update_fields=['request_fingerprint', 'response'])
         AdminAuditLog.objects.create(
             operator=request.legacy_user, operator_account=current_actor,
             operator_name=(current_actor.nickname or current_actor.username)[:150],
             method='PUT', path=request.path, resource='invite-reward-rule', object_id=str(rule.pk), status_code=200,
-            request_body={'client_request_id': key, 'before': rule_data(current), 'after': data, PAYMENT_CUTOFF: cutoff},
+            request_body={'client_request_id': key, 'before': rule_data(current), 'after': data, **cutoffs},
         )
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': {**data, 'client_request_id': key, 'replayed': False}})

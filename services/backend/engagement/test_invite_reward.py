@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import close_old_connections, connection, connections, transaction
+from django.db import IntegrityError, close_old_connections, connection, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
@@ -16,18 +16,24 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from console.test_invite_attribution_lookup import LookupFixture
 from console.invite_referral_binding import AUDIT_RESOURCE
 from console.models import AdminAuditLog
-from console.test_invite_referral_binding import ADMIN_HOST, FIRST_HOST, SECOND_HOST, _client, _staff, _store
+from console.test_invite_referral_binding import (
+    ADMIN_HOST, FIRST_HOST, SECOND_HOST, SHARE_URL, _boss, _client, _legacy, _payload, _profile, _staff, _store,
+)
 from orders.models import Order
 from orders.tests.factories import make_provider, make_service
 from orders.tests.test_direct_payment_fee_contract import FeeFixture
-from orders.tests.test_release_flow import screenshot
+from orders.tests import test_store_card_order_payment as card_fixture
+from orders.tests.test_release_flow import screenshot, settlement_time
 from stores.context import store_context
 from support.models import SupportContactCard
 from wallet.models import IdempotencyKey, ProviderReport, SystemConfig, Transaction
 from wallet.services import claim_idempotency_key, get_wallet
+from wallet.test_store_card_issuance import StoreCardIssuanceFixtures, store_card_test_settings
 
 from .confirmation import aftersale_deadline, process_order
-from .invite_reward import PAYMENT_CUTOFF, POINT_KIND, InviteRewardConflict, _payment_candidates, award_invite_reward
+from .invite_reward import (
+    CARD_PAYMENT_CUTOFF, PAYMENT_CUTOFF, POINT_KIND, InviteRewardConflict, _payment_candidates, award_invite_reward,
+)
 from .models import InviteRewardReceipt, InviteRewardRuleVersion, MemberProfile, PointFundingLot, PointLedger, RetirementAudit
 from .tasks import award_invite_rewards
 
@@ -587,6 +593,48 @@ class InviteRewardTests(LookupFixture, TransactionTestCase):
             self.assertFalse(InviteRewardReceipt.objects.exists())
             self.assertFalse(PointLedger.objects.filter(kind=POINT_KIND).exists())
 
+    def test_rule_replay_requires_matching_original_watermarks_and_audit(self):
+        sample = self.invite()
+        version = self.configure(sample)
+        payload = {'expected_version': 0, 'minimum_net_coin_hundredths': 9000,
+                   'reward_point_hundredths': 250, 'client_request_id': 'config-one'}
+        original = self.result(sample.editor.put(RULE_URL, payload, format='json'))
+        self.assertTrue(original['replayed'])
+        self.assertEqual(original['version'], version)
+        with store_context(sample.store):
+            request = InviteRewardRuleVersion.objects.get(pk=version).request
+            audit = AdminAuditLog.objects.get(resource='invite-reward-rule', object_id=str(version), method='PUT')
+            saved_response, saved_audit = request.response, audit.request_body
+            legacy_response, legacy_audit = saved_response.copy(), saved_audit.copy()
+            del legacy_response[CARD_PAYMENT_CUTOFF]
+            del legacy_audit[CARD_PAYMENT_CUTOFF]
+
+        for label, receipt_data, audit_data, expected_status in (
+            ('legacy wallet publication', legacy_response, legacy_audit, 200),
+            ('missing card watermark in receipt', legacy_response, saved_audit, 409),
+            ('missing card watermark in audit', saved_response, legacy_audit, 409),
+            ('different card watermark in audit', saved_response,
+             {**saved_audit, CARD_PAYMENT_CUTOFF: saved_response[CARD_PAYMENT_CUTOFF] + 1}, 409),
+        ):
+            with self.subTest(label=label):
+                with store_context(sample.store):
+                    IdempotencyKey.objects.filter(pk=request.pk).update(response=receipt_data)
+                    AdminAuditLog.objects.filter(pk=audit.pk).update(request_body=audit_data)
+                    models = (InviteRewardRuleVersion, IdempotencyKey, AdminAuditLog, InviteRewardReceipt, PointLedger)
+                    counts = [model.objects.count() for model in models]
+
+                replay = sample.editor.put(RULE_URL, payload, format='json')
+                self.assertEqual(replay.status_code, expected_status, replay.data)
+                if expected_status == 200:
+                    self.assertEqual(self.result(replay), original)
+
+                with store_context(sample.store):
+                    self.assertEqual([model.objects.count() for model in models], counts)
+                    request.refresh_from_db()
+                    audit.refresh_from_db()
+                    self.assertEqual(request.response, receipt_data)
+                    self.assertEqual(audit.request_body, audit_data)
+
     def test_store_license_blocks_new_award_and_config_but_allows_original_config_replay(self):
         sample = self.invite()
         version = self.configure(sample)
@@ -663,3 +711,211 @@ class InviteRewardChannelOrderingTests(FeeFixture, TestCase):
         self.assertEqual(candidates(), [(paid.paid_at, None)])
         self.assertEqual(candidates(intent.created_at), [(paid.paid_at, None)])
         self.assertEqual(candidates(paid.paid_at + timedelta(microseconds=1)), [])
+
+
+@skipUnless(settings.ISOLATED_CONTROL_PLANE, 'Requires two isolated store databases')
+@store_card_test_settings
+@override_settings(
+    ALLOWED_HOSTS=[ADMIN_HOST, FIRST_HOST, SECOND_HOST],
+    LOGIN_OTP_REQUIRED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, BROADCAST_ENABLED=False,
+    REQUIRE_ORDER_EVIDENCE_IMAGES=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+    ORDER_PLATFORM_SERVICE_FEE_ENABLED=False, WALLET_HUNDREDTHS_API_ENABLED=False,
+)
+class InviteRewardCardTests(StoreCardIssuanceFixtures, TransactionTestCase):
+    reset_sequences = True
+    prepare_card_order_owner = card_fixture.StoreCardOrderPaymentTest.prepare_card_order_owner
+    payload = card_fixture.StoreCardOrderPaymentTest.payload
+    boss_http = card_fixture.StoreCardOrderPaymentTest.boss_http
+    staff_http = card_fixture.StoreCardOrderPaymentTest.staff_http
+    complete_and_approve = card_fixture.StoreCardOrderPaymentTest.complete_and_approve
+    approve_fulfilled_order = card_fixture.StoreCardOrderPaymentTest.approve_fulfilled_order
+    configure_reward = InviteRewardTests.configure
+    result = InviteRewardTests.result
+
+    def setUp(self):
+        super().setUp()
+        self.set_feature_mode('FULL')
+
+    def register(self):
+        self.prepare_card_order_owner()
+        with store_context(self.store):
+            inviter = _boss('card-sharing-boss')
+            _legacy(inviter)
+            operator, _, _ = _staff('user:view', 'user:edit')
+            editor, _, _ = _staff('engagement:view', 'engagement:edit')
+            sharer = _client(inviter, SECOND_HOST if self.store.slug == 'xinan' else FIRST_HOST)
+        code = self.result(sharer.get(SHARE_URL))['invite_code']
+        invite = self.result(operator.patch(_profile(self.account), _payload(code), format='json'))
+        return SimpleNamespace(editor=editor, inviter=inviter, reference_id=invite['reference_id'])
+
+    def checkout(self, key, *, card=True):
+        payload = self.payload(client_request_id=key)
+        if not card:
+            payload.pop('card_id')
+            with store_context(self.store):
+                legacy = make_provider(deposit_mode='CASH', deposit_paid=40000)
+                provider = get_or_create_account_for_legacy_user(legacy)
+                profile = legacy.escort_profile
+                profile.account = provider
+                profile.save(update_fields=['account'])
+            payload['provider_id'] = provider.pk
+        path = card_fixture.CARD_PATH if card else card_fixture.ORDER_PATH
+        result = self.result(self.boss_http().post(path, payload, format='json'))
+        with store_context(self.store):
+            order = Order.objects.get(pk=result['id'])
+            self.assertIsNotNone(order.inviter_account_id)
+            return order
+
+    def finish(self, order, at):
+        with store_context(self.store):
+            provider = order.provider_account
+        with patch.object(self, 'provider', provider), patch('django.utils.timezone.now', return_value=at):
+            self.complete_and_approve(order)
+        with store_context(self.store):
+            order.refresh_from_db()
+            ready = max(aftersale_deadline(order), order.consumption_ready_at or order.completed_at)
+            with settlement_time(ready):
+                process_order(order.pk)
+            order.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+        return ready + timedelta(seconds=1)
+
+    def remove_card_cutoff(self, rule):
+        audit = AdminAuditLog.objects.get(resource='invite-reward-rule', object_id=str(rule.pk))
+        for row, field in ((rule.request, 'response'), (audit, 'request_body')):
+            historical = getattr(row, field).copy()
+            historical.pop('last_store_card_order_payment_id')
+            type(row).objects.filter(pk=row.pk).update(**{field: historical})
+
+    def test_paid_card_waits_then_wins_with_original_same_clock_rule(self):
+        sample = self.register()
+        old = self.configure_reward(sample, minimum=10000)
+        equal_time = timezone.now() + timedelta(seconds=1)
+        with patch('django.utils.timezone.now', return_value=equal_time):
+            card = self.checkout('card-paid-first')
+            newer = self.configure_reward(sample, old, points=500, key='same-time-version')
+        with patch('django.utils.timezone.now', return_value=equal_time + timedelta(seconds=1)):
+            wallet = self.checkout('ordinary-wallet-second', card=False)
+        due = self.finish(wallet, equal_time + timedelta(seconds=2))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            waiting = award_invite_reward(sample.reference_id, 'original-award')
+            self.assertEqual((waiting.state, waiting.order_id), ('WAITING', card.pk))
+            self.assertFalse(InviteRewardReceipt.objects.exists())
+        due = max(due, self.finish(card, equal_time + timedelta(seconds=3)))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            payment = card.store_card_payment
+            rule = InviteRewardRuleVersion.objects.get(pk=newer)
+            self.assertEqual(payment.created_at, rule.effective_at)
+            self.assertEqual(rule.request.response['last_store_card_order_payment_id'], payment.pk)
+            replayed_rule = self.result(sample.editor.put(RULE_URL, {
+                'expected_version': old, 'minimum_net_coin_hundredths': 9000,
+                'reward_point_hundredths': 500, 'client_request_id': 'same-time-version',
+            }, format='json'))
+            self.assertTrue(replayed_rule['replayed'])
+            self.assertNotIn('last_store_card_order_payment_id', replayed_rule)
+            audit = AdminAuditLog.objects.get(resource='invite-reward-rule', object_id=str(rule.pk))
+            using = self.store.database_alias
+            with transaction.atomic(using=using):
+                # Old rule receipts cannot establish which side of an equal clock the card was paid on.
+                self.remove_card_cutoff(rule)
+                blocked = award_invite_reward(sample.reference_id, 'original-award')
+                self.assertEqual(blocked.state, 'REVIEW')
+                transaction.set_rollback(True, using=using)
+            with transaction.atomic(using=using):
+                AdminAuditLog.objects.filter(pk=audit.pk).update(
+                    request_body={**audit.request_body, 'last_store_card_order_payment_id': payment.pk - 1})
+                blocked = award_invite_reward(sample.reference_id, 'original-award')
+                self.assertEqual(blocked.state, 'REVIEW')
+                transaction.set_rollback(True, using=using)
+            with transaction.atomic(using=using):
+                IdempotencyKey.objects.filter(pk=payment.request_id).update(response=None)
+                blocked = award_invite_reward(sample.reference_id, 'original-award')
+                self.assertEqual((blocked.state, blocked.order_id), ('REVIEW', card.pk))
+                self.assertFalse(InviteRewardReceipt.objects.exists())
+                transaction.set_rollback(True, using=using)
+            awarded = award_invite_reward(sample.reference_id, 'original-award')
+            self.assertEqual((awarded.state, awarded.order_id), ('AWARDED', card.pk))
+            receipt = awarded.receipt
+            self.assertEqual((receipt.payment_id, receipt.card_payment_id, receipt.rule_id, receipt.ledger.amount),
+                             (None, payment.pk, old, 250))
+            self.assertEqual((receipt.paid_coin_hundredths, receipt.refunded_coin_hundredths, receipt.refund_ids),
+                             (10000, 0, []))
+            self.assertFalse(card.transactions.filter(tx_type='PAY').exists())
+            self.assertEqual(InviteRewardReceipt.objects.count(), 1)
+            wallet_id = wallet.transactions.get(tx_type='PAY').pk
+            for invalid in ({'card_payment_id': None}, {'payment_id': wallet_id}):
+                with self.assertRaises(IntegrityError), transaction.atomic(using=using):
+                    InviteRewardReceipt.objects.filter(pk=receipt.pk).update(**invalid)
+            with transaction.atomic(using=using):
+                IdempotencyKey.objects.filter(pk=payment.request_id).update(response=None)
+                replay = award_invite_reward(sample.reference_id, 'original-award')
+                self.assertEqual((replay.state, replay.receipt.pk, replay.receipt.ledger_id),
+                                 ('REPLAYED', receipt.pk, receipt.ledger_id))
+                transaction.set_rollback(True, using=using)
+            with self.assertRaises(InviteRewardConflict):
+                award_invite_reward(sample.reference_id, 'different-award')
+            self.assertEqual(MemberProfile.objects.get(account=sample.inviter).points_balance, 250)
+
+    def test_closed_card_below_threshold_or_returned_advances_to_wallet_in_its_store(self):
+        stores = ((self.store, False), (self.make_store('xinan', 'store_b'), True))
+        local_ids = []
+        for store, returned in stores:
+            with self.subTest(store=store.slug), patch.object(self, 'store', store):
+                sample = self.register()
+                old = self.configure_reward(sample, minimum=10001)
+                card = self.checkout('card-paid-first')
+                newer = self.configure_reward(sample, old, minimum=10000, points=800 if returned else 500, key='wallet-rule')
+                wallet = self.checkout('ordinary-wallet-second', card=False)
+                refund_ids = []
+                due = self.finish(wallet, timezone.now())
+                if returned:
+                    staff = self.staff_http(['order:view', 'order:refund'])
+                    base = f'/api/admin/orders/{card.pk}/'
+                    preview = self.result(staff.get(base + 'refund-preview/'))
+                    self.result(staff.post(base + 'refund/', {
+                        'reason': '隔离验收开工前全退', 'client_request_id': 'original-card-return',
+                        'plan_token': preview['plan_token'],
+                    }, format='json'))
+                    with store_context(store):
+                        refund_ids.append(card.refund_records.get(client_request_id='original-card-return').pk)
+                else:
+                    due = max(due, self.finish(card, timezone.now()))
+                with store_context(store), patch('django.utils.timezone.now', return_value=due):
+                    self.card.refresh_from_db()
+                    remaining = self.card.principal_hundredths
+                    if not returned:
+                        self.remove_card_cutoff(InviteRewardRuleVersion.objects.get(pk=old))
+                    result = award_invite_reward(sample.reference_id, 'same-local-award')
+                    self.assertEqual((result.state, result.order_id), ('AWARDED', wallet.pk))
+                    receipt = result.receipt
+                    original = card.store_card_payment
+                    self.assertEqual((receipt.payment.order_id, receipt.card_payment_id, receipt.rule_id, receipt.ledger.amount),
+                                     (wallet.pk, None, newer, 800 if returned else 500))
+                    self.assertEqual(receipt.earlier_payments, [{
+                        'order_id': card.pk, 'card_payment_id': original.pk, 'rule_id': old,
+                        'paid_coin_hundredths': 10000, 'refunded_coin_hundredths': 10000 if returned else 0,
+                        'refund_ids': refund_ids, 'reason': 'FULLY_REFUNDED_CANCELLATION' if returned else 'BELOW_MINIMUM',
+                    }])
+                    self.card.refresh_from_db()
+                    self.assertEqual(self.card.principal_hundredths, remaining)
+                    self.assertEqual(InviteRewardReceipt.objects.count(), 1)
+                    self.assertEqual(MemberProfile.objects.get(account=sample.inviter).points_balance, 800 if returned else 500)
+                    local_ids.append((card.pk, original.pk, sample.reference_id))
+        self.assertEqual(len(local_ids), 2)
+        self.assertEqual(local_ids[0], local_ids[1])
+
+    def test_equal_card_and_wallet_clocks_do_not_use_unrelated_row_ids(self):
+        sample = self.register()
+        self.configure_reward(sample)
+        paid_at = timezone.now() + timedelta(seconds=1)
+        with patch('django.utils.timezone.now', return_value=paid_at):
+            card = self.checkout('same-clock-card')
+            wallet = self.checkout('same-clock-wallet', card=False)
+        after = paid_at + timedelta(seconds=1)
+        due = max(self.finish(card, after), self.finish(wallet, after))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            self.assertEqual(card.store_card_payment.created_at, wallet.transactions.get(tx_type='PAY').created_at)
+            result = award_invite_reward(sample.reference_id, 'same-clock-ambiguous')
+            self.assertEqual(result.state, 'REVIEW')
+            self.assertFalse(InviteRewardReceipt.objects.exists())
+            self.assertFalse(PointLedger.objects.filter(kind=POINT_KIND).exists())

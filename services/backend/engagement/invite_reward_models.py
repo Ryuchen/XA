@@ -23,7 +23,10 @@ class InviteRewardReceipt(models.Model):
     invitation = models.OneToOneField('wallet.IdempotencyKey', on_delete=models.PROTECT, related_name='invite_reward')
     request = models.OneToOneField('wallet.IdempotencyKey', on_delete=models.PROTECT, related_name='+')
     rule = models.ForeignKey(InviteRewardRuleVersion, on_delete=models.PROTECT)
-    payment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
+    payment = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, related_name='+', null=True)
+    card_payment = models.OneToOneField(
+        'wallet.StoreCardOrderPayment', on_delete=models.PROTECT, related_name='+', null=True,
+    )
     ledger = models.OneToOneField('engagement.PointLedger', on_delete=models.PROTECT, related_name='+')
     buyer_business_cycle = models.PositiveIntegerField()
     inviter_business_cycle = models.PositiveIntegerField()
@@ -39,5 +42,10 @@ class InviteRewardReceipt(models.Model):
                 condition=models.Q(paid_coin_hundredths__gt=0,
                                    refunded_coin_hundredths__lte=models.F('paid_coin_hundredths')),
                 name='invite_reward_original_amounts',
+            ),
+            models.CheckConstraint(
+                condition=(models.Q(payment__isnull=False, card_payment__isnull=True)
+                           | models.Q(payment__isnull=True, card_payment__isnull=False)),
+                name='invite_reward_one_original_payment',
             ),
         ]

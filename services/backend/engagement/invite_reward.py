@@ -13,6 +13,7 @@ from console.invite_referral_binding import AUDIT_RESOURCE, SCOPE as INVITATION_
 from console.models import AdminAuditLog
 from orders.direct_payment_models import DirectPaymentIntent
 from orders.direct_payment_quote import quote_matches_intent
+from orders.financial_lock import lock_existing_order_money
 from orders.grab_refunded_facts import verified_coin_refund
 from orders.models import Order, OrderPlatformSubsidy
 from orders.ordinary_refund_receipt_evidence import verified_shares
@@ -27,6 +28,9 @@ from wallet.models import IdempotencyKey, Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.receipts import fingerprint_for
 from wallet.services import MAX_REQUEST_ID_LENGTH, claim_idempotency_key
+from wallet.store_card_payment import (
+    StoreCardOrderPayment, is_card_principal_order, verified_original_card_payment, verify_order_card_return,
+)
 
 from .confirmation import aftersale_deadline, settlement_ready
 from .default_funding_refunds import verified_sources, verify_default_principal_posting
@@ -35,11 +39,13 @@ from .invite_codes import SOURCE_VERSION, active_boss
 from .models import InviteRewardReceipt, InviteRewardRuleVersion, PointLedger, RetirementAudit
 from .selected_funding_precision import original_paid_rows, uses_precise_funding
 from .services import change_points, locked_profile
+from .store_card_confirmation import settled_card_payment
 
 
 SCOPE = 'engagement.invite-reward'
 POINT_KIND = 'INVITE_REWARD'
 PAYMENT_CUTOFF = 'last_wallet_transaction_id'
+CARD_PAYMENT_CUTOFF = 'last_store_card_order_payment_id'
 RULE_SCOPE = 'engagement.invite-reward-rule'
 
 
@@ -124,6 +130,17 @@ def _payment_candidates(orders, *, registered_at=None):
                 if registered_at is not None and paid_at < registered_at:
                     continue
             candidates.append((paid_at, 0, order, None))
+            continue
+        if is_card_principal_order(order):
+            try:
+                card_payment = verified_original_card_payment(order)
+                if card_payment.created_at < max(order.created_at, card_payment.request.created_at):
+                    raise ValueError('原卡扣款时间待核对')
+            except ValueError:
+                candidates.append((order.created_at, 0, order, None))
+            else:
+                if registered_at is None or card_payment.created_at >= registered_at:
+                    candidates.append((card_payment.created_at, card_payment.pk, order, card_payment))
             continue
         if (not rows and order.payment_status == Order.PaymentStatus.UNPAID
                 and order.funding_terms is None and not order.refunded_at
@@ -228,6 +245,51 @@ def _wallet_amounts(order, payment, as_of):
         return None
 
 
+def _card_amounts(order, payment, as_of):
+    if (payment.created_at > as_of or order.amount != order.original_amount
+            or getattr(order, 'direct_payment', None) is not None
+            or order.addon_intents.filter(payment__isnull=False).exists()
+            or order.status_logs.filter(action='TRANSFER').exists() or order.prestart_handoffs.exists()):
+        return None
+    paid = payment.debited_hundredths
+    refunds = list(order.refund_records.order_by('pk')[:2])
+    if order.payment_status == Order.PaymentStatus.PAID:
+        if (refunds or order.refunded_at or hasattr(payment, 'principal_return')
+                or order.transactions.filter(tx_type='REFUND').exists()):
+            return None
+        return paid, 0, ()
+    if len(refunds) != 1 or not order.cancelled_at or order.in_service_at or order.completed_at:
+        return None
+    refund = refunds[0]
+    if not (payment.created_at <= order.cancelled_at <= as_of and payment.created_at <= refund.created_at <= as_of):
+        return None
+    try:
+        returned = verify_order_card_return(refund, order)
+    except ValueError:
+        return None
+    return paid, returned.returned_hundredths, (refund.pk,)
+
+
+def _card_settlement_verified(order, payment, as_of):
+    if not payment.created_at <= order.completed_at <= order.settled_at <= as_of:
+        return False
+    try:
+        if settled_card_payment(order, new_benefit=True).pk != payment.pk:
+            return False
+    except SettlementError:
+        return False
+
+    # Sales are settled independently of whether that order earned VIP growth.
+    sale = getattr(order, 'consumption_confirmation', None)
+    if sale is None:
+        return order.consumption_confirmed_at is None
+    return (sale.account_id == order.customer_account_id and sale.business_cycle == order.business_cycle
+            and sale.amount == order.amount and not sale.refunded_amount
+            and sale.reversed_at is None and sale.reversed_by_refund_id is None
+            and sale.confirmed_at == order.consumption_confirmed_at
+            and order.settled_at <= sale.confirmed_at <= as_of)
+
+
 def _retired_cycle_cutoff(buyer, buyer_cycle, registered_at, now):
     if buyer.account_type != ClubAccount.AccountType.BOSS or buyer.business_cycle <= buyer_cycle:
         return None
@@ -280,39 +342,46 @@ def rule_data(rule):
             'reward_point_hundredths': rule.reward_point_hundredths}
 
 
-def _published_cutoff(version):
+def _published_cutoffs(version):
     request = version.request
     data = request.response
     if request.scope != RULE_SCOPE or not isinstance(data, dict):
-        return None
-    cutoff = data.get(PAYMENT_CUTOFF)
-    if type(cutoff) is not int or cutoff < 0:
         return None
     audit = list(AdminAuditLog.objects.filter(
         resource='invite-reward-rule', object_id=str(version.pk), method='PUT',
         status_code=200, operator_account_id=request.account_id,
     ).values_list('request_body', flat=True)[:2])
     saved = rule_data(version)
-    if (data != {**saved, PAYMENT_CUTOFF: cutoff} or len(audit) != 1 or not isinstance(audit[0], dict)
-            or audit[0].get('client_request_id') != request.request_id or audit[0].get('after') != saved
-            or type(audit[0].get(PAYMENT_CUTOFF)) is not int or audit[0][PAYMENT_CUTOFF] != cutoff):
+    if (len(audit) != 1 or not isinstance(audit[0], dict)
+            or audit[0].get('client_request_id') != request.request_id or audit[0].get('after') != saved):
         return None
-    return cutoff
+    cutoffs = {}
+    for key in (PAYMENT_CUTOFF, CARD_PAYMENT_CUTOFF):
+        if key == CARD_PAYMENT_CUTOFF and key not in data and key not in audit[0]:
+            continue  # Historical versions have only a wallet boundary.
+        cutoff = data.get(key)
+        if (type(cutoff) is not int or cutoff < 0
+                or type(audit[0].get(key)) is not int or audit[0][key] != cutoff):
+            return None
+        cutoffs[key] = cutoff
+    return cutoffs if data == {**saved, **cutoffs} else None
 
 
 def _existing_grant(invitation_id, request_id):
     receipt = InviteRewardReceipt.objects.filter(invitation_id=invitation_id).select_related(
-        'request', 'rule', 'ledger', 'payment',
+        'request', 'rule', 'ledger', 'payment', 'card_payment',
     ).first()
     if receipt is None:
         return None
     ledger, request = receipt.ledger, receipt.request
-    if (request.request_id != request_id or request.scope != SCOPE
+    payment = receipt.payment if receipt.payment_id is not None else receipt.card_payment
+    if ((receipt.payment_id is None) == (receipt.card_payment_id is None)
+            or request.request_id != request_id or request.scope != SCOPE
             or request.request_fingerprint != _grant_fingerprint(invitation_id)
             or request.response != {'receipt_id': receipt.pk, 'ledger_id': receipt.ledger_id}
             or request.account_id != ledger.account_id or ledger.kind != POINT_KIND
             or ledger.event_key != f'invite-reward:{invitation_id}'
-            or ledger.order_id != receipt.payment.order_id or ledger.amount != receipt.rule.reward_point_hundredths):
+            or ledger.order_id != payment.order_id or ledger.amount != receipt.rule.reward_point_hundredths):
         raise InviteRewardConflict()
     return InviteRewardDecision('REPLAYED', ledger.order_id, receipt)
 
@@ -340,7 +409,12 @@ def award_invite_reward(invitation_id, request_id):
         customer_account_id=buyer_id, business_cycle=buyer_cycle,
         amount__gt=0, is_gift_snapshot=False, source_order_id__isnull=True,
     )
-    orders = list(candidates.select_for_update().order_by('pk').prefetch_related('direct_payment'))
+    orders = list(candidates.select_for_update().order_by('pk').prefetch_related('direct_payment', 'store_card_payment'))
+    if first_card := next((order for order in orders if is_card_principal_order(order)), None):
+        try:
+            lock_existing_order_money()
+        except SettlementError:
+            return InviteRewardDecision('REVIEW', first_card.pk)
     accounts = {row.pk: row for row in ClubAccount.objects.select_for_update().filter(
         pk__in=[buyer_id, inviter_id],
     ).order_by('pk')}
@@ -365,11 +439,19 @@ def award_invite_reward(invitation_id, request_id):
     versions = InviteRewardRuleVersion.objects.select_related('request').order_by('-pk')
     cutoffs = {}
     earlier_payments = []
-    for _, _, order, payment in _payment_candidates(orders, registered_at=registered_at):
+    payments = _payment_candidates(orders, registered_at=registered_at)
+    card_times = {at for at, _, _, payment in payments if isinstance(payment, StoreCardOrderPayment)}
+    wallet_times = {at for at, _, _, payment in payments if isinstance(payment, Transaction)}
+    ambiguous_times = card_times & wallet_times
+    for paid_at, _, order, payment in payments:
+        card = isinstance(payment, StoreCardOrderPayment)
+        if paid_at in ambiguous_times or (card and paid_at == registered_at):
+            return InviteRewardDecision('REVIEW', order.pk)
         before_binding = order.created_at < registered_at and not order.inviter_id and not order.inviter_account_id
         if not before_binding and order.inviter_account_id != inviter_id:
             return InviteRewardDecision('REVIEW', order.pk)
-        amounts = _wallet_amounts(order, payment, retired_at or as_of)
+        cutoff_at = retired_at or as_of
+        amounts = _card_amounts(order, payment, cutoff_at) if card else _wallet_amounts(order, payment, cutoff_at)
         if amounts is None:
             return InviteRewardDecision('REVIEW', order.pk)
         paid, refunded, refund_ids = amounts
@@ -383,14 +465,25 @@ def award_invite_reward(invitation_id, request_id):
                          (completed_and_closed or (not order.completed_at and not order.aftersales.filter(status='OPEN').exists())))
             if not cancelled and (order.status != Order.Status.COMPLETED or not completed_and_closed):
                 return InviteRewardDecision('WAITING', order.pk)
+        if card and not cancelled:
+            if not order.settled_at:
+                return InviteRewardDecision('WAITING', order.pk)
+            if not _card_settlement_verified(order, payment, cutoff_at):
+                return InviteRewardDecision('REVIEW', order.pk)
         rule = None
         for version in versions:
             if version.pk not in cutoffs:
-                cutoffs[version.pk] = _published_cutoff(version)
-            cutoff = cutoffs[version.pk]
-            if cutoff is None:
+                cutoffs[version.pk] = _published_cutoffs(version)
+            published = cutoffs[version.pk]
+            if published is None:
                 return InviteRewardDecision('REVIEW', order.pk)
-            if payment.pk > cutoff:
+            if card and CARD_PAYMENT_CUTOFF not in published:
+                if paid_at == version.effective_at:
+                    return InviteRewardDecision('REVIEW', order.pk)
+                applies = paid_at > version.effective_at
+            else:
+                applies = payment.pk > published[CARD_PAYMENT_CUTOFF if card else PAYMENT_CUTOFF]
+            if applies:
                 rule = version
                 break
         reason = None
@@ -402,7 +495,8 @@ def award_invite_reward(invitation_id, request_id):
             reason = 'BELOW_MINIMUM'
         if reason:
             earlier_payments.append({
-                'order_id': order.pk, 'payment_id': payment.pk, 'rule_id': rule.pk if rule else None,
+                'order_id': order.pk, ('card_payment_id' if card else 'payment_id'): payment.pk,
+                'rule_id': rule.pk if rule else None,
                 'paid_coin_hundredths': paid, 'refunded_coin_hundredths': refunded,
                 'refund_ids': list(refund_ids), 'reason': reason,
             })
@@ -421,7 +515,8 @@ def award_invite_reward(invitation_id, request_id):
         ledger = change_points(locked_profile(inviter), rule.reward_point_hundredths, event_key,
                                POINT_KIND, '邀请好友首笔订单奖励', order=order)
         receipt = InviteRewardReceipt.objects.create(
-            invitation=invitation, request=request, rule=rule, payment=payment, ledger=ledger,
+            invitation=invitation, request=request, rule=rule, ledger=ledger,
+            payment=None if card else payment, card_payment=payment if card else None,
             buyer_business_cycle=buyer_cycle, inviter_business_cycle=inviter_cycle,
             paid_coin_hundredths=paid, refunded_coin_hundredths=refunded, refund_ids=list(refund_ids),
             earlier_payments=earlier_payments,
