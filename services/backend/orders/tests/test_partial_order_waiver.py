@@ -8,6 +8,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from console.payroll_refund_performance import monthly_payment_refund_events
 from engagement.confirmation import aftersale_deadline, process_order
 from engagement.models import DefaultPaymentSource
+from orders.main_order_waiver import PERMISSION
 from orders.precise_settlement_models import OrderPreciseSettlementShare
 from orders.tests import test_main_order_waiver as fixture
 from stores.context import store_context
@@ -396,19 +397,42 @@ class MixedPartialMainOrderWaiverTest(fixture.WaiverFixture, APITransactionTestC
         self.assertEqual((posted['status'], posted['approval_id'], posted['pending_deduction'],
                           posted['wallet_deduction'], posted['deposit_deduction'], posted['remaining_refundable']),
                          ('POSTED', pending['approval_id'], 3000, 2000, 1000, 0))
-        self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
         with patch('django.db.models.query.QuerySet.select_for_update', side_effect=AssertionError('receipt read locked')):
             self.assertEqual(self.ok(self.client.get(self.route, waiver_key))['refund_id'], posted['refund_id'])
-        self.assertEqual(list(order.refund_records.order_by('pk').values_list('pk', 'amount')),
-                         [(prior.pk, 400), (posted['refund_id'], 600)])
-        self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], execution_id)
-        self.assertEqual(self.ok(self.client.post(execution_path, execution_key, format='json'))['execution_id'],
-                         execution_id)
+        role = self.admin.admin_membership.roles.get()
+        permissions = role.permissions
+        role.permissions = [perm for perm in permissions if perm not in ('order:refund', PERMISSION)]
+        role.save(update_fields=['permissions'])
+        for path, key, payload in ((execution_path, execution_key, execution_key), (self.route, waiver_key, body)):
+            with self.subTest(path=path):
+                for response in (self.client.get(path, key), self.client.post(path, payload, format='json')):
+                    self.assertEqual(response.status_code, 403, response.data)
+                    self.assertNotIn('data', response.data)
+
+        role.permissions = permissions
+        role.save(update_fields=['permissions'])
+        ordinary = self.ok(self.client.get(execution_path, execution_key))
+        waiver = self.ok(self.client.get(self.route, waiver_key))
+        self.assertEqual((ordinary['execution_id'], ordinary['client_request_id'], ordinary['refund_id'],
+                          ordinary['refund_units'], ordinary['coin_units_per_coin']),
+                         (execution_id, execution_key['client_request_id'], prior.pk, 4000, 100))
+        self.assertEqual((waiver['approval_id'], waiver['client_request_id'], waiver['refund_id'],
+                          waiver['refund_amount'], waiver['coin_units_per_coin']),
+                         (posted['approval_id'], body['client_request_id'], posted['refund_id'], 6000, 100))
+        self.assertEqual(self.ok(self.client.post(execution_path, execution_key, format='json')), ordinary)
+        self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+        actor_id = self.accounts[self.admin.pk].pk
+        self.assertEqual(list(order.refund_records.order_by('pk').values_list(
+            'pk', 'client_request_id', 'operator_account_id', 'amount',
+        )), [(prior.pk, execution_key['client_request_id'], actor_id, 400),
+             (posted['refund_id'], body['client_request_id'], actor_id, 600)])
         self.assert_report_income(order, 0)
         self.assert_order_income(order, 0)
         self.assertEqual(list(order.transactions.filter(wallet_id=prior.customer_transaction.wallet_id,
                                                        tx_type='REFUND').order_by('pk').values_list('amount', flat=True)),
                          [4000, 6000])
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_before)
         self.assertEqual(DefaultPaymentSource.objects.get(snapshot__order=order).refunded_amount, 10000)
         fee = order.platform_service_fees.get()
         self.assertEqual((fee.status, fee.net_original_coin_hundredths, fee.fee_coin_hundredths), ('NOT_DUE', 0, 0))
