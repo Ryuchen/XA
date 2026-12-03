@@ -148,6 +148,7 @@ class H5LoginStartView(APIView):
         session = WebLoginSession.objects.create(poll_token_hash=hashlib.sha256(secret.encode()).hexdigest(),
             audience=audience, purpose=purpose, expected_account=owner,
             expected_business_cycle=owner.business_cycle if owner else None,
+            boss_session_generation=owner.boss_session_generation if audience == 'boss' and owner else 0,
             expires_at=timezone.now() + timedelta(minutes=5))
         return Response({'code': 0, 'data': start_payload(session, secret, request, audience, purpose, origin)})
 
@@ -405,6 +406,7 @@ class H5LoginCallbackView(APIView):
                     expected = ClubAccount.AccountType.BOSS if audience == 'boss' else ClubAccount.AccountType.PROVIDER
                     if (account.account_type != expected or not account.is_active or not account.can_login
                             or not account.license_membership_active
+                            or (audience == 'boss' and session.boss_session_generation != account.boss_session_generation)
                             or session.expected_business_cycle != account.business_cycle):
                         raise ValueError('账号状态或业务周期已变化，请重新发起微信授权')
                     identity = identity_for(account, proof)
@@ -428,7 +430,8 @@ class H5LoginCallbackView(APIView):
                 fields = ['wechat_openid', 'confirmed_account', 'confirmed_at']
                 if audience == 'boss':
                     session.expected_business_cycle = account.business_cycle
-                    fields.append('expected_business_cycle')
+                    session.boss_session_generation = account.boss_session_generation
+                    fields.extend(['expected_business_cycle', 'boss_session_generation'])
                 session.save(update_fields=fields)
             return callback_page(origin, True, '')
         except H5ClosureRefusal as error:
@@ -472,6 +475,7 @@ class H5LoginStatusView(APIView):
                 if expected_cycle is None and account.license_membership_active:
                     expected_cycle = 1
                 if (account.account_type != ClubAccount.AccountType.BOSS or not account.is_active or not account.can_login
+                        or session.boss_session_generation != account.boss_session_generation
                         or account.business_cycle != expected_cycle):
                     return Response({'code': 0, 'data': {'status': 'EXPIRED'}})
             identity = WechatIdentity.objects.get(account=account, channel=H5_CHANNEL,

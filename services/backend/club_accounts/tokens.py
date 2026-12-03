@@ -40,6 +40,10 @@ def account_for_claims(claims):
         raise TokenError('业务账户不可登录')
     if claims['account_type'] != account.account_type:
         raise TokenError('业务账户身份已变更，请重新登录')
+    if account.account_type == ClubAccount.AccountType.BOSS:
+        generation = claims.get('boss_session_generation', 0)
+        if type(generation) is not int or generation != account.boss_session_generation:
+            raise TokenError('登录已失效，请重新登录')
     if account.account_type in ('BOSS', 'PROVIDER') and (
             not account.license_membership_active or claims.get('business_cycle') != account.business_cycle):
         raise TokenError('账号已退出门店，请重新登录并办理入店')
@@ -113,6 +117,8 @@ def issue_account_tokens(account, *, otp_verified=False, auth_method='legacy', w
     refresh['account_id'] = account.pk
     refresh['account_type'] = account.account_type
     refresh['business_cycle'] = account.business_cycle
+    if account.account_type == ClubAccount.AccountType.BOSS:
+        refresh['boss_session_generation'] = account.boss_session_generation
     refresh['store_slug'] = store.slug
     refresh['auth_method'] = auth_method
     if auth_method == 'password_sms':
