@@ -520,11 +520,36 @@ def _cash_debits(refund, data, share):
     return ids, deposit_id
 
 
+def _verified_shop_credits(refund, data, shop_amount):
+    order = refund.order
+    units = data['coin_units_per_coin']
+    shop_ids = data.get('shop_credit_ids')
+    if not isinstance(shop_ids, list) or not all(type(pk) is int for pk in shop_ids):
+        raise ValueError('免单门店到账凭证待核对')
+    expected = [amount for amount in (shop_amount, data['rounding_to_store']) if amount]
+    credits = list(order.transactions.filter(pk__in=shop_ids).order_by('pk'))
+    if len(credits) != len(expected) or shop_ids != [row.pk for row in credits]:
+        raise ValueError('免单门店到账凭证待核对')
+    for row, amount in zip(credits, expected):
+        _ledger_row(row, refund, Transaction.TxType.SHOP_INCOME, amount, units)
+        if row.wallet.account_id or not row.wallet.user_id or row.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME:
+            raise ValueError('免单门店到账钱包待核对')
+    return set(shop_ids)
+
+
+def _verify_closed_case(refund, case):
+    if (case.status != 'REFUNDED' or case.operator_id != refund.operator_account_id
+            or case.resolved_at != refund.created_at or case.resolution != refund.reason):
+        raise ValueError('免单原审批或结案凭证待核对')
+
+
 def verify_partial_waivers(order):
     """Read each approval and the ordered returns against one original debit."""
     store = current_store()
+    fully_refunded = order.payment_status == Order.PaymentStatus.REFUNDED
     if (not store or order._state.db != store.database_alias or order.status != Order.Status.COMPLETED
-            or order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED or order.required_provider_count != 1
+            or order.payment_status not in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED)
+            or order.required_provider_count != 1
             or order.funding_terms is not None or not order.in_service_at
             or order.original_amount != order.amount or order.is_gift_snapshot
             or order.addon_intents.filter(payment__isnull=False).exists()):
@@ -539,7 +564,8 @@ def verify_partial_waivers(order):
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     original_income = _partial_pending_at_payment(order, assignments[0], payment)
     sources = verified_sources(order, verify_default_principal_posting(order, payment.wallet), lock=False)
-    if not refunds or payment.wallet.user_id != order.customer_id or payment.created_at > order.in_service_at:
+    if (not refunds or (fully_refunded and len(refunds) < 2)
+            or payment.wallet.user_id != order.customer_id or payment.created_at > order.in_service_at):
         raise ValueError('主单部分免单的原付款待核对')
     movements = {payment.pk}
     refund_ids, deposits = set(), set()
@@ -552,25 +578,34 @@ def verify_partial_waivers(order):
             raise ValueError('主单部分免单的原金额或来源待核对')
         terms, case, share = _verified_plan(refund, data)
         credit = refund.customer_transaction
+        remaining = paid - refunded - credit.amount
         if (terms.get('payment_id') != payment.pk or data.get('payment_id') != payment.pk
                 or data['coin_units_per_coin'] != units or credit.wallet_id != payment.wallet_id
                 or credit.pk <= max(movements) or credit.created_at < previous_at
                 or (share.provider_id, share.provider_account_id) != (order.provider_id, order.provider_account_id)
-                or share.provider_income != order.provider_income or data.get('shop_credit_ids') != []
+                or share.provider_income != order.provider_income
                 or data.get('pending_before') != original_income - pending
                 or data.get('pending_remaining') != original_income - pending - data['pending_deduction']
-                or data.get('remaining_refundable') != paid - refunded - credit.amount):
+                or remaining < 0 or type(data.get('remaining_refundable')) is not int
+                or data['remaining_refundable'] != remaining):
             raise ValueError('主单部分免单的原付款及剩余金额待核对')
+        refund_status = 'PARTIALLY_REFUNDED' if remaining else 'REFUNDED'
         if not isinstance(case.history, list) or sum(1 for entry in case.history if isinstance(entry, dict)
                 and (entry.get('created_at'), entry.get('client_request_id'), entry.get('resolved_at'), entry.get('status'),
                      entry.get('operator_id'), entry.get('resolution')) == (
-                    terms['case_opened_at'], terms.get('case_request_id'), refund.created_at.isoformat(), 'PARTIALLY_REFUNDED',
+                    terms['case_opened_at'], terms.get('case_request_id'), refund.created_at.isoformat(), refund_status,
                     refund.operator_account_id, refund.reason)) != 1:
             raise ValueError('主单部分免单的原工单轮次待核对')
         debits, deposit_id = _cash_debits(refund, data, share)
-        if movements.intersection(debits) or any(pk <= credit.pk for pk in debits):
+        entries = debits
+        if not remaining:
+            _verify_closed_case(refund, case)
+            entries = debits | _verified_shop_credits(refund, data, paid - original_income)
+        elif data.get('shop_credit_ids') != []:
+            raise ValueError('主单部分免单的门店到账待核对')
+        if movements.intersection(entries) or any(pk <= credit.pk for pk in entries):
             raise ValueError('主单部分免单资金流水重复或顺序不一致')
-        movements.update({credit.pk, *debits})
+        movements.update({credit.pk, *entries})
         refund_ids.add(credit.pk)
         if deposit_id:
             deposits.add(deposit_id)
@@ -586,12 +621,14 @@ def verify_partial_waivers(order):
         if row.kind != 'PREPAID' or row.refunded_amount != min(row.amount, max(0, refunded - restored)):
             raise ValueError('主单部分免单的原本金批次顺序待核对')
         restored += row.amount
-    if (not 0 < refunded < paid or refunded != pending + recovered
+    if (not 0 < refunded <= paid or (refunded == paid) != fully_refunded or refunded != pending + recovered
             or order.refunded_at != previous_at
+            or (fully_refunded and (order.settled_at != previous_at or pending != original_income))
             or set(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
                    .values_list('pk', flat=True)) != refund_ids
-            or (not order.settled_at and set(order.transactions.filter(status=Transaction.Status.SUCCESS)
-                   .values_list('pk', flat=True)) != movements)):
+            or ((fully_refunded or not order.settled_at)
+                and set(order.transactions.filter(status=Transaction.Status.SUCCESS)
+                        .values_list('pk', flat=True)) != movements)):
         raise ValueError('主单部分免单的原批次或实际退款不一致')
     return PartialWaiverHistory(refunds, payment, refunded, pending, recovered, frozenset(movements),
                                 frozenset(deposits), zero_income_refund)
@@ -617,9 +654,7 @@ def verify_posted_waiver(refund):
     else:
         terms, case, share = _verified_plan(refund, data)
         seats = [(data, share)]
-    if (case.status != 'REFUNDED' or case.operator_id != refund.operator_account_id
-            or case.resolved_at != refund.created_at or case.resolution != refund.reason):
-        raise ValueError('免单原审批或结案凭证待核对')
+    _verify_closed_case(refund, case)
     snapshot = verify_default_principal_posting(order, credit.wallet)
     sources = verified_sources(order, snapshot, lock=False)
     payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
@@ -636,21 +671,11 @@ def verify_posted_waiver(refund):
         transaction_ids.update(debits)
     if dual and refund.deposit_deficits.count() != sum(bool(seat['deposit_deduction']) for seat, _ in seats):
         raise ValueError('双陪押金承担回执待核对')
-    shop_ids = data.get('shop_credit_ids')
-    if not isinstance(shop_ids, list) or not all(type(pk) is int for pk in shop_ids):
-        raise ValueError('免单门店到账凭证待核对')
     shop_amount = credit.amount - data['pending_deduction'] if dual else convert_coin_units(
         order.shop_income, LEGACY_COIN_UNITS, units)
-    expected = [amount for amount in (shop_amount, data['rounding_to_store']) if amount]
-    credits = list(order.transactions.filter(pk__in=shop_ids).order_by('pk'))
-    if len(credits) != len(expected) or shop_ids != [row.pk for row in credits]:
-        raise ValueError('免单门店到账凭证待核对')
-    for row, amount in zip(credits, expected):
-        _ledger_row(row, refund, Transaction.TxType.SHOP_INCOME, amount, units)
-        if row.wallet.account_id or not row.wallet.user_id or row.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME:
-            raise ValueError('免单门店到账钱包待核对')
+    shop_ids = _verified_shop_credits(refund, data, shop_amount)
     if (set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
-            != transaction_ids | set(shop_ids)):
+            != transaction_ids | shop_ids):
         raise ValueError('免单订单对账发现其他资金流水')
     return credit
 
@@ -663,7 +688,14 @@ def read_waiver_credit(refund):
 
 
 def verified_waiver_order_ids(order_ids):
-    refunds = posted_waivers().filter(order_id__in=order_ids).select_related('order', 'customer_transaction__wallet')
+    closed_partial_waivers = OrderRefund.objects.filter(
+        order__status=Order.Status.COMPLETED, order__payment_status=Order.PaymentStatus.REFUNDED,
+        order__required_provider_count=1, order__refunded_at=F('created_at'),
+        benefit_effects__source=SOURCE, **{f'benefit_effects__{PARTIAL_PROOF}__remaining_refundable': 0},
+    )
+    refunds = (posted_waivers() | closed_partial_waivers).filter(order_id__in=order_ids).select_related(
+        'order', 'customer_transaction__wallet',
+    )
     return {refund.order_id for refund in refunds if read_waiver_credit(refund) is not None}
 
 
@@ -679,7 +711,7 @@ def verify_waiver_deposit_origin(deficit):
         raise ValueError('免单原押金扣款凭证待核对')
 
 
-def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, actor, legacy_operator):
+def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, actor, legacy_operator, *, history):
     from common.logging_utils import new_trace_id
     from wallet.refund_deposit import charge_waiver_deposit
     from .aftersale import append_history
@@ -691,6 +723,7 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     units = plan['coin_units_per_coin']
     marker = next(key for key in WAIVER_PROOFS if key in refund.benefit_effects)
     partial, dual = marker == PARTIAL_PROOF, marker == DUAL_PROOF
+    closes_order = not partial or plan['remaining_refundable'] == 0
     amount = plan['refund_amount']
     trace = new_trace_id()
     posting = dict(order=order, event=SCOPE, trace_id=trace, log_after_commit=True, posting_clock=clock,
@@ -720,9 +753,13 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
                 gap = charge_waiver_deposit(refund=refund, profile=profile, wallet=provider, platform=shop,
                     amount=seat['deposit_deduction'], operator=legacy_operator, operator_account=actor, units=units)
                 seat['deposit_deficit_id'] = gap.pk
-    shop_amount = 0 if partial else convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, units)
-    if dual:
+    if partial:
+        # Keep the original shop share even if an earlier waiver used cash.
+        shop_amount = -payment.amount - (history.deducted_pending + plan['pending_before']) if closes_order else 0
+    elif dual:
         shop_amount = amount - plan['pending_deduction']
+    else:
+        shop_amount = convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, units)
     shop_ids = []
     for value, label in ((shop_amount, '主单免单门店收入'), (plan['rounding_to_store'], '主单免单取整差额')):
         credit = _credit_wallet(**posting, amount=value, tx_type=Transaction.TxType.SHOP_INCOME,
@@ -733,12 +770,12 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     refund.benefit_effects = {'source': SOURCE, marker: plan}
     refund.save(update_fields=['benefit_effects'])
 
-    order.payment_status = (Order.PaymentStatus.PARTIALLY_REFUNDED if partial else Order.PaymentStatus.REFUNDED)
+    order.payment_status = Order.PaymentStatus.REFUNDED if closes_order else Order.PaymentStatus.PARTIALLY_REFUNDED
     order.refunded_at = clock.at
-    if not partial:
+    if closes_order:
         order.settled_at = clock.at
     order.save(update_fields=['payment_status', 'refunded_at', 'settled_at', 'updated_at'])
-    case.status = 'PARTIALLY_REFUNDED' if partial else 'REFUNDED'
+    case.status = 'REFUNDED' if closes_order else 'PARTIALLY_REFUNDED'
     case.resolution, case.operator, case.resolved_at = refund.reason, actor, clock.at
     append_history(case)
     from wallet.income_priority_evidence import attach_closure
@@ -746,13 +783,14 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     case.save(update_fields=['status', 'resolution', 'operator', 'resolved_at', 'history'])
     log_only(order, action='REFUND', operator=legacy_operator, operator_account=actor, reason=refund.reason)
     verify_posted_waiver(refund)
-    if not partial and settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+    if closes_order and settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         from .platform_service_fee import record_at_settlement
-        record_at_settlement(order, payment, clock.at, prior_refunds=(refund,))
+        refunds = (*history.refunds, refund) if history else (refund,)
+        record_at_settlement(order, payment, clock.at, prior_refunds=refunds)
         if not order.platform_service_fees.filter(payment=payment, status=PlatformServiceFeeAccrual.Status.NOT_DUE,
                                                  fee_coin_hundredths=0).exists():
             raise ValueError('原付款结算前全额免单的平台服务费凭证待核对')
-    schedule_refund_notices(order, refund.amount, partial=partial)
+    schedule_refund_notices(order, refund.amount, partial=not closes_order)
     transaction.on_commit(lambda: notify_order_update(order), robust=True)
     from wallet.notifier import notify_wallet_update
     for provider, _ in recipients:
@@ -878,8 +916,6 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     partial = requested < order.amount
     if requested <= 0 or returned > remaining:
         raise ValidationError('免单金额超过原付款剩余可退金额')
-    if history and returned == remaining:
-        raise ValidationError('本次将退清原付款，需另行核对累计全额免单')
     if partial and (requested % PARTIAL_STEP or payment.coin_units_per_coin != units):
         raise ValidationError('部分免单金额须为整店币，且沿用原付款钱包精度')
     if partial and any(value is None for value in (order.service_clock_version, order.service_aftersale_hours,
@@ -904,8 +940,9 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     keys = ('pending_deduction', 'wallet_deduction', 'deposit_deduction')
     totals = {key: sum(row[key] for row in seats) for key in keys}
     shortfall = sum(row['shortfall'] for row in seats)
+    shop_increase = totals['wallet_deduction'] + shortfall + (history.recovered if history else 0)
     if buyer.balance + returned > coin_amount_limit(units) or (
-            not partial and shop and shop.balance + totals['wallet_deduction'] + shortfall > coin_amount_limit(units)):
+            returned == remaining and shop and shop.balance + shop_increase > coin_amount_limit(units)):
         raise ValidationError('入账金额超过钱包余额上限')
 
     approval_basis.update(payment_id=payment.pk, order_amount=order.amount)
@@ -962,7 +999,8 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
             operator=request.legacy_user, operator_account=actor, created_at=clock.at,
             client_request_id=request_id, request_fingerprint=fingerprint,
             benefit_effects={'source': SOURCE, marker: plan})
-        _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, actor, request.legacy_user)
+        _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, actor, request.legacy_user,
+              history=history)
         result = {**plan, 'status': 'POSTED', 'refund_id': refund.pk}
     receipt.response = result
     receipt.save(update_fields=['response', 'request_fingerprint'])

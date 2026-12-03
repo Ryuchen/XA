@@ -201,6 +201,22 @@ class MainOrderWaiverReceiptTest(WaiverFixture, APITransactionTestCase):
                      .values_list('request_id', 'response'))
         self.assertEqual(saved, {first_key: first, second_key: second})
 
+    def test_reads_each_original_receipt_after_cumulative_full_waiver(self):
+        order = self.completed_order(available=300)
+        self.login(self.admin)
+        receipts = [self.submit_partial(order, amount, f'waiver-receipt-final-{amount}')
+                    for amount in (300, 200, 500)]
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'REFUNDED')
+        for body, receipt in receipts:
+            key = body['client_request_id']
+            with self.subTest(key=key):
+                self.assertEqual(receipt['status'], 'POSTED')
+                self.assert_receipt(order, body, receipt, client_request_id=key)
+        actor_id = self.accounts[self.admin.pk].pk
+        self.assert_partial_credits(order, [(body['client_request_id'], actor_id, receipt['refund_id'],
+                                             receipt['refund_amount']) for body, receipt in receipts])
+
     def test_two_approvers_read_only_their_own_partial_key(self):
         order = self.completed_order(available=140)
         self.login(self.admin)

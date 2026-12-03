@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -110,6 +110,102 @@ class PartialMainOrderWaiverTest(fixture.WaiverFixture, APITestCase):
         self.assertCountEqual(order.transactions.values_list('tx_type', 'amount'),
             [('PAY', -1000), ('REFUND', 300), ('REFUND', 200), ('INCOME', 200), ('SHOP_INCOME', 300)])
 
+    def test_two_partial_waivers_then_final_balance_replays_each_receipt(self):
+        self.use_hundredth_wallets()
+        paid_at = timezone.make_aware(datetime(2026, 11, 30, 23, 45))
+        first_at, second_at, final_at = (paid_at + timedelta(minutes=offset) for offset in (5, 20, 25))
+        with fixture.flow.settlement_time(paid_at):
+            order = self.completed_order(available=210)
+        self.assertLess(final_at, aftersale_deadline(order))
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-10000, 100))
+        work_logs = order.status_logs.filter(action__in=('START', 'COMPLETE')).order_by('pk').values_list(
+            'pk', 'action', 'from_status', 'to_status', 'operator_account_id', 'created_at',
+        )
+        original_work_logs = list(work_logs.all())
+        self.assertEqual([row[1] for row in original_work_logs], ['START', 'COMPLETE'])
+        original_work_times = (order.in_service_at, order.completed_at)
+
+        requests = [self.request_body(order, amount, key=f'cumulative-waiver-{amount}')
+                    for amount in (30, 20, 50)]
+        credits = order.refund_records.order_by('pk').values_list(
+            'client_request_id', 'customer_transaction__wallet_id', 'customer_transaction__amount',
+            'customer_transaction__created_at',
+        )
+        expected_credits = [(body['client_request_id'], payment.wallet_id, body['refund_amount'], at.astimezone(UTC))
+                            for body, at in zip(requests, (first_at, second_at, final_at))]
+        receipts = []
+        self.login(self.admin)
+        for body, at in zip(requests[:2], (first_at, second_at)):
+            with fixture.flow.settlement_time(at):
+                receipts.append(self.ok(self.client.post(self.route, body, format='json')))
+        self.assertEqual([(row['status'], row['remaining_refundable'], row['pending_remaining']) for row in receipts],
+                         [('POSTED', 7000, 4000), ('POSTED', 5000, 2000)])
+        with fixture.flow.settlement_time(second_at + timedelta(minutes=1)):
+            for body, receipt in zip(requests[:2], receipts):
+                self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), receipt)
+        self.assertEqual(list(credits.all()), expected_credits[:2])
+        self.assertFalse(order.transactions.filter(tx_type='INCOME', amount__gt=0).exists())
+        self.assertEqual(Wallet.objects.get(pk=self.provider_wallet.pk).balance, 2100)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.deposit_paid, 100)
+        self.login(self.provider)
+        self.assertEqual(self.ok(self.client.get('/api/users/provider-stats/'))['total_completed'], 1)
+
+        def monthly_amounts(start, end):
+            period = self.operating_roi(start, end)
+            return (period['paid_consumption_fen'], period['refunded_consumption_fen'], period['net_consumption_fen'])
+
+        self.login(self.admin)
+        november = ('2026-11-01', '2026-11-30')
+        december = ('2026-12-01', '2026-12-31')
+        self.assertEqual(monthly_amounts(*november), (1000, 300, 700))
+        self.assertEqual(monthly_amounts(*december), (0, 200, -200))
+
+        with fixture.flow.settlement_time(final_at):
+            response = self.client.post(self.route, requests[2], format='json')
+        self.assertEqual((response.status_code, list(credits.all()), monthly_amounts(*december)),
+                         (200, expected_credits, (0, 700, -700)), response.data)
+        final = self.ok(response)
+        receipts.append(final)
+        self.assertEqual((final['status'], final['remaining_refundable'], final['pending_deduction'],
+                          final['wallet_deduction'], final['deposit_deduction']), ('POSTED', 0, 2000, 2100, 900))
+        self.assertEqual(len({row['approval_id'] for row in receipts}), 3)
+        self.assertEqual(list(order.refund_records.order_by('pk').values_list('pk', flat=True)),
+                         [row['refund_id'] for row in receipts])
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_before)
+        self.profile.refresh_from_db()
+        self.assertEqual((Wallet.objects.get(pk=self.provider_wallet.pk).balance, self.profile.deposit_paid), (0, 10))
+
+        order.refresh_from_db()
+        self.assertEqual((order.in_service_at, order.completed_at), original_work_times)
+        self.assertEqual(list(work_logs.all()), original_work_logs)
+        self.login(self.boss)
+        details = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((details['status'], details['payment_status'], details['fully_waived']),
+                         ('COMPLETED', 'REFUNDED', True))
+        summary = details['refund_summary']
+        self.assertEqual((summary['refund_count'], summary['amount'], summary['remaining_amount']),
+                         (3, 100 * summary.get('coin_units_per_coin', 10), 0))
+        self.assertCountEqual([(row['id'], row['client_request_id']) for row in summary['records']],
+                              [(receipt['refund_id'], body['client_request_id'])
+                               for receipt, body in zip(receipts, requests)])
+        rows = self.ok(self.client.get('/api/orders/orders/', {'status': 'completed'}))
+        self.assertEqual([(row['id'], row['status'], row['fully_waived']) for row in rows],
+                         [(order.pk, 'COMPLETED', True)])
+        self.login(self.provider)
+        self.assertEqual(self.ok(self.client.get('/api/users/provider-stats/'))['total_completed'], 0)
+
+        self.login(self.admin)
+        january_replay = timezone.make_aware(datetime(2027, 1, 4, 12))
+        with fixture.flow.settlement_time(january_replay):
+            for body, receipt in zip(requests, receipts):
+                self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), receipt)
+            self.assertEqual(monthly_amounts(*november), (1000, 300, 700))
+            self.assertEqual(monthly_amounts(*december), (0, 700, -700))
+            self.assertEqual(monthly_amounts('2027-01-01', '2027-01-31'), (0, 0, 0))
+        self.assertEqual(list(credits.all()), expected_credits)
+
     def test_percent_book_partial_waits_for_shortfall_then_pays_zero_without_losing_completion(self):
         self.use_hundredth_wallets()
         order = self.completed_order(available=140)
@@ -157,7 +253,7 @@ class PartialMainOrderWaiverTest(fixture.WaiverFixture, APITestCase):
             'refund_amount': 200, 'reason': '核对同一原付款', 'client_request_id': first['client_request_id'],
         }, format='json')
         self.assertEqual((ordinary.data['code'], ordinary.data['errorCode']), (409, 'REFUND_REQUEST_CONFLICT'))
-        for invalid in (self.request_body(order, 70, key='partial-exhaustion'),
+        for invalid in (self.request_body(order, 71, key='partial-over-remaining'),
                         {**self.request_body(order, 20, key='partial-non-integer'), 'refund_amount': 205}):
             self.assertEqual(self.client.post(self.route, invalid, format='json').status_code, 400)
         self.assertEqual(self.ok(self.client.post(self.route, first, format='json')), posted)
