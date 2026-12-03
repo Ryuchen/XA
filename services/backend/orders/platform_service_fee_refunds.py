@@ -1,4 +1,7 @@
 """D207 fee adjustments, sourced from already authorized refund receipts."""
+from datetime import timedelta
+
+from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -12,6 +15,183 @@ from .settlement import SettlementError
 
 def _hundredths(amount, units):
     return convert_coin_units(amount, units, COIN_HUNDREDTHS)
+
+
+def _ordinary_team_execution(refund):
+    if refund.order.required_provider_count != 2:
+        return None
+    execution = getattr(refund, 'negotiation_execution', None)
+    evidence = getattr(execution, 'addon_settlement_evidence', None)
+    if (evidence and evidence.settlement.order_id == refund.order_id and not evidence.settlement.redemption_id
+            and execution.proposal.precise_basis is None):
+        return execution
+    return None
+
+
+def main_refund_credit_link(refund):
+    # The legacy mixed-payment lane records the buyer credit on its execution.
+    if refund.customer_transaction_id:
+        return refund.customer_transaction
+    execution = _ordinary_team_execution(refund)
+    return execution.customer_transaction if execution else None
+
+
+def _ordinary_team_basis(order, payment, settled_at, gross, refund, execution, *, recorded_at):
+    from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
+    from engagement.funding_wallet import validate_order_funding_sources
+    from .ordinary_refund_receipt_evidence import verified_shares
+    from .ordinary_refunded_addon_settlement import _digest
+    from .ordinary_untransferred_scope import supports
+
+    evidence = execution.addon_settlement_evidence
+    settlement, credit = evidence.settlement, execution.customer_transaction
+    if (not settled_at or order.settled_at != settled_at or settlement.finalized_at != settled_at
+            or execution.finalized_at != settled_at or order.funding_terms is None or evidence.wallet_cutover_id
+            or order.addon_intents.filter(payment__isnull=False).exists() or order.addon_refunds.exists()
+            or payment.coin_units_per_coin != LEGACY_COIN_UNITS or not credit
+            or credit.coin_units_per_coin != LEGACY_COIN_UNITS or credit.wallet_id != payment.wallet_id
+            or refund.customer_transaction_id not in (None, credit.pk)
+            or not payment.created_at <= refund.created_at <= credit.created_at <= execution.created_at <= settled_at
+            or not 0 < refund.amount == credit.amount < order.amount
+            or settlement.paid_units != order.amount - credit.amount
+            or gross < _hundredths(order.amount, LEGACY_COIN_UNITS)
+            or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED
+            or not isinstance(refund.benefit_effects, dict)
+            or not isinstance(evidence.facts, dict) or evidence.facts_hash != _digest(evidence.facts)
+            or evidence.facts.get('order_id') != order.pk or evidence.facts.get('execution_id') != execution.pk
+            or not supports(order, boundary=execution.proposal.created_at)):
+        raise ValueError('普通双陪主单付款、返款或结清凭证待核对')
+    actual_returns = order.transactions.filter(tx_type=Transaction.TxType.REFUND,
+        status=Transaction.Status.SUCCESS, amount__gt=0, created_at__lte=settled_at)
+    if set(actual_returns.values_list('pk', flat=True)) != {credit.pk}:
+        raise ValueError('普通双陪主单实际返款流水不唯一')
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    try:
+        shares = verified_shares(execution)
+    except DjangoValidationError as exc:
+        raise ValueError('普通双陪主单退款凭证待核对') from exc
+    if len(shares) != 1 or shares[0].coin_units_per_coin != LEGACY_COIN_UNITS:
+        raise ValueError('普通双陪主单退款承担凭证待核对')
+
+    sources = list(order.funding_allocations.select_related('lot').order_by('pk'))
+    validate_order_funding_sources(order, sources)
+    try:
+        returned = plan_refund([RefundablePart(row.pk, row.kind, row.amount) for row in sources], credit.amount)
+    except FundingPlanError as exc:
+        raise ValueError('普通双陪主单退款来源待核对') from exc
+    if (sum(row.amount for row in sources) != order.amount or len({row.kind for row in sources}) < 2
+            or any(row.refunded_amount != returned[row.pk] for row in sources)):
+        raise ValueError('普通双陪主单退款来源待核对')
+    first_posted_at = _verify_ordinary_team_postings(order, settlement, execution, evidence, shares[0],
+                                                   recorded_at=recorded_at)
+    _verify_ordinary_team_funding(order, settlement, evidence.facts, cutoff=first_posted_at)
+    return gross - _hundredths(credit.amount, credit.coin_units_per_coin)
+
+
+def _verify_ordinary_team_funding(order, settlement, facts, *, cutoff):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db import DatabaseError, InterfaceError
+    from users.receipt_usage_sources import verify_allocations_for_read
+    from .models import OrderAddonFundingRelease
+    from .precise_discount_funding_release import verify_original_allocations_for_read
+
+    allocations = list(order.service_funding_allocations.select_related('receipt').order_by('pk'))
+    uses = list(settlement.funding_uses.order_by('allocation_id').values_list('allocation_id', 'amount'))
+    expected_uses = [(allocation.pk, allocation.amount) for allocation in allocations]
+    combined = facts.get('combined')
+    expected = {
+        'net_coin_units': settlement.paid_units, 'net_principal_units': settlement.principal_units,
+        'planned_provider_external_units': settlement.recovery_units, 'net_gift_units': settlement.gift_units,
+        'net_compensation_units': settlement.compensation_units, 'required_units': settlement.funding_units,
+        'provider_income_units': settlement.provider_units, 'inviter_income_units': settlement.inviter_units,
+        'store_income_units': settlement.store_units, 'allocated_units': settlement.funding_units,
+        'release_units': 0, 'remaining_units': 0,
+    }
+    if (uses != expected_uses or facts.get('funding_uses') != [list(row) for row in uses]
+            or sum(amount for _, amount in uses) != settlement.funding_units
+            or settlement.funding_units != order.settlement_store_funding
+            or not isinstance(combined, dict) or any(combined.get(key) != amount for key, amount in expected.items())
+            or OrderAddonFundingRelease.objects.filter(allocation_id__in=[pk for pk, _ in uses]).exists()):
+        raise ValueError('普通双陪主单冻结补资与实际使用待核对')
+    try:
+        verify_original_allocations_for_read(order, allocations, cutoff=cutoff, verify_usage=False,
+                                             units=LEGACY_COIN_UNITS)
+        receipts = {allocation.receipt_id: allocation.receipt for allocation in allocations}
+        for receipt in receipts.values():
+            if receipt.usage_version is not None:
+                verify_allocations_for_read(receipt)
+            elif getattr(settings, 'RECEIPT_USAGE_LEDGER_ENABLED', False):
+                raise ValueError('原补资到账用途台账缺失')
+    except (DatabaseError, InterfaceError, DjangoValidationError, ValidationError) as exc:
+        raise ValueError('普通双陪主单原补资实账待核对') from exc
+
+
+def _verify_ordinary_team_postings(order, settlement, execution, evidence, affected, *, recorded_at):
+    from wallet.models import ProviderReport
+    from .negotiation_settlement import negotiated_aftersale_start
+    from .services import missing_report_evidence
+
+    people = list(settlement.persons.select_related('segment__attribution', 'report', 'income_transaction__wallet'))
+    assignments = {row.provider_account_id: row for row in order.providers.all()}
+    accounts = {row.segment.provider_account_id for row in people}
+    zone = timezone.get_default_timezone()
+    clock = {'completed_at': order.completed_at.isoformat() if order.completed_at else None,
+             'clock_version': order.service_clock_version, 'aftersale_hours': order.service_aftersale_hours,
+             'freeze_hours': order.service_freeze_hours}
+    if (not order.completed_at or any(value is None or evidence.facts.get(key) != value
+                                      for key, value in clock.items())
+            or len(people) != 2 or accounts != set(assignments) or len(accounts) != 2
+            or max(row.settled_at for row in people) != settlement.finalized_at
+            or sum(row.amount for row in people) != settlement.provider_units
+            or settlement.store_transaction_id != execution.shop_transaction_id
+            or settlement.inviter_transaction_id != execution.inviter_transaction_id
+            or evidence.rounding_transaction_id != execution.rounding_transaction_id
+            or execution.rounding_to_store_units > settlement.store_units):
+        raise ValueError('普通双陪主单最终到账凭证待核对')
+    credits = [(settlement.store_transaction, settlement.store_units - execution.rounding_to_store_units,
+                Transaction.TxType.SHOP_INCOME, None, None, settlement.finalized_at),
+               (evidence.rounding_transaction, execution.rounding_to_store_units,
+                Transaction.TxType.SHOP_INCOME, None, None, settlement.finalized_at),
+               (settlement.inviter_transaction, settlement.inviter_units, Transaction.TxType.INCOME,
+                order.inviter_account_id, order.inviter_id, settlement.finalized_at)]
+    for person in people:
+        assignment = assignments[person.segment.provider_account_id]
+        share = affected if assignment.pk == affected.assignment_id else None
+        income = share.retained_income if share else assignment.provider_income
+        report = person.report
+        start = negotiated_aftersale_start(order, execution, assignment, share)
+        if (person.segment.attribution.order_id != order.pk or person.amount != income or not start
+                or person.settled_at != assignment.settled_at or report.order_id != order.pk
+                or report.status != ProviderReport.Status.APPROVED
+                or report.provider_account_id != assignment.provider_account_id or report.provider_id != assignment.provider_id
+                or not report.submitted_at or not report.audited_at
+                or not report.submitted_at <= report.audited_at <= person.settled_at
+                or person.settled_at < max(order.completed_at, start + timedelta(hours=order.service_aftersale_hours),
+                                           report.submitted_at + timedelta(hours=order.service_freeze_hours))
+                or report.payout_amount != assignment.provider_income or missing_report_evidence(report)
+                or (share and (share.settled_at != person.settled_at or share.settled_report_id != report.pk
+                               or share.report_submitted_at != report.submitted_at
+                               or share.income_transaction_id != person.income_transaction_id))):
+            raise ValueError('普通双陪本人到账凭证待核对')
+        credits.append((person.income_transaction, income, Transaction.TxType.INCOME,
+                        assignment.provider_account_id, assignment.provider_id, person.settled_at))
+    for tx, amount, kind, account_id, user_id, settled_at in credits:
+        if (bool(tx) != bool(amount) or (tx and (
+                tx.order_id != order.pk or tx.tx_type != kind or tx.status != Transaction.Status.SUCCESS
+                or tx.amount != amount or tx.coin_units_per_coin != LEGACY_COIN_UNITS
+                or not settled_at <= tx.created_at <= recorded_at
+                or timezone.localdate(tx.created_at, zone).replace(day=1) != timezone.localdate(settled_at, zone).replace(day=1)
+                or tx.wallet.account_id != account_id or tx.balance_after != tx.balance_before + tx.amount
+                or tx.reversal_of_id or tx.reversals.exists()
+                or (kind == Transaction.TxType.SHOP_INCOME
+                    and (not tx.wallet.user or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME))
+                or (kind == Transaction.TxType.INCOME and tx.wallet.user_id != user_id)))):
+            raise ValueError('普通双陪主单实际到账流水待核对')
+    actual = order.transactions.filter(tx_type__in=(Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME),
+        status=Transaction.Status.SUCCESS)
+    if set(actual.values_list('pk', flat=True)) != {tx.pk for tx, *_ in credits if tx}:
+        raise ValueError('普通双陪主单到账流水不唯一')
+    return min(row.settled_at for row in people)
 
 
 def _primary_credit(refund, payment, *, basis_key=None, settled_at=None):
@@ -78,7 +258,7 @@ def _verified_team_refund_credits(order, payment, settled_at, refunds):
     return credits
 
 
-def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=None):
+def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=None, recorded_at=None):
     """Original basis after the cash actually returned by settlement."""
     paid = _hundredths(-payment.amount, payment.coin_units_per_coin)
     order = payment.order
@@ -94,6 +274,9 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
     from .precise_vip_discount import fee_proof_required as vip_fee_proof_required, verify_fee_settlement
 
     refunds = list(refunds)
+    if len(refunds) == 1 and (execution := _ordinary_team_execution(refunds[0])):
+        return _ordinary_team_basis(order, payment, settled_at, gross, refunds[0], execution,
+                                    recorded_at=recorded_at or timezone.now())
     from .dual_hourly_transfer_refund import PROOF, is_transferred_refund
 
     if len(refunds) == 1 and is_transferred_refund(refunds[0]):
@@ -241,10 +424,12 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
         if cutoff is not None:
             credits = credits.filter(created_at__lt=cutoff)
         actual = set(credits.values_list('pk', flat=True))
-        if actual != {refund.customer_transaction_id for refund in refunds}:
+        linked_credits = {refund.pk: main_refund_credit_link(refund) for refund in refunds}
+        if any(credit is None for credit in linked_credits.values()) or actual != {
+                credit.pk for credit in linked_credits.values()}:
             raise ValueError('主单实退流水与原退款凭证不完整')
         before = [refund for refund in refunds if refund.created_at <= fee.settled_at
-                  and refund.customer_transaction.created_at <= fee.settled_at]
+                  and linked_credits[refund.pk].created_at <= fee.settled_at]
         from .platform_service_fee import team_fee_proof_required
         from .precise_discount import requires_proof as discount_proof_required
         from .precise_vip_discount import fee_proof_required as vip_fee_proof_required
@@ -260,7 +445,8 @@ def _verified_history(fee, *, pending_refund_id=None, cutoff=None):
             if basis is None:
                 basis = fee.original_coin_hundredths
             if (fee.settled_at != fee.order.settled_at or original is None or original != fee.original_coin_hundredths
-                    or primary_cash_basis(fee.payment, fee.settled_at, original, before) != basis):
+                    or primary_cash_basis(fee.payment, fee.settled_at, original, before,
+                                          recorded_at=fee.recorded_at or fee.settled_at) != basis):
                 raise ValueError('结算前实退与计提基数不符')
             if fee.status != PlatformServiceFeeAccrual.Status.REVIEW and (
                     fee.policy_version not in SUPPORTED_POLICY_VERSIONS or fee.rate_bps != RATE_BPS

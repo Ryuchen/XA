@@ -1095,4 +1095,13 @@ def settle_due_locked(order, *, trace_id=None):
         order.settled_at = now
         order.save(update_fields=['settlement_store_funding', 'settlement_addon_contribution', 'settled_at'])
         _verify_destinations(order, settlement, execution, economics, people)
+        if (settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED and order.required_provider_count == 2 and execution.refund_id
+                and execution.proposal.precise_basis is None and not evidence.wallet_cutover_id
+                and 0 < execution.refund.amount < order.amount
+                and order.funding_allocations.order_by().values('kind').distinct().count() > 1):
+            from .platform_service_fee import _original_cash_payment, record_at_settlement
+
+            payment = _original_cash_payment(order)
+            if payment is not None:
+                record_at_settlement(order, payment, now, prior_refunds=(execution.refund,))
     return settled

@@ -228,7 +228,7 @@ def verify_staff_retained_for_read(order, execution, *, cutoff, releases=None):
     verify_original_allocations_for_read(order, rows, cutoff=cutoff)
 
 
-def verify_original_allocations_for_read(order, rows, *, cutoff, verify_usage=True):
+def verify_original_allocations_for_read(order, rows, *, cutoff, verify_usage=True, units=COIN_HUNDREDTHS):
     from stores.models import PlatformPointsFundingOperation
     from stores.platform_pass_repayment import RepaymentError
     from users.receipt_usage_sources import verify_allocations_for_read
@@ -236,7 +236,7 @@ def verify_original_allocations_for_read(order, rows, *, cutoff, verify_usage=Tr
     try:
         receipts = {}
         for row in rows:
-            receipt = verified_original_allocation(row, order, cutoff=cutoff)
+            receipt = verified_original_allocation(row, order, cutoff=cutoff, units=units)
             receipts[receipt.pk] = receipt
         if verify_usage:
             for receipt in receipts.values():
@@ -246,7 +246,7 @@ def verify_original_allocations_for_read(order, rows, *, cutoff, verify_usage=Tr
         raise ValidationError('客服抢单的原保留补资待核对') from exc
 
 
-def verified_original_allocation(allocation, order, *, cutoff=None):
+def verified_original_allocation(allocation, order, *, cutoff=None, units=COIN_HUNDREDTHS):
     from stores.models import PlatformPointsFundingOperation
     from stores.platform_pass_repayment import _claimed_receipt
     from stores.platform_points_funding import _verified_receipt, allocation_digest, allocation_result
@@ -260,12 +260,11 @@ def verified_original_allocation(allocation, order, *, cutoff=None):
         rejected_at__isnull=True, voided_at__isnull=True)
     action = OrderPointsFundingAction.objects.get(allocation=allocation)
     if (allocation.service_order_id != order.pk or allocation.redemption_id
-            or allocation.coin_units_per_coin != COIN_HUNDREDTHS
+            or allocation.coin_units_per_coin != units
             or operation.tenant_action_id != action.pk or action.request_key != key
             or action.actor != str(operation.actor_id) or allocation.allocated_by != action.actor
             or action.result != allocation_result(allocation)
-            or operation.payload_digest != allocation_digest(operation.claim_id, order.pk, allocation.amount,
-                                                              COIN_HUNDREDTHS)
+            or operation.payload_digest != allocation_digest(operation.claim_id, order.pk, allocation.amount, units)
             or not operation.created_at <= allocation.created_at <= action.created_at <= operation.completed_at
             or (cutoff is not None and operation.completed_at > cutoff)):
         raise ValueError('invalid allocation evidence')

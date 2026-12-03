@@ -13,7 +13,7 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import PlatformServiceFeeAccrual
 from .platform_service_fee import POLICY_VERSION, RATE_BPS, SUPPORTED_POLICY_VERSIONS, _original_order_basis, fee_hundredths
-from .platform_service_fee_refunds import primary_cash_basis
+from .platform_service_fee_refunds import main_refund_credit_link, primary_cash_basis
 
 
 LICENSE_TERMS_SALT = 'orders.platform-service-fee.license-terms.v2'
@@ -168,9 +168,11 @@ def accrued_amount(fee, *, team_period_end=None):
             Q(created_at__lte=fee.settled_at) | Q(customer_transaction__created_at__lte=fee.settled_at)))
         credits = set(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS,
             amount__gt=0, created_at__lte=fee.settled_at).values_list('pk', flat=True))
-        if credits != {refund.customer_transaction_id for refund in before}:
+        links = [main_refund_credit_link(refund) for refund in before]
+        if any(credit is None for credit in links) or credits != {credit.pk for credit in links}:
             return None
-        basis = primary_cash_basis(payment, fee.settled_at, original, before, team_period_end=team_period_end)
+        basis = primary_cash_basis(payment, fee.settled_at, original, before, team_period_end=team_period_end,
+                                   recorded_at=fee.recorded_at or fee.settled_at)
         if not before and not order.addon_intents.filter(payment__isnull=False).exists():
             if payment.coin_units_per_coin == COIN_HUNDREDTHS:
                 from .precise_settlement import verify_plan
