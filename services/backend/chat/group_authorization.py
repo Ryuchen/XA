@@ -147,7 +147,7 @@ def change_staff_grant(operator, staff, client_request_id, *, enabled, account_n
         )
 
 
-def staff_grant_target(operator, account_id):
+def staff_grant_status(operator, account_id):
     check_staff_origin(operator)
     with transaction.atomic():
         policy = lock_policy()
@@ -158,4 +158,6 @@ def staff_grant_target(operator, account_id):
         staff = accounts.get(account_id)
         if staff is None or staff.account_type != ClubAccount.AccountType.STAFF:
             raise NotFound('本店找不到该员工')
-        return staff
+        # A store pause blocks group operations while leaving the staff delegation in place.
+        enabled = bool(lock_staff_membership(staff) and current_staff_grant(staff))
+        return staff, enabled

@@ -2,7 +2,9 @@ from functools import partial
 from unittest.mock import patch
 
 from django.conf import settings
+from django.db import connections
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -10,6 +12,7 @@ from club_accounts.license_quota import rejoin_if_retired
 from club_accounts.models import ClubAccount
 from club_accounts.otp import encrypt_secret, hotp
 from club_accounts.tokens import issue_account_tokens
+from console.models import AdminMembership
 from engagement.retirement import preview_retirement, retire
 from site_messages.models import Message
 from stores.context import store_context
@@ -156,6 +159,7 @@ class StoreGroupAuthorityTests(GroupAuthorityCase):
         self.assertEqual(preview['Cache-Control'], 'private, no-store')
         target = preview.json()['data']
         self.assertEqual(target.pop('account_id'), employee.pk)
+        self.assertIs(target.pop('enabled'), False)
         first_grant = self.post(superuser, grant_url, 'grant-employee', enabled=True, **target)
         group = self.group(operator)
         self.add_member(operator, group, boss, 'join-boss')
@@ -345,3 +349,68 @@ class StoreGroupTenantAuthorityTests(GroupAuthorityCase):
             data = self.read(reader)
             self.assertEqual(data['groups']['items'], [{'id': group, 'name': title}])
             self.assertEqual([item['title'] for item in data['activity_receipts']['items']], [activity.title])
+
+
+class StaffGroupGrantReadTests(GroupAuthorityCase):
+    databases = GroupAuthorityCase.databases | {'store_b'}
+
+    def assert_grant_status(self, client, employee, *, enabled):
+        response = client.get(f'{ADMIN}staff-grants/{employee.pk}/')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        self.assertEqual(response.json(), {'code': 0, 'data': {
+            'account_id': employee.pk, **account_identity(employee), 'enabled': enabled,
+        }})
+
+    def test_equal_staff_numbers_resolve_grants_in_the_callers_store(self):
+        second = Store.objects.create(slug='xinan', name='合成兴安', database_alias='store_b',
+                                      status=Store.Status.ACTIVE, initialized_at=timezone.now())
+        first_super, first_staff, first_operator, _, _ = self.staff_fixture(self.store, 'sl.esports.club')
+        second_super, second_staff, _, _, _ = self.staff_fixture(second, 'xa.esports.club')
+        with store_context(second):
+            second_staff.account_no = first_staff.account_no
+            second_staff.save(update_fields=['account_no'])
+        self.assertEqual(first_staff.pk, second_staff.pk)
+        self.assertEqual(account_identity(first_staff), account_identity(second_staff))
+        url = f'{ADMIN}staff-grants/{first_staff.pk}/'
+        self.assertEqual(first_super.get(url).status_code, 403)
+
+        self.access(self.store, 'same-open')
+        self.access(second, 'same-open')
+        self.grant(first_super, first_staff, 'same-grant')
+        self.assertEqual(first_operator.get(url).status_code, 403)
+        self.assertEqual(first_super.get(url, HTTP_HOST='xa.esports.club').status_code, 401)
+        self.assertEqual(first_super.get(url, {'store': 'xinan'}).status_code, 400)
+        with CaptureQueriesContext(connections[self.store.database_alias]) as queries:
+            self.assert_grant_status(first_super, first_staff, enabled=True)
+        self.assertFalse(any(query['sql'].lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+                             for query in queries.captured_queries))
+        self.assert_grant_status(second_super, second_staff, enabled=False)
+
+        self.grant(second_super, second_staff, 'same-grant')
+        self.grant(first_super, first_staff, 'revoke-grant', enabled=False)
+        self.assert_grant_status(first_super, first_staff, enabled=False)
+        self.assert_grant_status(second_super, second_staff, enabled=True)
+
+    def test_grant_read_uses_current_staff_membership_and_account_cycle(self):
+        superuser, employee, _, _, _ = self.staff_fixture(self.store, 'sl.esports.club')
+        self.access(self.store, 'open-store')
+        original = self.grant(superuser, employee, 'original-grant')
+        original_cycle = employee.business_cycle
+        self.assert_grant_status(superuser, employee, enabled=True)
+
+        self.access(self.store, 'pause-store', enabled=False)
+        self.assert_grant_status(superuser, employee, enabled=True)
+        self.access(self.store, 'reopen-store')
+        with store_context(self.store):
+            ClubAccount.objects.filter(pk=employee.pk).update(business_cycle=original_cycle + 1)
+            employee.refresh_from_db()
+        self.assert_grant_status(superuser, employee, enabled=False)
+        self.grant(superuser, employee, 'current-grant')
+        self.assert_grant_status(superuser, employee, enabled=True)
+
+        with store_context(self.store):
+            self.assertEqual(StoreUserGroupStaffGrant.objects.get(pk=original['id']).staff_business_cycle,
+                             original_cycle)
+            AdminMembership.objects.filter(account=employee).update(is_active=False)
+        self.assert_grant_status(superuser, employee, enabled=False)

@@ -19,7 +19,7 @@ from stores.hosts import is_admin_host
 from stores.platform_accounts import AccountChangeError
 from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 
-from .group_authorization import authorized_group_read, change_staff_grant, staff_grant_target
+from .group_authorization import authorized_group_read, change_staff_grant, staff_grant_status
 from .group_models import StoreUserGroup, StoreUserGroupMember
 from .group_platform_access import GroupAccessUnavailable, change_store_access
 from .store_user_groups import (add_group_member, create_group, current_group_members, group_member_target,
@@ -115,7 +115,8 @@ class StoreGroupWriteView(APIView):
 
 class StaffGroupGrantView(StoreGroupWriteView):
     def get(self, request, account_id):
-        return _account_identity(staff_grant_target(request.account, account_id))
+        staff, enabled = staff_grant_status(request.account, account_id)
+        return _account_identity(staff, enabled=enabled)
 
     def post(self, request, account_id):
         data = _validated(request, StaffGrantRequest)
