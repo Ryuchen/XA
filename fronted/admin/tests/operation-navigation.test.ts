@@ -42,6 +42,12 @@ test("queue links keep status, search and other task filters after entering the 
   assert.equal(resolveOperationLocation("?tab=unknown", () => true), null)
 })
 
+test("dynamic moderation links reach the server-owned grant check", () => {
+  const hasPerm = only("content:view")
+  assert.equal(resolveOperationLocation("?tab=feed", hasPerm)?.pathname, "/broadcasts")
+  assert.equal(resolveOperationLocation("?tab=rules", hasPerm), null)
+})
+
 test("operational pages each have one canonical sidebar destination across their owning modules", () => {
   const paths = navigationDomains.flatMap(domain => domain.centers.flatMap(center => center.features.map(feature => feature.path)))
   assert.equal(paths.length, new Set(paths).size)

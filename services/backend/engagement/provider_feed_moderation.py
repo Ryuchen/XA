@@ -329,7 +329,12 @@ def _current_publications():
 def staff_publications(account):
     _, accounts, members = _staff_records(account)
     _require_grant(accounts[account.pk], members[account.pk])
-    return _current_publications().select_related('approval__review')
+    return _current_publications().select_related('approval__review', 'approval__compliance_receipt')
+
+
+def publication_approval_data(publication, review):
+    approval = publication.approval
+    return approval.result if _proof(approval, review) else None
 
 
 def review_outcome(review):

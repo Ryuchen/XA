@@ -192,6 +192,60 @@ class ProviderFeedModerationTests(TestCase):
             self.assertFalse(ProviderFeedPublication.objects.exists())
             self.assertFalse(ProviderFeedModerationGrant.objects.get(account_id=MODERATOR).is_active)
 
+    def test_staff_review_distinguishes_used_approval_from_unpublished_approval(self):
+        release = self.publish_rules()
+        self.grant()
+        self.grant(store='b')
+        staff = self.client_for(MODERATOR)
+        detail = f'{ADMIN}review-requests/{REVIEW}/'
+        approved = self.data(self.action(staff, 'approve', 'first-approval'))
+        self.assertIsNone(self.data(staff.get(detail))['publication'])
+
+        published = self.data(self.action(
+            staff, 'publish', 'first-publication', approval_id=approved['decision_id'],
+        ))
+        original = {'id': published['publication_id'], 'approval_id': approved['decision_id'], 'approval': approved}
+        self.assertEqual(self.data(staff.get(detail))['publication'], {**original, 'status': 'PUBLISHED'})
+        publications = f'{ADMIN}publications/?before_id={original["id"] + 1}'
+        listing = staff.get(publications)
+        self.assertIn('no-store', listing['Cache-Control'])
+        self.assertEqual(self.data(listing)['list'][0]['approval'], approved)
+        self.assertEqual(self.data(self.client_for(MODERATOR, store='b').get(publications))['list'], [])
+        self.data(staff.post(f'{ADMIN}publications/{original["id"]}/withdraw/', {
+            'published_version': 1, 'reason': '下架后核对原发布', 'client_request_id': 'first-takedown',
+        }, format='json'))
+        self.assertEqual(self.data(staff.get(publications))['list'], [])
+
+        withdrawn = self.data(staff.get(detail))
+        history = {**original, 'status': 'TAKEN_DOWN'}
+        self.assertEqual(withdrawn['publication'], history)
+        self.assertEqual(withdrawn['moderation'], approved)
+        self.assertEqual(withdrawn['moderation']['rule_version'], release['version'])
+        self.assertIsNone(self.data(self.client_for(MODERATOR, store='b').get(detail))['publication'])
+        self.assertEqual(self.client_for(OTHER_ADMIN).get(detail).status_code, 403)
+        self.assertNotIn('publication', self.owner_review())
+
+        current_rules = self.publish_rules(extra_term='联合复核换版测试词')
+        stale = self.data(staff.get(detail))
+        self.assertEqual(stale['moderation'], {'status': 'PENDING_REVIEW'})
+        self.assertEqual(stale['publication'], history)
+        self.assertEqual(self.action(staff, 'publish', 'expired-approval',
+                                     approval_id=approved['decision_id']).status_code, 409)
+
+        renewed = self.data(self.action(staff, 'approve', 'renewed-approval'))
+        self.assertNotEqual(renewed['decision_id'], original['approval_id'])
+        self.assertEqual(renewed['rule_version'], current_rules['version'])
+        self.assertNotEqual(renewed['rule_version'], approved['rule_version'])
+        latest = self.data(staff.get(detail))
+        self.assertEqual(latest['moderation'], renewed)
+        self.assertEqual(latest['publication'], history)
+        self.data(self.action(staff, 'publish', 'renewed-publication', approval_id=renewed['decision_id']))
+        self.data(self.client_for(FIRST_ADMIN).post(f'{ADMIN}grants/{MODERATOR}/revoke/', {
+            'expected_version': 1, 'client_request_id': 'revoke-publication-reader',
+        }, format='json'))
+        self.assertEqual(staff.get(publications).status_code, 403)
+        self.assertEqual(staff.get(detail).status_code, 403)
+
     def test_staff_membership_replacement_does_not_inherit_the_grant(self):
         self.grant()
         moderator = self.client_for(MODERATOR)

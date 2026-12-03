@@ -1,3 +1,4 @@
+import { ProviderFeedModeration } from "@/components/ProviderFeedModeration"
 import { DataRegion, DataValue, usePageDataState } from "@/components/page-data-state"
 import type { StatusReadState } from "@/components/Status"
 import { Badge } from "@/components/ui/badge"
@@ -490,6 +491,10 @@ export default function ClubOperationsPage() {
 export function OperationPage({ section }: { section: OperationSection }) {
   const auth = useAdminAuth()
   const page = operationPages.find(page => page.section === section)!
+  if (section === "feed") return <div className="admin-operations-page space-y-4">
+    <ProviderFeedModeration />
+    {auth.hasPerm(page.permission) && <VisibilityRecords kind="feed" />}
+  </div>
   if (!auth.hasPerm(page.permission)) return <Navigate to="/403" replace />
   return (
     <div className="admin-operations-page space-y-4">
@@ -503,7 +508,7 @@ export function OperationPage({ section }: { section: OperationSection }) {
         <StoreFollowersPage key={auth.revision} />
       ) : section === "lotteries" ? (
         <LotteriesPage />
-      ) : section === "feed" || section === "namings" ? (
+      ) : section === "namings" ? (
         <VisibilityRecords kind={section} />
       ) : section === "external" ? (
         <ExternalPoints />

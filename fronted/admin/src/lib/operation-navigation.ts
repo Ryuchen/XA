@@ -8,7 +8,7 @@ export const operationPages = [
   { section: "lotteries", path: "lotteries", title: "幸运转盘", permission: "engagement:view", keywords: ["积分抽奖", "奖池", "中奖"] },
   { section: "giftBenefits", path: "gift-benefits", title: "赠礼附送", permission: "engagement:view", keywords: ["礼物", "赠送权益", "累计赠礼"] },
   { section: "rules", path: "broadcast-rules", title: "播报规则", permission: "engagement:view", keywords: ["事件模板", "隐私", "展示时长"] },
-  { section: "feed", path: "broadcasts", title: "播报记录", permission: "engagement:view", keywords: ["公开播报", "展示记录"] },
+  { section: "feed", path: "broadcasts", title: "播报与陪玩动态", permission: "engagement:view", keywords: ["公开播报", "动态审核", "评价审核"] },
   { section: "namings", path: "provider-namings", title: "陪玩冠名", permission: "engagement:view", keywords: ["冠名权益", "有效期", "展示"] },
   { section: "content", path: "club-content", title: "运营内容", permission: "engagement:view", keywords: ["活动海报", "下单须知", "售后标准", "积分规则"] },
   { section: "external", path: "external-points", title: "外部积分登记", permission: "engagement:points", keywords: ["积分来源", "登记", "外部流水"] },
@@ -30,7 +30,7 @@ export function resolveOperationLocation(search: string, hasPerm: (permission: s
   const page = section
     ? operationPages.find(page => page.section === section)
     : operationPages.find(page => hasPerm(page.permission))
-  if (!page || !hasPerm(page.permission)) return null
+  if (!page || (page.section !== "feed" && !hasPerm(page.permission))) return null
   params.delete("tab")
   return { pathname: `/${page.path}`, search: params.size ? `?${params.toString()}` : "" }
 }

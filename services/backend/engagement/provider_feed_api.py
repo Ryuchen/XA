@@ -12,15 +12,15 @@ from wallet.services import DERIVED_KEY_PREFIX
 
 from .db_conflict import api_lock_conflict
 from .provider_feed import _validated_text, get_draft, get_draft_review, request_draft_review, submit_draft, withdraw_draft
-from .models import ProviderFeedEvaluation, ProviderFeedEvaluationGrant
+from .models import ProviderFeedEvaluation, ProviderFeedEvaluationGrant, ProviderFeedPublication
 from .provider_feed_evaluations import submit_evaluation
 from .provider_feed_evaluation_review import (
     EvaluationKind, evaluation_data, moderate_evaluation, staff_evaluations, visible_evaluations,
 )
 from .provider_feed_favorites import set_favorite, visible_favorites
 from .provider_feed_moderation import (
-    GRANT_ACTIONS, Kind, ModerationUnavailable, moderate, publication_data, published_feed, read_grant, review_outcome,
-    staff_publications, staff_reviews,
+    GRANT_ACTIONS, Kind, ModerationUnavailable, moderate, publication_approval_data, publication_data,
+    published_feed, read_grant, review_outcome, staff_publications, staff_reviews,
 )
 from .views import IsBoss
 
@@ -187,6 +187,16 @@ class ProviderFeedModerationReviewView(APIView):
         if data is None:
             raise NotFound('本店审核申请不存在或已失效')
         data['moderation'] = review_outcome(review)
+        publication = (ProviderFeedPublication.objects.filter(approval__review=review)
+                       .select_related('approval__compliance_receipt').order_by('-pk').first())
+        data['publication'] = None
+        if publication is not None:
+            data['publication'] = {
+                'id': publication.pk,
+                'approval_id': publication.approval_id,
+                'status': 'PUBLISHED' if publication.pk == review.draft.current_publication_id else 'TAKEN_DOWN',
+                'approval': publication_approval_data(publication, review),
+            }
         return Response({'code': 0, 'data': data})
 
 
@@ -201,7 +211,8 @@ class ProviderFeedModerationPublicationsView(APIView):
     def serialize(publication):
         review = publication.approval.review
         return {'id': publication.pk, 'review_id': review.pk, 'published_version': review.draft_version,
-                'published_at': publication.published_at.isoformat()}
+                'published_at': publication.published_at.isoformat(),
+                'approval': publication_approval_data(publication, review)}
 
 
 @method_decorator(never_cache, name='dispatch')

@@ -157,7 +157,8 @@ const pages: Record<string, ComponentType> = {
   ...Object.fromEntries(operationPages.map(page => [page.path, () => <OperationPage section={page.section} />])),
 }
 const permissions: Record<string, string | string[]> = {
-  ...Object.fromEntries(operationPages.map(page => [page.path, page.permission])),
+  // The dynamic feed API checks its own staff grants. The legacy broadcast list checks engagement:view inside the page.
+  ...Object.fromEntries(operationPages.filter(page => page.section !== "feed").map(page => [page.path, page.permission])),
   modules: ["module:view", "module:manage"],
   dashboard: "dashboard:view",
   "player-dashboard": "player_dashboard:view",
