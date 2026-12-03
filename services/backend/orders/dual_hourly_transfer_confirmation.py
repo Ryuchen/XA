@@ -133,7 +133,7 @@ def confirmation(order, seat_number, actor, *, key=None, actual=None):
             clock = None
         at = clock.at if clock else rows[-1].confirmed_at if rows else None
         if not agreement:
-            _original_source(order)
+            _original_source(order, seat_number)
             _require_within_aftersale(order, at)
             _incoming_completion(order, outgoing, incoming, at, required=completed)
         state = _state(order, seat_number, segments, purchased, agreement, rows, at, actor.pk)
@@ -173,7 +173,7 @@ def confirmation(order, seat_number, actor, *, key=None, actual=None):
     wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id,
                         for_update=True, create=False, bind_missing=False)
     _participant_cycle(order, segment, actor, lock=True)
-    payment, source = _original_source(order, lock=True)
+    payment, source, _ = _original_source(order, seat_number, lock=True)
     current_purchased, current_segments, _ = _seat_segments(order, seat_number)
     if (not wallet or not wallet.is_active or wallet.pk != payment.wallet_id
             or purchased != current_purchased or [seg.pk for seg in current_segments] != [seg.pk for seg in segments]

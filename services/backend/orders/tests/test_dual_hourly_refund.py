@@ -108,6 +108,147 @@ class DualHourlyRefundTest(APITransactionTestCase):
     def early_url(self, order, seat=1):
         return f'/api/orders/orders/{order.pk}/early-completion/hours/seats/{seat}/'
 
+    def transfer_hourly_seat(self, order, *, minutes, retained, transferred):
+        from orders.models import OrderOriginalShareTransfer
+
+        incoming = make_provider(deposit_paid=40000)
+        account = get_or_create_account_for_legacy_user(incoming)
+        self.accounts[incoming.pk] = account
+        link_legacy_relations(incoming, account)
+        profile = incoming.escort_profile
+        profile.account = account
+        profile.save(update_fields=['account'])
+        handover = order.in_service_at + timedelta(minutes=minutes)
+        url = f'/api/orders/orders/{order.pk}/'
+        self.login(self.admin)
+        with flow.settlement_time(handover):
+            self.ok(self.client.post(f'/api/admin/orders/{order.pk}/transfer/', {
+                'reason': '隔离同席转单验收', 'transfers': [{
+                    'old_provider_id': self.affected_account.pk, 'new_provider_id': account.pk,
+                    'original_share': {'retained': retained, 'transferred': transferred, 'agreement': '双方确认原价份额'},
+                }],
+            }, format='json'))
+            event = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order)
+            self.login(self.provider)
+            self.ok(self.client.post(url + 'participation-evidence/', {
+                'segment_id': event.previous_segment_id, 'completion_image': flow.screenshot(),
+            }, format='multipart'))
+            self.login(incoming)
+            self.ok(self.client.post(url + 'participation-start/', {
+                'segment_id': event.next_segment_id, 'entry_image': flow.screenshot(),
+                'client_request_id': 'seat-plan-handover-start',
+            }, format='multipart'))
+
+        return incoming, account, event, handover
+
+    def review_hourly_segment(self, order, segment_id, user):
+        self.login(user)
+        for action, values in (('open', {}), ('upload', {'image': flow.screenshot()}), ('submit', {'version': 0})):
+            self.ok(self.client.post(f'/api/orders/orders/{order.pk}/segment-report/', {
+                'action': action, 'segment_id': segment_id,
+                'client_request_id': f'confirmed-seat-{segment_id}-{action}', **values,
+            }, format='multipart' if action == 'upload' else 'json'))
+        self.login(self.admin)
+        result = self.client.post(f'/api/admin/orders/{order.pk}/segments/{segment_id}/report-review/',
+            {'action': 'approve', 'version': 1}, format='json')
+        self.assertEqual(self.ok(result)['status'], 'APPROVED')
+        return result
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
+                       SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+                       SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True)
+    def test_transferred_shared_coupon_uses_original_seat_payment(self):
+        from coupons.models import SharedHourlyCouponPayment
+        from engagement.confirmation import aftersale_deadline, process_order
+        from orders.dual_hourly_transfer_refund import PROOF
+        from orders.platform_service_fee_refunds import fee_after_refunds
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+
+        self.store = resolve_store()
+        PlatformServiceFeeTests.authorize_store(self)
+        order, coupon = self.shared_coupon_order()
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual(payment.amount, -1600)
+        incoming, account, event, handover = self.transfer_hourly_seat(
+            order, minutes=20, retained=400, transferred=600)
+        other = event.previous_segment.attribution.segments.get(provider_account=self.other_account)
+        cutoff = handover + timedelta(minutes=15)
+        self.submit_completion(order, incoming, cutoff)
+        coupon.threshold = 1500
+        coupon.save(update_fields=['threshold'])
+        with flow.settlement_time(cutoff + timedelta(seconds=1)):
+            for user, key, seconds in (
+                (self.provider, 'coupon-transfer-a', 1200),
+                (incoming, 'coupon-transfer-c', 900),
+                (self.boss, 'coupon-transfer-boss', 2100),
+            ):
+                signed = self.confirm_by_http(order, user, key, seconds=seconds)
+                self.assertEqual(signed.status_code, 201, signed.data)
+            self.review_hourly_segment(order, event.previous_segment_id, self.provider)
+            self.review_hourly_segment(order, event.next_segment_id, incoming)
+
+            self.login(incoming)
+            ready = self.ok(self.client.get(self.early_url(order)))
+            self.assertEqual((ready['actual_seconds'], ready['billable_seconds'],
+                              ready['ready_refund_amount'], ready['can_apply_refund']), (2100, 1800, 300, True))
+            with transaction.atomic():
+                SharedHourlyCouponPayment.objects.filter(payment=payment).update(signed_terms='bad-signature')
+                self.assertEqual(self.refund_by_http(order, incoming).status_code, 409)
+                self.assertFalse(order.refund_records.exists())
+                self.assertFalse(IdempotencyKey.objects.filter(request_id='dual-seat-refund').exists())
+                transaction.set_rollback(True)
+            receipt = self.ok(self.refund_by_http(order, incoming))
+            self.assertEqual(self.ok(self.refund_by_http(order, incoming)), receipt)
+            self.assertEqual(self.refund_by_http(order, incoming, 'another-coupon-refund').status_code, 409)
+
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ('IN_SERVICE', 'PARTIALLY_REFUNDED'))
+        self.assertIsNone(order.work_stints.get(account=self.other_account).completed_at)
+        self.assertFalse(order.platform_service_fees.exists())
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                         [('PAY', -1600), ('REFUND', 300)])
+        refund = order.refund_records.get()
+        self.assertEqual((refund.pk, refund.customer_transaction.wallet_id), (receipt['refund_id'], payment.wallet_id))
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        self.assertEqual((source.refunded_amount, source.allocation.refunded_amount, source.allocation.lot.remaining),
+                         (300, 300, 98700))
+        self.assertEqual(order.used_coupons.get().status, 'USED')
+        self.assertEqual(refund.benefit_effects['order_coupon_results'][0]['outcome'], 'NOT_RETURNED')
+        proof = refund.benefit_effects[PROOF]
+        self.assertEqual(proof['shared_coupon']['threshold'], 2000)
+        self.assertEqual([(row['original'], row['paid']) for row in proof['shared_coupon']['seats']],
+                         [(1000, 800), (1000, 800)])
+        # D101 rounds the 96 and 144 internal-unit deductions up to whole coins.
+        self.assertEqual(dict(proof['deductions']), {event.previous_segment_id: 100, event.next_segment_id: 150})
+        self.assertEqual(proof['rounding_to_store'], 10)
+
+        self.submit_completion(order, self.other, order.in_service_at + timedelta(hours=1))
+        order.refresh_from_db()
+        reviewed_at = order.completed_at + timedelta(seconds=1)
+        with flow.settlement_time(reviewed_at):
+            self.review_hourly_segment(order, other.pk, self.other)
+        due = max(aftersale_deadline(order), reviewed_at + timedelta(hours=order.service_freeze_hours))
+        with store_context(self.store), flow.settlement_time(due):
+            process_order(order.pk)
+            order.refresh_from_db()
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.status, fee.payment_id, fee.original_coin_hundredths,
+                              fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                             ('ACCRUED', payment.pk, 20000, 17000, 170), fee.review_reason)
+            self.assertEqual(fee_after_refunds(fee), (170, None))
+            for record, changes in (
+                (SharedHourlyCouponPayment.objects.filter(payment=payment), {'signed_terms': 'bad-signature'}),
+                (Transaction.objects.filter(pk=refund.customer_transaction_id), {'amount': 290, 'balance_after': 98690}),
+            ):
+                with transaction.atomic():
+                    record.update(**changes)
+                    self.assertEqual(fee_after_refunds(fee), (None, 'REFUND_EVIDENCE_UNVERIFIED'))
+                    transaction.set_rollback(True)
+            self.assertEqual(fee_after_refunds(fee), (170, None))
+        self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
+                         {self.affected_account.pk: 156, account.pk: 234, self.other_account.pk: 640})
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, 270)
+
     def test_transferred_paid_seat_plan_totals_time_once_and_preserves_the_other_seat(self):
         self.check_transferred_seat_return()
 
@@ -135,7 +276,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
         from engagement.models import ClubOperationConfig
         from orders.dual_hourly_transfer_refund import PROOF
         from orders.dual_hourly_transfer_plan import Confirmation, plan_transferred_seat_completion
-        from orders.models import OrderOriginalShareTransfer, OrderSegmentPersonSettlement, TransferredHourlyAgreement
+        from orders.models import OrderSegmentPersonSettlement, TransferredHourlyAgreement
         from orders.platform_service_fee_refunds import fee_after_refunds
         from orders.services import settle_order
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
@@ -148,34 +289,9 @@ class DualHourlyRefundTest(APITransactionTestCase):
         wallet_gate_supported = mysql and settings.ISOLATED_CONTROL_PLANE
         license_ = PlatformServiceFeeTests.authorize_store(self)
         ClubOperationConfig.objects.get_or_create(pk=1)
-        incoming = make_provider(deposit_paid=40000)
-        account = get_or_create_account_for_legacy_user(incoming)
-        self.accounts[incoming.pk] = account
-        link_legacy_relations(incoming, account)
-        profile = incoming.escort_profile
-        profile.account = account
-        profile.save(update_fields=['account'])
         order = self.paid_order()
-        handover = order.in_service_at + timedelta(minutes=40)
+        incoming, account, event, handover = self.transfer_hourly_seat(order, minutes=40, retained=8000, transferred=12000)
         url = f'/api/orders/orders/{order.pk}/'
-        self.login(self.admin)
-        with flow.settlement_time(handover):
-            self.ok(self.client.post(f'/api/admin/orders/{order.pk}/transfer/', {
-                'reason': '隔离同席转单验收', 'transfers': [{
-                    'old_provider_id': self.affected_account.pk, 'new_provider_id': account.pk,
-                    'original_share': {'retained': 8000, 'transferred': 12000, 'agreement': '双方确认原价份额'},
-                }],
-            }, format='json'))
-            event = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order)
-            self.login(self.provider)
-            self.ok(self.client.post(url + 'participation-evidence/', {
-                'segment_id': event.previous_segment_id, 'completion_image': flow.screenshot(),
-            }, format='multipart'))
-            self.login(incoming)
-            self.ok(self.client.post(url + 'participation-start/', {
-                'segment_id': event.next_segment_id, 'entry_image': flow.screenshot(),
-                'client_request_id': 'seat-plan-handover-start',
-            }, format='multipart'))
 
         completion_at = handover + timedelta(minutes=30)
         other_completion_at = order.in_service_at + timedelta(hours=2)
@@ -356,29 +472,16 @@ class DualHourlyRefundTest(APITransactionTestCase):
         # Exercise the actual review and refund routes with the signed order.
         other_id = event.previous_segment.attribution.segments.get(provider_account=self.other_account).pk
 
-        def review_segment(segment_id, user):
-            self.login(user)
-            for action, values in (('open', {}), ('upload', {'image': flow.screenshot()}), ('submit', {'version': 0})):
-                self.ok(self.client.post(url + 'segment-report/', {
-                    'action': action, 'segment_id': segment_id,
-                    'client_request_id': f'confirmed-seat-{segment_id}-{action}', **values,
-                }, format='multipart' if action == 'upload' else 'json'))
-            self.login(self.admin)
-            result = self.client.post(f'/api/admin/orders/{order.pk}/segments/{segment_id}/report-review/',
-                {'action': 'approve', 'version': 1}, format='json')
-            self.assertEqual(self.ok(result)['status'], 'APPROVED')
-            return result
-
         at += timedelta(seconds=3)
         with flow.settlement_time(at):
-            reviews = [review_segment(old_id, self.provider)]
+            reviews = [self.review_hourly_segment(order, old_id, self.provider)]
             pre_completion = self.refund_by_http(order, incoming, 'original-seat-refund')
             self.assertEqual(pre_completion.status_code, 409, pre_completion.data)
             self.assertFalse(order.refund_records.exists())
         due_at = other_completion_at + timedelta(seconds=4, hours=max(order.service_freeze_hours, order.service_aftersale_hours))
         with flow.settlement_time(at + timedelta(seconds=2)):
             self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
-            reviews.append(review_segment(new_id, incoming))
+            reviews.append(self.review_hourly_segment(order, new_id, incoming))
             receipts = IdempotencyKey.objects.count()
             conditions = (
                 (incoming, 5000, True),
@@ -467,7 +570,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
         with transaction.atomic():
             self.submit_completion(order, self.other, other_completion_at)
             with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
-                review_segment(other_id, self.other)
+                self.review_hourly_segment(order, other_id, self.other)
             with flow.settlement_time(due_at):
                 # After the deadline, consensus still blocks the original gross plan.
                 self.assertEqual(settle_order(Order.objects.select_for_update().get(pk=order.pk)), [])
@@ -536,7 +639,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
         order.refresh_from_db()
         self.assertEqual((order.status, order.completed_at), (Order.Status.COMPLETED, other_completion_at))
         with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
-            reviews.append(review_segment(other_id, self.other))
+            reviews.append(self.review_hourly_segment(order, other_id, self.other))
             summary = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/segment-settlement-plan/'))
             self.assertEqual({row['account_id']: row['income'] for row in summary['persons']},
                              {self.affected_account.pk: 4800, account.pk: 7200, self.other_account.pk: 16000})

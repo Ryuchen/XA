@@ -102,15 +102,18 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
 
         refund = refunds[0]
         manifest = getattr(order, 'segment_settlement_manifest', None)
+        discount = _hundredths(order.coupon_discount, LEGACY_COIN_UNITS)
         if (not manifest or not settled_at or order.settled_at != settled_at
-                or paid != gross or refund.created_at > settled_at):
+                or paid + discount != gross or refund.created_at > settled_at):
             raise ValueError('同席提前完成平台服务费基数待核对')
+        # 逐段清单会重新核对付款时的共券分摊、原本金来源和实际返款。
         with transaction.atomic():
             verify_finalized(order, manifest)
         proof = manifest.plan.get(PROOF, {})
-        if (proof.get('payment_id'), proof.get('refund_id')) != (payment.pk, refund.pk):
+        credit = refund.customer_transaction
+        if (proof.get('payment_id'), proof.get('refund_id'), proof.get('credit_id')) != (payment.pk, refund.pk, credit.pk):
             raise ValueError('同席提前完成平台服务费基数待核对')
-        return gross - _hundredths(refund.amount, payment.coin_units_per_coin)
+        return gross - _hundredths(credit.amount, credit.coin_units_per_coin)
     team_credits = {}
     if team_fee_proof_required(order, payment):
         if refunds:

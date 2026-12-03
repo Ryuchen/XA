@@ -22,6 +22,7 @@ from .dual_hourly_transfer_plan import (
 from .early_completion_models import TransferredHourlyAgreement, TransferredHourlyConfirmation
 from .early_completion_rounds import EarlyCompletionConflict, _participant_cycle
 from .models import OrderRefund
+from .precise_discount import coupon_outcome
 from .precise_settlement import _valid_credit
 from .settlement import SettlementError
 
@@ -54,7 +55,7 @@ def _fingerprint(order, agreement, incoming):
                   f'{incoming.provider_business_cycle}'.encode()).hexdigest()
 
 
-def _priced_evidence(order, agreement, payment, source, clock, *, refund=None):
+def _priced_evidence(order, agreement, payment, source, coupon, clock, *, refund=None):
     from .segment_settlement import _report_versions
 
     purchased, affected, _ = _seat_segments(order, agreement.seat_number)
@@ -69,7 +70,7 @@ def _priced_evidence(order, agreement, payment, source, clock, *, refund=None):
                                                row.confirmed_at) for row in rows}
     fact = _incoming_completion(order, outgoing, incoming, cutoff, required=True)
     plan = _plan(order, agreement.seat_number, signatures.pop(None), signatures, agreement.threshold_seconds,
-                 payment, source, incoming_end=fact.completed_at, refund=refund)
+                 payment, source, coupon, incoming_end=fact.completed_at, refund=refund)
     reports = []
     for person in plan.settlement.persons:
         if person.account_id in (outgoing.provider_account_id, incoming.provider_account_id):
@@ -90,7 +91,11 @@ def _priced_evidence(order, agreement, payment, source, clock, *, refund=None):
         'segments': [asdict(line) for line in plan.settlement.segments],
         'store_income': plan.settlement.store_income, 'rounding_to_store': plan.rounding_to_store,
     }
-    return plan, proof
+    effects = {PROOF: proof}
+    if coupon:
+        proof['shared_coupon'] = {'threshold': coupon['threshold'], 'seats': coupon['seats']}
+        effects['order_coupon_results'] = coupon_outcome(coupon['coupon'], full=False)
+    return plan, effects
 
 
 def verify_transferred_refund(order, refund):
@@ -117,14 +122,14 @@ def verify_transferred_refund(order, refund):
             or (credit.operator_account_id, credit.operator_id) != (refund.operator_account_id, refund.operator_id)
             or credit.created_at != refund.created_at or order.refunded_at != refund.created_at):
         raise SettlementError('原同席退款回执或余额流水待核对')
-    payment, source = _original_source(order, refund=refund)
+    payment, source, coupon = _original_source(order, agreement.seat_number, refund=refund)
     clock = require_clock()
     if (credit.wallet_id != payment.wallet_id or not payment.created_at <= credit.created_at <= clock.at
             or payment.pk >= credit.pk or (order.settled_at and credit.created_at > order.settled_at)):
         raise SettlementError('该席返款与原付款钱包或时点不符')
     with clock_scope(clock):
-        plan, proof = _priced_evidence(order, agreement, payment, source, clock, refund=refund)
-    if plan.refund_amount != refund.amount or refund.benefit_effects[PROOF] != proof:
+        plan, effects = _priced_evidence(order, agreement, payment, source, coupon, clock, refund=refund)
+    if plan.refund_amount != refund.amount or refund.benefit_effects != effects:
         raise SettlementError('原同席退款分段金额待核对')
     return plan
 
@@ -165,17 +170,17 @@ def _prepare_refund(order, agreement, assignment, *, lock):
             or not LegacyAccountMap.objects.filter(account_id=incoming.provider_account_id,
                                                    legacy_user_id=assignment.provider_id).exists()):
         raise SettlementError('原钱包或退款签认账号待核对')
-    payment, source = _original_source(order, lock=lock)
+    payment, source, coupon = _original_source(order, agreement.seat_number, lock=lock)
     clock = sample(fresh=lock)
     _require_within_aftersale(order, clock.at)
     with clock_scope(clock):
-        plan, proof = _priced_evidence(order, agreement, payment, source, clock)
+        plan, effects = _priced_evidence(order, agreement, payment, source, coupon, clock)
 
     _dual_hourly_fee_amounts(order, plan.refund_amount, LEGACY_COIN_UNITS)
     if (wallet.pk != payment.wallet_id or wallet.balance != payment.wallet.balance
             or wallet.balance + plan.refund_amount > coin_amount_limit(LEGACY_COIN_UNITS)):
         raise SettlementError('原付款钱包或退款余额范围待核对')
-    return plan, proof, clock
+    return plan, effects, clock
 
 
 def _write_gates_known_open(order):
@@ -240,13 +245,13 @@ def apply_locked(order, agreement, seat_number, actor, key, *, pause):
         raise EarlyCompletionConflict('已办理单席提前完成，请按原请求编号查看')
     if pause is not None:
         raise pause
-    plan, proof, clock = _prepare_refund(order, agreement, assignment, lock=True)
+    plan, effects, clock = _prepare_refund(order, agreement, assignment, lock=True)
     if not claim_idempotency_key(account=actor, request_id=key, scope=REFUND_SCOPE):
         raise EarlyCompletionConflict('请求编号已用于其他操作或席位')
     reason = '双陪小时预约同席转单提前完成退差额'
     refund = OrderRefund.objects.create(order=order, amount=plan.refund_amount, reason=reason,
         operator_id=assignment.provider_id, operator_account=actor, created_at=clock.at,
-        client_request_id=key, request_fingerprint=fingerprint, benefit_effects={PROOF: proof})
+        client_request_id=key, request_fingerprint=fingerprint, benefit_effects=effects)
     refund_default_sources(order, refund.amount)
     credit = _credit_wallet(order=order, amount=refund.amount, tx_type=Transaction.TxType.REFUND,
         remark=f'{reason}：{order.order_no}', event=REFUND_SCOPE, trace_id=new_trace_id(),

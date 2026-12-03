@@ -10,7 +10,10 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.settlement_clocks import clock_scope, require_clock
 
-from .early_completion_hours import _dual_hourly_recharge, _require_dual_hourly_principal_scope, hourly_seat_amounts
+from .dual_hourly_coupon import verified as verified_coupon
+from .early_completion_hours import (
+    _dual_hourly_recharge, _require_dual_hourly_principal_scope, hourly_seat_amounts, shared_coupon_seat_amounts,
+)
 from .models import Order, OrderOriginalShareTransfer, OrderSegmentFinancialSnapshot, Reservation, ReservationSeat
 from .refund_math import _allocate_provider_burden
 from .reservation_pricing import HOURLY_UNITS, early_completion_seconds
@@ -147,12 +150,12 @@ def _checked_seconds(order, segments, boss, confirmations, now, *, incoming_end=
     return actual
 
 
-def _original_source(order, *, lock=False, refund=None):
+def _original_source(order, seat_number, *, lock=False, refund=None):
     if (order.required_provider_count != 2 or order.escort_mode != Order.EscortMode.DOUBLE
-            or order.price_unit_snapshot not in HOURLY_UNITS or order.amount != order.original_amount
+            or order.price_unit_snapshot not in HOURLY_UNITS or order.amount != order.original_amount - order.coupon_discount
             or not order.amount or order.is_gift_snapshot or order.source_order_id or order.room_required_snapshot
             or order.experience_kind or order.settlement_mode != Order.SettlementMode.REPORT_APPROVAL
-            or order.boss_discount or order.promo_discount or order.coupon_discount or order.used_coupons.exists()
+            or order.boss_discount or order.promo_discount or (not order.coupon_discount and order.used_coupons.exists())
             or order.inviter_account_id or order.inviter_id or order.inviter_commission or order.promotion_id
             or order.funding_terms is not None or hasattr(order, 'points_redemption')
             or hasattr(order, 'precise_settlement') or order.prestart_handoffs.exists()):
@@ -186,7 +189,24 @@ def _original_source(order, *, lock=False, refund=None):
         raise SettlementError('原双陪预约的单一未退本金待核对')
     _dual_hourly_recharge(order, payment, sources[0], LEGACY_COIN_UNITS)
 
-    return payment, sources[0]
+    coupon = None
+    if order.coupon_discount:
+        _, segments, other = _seat_segments(order, seat_number)
+        outgoing = segments[0]
+        reservation = order.reservation
+        seats = list(reservation.seats.all())
+        accounts = {outgoing.provider_account_id: outgoing, other.provider_account_id: other}
+        assignments = {row.provider_account_id: row for row in order.providers.filter(provider_account_id__in=accounts)}
+        if set(assignments) != set(accounts) or any(
+            (assignments[seat.provider_account_id].provider_id, assignments[seat.provider_account_id].provider_business_cycle,
+             assignments[seat.provider_account_id].released_at)
+            != (seat.provider_id, seat.provider_business_cycle, accounts[seat.provider_account_id].released_at)
+            for seat in seats
+        ):
+            raise SettlementError('原共券席位的陪玩归属待核对')
+        coupon = verified_coupon(order, payment, reservation, seats, assignments, lock=lock,
+                                 transfer=outgoing.original_transfer_out, untouched=other)
+    return payment, sources[0], coupon
 
 
 def incoming_seat_for_early_review(order, segment):
@@ -203,7 +223,7 @@ def incoming_seat_for_early_review(order, segment):
     if len(numbers) != 1:
         return None
     try:
-        _original_source(order)
+        _original_source(order, numbers[0])
         _, segments, _ = _seat_segments(order, numbers[0])
     except SettlementError:
         return None
@@ -220,14 +240,14 @@ def plan_transferred_seat_completion(order_id, seat_number, *, boss, confirmatio
     """Propose a refund from authenticated confirmation evidence for locked recheck at execution."""
     order = Order.objects.select_for_update().get(pk=order_id)
     completed = order.status == Order.Status.COMPLETED
-    payment, source = _original_source(order)
+    payment, source, coupon = _original_source(order, seat_number)
     _, segments, _ = _seat_segments(order, seat_number)
     fact = _incoming_completion(order, *segments, require_clock().at, required=completed)
-    return _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, source,
+    return _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, source, coupon,
                  incoming_end=fact.completed_at if fact else None)
 
 
-def _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, source, *, incoming_end, refund=None):
+def _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, source, coupon, *, incoming_end, refund=None):
     purchased, affected, other = _seat_segments(order, seat_number)
     clock = require_clock()
     actual = _checked_seconds(order, affected, boss, confirmations, clock.at, incoming_end=incoming_end)
@@ -236,9 +256,7 @@ def _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, s
         original = build_segment_settlement_plan(order, allow_recorded=refund is not None, _sa08_gross_refund=refund)
     weights = {segment.pk: segment.original_share for segment in affected}
     original_by_id = {line.segment_id: line for line in original.segments}
-    if (set(original_by_id) != set(weights) | {other.pk}
-            or any(weight <= 0 or original_by_id[pk].basis != weight for pk, weight in weights.items())
-            or sum(weights.values()) != original_by_id[other.pk].basis):
+    if set(original_by_id) != set(weights) | {other.pk} or any(weight <= 0 for weight in weights.values()):
         raise SettlementError('原席实付和各段原价份额待核对')
     rates = dict(OrderSegmentFinancialSnapshot.objects.filter(
         segment_id__in=original_by_id, commission_type='PERCENT',
@@ -247,15 +265,31 @@ def _plan(order, seat_number, boss, confirmations, threshold_seconds, payment, s
             or rates[affected[0].pk] != rates[affected[1].pk]):
         raise SettlementError('同席各段的原比例抽成待核对')
     rate = rates[affected[0].pk]
-    seat_paid = sum(weights.values())
+    if coupon:
+        paid_seat, untouched = coupon['seats'][seat_number - 1], coupon['seats'][2 - seat_number]
+        if (sum(original_by_id[pk].basis for pk in weights) != paid_seat['paid']
+                or original_by_id[other.pk].basis != untouched['paid']
+                or (rate, rates[other.pk]) != (paid_seat['rate'], untouched['rate'])
+                or original_by_id[other.pk].income != untouched['income']):
+            raise SettlementError('原共券成交份额或抽成与履约段不符')
+        seat_paid = paid_seat['paid']
+    else:
+        if (any(original_by_id[pk].basis != weight for pk, weight in weights.items())
+                or sum(weights.values()) != original_by_id[other.pk].basis):
+            raise SettlementError('原席实付和各段原价份额待核对')
+        seat_paid = sum(weights.values())
     income_before = sum(original_by_id[pk].income for pk in weights)
-    amounts = hourly_seat_amounts(seat_paid, purchased_seconds=purchased,
-                                  billable_seconds=billable, commission_rate=rate)
     def hundredths(amount):
         return convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
 
-    exact = hourly_seat_amounts(hundredths(seat_paid),
-                                purchased_seconds=purchased, billable_seconds=billable, commission_rate=rate)
+    def quote(scale):
+        if coupon:
+            return shared_coupon_seat_amounts(seat_paid, original=paid_seat['original'], purchased_seconds=purchased,
+                                              billable_seconds=billable, commission_rate=rate, coupon=coupon, scale=scale)
+        return hourly_seat_amounts(seat_paid * scale, purchased_seconds=purchased,
+                                   billable_seconds=billable, commission_rate=rate)
+
+    amounts, exact = quote(1), quote(hundredths(1))
     if (not amounts.refund_amount or income_before != compute_provider_income(seat_paid, commission_rate=rate)
             or (exact.refund_amount, exact.provider_income)
                != (hundredths(amounts.refund_amount), hundredths(amounts.provider_income))):

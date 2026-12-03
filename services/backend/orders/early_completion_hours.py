@@ -168,20 +168,12 @@ class DualHourlySeatBasis:
 
     def amounts(self, billable, *, units=None):
         scale = convert_coin_units(1, self.coin_units_per_coin, units or self.coin_units_per_coin)
-        paid = self.paid_amount * scale
-        prorated = hourly_seat_amounts(paid, purchased_seconds=self.purchased_seconds,
-                                       billable_seconds=billable, commission_rate=self.commission_rate)
         if self.shared_coupon is None:
-            return prorated
-        original = self.original_amount * scale
-        unused = original * (self.purchased_seconds - billable) // self.purchased_seconds
-        retained = original - unused
-        if self.shared_coupon['original'] * scale - unused >= self.shared_coupon['threshold'] * scale:
-            retained = max(0, retained - (original - paid))
-        if retained > paid:
-            return prorated
-        income = compute_provider_income(retained, commission_rate=self.commission_rate)
-        return HourlySeatAmounts(paid - retained, income, retained - income)
+            return hourly_seat_amounts(self.paid_amount * scale, purchased_seconds=self.purchased_seconds,
+                                       billable_seconds=billable, commission_rate=self.commission_rate)
+        return shared_coupon_seat_amounts(self.paid_amount, original=self.original_amount,
+                                          purchased_seconds=self.purchased_seconds, billable_seconds=billable,
+                                          commission_rate=self.commission_rate, coupon=self.shared_coupon, scale=scale)
 
 
 def read_dual_hourly_seat_basis(order, seat_number):
@@ -324,6 +316,21 @@ def hourly_seat_amounts(original_paid, *, purchased_seconds, billable_seconds, c
     retained = original_paid - refund
     provider_income = compute_provider_income(retained, commission_rate=commission_rate)
     return HourlySeatAmounts(refund, provider_income, retained - provider_income)
+
+
+def shared_coupon_seat_amounts(paid, *, original, purchased_seconds, billable_seconds, commission_rate, coupon, scale):
+    paid *= scale
+    original *= scale
+    prorated = hourly_seat_amounts(paid, purchased_seconds=purchased_seconds,
+                                  billable_seconds=billable_seconds, commission_rate=commission_rate)
+    unused = original * (purchased_seconds - billable_seconds) // purchased_seconds
+    retained = original - unused
+    if coupon['original'] * scale - unused >= coupon['threshold'] * scale:
+        retained = max(0, retained - (original - paid))
+    if retained > paid:
+        return prorated
+    income = compute_provider_income(retained, commission_rate=commission_rate)
+    return HourlySeatAmounts(paid - retained, income, retained - income)
 
 
 def _state(order, baseline, agreement, *, rules=None, confirmations=None):
