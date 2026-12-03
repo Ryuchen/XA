@@ -1484,6 +1484,134 @@ class PlatformClosureReturnTests(TransactionTestCase):
         self.second.refresh_from_db()
         self.assertEqual(self.second.status, Store.Status.ACTIVE)
 
+    def test_preflight_binds_paid_receipts_to_the_original_owner_posting_and_request(self):
+        def preflight(store):
+            response = self.client.get(
+                f'/api/admin/platform/store-management/{store.pk}/closure/settlement-readiness',
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+            return response.data['data']
+
+        # Both tenants use the same local owner and request numbers for different payments.
+        for store, amount in ((self.first, 12500), (self.second, 7700)):
+            self.enter_settlement(store)
+            prepared = self.prepare(store)
+            self.assertEqual(prepared.status_code, 201, prepared.content)
+            paid = self.payment(store, prepared.data['data']['case_id'], amount_fen=amount)
+            self.assertEqual(paid.status_code, 200, paid.content)
+            self.assertEqual((paid.data['data']['paid_fen'], paid.data['data']['fee_fen']), (amount, 0))
+
+        neighbor = preflight(self.first)['snapshot_sha256']
+        store = self.second
+        original = preflight(store)
+        self.assertEqual((original['funds']['status'], original['funds']['totals']['paid_fen']), ('CLEAR', 7700))
+        self.assertEqual({row['code']: row['count'] for row in original['obligations']['metrics']
+                          if row['code'] in ('PAYROLL', 'OTHER_RIGHTS')}, {'PAYROLL': None, 'OTHER_RIGHTS': None})
+        self.assertFalse(original['can_finalize'])
+        with store_context(store):
+            event = ClosureReturnEvent.objects.get(kind='PAYMENT_RECORDED')
+            case = event.case
+            audit = PlatformAuditEvent.objects.get(pk=event.outbox.audit_id)
+            original_request = event.client_request_id
+            original_posting = case.payment_transaction_id
+            self.assertEqual((audit.target_store_slug, audit.detail['request_id']), (store.slug, original_request))
+            self.assertEqual((case.account_id, case.business_cycle, case.paid_fen),
+                             (self.accounts[store.slug].pk, self.accounts[store.slug].business_cycle, 7700))
+
+        for damage in (
+            {'account_id': self.gift.pk},
+            {'wallet_balance': 71, 'wallet_units': 71},
+            {'wallet_frozen_units': 19, 'frozen_units': 19},
+            {'wallet_units': False},
+            {'business_cycle': True},
+        ):
+            with self.subTest(damage=damage):
+                with store_context(store):
+                    ClosureReturnEvent._base_manager.filter(pk=event.pk).update(response={**event.response, **damage})
+                read = preflight(store)
+                self.assertEqual(read['funds']['status'], 'UNKNOWN')
+                self.assertIsNone(read['funds']['totals'])
+                self.assertEqual(read['funds']['completed_count'], 0)
+                self.assertIn('PAYMENT_EVENT_INVALID', {row['code'] for row in read['funds']['blockers']})
+                self.assertFalse(read['can_finalize'])
+
+        with store_context(store):
+            ClosureReturnEvent._base_manager.filter(pk=event.pk).update(response=event.response)
+        self.assertEqual(preflight(store)['snapshot_sha256'], original['snapshot_sha256'])
+
+        with store_context(store):
+            freeze = case.events.get(kind='PREPARED')
+            ClosureReturnEvent._base_manager.filter(pk=freeze.pk).update(
+                response={**freeze.response, 'account_id': self.gift.pk},
+            )
+        damaged_freeze = preflight(store)['funds']
+        self.assertEqual(damaged_freeze['status'], 'UNKNOWN')
+        self.assertIsNone(damaged_freeze['totals'])
+        self.assertIn('PREPARE_EVENT_INVALID', {row['code'] for row in damaged_freeze['blockers']})
+        with store_context(store):
+            ClosureReturnEvent._base_manager.filter(pk=freeze.pk).update(response=freeze.response)
+
+        # A change in *both* copies of the request number must still invalidate the old snapshot.
+        changed_request = 'changed-original-payment'
+        with store_context(store):
+            ClosureReturnEvent._base_manager.filter(pk=event.pk).update(client_request_id=changed_request)
+        PlatformAuditEvent.objects.filter(pk=audit.pk).update(detail={**audit.detail, 'request_id': changed_request})
+        self.assertNotEqual(preflight(store)['snapshot_sha256'], original['snapshot_sha256'])
+        with store_context(store):
+            ClosureReturnEvent._base_manager.filter(pk=event.pk).update(client_request_id=original_request)
+        PlatformAuditEvent.objects.filter(pk=audit.pk).update(detail=audit.detail)
+
+        replay = self.payment(store, str(case.pk), request_id=original_request, amount_fen=7700)
+        self.assertEqual(replay.status_code, 200, replay.content)
+        self.assertTrue(replay.data['data']['replayed'])
+        with store_context(store):
+            case.refresh_from_db()
+            self.assertEqual((case.status, case.payment_transaction_id, case.paid_fen), ('PAID', original_posting, 7700))
+            self.assertEqual((case.wallet.balance, case.wallet.frozen_amount, case.events.count()), (0, 0, 2))
+            self.assertEqual(Transaction.objects.filter(wallet_id=case.wallet_id, tx_type='CLOSURE_PAYMENT').count(), 1)
+        self.assertEqual(preflight(store)['snapshot_sha256'], original['snapshot_sha256'])
+        self.assertEqual(preflight(self.first)['snapshot_sha256'], neighbor)
+        store.refresh_from_db()
+        self.assertEqual(store.status, Store.Status.ACTIVE)
+
+    def test_paid_return_without_original_fee_remains_readable_and_blocks_preflight(self):
+        store = self.second
+        self.enter_settlement(store)
+        prepared = self.prepare(store)
+        self.assertEqual(prepared.status_code, 201, prepared.content)
+        case_id = prepared.data['data']['case_id']
+        paid = self.payment(store, case_id, amount_fen=7700)
+        self.assertEqual(paid.status_code, 200, paid.content)
+        # The original writer predated source_parts and explicit fee fields.
+        with store_context(store):
+            case = ClosureReturnCase.objects.get(pk=case_id)
+            for event in case.events.all():
+                detail, body = dict(event.detail), dict(event.response)
+                if event.kind == 'PREPARED':
+                    detail.pop('source_parts')
+                else:
+                    for field in ('fee_fen', 'fee_policy'):
+                        detail.pop(field)
+                        body.pop(field)
+                ClosureReturnEvent._base_manager.filter(pk=event.pk).update(detail=detail, response=body)
+                audit = PlatformAuditEvent.objects.get(pk=event.outbox.audit_id)
+                PlatformAuditEvent.objects.filter(pk=audit.pk).update(detail={**audit.detail, 'event_detail': detail})
+
+        history = self.finance_client.get(self.url(store, f'/{case_id}'))
+        self.assertEqual(history.status_code, 200, history.content)
+        receipt = history.data['data']
+        self.assertEqual((receipt['status'], receipt['paid_fen'], receipt['fee_fen']), ('PAID', 7700, None))
+        preflight = self.client.get(f'/api/admin/platform/store-management/{store.pk}/closure/settlement-readiness')
+        self.assertEqual(preflight.status_code, 200, preflight.content)
+        data = preflight.data['data']
+        self.assertEqual(data['funds']['status'], 'UNKNOWN')
+        self.assertIsNone(data['funds']['totals'])
+        self.assertIn('PAYMENT_EVENT_INVALID', {row['code'] for row in data['funds']['blockers']})
+        self.assertFalse(data['can_finalize'])
+        with store_context(store):
+            self.assertEqual(case.events.get(kind='PAYMENT_RECORDED').client_request_id, 'return-payment-1')
+            self.assertEqual(Transaction.objects.filter(wallet_id=case.wallet_id, tx_type='CLOSURE_PAYMENT').count(), 1)
+
     def test_signed_wechat_recharge_can_freeze_principal_and_record_zero_fee(self):
         for store, amount_fen, gift_fen in ((self.second, 123, 8), (self.first, 8000, 1000)):
             with self.subTest(store=store.slug):

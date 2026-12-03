@@ -127,6 +127,30 @@ def _prepare_errors(case, events):
     return []
 
 
+def _prepared_receipt_matches(case, event):
+    detail, response = event.detail, event.response
+    if not isinstance(detail, dict) or not isinstance(response, dict):
+        return False
+    freeze = case.freeze_transaction
+    receipt = {
+        'account_id': case.account_id, 'business_cycle': case.business_cycle,
+        'principal_units': case.principal_units, 'refund_fen': case.principal_refund_fen, 'paid_fen': 0,
+        'wallet_balance': freeze.balance_after, 'wallet_units': freeze.balance_after,
+        'wallet_frozen_units': case.principal_units, 'frozen_units': case.principal_units,
+    }
+    posting = {
+        'wallet_before': freeze.balance_before, 'wallet_after': freeze.balance_after,
+        'frozen_before': 0, 'frozen_after': case.principal_units,
+    }
+    return (
+        response.get('case_id') == str(case.pk) and response.get('status') == 'FROZEN'
+        and response.get('coin_units_per_coin', LEGACY_COIN_UNITS) == case.coin_units_per_coin
+        and type(response.get('tail_hundredths', 0)) is int and response.get('tail_hundredths', 0) == case.tail_hundredths
+        and all(type(response.get(key)) is int and response[key] == expected for key, expected in receipt.items())
+        and all(type(detail.get(key)) is int and detail[key] == expected for key, expected in posting.items())
+    )
+
+
 def _audit_errors(store, case):
     """Read tenant event/outbox facts and matching control audits without repair."""
     errors = []
@@ -167,6 +191,11 @@ def _audit_errors(store, case):
             errors.append('RETURN_AUDIT_MISSING')
         elif len(audits) != 1 or audits[0].pk != outbox.audit_id or not audit_matches(audits[0], store, facts):
             errors.append('RETURN_AUDIT_MISMATCH')
+        elif case.status == 'PAID':
+            # Bind the original request, proof and receipt without exposing them in preflight.
+            event_facts[-1]['receipt_sha256'] = _digest({
+                'actor': str(event.platform_actor_id), 'audit': audits[0].detail, 'response': event.response,
+            })
     return list(dict.fromkeys(errors)), event_facts
 
 
@@ -207,7 +236,8 @@ def _settled_event_valid(case, event):
     ):
         return False
     return (
-        detail.get('amount_fen') == case.paid_fen
+        all(type(response.get(key)) is int for key in ('business_cycle', 'principal_units', 'paid_fen', 'refund_fen'))
+        and type(detail.get('amount_fen')) is int and detail['amount_fen'] == case.paid_fen
         and detail.get('channel_status') == 'NOT_REQUESTED'
         and response.get('channel_status') == 'NOT_REQUESTED'
         and response.get('case_id') == str(case.pk)
@@ -240,12 +270,18 @@ def _tail_settled_errors(case, events):
     return errors
 
 
-def _paid_errors(case, events):
+def _paid_errors(case, events, *, for_preflight=False):
     errors = _prepare_errors(case, events)
     if len(events) != 2 or set(events) != {'PREPARED', 'PAYMENT_RECORDED'}:
         errors.append('PAYMENT_EVENT_INVALID')
+    prepare = events.get('PREPARED')
+    if for_preflight and prepare is not None and not _prepared_receipt_matches(case, prepare):
+        errors.append('PREPARE_EVENT_INVALID')
     event = events.get('PAYMENT_RECORDED')
     payment = case.payment_transaction
+    if (case.wallet.account_id != case.account_id or case.freeze_transaction.reversal_of_id
+            or case.freeze_transaction.reversals.exists()):
+        errors.append('FREEZE_TRANSACTION_INVALID')
     if (payment is None or payment.wallet_id != case.wallet_id or payment.tx_type != 'CLOSURE_PAYMENT'
             or payment.status != 'SUCCESS' or payment.amount != 0
             or payment.balance_after != payment.balance_before
@@ -267,8 +303,9 @@ def _paid_errors(case, events):
     detail = event.detail
     try:
         fee = _payment_fee(event)
-        prepare = events.get('PREPARED')
-        if prepare and isinstance(prepare.detail, dict) and 'source_parts' in prepare.detail and fee['fee_fen'] != 0:
+        # Older cash receipts remain readable, but closure needs an explicit fee fact.
+        has_source_parts = prepare and isinstance(prepare.detail, dict) and 'source_parts' in prepare.detail
+        if (for_preflight or has_source_parts) and fee['fee_fen'] != 0:
             errors.append('PAYMENT_EVENT_INVALID')
     except ClosureReturnError:
         errors.append('PAYMENT_EVENT_INVALID')
@@ -285,7 +322,10 @@ def _paid_errors(case, events):
                 detail.get('coin_units_per_coin', LEGACY_COIN_UNITS))
             or detail.get('channel_status') != 'NOT_REQUESTED'):
         errors.append('PAYMENT_EVENT_INVALID')
-    if not _settled_event_valid(case, event):
+    if (not _settled_event_valid(case, event) or type(event.response.get('account_id')) is not int
+            or event.response['account_id'] != case.account_id
+            or payment is None or event.response.get('wallet_balance') != payment.balance_after
+            or not _settlement_balances_match(case, event)):
         errors.append('PAYMENT_EVENT_INVALID')
     return list(dict.fromkeys(errors))
 
@@ -350,23 +390,11 @@ def closure_return_event_verified(event, *, allow_later_refund_observation=False
     if allow_later_refund_observation and len(events) != 1:
         return False
     if event.kind == 'PREPARED':
-        freeze, units = case.freeze_transaction, case.coin_units_per_coin
-        return (not _prepare_errors(case, events)
-                and list(freeze.reversals.values_list('pk', flat=True)) == (
-                    [case.release_transaction_id] if case.status == 'RELEASED' else [])
-                and response.get('coin_units_per_coin', LEGACY_COIN_UNITS) == units
-                and response.get('principal_units') == case.principal_units
-                and response.get('refund_fen') == case.principal_refund_fen
-                and response.get('tail_hundredths', 0) == case.tail_hundredths
-                and response.get('paid_fen') == 0
-                and detail.get('wallet_before') == freeze.balance_before
-                and detail.get('wallet_after') == response.get('wallet_balance') == freeze.balance_after
-                and detail.get('frozen_before') == 0
-                and detail.get('frozen_after') == response.get('wallet_frozen_units') == case.principal_units)
+        reversals = case.freeze_transaction.reversals.values_list('pk', flat=True)
+        return (not _prepare_errors(case, events) and _prepared_receipt_matches(case, event)
+                and list(reversals) == ([case.release_transaction_id] if case.status == 'RELEASED' else []))
     if event.kind == 'PAYMENT_RECORDED':
-        return (not _paid_errors(case, events) and not case.freeze_transaction.reversals.exists()
-                and response['wallet_balance'] == case.payment_transaction.balance_after
-                and _settlement_balances_match(case, event)
+        return (not _paid_errors(case, events)
                 and not ClosureReturnCase.objects.filter(status='PAID', external_reference_sha256=case.external_reference_sha256)
                 .exclude(pk=case.pk).exists())
     if event.kind == 'TAIL_SETTLED':
@@ -391,10 +419,12 @@ def closure_return_event_verified(event, *, allow_later_refund_observation=False
 def _settlement_balances_match(case, event):
     detail, response = event.detail, event.response
     before, after = detail.get('frozen_before'), detail.get('frozen_after')
-    return (type(before) is int and type(after) is int and after >= 0
+    balance, frozen = response.get('wallet_balance'), response.get('wallet_frozen_units')
+    wallet_units, frozen_units = response.get('wallet_units'), response.get('frozen_units')
+    return (all(type(value) is int for value in (before, after, balance, frozen, wallet_units, frozen_units))
+            and balance == wallet_units and frozen == frozen_units and after >= 0
             and before - after == case.principal_in(detail.get('coin_units_per_coin', LEGACY_COIN_UNITS))
-            and after == response['wallet_frozen_units']
-            and detail.get('wallet_balance_at_settlement', response['wallet_balance']) == response['wallet_balance'])
+            and after == frozen and detail.get('wallet_balance_at_settlement', balance) == balance)
 
 
 def _row_facts(row):
@@ -481,7 +511,7 @@ def _build_funds(store):
         if case.migration_review_required:
             case_errors.append('MIGRATION_REVIEW_REQUIRED')
         if case.status == 'PAID':
-            case_errors.extend(_paid_errors(case, events))
+            case_errors.extend(_paid_errors(case, events, for_preflight=True))
             if case.external_reference_sha256:
                 external_groups[case.external_reference_sha256].append(case)
         elif case.status == 'TAIL_SETTLED':
