@@ -38,6 +38,15 @@ def _staff_prestart_wallet_transaction(order, refund):
         return None
 
 
+def _waiver_wallet_transaction(refund):
+    from orders.main_order_waiver import verify_posted_waiver
+    from rest_framework.exceptions import ValidationError
+    try:
+        return verify_posted_waiver(refund).pk
+    except (ValueError, ValidationError):
+        return None
+
+
 def prepare(order, refund, amount):
     from wallet.models import Transaction
     if not refund or refund.order_id != order.pk or refund.amount != amount or amount <= 0:
@@ -45,6 +54,9 @@ def prepare(order, refund, amount):
         return None
     if _is_precise_gift(order, refund):
         return refund, amount, _precise_gift_wallet_transaction(order, refund)
+    from orders.main_order_waiver import waiver_evidence
+    if waiver_evidence(refund):
+        return refund, amount, _waiver_wallet_transaction(refund)
     from orders.early_completion_returns import is_completion_refund
     if is_completion_refund(refund):
         return refund, amount, _hourly_refund_wallet_transaction(order, refund)
@@ -83,17 +95,21 @@ def deliver(intent_id):
     from .models import Message, OrderRefundNotice
     from .notifier import notify_messages_after_commit
     from .order_cycle import recipient_cycle
+    from orders.main_order_waiver import SOURCE
 
     initial = OrderRefundNotice.objects.filter(pk=intent_id).values(
-        'account_id', 'refund_id', 'refund__order_id', 'refund__hourly_completion__id').first()
+        'account_id', 'refund_id', 'refund__order_id', 'refund__hourly_completion__id',
+        'refund__benefit_effects__source').first()
     if not initial:
         return
+    waiver = initial['refund__benefit_effects__source'] == SOURCE
+    order_first = waiver or initial['refund__hourly_completion__id']
     with transaction.atomic():
         order_rows = Order.objects.select_for_update()
-        if initial['refund__hourly_completion__id']:
+        if order_first:
             order = order_rows.filter(pk=initial['refund__order_id']).first()
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
-        if not initial['refund__hourly_completion__id']:
+        if not order_first:
             order = order_rows.filter(pk=initial['refund__order_id']).first()
         refund = OrderRefund.objects.select_for_update().filter(pk=initial['refund_id'], order=order).first() if order else None
         intent = OrderRefundNotice.objects.select_for_update().filter(pk=intent_id,
@@ -108,7 +124,11 @@ def deliver(intent_id):
                 wallet__account_id=order.customer_account_id, amount=intent.amount, tx_type='REFUND',
                 status='SUCCESS', reversal_of__isnull=True, reversals__isnull=True,
                 balance_after=F('balance_before') + F('amount')).exists())
-        if _is_precise_gift(order, refund):
+        if refund and waiver:
+            wallet_tx = _waiver_wallet_transaction(refund)
+            wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
+                            and wallet_tx == intent.wallet_transaction_id)
+        elif _is_precise_gift(order, refund):
             wallet_tx = _precise_gift_wallet_transaction(order, refund)
             wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
                             and wallet_tx == intent.wallet_transaction_id)

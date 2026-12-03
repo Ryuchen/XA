@@ -242,6 +242,7 @@ PERMISSION_GROUPS = [
             ('support:view', '查看客服名片'),
             ('support:edit', '编辑客服名片'),
             ('support:delete', '删除客服名片'),
+            ('aftersale:waive_order', '审批主单免单'),
             ('aftersale:withdraw_hold', '售后限制陪玩提现'),
             ('aftersale:income_adjustment', '售后发起已入账收益调账'),
         ],

@@ -2935,7 +2935,12 @@ class OrderStatsView(APIView):
         pending = orders.filter(status=Order.Status.PENDING).count()
         grabbed = orders.filter(status=Order.Status.GRABBED).count()
         in_service = orders.filter(status=Order.Status.IN_SERVICE).count()
-        completed = orders.filter(status=Order.Status.COMPLETED).count()
+        completed_orders = orders.filter(status=Order.Status.COMPLETED)
+        if account.account_type == ClubAccount.AccountType.PROVIDER:
+            from .main_order_waiver import verified_waiver_order_ids
+            waived = verified_waiver_order_ids(completed_orders.values('pk'))
+            completed_orders = completed_orders.exclude(pk__in=waived)
+        completed = completed_orders.count()
         cancelled = orders.filter(status=Order.Status.CANCELLED).count()
 
         return Response({

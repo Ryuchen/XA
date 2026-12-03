@@ -376,6 +376,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = AfterSaleSerializer
     default_perm = 'order:view'
     required_perms = {'resolve':'order:settle', 'refund':'order:refund', 'open_negotiation':'support:edit',
+                      'waive':'aftersale:waive_order',
                       'negotiation_proposal':'support:edit', 'negotiation_preview':'support:edit',
                       'negotiation_funding':'order:refund', 'negotiation_execution':'order:refund',
                       'subsidy_negotiation_execution':'order:refund', 'withdrawal_holds':'aftersale:withdraw_hold',
@@ -388,6 +389,38 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if self.request.query_params.get('status'):
             qs = qs.filter(status=self.request.query_params['status'])
         return qs
+
+    @action(detail=False, methods=['post'])
+    def waive(self, request):
+        from collections.abc import Mapping
+
+        from club_accounts.provider_lifecycle import ProviderLifecycleError
+        from wallet.money import submitted_coin_units
+        from wallet.settlement_clocks import ClockConflict, ClockUnavailable
+        from .main_order_waiver import approve_waiver
+        from .settlement import SettlementError
+
+        fields = {'order_id', 'refund_amount', 'coin_units_per_coin', 'reason', 'client_request_id'}
+        if not isinstance(request.data, Mapping) or set(request.data) != fields:
+            raise serializers.ValidationError('请提交原主单、全额免单金额及操作编号')
+        order_id = serializers.IntegerField(min_value=1).run_validation(request.data['order_id'])
+        amount = serializers.IntegerField(min_value=1).run_validation(request.data['refund_amount'])
+        key = serializers.CharField(min_length=1, max_length=64, trim_whitespace=False).run_validation(
+            request.data['client_request_id'])
+        if key != key.strip() or key.startswith('auto:'):
+            raise serializers.ValidationError('免单操作编号无效')
+        reason = serializers.CharField(min_length=2, max_length=1000).run_validation(request.data['reason'])
+        try:
+            units = submitted_coin_units(request.data['coin_units_per_coin'])
+            result = approve_waiver(request, order_id=order_id, refund_amount=amount, input_units=units,
+                                   reason=reason, request_id=key)
+        except ClockUnavailable as exc:
+            return Response({'code': 503, 'msg': str(exc)}, status=503)
+        except (ClockConflict, ProviderLifecycleError) as exc:
+            return Response({'code': 409, 'msg': str(exc)}, status=409)
+        except (ValueError, SettlementError, WalletAddressingError) as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        return Response({'code': 0, 'data': result})
 
     @action(detail=True, methods=['get', 'post'], url_path='negotiation-proposal')
     @scoped_refund_case_action
@@ -1917,6 +1950,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'])
     @transaction.atomic
     def resolve(self, request, pk=None):
+        from .main_order_waiver import WaiverConflict, has_pending_waiver
+
         if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
             from console.payroll_event_barrier import lock_payment_refund_events
             lock_payment_refund_events()
@@ -1925,6 +1960,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         row = AfterSale.objects.select_for_update().get(pk=initial.pk)
         if row.status != 'OPEN':
             raise serializers.ValidationError('该售后已处理')
+        if has_pending_waiver(order):
+            raise WaiverConflict('原全额免单待补款，请沿原审批办理')
         if row.addon_payment_id is not None and row.addon_payment.refund_proposals.filter(
                 case=row, case_opened_at=row.created_at, case_request_id=row.client_request_id,
                 status__in=('PENDING', 'ACCEPTED'), refund__isnull=True).exists():

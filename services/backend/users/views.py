@@ -763,7 +763,10 @@ class ProviderStatsView(APIView):
 
         profile = EscortProfile.objects.filter(account=account).first()
 
-        total_completed = orders.filter(status=Order.Status.COMPLETED).count()
+        from orders.main_order_waiver import verified_waiver_order_ids
+        completed_orders = orders.filter(status=Order.Status.COMPLETED)
+        waived = verified_waiver_order_ids(completed_orders.values('pk'))
+        total_completed = completed_orders.exclude(pk__in=waived).count()
         total_cancelled = orders.filter(status=Order.Status.CANCELLED).count()
         finished = total_completed + total_cancelled
         completion_rate = round(total_completed / finished * 100) if finished else 0

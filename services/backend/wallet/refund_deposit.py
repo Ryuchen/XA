@@ -247,6 +247,11 @@ def direct_deficit_debit(deficit, platform, *, lock=False):
 def _verify_direct_deficit(deficit, platform, *, lock=True, mixed_origin_already_verified=False):
     direct_deficit_debit(deficit, platform, lock=lock)
     from orders.gift_refund_deposit import applies
+    from orders.main_order_waiver import verify_waiver_deposit_origin, waiver_evidence
+
+    waiver = deficit.refund_id and waiver_evidence(deficit.refund)
+    if waiver:
+        verify_waiver_deposit_origin(deficit)
 
     if applies(deficit):
         from orders.precise_gift_refunds import posted_gift_refund
@@ -259,7 +264,7 @@ def _verify_direct_deficit(deficit, platform, *, lock=True, mixed_origin_already
 
         if not _execution_receipt(deficit.addon_refund.proposal, deficit.addon_refund):
             raise ValueError('加购退款的原押金缺口凭证待核对')
-    if deficit.refund_id and deficit.coin_units_per_coin == COIN_HUNDREDTHS and not mixed_origin_already_verified:
+    if deficit.refund_id and not waiver and deficit.coin_units_per_coin == COIN_HUNDREDTHS and not mixed_origin_already_verified:
         from rest_framework.exceptions import ValidationError
         from orders.points_native_transfer_refund import signed
         from orders.points_native_transfer_recovery import verify as verify_points_recovery
@@ -477,6 +482,23 @@ def charge_refund_deposit(*, refund, profile, amount, operator, operator_account
     with transaction.atomic():
         return _charge_refund_deposit(refund=refund, profile=profile, amount=amount,
                                       operator=operator, operator_account=operator_account, units=units)
+
+
+def charge_waiver_deposit(*, refund, profile, wallet, platform, amount, operator, operator_account, units):
+    """Debit paid deposit for a separately approved SA07 refund in its posting transaction."""
+    from orders.main_order_waiver import current_waiver_staff, verify_waiver_deposit_charge
+    from .deposit_cycle import deposit_cycle
+
+    _atomic()
+    if not enabled():
+        raise ValueError('退款押金补差尚未开放')
+    actor = current_waiver_staff(operator_account, operator)
+    verify_waiver_deposit_charge(refund, profile, wallet, amount, actor, units)
+    cycle = deposit_cycle(profile)
+    if platform.coin_units_per_coin != units or not platform.is_active:
+        raise ValueError('免单门店押金账户待核对')
+    return _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, actor,
+                                      cycle, f'{refund.pk}:{profile.pk}', units=units)
 
 
 def _charge_refund_deposit(*, refund, profile, amount, operator, operator_account, units):
@@ -760,30 +782,32 @@ def _charge_precise_addon_deposit(refund, participant, profile, wallet, platform
     return _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key)
 
 
-def _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key):
+def _post_precise_cash_deposit(refund, profile, wallet, platform, amount, operator, operator_account, cycle, key,
+                               *, units=COIN_HUNDREDTHS):
     from orders.models import OrderAddonRefund
     from .cash_deposits import verify_cash_deposit_balance
     from .deposit_amounts import deposit_pool_balance
 
     verify_cash_deposit_balance(profile, wallet, platform)
     pool = deposit_pool_balance(platform)
-    if amount > profile.deposit_paid_hundredths or amount > pool or platform.balance < pool:
+    debit_hundredths = convert_coin_units(amount, units, COIN_HUNDREDTHS)
+    if debit_hundredths > profile.deposit_paid_hundredths or amount > pool or platform.balance < pool:
         raise ValueError('陪玩押金或门店押金资金不足')
     before = platform.balance
     platform.balance -= amount
     platform.save(update_fields=['balance'])
     profile.deposit_paid, profile.deposit_paid_tail_hundredths = divmod(
-        profile.deposit_paid_hundredths - amount, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
+        profile.deposit_paid_hundredths - debit_hundredths, COIN_HUNDREDTHS_PER_LEGACY_UNIT)
     profile.save(update_fields=['deposit_paid', 'deposit_paid_tail_hundredths'])
     addon = isinstance(refund, OrderAddonRefund)
-    debit = Transaction.objects.create(wallet=platform, order_id=refund.order_id, amount=-amount, coin_units_per_coin=COIN_HUNDREDTHS,
+    debit = Transaction.objects.create(wallet=platform, order_id=refund.order_id, amount=-amount, coin_units_per_coin=units,
         deposit_owner_id=profile.account_id, deposit_business_cycle=cycle, tx_type='DEPOSIT_INCOME',
         balance_before=before, balance_after=platform.balance, operator=operator, operator_account=operator_account,
         remark=f'{"加购" if addon else ""}退款 {refund.pk} 直接扣陪玩押金')
     return RefundDepositDeficit.objects.create(**({'addon_refund': refund} if addon else {'refund': refund}),
         profile=profile, account_id=profile.account_id,
-        account_business_cycle=cycle, amount=amount, coin_units_per_coin=COIN_HUNDREDTHS, remaining=amount,
-        remaining_coin_units_per_coin=COIN_HUNDREDTHS, source_store_transaction=debit, source_kind='DIRECT', direct_key=key)
+        account_business_cycle=cycle, amount=amount, coin_units_per_coin=units, remaining=amount,
+        remaining_coin_units_per_coin=units, source_store_transaction=debit, source_kind='DIRECT', direct_key=key)
 
 
 def _verify_application(application, *, source, profile, lock=True):

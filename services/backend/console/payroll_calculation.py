@@ -686,7 +686,9 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
             'conversion_remainder_coin_hundredths': (raw_fee - fee_cost * COIN_HUNDREDTHS_PER_FEN
                                                      if fee_cost is not None else None),
         }
-    from .roi_period import ordinary_negotiation_cost, period_revenue, points_negotiation_cost, service_payment_cost
+    from .roi_period import (
+        main_order_waiver_cost, ordinary_negotiation_cost, period_revenue, points_negotiation_cost, service_payment_cost,
+    )
     revenue = period_revenue(start, end)
     net_consumption = raw_to_fen(revenue['net_units']) if revenue['net_units'] is not None else None
     paid_consumption = raw_to_fen(revenue['paid_units']) if revenue['paid_units'] is not None else None
@@ -732,13 +734,18 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         candidates[order.pk] = order
     event_costs = {}
     invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
+    from orders.main_order_waiver import WAIVER_REFUND_QUERY
+    waiver_refunds = {row.order_id: row for row in OrderRefund.objects.filter(
+        WAIVER_REFUND_QUERY, order_id__in=candidates).select_related('order', 'customer_transaction__wallet')}
     refunded_candidates = set(OrderRefund.objects.filter(order_id__in=candidates).values_list('order_id', flat=True))
     points_candidates = set(OrderPointsRedemption.objects.filter(order_id__in=candidates)
                             .values_list('order_id', flat=True))
     unverified_service_costs = set()
     for order in candidates.values():
         if order.pk not in invalid_events and order.amount > 0:
-            if order.is_gift_snapshot:
+            if order.pk in waiver_refunds:
+                result = main_order_waiver_cost(waiver_refunds[order.pk], start, end)
+            elif order.is_gift_snapshot:
                 from .gift_roi import costs as gift_costs
                 result = gift_costs(order.pk, start, end)
             elif order.pk in refunded_candidates and order.pk in points_candidates:
@@ -916,7 +923,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     verified_shop_ids = {row.get('gift_refund_rounding_credit_id') for row in event_costs.values()}
     invalid_rounding_income = bool(pending_shop_credits.keys() - verified_shop_ids)
     shop_income = None
-    if not invalid_rounding_income:
+    if not invalid_rounding_income and not revenue['invalid_waiver_order_ids']:
         shop_totals = shop_transactions.order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
         shop_income = raw_to_fen(sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
                                      for row in shop_totals), COIN_HUNDREDTHS)
@@ -939,6 +946,8 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     warnings = []
     if invalid_rounding_income:
         warnings.append('部分礼物退款取整流水待核对，实际门店收入暂不可用')
+    if revenue['invalid_waiver_order_ids']:
+        warnings.append('部分免单的原付款、审批或承担凭证待核对，实际门店收入暂不可用')
     if revenue['invalid_order_ids']:
         warnings.append('部分订单的付款或退款流水待核对，期间净消费暂不可用')
     if revenue['invalid_points_order_ids']:
@@ -1044,7 +1053,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
             'basis': {'operating': ('(期间净消费＋已验证礼物退款取整收入－陪玩成本－推荐分佣－续单奖励－平台补贴－赠送及赔付成本－员工薪资－投流费－其他已录成本'
                                     + ('－平台服务费' if include_platform_service_fees else '') + ')÷总成本'),
                       'orders': '付款和退款分别按各自发生时间归属；模拟直付订单不计入',
-                      'provider_cost': '按付款时可证明的收益快照确认应付成本；已接通的协商退款在退款日冲减实际承担，其他无法核对的成本标记待核对',
+                      'provider_cost': '按付款时可核实的收益确认应付成本。已核实的协商退款和免单按退款日冲减陪玩实际承担。凭证不足的成本标记待核对',
                       'salary': '已确认用快照，未确认提供明确标注暂估；仅底薪按当月日历天数累计整数分摊，绩效和提成按真实业绩日，历史快照不随方案改变',
                       'realized_shop_income': '仅对照：查询期内成功平台留存流水含退款冲正；与订单批次可能跨期，不替代经营ROI收入',
                       'exclusions': '充值本金、赠币充值、押金和提现本金不作为营业收入；净消费不等于现金实收'}}

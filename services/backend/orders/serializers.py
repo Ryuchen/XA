@@ -173,6 +173,9 @@ class OrderListSerializer(EntityNumberListSerializer):
             Prefetch('recovery_lines', queryset=recoveries),
         )
         prefetch_related_objects(rows, 'aftersales', 'reservation', Prefetch('refund_records', queryset=refunds))
+        from .main_order_waiver import is_waiver_refund, verified_waiver_order_ids
+        waiver_candidates = [row.pk for row in rows if any(is_waiver_refund(item) for item in row.refund_records.all())]
+        self.child.context['_verified_waiver_order_ids'] = verified_waiver_order_ids(waiver_candidates)
         account = getattr(self.context.get('request'), 'account', None)
         from .refunds import prepare_provider_refund_evidence
         prepare_provider_refund_evidence(rows, account)
@@ -554,7 +557,17 @@ class OrderSerializer(EntityNumberModelSerializer):
         return public_requirement(obj)
     aftersale_deadline = serializers.SerializerMethodField()
     aftersale_status = serializers.SerializerMethodField()
+    fully_waived = serializers.SerializerMethodField()
     aftersale_scope_selection_available = serializers.SerializerMethodField()
+
+    def get_fully_waived(self, obj):
+        if obj.status != Order.Status.COMPLETED or obj.payment_status != Order.PaymentStatus.REFUNDED:
+            return False
+        verified = self.context.get('_verified_waiver_order_ids')
+        if verified is None:
+            from .main_order_waiver import verified_waiver_order_ids
+            verified = verified_waiver_order_ids([obj.pk])
+        return obj.pk in verified
 
     def get_aftersale_scope_selection_available(self, obj):
         request = self.context.get('request')
@@ -833,7 +846,7 @@ class OrderSerializer(EntityNumberModelSerializer):
             'allowed_actions',
             'grabbed_at',
             'in_service_at',
-            'completed_at', 'settled_at', 'business_cycle', 'experience_kind', 'report_ready_at', 'consumption_ready_at', 'consumption_confirmed_at', 'aftersale_deadline', 'aftersale_status', 'aftersale_scope_selection_available', 'can_aftersale', 'completion_block_reason', 'refund_summary', 'pending_deadline_expired',
+            'completed_at', 'settled_at', 'business_cycle', 'experience_kind', 'report_ready_at', 'consumption_ready_at', 'consumption_confirmed_at', 'aftersale_deadline', 'aftersale_status', 'fully_waived', 'aftersale_scope_selection_available', 'can_aftersale', 'completion_block_reason', 'refund_summary', 'pending_deadline_expired',
             'cancelled_at',
             'refunded_at',
             'cancel_reason',

@@ -62,6 +62,7 @@ def verify_refund_wallet_event(refund):
     """Match the recorded refund to an actual customer-wallet credit."""
     from django.utils import timezone
     from orders.models import NegotiationExecution, OrderPointsRefund
+    from orders.main_order_waiver import is_waiver_refund, read_waiver_credit
     from orders.legacy_funding_refunds import requires_proof, verify_posted
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
     from orders.refunds import RefundError
@@ -75,6 +76,11 @@ def verify_refund_wallet_event(refund):
     from engagement.default_funding_refunds import requires_staff_prestart_proof, verify_staff_prestart_refund
     from orders.settlement import SettlementError
 
+    if is_waiver_refund(refund):
+        credit = read_waiver_credit(refund)
+        if credit is None:
+            raise ValidationError('主单免单原返款凭证待核对，不能核算工资')
+        return credit
     if is_completion_refund(refund):
         try:
             return verify_refund(refund.order, refund)

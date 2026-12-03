@@ -57,6 +57,9 @@ function isUnconfirmed(order: Row) {
 function statusText(order: Row) {
   return bossOrderStatusText(order, label(order.status))
 }
+function paymentText(order: Row) {
+  return order.fully_waived === true ? "已全额免单" : label(order.payment_status)
+}
 function providerNames(order: Row, prefix: unknown) {
   if (isUnconfirmed(order)) return "付款状态待确认"
   return (
@@ -110,7 +113,7 @@ export function OrdersPage() {
       >
         <div className="boss-orders-list">{visible.map(order => <article className="boss-order-card" key={order.id}>
           <div className="boss-order-card-number"><span>{(order.entity_no || order.order_no)}</span><StatusBadge status={isUnconfirmed(order) ? "UNPAID" : order.status}>{statusText(order)}</StatusBadge></div>
-          <div className="boss-order-card-service"><div><p>{order.game_category_name || order.service?.game_category_name}</p><h2><Link className="inline-flex min-h-11 items-center" to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>{order.service_name_snapshot || order.service?.name || "服务订单"}</Link></h2></div><div><p>{isUnconfirmed(order) ? "待核实金额" : "实付"}</p><strong>{money(order.amount, order.coin_units_per_coin)}<small>{coinUnit()}</small></strong><p>{label(order.payment_status)}</p></div></div>
+          <div className="boss-order-card-service"><div><p>{order.game_category_name || order.service?.game_category_name}</p><h2><Link className="inline-flex min-h-11 items-center" to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>{order.service_name_snapshot || order.service?.name || "服务订单"}</Link></h2></div><div><p>{isUnconfirmed(order) ? "待核实金额" : "实付"}</p><strong>{money(order.amount, order.coin_units_per_coin)}<small>{coinUnit()}</small></strong><p>{paymentText(order)}</p></div></div>
           <OrderSource order={order} />
           <div className="boss-order-card-meta"><div><span>陪玩安排</span><strong>{providerNames(order, store.provider_name_prefix)}</strong></div><div><span>下单时间</span><strong>{date(order.created_at)}</strong></div></div>
           {order.aftersale_status === "OPEN" && !isUnconfirmed(order) && <p className="boss-order-card-note">售后处理中</p>}
@@ -583,7 +586,7 @@ export function OrderPage() {
                     ["活动优惠", giftOrder && Number(order.promo_discount) === 0 ? undefined : money(order.promo_discount, order.coin_units_per_coin) + " " + coinUnit()],
                     ["优惠券抵扣", giftOrder && Number(order.coupon_discount) === 0 ? undefined : money(order.coupon_discount, order.coin_units_per_coin) + " " + coinUnit()],
                     [isUnconfirmed(order) ? "待核对金额" : "本单实付", money(order.amount, order.coin_units_per_coin) + " " + coinUnit()],
-                    ["支付状态", label(order.payment_status)],
+                    ["支付状态", paymentText(order)],
                     ["接单截止", !isUnconfirmed(order) && order.status === "PENDING" ? date(order.auto_cancel_at) : undefined],
                     [details.cancelReasonLabel, details.cancelReason],
                   ]} />

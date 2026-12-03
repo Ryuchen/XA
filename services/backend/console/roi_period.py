@@ -160,14 +160,16 @@ def period_revenue(start, end):
         status='SUCCESS', reversal_of__isnull=True, amount__lt=0, created_at__gte=start, created_at__lt=end)
         .select_related('order', 'wallet'))
     from .payroll_refund_performance import refund_event_queryset
+    from orders.main_order_waiver import WAIVER_REFUND_QUERY, is_waiver_refund, read_waiver_credit
     from orders.points_native_transfer_refund import applies as native_points_transfer, refund_evidence_query
     points_only = Q(amount=0) & refund_evidence_query()
     # The original record anchors the integrity check even if the points
     # ledger was removed or given an impossible timestamp outside this period.
+    receipt_time_check = points_only | WAIVER_REFUND_QUERY
     refund_candidates = list(refund_event_queryset(
         OrderRefund.objects.filter(order__direct_payment__isnull=True), points_only=points_only).filter(
             Q(payroll_refund_time__gte=start, payroll_refund_time__lt=end)
-            | (points_only & Q(created_at__gte=start, created_at__lt=end))).select_related('order'))
+            | (receipt_time_check & Q(created_at__gte=start, created_at__lt=end))).select_related('order'))
     refunds = [row for row in refund_candidates if start <= row.payroll_refund_time < end]
     refund_transactions = list(Transaction.objects.filter(order__isnull=False, order__direct_payment__isnull=True,
         wallet__account_id=F('order__customer_account_id'), tx_type='REFUND', status='SUCCESS', amount__gt=0,
@@ -210,6 +212,7 @@ def period_revenue(start, end):
         original[row.order_id].append(row)
     expected, expected_period = defaultdict(Counter), defaultdict(Counter)
     invalid = unlinked_addons | unlinked_points
+    invalid_waivers = set()
     from orders.legacy_funding_refunds import requires_proof, verify_posted as verify_mixed_return
     from orders.refunds import RefundError
     from orders.subsidy_prestart_cancel import verify_native_cancellation
@@ -225,7 +228,7 @@ def period_revenue(start, end):
                 invalid.add(row.order_id)
             else:
                 zero_cancellation_ids.add(row.pk)
-    originals_with_refund = OrderRefund.objects.filter(Q(amount__gt=0) | points_only, order_id__in=ids).select_related(
+    originals_with_refund = OrderRefund.objects.filter(Q(amount__gt=0) | receipt_time_check, order_id__in=ids).select_related(
         'order', 'customer_transaction__wallet', 'hourly_completion')
     from orders.early_completion_returns import is_completion_refund, verify_refund
     from orders.legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
@@ -240,7 +243,7 @@ def period_revenue(start, end):
     from orders.settlement import SettlementError
     from stores.db import transaction
     historical_refunds = list(refund_event_queryset(originals_with_refund, points_only=points_only).filter(
-        Q(payroll_refund_time__lt=end) | (points_only & Q(created_at__lt=end))))
+        Q(payroll_refund_time__lt=end) | (receipt_time_check & Q(created_at__lt=end))))
     cutover_points_ids = points_cutover_refund_ids(historical_refunds)
     bad_cutover_points = set(unlinked_points)
     verified_points_refunds = set()
@@ -250,7 +253,11 @@ def period_revenue(start, end):
                 verify_prestart_return(row.order, row)
             except SettlementError:
                 invalid.add(row.order_id)
-        if row.pk in cutover_points_ids:
+        if is_waiver_refund(row):
+            if read_waiver_credit(row) is None:
+                invalid.add(row.order_id)
+                invalid_waivers.add(row.order_id)
+        elif row.pk in cutover_points_ids:
             try:
                 with transaction.atomic():
                     returned = verify_refund_history_locked(row.pk)
@@ -460,9 +467,28 @@ def period_revenue(start, end):
             'addon_order_ids': {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds}
                 | unlinked_addons,
             'invalid_order_ids': sorted(invalid),
+            'invalid_waiver_order_ids': invalid_waivers,
             'refunded_points_hundredths': None if invalid_points else sum(row.points_hundredths for row in points_refunds),
             'refunded_points_value_units': None if invalid_points else int(points_value),
             'invalid_points_order_ids': sorted(invalid_points)}
+
+
+def main_order_waiver_cost(refund, start, end):
+    """Keep the original payable share and recognize the verified burden on refund."""
+    from orders.main_order_waiver import read_waiver_credit, waiver_evidence
+
+    credit = read_waiver_credit(refund)
+    if credit is None:
+        return None
+    proof = waiver_evidence(refund)
+    paid_at = Transaction.objects.values_list('created_at', flat=True).filter(pk=proof['payment_id']).first()
+    if paid_at is None:
+        return None
+    provider_cost = proof['pending_deduction'] if start <= paid_at < end else 0
+    if start <= credit.created_at < end:
+        provider_cost -= proof['pending_deduction'] + proof['wallet_deduction'] + proof['deposit_deduction']
+    return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0,
+            'coin_units_per_coin': credit.coin_units_per_coin}
 
 
 def precise_staff_team_refund_cost(payment, receipts, start, end):

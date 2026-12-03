@@ -1372,7 +1372,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
     from .refunds import (PAID_STATES, posted_settlement, recover_settlement, authorized_refund,
                           refunded_amount, parse_refund_amount, replay_refund, request_fingerprint, RefundError,
                           reject_zero_negotiation_refund, reject_additional_negotiation_refund,
-                          reject_precise_settlement_refund)
+                          reject_pending_waiver_refund, reject_precise_settlement_refund)
     from .models import OrderRefund
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):
@@ -1391,6 +1391,7 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
             raise RefundError('推荐佣金退款凭据不一致，请先核对', code='REFUND_LEDGER_INCOMPLETE') from exc
         order._refund_replayed = True
         return existing
+    reject_pending_waiver_refund(order)
     from .segment_settlement import reject_legacy_refund
     reject_legacy_refund(order)
     if any(case.affected_provider_account_ids for case in order.aftersales.filter(status='OPEN')):

@@ -167,6 +167,9 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
     existing = OrderRefund.objects.filter(order=order,client_request_id=request_id).select_related(
         'customer_transaction__wallet').first()
     if existing:
+        from .main_order_waiver import is_waiver_refund
+        if is_waiver_refund(existing):
+            raise RefundError('此操作凭证属于原免单审批', code='REFUND_REQUEST_CONFLICT')
         intended = parse_refund_amount(amount,order.amount) if amount is not None else existing.amount
         if existing.request_fingerprint != request_fingerprint(intended,reason,allocation):
             raise RefundError('同一操作凭证不能用于不同退款意图',code='REFUND_REQUEST_CONFLICT')
@@ -757,7 +760,9 @@ def schedule_refund_notices(order, amount, *, partial):
     from .direct_payment_models import DirectPaymentIntent
     from .early_completion_returns import is_completion_refund
     from engagement.default_funding_refunds import requires_staff_prestart_proof
-    exact_notice = latest and (is_completion_refund(latest) or requires_staff_prestart_proof(latest, order))
+    from .main_order_waiver import waiver_evidence
+    exact_notice = latest and (is_completion_refund(latest) or waiver_evidence(latest)
+                               or requires_staff_prestart_proof(latest, order))
     recovery = ((refund_notice_enabled() or exact_notice) and not needs_integrated_processing(order)
                 and not DirectPaymentIntent.objects.filter(order=order).exists())
     source = prepare_refund_notice(order, latest, amount) if recovery else None
@@ -781,6 +786,14 @@ def schedule_refund_notices(order, amount, *, partial):
                                   preview=preview, msg_type='ORDER', related_order_id=order.pk if can_open_order else None,
                                   action_url='' if can_open_order else '/pages/wallet/index',
                                   recipient_business_cycle=cycle, require_cycle=True))
+
+
+def reject_pending_waiver_refund(order):
+    """Keep the original payment reserved while its approved waiver awaits funds."""
+    from .main_order_waiver import has_pending_waiver
+
+    if has_pending_waiver(order):
+        raise RefundError('本单已有待处理的全额免单，请沿原审批办理', code='REFUND_REQUEST_CONFLICT')
 
 
 @transaction.atomic
@@ -884,6 +897,7 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         return order
     if order.payment_status not in PAID_STATES or order.status == 'CANCELLED':
         raise RefundError('订单当前没有可退余额')
+    reject_pending_waiver_refund(order)
     if order.status == Order.Status.PENDING:
         from .grab_customer_review import PendingGrabCancellationReview, require_no_pending_review
         from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
