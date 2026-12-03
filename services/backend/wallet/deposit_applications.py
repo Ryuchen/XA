@@ -71,10 +71,49 @@ def _process_review(msg='原退押金办理证据待核对'):
     return Response({'code': 409, 'errorCode': 'DEPOSIT_APPLICATION_PROCESS_REVIEW', 'msg': msg}, status=409)
 
 
+def _verify_application_pair(row, refund, debit):
+    from console.deposit_refund import REMARK_MAX_LENGTH
+    from wallet.precise_earnings_deposit import verify_deposit_refund_pair
+
+    amount = convert_coin_units(refund.amount, refund.coin_units_per_coin, COIN_HUNDREDTHS)
+    if (refund.coin_units_per_coin < row.coin_units_per_coin
+            or amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS)):
+        raise ValueError('原退押金申请与实际退还流水不一致')
+    verify_deposit_refund_pair(refund, debit, account_id=row.account_id, cycle=row.business_cycle,
+                               units=refund.coin_units_per_coin)
+    if (not row.processed_at or not row.resolution or refund.deposit_pair_id
+            or refund.wallet.user_id != row.profile.user_id
+            or refund.operator_account_id != row.operator_id or debit.operator_id != refund.operator_id
+            or debit.pk <= refund.pk
+            or not row.created_at <= refund.created_at <= debit.created_at <= row.processed_at
+            or refund.remark != f'退还押金：{row.resolution}'[:REMARK_MAX_LENGTH]):
+        raise ValueError('原退押金申请与实际退还流水不一致')
+
+
+def _has_alternative_application_pair(row, refund):
+    from wallet.models import Transaction
+
+    # Old request keys do not bind the application to a posting.
+    window = (row.created_at, row.processed_at)
+    alternatives = Transaction.objects.filter(
+        tx_type=Transaction.TxType.DEPOSIT_INCOME, status=Transaction.Status.SUCCESS, created_at__range=window,
+        deposit_pair__wallet_id=refund.wallet_id, deposit_pair__tx_type=Transaction.TxType.DEPOSIT,
+        deposit_pair__status=Transaction.Status.SUCCESS, deposit_pair__created_at__range=window,
+        deposit_pair__deposit_owner_id=row.account_id, deposit_pair__deposit_business_cycle=row.business_cycle,
+        deposit_pair__operator_account_id=row.operator_id, deposit_pair__remark=refund.remark,
+    ).exclude(deposit_pair_id=refund.pk).select_related('wallet__user', 'deposit_pair__wallet').order_by()
+    for debit in alternatives.iterator():
+        try:
+            _verify_application_pair(row, debit.deposit_pair, debit)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
 def _processed(row, *, actor, key, reason):
     from wallet.book_snapshot import read_wallet_book
     from wallet.models import Transaction
-    from wallet.precise_earnings_deposit import verify_deposit_refund_pair
 
     scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
     try:
@@ -85,19 +124,12 @@ def _processed(row, *, actor, key, reason):
             if row.status != 'REFUNDED' or not row.refund_transaction_id:
                 return _process_review()
             refund = row.refund_transaction
-            amount = convert_coin_units(refund.amount, refund.coin_units_per_coin, COIN_HUNDREDTHS)
-            if amount != convert_coin_units(row.amount, row.coin_units_per_coin, COIN_HUNDREDTHS):
-                raise ValueError('原退押金申请与实际退还流水不一致')
             counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
+            _verify_application_pair(row, refund, counterpart)
             receipt = row.processing_request
-            if receipt or counterpart or COIN_HUNDREDTHS in (row.coin_units_per_coin, refund.coin_units_per_coin):
-                verify_deposit_refund_pair(refund, counterpart, account_id=row.account_id, cycle=row.business_cycle,
-                                           units=refund.coin_units_per_coin)
-                if refund.operator_account_id != row.operator_id:
-                    raise ValueError('原退押金申请与实际退还流水不一致')
             if receipt:
                 if (receipt.scope != PROCESS_SCOPE or receipt.account_id != row.operator_id
-                        or not isinstance(receipt.response, dict) or not row.processed_at
+                        or not isinstance(receipt.response, dict)
                         or receipt.request_fingerprint != _processing_fingerprint(row, receipt, counterpart, receipt.response)):
                     raise ValueError('原退押金经办回执待核对')
                 if (receipt.account_id, receipt.request_id, row.resolution) != (actor.pk, key, reason):
@@ -105,6 +137,8 @@ def _processed(row, *, actor, key, reason):
                 return Response(receipt.response)
             if IdempotencyKey.objects.filter(account_id=row.operator_id, scope=PROCESS_SCOPE,
                                              response__data__id=row.pk).exists():
+                return _process_review()
+            if _has_alternative_application_pair(row, refund):
                 return _process_review()
     except ValueError as exc:
         return _process_review(str(exc))
