@@ -303,6 +303,20 @@ class OrderSerializer(EntityNumberModelSerializer):
             dual = self._dual_hourly_income(instance)
             if dual is not None:
                 data['settled_at'] = self.fields['settled_at'].to_representation(dual.posted_at) if dual.posted_at else None
+            from wallet.reporting import (dual_full_waiver_amounts, dual_full_waiver_seat,
+                                          project_dual_full_waiver_refund_income, read_dual_full_waiver)
+            waiver = read_dual_full_waiver(instance, self.context)
+            if waiver is not None:
+                units, seats = waiver
+                share = self._requester_assignment(instance)
+                verified = (share is not None
+                            and self._income_identity_matches(share.provider_id, share.provider_account_id)
+                            and dual_full_waiver_seat(seats, share) is not None)
+                amounts = dual_full_waiver_amounts(verified)
+                income = amounts['expected_income']
+                data.update(expected_income=income, precise_income=amounts, settled_at=None,
+                            settlement_status='SETTLED' if verified else 'REVIEW')
+                project_dual_full_waiver_refund_income(data.get('refund_summary'), income, units)
         from .ownership import owns_order_party
         visible = self.context.get('_staff_order_view') or (
             account and account.account_type == ClubAccount.AccountType.BOSS

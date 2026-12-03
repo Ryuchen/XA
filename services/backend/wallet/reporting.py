@@ -365,34 +365,66 @@ def _read_dual_full_waiver(order):
     return None, ()
 
 
-def project_dual_full_waiver_report(data, report, context):
-    """Present verified zero service income while retaining the original report approval."""
+def read_dual_full_waiver(order, context=None):
+    """Return original seat evidence, or an empty seat list when it cannot be verified."""
     from stores.context import current_store
-    from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
-    order = report.order if report.order_id else None
     if (not order or order.required_provider_count != 2
             or (order.payment_status != 'REFUNDED' and not order.refunded_at)):
-        return
+        return None
     store = current_store()
-    if not store or report._state.db != store.database_alias or order._state.db != store.database_alias:
-        return
-    cache = context.setdefault('_dual_full_waiver_reports', {})
+    if not store or order._state.db != store.database_alias:
+        return None
+    if context is None:
+        if not hasattr(order, '_display_dual_full_waiver'):
+            order._display_dual_full_waiver = _read_dual_full_waiver(order)
+        return order._display_dual_full_waiver
+    cache = context.setdefault('_dual_full_waivers', {})
     key = (store.database_alias, order.pk)
     if key not in cache:
         cache[key] = _read_dual_full_waiver(order)
-    result = cache[key]
+    return cache[key]
+
+
+def dual_full_waiver_seat(seats, share):
+    if not share or not seats:
+        return None
+    identity = (share.pk, share.provider_account_id, share.provider_business_cycle)
+    return next((seat for seat in seats if
+                 (seat['assignment_id'], seat['provider_account_id'], seat['provider_cycle']) == identity), None)
+
+
+def dual_full_waiver_amounts(verified):
+    from .money import COIN_HUNDREDTHS
+
+    income = 0 if verified else None
+    return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': income,
+            'posted_income': income, 'posted_at': None}
+
+
+def project_dual_full_waiver_refund_income(summary, income, refund_units):
+    if summary is not None:
+        summary.update(net_income=income, remaining_frozen_amount=income,
+                       income_coin_units_per_coin=refund_units if income is not None else None,
+                       income_breakdown_unavailable=income is None)
+
+
+def project_dual_full_waiver_report(data, report, context):
+    """Present verified zero service income while retaining the original report approval."""
+    from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+    if not report.order_id or report._state.db != report.order._state.db:
+        return
+    result = read_dual_full_waiver(report.order, context)
     if result is None:
         return
 
     refund_units, seats = result
     share = report_order_share(report)
     valid_report = bool(share and report_has_valid_order_share(report))
-    verified = valid_report and not report.transaction_id and any(
-        (seat['assignment_id'], seat['provider_account_id'], seat['provider_cycle'])
-        == (share.pk, share.provider_account_id, share.provider_business_cycle) for seat in seats
-    )
-    income = 0 if verified else None
+    verified = valid_report and not report.transaction_id and dual_full_waiver_seat(seats, share) is not None
+    amounts = dual_full_waiver_amounts(verified)
+    income = amounts['expected_income']
     api_units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     approved = report.status == ProviderReport.Status.APPROVED
     original = (convert_coin_units(report.payout_amount, LEGACY_COIN_UNITS, api_units)
@@ -402,15 +434,11 @@ def project_dual_full_waiver_report(data, report, context):
         original_payout_amount=original,
         payout_amount=payout if approved and verified else None,
         expected_income=income, settlement_status='SETTLED' if verified else 'REVIEW', settled_at=None,
-        precise_income={'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': income,
-                        'posted_income': income, 'posted_at': None},
+        precise_income=amounts,
     )
-    summary = data.get('refund_summary')
     actor = getattr(context.get('request'), 'account', None)
-    if summary is not None and actor and actor.account_type == 'PROVIDER' and actor.pk == report.provider_account_id:
-        summary.update(net_income=income, remaining_frozen_amount=income,
-                       income_coin_units_per_coin=refund_units if verified else None,
-                       income_breakdown_unavailable=not verified)
+    if actor and actor.account_type == 'PROVIDER' and actor.pk == report.provider_account_id:
+        project_dual_full_waiver_refund_income(data.get('refund_summary'), income, refund_units)
 
 
 def legacy_report_commission(report):

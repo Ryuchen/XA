@@ -504,6 +504,11 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
         if dual is not None:
             data.update(expected_income=dual.expected_income,
                         settled_at=self.fields['settled_at'].to_representation(dual.posted_at) if dual.posted_at else None)
+        from wallet.reporting import dual_full_waiver_amounts, dual_full_waiver_seat, read_dual_full_waiver
+        waiver = read_dual_full_waiver(obj.order, self.context)
+        if waiver is not None:
+            amounts = dual_full_waiver_amounts(dual_full_waiver_seat(waiver[1], obj) is not None)
+            data.update(expected_income=amounts['expected_income'], precise_income=amounts, settled_at=None)
         from orders.segment_financial_capture import transfer_income_pending
         if transfer_income_pending(obj.order, obj.provider_account_id):
             for field in ('provider_income', 'expected_income', 'transferable_income'):
@@ -754,7 +759,11 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
 
     def get_settlement_status(self, obj):
         from wallet.dual_hourly_display import for_order as dual_hourly_display
+        from wallet.reporting import read_dual_full_waiver
         from wallet.settlement_display import order_settlement_status
+        waiver = read_dual_full_waiver(obj, self.context)
+        if waiver is not None:
+            return 'SETTLED' if waiver[1] else 'REVIEW'
         dual = dual_hourly_display(obj)
         if dual is not None:
             return dual.status

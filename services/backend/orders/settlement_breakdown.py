@@ -619,6 +619,10 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     if len(assignments) != 1:
         unknowns.append(_unknown('ORDINARY_ASSIGNMENT_INVALID', '本人普通订单履约记录缺失或重复'))
     assignment = assignments[0] if len(assignments) == 1 else None
+    from wallet.reporting import read_dual_full_waiver
+    waiver = read_dual_full_waiver(order)
+    if waiver is not None and len(segments) <= 1:
+        return _dual_full_waiver_main(waiver, assignment, segments[0] if segments else None, unknowns)
     from wallet.dual_hourly_display import for_order as dual_hourly_display
     from wallet.settlement_display import precise_provider_income
     dual = dual_hourly_display(order)
@@ -712,6 +716,26 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     return {'main_net': net, 'pending': pending, 'frozen': frozen, 'posted': posted,
             'coin_units_per_coin': units,
             'transactions': refs, 'lines': lines, 'waiting_for_zero': waiting_for_zero}
+
+
+def _dual_full_waiver_main(waiver, assignment, segment, unknowns):
+    from wallet.reporting import dual_full_waiver_seat
+
+    units, seats = waiver
+    seat = dual_full_waiver_seat(seats, assignment)
+    segment_id = segment.pk if segment else None
+    assignment_id = assignment.pk if assignment else None
+    verified = seat is not None and seat['segment_id'] == segment_id
+    income = 0 if verified else None
+    rows = [] if verified else [_unknown('ORDINARY_BREAKDOWN_UNSUPPORTED',
+        '双陪全额免单凭证待核对', segment_id=segment_id)]
+    unknowns.extend(rows)
+    line_id = f'main:{segment_id}' if segment else f'main:assignment:{assignment_id or "unknown"}'
+    line = _line(line_id=line_id, kind='MAIN', segment=segment, assignment_id=assignment_id,
+                 net=income, pending=income, frozen=income, posted=income, transactions=[],
+                 amount_basis='VERIFIED_ORDINARY_SETTLEMENT' if verified else 'UNKNOWN', unknown_rows=rows)
+    return {'main_net': income, 'pending': income, 'frozen': income, 'posted': income,
+            'coin_units_per_coin': units or LEGACY_COIN_UNITS, 'transactions': [], 'lines': [line]}
 
 
 def _ordinary_income_matches(tx, order, account_id, amount, units, participants):

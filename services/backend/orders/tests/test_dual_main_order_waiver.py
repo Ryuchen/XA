@@ -268,10 +268,12 @@ class DualMainOrderWaiverTest(DualMainOrderWaiverFixture, APITestCase):
             self.assertEqual(first.refund_records.count(), 1)
             self.assertEqual(get_platform_wallet().balance, 410)
 
-    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True)
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True)
     def test_rounding_and_failed_final_check_undo_both_seats(self):
         with store_context(self.shenglang):
             order = self.paid_team('sl.esports.club', coins=101, units=100, available=(12, 26))
+            segments = dict(order.original_attribution.segments.values_list('provider_account_id', 'pk'))
+            reports = [self.approve_report(order, person) for person in self.team]
             body = self.body(order, units=100)
             with patch('orders.main_order_waiver.verify_posted_waiver', side_effect=ValueError('测试免单终校失败')):
                 self.assertEqual(self.approve(body).status_code, 400)
@@ -287,6 +289,76 @@ class DualMainOrderWaiverTest(DualMainOrderWaiverFixture, APITestCase):
             self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').values_list('amount', flat=True)),
                              [3535, 100])
             self.assertEqual(self.ok(self.approve(body)), posted)
+            refund = order.refund_records.get()
+            payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+            credit = read_waiver_credit(refund)
+            self.assertIsNotNone(credit)
+            self.assertEqual((payment.amount, credit.amount, credit.coin_units_per_coin), (-10100, 10100, 100))
+            rounding = order.transactions.get(pk=posted['shop_credit_ids'][-1])
+            self.assertEqual((rounding.wallet_id, rounding.tx_type, rounding.amount),
+                             (get_platform_wallet().pk, Transaction.TxType.SHOP_INCOME, 100))
+            self.assertEqual(sum(seat['burden'] for seat in posted['providers']), credit.amount + rounding.amount)
+            ledger = list(order.transactions.order_by('pk').values())
+
+            self.assert_odd_waiver_reads(order, segments, reports, amount=0)
+            with transaction.atomic():
+                approval = AdminAuditLog.objects.get(pk=posted['approval_id'])
+                approval.request_body = {**approval.request_body, 'order_amount': 1}
+                approval.save(update_fields=['request_body'])
+                self.assertIsNone(read_waiver_credit(refund))
+                self.assert_odd_waiver_reads(order, segments, reports, amount=None)
+                transaction.set_rollback(True)
+            self.assertEqual(list(order.transactions.order_by('pk').values()), ledger)
+
+    def assert_odd_waiver_reads(self, order, segments, reports, *, amount):
+        def capture(execute, sql, params, many, context):
+            self.assertNotIn(sql.lstrip().split()[0].upper(), {'INSERT', 'UPDATE', 'DELETE', 'REPLACE'})
+            return execute(sql, params, many, context)
+
+        def read(path, query=None):
+            with ExitStack() as stack:
+                for alias in self.databases:
+                    stack.enter_context(connections[alias].execute_wrapper(capture))
+                return self.ok(self.client.get(path, query))
+
+        def assert_income(row):
+            self.assertEqual(row['expected_income'], amount)
+            self.assertIsNone(row['settled_at'])
+            self.assertEqual(row['precise_income'], {
+                'coin_units_per_coin': 100, 'expected_income': amount, 'posted_income': amount, 'posted_at': None,
+            })
+
+        self.login(self.admin)
+        staff_order = f'/api/admin/orders/{order.pk}/'
+        seats = {row['provider']: row for row in read(staff_order)['providers']}
+        staff_segments = {row['current_provider']['account_id']: row
+                          for row in read(staff_order + 'settlement-breakdown/')['providers']}
+        self.assertEqual(set(seats), set(segments))
+        self.assertEqual(set(staff_segments), set(segments))
+        staff_reports = {row['id']: row for row in read('/api/admin/reports/', {'status': 'APPROVED'})['list']}
+        for person, report in zip(self.team, reports):
+            account_id = self.accounts[person.pk].pk
+            assert_income(seats[account_id])
+            self.login(person)
+            own_order = f'/api/orders/orders/{order.pk}/'
+            own = read(own_order)
+            assert_income(own)
+            self.assertEqual(own['refund_summary']['net_income'], amount)
+            own_reports = read('/api/wallet/reports/', {'order_id': order.pk})
+            self.assertEqual([row['id'] for row in own_reports], [report.pk])
+            for row in (staff_reports[report.pk], own_reports[0]):
+                assert_income(row)
+                self.assertEqual((row['status'], row['original_payout_amount']),
+                                 ('APPROVED', report.payout_amount * 10))
+            own_segment = read(own_order + 'settlement-breakdown/')
+            for breakdown in (staff_segments[account_id], own_segment):
+                self.assertEqual([row['segment_id'] for row in breakdown['main_segments']], [segments[account_id]])
+                self.assertEqual(breakdown['status'], 'POSTED' if amount == 0 else 'REVIEW')
+                self.assertEqual(breakdown['transaction_refs'], [])
+                self.assertIsNone(breakdown['person_settlement']['income_transaction'])
+                for row in (breakdown['totals'], breakdown['main_segments'][0]):
+                    self.assertEqual((row['net_income_raw'], row['pending_income_raw'], row['posted_income_raw']),
+                                     (amount, amount, amount))
 
     def test_reports_distinguish_verified_zero_from_damaged_waivers_in_both_stores(self):
         def capture(execute, sql, params, many, context):
