@@ -151,7 +151,8 @@ class GroupCreateView(StoreGroupWriteView):
 class GroupMemberAddView(StoreGroupWriteView):
     def get(self, request, group_id):
         ids = request.query_params.getlist('account_id')
-        if not ids:
+        numbers = request.query_params.getlist('account_no')
+        if not ids and not numbers:
             with authorized_group_read(request.account):
                 group = StoreUserGroup.objects.filter(pk=group_id).first()
                 if group is None:
@@ -160,11 +161,18 @@ class GroupMemberAddView(StoreGroupWriteView):
                     'account_id', 'account_no', 'business_cycle', member_id=F('pk'),
                 )
                 return _group_page(request, members)
-        if len(ids) != 1:
-            raise ValidationError({'account_id': '请指定一个老板账号'})
-        account_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(ids[0])
+        if len(ids) + len(numbers) != 1:
+            field = 'account_no' if numbers else 'account_id'
+            raise ValidationError({field: '请指定一个老板账号'})
+        if numbers:
+            lookup = {'account_no': serializers.CharField(max_length=32).run_validation(numbers[0])}
+        else:
+            account_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(ids[0])
+            lookup = {'account_id': account_id}
         group = StoreUserGroup.objects.filter(pk=group_id).first()
-        account, member_id = group_member_target(request.account, group, account_id)
+        account, member_id = group_member_target(request.account, group, **lookup)
+        if numbers:
+            return _account_identity(account)
         return _account_identity(account, member_id=member_id)
 
     def post(self, request, group_id):

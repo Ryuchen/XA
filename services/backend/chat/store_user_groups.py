@@ -155,17 +155,23 @@ def list_current_group_members(operator, group):
         return list(current_group_members(group).order_by('pk'))
 
 
-def group_member_target(operator, group, account_id):
+def group_member_target(operator, group, account_id=None, *, account_no=None):
     check_staff_origin(operator)
     with transaction.atomic():
         require_open_policy(lock_policy())
+        if account_no is not None:
+            account_id = ClubAccount.objects.filter(account_no=account_no).values_list('pk', flat=True).first()
         accounts = lock_accounts(operator.pk, account_id)
         require_staff_grant(operator, accounts.get(operator.pk))
         group = _locked_group(group)
         account = accounts.get(account_id)
+        # Compare the stored spelling under the lock because database lookups may fold case.
         if (group is None or not active_account(account)
-                or account.account_type != ClubAccount.AccountType.BOSS):
+                or account.account_type != ClubAccount.AccountType.BOSS
+                or (account_no is not None and account.account_no != account_no)):
             raise NotFound('本店找不到该群或有效老板账号')
+        if account_no is not None:
+            return account, None
         member_id = current_group_members(group).filter(account=account).values_list('pk', flat=True).first()
         return account, member_id
 
