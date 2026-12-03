@@ -54,6 +54,7 @@ from .models import (
     CustomerGameProfile, EscortProfile, EscortSchedule, ProviderPassPurchase, ProviderQualification,
     WechatPhoneLock,
 )
+from .pass_history import pass_purchase_data
 
 User = get_user_model()
 
@@ -853,17 +854,7 @@ class ProviderPassView(APIView):
                 else '门店授权暂不允许购买通行证，请联系平台' if license_status != 'ALLOW'
                 else pass_purchase_block_reason(profile)),
             'products': products,
-            'history': [{
-                'id': item.id, 'tier': item.tier,
-                'tier_display': item.get_tier_display(), 'days': item.days,
-                'paid_amount': convert_coin_units(item.paid_amount, LEGACY_COIN_UNITS, units), 'starts_at': item.starts_at,
-                'point_discount_amount': convert_coin_units(item.point_discount_amount, LEGACY_COIN_UNITS, units),
-                'points_hundredths': item.point_redemption.points_hundredths if hasattr(item, 'point_redemption') else 0,
-                'points_returned': item.refund.points_returned if hasattr(item, 'refund') else 0,
-                'expires_at': item.expires_at, 'created_at': item.created_at,
-                'refunded': hasattr(item, 'refund'),
-                'refundable': not hasattr(item, 'refund') and item.starts_at > now,
-            } for item in history],
+            'history': [pass_purchase_data(item, now=now, units=units) for item in history],
         }
 
     @wallet_book_read
