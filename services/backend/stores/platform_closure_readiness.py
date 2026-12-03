@@ -7,7 +7,9 @@ import re
 
 from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
+from django.utils.connection import ConnectionDoesNotExist
 
+from wallet.closure_card_readiness import read_closure_store_card_facts
 from wallet.closure_settlement_readiness import build_closure_funds_readiness
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
@@ -222,10 +224,16 @@ class PlatformStoreClosureReadinessView(PlatformClosureBase):
     def get(self, request, pk):
         try:
             store = self.authorized_store(request, pk, 'closure:view')
-            return _response({'code': 0, 'data': settlement_readiness(store)})
+            data = settlement_readiness(store)
+            # Existing callers validate the exact unexpanded response keys.
+            if request.query_params.getlist('include') == ['store_cards']:
+                with store_context(store):
+                    card_facts = read_closure_store_card_facts()
+                data['store_cards'] = {**card_facts, 'facts_sha256': _digest(card_facts)}
+            return _response({'code': 0, 'data': data})
         except ClosureError as error:
             return _error(error)
-        except (DatabaseError, InterfaceError):
+        except (ConnectionDoesNotExist, DatabaseError, InterfaceError):
             return _response({
                 'code': 503, 'errorCode': 'CLOSURE_READINESS_UNAVAILABLE',
                 'msg': '结清预检暂时无法读取，请稍后重试；当前状态未确认',
